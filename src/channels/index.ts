@@ -5,6 +5,9 @@
 
 // gmail
 
+// irc
+import './irc.js';
+
 // slack
 
 // telegram
