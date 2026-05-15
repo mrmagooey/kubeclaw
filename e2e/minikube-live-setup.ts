@@ -19,6 +19,8 @@
  * localhost:KUBECLAW_LIVE_HTTP_LOCAL_PORT.
  */
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import { readdirSync, statSync } from 'fs';
+import { join } from 'path';
 import { installCertManager } from '../setup/cert-manager.js';
 
 const NAMESPACE = 'kubeclaw-live';
@@ -132,23 +134,61 @@ async function ensureMinikube(): Promise<void> {
   run('kubectl', ['cluster-info']);
 }
 
+function latestMtimeUnder(dir: string, exclude: Set<string> = new Set(['node_modules', '.git', '.claude', 'dist'])): number {
+  let latest = 0;
+  const stack: string[] = [dir];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    let entries: string[];
+    try { entries = readdirSync(cur); } catch { continue; }
+    for (const name of entries) {
+      if (exclude.has(name)) continue;
+      const p = join(cur, name);
+      let st;
+      try { st = statSync(p); } catch { continue; }
+      if (st.isDirectory()) stack.push(p);
+      else if (st.mtimeMs > latest) latest = st.mtimeMs;
+    }
+  }
+  return latest;
+}
+
 async function ensureImage(
   imageName: string,
   dockerfile: string,
   contextDir: string = '.',
   requiredFiles: string[] = [],
+  sourceDirs: string[] = [],
 ): Promise<void> {
   console.log(`🐳 Checking for ${imageName} in minikube docker daemon...`);
   const check = spawnSync(
     'bash',
     [
       '-c',
-      `eval $(minikube docker-env) && docker image inspect ${imageName} -f "{{.Id}}" 2>/dev/null`,
+      `eval $(minikube docker-env) && docker image inspect ${imageName} -f "{{.Id}}|{{.Created}}" 2>/dev/null`,
     ],
     { encoding: 'utf8' },
   );
 
   let needsBuild = !(check.status === 0 && check.stdout.trim());
+
+  // Compare image creation time against the latest mtime under sourceDirs.
+  // If any source file is newer, the image is stale and must be rebuilt.
+  if (!needsBuild && sourceDirs.length > 0) {
+    const created = check.stdout.split('|')[1]?.trim();
+    const imageCreatedMs = created ? Date.parse(created) : NaN;
+    if (Number.isFinite(imageCreatedMs)) {
+      let latest = 0;
+      for (const d of sourceDirs) {
+        const m = latestMtimeUnder(d);
+        if (m > latest) latest = m;
+      }
+      if (latest > imageCreatedMs) {
+        console.log(`⚠️  ${imageName} is older than source files in ${sourceDirs.join(', ')} — rebuilding...`);
+        needsBuild = true;
+      }
+    }
+  }
 
   // Even if the image exists, verify required files are present.
   // A stale image built from the wrong Dockerfile may be missing expected
@@ -648,9 +688,17 @@ export default async function setup() {
     // orchestrator Dockerfile will be missing this file and cause tool
     // pod jobs to fail with MODULE_NOT_FOUND at runtime.
     ['/app/dist/tool-server.js'],
+    // Force rebuild when src/, container/, or root build files change.
+    ['src', 'container', 'package.json', 'tsconfig.json'],
   );
   // The orchestrator image is also used by channel pods (different command).
-  await ensureImage('kubeclaw-orchestrator:latest', 'Dockerfile');
+  await ensureImage(
+    'kubeclaw-orchestrator:latest',
+    'Dockerfile',
+    '.',
+    [],
+    ['src', 'package.json', 'tsconfig.json', 'Dockerfile'],
+  );
   await ensureImage('kubeclaw-test-mcp:latest', 'e2e/fixtures/test-mcp-server/Dockerfile', 'e2e/fixtures/test-mcp-server');
   await ensureImage(
     'kubeclaw-test-embedding:latest',
