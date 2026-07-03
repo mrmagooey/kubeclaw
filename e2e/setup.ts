@@ -74,6 +74,12 @@ beforeAll(async () => {
       connectTimeout: 10000,
       maxRetriesPerRequest: 3,
       lazyConnect: true,
+      // Explicit backoff so the shared client's socket-level reconnect is
+      // just as resilient across a real Redis pod restart as the dedicated
+      // client state-persistence.test.ts builds for the same purpose —
+      // without this, tests reusing this shared client across repeated
+      // pod-restart cycles could outlast ioredis's default retry pacing.
+      retryStrategy: (times: number) => Math.min(times * 200, 3_000),
     });
 
     try {

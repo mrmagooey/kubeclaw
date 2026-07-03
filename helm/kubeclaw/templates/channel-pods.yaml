@@ -45,8 +45,12 @@ spec:
             - sh
             - -c
             - >-
-              node -e "const fs=require('fs');const t=process.env.KUBECLAW_CHANNEL_TYPE;const m=JSON.parse(fs.readFileSync('/workspace/manifests/'+t+'.json','utf8'));fs.writeFileSync('/runtime/package.json',m.packageJson);fs.writeFileSync('/runtime/package-lock.json',m.packageLockJson);fs.copyFileSync('/workspace/channel-src/'+t+'__channel-entry.js','/runtime/channel-entry.js');"
-              && npm ci --prefix /runtime --omit=dev --ignore-scripts
+              if [ -f "/workspace/manifests/${KUBECLAW_CHANNEL_TYPE}.json" ]; then
+                node -e "const fs=require('fs');const t=process.env.KUBECLAW_CHANNEL_TYPE;const m=JSON.parse(fs.readFileSync('/workspace/manifests/'+t+'.json','utf8'));fs.writeFileSync('/runtime/package.json',m.packageJson);fs.writeFileSync('/runtime/package-lock.json',m.packageLockJson);fs.copyFileSync('/workspace/channel-src/'+t+'__channel-entry.js','/runtime/channel-entry.js');" &&
+                npm ci --prefix /runtime --omit=dev --ignore-scripts;
+              else
+                node -e "const fs=require('fs');const t=process.env.KUBECLAW_CHANNEL_TYPE;fs.copyFileSync('/workspace/channel-src/'+t+'__channel-entry.js','/runtime/channel-entry.js');";
+              fi
           env:
             - name: KUBECLAW_CHANNEL_TYPE
               value: {{ $cfg.type | default $name }}

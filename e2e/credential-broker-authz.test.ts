@@ -102,12 +102,23 @@ describe('credential broker /authz endpoint (Story 4)', { timeout: 300_000 }, ()
     // that holds anthropic-api-key).  The value is a placeholder — the broker
     // reads and stamps it into the Authorization header, so AC1 will see
     // "Bearer sk-ant-e2e-test" in the response.
+    //
+    // Both the legacy hyphenated key (anthropic-api-key) and the catalog-id
+    // key (anthropic) are seeded: operatorSecretReader() (the AC1 fallback
+    // path) reads kubeclaw-secrets[<catalogId>], while the hyphenated key is
+    // kept for backward compat — mirrors what templates/secrets.yaml renders
+    // for a real Helm-managed secret (this test bypasses that template via
+    // secrets.existingSecret, so it must replicate both keys itself).
     execSync(
       `kubectl -n ${NS} create secret generic kubeclaw-secrets ` +
         `--from-literal=anthropic-api-key=sk-ant-e2e-test ` +
+        `--from-literal=anthropic=sk-ant-e2e-test ` +
         `--from-literal=openai-api-key=sk-openai-e2e-test ` +
+        `--from-literal=openai=sk-openai-e2e-test ` +
         `--from-literal=openrouter-api-key=sk-or-e2e-test ` +
+        `--from-literal=openrouter=sk-or-e2e-test ` +
         `--from-literal=voyage-api-key=sk-v-e2e-test ` +
+        `--from-literal=voyage=sk-v-e2e-test ` +
         `--dry-run=client -o yaml | kubectl apply -f -`,
     );
 
@@ -187,45 +198,85 @@ describe('credential broker /authz endpoint (Story 4)', { timeout: 300_000 }, ()
   it(
     'AC1: valid SA token + api.anthropic.com → 200 with Authorization: Bearer',
     () => {
-      // Mint a short-lived token (10 min) for the kubeclaw-tool-job SA.
-      const token = execSync(
-        `kubectl create token kubeclaw-tool-job ` +
-          `--audience kubeclaw-credential-broker -n ${NS}`,
-        { encoding: 'utf8' },
-      ).trim();
-
+      const podName = 'authz-ac1';
       const brokerUrl = `http://kubeclaw-credential-broker.${NS}.svc:8080/authz`;
 
-      // Run a curl pod that:
-      //   - POSTs to /authz with the SA Bearer token
-      //   - Includes X-Forwarded-Authority: api.anthropic.com
-      //   - Uses -i to include response headers in stdout
-      //   - Uses -s -S for silent mode (no progress bar, but show errors)
-      //
-      // The curl output is: response-headers\r\n\r\nbody
-      // We parse it to verify HTTP 200 and the Authorization header.
-      const curlOutput = execSync(
-        `kubectl --namespace ${NS} run authz-ac1 --rm -i --restart=Never ` +
-          `--image=curlimages/curl:8.10.1 ` +
-          `-- curl -sS -i -X POST ${brokerUrl} ` +
-          `-H "Authorization: Bearer ${token}" ` +
-          `-H "X-Forwarded-Authority: api.anthropic.com"`,
-        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 90_000 },
-      );
+      try {
+        // The anthropic catalog entry only grants access via the operator
+        // fallback path (resolveSubstitutionMapAsync), which requires a
+        // resolved ownerGroup. Sidecar-mode ownerGroup resolution reads the
+        // pod-uid TokenReview extra (see identity.ts resolveOwnerGroup) via
+        // the broker's own pod-informer, so the token must be bound to a
+        // real, annotated pod — a bare `kubectl create token <sa>` has no
+        // pod-uid extra and always resolves to no ownerGroup (403).
+        //
+        // Real tool-job pods get this same annotation from the orchestrator
+        // at spawn time; annotating the test pod here just makes it
+        // accurately simulate what it's standing in for.
+        execSync(
+          `kubectl --namespace ${NS} run ${podName} --restart=Never ` +
+            `--image=curlimages/curl:8.10.1 ` +
+            `--overrides='{"spec":{"serviceAccountName":"kubeclaw-tool-job"}}' ` +
+            `--annotations="kubeclaw.io/owner-group=e2e-authz-test" ` +
+            `--command -- sleep 300`,
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 },
+        );
+        execSync(
+          `kubectl --namespace ${NS} wait pod/${podName} --for=condition=Ready --timeout=60s`,
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] },
+        );
 
-      // Assert HTTP 200
-      expect(curlOutput).toContain('HTTP/1.1 200');
-      // Assert Authorization response header starts with "Bearer "
-      // (case-insensitive header match — broker returns lowercase "authorization")
-      const lowerOutput = curlOutput.toLowerCase();
-      const authHeaderIdx = lowerOutput.indexOf('\nauthorization:');
-      expect(authHeaderIdx).toBeGreaterThan(-1);
-      const authHeaderLine = curlOutput
-        .slice(authHeaderIdx + 1)
-        .split('\n')[0]
-        .trim();
-      // format: "authorization: Bearer sk-ant-..."
-      expect(authHeaderLine.toLowerCase()).toMatch(/^authorization:\s+bearer\s+/);
+        // Mint a short-lived (10 min) token for the kubeclaw-tool-job SA,
+        // bound to the pod so TokenReview carries its pod-uid extra.
+        const token = execSync(
+          `kubectl create token kubeclaw-tool-job ` +
+            `--audience kubeclaw-credential-broker -n ${NS} ` +
+            `--bound-object-kind=Pod --bound-object-name=${podName}`,
+          { encoding: 'utf8' },
+        ).trim();
+
+        // curl from inside the pod that:
+        //   - POSTs to /authz with the SA Bearer token
+        //   - Includes X-Forwarded-Authority: api.anthropic.com
+        //   - Uses -i to include response headers in stdout
+        //   - Uses -s -S for silent mode (no progress bar, but show errors)
+        //
+        // The curl output is: response-headers\r\n\r\nbody
+        // We parse it to verify HTTP 200 and the Authorization header.
+        const curlOutput = execSync(
+          `kubectl --namespace ${NS} exec ${podName} -- ` +
+            `curl -sS -i -X POST ${brokerUrl} ` +
+            `-H "Authorization: Bearer ${token}" ` +
+            `-H "X-Forwarded-Authority: api.anthropic.com"`,
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 90_000 },
+        );
+
+        // Assert HTTP 200
+        expect(curlOutput).toContain('HTTP/1.1 200');
+        // This request has no per-group credential, so it resolves via the
+        // catalog's operator fallback (resolveSubstitutionMapAsync), not the
+        // legacy bearer-mapping path — the broker returns a placeholder
+        // substitution header (x-kubeclaw-substitutions), not a literal
+        // Authorization: Bearer header. Assert the placeholder decodes to
+        // the operator's configured anthropic key.
+        const lowerOutput = curlOutput.toLowerCase();
+        const subHeaderIdx = lowerOutput.indexOf('\nx-kubeclaw-substitutions:');
+        expect(subHeaderIdx).toBeGreaterThan(-1);
+        const subHeaderLine = curlOutput
+          .slice(subHeaderIdx + 1)
+          .split('\n')[0]
+          .trim();
+        // format: "x-kubeclaw-substitutions: KC_PH_FALLBACK_anthropic=<base64>"
+        const match = subHeaderLine.match(/KC_PH_FALLBACK_anthropic=([A-Za-z0-9+/=]+)/);
+        expect(match).not.toBeNull();
+        const decoded = Buffer.from(match![1], 'base64').toString('utf8');
+        expect(decoded).toBe('sk-ant-e2e-test');
+      } finally {
+        execSync(`kubectl --namespace ${NS} delete pod ${podName} --wait=false --ignore-not-found`, {
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      }
     },
     90_000,
   );

@@ -43,7 +43,8 @@ import { isKubernetesAvailable } from './setup.js';
 const NAMESPACE = 'kubeclaw-e2e-csse';
 const RELEASE = 'kubeclaw-e2e-csse';
 const CHART_DIR = './helm/kubeclaw';
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT =
+  process.env.KUBECLAW_E2E_KUBE_CONTEXT ?? 'kind-kubeclaw-e2e-istio';
 const HTTP_LOCAL_PORT = 14106;
 const CHANNEL_HTTP_PORT = 4080; // channel pod's httpPort (default)
 

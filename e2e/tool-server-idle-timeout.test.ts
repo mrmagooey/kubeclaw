@@ -109,7 +109,7 @@ describe('Tool Server Idle Timeout', () => {
       'kubeclaw:spawn-tool-pod', '*',
       'agentJobId', agentJobId,
       'groupFolder', groupFolder,
-      'category', 'execution',
+      'category', 'bash',
       'timeout', String(TOOL_POD_TIMEOUT_MS),
       'channel', '',
     );
@@ -155,7 +155,7 @@ describe('Tool Server Idle Timeout', () => {
       'kubeclaw:spawn-tool-pod', '*',
       'agentJobId', agentJobId,
       'groupFolder', groupFolder,
-      'category', 'execution',
+      'category', 'bash',
       'timeout', String(longerTimeout),
       'channel', '',
     );

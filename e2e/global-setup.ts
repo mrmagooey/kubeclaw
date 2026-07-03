@@ -531,18 +531,22 @@ export default async function setup() {
   );
   await sleep(500);
 
+  // `kubectl port-forward svc/X` resolves to a single backing pod at start
+  // time and does not follow the service if that pod is deleted/replaced
+  // (e.g. state-persistence.test.ts's deliberate `kubectl delete pod` on
+  // kubeclaw-redis-0) — the process just exits, silently breaking Redis
+  // connectivity for every test file that runs afterward. Wrap it in a
+  // restart loop so a dropped forward re-resolves to the current pod.
   portForwardProcess = spawn(
-    'kubectl',
+    'bash',
     [
-      'port-forward',
-      '-n',
-      NAMESPACE,
-      'svc/kubeclaw-redis',
-      `${KUBECLAW_REDIS_LOCAL_PORT}:6379`,
+      '-c',
+      `while true; do kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-redis ${KUBECLAW_REDIS_LOCAL_PORT}:6379; sleep 1; done`,
     ],
-    // detached:true + unref() makes the kubectl process independent of the
-    // Vitest main process so it survives Vitest's internal fork transitions
-    // when spawning test worker processes.  Teardown kills it by PID.
+    // detached:true + unref() makes the wrapper independent of the Vitest
+    // main process so it survives Vitest's internal fork transitions when
+    // spawning test worker processes. Teardown kills it by PID (and via the
+    // belt-and-suspenders pkill, which also catches the inner kubectl child).
     { stdio: 'ignore', detached: true },
   );
   portForwardProcess.unref();

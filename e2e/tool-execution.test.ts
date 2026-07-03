@@ -92,8 +92,8 @@ describe('Tool Execution Round-Trip', () => {
     const groupFolder = `toolexec-${Date.now()}`;
     const requestId = `req-${Date.now()}`;
 
-    const toolCallsStream = `kubeclaw:toolcalls:${agentJobId}:execution`;
-    const toolResultsStream = `kubeclaw:toolresults:${agentJobId}:execution`;
+    const toolCallsStream = `kubeclaw:toolcalls:${agentJobId}:bash`;
+    const toolResultsStream = `kubeclaw:toolresults:${agentJobId}:bash`;
 
     // Trim spawn stream + wait one BLOCK cycle to avoid the lastId='$' race
     await redis.del('kubeclaw:spawn-tool-pod');
@@ -112,7 +112,7 @@ describe('Tool Execution Round-Trip', () => {
       'kubeclaw:spawn-tool-pod', '*',
       'agentJobId', agentJobId,
       'groupFolder', groupFolder,
-      'category', 'execution',
+      'category', 'bash',
       'timeout', '120000',
       'channel', '',
     );
@@ -145,8 +145,8 @@ describe('Tool Execution Round-Trip', () => {
     const groupFolder = `toolread-${Date.now()}`;
     const requestId = `req-read-${Date.now()}`;
 
-    const toolCallsStream = `kubeclaw:toolcalls:${agentJobId}:execution`;
-    const toolResultsStream = `kubeclaw:toolresults:${agentJobId}:execution`;
+    const toolCallsStream = `kubeclaw:toolcalls:${agentJobId}:bash`;
+    const toolResultsStream = `kubeclaw:toolresults:${agentJobId}:bash`;
 
     await redis.del('kubeclaw:spawn-tool-pod');
     await new Promise((r) => setTimeout(r, 6000));
@@ -163,7 +163,7 @@ describe('Tool Execution Round-Trip', () => {
       'kubeclaw:spawn-tool-pod', '*',
       'agentJobId', agentJobId,
       'groupFolder', groupFolder,
-      'category', 'execution',
+      'category', 'bash',
       'timeout', '120000',
       'channel', '',
     );

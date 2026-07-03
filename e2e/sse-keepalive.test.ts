@@ -38,7 +38,8 @@ import { isKubernetesAvailable } from './setup.js';
 const NAMESPACE = 'kubeclaw-e2e-keepalive';
 const RELEASE = 'kubeclaw-e2e-keepalive';
 const CHART_DIR = './helm/kubeclaw';
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT =
+  process.env.KUBECLAW_E2E_KUBE_CONTEXT ?? 'kind-kubeclaw-e2e-istio';
 const HTTP_LOCAL_PORT = 14109;
 const CHANNEL_HTTP_PORT = 4080;
 

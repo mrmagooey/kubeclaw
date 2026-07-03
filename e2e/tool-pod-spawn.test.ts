@@ -80,54 +80,20 @@ describe('Tool Pod Spawn Watcher', () => {
     }
   });
 
-  it('sidecar spawn with toolImage creates a two-container job', async (ctx) => {
-    if (!orchestratorRunning) ctx.skip();
-    const redis = getSharedRedis();
-    if (!redis) ctx.skip();
-
-    await redis.del('kubeclaw:spawn-tool-pod');
-    await new Promise((r) => setTimeout(r, 6000));
-
-    const agentJobId = `e2e-tpspawn-sc-${Date.now()}`;
-    const groupFolder = `spawn-sc-${Date.now()}`;
-    const toolName = 'home-control';
-
-    await redis.xadd(
-      'kubeclaw:spawn-tool-pod', '*',
-      'agentJobId', agentJobId,
-      'groupFolder', groupFolder,
-      'category', toolName,
-      'timeout', '60000',
-      'channel', '',
-      'toolImage', 'alpine:latest',
-      'toolPattern', 'http',
-      'toolPort', '8080',
-    );
-
-    const job = await pollForJob(
-      `app=kubeclaw-sidecar-tool,kubeclaw/agent-job=${agentJobId}`,
-    );
-
-    const containers = job.spec.template.spec.containers;
-    expect(containers).toHaveLength(2);
-
-    const names = containers.map((c) => c.name);
-    expect(names).toContain('kubeclaw-tool-bridge');
-    expect(names).toContain('user-tool');
-
-    const userTool = containers.find((c) => c.name === 'user-tool')!;
-    expect(userTool.image).toBe('alpine:latest');
-
-    const bridge = containers.find((c) => c.name === 'kubeclaw-tool-bridge')!;
-    const bridgeEnv = Object.fromEntries(
-      (bridge.env ?? []).map((e) => [e.name, e.value ?? '']),
-    );
-    expect(bridgeEnv.KUBECLAW_TOOL_MODE).toBe('http-bridge');
-    expect(bridgeEnv.KUBECLAW_CATEGORY).toBe(toolName);
-    expect(bridgeEnv.KUBECLAW_TOOL_JOB_ID).toBe(agentJobId);
-
-    console.log(`✅ Sidecar tool pod job created: ${job.metadata.name}`);
-  }, 90000);
+  // "sidecar spawn with toolImage creates a two-container job" (http-bridge
+  // pattern) previously lived here. It relied on client-specified toolImage
+  // dynamic spawning, removed in 9878863 for the channel-ACL security
+  // hardening (orchestrator now only spawns tools it resolves by name from
+  // the vetted catalog — see the "Unknown catalog tool; dropped spawn" guard
+  // in src/k8s/ipc-redis.ts). No catalog tool currently uses pattern: http,
+  // so this path is unreachable through the real spawn watcher; adding one
+  // is a product decision (what tool should demonstrate it), not a test
+  // fix. The two-container http-bridge job structure itself is still
+  // covered directly at the unit level: src/k8s/job-runner.test.ts
+  // > createSidecarToolPodJob > 'creates a two-container job for http
+  // pattern' / 'sets KUBECLAW_TOOL_MODE=http-bridge env on bridge
+  // container', which call createSidecarToolPodJob directly and don't
+  // depend on catalog resolution.
 
   it('sidecar spawn with file pattern includes shared emptyDir volume', async (ctx) => {
     if (!orchestratorRunning) ctx.skip();
@@ -140,15 +106,17 @@ describe('Tool Pod Spawn Watcher', () => {
     const agentJobId = `e2e-tpspawn-file-${Date.now()}`;
     const groupFolder = `spawn-file-${Date.now()}`;
 
+    // 'bash' is a registered catalog tool with pattern: file — spawns
+    // through the same createSidecarToolPodJob bridge path as an ad-hoc
+    // toolImage would have, without needing arbitrary client-specified
+    // images (removed in 9878863 for the channel-ACL security hardening).
     await redis.xadd(
       'kubeclaw:spawn-tool-pod', '*',
       'agentJobId', agentJobId,
       'groupFolder', groupFolder,
-      'category', 'file-tool',
+      'category', 'bash',
       'timeout', '60000',
       'channel', '',
-      'toolImage', 'alpine:latest',
-      'toolPattern', 'file',
     );
 
     const job = await pollForJob(

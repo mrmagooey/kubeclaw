@@ -646,13 +646,16 @@ describe('State Persistence Integration', () => {
       ns: string,
       timeoutMs = 120_000,
     ): Promise<boolean> {
-      // Capture the old pod name so we can wait for a *different* pod to be Ready.
+      // Capture the old pod's UID so we can wait for a *different* pod to be
+      // Ready. This is a StatefulSet-managed pod, so its NAME (kubeclaw-redis-0)
+      // is stable across restarts and can never be used to detect replacement —
+      // only the UID changes when the pod is deleted and recreated.
       const oldPodResult = kubectl([
         'get', 'pods', '-n', ns,
         '-l', 'app=kubeclaw-redis',
-        '-o', 'jsonpath={.items[0].metadata.name}',
+        '-o', 'jsonpath={.items[0].metadata.uid}',
       ]);
-      const oldPodName = oldPodResult.stdout.trim();
+      const oldPodUid = oldPodResult.stdout.trim();
 
       // Trigger the delete without waiting.
       const del = kubectl([
@@ -665,19 +668,19 @@ describe('State Persistence Integration', () => {
         return false;
       }
 
-      // Poll for a new pod (different name from oldPodName) with Ready=True.
+      // Poll for a new pod (different UID from oldPodUid) with Ready=True.
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         const r = kubectl([
           'get', 'pods', '-n', ns,
           '-l', 'app=kubeclaw-redis',
-          '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.conditions[?(@.type=="Ready")].status}{"\\n"}{end}',
+          '-o', 'jsonpath={range .items[*]}{.metadata.uid}{"\\t"}{.status.conditions[?(@.type=="Ready")].status}{"\\n"}{end}',
         ]);
         if (r.ok) {
           const lines = r.stdout.trim().split('\n').filter(Boolean);
           const newReady = lines.some((line) => {
-            const [name, ready] = line.split('\t');
-            return name && name !== oldPodName && ready === 'True';
+            const [uid, ready] = line.split('\t');
+            return uid && uid !== oldPodUid && ready === 'True';
           });
           if (newReady) return true;
         }

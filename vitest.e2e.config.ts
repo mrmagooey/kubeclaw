@@ -47,6 +47,13 @@ export default defineConfig({
       hooks: 'list',
     },
     pool: 'forks',
+    // singleFork alone only limits execution to one OS process — vitest
+    // still interleaves multiple test files' async beforeAll/test bodies
+    // within that one fork unless fileParallelism is also disabled. That
+    // interleaving is enough to race shared in-process singletons (e.g.
+    // the mock LLM server's response queue in e2e/lib/mock-llm-server.ts)
+    // even though only one fork is ever running.
+    fileParallelism: process.env.CI !== 'true',
     poolOptions: {
       forks: {
         singleFork: process.env.CI === 'true',
