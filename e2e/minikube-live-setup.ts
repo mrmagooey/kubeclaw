@@ -210,8 +210,10 @@ async function ensureIstio(): Promise<void> {
     return;
   }
 
-  // Locate istioctl — prefer PATH, fall back to ~/istio-1.24.3/bin/istioctl.
-  const ISTIO_VERSION = '1.24.3';
+  // Locate istioctl — prefer PATH, fall back to ~/istio-1.30.2/bin/istioctl.
+  // ponytail: same version pin as setup/minikube.ts; keep them in sync when
+  // bumping (Istio's k8s support matrix moves faster than this pin does).
+  const ISTIO_VERSION = '1.30.2';
   const homeDir = process.env.HOME ?? '/root';
   const downloadedPath = `${homeDir}/istio-${ISTIO_VERSION}/bin/istioctl`;
 
