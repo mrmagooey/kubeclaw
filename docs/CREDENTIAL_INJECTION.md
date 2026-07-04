@@ -350,7 +350,10 @@ namespace-level egress gateway, which gives:
 ### Prerequisites
 
 1. Istio installed: `istioctl install --set profile=minimal -y`
-2. Minimum Istio version: **1.24 LTS** (1.24.x recommended).
+2. Istio version must support the cluster's Kubernetes version — check
+   https://istio.io/latest/docs/releases/supported-releases/. `setup/minikube.ts`
+   pins **1.30.2** (bumped from 1.24.x, which does not support the k8s 1.35+
+   that minikube's `--kubernetes-version=stable` now resolves to).
 3. `kubectl get crd virtualservices.networking.istio.io` must return a result.
 
 ### Enabling

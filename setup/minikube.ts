@@ -277,8 +277,14 @@ async function waitForCilium(): Promise<void> {
 // ── phase 1.5: istio ─────────────────────────────────────────────────────────
 
 /**
- * Check whether istioctl is on PATH or download version 1.24.3 if absent.
+ * Check whether istioctl is on PATH or download version 1.30.2 if absent.
  * Returns the path to the istioctl binary.
+ *
+ * ponytail: version pin, not auto-detected. Bump when `minikube start
+ * --kubernetes-version=stable` outruns Istio's support matrix (check
+ * https://istio.io/latest/docs/releases/supported-releases/) — this pin
+ * previously sat at 1.24.3, which does not support the k8s 1.35 that
+ * "stable" resolved to as of 2026-07.
  */
 function ensureIstioctl(): string {
   // Try PATH first
@@ -290,8 +296,8 @@ function ensureIstioctl(): string {
     return 'istioctl';
   }
 
-  // Not on PATH — download 1.24.3 to a temp dir
-  const istioVersion = '1.24.3';
+  // Not on PATH — download 1.30.2 to a temp dir
+  const istioVersion = '1.30.2';
   const homeDir = process.env.HOME ?? '/root';
   const istioDir = `${homeDir}/istio-${istioVersion}`;
   const istioctlPath = `${istioDir}/bin/istioctl`;
