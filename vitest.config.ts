@@ -27,7 +27,15 @@ export default defineConfig({
       'setup/**/*.test.ts',
       'skills-engine/**/*.test.ts',
       'container/agent-runner/**/*.test.ts',
-      'e2e/helm-chart-template.test.ts',
+      'container/workflow-engine/**/*.test.ts',
+    ],
+    // live-llm.test.ts fires an outbound LLM probe at module load. It is a
+    // live integration test (skips when no provider is reachable) and does
+    // not belong in the default unit suite. Run it via `npm run test:live`.
+    exclude: [
+      '**/node_modules/**',
+      '**/.git/**',
+      'container/workflow-engine/src/live-llm.test.ts',
     ],
     globals: true,
   },

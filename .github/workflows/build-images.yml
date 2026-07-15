@@ -39,3 +39,13 @@ jobs:
           tags: kubeclaw-agent:ci
           cache-from: type=gha,scope=agent
           cache-to: type=gha,mode=max,scope=agent
+
+      - name: Build workflow-engine image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./container/workflow-engine
+          file: ./container/workflow-engine/Dockerfile
+          push: false
+          tags: kubeclaw-workflow-engine:ci
+          cache-from: type=gha,scope=workflow-engine
+          cache-to: type=gha,mode=max,scope=workflow-engine

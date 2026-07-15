@@ -67,42 +67,29 @@ beforeAll(async () => {
 
   const { default: Redis } = await import('ioredis');
 
-  // Retry Redis connection with backoff — when many test forks start simultaneously,
-  // the kubectl port-forward may briefly refuse connections under load.
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    sharedRedis = new Redis(redisUrl, {
-      connectTimeout: 10000,
-      maxRetriesPerRequest: 3,
-      lazyConnect: true,
-      // Explicit backoff so the shared client's socket-level reconnect is
-      // just as resilient across a real Redis pod restart as the dedicated
-      // client state-persistence.test.ts builds for the same purpose —
-      // without this, tests reusing this shared client across repeated
-      // pod-restart cycles could outlast ioredis's default retry pacing.
-      retryStrategy: (times: number) => Math.min(times * 200, 3_000),
-    });
+  // Socket-level reconnect backoff — handles Redis pod restarts mid-test.
+  sharedRedis = new Redis(redisUrl, {
+    connectTimeout: 10000,
+    maxRetriesPerRequest: 3,
+    lazyConnect: true,
+    retryStrategy: (times: number) => Math.min(times * 200, 3_000),
+  });
 
+  // global-setup.ts already verified Redis connectivity before any tests
+    // run.  Try once; skip if unavailable.
     try {
       await sharedRedis.connect();
       await sharedRedis.ping();
       console.log('✅ Redis connected successfully\n');
-      break;
     } catch (error) {
       await sharedRedis.quit().catch(() => {});
       sharedRedis = null;
-      if (attempt < 5) {
-        console.warn(`   Redis connection attempt ${attempt}/5 failed, retrying in 2s...`);
-        await new Promise((r) => setTimeout(r, 2000));
-      } else {
-        console.warn(`⚠️  Redis not available at ${redisUrl} — tests that require Redis will be skipped\n`);
-      }
+      console.warn(`⚠️  Redis not available at ${redisUrl} — tests that require Redis will be skipped\n`);
     }
-  }
 
   testNamespace = `test-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-  // 180s, not the 120s config default. The Redis connect retry budget alone
-  // is ~58s (5 × 10s connect + 4 × 2s wait), and under e2e fork contention
-  // the mock-LLM lock acquisition and port-forward warmup eat additional seconds.
+  // 180s, not the 120s config default. The mock-LLM lock acquisition
+  // and port-forward warmup eat additional seconds under fork contention.
 }, 180000);
 
 afterAll(async () => {

@@ -66,6 +66,9 @@ export default defineConfig({
     // and IO and produce sporadic `fetch failed`, `ECONNRESET`, and
     // pod-not-ready blips that pass on the next try. Cap at 2 retries
     // (3 attempts total) so persistent bugs still surface.
-    retry: process.env.CI === 'true' ? 2 : 2,
+    // TODO: after 1 CI run identifies flaky tests, annotate them with
+    // test.retry(n) on specific tests and drop retry to 0. If >5 tests
+    // flake in that run, revert to retry: 2 and file an issue.
+    retry: process.env.CI === 'true' ? 1 : 0,
   },
 });

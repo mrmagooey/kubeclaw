@@ -19,13 +19,14 @@
     "test:watch": "vitest",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:e2e:watch": "vitest --config vitest.e2e.config.ts",
-    "test:e2e:phase-1": "vitest run --config vitest.e2e.config.ts --testNamePattern='Phase 1'",
-    "test:e2e:phase-2": "vitest run --config vitest.e2e.config.ts --testNamePattern='Phase 2'",
-    "test:e2e:phase-3": "vitest run --config vitest.e2e.config.ts --testNamePattern='Phase 3'",
+    "test:e2e:phase-1": "vitest run --config vitest.e2e.phase1.config.ts",
+    "test:e2e:phase-2": "vitest run --config vitest.e2e.phase2.config.ts",
+    "test:e2e:phase-3": "vitest run --config vitest.e2e.phase3.config.ts",
     "test:e2e:ci": "cd e2e && make test-ci",
     "test:e2e:report": "cd e2e && make report",
     "test:e2e:setup": "cd e2e && make setup",
     "test:e2e:cleanup": "cd e2e && make cleanup",
+    "test:workflow-engine": "vitest run --config container/workflow-engine/vitest.config.ts",
     "test:live-llm": "vitest run --config vitest.live-llm.config.ts",
     "test:minikube-live": "vitest run --config vitest.minikube-live.config.ts"
   },
@@ -63,5 +64,9 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.8.0": true,
+    "esbuild@0.27.3": true
   }
 }

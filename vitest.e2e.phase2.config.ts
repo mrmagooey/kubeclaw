@@ -1,0 +1,28 @@
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    name: 'e2e-phase2',
+    globals: true,
+    environment: 'node',
+    include: ['e2e/phase-2*.test.ts'],
+    testTimeout: 120000,
+    hookTimeout: 120000,
+    teardownTimeout: 30000,
+    reporters: ['verbose'],
+    env: {
+      KUBECLAW_NAMESPACE: process.env.NAMESPACE || 'kubeclaw',
+      KUBECLAW_CHANNEL: process.env.KUBECLAW_CHANNEL || 'mock',
+      KUBECLAW_NO_LLM: process.env.KUBECLAW_NO_LLM ?? 'true',
+    },
+    setupFiles: ['./e2e/setup.ts'],
+    globalSetup: './e2e/global-setup.ts',
+    sequence: { hooks: 'list' },
+    pool: 'forks',
+    fileParallelism: process.env.CI !== 'true',
+    poolOptions: {
+      forks: { singleFork: process.env.CI === 'true' },
+    },
+    retry: process.env.CI === 'true' ? 1 : 0,
+  },
+});
