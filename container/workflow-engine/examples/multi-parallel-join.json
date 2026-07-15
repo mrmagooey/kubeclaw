@@ -1,0 +1,34 @@
+{
+  "input": "Python programming language",
+  "nodes": [
+    {
+      "id": "history",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "In one sentence, when was {{input}} created and by whom?"
+    },
+    {
+      "id": "features",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "In one sentence, what is the key design philosophy of {{input}}?"
+    },
+    {
+      "id": "usage",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "In one sentence, what is {{input}} most commonly used for today?"
+    },
+    {
+      "id": "summary",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "Combine these three facts into a single compelling paragraph:\n\nHistory: {{history.output}}\nPhilosophy: {{features.output}}\nUsage: {{usage.output}}"
+    }
+  ],
+  "maxConcurrency": 3
+}

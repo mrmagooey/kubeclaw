@@ -400,7 +400,11 @@ credentialInjection:
   auditOnly: false
 
   broker:
-    image: ghcr.io/mrmagooey/kubeclaw-credential-broker:latest
+    # Broker image reference (optional). When empty, reuses the orchestrator
+    # image (the broker is a mode of the orchestrator binary, selected by
+    # KUBECLAW_MODE=credential-broker). Set explicitly to use a separate image
+    # (e.g. for e2e tests that tag the orchestrator image differently).
+    image: ""
     port: 8080
     replicas: 1
     # How often to poll the config file for changes (ms).

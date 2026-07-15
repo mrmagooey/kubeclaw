@@ -11,6 +11,7 @@ const DEFAULT_PORTS: Record<CapabilitySpec['kind'], number> = {
   rag: 6333, // qdrant default; lightrag overrides via spec.port
   http: 8080,
   transcription: 9000,
+  workflow: 3000,
 };
 
 function probeUrl(spec: CapabilitySpec): string {

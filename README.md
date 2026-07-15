@@ -26,13 +26,13 @@ Tell it in plain English: `"set up Telegram"` — it will ask for your credentia
 
 **Secure by isolation.** Four-tier pod model with clear privilege separation. Only the orchestrator has K8s API access. Channels, capabilities, and tool jobs run in isolated pods and can only see what's explicitly mounted. Tool jobs additionally never see LLM or third-party API keys directly — a [credential broker](docs/CREDENTIAL_INJECTION.md) holds the secrets and stamps outbound requests via an Envoy sidecar (or Istio egress gateway), so a prompt-injection attack can't exfiltrate the key value itself.
 
-**Operator-installable.** Channels are first-class TypeScript modules in `src/channels/`. Operators install the ones they want via the orchestrator's admin shell — see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). Capabilities (MCP servers, model servers, RAG) are configured via Helm values. Source-code customizations (new channel TYPES, behavior tweaks) use the `/customize` Claude Code skill.
+**Operator-installable.** Channels are runtime adapters installed via the orchestrator's admin shell — see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). Capabilities (MCP servers, model servers, RAG) are configured via Helm values. Source-code customizations (new channel TYPES, behavior tweaks) use the `/customize` Claude Code skill.
 
 **Best harness, best model.** KubeClaw runs on [pi-agent-core](https://github.com/badlogic/pi-mono), giving you access to 20+ LLM providers including Anthropic, OpenAI, Google, Groq, Ollama, and more — route different groups to different models based on cost or capability. Claude Code guides setup, customization, and debugging.
 
 ## What It Supports
 
-- **Multi-channel messaging** - Talk to your assistant from WhatsApp, Telegram, Discord, Slack, IRC, Signal, Gmail, HTTP, or oauth-webchat. Install channels via the orchestrator admin shell (see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md)). Run one or many at the same time.
+- **Multi-channel messaging** - Talk to your assistant from WhatsApp, Telegram, Discord, IRC, Signal, Matrix, iMessage, HTTP, or oauth-webchat. Install channels via the orchestrator admin shell (see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md)). Run one or many at the same time.
 - **Isolated group context** - Each group has its own memory, isolated filesystem, and runs in its own Kubernetes Job sandbox with only that filesystem mounted to it.
 - **Per-group filesystem** — every group gets a sandboxed filesystem at
   `/data` (its own PVC subPath) exposed to the LLM via 5 MCP tools
@@ -45,7 +45,6 @@ Tell it in plain English: `"set up Telegram"` — it will ask for your credentia
 - **Agent Swarms** - Spin up teams of specialised agents addressable by `@mention`. Specialists are defined in a cluster-wide catalog — declared in Helm `values.yaml` (`specialists: [...]`) or registered at runtime via the admin shell. Every group sees every specialist. Mentioned specialists run in parallel inside the channel pod, with optional per-specialist model, isolated memory, and tool allowlist. See [docs/SPECIALISTS.md](docs/SPECIALISTS.md). KubeClaw is the first personal AI assistant to support agent swarms.
 - **Learned skills (skill harvest)** - The assistant proposes new skills from your conversations — either on-demand mid-chat (`propose_skill`) or via a nightly curator that reviews the last 24h of transcripts. Every proposal is staged as a candidate for you to review with `/skills review` and `/skills accept` / `/skills reject`. Accepted skills are plain markdown at `groups/{group}/skills/{slug}.md`, git-trackable, and auto-injected into the system prompt on every future turn. See [docs/superpowers/specs/2026-05-16-skill-harvest-design.md](docs/superpowers/specs/2026-05-16-skill-harvest-design.md).
 - **Multi-provider LLM support** - Route groups to any of 20+ providers including Anthropic, OpenAI, Google, Groq, Ollama, OpenRouter, and more. Mix and match models per group for cost or capability.
-- **Optional integrations** - Gmail and more via the admin shell installer
 
 ## Usage
 
@@ -80,20 +79,13 @@ The codebase is small enough that Claude can safely modify it.
 
 ## Contributing
 
-Channels are first-class TypeScript modules in `src/channels/`. To add a new channel TYPE:
+Channels are runtime adapters — plain JS files at `helm/kubeclaw/files/channel-src/<type>/channel-entry.js`, shipped via the `kubeclaw-channel-src` ConfigMap. To add a new channel type:
 
-1. Implement the `Channel` interface from `src/types.ts` — see `docs/ADDING_A_CHANNEL.md` for the full contract (JID conventions, capability declarations, plugin loader).
-2. Self-register at module bottom in your channel file; add a barrel import to `src/channels/index.ts`.
-3. Plumb the new type into `src/skills/orchestrator/channel-setup.ts` so the admin shell can install it.
-4. Open a PR.
+1. Implement the `Channel` interface from `src/types.ts` — see [docs/DEVELOPING_A_CHANNEL.md](docs/DEVELOPING_A_CHANNEL.md) for the full guide (runtime adapter model, JID conventions, capability declarations, host modes).
+2. Add the channel manifest to `bootstrap.channelManifests` in `helm/kubeclaw/values.yaml` so the admin shell can install it.
+3. Open a PR.
 
 For installing an existing channel into your own KubeClaw deployment, see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). For other source-code customization (triggers, behavior, router), use `/customize`.
-
-### Wishlist
-
-**Session management**
-
-- `/clear` — a `/clear` command that compacts the conversation (summarizes context while preserving critical information in the same session).
 
 ## Requirements
 
@@ -162,8 +154,6 @@ kubectl exec -it kubeclaw-redis-0 -n kubeclaw -- redis-cli -a $(kubectl get secr
 # View orchestrator logs
 kubectl logs -f deployment/kubeclaw-orchestrator -n kubeclaw
 ```
-
-See [KUBERNETES_MIGRATION.md](KUBERNETES_MIGRATION.md) for detailed documentation.
 
 ## FAQ
 

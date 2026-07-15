@@ -1,7 +1,11 @@
 import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { _initTestDatabase, __resetDbForTest } from '../db.js';
 import { setCapability } from './db.js';
-import { getMcpEntriesAsync, getTranscriptionEntry } from './client.js';
+import {
+  getMcpEntriesAsync,
+  getTranscriptionEntry,
+  getWorkflowEntry,
+} from './client.js';
 import { cacheSchemas } from '../per-group-capabilities/schema-cache.js';
 
 beforeAll(async () => {
@@ -42,6 +46,32 @@ describe('getTranscriptionEntry', () => {
     const entry = getTranscriptionEntry('*');
     expect(entry).toBeDefined();
     expect(JSON.stringify(entry)).not.toMatch(/apiKey|secret|token/i);
+  });
+});
+
+describe('getWorkflowEntry', () => {
+  it('returns the workflow entry by name for the channel', () => {
+    setCapability({ kind: 'workflow', name: 'dag-runner', image: 'img' });
+    setCapability({ kind: 'mcp', name: 'r', image: 'img-r' });
+    const entry = getWorkflowEntry('*', 'dag-runner');
+    expect(entry?.name).toBe('dag-runner');
+    expect(entry?.kind).toBe('workflow');
+  });
+
+  it('returns undefined when no workflow entry with that name exists', () => {
+    setCapability({ kind: 'http', name: 'h', image: 'img-h' });
+    expect(getWorkflowEntry('*', 'dag-runner')).toBeUndefined();
+  });
+
+  it('respects channel ACL — excludes entry scoped to a different channel', () => {
+    setCapability({
+      kind: 'workflow',
+      name: 'dag-runner',
+      image: 'img',
+      channels: ['discord'],
+    });
+    expect(getWorkflowEntry('telegram', 'dag-runner')).toBeUndefined();
+    expect(getWorkflowEntry('discord', 'dag-runner')?.name).toBe('dag-runner');
   });
 });
 

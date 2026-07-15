@@ -200,11 +200,16 @@ export interface HttpCapabilitySpec extends CapabilityBase {
   kind: 'http';
 }
 
+export interface WorkflowCapabilitySpec extends CapabilityBase {
+  kind: 'workflow';
+}
+
 export type CapabilitySpec =
   | McpCapabilitySpec
   | RagCapabilitySpec
   | TranscriptionCapabilitySpec
-  | HttpCapabilitySpec;
+  | HttpCapabilitySpec
+  | WorkflowCapabilitySpec;
 
 export type CapabilityKind = CapabilitySpec['kind'];
 
@@ -275,6 +280,14 @@ export type CapabilityDiscoveryEntry =
       kind: 'transcription';
       endpoint: string;
       kindMetadata: { provider: TranscriptionProviderConfig };
+      state?: 'ready' | 'warming' | 'failed';
+      error?: string;
+    }
+  | {
+      name: string;
+      kind: 'workflow';
+      endpoint: string;
+      kindMetadata: Record<string, never>;
       state?: 'ready' | 'warming' | 'failed';
       error?: string;
     }

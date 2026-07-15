@@ -31,6 +31,16 @@ export function getHttpEntry(
   );
 }
 
+export function getWorkflowEntry(
+  channelName: string,
+  name: string,
+): Extract<CapabilityDiscoveryEntry, { kind: 'workflow' }> | undefined {
+  return getEntriesForChannel(channelName).find(
+    (e): e is Extract<CapabilityDiscoveryEntry, { kind: 'workflow' }> =>
+      e.kind === 'workflow' && e.name === name,
+  );
+}
+
 /**
  * Returns MCP entries for a channel — both cluster-scoped (kind: 'mcp')
  * and group-scoped (kind: 'mcp-group'). Group entries carry cached tool

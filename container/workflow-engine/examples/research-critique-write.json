@@ -1,0 +1,26 @@
+{
+  "input": "What is 2+2 and why is the answer important?",
+  "nodes": [
+    {
+      "id": "researcher",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "Answer this question concisely: {{input}}"
+    },
+    {
+      "id": "critic",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "Review this answer and point out any missing nuance or errors. Be brief.\n\nAnswer: {{researcher.output}}"
+    },
+    {
+      "id": "writer",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "Write a final improved answer that incorporates the critique. Keep it under 3 sentences.\n\nOriginal: {{researcher.output}}\n\nCritique: {{critic.output}}"
+    }
+  ]
+}

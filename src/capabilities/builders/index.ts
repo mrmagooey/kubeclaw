@@ -6,6 +6,7 @@ import type {
 } from '../types.js';
 import { buildMcpYaml } from './mcp.js';
 import { buildHttpYaml } from './http.js';
+import { buildWorkflowYaml } from './workflow.js';
 import { renderDeploymentAndService, deploymentName } from './common.js';
 
 const RAG_DEFAULT_PORT = 6333;
@@ -65,6 +66,8 @@ export function buildYaml(spec: CapabilitySpec): string {
       return buildRagYaml(spec);
     case 'transcription':
       return buildTranscriptionYaml(spec);
+    case 'workflow':
+      return buildWorkflowYaml(spec);
     default: {
       const _exhaustive: never = spec;
       void _exhaustive;

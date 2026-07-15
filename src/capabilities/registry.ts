@@ -32,6 +32,7 @@ const MCP_DEFAULT_PORT = 3000;
 const HTTP_DEFAULT_PORT = 8080;
 const RAG_DEFAULT_PORT = 6333;
 const TRANSCRIPTION_DEFAULT_PORT = 9000;
+const WORKFLOW_DEFAULT_PORT = 3000;
 
 function defaultPort(spec: CapabilitySpec): number {
   switch (spec.kind) {
@@ -43,6 +44,8 @@ function defaultPort(spec: CapabilitySpec): number {
       return spec.port ?? RAG_DEFAULT_PORT;
     case 'transcription':
       return spec.port ?? TRANSCRIPTION_DEFAULT_PORT;
+    case 'workflow':
+      return spec.port ?? WORKFLOW_DEFAULT_PORT;
   }
 }
 
@@ -94,6 +97,13 @@ export function specToDiscoveryEntry(
         kindMetadata: { provider: normalized.provider },
       };
     }
+    case 'workflow':
+      return {
+        name: spec.name,
+        kind: 'workflow',
+        endpoint,
+        kindMetadata: {},
+      };
   }
 }
 

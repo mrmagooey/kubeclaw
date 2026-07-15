@@ -13,10 +13,15 @@ CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-docker}"
 BUILD_AGENT=true
 BUILD_BROWSER=false
 BUILD_ORCHESTRATOR=false
+BUILD_WORKFLOW_ENGINE=false
 while [[ $# -gt 0 ]]; do
   case $1 in
     --browser)
       BUILD_BROWSER=true
+      shift
+      ;;
+    --workflow-engine)
+      BUILD_WORKFLOW_ENGINE=true
       shift
       ;;
     --orchestrator)
@@ -30,11 +35,12 @@ while [[ $# -gt 0 ]]; do
       # legacy sidecar explicitly with --browser if you still use it.
       BUILD_AGENT=true
       BUILD_ORCHESTRATOR=true
+      BUILD_WORKFLOW_ENGINE=true
       shift
       ;;
     *)
       echo "Unknown option: $1"
-      echo "Usage: $0 [--browser|--orchestrator|--all]"
+      echo "Usage: $0 [--browser|--orchestrator|--workflow-engine|--all]"
       exit 1
       ;;
   esac
@@ -70,6 +76,19 @@ if [ "$BUILD_BROWSER" = true ]; then
   echo ""
 fi
 
+# Build Workflow Engine
+if [ "$BUILD_WORKFLOW_ENGINE" = true ]; then
+  echo "Building Workflow Engine..."
+  echo "Image: kubeclaw-workflow-engine:latest"
+  if [ -d "container/workflow-engine" ]; then
+    ${CONTAINER_RUNTIME} build --network=host -f container/workflow-engine/Dockerfile -t kubeclaw-workflow-engine:latest container/workflow-engine
+    echo "Workflow Engine build complete!"
+  else
+    echo "WARNING: container/workflow-engine directory not found, skipping workflow engine build"
+  fi
+  echo ""
+fi
+
 # Build Orchestrator
 if [ "$BUILD_ORCHESTRATOR" = true ]; then
   echo "Building Orchestrator..."
@@ -96,6 +115,9 @@ if [ "$BUILD_BROWSER" = true ] && [ -d "container/browser" ]; then
 fi
 if [ "$BUILD_ORCHESTRATOR" = true ]; then
   echo "  Orchestrator image: kubeclaw-orchestrator:latest"
+fi
+if [ "$BUILD_WORKFLOW_ENGINE" = true ] && [ -d "container/workflow-engine" ]; then
+  echo "  Workflow Engine image: kubeclaw-workflow-engine:latest"
 fi
 echo ""
 echo "Test agent with:"

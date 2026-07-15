@@ -273,6 +273,30 @@ describe('registry', () => {
     });
   });
 
+  describe('workflow discovery entry', () => {
+    it('emits a workflow entry with the default port endpoint', () => {
+      const entry = specToDiscoveryEntry({
+        kind: 'workflow',
+        name: 'dag-runner',
+        image: 'kubeclaw-workflow-engine:latest',
+      });
+      if (entry.kind !== 'workflow') throw new Error('expected workflow entry');
+      expect(entry.endpoint).toBe('http://kubeclaw-cap-dag-runner:3000');
+      expect(entry.kindMetadata).toEqual({});
+    });
+
+    it('honours an explicit port', () => {
+      const entry = specToDiscoveryEntry({
+        kind: 'workflow',
+        name: 'dag-runner',
+        image: 'img',
+        port: 8080,
+      });
+      if (entry.kind !== 'workflow') throw new Error('expected workflow entry');
+      expect(entry.endpoint).toBe('http://kubeclaw-cap-dag-runner:8080');
+    });
+  });
+
   describe('one-per-channel transcription guard', () => {
     it('rejects a second universal transcription on the same (all) channels', async () => {
       await installCapability({

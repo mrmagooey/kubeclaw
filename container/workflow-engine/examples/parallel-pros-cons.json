@@ -1,0 +1,29 @@
+{
+  "input": {
+    "topic": "renewable energy storage solutions in 2026"
+  },
+  "nodes": [
+    {
+      "id": "pros",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "List 3 key advantages of {{input.topic}}. Be concise — one line per advantage."
+    },
+    {
+      "id": "cons",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "List 3 key challenges or disadvantages of {{input.topic}}. Be concise — one line per challenge."
+    },
+    {
+      "id": "synthesis",
+      "type": "llm",
+      "provider": "openai",
+      "model": "gpt-4o",
+      "prompt": "Synthesize these pros and cons into a balanced 2-sentence summary.\n\nPros:\n{{pros.output}}\n\nCons:\n{{cons.output}}"
+    }
+  ],
+  "maxConcurrency": 2
+}
