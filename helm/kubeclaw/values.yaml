@@ -278,6 +278,14 @@ perGroupCapabilities: []
 #       failurePolicy: fail      # 'ignore' for audit/logging hooks
 #       timeoutMs: 3000
 #       # tools: [search_web]    # omit = all tools that execute outside the channel pod
+#
+# NOTE: entries under this `capabilities:` block get their Deployment/Service
+# rendered by capability-pods.yaml, but the orchestrator never registers them —
+# it is not wired to ingest them at startup, so they are never persisted,
+# health-probed, or broadcast to channels for discovery. The pod runs but is
+# unreachable via the capability system. To actually register a hook (or any
+# capability), use the admin shell's `install_capability` — see docs/HOOKS.md
+# and docs/INSTALLING_A_CHANNEL.md.
 capabilities:
   filesystem:
     kind: mcp

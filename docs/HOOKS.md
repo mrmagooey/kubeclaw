@@ -2,11 +2,20 @@
 
 A hook is a `kind: 'hook'` capability — an admin-registered container that channel pods
 call over HTTP at specific points in the tool-call lifecycle, so it can **allow**, **deny**,
-or **mutate** the call. Hooks are registered exactly like any other capability (Helm
-`capabilities:` values or the admin shell); the orchestrator persists, reconciles,
-health-probes, and broadcasts the spec the same way it does for `mcp`/`rag`/`http`/`workflow`.
+or **mutate** the call.
+
+**Register hooks via the admin shell's `install_capability`.** That is the working
+registration path today: the spec is validated, persisted, reconciled, health-probed, and
+broadcast to channels for discovery, the same way it is for `mcp`/`rag`/`http`/`workflow`.
 The channel pod then talks to the hook container directly — the orchestrator does not
 relay hook traffic.
+
+The Helm `capabilities:` values block (see `values.yaml`) renders the same Deployment and
+Service via `capability-pods.yaml`, so a hook declared there does start a running,
+health-probed pod — but the orchestrator does not currently ingest `capabilities:` entries
+at startup, so that pod is never registered: it is never persisted, never discoverable,
+and never dispatched to. Use the admin shell for any capability, hook or otherwise, that
+you need channels to actually find.
 
 Design background: `docs/superpowers/specs/2026-08-26-hook-capability-kind-design.md`.
 Code: `src/hooks/` (wire contract, HTTP client, dispatcher), `src/capabilities/types.ts`
@@ -31,23 +40,7 @@ post-`tool.pre`-mutation, not whatever the LLM originally emitted.
 
 ## Registering a hook
 
-### Via Helm values
-
-```yaml
-capabilities:
-  tool-guard:
-    kind: hook
-    image: example/tool-guard:1
-    hookPoints: [tool.pre, tool.post]
-    order: 0
-    failurePolicy: fail      # 'ignore' for audit/logging hooks
-    timeoutMs: 3000
-    # tools: [search_web]    # omit = all tools that execute outside the channel pod
-```
-
-See the commented example above the `capabilities:` block in `helm/kubeclaw/values.yaml`.
-
-### Via the admin shell
+### Via the admin shell (working path)
 
 ```json
 {
@@ -69,6 +62,26 @@ install carries a fixed notice:
 > inspect its task prompt.
 
 See [Limitations](#limitations-v1) below for what that means.
+
+### Via Helm values (renders a pod, does not register it)
+
+```yaml
+capabilities:
+  tool-guard:
+    kind: hook
+    image: example/tool-guard:1
+    hookPoints: [tool.pre, tool.post]
+    order: 0
+    failurePolicy: fail      # 'ignore' for audit/logging hooks
+    timeoutMs: 3000
+    # tools: [search_web]    # omit = all tools that execute outside the channel pod
+```
+
+See the commented example above the `capabilities:` block in `helm/kubeclaw/values.yaml`.
+This starts a Deployment + Service and it will pass health probes, but the orchestrator
+does not ingest `capabilities:` values entries at startup — the spec is never persisted,
+never discoverable, and no channel is ever told about it. Use the admin shell above to
+actually register the hook.
 
 ## Spec fields and defaults
 
