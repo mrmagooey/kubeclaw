@@ -240,10 +240,9 @@ describe.skipIf(!K8S_AVAILABLE)(
           { stdio: 'pipe', timeout: 120_000 },
         );
         if (build.status !== 0) {
-          console.warn(
+          throw new Error(
             `[hook-deny live] image build failed:\n${build.stderr?.toString()}`,
           );
-          return;
         }
 
         clusterHandle = await setupTestCluster({
@@ -434,12 +433,10 @@ describe.skipIf(!K8S_AVAILABLE)(
     });
 
     it('denies a live search_web tool call end to end and creates no tool job', async () => {
-      if (!clusterHandle || !hookCapabilityReady) {
-        console.warn(
-          '[hook-deny live] prerequisites not met — skipping assertion',
-        );
-        return;
-      }
+      expect(clusterHandle, 'cluster must be set up').not.toBeNull();
+      expect(hookCapabilityReady, 'hook capability pod must be Ready').toBe(
+        true,
+      );
 
       const logCheckpoint = new Date().toISOString();
 

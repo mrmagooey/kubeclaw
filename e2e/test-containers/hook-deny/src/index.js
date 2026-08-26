@@ -2,8 +2,9 @@
  * Hook Deny Test Container
  *
  * Dependency-free `tool.pre` hook server (plain node:http, no npm install):
- * - GET  /health -> 200 (the orchestrator health-probes capability pods; an
- *   unhealthy hook is never dispatched to)
+ * - GET  /health -> 200 (governs K8s pod readiness only — hook dispatch does
+ *   not consult health/lifecycle state, so an unhealthy hook is still
+ *   dispatched to and fails closed under the default failurePolicy)
  * - POST /hook   -> denies the `search_web` tool, allows everything else
  *
  * Response shapes match what parseHookResponse (src/hooks/types.ts) accepts

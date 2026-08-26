@@ -248,6 +248,71 @@ No capability-pipeline changes are needed either — `specToDiscoveryEntry` and
   `message.pre` point would likely subsume it.
 - **Group-level hook scoping is deferred.** `channels[]` is the only isolation boundary; a
   hook registered for a channel applies to every group on that channel.
+- **The admin shell's own tool-call loop is deliberately not hooked.** The admin shell
+  (`src/admin-shell.ts`, its own `for (const call of msg.tool_calls)` loop) is a separate
+  code path from the channel runner's hooked loop in `direct-llm-runner.ts` and never
+  calls `dispatchPreToolHooks`/`dispatchPostToolHooks`. This is intentional: a bad or
+  misconfigured hook must not be able to deny `remove_capability` and lock an operator
+  out of fixing it.
+- **`capabilities_update` is Redis pub/sub with no replay.** It is broadcast only at
+  orchestrator startup and on `install_capability`/`remove_capability`, not stored or
+  redelivered. A channel pod that starts (or restarts) after the last broadcast has an
+  empty local capability store and dispatches no hooks — of any kind — until the next
+  install or remove triggers a fresh broadcast. This is inherited architecture shared by
+  every capability kind (`mcp`/`rag`/`http`/`transcription`/`workflow`/`hook`), not a
+  hook-specific defect.
+- **Hook dispatch is UNVERIFIED — and likely broken — under `credentialInjection.mode:
+  "sidecar"`, the chart's default for new installs.** In that mode a channel pod installs
+  a global `EnvHttpProxyAgent` (`installProxyDispatcher()` in `channel-runner.ts`) and
+  gets `HTTP_PROXY=http://127.0.0.1:<sidecarPort>`. Hook endpoints are bare Service names
+  (`http://kubeclaw-cap-<name>:<port>`, from `endpointFor` in `capabilities/registry.ts`),
+  which match none of the chart's `NO_PROXY` entries (`localhost,127.0.0.1,kubeclaw-redis,
+  kubeclaw-credential-broker,ollama,.svc,.svc.cluster.local,.cluster.local` — none of
+  these are suffixes of a bare hostname), so a hook POST would route through the Envoy
+  credential sidecar rather than direct to the hook pod. Live-testing this (temporarily,
+  outside the committed suite) surfaced that the question is moot as currently shipped:
+  **a channel pod cannot boot at all under `mode: "sidecar"`**, for two pre-existing
+  reasons unrelated to hooks:
+  1. The `credential-sidecar` (Envoy) container crash-loops on every start. Its
+     `dynamic_forward_cluster` needs the system CA bundle to validate real upstream TLS
+     (`trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }` in
+     `envoy-sidecar-config.yaml`), but `sidecarVolumeMounts()`
+     (`src/credential-injection/sidecar-spec.ts`) mounts the `kubeclaw-egress-ca-tls`
+     Secret at `/etc/ssl/certs`, which *replaces* that whole directory (Kubernetes Secret
+     volumes project only their own keys) and deletes the base image's CA bundle. Envoy
+     then exits immediately: `critical main error initializing config
+     '/etc/envoy/envoy.yaml': Invalid path: /etc/ssl/certs/ca-certificates.crt`.
+  2. Independently, `channel-pods.yaml` only renders a channel's `envVars` (e.g.
+     `HTTP_CHANNEL_USERS`, the HTTP channel's own Basic Auth secret — not an LLM
+     credential) inside `{{- if or (eq .Values.credentialInjection.mode "off")
+     .Values.credentialInjection.auditOnly }}`. Under `mode: "sidecar"` (non-audit) that
+     block is skipped, so the HTTP channel container logs `HTTP_CHANNEL_USERS must be set`
+     and never starts serving.
+
+  Both were found by installing a real, isolated release with `credentialInjection.mode:
+  sidecar` and a real HTTP channel and reading the pod logs directly — no e2e test
+  exercises this combination today (the existing sidecar-mode e2e suites either talk to
+  the broker directly via a probe pod, or only `helm template`-render the channel
+  Deployment; none `helm install` a channel pod together with `mode: sidecar`). Since the
+  pod never becomes Ready, hook dispatch cannot be exercised live under sidecar mode at
+  all right now — independent of whether the `NO_PROXY` gap above would also deny hook
+  calls once the pod could boot. Code inspection says it would: an unrecognized
+  destination host falls through `resolver.find()` and `resolveSubstitutionMapAsync()` in
+  `src/credential-broker/ext-authz.ts` to `unknown_destination` → HTTP 403 from the
+  broker's `ext_authz` check → the hook POST fails as a network error → the default
+  `failurePolicy: 'fail'` denies (at `tool.pre`) or errors (at `tool.post`) every eligible
+  tool call.
+
+  **This is not hook-specific.** MCP capability traffic takes the identical path: the MCP
+  SDK's `StreamableHTTPClientTransport`/`SSEClientTransport` (`src/runtime/mcp-manager.ts`)
+  use the Node global `fetch` with no custom dispatcher, so they're subject to the same
+  `EnvHttpProxyAgent`, and MCP capability endpoints are bare Service names from the same
+  `endpointFor()` — so `rag`/`http`/`transcription`/`workflow` capabilities would hit the
+  same wall. And the pod-boot failures above mean the channel pod cannot even start
+  regardless of capability kind. These are pre-existing bugs in `credentialInjection.mode:
+  "sidecar"` itself, not introduced by this branch — they simply had no live e2e coverage
+  before now. This is flagged here, not fixed: the fix touches shared credential-injection
+  infrastructure, not hook-specific code.
 
 ## Worked example: deny-list hook server
 
@@ -255,8 +320,13 @@ A dependency-free Node hook server that denies `search_web` when the query match
 deny-list, and allows everything else. Runnable as-is with `node server.js`; response
 shapes match what `parseHookResponse` (`src/hooks/types.ts`) accepts.
 
-The orchestrator health-probes capability pods on `GET /health`, and an unhealthy hook
-is never dispatched to — so the server below answers that route with 200 *before* it
+The orchestrator health-probes capability pods on `GET /health`, but that probe only
+governs K8s pod readiness — it is not consulted by hook dispatch. Neither
+`getHookEntries` nor the dispatcher's `applicable()` check reads pod health or
+lifecycle state, so an unhealthy hook **is still dispatched to**: the POST fails, and
+under the default `failurePolicy: 'fail'` that denies (at `tool.pre`) or errors (at
+`tool.post`) every eligible tool call until the pod recovers. The server below answers
+`GET /health` with 200 anyway, both to satisfy the K8s readiness probe and *before* it
 ever tries to parse a request body as the `POST /hook` JSON payload.
 
 ```js
