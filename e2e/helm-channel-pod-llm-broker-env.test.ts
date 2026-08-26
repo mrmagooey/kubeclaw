@@ -228,3 +228,70 @@ describe('helm channel-pod env — mode=sidecar auditOnly=true', () => {
     }
   });
 });
+
+// ─── operator envVars survive credentialInjection mode ────────────────────────
+//
+// channels.<name>.envVars (e.g. HTTP_CHANNEL_USERS) is operator-declared
+// channel config sourced from the operator's own kubeclaw-channel-<name>
+// Secret — it has nothing to do with the LLM-provider credentials the
+// broker/sidecar stamps, so it must render in every credentialInjection
+// mode, not just "off". A previous bug gated it behind
+// `mode == "off" || auditOnly`, silently dropping it under the chart's
+// default mode=sidecar. Covers sidecar/istio/off/auditOnly=true so a partial
+// fix (e.g. rewriting the gate as `mode != "off"` instead of deleting it)
+// gets caught too.
+
+const ENV_VAR_ARGS = [
+  '--set', 'channels.http.envVars[0].name=HTTP_CHANNEL_USERS',
+  '--set', 'channels.http.envVars[0].key=users',
+];
+
+// Match the actual env-var declaration, not the many unrelated mentions of
+// HTTP_CHANNEL_USERS in embedded docs/source ConfigMaps also in the render.
+const ENV_DECLARATION = '- name: HTTP_CHANNEL_USERS';
+
+describe('helm channel-pod env — operator envVars survive credentialInjection mode', () => {
+  it('renders HTTP_CHANNEL_USERS under mode=sidecar (default)', () => {
+    const out = renderChart(['--set', 'credentialInjection.mode=sidecar', ...ENV_VAR_ARGS]);
+    const docs = channelDocs(out);
+    expect(docs.length, 'expected at least one channel Deployment').toBeGreaterThan(0);
+    for (const doc of docs) {
+      expect(doc).toContain(ENV_DECLARATION);
+    }
+  });
+
+  it('renders HTTP_CHANNEL_USERS under mode=istio', () => {
+    const out = renderChart([
+      '--set', 'credentialInjection.mode=istio',
+      '--set', 'namespace=kubeclaw',
+      ...ENV_VAR_ARGS,
+    ]);
+    const docs = channelDocs(out);
+    expect(docs.length, 'expected at least one channel Deployment').toBeGreaterThan(0);
+    for (const doc of docs) {
+      expect(doc).toContain(ENV_DECLARATION);
+    }
+  });
+
+  it('still renders HTTP_CHANNEL_USERS under mode=off (existing behaviour)', () => {
+    const out = renderChart(['--set', 'credentialInjection.mode=off', ...ENV_VAR_ARGS]);
+    const docs = channelDocs(out);
+    expect(docs.length, 'expected at least one channel Deployment').toBeGreaterThan(0);
+    for (const doc of docs) {
+      expect(doc).toContain(ENV_DECLARATION);
+    }
+  });
+
+  it('renders HTTP_CHANNEL_USERS under mode=sidecar auditOnly=true', () => {
+    const out = renderChart([
+      '--set', 'credentialInjection.mode=sidecar',
+      '--set', 'credentialInjection.auditOnly=true',
+      ...ENV_VAR_ARGS,
+    ]);
+    const docs = channelDocs(out);
+    expect(docs.length, 'expected at least one channel Deployment').toBeGreaterThan(0);
+    for (const doc of docs) {
+      expect(doc).toContain(ENV_DECLARATION);
+    }
+  });
+});
