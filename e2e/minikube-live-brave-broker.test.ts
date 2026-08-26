@@ -110,36 +110,6 @@ function tagBrokerImage(): string {
   return tag;
 }
 
-// ── Self-signed CA for the Envoy egress-ca volume ────────────────────────────
-
-function createDummyCASecret(): void {
-  const tmp = mkdtempSync(path.join(tmpdir(), 'ke2e-brave-ca-'));
-  try {
-    execSync(
-      `openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 ` +
-        `-keyout ${tmp}/tls.key -out ${tmp}/tls.crt -days 1 ` +
-        `-subj "/CN=kubeclaw-e2e-brave-broker-ca"`,
-      { stdio: 'pipe' },
-    );
-    execSync(
-      `kubectl -n ${NS} create secret tls kubeclaw-egress-ca-tls ` +
-        `--cert=${tmp}/tls.crt --key=${tmp}/tls.key ` +
-        `--dry-run=client -o yaml | kubectl apply -f -`,
-      { stdio: 'pipe' },
-    );
-    const crtB64 = execSync(`base64 -w0 ${tmp}/tls.crt`, {
-      encoding: 'utf8',
-    }).trim();
-    execSync(
-      `kubectl -n ${NS} patch secret kubeclaw-egress-ca-tls --type=merge ` +
-        `--patch '${JSON.stringify({ data: { 'ca.crt': crtB64 } })}'`,
-      { stdio: 'pipe' },
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
 // ── Poll helper ───────────────────────────────────────────────────────────────
 
 function sleep(ms: number): Promise<void> {
@@ -181,8 +151,6 @@ describe.skipIf(!shouldRun)(
         { stdio: 'pipe' },
       );
       execSync(`kubectl create ns ${NS} || true`, { stdio: 'pipe' });
-
-      createDummyCASecret();
 
       const image = tagBrokerImage();
 
