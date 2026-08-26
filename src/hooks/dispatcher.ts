@@ -40,7 +40,33 @@ export type PreResult =
   | { decision: 'deny'; reason: string };
 
 function applicable(a: CommonArgs, point: HookPoint) {
-  return getHookEntries(a.channel, point).filter((e) =>
+  let entries;
+  try {
+    entries = getHookEntries(a.channel, point);
+  } catch (err) {
+    // Enumeration failure (the capability registry / DB layer itself is
+    // unavailable, or a corrupt capability row throws inside
+    // getAllCapabilities' JSON.parse — a live-data risk, not just a test
+    // artifact) is systemic and indistinguishable from "zero hooks
+    // registered": we have no way to tell whether a deny-hook exists to
+    // consult. Deliberate policy: fail OPEN here. Failing closed would deny
+    // every tool call for every operator who never registered a hook the
+    // moment the registry hiccups, which is worse than this narrow bypass.
+    // This does NOT change behaviour for an individual *registered* hook
+    // that fails at call time — that still fails CLOSED via its own
+    // failurePolicy below.
+    logger.error(
+      { point, channel: a.channel, err },
+      'hook enumeration failed; treating as zero hooks registered (fail open)',
+    );
+    a.metrics?.recordHookCall({
+      hook: '<enumeration>',
+      point,
+      decision: 'error',
+    });
+    return [];
+  }
+  return entries.filter((e) =>
     isHookableTool(a.toolName, a.internalToolNames, e.kindMetadata.tools),
   );
 }

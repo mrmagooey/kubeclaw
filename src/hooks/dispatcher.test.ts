@@ -216,3 +216,50 @@ describe('dispatchPostToolHooks', () => {
     expect(out).not.toContain('raw');
   });
 });
+
+describe('hook enumeration failure (fail open)', () => {
+  // A DB/registry outage or a corrupt capability row throwing inside
+  // getHookEntries is indistinguishable from "zero hooks registered" — the
+  // dispatcher can't tell whether a deny-hook exists, so it fails open
+  // rather than denying every tool call for every operator.
+  beforeEach(() => {
+    vi.mocked(getHookEntries).mockImplementation(() => {
+      throw new Error('db gone');
+    });
+  });
+
+  it('dispatchPreToolHooks allows with the original arguments unchanged', async () => {
+    const record = vi.fn();
+    await expect(
+      dispatchPreToolHooks({
+        ...base,
+        args: { q: 1 },
+        metrics: { recordHookCall: record },
+      }),
+    ).resolves.toEqual({ decision: 'allow', arguments: { q: 1 } });
+    expect(callHook).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledWith({
+      hook: '<enumeration>',
+      point: 'tool.pre',
+      decision: 'error',
+    });
+  });
+
+  it('dispatchPostToolHooks returns the original result unchanged', async () => {
+    const record = vi.fn();
+    await expect(
+      dispatchPostToolHooks({
+        ...base,
+        args: {},
+        result: 'raw result',
+        metrics: { recordHookCall: record },
+      }),
+    ).resolves.toBe('raw result');
+    expect(callHook).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledWith({
+      hook: '<enumeration>',
+      point: 'tool.post',
+      decision: 'error',
+    });
+  });
+});

@@ -1347,27 +1347,16 @@ export class DirectLLMRunner implements MessageRunner {
           }
 
           // Hook point: tool.pre. A deny skips execution entirely.
-          // dispatchPreToolHooks is documented never to throw, but the hook
-          // path pulls in the capability registry / DB layer; defend the
-          // tool loop against that dependency chain failing unexpectedly by
-          // falling back to "allow, unmutated" rather than aborting the call.
-          let pre: Awaited<ReturnType<typeof dispatchPreToolHooks>>;
-          try {
-            pre = await dispatchPreToolHooks({
-              channel: KUBECLAW_CHANNEL,
-              group: group.name,
-              toolName: call.function.name,
-              internalToolNames,
-              args,
-              metrics: this.channelMetrics ?? undefined,
-            });
-          } catch (err) {
-            logger.warn(
-              { err, tool: call.function.name },
-              'tool.pre hook dispatch threw; defaulting to allow',
-            );
-            pre = { decision: 'allow', arguments: args };
-          }
+          // dispatchPreToolHooks never throws — an enumeration failure fails
+          // open inside the dispatcher itself (see src/hooks/dispatcher.ts).
+          const pre = await dispatchPreToolHooks({
+            channel: KUBECLAW_CHANNEL,
+            group: group.name,
+            toolName: call.function.name,
+            internalToolNames,
+            args,
+            metrics: this.channelMetrics ?? undefined,
+          });
           if (pre.decision === 'deny') {
             messages.push({
               role: 'tool',
@@ -1509,24 +1498,16 @@ export class DirectLLMRunner implements MessageRunner {
           // Hook point: tool.post. Runs on success and on "Tool error: …" alike
           // — a redaction hook must see failures too. args here are the
           // executed (post-tool.pre-mutation) arguments, not the LLM's originals.
-          // Same defensive fallback as tool.pre: never let a hook-dispatch
-          // failure suppress the real tool result.
-          try {
-            result = await dispatchPostToolHooks({
-              channel: KUBECLAW_CHANNEL,
-              group: group.name,
-              toolName: call.function.name,
-              internalToolNames,
-              args,
-              result,
-              metrics: this.channelMetrics ?? undefined,
-            });
-          } catch (err) {
-            logger.warn(
-              { err, tool: call.function.name },
-              'tool.post hook dispatch threw; leaving result unchanged',
-            );
-          }
+          // dispatchPostToolHooks never throws (see src/hooks/dispatcher.ts).
+          result = await dispatchPostToolHooks({
+            channel: KUBECLAW_CHANNEL,
+            group: group.name,
+            toolName: call.function.name,
+            internalToolNames,
+            args,
+            result,
+            metrics: this.channelMetrics ?? undefined,
+          });
 
           this.channelMetrics?.recordToolCall({
             tool: knownToolLabel(call.function.name),
