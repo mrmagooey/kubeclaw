@@ -21,5 +21,6 @@ export function buildWorkflowYaml(spec: WorkflowCapabilitySpec): string {
     probe: spec.probe,
     scheduling: spec.scheduling,
     podSecurity: spec.podSecurity,
+    capabilityName: spec.name,
   });
 }
