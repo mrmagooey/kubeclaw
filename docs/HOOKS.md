@@ -240,6 +240,10 @@ A dependency-free Node hook server that denies `search_web` when the query match
 deny-list, and allows everything else. Runnable as-is with `node server.js`; response
 shapes match what `parseHookResponse` (`src/hooks/types.ts`) accepts.
 
+The orchestrator health-probes capability pods on `GET /health`, and an unhealthy hook
+is never dispatched to — so the server below answers that route with 200 *before* it
+ever tries to parse a request body as the `POST /hook` JSON payload.
+
 ```js
 // server.js — example tool.pre hook: deny search_web for banned terms.
 const http = require('node:http');
@@ -248,6 +252,12 @@ const DENY_LIST = ['banned-term-one', 'banned-term-two'];
 
 http
   .createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'healthy' }));
+      return;
+    }
+
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {

@@ -24,14 +24,13 @@
  * does not need to set `port` explicitly.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { spawn, spawnSync } from 'child_process';
-import { Agent, setGlobalDispatcher, getGlobalDispatcher } from 'undici';
-import dns from 'node:dns';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import { join } from 'node:path';
+import { isKubernetesAvailable } from './setup.js';
 import {
-  isKubernetesAvailable,
-  getSharedRedis,
-  getNamespace,
-} from './setup.js';
+  setupTestCluster,
+  type ClusterHandle,
+} from './lib/per-test-cluster.js';
 
 const CHART_DIR = './helm/kubeclaw';
 const hasHelm =
@@ -102,232 +101,303 @@ describe.skipIf(!hasHelm)('hook capability — helm template e2e', () => {
   });
 });
 
-// ── Cluster-gated: live deny via the deployed hook-deny stub container ─────
+// ── Cluster-gated: live deny via a real channel pod + hook capability ──────
 //
-// NOT executed as part of Task 9's required verification — this environment
-// had no live cluster when this suite was authored (see task-9-report.md).
-// Written to the same standard as the helm-render suite above so it runs for
-// real the next time a live `kubeclaw` cluster is available; `describe.skipIf`
-// degrades to a skip otherwise, it does not fake a pass.
+// Uses the same isolated-namespace harness other live e2e suites use
+// (e2e/lib/per-test-cluster.ts — see e2e/cancel-command.test.ts) instead of
+// bridging in-cluster DNS from the host process: a fresh namespace gets its
+// own kubeclaw release with a real HTTP channel pod and the in-cluster mock
+// LLM (container/mock-llm, deployed via e2e/manifests/mock-llm.yaml exactly
+// as cancel-command.test.ts does). The channel pod and the hook capability
+// pod both run inside that same cluster and resolve each other through
+// ordinary Kubernetes DNS — no /etc/hosts edit, no custom DNS dispatcher.
 //
-// Mechanism:
-//   1. Build the hook-deny stub (e2e/test-containers/hook-deny) into the
-//      minikube Docker daemon and `install_capability` it against the LIVE
-//      orchestrator over the real `kubeclaw:task-requests` Redis stream —
-//      the exact IPC path e2e/minikube-live-capabilities.test.ts uses. This
-//      creates a real Deployment + Service `kubeclaw-cap-<name>` in the
-//      cluster (deploymentName() in src/capabilities/builders/common.ts).
-//   2. DirectLLMRunner (the call site named in docs/HOOKS.md) runs the
-//      channel turn on the HOST, not inside the cluster, so it cannot
-//      resolve the Service's in-cluster DNS name directly. Bridge that with
-//      `kubectl port-forward svc/kubeclaw-cap-<name> 8080:8080` plus an
-//      undici Agent whose custom `connect.lookup` resolves that one hostname
-//      to 127.0.0.1 — the same DNS name a real channel pod would resolve
-//      in-cluster, tunnelled to the forwarded port instead. This needs no
-//      /etc/hosts edit and no change to src/hooks/client.ts, whose callHook()
-//      already goes through the ambient global fetch dispatcher.
-//   3. The same capability spec is mirrored into the host-side test SQLite
-//      DB via setCapability() so getHookEntries() (src/capabilities/client.ts)
-//      — read by DirectLLMRunner's dispatchPreToolHooks call — sees it too.
-//      (The orchestrator pod's own DB, populated by step 1, is a separate
-//      SQLite file the host-side test process cannot see directly.)
-//   4. A `search_web` tool call is queued on the mock LLM server and run
-//      through one real DirectLLMRunner.runAgent() turn. `search_web` is not
-//      one of DirectLLMRunner's special-cased tools (schedule_task,
-//      execute_agent, mcp, propose_skill, …), so an allowed call would fall
-//      through to executeToolViaK8s() and create a real k8s Job — which is
-//      what makes the "no tool job created" assertion below a real
-//      regression check rather than a tautology.
+// IMPORTANT — the hook capability is installed via the `install_capability`
+// Redis IPC path (mirrors e2e/minikube-live-capabilities.test.ts), NOT via
+// Helm `--set capabilities.tool-guard...` like the render suite above.
+// Tracing src/index.ts's startup sequence turned up a real, pre-existing gap:
+// Helm's static `capabilities:` values only ever reach capability-pods.yaml
+// (renders the Deployment + Service + ServiceAccount) — nothing in
+// helm/kubeclaw/templates/*.yaml ever sets a `CAPABILITIES_VALUES` env var
+// (only `PER_GROUP_CAPABILITIES_VALUES`, a different, per-group mechanism).
+// `installCapability()` — the function that inserts into the SQLite registry
+// `getHookEntries()` reads — is reachable only via that env var or the
+// install_capability IPC/admin-shell path (src/index.ts's
+// `startCapabilitySubsystem()` only re-applies capabilities already in the
+// DB; it never reads Helm values). So a hook capability declared *only* via
+// Helm values renders a healthy pod the orchestrator never learns about and
+// therefore never dispatches to — this affects every capability kind, not
+// just hook, and is not fixed here (out of Task 9's scope; see the report).
+//
+// Proof of denial reads the channel pod's own logs rather than the chat
+// reply: the in-cluster mock LLM's default text reply
+// (container/mock-llm/server.mjs) is a static canned string, not an echo of
+// the tool result, so a denied tool call cannot be proven from the
+// user-visible SSE text. src/hooks/dispatcher.ts logs
+// `{ hook, tool, group, reason }` at info under 'tool call denied by hook'
+// for every deny, and channel pods own their LLM conversation loop directly
+// (see CLAUDE.md), so that line appears in
+// `kubectl logs deployment/kubeclaw-channel-http`.
+const NAMESPACE = 'kubeclaw-e2e-hookdeny';
+const HTTP_PORT = 14220;
+const MOCK_LLM_CTRL_PORT = 14221;
+const REDIS_LOCAL_PORT = 14222;
+const HTTP_USER = 'e2euser';
+const HTTP_PASS = 'e2epass';
+const HTTP_BASE = `http://127.0.0.1:${HTTP_PORT}`;
+const MOCK_LLM_CTRL_BASE = `http://127.0.0.1:${MOCK_LLM_CTRL_PORT}`;
+const MANIFESTS_DIR = join(process.cwd(), 'e2e', 'manifests');
+const HOOK_IMAGE = 'kubeclaw-test-hook-deny:latest';
+const HOOK_NAME = 'tool-guard';
+
 const K8S_AVAILABLE = isKubernetesAvailable();
+
+function basicAuth(user: string, pass: string): string {
+  return 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64');
+}
+
+function kubectl(
+  args: string[],
+  opts: { timeout?: number; allowFailure?: boolean } = {},
+): { ok: boolean; stdout: string; stderr: string } {
+  const r = spawnSync('kubectl', ['-n', NAMESPACE, ...args], {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: opts.timeout ?? 30_000,
+  });
+  return {
+    ok: r.status === 0,
+    stdout: r.stdout ?? '',
+    stderr: r.stderr ?? '',
+  };
+}
+
+async function waitUntil(
+  check: () => boolean,
+  maxMs: number,
+  intervalMs = 1000,
+): Promise<boolean> {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return check();
+}
+
+async function waitForPortOpen(port: number, timeoutMs: number): Promise<void> {
+  const { createConnection } = await import('net');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const socket = createConnection({ host: '127.0.0.1', port }, () => {
+        socket.end();
+        resolve(true);
+      });
+      socket.on('error', () => resolve(false));
+      socket.setTimeout(2000, () => {
+        socket.destroy();
+        resolve(false);
+      });
+    });
+    if (ok) return;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`Port ${port} not reachable after ${timeoutMs}ms`);
+}
+
+async function postMessage(text: string): Promise<number> {
+  const res = await fetch(`${HTTP_BASE}/message`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: basicAuth(HTTP_USER, HTTP_PASS),
+    },
+    body: JSON.stringify({ text }),
+  });
+  return res.status;
+}
 
 describe.skipIf(!K8S_AVAILABLE)(
   'hook capability — live cluster deny (cluster-gated)',
   () => {
-    const NAMESPACE = getNamespace();
-    const CAP_NAME = `e2e-hook-deny-${Date.now().toString(36)}`;
-    const CAP_SERVICE = `kubeclaw-cap-${CAP_NAME}`;
-    const HOOK_PORT = 8080;
+    let clusterHandle: ClusterHandle | null = null;
+    let mockLlmPortForward: ChildProcess | null = null;
+    let redis: import('ioredis').Redis | null = null;
+    let hookCapabilityReady = false;
 
-    let capabilityReady = false;
-    let portForwardReady = false;
-    let portForwardProc: ReturnType<typeof spawn> | null = null;
-    let previousDispatcher: ReturnType<typeof getGlobalDispatcher> | null =
-      null;
-
-    function kubectl(
-      args: string[],
-      opts: { timeout?: number } = {},
-    ): { ok: boolean; stdout: string; stderr: string } {
-      const r = spawnSync('kubectl', args, {
-        encoding: 'utf8',
-        stdio: 'pipe',
-        timeout: opts.timeout ?? 30_000,
-      });
-      return {
-        ok: r.status === 0,
-        stdout: r.stdout ?? '',
-        stderr: r.stderr ?? '',
-      };
-    }
-
-    beforeAll(async () => {
-      const redis = getSharedRedis();
-      if (!redis) {
-        console.warn(
-          '[hook-deny live] Redis not available — skipping live install',
-        );
-        return;
-      }
-
-      // 1a. Build + load the stub image into the minikube Docker daemon
-      //     (best-effort — a stale/absent image just means the capability
-      //     pod never becomes Ready below, and the test skips its assertion).
-      try {
-        spawnSync(
+    beforeAll(
+      async () => {
+        // Build the hook-deny stub directly into minikube's Docker daemon —
+        // same technique global-setup.ts uses for the orchestrator/agent images.
+        const build = spawnSync(
           'bash',
           [
             '-c',
             'eval $(minikube docker-env) && ' +
-              'docker build -t kubeclaw-test-hook-deny:latest e2e/test-containers/hook-deny',
+              `docker build -t ${HOOK_IMAGE} e2e/test-containers/hook-deny`,
           ],
           { stdio: 'pipe', timeout: 120_000 },
         );
-      } catch (err) {
-        console.warn('[hook-deny live] image build failed:', err);
-      }
-
-      // 1b. Install the hook capability against the live orchestrator.
-      const spec = {
-        kind: 'hook',
-        name: CAP_NAME,
-        image: 'kubeclaw-test-hook-deny:latest',
-        hookPoints: ['tool.pre'],
-        failurePolicy: 'fail',
-      };
-      await redis.xadd(
-        'kubeclaw:task-requests',
-        '*',
-        'type',
-        'install_capability',
-        'groupFolder',
-        'http',
-        'isMain',
-        'true',
-        'spec',
-        JSON.stringify(spec),
-      );
-
-      const deadline = Date.now() + 120_000;
-      while (Date.now() < deadline) {
-        const r = kubectl([
-          'get',
-          'pods',
-          '-n',
-          NAMESPACE,
-          '-l',
-          `app=${CAP_SERVICE}`,
-          '-o',
-          'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
-        ]);
-        if (
-          r.ok &&
-          r.stdout.trim() &&
-          r.stdout
-            .trim()
-            .split(/\s+/)
-            .every((s) => s === 'True')
-        ) {
-          capabilityReady = true;
-          break;
+        if (build.status !== 0) {
+          console.warn(
+            `[hook-deny live] image build failed:\n${build.stderr?.toString()}`,
+          );
+          return;
         }
-        await new Promise((res) => setTimeout(res, 3000));
-      }
-      if (!capabilityReady) {
-        console.warn(
-          `[hook-deny live] capability pod for ${CAP_SERVICE} never became Ready`,
-        );
-        return;
-      }
 
-      // 2. Bridge the cluster Service to localhost, then teach undici's
-      //    fetch dispatcher (used by src/hooks/client.ts callHook()) to
-      //    resolve the Service's in-cluster DNS name to the tunnel.
-      portForwardProc = spawn(
-        'kubectl',
-        [
-          'port-forward',
-          '-n',
-          NAMESPACE,
-          `svc/${CAP_SERVICE}`,
-          `${HOOK_PORT}:${HOOK_PORT}`,
-        ],
-        { stdio: 'ignore' },
-      );
-      for (let i = 0; i < 15; i++) {
-        await new Promise((res) => setTimeout(res, 1000));
-        const nc = spawnSync('nc', ['-z', 'localhost', String(HOOK_PORT)], {
-          stdio: 'pipe',
-        });
-        if (nc.status === 0) {
-          portForwardReady = true;
-          break;
-        }
-      }
-      if (!portForwardReady) {
-        console.warn(
-          `[hook-deny live] port-forward to svc/${CAP_SERVICE} did not come up`,
-        );
-        return;
-      }
-
-      previousDispatcher = getGlobalDispatcher();
-      setGlobalDispatcher(
-        new Agent({
-          connect: {
-            lookup: (
-              hostname: string,
-              options: dns.LookupOptions,
-              callback: (
-                err: NodeJS.ErrnoException | null,
-                address: string | dns.LookupAddress[],
-                family?: number,
-              ) => void,
-            ) => {
-              if (hostname === CAP_SERVICE) {
-                callback(null, '127.0.0.1', 4);
-                return;
-              }
-              dns.lookup(hostname, options, callback);
-            },
+        clusterHandle = await setupTestCluster({
+          namespace: NAMESPACE,
+          httpChannel: {
+            localPort: HTTP_PORT,
+            users: `${HTTP_USER}:${HTTP_PASS}`,
           },
-        }),
-      );
+          redisLocalPort: REDIS_LOCAL_PORT,
+          extraSet: [
+            `secrets.openaiBaseUrl=http://kubeclaw-mock-llm.${NAMESPACE}.svc:11434/v1`,
+            // The in-cluster mock LLM isn't a kubeclaw-role pod, so the default
+            // channel egress NetworkPolicy would block channel→mock traffic —
+            // same reason e2e/cancel-command.test.ts disables it for this class
+            // of test. This also means the Task 1 channel→capability egress
+            // rule (asserted by the render suite above) isn't exercised here;
+            // that assertion covers it separately.
+            'networkPolicy.enabled=false',
+          ],
+          quiet: true,
+        });
 
-      // 3. Mirror the same spec into the host-side test DB so
-      //    DirectLLMRunner's dispatchPreToolHooks (which reads
-      //    getHookEntries() locally, not the orchestrator's in-cluster DB)
-      //    sees this hook too.
-      const { _initTestDatabase } = await import('../src/db.js');
-      const { setCapability } = await import('../src/capabilities/db.js');
-      await _initTestDatabase();
-      setCapability(
-        spec as unknown as import('../src/capabilities/types.js').HookCapabilitySpec,
-      );
-    }, 180_000);
+        const appliedMockLlm = spawnSync(
+          'kubectl',
+          [
+            'apply',
+            '-f',
+            join(MANIFESTS_DIR, 'mock-llm.yaml'),
+            '-n',
+            NAMESPACE,
+          ],
+          { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
+        );
+        if (appliedMockLlm.status !== 0) {
+          throw new Error(
+            `Failed to apply mock-llm.yaml:\n${appliedMockLlm.stderr}`,
+          );
+        }
+
+        const mockLlmReady = await waitUntil(
+          () =>
+            kubectl(
+              [
+                'get',
+                'pod',
+                '-l',
+                'app=kubeclaw-mock-llm',
+                '-o',
+                'jsonpath={.items[0].status.phase}',
+              ],
+              { allowFailure: true },
+            ).stdout.trim() === 'Running',
+          60_000,
+          2000,
+        );
+        if (!mockLlmReady) {
+          throw new Error(
+            'Mock LLM pod did not reach Running state within 60s',
+          );
+        }
+
+        // Wrapped in a restart loop (mirrors e2e/global-setup.ts's Redis
+        // port-forward): a bare `kubectl port-forward` can exit shortly after
+        // opening its local listener if the backend pod wasn't fully ready
+        // yet at connect time, leaving a dead-but-recently-open port by the
+        // time a later step (the install_capability Ready wait, up to 90s
+        // below) actually goes to use it.
+        mockLlmPortForward = spawn(
+          'bash',
+          [
+            '-c',
+            `while true; do kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-mock-llm ${MOCK_LLM_CTRL_PORT}:11434; sleep 1; done`,
+          ],
+          { stdio: 'ignore', detached: false },
+        );
+        await waitForPortOpen(MOCK_LLM_CTRL_PORT, 30_000);
+
+        // Install the hook capability via the real install_capability IPC path
+        // (see the file-header comment above for why Helm values won't do).
+        const pwd = kubectl([
+          'get',
+          'secret',
+          'kubeclaw-redis',
+          '-o',
+          'jsonpath={.data.admin-password}',
+        ]);
+        if (!pwd.ok || !pwd.stdout) {
+          throw new Error(`failed to read redis admin-password: ${pwd.stderr}`);
+        }
+        const password = Buffer.from(pwd.stdout, 'base64').toString('utf8');
+        const { default: Redis } = await import('ioredis');
+        redis = new Redis(
+          `redis://orchestrator:${password}@127.0.0.1:${REDIS_LOCAL_PORT}`,
+          { maxRetriesPerRequest: 20, connectTimeout: 15_000 },
+        );
+        await redis.ping();
+
+        const spec = {
+          kind: 'hook',
+          name: HOOK_NAME,
+          image: HOOK_IMAGE,
+          hookPoints: ['tool.pre'],
+          failurePolicy: 'fail',
+        };
+        await redis.xadd(
+          'kubeclaw:task-requests',
+          '*',
+          'type',
+          'install_capability',
+          'groupFolder',
+          'http',
+          'isMain',
+          'true',
+          'spec',
+          JSON.stringify(spec),
+        );
+
+        hookCapabilityReady = await waitUntil(
+          () => {
+            const r = kubectl(
+              [
+                'get',
+                'pods',
+                '-l',
+                `app=kubeclaw-cap-${HOOK_NAME}`,
+                '-o',
+                'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
+              ],
+              { allowFailure: true },
+            );
+            const statuses = r.stdout.trim();
+            return (
+              statuses !== '' &&
+              statuses.split(/\s+/).every((s) => s === 'True')
+            );
+          },
+          90_000,
+          3000,
+        );
+        if (!hookCapabilityReady) {
+          console.warn(
+            '[hook-deny live] tool-guard hook capability pod never became Ready',
+          );
+        }
+        // Give the orchestrator's post-install capabilities_update broadcast a
+        // moment to reach the channel pod (same pattern as
+        // minikube-live-capabilities.test.ts).
+        await new Promise((r) => setTimeout(r, 4000));
+      },
+      10 * 60 * 1000,
+    );
 
     afterAll(async () => {
-      if (previousDispatcher) setGlobalDispatcher(previousDispatcher);
-      if (portForwardProc) portForwardProc.kill();
-
-      try {
-        const { deleteCapability } = await import('../src/capabilities/db.js');
-        deleteCapability(CAP_NAME);
-      } catch {
-        /* best-effort */
-      }
-
-      const redis = getSharedRedis();
-      if (redis && capabilityReady) {
+      if (redis) {
         try {
           await redis.xadd(
             'kubeclaw:task-requests',
@@ -339,76 +409,90 @@ describe.skipIf(!K8S_AVAILABLE)(
             'isMain',
             'true',
             'name',
-            CAP_NAME,
+            HOOK_NAME,
           );
         } catch {
           /* best-effort */
         }
+        await redis.quit().catch(() => {});
       }
+      if (mockLlmPortForward) {
+        try {
+          mockLlmPortForward.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+      }
+      // Belt-and-suspenders (mirrors e2e/global-setup.ts): the retry-loop
+      // wrapper is `bash -c 'while true; do kubectl port-forward ...; done'`,
+      // so killing the bash process does not reliably kill its inner
+      // kubectl grandchild — pkill by port pattern catches it directly.
+      spawnSync('pkill', ['-f', `port-forward.*${MOCK_LLM_CTRL_PORT}`], {
+        stdio: 'pipe',
+      });
+      if (clusterHandle) await clusterHandle.teardown();
     });
 
     it('denies a live search_web tool call end to end and creates no tool job', async () => {
-      if (!capabilityReady || !portForwardReady) {
+      if (!clusterHandle || !hookCapabilityReady) {
         console.warn(
           '[hook-deny live] prerequisites not met — skipping assertion',
         );
         return;
       }
 
-      const { queueToolCallResponse } =
-        await import('./lib/mock-llm-server.js');
-      const { DirectLLMRunner } =
-        await import('../src/runtime/direct-llm-runner.js');
+      const logCheckpoint = new Date().toISOString();
 
-      queueToolCallResponse({
-        name: 'search_web',
-        arguments: { query: 'kubeclaw hook capability' },
+      await fetch(`${MOCK_LLM_CTRL_BASE}/control/clear`, { method: 'POST' });
+      await fetch(`${MOCK_LLM_CTRL_BASE}/control/queue-tool-call`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'search_web',
+          arguments: { query: 'kubeclaw hook capability' },
+        }),
       });
 
-      const jobsBefore = kubectl([
-        'get',
-        'jobs',
-        '-n',
-        NAMESPACE,
-        '-o',
-        'name',
-      ]).stdout;
+      expect(await postMessage('search the web please')).toBe(200);
 
-      const runner = new DirectLLMRunner();
-      const groupFolder = `hook-deny-live-${Date.now()}`;
-      const output = await runner.runAgent(
-        {
-          name: groupFolder,
-          folder: groupFolder,
-          trigger: '',
-          added_at: new Date().toISOString(),
+      const denyLogged = await waitUntil(
+        () => {
+          const logs = kubectl(
+            [
+              'logs',
+              'deployment/kubeclaw-channel-http',
+              `--since-time=${logCheckpoint}`,
+            ],
+            { allowFailure: true },
+          ).stdout;
+          return (
+            logs.includes('tool call denied by hook') &&
+            logs.includes('denied by e2e hook')
+          );
         },
-        {
-          prompt: 'Search the web for "kubeclaw hook capability".',
-          groupFolder,
-          chatJid: 'e2e@e2e',
-          isMain: false,
-          assistantName: 'Bot',
-        },
+        30_000,
+        2000,
       );
-
       expect(
-        output.result ?? '',
-        `expected the tool result to carry the hook's deny reason, got: ${JSON.stringify(output.result)}`,
-      ).toContain('denied by e2e hook');
+        denyLogged,
+        'channel pod logs should show a tool.pre deny with reason "denied by e2e hook"',
+      ).toBe(true);
 
-      const jobsAfter = kubectl([
-        'get',
-        'jobs',
-        '-n',
-        NAMESPACE,
-        '-o',
-        'name',
-      ]).stdout;
+      // No tool job: a tool.pre deny short-circuits before
+      // executeToolViaK8s() ever requests a sidecar tool pod for search_web.
+      const noToolPod = await waitUntil(
+        () =>
+          kubectl(
+            ['get', 'pods', '-l', 'app=kubeclaw-sidecar-tool', '--no-headers'],
+            { allowFailure: true },
+          ).stdout.trim() === '',
+        10_000,
+        2000,
+      );
       expect(
-        jobsAfter,
-        'a tool.pre deny must short-circuit before executeToolViaK8s — no new k8s Job should exist',
-      ).toBe(jobsBefore);
-    }, 120_000);
+        noToolPod,
+        'no kubeclaw-sidecar-tool pod should have been created for the denied search_web call',
+      ).toBe(true);
+    }, 60_000);
   },
 );
