@@ -158,7 +158,9 @@ describe('credential-injection sidecar mode (e2e)', () => {
   it('a tool-job-shape pod has NO API key env vars and HTTPS_PROXY is set', () => {
     // This synthetic pod mirrors the structure that job-runner.ts produces in
     // sidecar mode: serviceAccountName=kubeclaw-tool-job, HTTPS_PROXY set,
-    // NODE_EXTRA_CA_CERTS set, and NO API key environment variables.
+    // and NO API key environment variables. No private-CA env: Envoy never
+    // MITMs TLS, so the workload never gets NODE_EXTRA_CA_CERTS/SSL_CERT_FILE
+    // (see src/credential-injection/workload-env.ts).
     //
     // We intentionally omit the Envoy sidecar container from this pod —
     // the env contract test does not depend on Envoy being up. The unit tests
@@ -197,7 +199,6 @@ spec:
           sleep 3
       env:
         - { name: HTTPS_PROXY, value: "http://127.0.0.1:8443" }
-        - { name: NODE_EXTRA_CA_CERTS, value: "/etc/ssl/certs/kubeclaw-egress-ca.crt" }
 `;
     // Write the pod YAML to a temp file to avoid shell-escaping hazards.
     const tmp = mkdtempSync(path.join(tmpdir(), 'ke2e-pod-'));
@@ -695,7 +696,11 @@ function runSidecarProbe(opts: {
               mountPath: '/var/run/secrets/tokens',
               readOnly: true,
             },
-            { name: 'egress-ca', mountPath: '/etc/ssl/certs', readOnly: true },
+            // No egress-ca mount: this test's Envoy ConfigMap disables
+            // upstream TLS entirely (plain-HTTP mock-upstream), and Envoy
+            // never reads the private CA in production either (see
+            // src/credential-injection/sidecar-spec.ts) — nothing here needs
+            // it.
           ],
           resources: {
             requests: { cpu: '25m', memory: '32Mi' },
@@ -728,13 +733,6 @@ function runSidecarProbe(opts: {
                 },
               },
             ],
-          },
-        },
-        {
-          name: 'egress-ca',
-          secret: {
-            secretName: 'kubeclaw-egress-ca-tls',
-            items: [{ key: 'ca.crt', path: 'kubeclaw-egress-ca.crt' }],
           },
         },
       ],

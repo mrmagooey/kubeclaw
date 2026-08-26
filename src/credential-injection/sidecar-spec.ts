@@ -6,9 +6,10 @@
  * the sidecar at runtime (mount fails / token rejected / cert not trusted):
  *
  *   - `kubeclaw-envoy-sidecar`  → must match ConfigMap in templates/envoy-sidecar-config.yaml
- *   - `kubeclaw-egress-ca-tls`  → must match Secret produced by templates/internal-ca.yaml
  *   - `kubeclaw-credential-broker` → must match BROKER_AUDIENCE in templates/credential-broker.yaml
- *   - `ca.crt` → cert-manager always emits this key in the Secret
+ *
+ * (This file no longer references `kubeclaw-egress-ca-tls` — nothing here
+ * mounts the private CA; see workloadEnvForSidecar() in workload-env.ts for why.)
  */
 
 import type {
