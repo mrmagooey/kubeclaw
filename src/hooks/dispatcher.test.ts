@@ -128,6 +128,58 @@ describe('dispatchPreToolHooks', () => {
     expect(out).toMatchObject({ decision: 'deny' });
     expect(callHook).toHaveBeenCalledTimes(1);
   });
+
+  it('wires recordHookCall on both the deny path and the budget-starved path', async () => {
+    // Deny path: the denying hook is recorded with decision 'deny'.
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook).mockResolvedValueOnce({
+      decision: 'deny',
+      reason: 'nope',
+    });
+    const denyRecord = vi.fn();
+    await dispatchPreToolHooks({
+      ...base,
+      args: {},
+      metrics: { recordHookCall: denyRecord },
+    });
+    expect(denyRecord).toHaveBeenCalledTimes(1);
+    expect(denyRecord).toHaveBeenCalledWith({
+      hook: 'a',
+      point: 'tool.pre',
+      decision: 'deny',
+    });
+
+    // Budget-starved path: the hook that never gets called is still recorded, as 'error'.
+    vi.resetAllMocks();
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook).mockResolvedValueOnce({ decision: 'allow' });
+    let t = 0;
+    const now = () => (t += 5001);
+    const starvedRecord = vi.fn();
+    const out = await dispatchPreToolHooks({
+      ...base,
+      args: {},
+      now,
+      metrics: { recordHookCall: starvedRecord },
+    });
+    expect(out).toMatchObject({ decision: 'deny' });
+    expect(starvedRecord).toHaveBeenCalledWith({
+      hook: 'a',
+      point: 'tool.pre',
+      decision: 'allow',
+    });
+    expect(starvedRecord).toHaveBeenCalledWith({
+      hook: 'b',
+      point: 'tool.pre',
+      decision: 'error',
+    });
+  });
 });
 
 describe('dispatchPostToolHooks', () => {

@@ -91,7 +91,7 @@ export async function dispatchPreToolHooks(a: PreArgs): Promise<PreResult> {
       }
       const reason = `hook '${hook.name}' failed (${res.error}) and its failurePolicy is 'fail'`;
       logger.info(
-        { hook: hook.name, tool: a.toolName, group: a.group },
+        { hook: hook.name, tool: a.toolName, group: a.group, reason },
         'tool call denied by hook',
       );
       return { decision: 'deny', reason };
@@ -165,12 +165,13 @@ export async function dispatchPostToolHooks(a: PostArgs): Promise<string> {
         );
         continue;
       }
+      const reason = `hook '${hook.name}' failed (${res.error}) and its failurePolicy is 'fail'`;
       logger.info(
-        { hook: hook.name, tool: a.toolName, group: a.group },
+        { hook: hook.name, tool: a.toolName, group: a.group, reason },
         'tool result suppressed by failing hook',
       );
       // Fail-closed at tool.post means the raw result must not reach the LLM.
-      return `Tool result withheld: hook '${hook.name}' failed (${res.error}) and its failurePolicy is 'fail'.`;
+      return `Tool result withheld: ${reason}.`;
     }
 
     a.metrics?.recordHookCall({
