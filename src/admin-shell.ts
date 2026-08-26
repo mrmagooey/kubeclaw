@@ -1755,7 +1755,11 @@ async function handleInstallCapability(input: ToolInput): Promise<string> {
     return 'Error: spec is required (JSON object).';
   }
   await installCapability(spec);
-  return `Installed capability ${spec.name} (kind=${spec.kind}).`;
+  const notice =
+    spec.kind === 'hook'
+      ? ' Note: tool calls made inside a running agent job are not individually hooked. The execute_agent dispatch itself is hooked, so a hook can deny or mutate the whole job and inspect its task prompt.'
+      : '';
+  return `Installed capability ${spec.name} (kind=${spec.kind}).${notice}`;
 }
 
 async function handleRemoveCapability(input: ToolInput): Promise<string> {

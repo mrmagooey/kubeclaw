@@ -265,6 +265,19 @@ perGroupCapabilities: []
 #         limits:
 #           memory: "512Mi"
 #           cpu: "500m"
+#
+# A hook capability (kind: hook) is called by channel pods before/after each
+# eligible tool call to mutate or deny it. See docs/HOOKS.md.
+#
+#   capabilities:
+#     tool-guard:
+#       kind: hook
+#       image: example/tool-guard:1
+#       hookPoints: [tool.pre, tool.post]
+#       order: 0
+#       failurePolicy: fail      # 'ignore' for audit/logging hooks
+#       timeoutMs: 3000
+#       # tools: [search_web]    # omit = all tools that execute outside the channel pod
 capabilities:
   filesystem:
     kind: mcp

@@ -1,0 +1,275 @@
+# Hooks
+
+A hook is a `kind: 'hook'` capability — an admin-registered container that channel pods
+call over HTTP at specific points in the tool-call lifecycle, so it can **allow**, **deny**,
+or **mutate** the call. Hooks are registered exactly like any other capability (Helm
+`capabilities:` values or the admin shell); the orchestrator persists, reconciles,
+health-probes, and broadcasts the spec the same way it does for `mcp`/`rag`/`http`/`workflow`.
+The channel pod then talks to the hook container directly — the orchestrator does not
+relay hook traffic.
+
+Design background: `docs/superpowers/specs/2026-08-26-hook-capability-kind-design.md`.
+Code: `src/hooks/` (wire contract, HTTP client, dispatcher), `src/capabilities/types.ts`
+(`HookCapabilitySpec`), `src/capabilities/registry.ts` (`specToDiscoveryEntry`, where
+defaults are applied), `src/runtime/direct-llm-runner.ts` (the call site).
+
+## The two hook points
+
+| Point | Fires | Can do |
+| --- | --- | --- |
+| `tool.pre` | Before a tool call executes | `allow`, `deny`, `mutate` (rewrite `arguments`) |
+| `tool.post` | After a tool call executes | `allow`, `mutate` (rewrite `result`) |
+
+`deny` is only valid at `tool.pre`. By the time `tool.post` fires the tool has already run
+with real side effects, so a "deny" that only changes the string shown to the LLM would
+falsely imply the call was undone. A post-hook that wants to blank or redact a result uses
+`mutate` with a replacement string instead. Sending `deny` at `tool.post` is treated as a
+malformed response and resolved through the hook's `failurePolicy`.
+
+At `tool.post`, the `tool.arguments` in the request are the **executed** arguments — i.e.
+post-`tool.pre`-mutation, not whatever the LLM originally emitted.
+
+## Registering a hook
+
+### Via Helm values
+
+```yaml
+capabilities:
+  tool-guard:
+    kind: hook
+    image: example/tool-guard:1
+    hookPoints: [tool.pre, tool.post]
+    order: 0
+    failurePolicy: fail      # 'ignore' for audit/logging hooks
+    timeoutMs: 3000
+    # tools: [search_web]    # omit = all tools that execute outside the channel pod
+```
+
+See the commented example above the `capabilities:` block in `helm/kubeclaw/values.yaml`.
+
+### Via the admin shell
+
+```json
+{
+  "spec": {
+    "kind": "hook",
+    "name": "tool-guard",
+    "image": "example/tool-guard:1",
+    "hookPoints": ["tool.pre", "tool.post"],
+    "failurePolicy": "fail"
+  }
+}
+```
+
+Call `install_capability` with that spec. The result message for any `kind: 'hook'`
+install carries a fixed notice:
+
+> Note: tool calls made inside a running agent job are not individually hooked. The
+> execute_agent dispatch itself is hooked, so a hook can deny or mutate the whole job and
+> inspect its task prompt.
+
+See [Limitations](#limitations-v1) below for what that means.
+
+## Spec fields and defaults
+
+`HookCapabilitySpec` extends the common `CapabilityBase` (`name`, `image`, `channels`,
+`resources`, etc. — see `src/capabilities/types.ts`) with:
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `hookPoints` | `HookPoint[]` | — (required) | `'tool.pre' \| 'tool.post'`. Must name at least one to ever fire. |
+| `order` | `number` | `0` | Ascending dispatch order within a point; ties broken by capability name. |
+| `failurePolicy` | `'fail' \| 'ignore'` | `'fail'` | See [Failure policy](#failure-policy). |
+| `timeoutMs` | `number` | `3000` | Per-call timeout. Clamped to a hard cap of `10000` — a larger value is silently reduced, not rejected. |
+| `tools` | `string[]` | unset | Exact tool names. See [Scope rule](#scope-rule-which-tools-get-hooked). |
+| `port` | `number` | `8080` | Container port. |
+| `path` | `string` | `/hook` | POST path on the hook container. |
+
+Note the actual code (`specToDiscoveryEntry` in `src/capabilities/registry.ts`) **clamps**
+`timeoutMs` rather than rejecting an out-of-range value, and does not reject an empty
+`hookPoints` array or an empty `tools` array at registration time — either simply means
+the hook never matches any dispatch. There is no admin-shell schema validation beyond
+"is this JSON" for capability specs; get `hookPoints` and `tools` right, install-time
+success does not confirm they are meaningful.
+
+## Wire contract
+
+Request — `POST {endpoint}{path}`:
+
+```jsonc
+{
+  "version": 1,
+  "point": "tool.pre",           // or "tool.post"
+  "group": "<groupFolder>",
+  "channel": "<channel name>",
+  "tool": { "name": "search_web", "arguments": { "q": "..." } },
+  "result": "..."                // tool.post only
+}
+```
+
+Response — validated by `parseHookResponse` in `src/hooks/types.ts`:
+
+| Point | Valid responses |
+| --- | --- |
+| `tool.pre` | `{"decision":"allow"}` · `{"decision":"deny","reason":"..."}` · `{"decision":"mutate","arguments":{...}}` |
+| `tool.post` | `{"decision":"allow"}` · `{"decision":"mutate","result":"..."}` |
+
+Anything else — an unknown `decision`, `deny` at `tool.post`, `mutate` at `tool.pre`
+without an `arguments` object, `mutate` at `tool.post` without a string `result`, or a
+non-2xx / non-JSON HTTP response — is a **malformed response** and resolved through the
+hook's `failurePolicy` exactly like a timeout.
+
+## Scope rule: which tools get hooked
+
+Two filters apply, both must pass:
+
+1. **`channels[]`** (from `CapabilityBase`) — the same ACL every other capability kind
+   uses. Empty/unset means all channels.
+2. **`tools[]`** — when present, exact names only. When **omitted**, the default scope is
+   every tool name that executes *outside* the channel pod: everything not in the
+   union of static built-in tools and this runner's registered local tools, **plus
+   `execute_agent`** (re-included by name — it's a static branch, but its effect is
+   external execution). `approve_tool_credential` is **never hookable**, even if named
+   explicitly in `tools[]` — its arguments carry a one-time credential-approval token and
+   a leak to a third-party container is unrecoverable.
+
+In-process tools (`schedule_task`, `propose_skill`, `list_credentials`, `update_profile`,
+`read_user_profile`, `set_reminder`, `find_tools`, `deploy_mcp_server`, …) are excluded by
+default and only fire a hook if an admin names them explicitly in `tools[]` — several
+carry PII or credential metadata that shouldn't reach a third-party container by accident.
+
+This is implemented as a rule (`isHookableTool` in `src/hooks/types.ts`), not a maintained
+allowlist, so a future static/local tool is excluded by default automatically.
+
+## Failure policy
+
+Per-hook `failurePolicy`, default `'fail'`, mirroring Kubernetes'
+`ValidatingWebhookConfiguration` semantics. A timeout, an unreachable pod, a non-2xx
+response, or a malformed/invalid decision all count as a failure:
+
+- `'fail'` at `tool.pre` → the tool call is denied.
+- `'fail'` at `tool.post` → the result the LLM sees is replaced with an error string
+  (`Tool result withheld: ...`).
+- `'ignore'` → the hook is skipped for this call and the chain continues to the next hook.
+
+The default is fail-**closed** deliberately: a security or redaction hook that silently
+no-ops while its container is down would leak exactly what it was registered to prevent.
+Set `failurePolicy: ignore` explicitly for audit/logging-only hooks where availability
+should never block a tool call.
+
+**This is distinct from what happens if hooks cannot be enumerated at all** (a corrupt
+capability row, a DB error reading the local mirror). That failure mode is indistinguishable
+from "no hooks registered," so the dispatcher fails **open**: it logs at `error`, records a
+`kubeclaw_channel_hook_calls_total{hook="<enumeration>",decision="error"}` metric, and lets
+the tool call proceed as if zero hooks existed. Denying every tool call for every operator
+who never registered a hook, the moment the registry hiccups, would be worse than this
+narrow bypass. An individual *registered* hook that fails at call time still fails closed
+through its own `failurePolicy` as above — enumeration failure and per-hook failure are not
+the same thing.
+
+## Timeouts and the chain budget
+
+- Per-hook `timeoutMs`: default `3000`, hard cap `10000`.
+- Chain budget: **10000ms per hook point per tool call** — `tool.pre` and `tool.post` each
+  get their own independent budget (`HOOK_CHAIN_BUDGET_MS` in `src/hooks/types.ts`). Once
+  the budget for a point is spent partway through a chain, the remaining hooks at that
+  point are not called — they resolve immediately via their own `failurePolicy` (`fail`
+  denies/errors, `ignore` skips).
+
+## Ordering
+
+Hooks at a point are sorted ascending by `order` (default `0`), ties broken by capability
+name (`getHookEntries` in `src/capabilities/client.ts`). Mutations chain: each hook in the
+sequence sees the previous hook's output, not the original request. The first `deny` at
+`tool.pre` short-circuits the rest of the chain.
+
+## Observability
+
+- Metric: `kubeclaw_channel_hook_calls_total{hook, point, decision}` — a counter,
+  `decision` is one of `allow` / `deny` / `mutate` / `error`. The synthetic hook name
+  `<enumeration>` marks the fail-open path above rather than any real registered hook.
+- Every `deny` is logged at `info` with its reason — denials are security-relevant events
+  and must be visible without a debug flag.
+- Enumeration failures log at `error`.
+- A failing hook under `failurePolicy: ignore` logs at `warn`.
+
+## Adding a new hook point
+
+v1 ships `tool.pre` / `tool.post` only. To add one:
+
+1. Add the new point to the `HookPoint` union in `src/capabilities/types.ts`.
+2. Add a payload/response shape for it in `src/hooks/types.ts` (extend `HookRequest`/
+   `HookResponse` or branch `parseHookResponse` if the new point has different valid
+   decisions — e.g. a point with no `deny` concept, the way `tool.post` has none).
+3. Add exactly one call site where that action already happens (mirroring the
+   `dispatchPreToolHooks`/`dispatchPostToolHooks` call sites around the tool-call loop in
+   `src/runtime/direct-llm-runner.ts`).
+
+No dispatcher, client, or capability-pipeline changes are needed — `src/hooks/dispatcher.ts`
+and `src/hooks/client.ts` are already generic over `HookPoint`.
+
+## Limitations (v1)
+
+- **Tool calls made inside a running agent job are not individually hooked.** Agent jobs
+  (spawned via `execute_agent`) run their own tool dispatch loop in
+  `container/agent-runner/src/tool-server.ts`, a separate path the channel-pod hook
+  dispatcher never sees. The `execute_agent` dispatch itself *is* hooked (it's a static
+  tool re-included via the `execute_agent` exception in the scope rule above), so a hook
+  can still deny or mutate the whole agent job and inspect its task prompt — it just can't
+  see or intervene on the individual tool calls the job makes internally. Installing a
+  `kind: 'hook'` capability surfaces this as an explicit notice in the install result.
+- **Only `tool.pre` and `tool.post` ship.** Message- and LLM-level hook points are
+  deferred. The existing inbound-preprocessor chain (`src/runtime/preprocessors/`) is
+  hardcoded in `buildDefaultPreprocessors()` and is not admin-registerable today; a future
+  `message.pre` point would likely subsume it.
+- **Group-level hook scoping is deferred.** `channels[]` is the only isolation boundary; a
+  hook registered for a channel applies to every group on that channel.
+
+## Worked example: deny-list hook server
+
+A dependency-free Node hook server that denies `search_web` when the query matches a
+deny-list, and allows everything else. Runnable as-is with `node server.js`; response
+shapes match what `parseHookResponse` (`src/hooks/types.ts`) accepts.
+
+```js
+// server.js — example tool.pre hook: deny search_web for banned terms.
+const http = require('node:http');
+
+const DENY_LIST = ['banned-term-one', 'banned-term-two'];
+
+http
+  .createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      let payload;
+      try {
+        payload = JSON.parse(body);
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
+
+      res.setHeader('content-type', 'application/json');
+
+      if (payload.point !== 'tool.pre' || payload.tool.name !== 'search_web') {
+        res.end(JSON.stringify({ decision: 'allow' }));
+        return;
+      }
+
+      const q = String(payload.tool.arguments.q ?? '').toLowerCase();
+      const hit = DENY_LIST.find((term) => q.includes(term));
+      if (hit) {
+        res.end(
+          JSON.stringify({ decision: 'deny', reason: `query matches deny-list term "${hit}"` }),
+        );
+        return;
+      }
+
+      res.end(JSON.stringify({ decision: 'allow' }));
+    });
+  })
+  .listen(8080, () => console.log('tool-guard hook listening on :8080'));
+```
+
+Register it (Helm) with `hookPoints: [tool.pre]` and default `path: /hook`, `port: 8080`.
