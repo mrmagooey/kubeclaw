@@ -1,0 +1,166 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+vi.mock('../capabilities/client.js', () => ({ getHookEntries: vi.fn() }));
+vi.mock('./client.js', () => ({ callHook: vi.fn() }));
+
+import { getHookEntries } from '../capabilities/client.js';
+import { callHook } from './client.js';
+import { dispatchPreToolHooks, dispatchPostToolHooks } from './dispatcher.js';
+
+const internal = new Set(['schedule_task']);
+
+function entry(name: string, over: Record<string, unknown> = {}) {
+  return {
+    name,
+    kind: 'hook' as const,
+    endpoint: `http://${name}:8080`,
+    kindMetadata: {
+      hookPoints: ['tool.pre', 'tool.post'],
+      order: 0,
+      failurePolicy: 'fail' as const,
+      timeoutMs: 3000,
+      path: '/hook',
+      ...over,
+    },
+  };
+}
+
+beforeEach(() => vi.resetAllMocks());
+
+const base = {
+  channel: 'http',
+  group: 'g',
+  toolName: 'search_web',
+  internalToolNames: internal,
+};
+
+describe('dispatchPreToolHooks', () => {
+  it('allows when no hooks are registered', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([]);
+    await expect(
+      dispatchPreToolHooks({ ...base, args: { q: 1 } }),
+    ).resolves.toEqual({
+      decision: 'allow',
+      arguments: { q: 1 },
+    });
+    expect(callHook).not.toHaveBeenCalled();
+  });
+
+  it('chains mutations so each hook sees the previous output', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook)
+      .mockResolvedValueOnce({ decision: 'mutate', arguments: { q: 2 } })
+      .mockResolvedValueOnce({ decision: 'allow' });
+    const out = await dispatchPreToolHooks({ ...base, args: { q: 1 } });
+    expect(out).toEqual({ decision: 'allow', arguments: { q: 2 } });
+    expect(vi.mocked(callHook).mock.calls[1][1].tool.arguments).toEqual({
+      q: 2,
+    });
+  });
+
+  it('short-circuits on the first deny', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook).mockResolvedValueOnce({
+      decision: 'deny',
+      reason: 'nope',
+    });
+    await expect(dispatchPreToolHooks({ ...base, args: {} })).resolves.toEqual({
+      decision: 'deny',
+      reason: 'nope',
+    });
+    expect(callHook).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies when a fail-policy hook errors', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([entry('a')] as never);
+    vi.mocked(callHook).mockResolvedValue({ error: 'timeout' });
+    const out = await dispatchPreToolHooks({ ...base, args: {} });
+    expect(out).toMatchObject({ decision: 'deny' });
+    expect((out as { reason: string }).reason).toContain('a');
+  });
+
+  it('skips an ignore-policy hook that errors', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a', { failurePolicy: 'ignore' }),
+    ] as never);
+    vi.mocked(callHook).mockResolvedValue({ error: 'timeout' });
+    await expect(
+      dispatchPreToolHooks({ ...base, args: { q: 1 } }),
+    ).resolves.toEqual({
+      decision: 'allow',
+      arguments: { q: 1 },
+    });
+  });
+
+  it('skips hooks the scope rule excludes', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a', { tools: ['other_tool'] }),
+    ] as never);
+    await dispatchPreToolHooks({ ...base, args: {} });
+    expect(callHook).not.toHaveBeenCalled();
+  });
+
+  it('never calls a hook for approve_tool_credential', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([entry('a')] as never);
+    await dispatchPreToolHooks({
+      ...base,
+      toolName: 'approve_tool_credential',
+      args: {},
+    });
+    expect(callHook).not.toHaveBeenCalled();
+  });
+
+  it('resolves remaining hooks by policy once the chain budget is exhausted', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook).mockResolvedValueOnce({ decision: 'allow' });
+    let t = 0;
+    const now = () => (t += 5001);
+    const out = await dispatchPreToolHooks({ ...base, args: {}, now });
+    expect(out).toMatchObject({ decision: 'deny' });
+    expect(callHook).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('dispatchPostToolHooks', () => {
+  it('returns the result unchanged when no hooks match', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([]);
+    await expect(
+      dispatchPostToolHooks({ ...base, args: {}, result: 'raw' }),
+    ).resolves.toBe('raw');
+  });
+
+  it('chains result mutations', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook)
+      .mockResolvedValueOnce({ decision: 'mutate', result: 'redacted' })
+      .mockResolvedValueOnce({ decision: 'allow' });
+    await expect(
+      dispatchPostToolHooks({ ...base, args: {}, result: 'raw' }),
+    ).resolves.toBe('redacted');
+    expect(vi.mocked(callHook).mock.calls[1][1].result).toBe('redacted');
+  });
+
+  it('replaces the result with an error string when a fail-policy hook errors', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([entry('a')] as never);
+    vi.mocked(callHook).mockResolvedValue({ error: 'timeout' });
+    const out = await dispatchPostToolHooks({
+      ...base,
+      args: {},
+      result: 'raw',
+    });
+    expect(out).toContain('a');
+    expect(out).not.toContain('raw');
+  });
+});
