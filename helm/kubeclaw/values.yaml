@@ -162,6 +162,15 @@ networkPolicy:
 # The optional "type" field selects the channel factory (defaults to the key name).
 # This allows multiple instances of the same type (e.g. two HTTP channels).
 #
+# envVars renders in every credentialInjection mode (not just "off"), so it's
+# the right place for channel-specific secrets like HTTP_CHANNEL_USERS. Do NOT
+# declare LLM-provider credentials here (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY,
+# OPENAI_BASE_URL) under sidecar/istio mode: env vars with the same name are
+# last-wins in the kubelet, and envVars renders after kubeclaw.llmBrokerEnv —
+# so a provider key declared here would silently overwrite the broker's
+# placeholder or the http:// rewrite, landing a real plaintext key in the pod
+# under a mode whose entire point is to keep it out.
+#
 # Example:
 #   channels:
 #     telegram:              # type defaults to "telegram"

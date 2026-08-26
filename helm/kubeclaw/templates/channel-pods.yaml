@@ -136,7 +136,7 @@ spec:
                   name: {{ include "kubeclaw.secretName" $ }}
                   key: voyage-api-key
             {{- end }}
-            {{/* Operator-supplied channel config (e.g. HTTP_CHANNEL_USERS), sourced
+            {{- /* Operator-supplied channel config (e.g. HTTP_CHANNEL_USERS), sourced
                  from the operator's own kubeclaw-channel-<name> Secret. This is
                  unrelated to LLM-provider credentials — the broker/sidecar never
                  supplies a substitute for it — so it must render in every
