@@ -12,6 +12,7 @@ const DEFAULT_PORTS: Record<CapabilitySpec['kind'], number> = {
   http: 8080,
   transcription: 9000,
   workflow: 3000,
+  hook: 8080,
 };
 
 function probeUrl(spec: CapabilitySpec): string {

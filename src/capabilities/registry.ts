@@ -33,6 +33,7 @@ const HTTP_DEFAULT_PORT = 8080;
 const RAG_DEFAULT_PORT = 6333;
 const TRANSCRIPTION_DEFAULT_PORT = 9000;
 const WORKFLOW_DEFAULT_PORT = 3000;
+const HOOK_DEFAULT_PORT = 8080;
 
 function defaultPort(spec: CapabilitySpec): number {
   switch (spec.kind) {
@@ -46,6 +47,8 @@ function defaultPort(spec: CapabilitySpec): number {
       return spec.port ?? TRANSCRIPTION_DEFAULT_PORT;
     case 'workflow':
       return spec.port ?? WORKFLOW_DEFAULT_PORT;
+    case 'hook':
+      return spec.port ?? HOOK_DEFAULT_PORT;
   }
 }
 
@@ -103,6 +106,20 @@ export function specToDiscoveryEntry(
         kind: 'workflow',
         endpoint,
         kindMetadata: {},
+      };
+    case 'hook':
+      return {
+        name: spec.name,
+        kind: 'hook',
+        endpoint,
+        kindMetadata: {
+          hookPoints: spec.hookPoints,
+          order: spec.order ?? 0,
+          failurePolicy: spec.failurePolicy ?? 'fail',
+          timeoutMs: Math.min(spec.timeoutMs ?? 3000, 10_000),
+          path: spec.path ?? '/hook',
+          ...(spec.tools ? { tools: spec.tools } : {}),
+        },
       };
   }
 }

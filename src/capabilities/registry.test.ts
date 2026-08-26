@@ -393,4 +393,46 @@ describe('registry', () => {
       expect(groupEntry?.toolSchemas).toBeDefined();
     });
   });
+
+  describe('specToDiscoveryEntry — hook', () => {
+    it('defaults every kindMetadata field', () => {
+      const entry = specToDiscoveryEntry({
+        kind: 'hook',
+        name: 'guard',
+        image: 'example/guard:1',
+        hookPoints: ['tool.pre', 'tool.post'],
+      });
+      expect(entry).toEqual({
+        name: 'guard',
+        kind: 'hook',
+        endpoint: 'http://kubeclaw-cap-guard:8080',
+        kindMetadata: {
+          hookPoints: ['tool.pre', 'tool.post'],
+          order: 0,
+          failurePolicy: 'fail',
+          timeoutMs: 3000,
+          path: '/hook',
+        },
+      });
+    });
+
+    it('clamps timeoutMs to the 10s hard cap and passes tools through', () => {
+      const entry = specToDiscoveryEntry({
+        kind: 'hook',
+        name: 'guard',
+        image: 'example/guard:1',
+        hookPoints: ['tool.pre'],
+        timeoutMs: 60_000,
+        tools: ['search_web'],
+        failurePolicy: 'ignore',
+        order: 5,
+      });
+      expect(entry.kindMetadata).toMatchObject({
+        timeoutMs: 10_000,
+        tools: ['search_web'],
+        failurePolicy: 'ignore',
+        order: 5,
+      });
+    });
+  });
 });
