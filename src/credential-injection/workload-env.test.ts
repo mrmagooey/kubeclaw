@@ -77,3 +77,34 @@ describe('helm chart NO_PROXY parity', () => {
     expect(tsNoProxy).toBe(expectedNoProxy);
   });
 });
+
+describe('operator channel envVars survive credential-injection mode', () => {
+  // channels.<name>.envVars maps an env var name to a key in the operator's
+  // own kubeclaw-channel-<name> Secret (e.g. HTTP_CHANNEL_USERS) — it has
+  // nothing to do with the LLM-provider credentials the broker stamps, so it
+  // must render in every mode, not just "off".
+  const setArgs =
+    '--set channels.http.enabled=true ' +
+    '--set channels.http.envVars[0].name=HTTP_CHANNEL_USERS ' +
+    '--set channels.http.envVars[0].key=users';
+
+  // Match the actual env-var declaration, not the many unrelated mentions of
+  // HTTP_CHANNEL_USERS in embedded docs/source ConfigMaps also in the render.
+  const envDeclaration = '- name: HTTP_CHANNEL_USERS';
+
+  it('renders HTTP_CHANNEL_USERS under mode=sidecar (default)', () => {
+    const rendered = execSync(
+      `helm template helm/kubeclaw --set credentialInjection.mode=sidecar ${setArgs}`,
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    expect(rendered).toContain(envDeclaration);
+  });
+
+  it('still renders HTTP_CHANNEL_USERS under mode=off (existing behaviour)', () => {
+    const rendered = execSync(
+      `helm template helm/kubeclaw --set credentialInjection.mode=off ${setArgs}`,
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    expect(rendered).toContain(envDeclaration);
+  });
+});
