@@ -11,10 +11,13 @@ export interface SidecarEnvOpts {
 // terminates or MITMs the workload's TLS. Built-in LLM/catalog destinations are
 // rewritten to http:// base URLs (kubeclaw.llmBrokerEnv / baseUrlEnvs) so the
 // workload speaks plaintext to the sidecar and Envoy originates real TLS
-// upstream using the SYSTEM CA bundle. Any other direct HTTPS call the workload
-// makes is end-to-end TLS to the real destination, validated by the system
-// trust store — which SSL_CERT_FILE pointing at only the private CA would have
-// broken, since it replaces rather than augments the default trust store.
+// upstream using the SYSTEM CA bundle. Direct https:// calls the workload makes
+// on its own are NOT tunneled through the sidecar (envoy-sidecar-config.yaml has
+// no upgrade_configs/CONNECT support — its only route is prefix: "/"); a
+// proxy-honoring client would be rejected. Clients that ignore HTTPS_PROXY for
+// https:// (Node's fetch/undici) go direct and validate against their own
+// system trust store — which SSL_CERT_FILE pointing at only the private CA
+// would have broken, since it replaces rather than augments that store.
 export function workloadEnvForSidecar(
   opts: SidecarEnvOpts,
 ): Array<{ name: string; value: string }> {
