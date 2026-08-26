@@ -58,6 +58,8 @@ All notable changes to KubeClaw will be documented in this file.
 
 ### Fixes
 
+- **Helm: default `credentialInjection.mode: sidecar` now actually boots a usable channel pod.** The private egress-CA Secret was mounted at `/etc/ssl/certs` on the Envoy sidecar container, replacing the directory and deleting the `ca-certificates.crt` that `envoy-sidecar-config.yaml`'s `validation_context.trusted_ca` reads — Envoy failed to load its trusted CA and the sidecar couldn't start. The mount is removed (Envoy never MITMs TLS, so it was never needed). The workload's `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` env vars and the `egress-ca` volume are also removed — they pointed at a path that was never mounted on the workload container in the first place, so nothing could have depended on them working. Direct `https://` calls a workload makes on its own are not tunneled through the sidecar (no CONNECT support); see `docs/CREDENTIAL_INJECTION.md`.
+- **Helm: operator channel `envVars` (e.g. `HTTP_CHANNEL_USERS`) no longer silently dropped under `credentialInjection.mode: sidecar`/`istio`.** They were gated behind `mode == "off" || auditOnly`, so any channel declaring `envVars` in a non-default-off deploy lost that config with no error. The gate is removed; `envVars` now render in every mode. Operators must not declare LLM-provider credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, …) via `envVars` under credential injection — see the warning in `values.yaml`.
 - **`/cancel` now preempts a running tool job.** Previously the command was
   processed inside the per-group message loop, which blocks while an
   `execute_agent` tool job runs — so `/cancel` queued behind the running turn
