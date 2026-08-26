@@ -13,6 +13,8 @@ MINIKUBE_DRIVER ?= docker
 MINIKUBE_MEMORY ?= 8192
 MINIKUBE_CPUS ?= 2
 KUBERNETES_VERSION ?= v1.29.0
+# Istio 1.24 is EOL (2025-06); 1.30.x covers k8s 1.29. Matches setup/minikube.ts.
+ISTIO_VERSION ?= 1.30.2
 
 # Directories
 E2E_DIR := $(CURDIR)
@@ -74,9 +76,9 @@ setup-minikube: ## Setup minikube cluster
 		echo "$(GREEN)Istio already installed — skipping$(NC)"; \
 	else \
 		if ! command -v istioctl &>/dev/null; then \
-			echo "$(YELLOW)Downloading istioctl 1.24.3...$(NC)"; \
-			curl -L https://istio.io/downloadIstio | ISTIO_VERSION=1.24.3 sh -; \
-			export PATH="$$PWD/istio-1.24.3/bin:$$PATH"; \
+			echo "$(YELLOW)Downloading istioctl $(ISTIO_VERSION)...$(NC)"; \
+			curl -L https://istio.io/downloadIstio | ISTIO_VERSION=$(ISTIO_VERSION) sh -; \
+			export PATH="$$PWD/istio-$(ISTIO_VERSION)/bin:$$PATH"; \
 		fi; \
 		istioctl install \
 			--set profile=minimal \
