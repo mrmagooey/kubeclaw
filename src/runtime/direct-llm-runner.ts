@@ -64,6 +64,10 @@ import {
   requestFindTools,
   requestCredentialApproval,
 } from './find-tools-client.js';
+import {
+  dispatchPreToolHooks,
+  dispatchPostToolHooks,
+} from '../hooks/dispatcher.js';
 
 const DEFAULT_SYSTEM_PROMPT =
   'You are a helpful assistant. Be concise and direct in your responses. ' +
@@ -1312,6 +1316,25 @@ export class DirectLLMRunner implements MessageRunner {
           'DirectLLMRunner: executing tools',
         );
 
+        // Guard cardinality: bucket any name the LLM fabricated outside the
+        // registered tool set as 'unknown' so Prometheus label cardinality
+        // stays bounded.  effectiveTools includes static, custom, and MCP tools.
+        const knownToolNames = new Set([
+          ...STATIC_TOOL_NAMES,
+          ...effectiveTools
+            .filter((t) => t.type === 'function')
+            .map((t) => t.function.name),
+        ]);
+        const knownToolLabel = (name: string) =>
+          knownToolNames.has(name) ? name : 'unknown';
+
+        // Tools the hook scope rule treats as "internal" (never hookable):
+        // the static built-ins plus this runner's registered local tools.
+        const internalToolNames = new Set([
+          ...STATIC_TOOL_NAMES,
+          ...this.localTools.keys(),
+        ]);
+
         for (const call of toolCalls) {
           let args: Record<string, unknown> = {};
           try {
@@ -1322,6 +1345,42 @@ export class DirectLLMRunner implements MessageRunner {
           } catch {
             // ignore parse errors
           }
+
+          // Hook point: tool.pre. A deny skips execution entirely.
+          // dispatchPreToolHooks is documented never to throw, but the hook
+          // path pulls in the capability registry / DB layer; defend the
+          // tool loop against that dependency chain failing unexpectedly by
+          // falling back to "allow, unmutated" rather than aborting the call.
+          let pre: Awaited<ReturnType<typeof dispatchPreToolHooks>>;
+          try {
+            pre = await dispatchPreToolHooks({
+              channel: KUBECLAW_CHANNEL,
+              group: group.name,
+              toolName: call.function.name,
+              internalToolNames,
+              args,
+              metrics: this.channelMetrics ?? undefined,
+            });
+          } catch (err) {
+            logger.warn(
+              { err, tool: call.function.name },
+              'tool.pre hook dispatch threw; defaulting to allow',
+            );
+            pre = { decision: 'allow', arguments: args };
+          }
+          if (pre.decision === 'deny') {
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: `Tool call denied: ${pre.reason}`,
+            });
+            this.channelMetrics?.recordToolCall({
+              tool: knownToolLabel(call.function.name),
+              status: 'failure',
+            });
+            continue;
+          }
+          args = pre.arguments;
 
           let result: string;
           let toolSuccess = true;
@@ -1447,20 +1506,30 @@ export class DirectLLMRunner implements MessageRunner {
             result = `Tool error: ${err instanceof Error ? err.message : String(err)}`;
           }
 
-          // Guard cardinality: bucket any name the LLM fabricated outside the
-          // registered tool set as 'unknown' so Prometheus label cardinality
-          // stays bounded.  effectiveTools includes static, custom, and MCP tools.
-          const knownToolNames = new Set([
-            ...STATIC_TOOL_NAMES,
-            ...effectiveTools
-              .filter((t) => t.type === 'function')
-              .map((t) => t.function.name),
-          ]);
-          const toolLabel = knownToolNames.has(call.function.name)
-            ? call.function.name
-            : 'unknown';
+          // Hook point: tool.post. Runs on success and on "Tool error: …" alike
+          // — a redaction hook must see failures too. args here are the
+          // executed (post-tool.pre-mutation) arguments, not the LLM's originals.
+          // Same defensive fallback as tool.pre: never let a hook-dispatch
+          // failure suppress the real tool result.
+          try {
+            result = await dispatchPostToolHooks({
+              channel: KUBECLAW_CHANNEL,
+              group: group.name,
+              toolName: call.function.name,
+              internalToolNames,
+              args,
+              result,
+              metrics: this.channelMetrics ?? undefined,
+            });
+          } catch (err) {
+            logger.warn(
+              { err, tool: call.function.name },
+              'tool.post hook dispatch threw; leaving result unchanged',
+            );
+          }
+
           this.channelMetrics?.recordToolCall({
-            tool: toolLabel,
+            tool: knownToolLabel(call.function.name),
             status: toolSuccess ? 'success' : 'failure',
           });
 
