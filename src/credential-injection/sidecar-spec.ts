@@ -81,6 +81,9 @@ export function sidecarVolumeMounts(): V1VolumeMount[] {
       mountPath: '/var/run/secrets/tokens',
       readOnly: true,
     },
-    { name: 'egress-ca', mountPath: '/etc/ssl/certs', readOnly: true },
+    // The egress CA is deliberately NOT mounted here. Mounting a Secret volume at
+    // /etc/ssl/certs replaces the directory, deleting ca-certificates.crt — which is
+    // exactly the file envoy-sidecar-config.yaml's validation_context.trusted_ca reads.
+    // Envoy never references the private CA. The workload container mounts it instead.
   ];
 }

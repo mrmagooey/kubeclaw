@@ -76,7 +76,10 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
   volumeMounts:
     - { name: envoy-config, mountPath: /etc/envoy, readOnly: true }
     - { name: broker-token, mountPath: /var/run/secrets/tokens, readOnly: true }
-    - { name: egress-ca, mountPath: /etc/ssl/certs, readOnly: true }
+    # The egress CA is deliberately NOT mounted here. Mounting a Secret volume at
+    # /etc/ssl/certs replaces the directory, deleting ca-certificates.crt — which is
+    # exactly the file envoy-sidecar-config.yaml's validation_context.trusted_ca reads.
+    # Envoy never references the private CA. The workload container mounts it instead.
   resources: {{ toYaml .Values.credentialInjection.sidecar.resources | nindent 4 }}
   securityContext:
     runAsNonRoot: true
