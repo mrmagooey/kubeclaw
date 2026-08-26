@@ -85,12 +85,13 @@ See [Limitations](#limitations-v1) below for what that means.
 | `port` | `number` | `8080` | Container port. |
 | `path` | `string` | `/hook` | POST path on the hook container. |
 
-Note the actual code (`specToDiscoveryEntry` in `src/capabilities/registry.ts`) **clamps**
-`timeoutMs` rather than rejecting an out-of-range value, and does not reject an empty
-`hookPoints` array or an empty `tools` array at registration time — either simply means
-the hook never matches any dispatch. There is no admin-shell schema validation beyond
-"is this JSON" for capability specs; get `hookPoints` and `tools` right, install-time
-success does not confirm they are meaningful.
+`installCapability` (`src/capabilities/registry.ts`) validates hook specs before
+persisting: `hookPoints` must be present, an array, non-empty, and contain only known
+points; `tools`, if present, must be non-empty (omit it instead to mean "default scope").
+A spec that fails either check is rejected with an error naming the capability and the
+problem, and nothing is persisted, deployed, or broadcast. `timeoutMs` is the one field
+this guard does not police — `specToDiscoveryEntry` **clamps** an out-of-range value to
+the `10000` cap rather than rejecting it, per the design's chosen behaviour.
 
 ## Wire contract
 

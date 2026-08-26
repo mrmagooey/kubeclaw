@@ -13,6 +13,7 @@ import type {
   CapabilityKind,
   CapabilityDiscoveryEntry,
 } from './types.js';
+import { HOOK_POINTS } from './types.js';
 import { normalizeRagSpec } from './rag-config.js';
 import { normalizeTranscriptionSpec } from './transcription-config.js';
 import { deploymentName } from './builders/common.js';
@@ -226,7 +227,42 @@ function assertNoConflictingTranscription(spec: CapabilitySpec): void {
   }
 }
 
+/**
+ * A hook that subscribes to nothing, or to a mistyped point, deploys a pod
+ * that passes health probes yet is silently skipped by every dispatch site
+ * (see src/channel-runner.ts). Catch that at registration instead of leaving
+ * the operator to notice a container that never fires. `timeoutMs` is
+ * deliberately not validated here — out-of-range values are clamped by
+ * `specToDiscoveryEntry`, per spec.
+ */
+function assertValidHook(spec: CapabilitySpec): void {
+  if (spec.kind !== 'hook') return;
+  if (!Array.isArray(spec.hookPoints) || spec.hookPoints.length === 0) {
+    throw new Error(
+      `Hook '${spec.name}' is invalid: 'hookPoints' must be a non-empty array of ` +
+        `known points (${HOOK_POINTS.join(', ')}).`,
+    );
+  }
+  const unknown = spec.hookPoints.filter(
+    (p) => !(HOOK_POINTS as readonly string[]).includes(p),
+  );
+  if (unknown.length > 0) {
+    throw new Error(
+      `Hook '${spec.name}' is invalid: unknown hookPoints ${unknown
+        .map((p) => `'${p}'`)
+        .join(', ')}. Known points: ${HOOK_POINTS.join(', ')}.`,
+    );
+  }
+  if (spec.tools && spec.tools.length === 0) {
+    throw new Error(
+      `Hook '${spec.name}' is invalid: 'tools' is an empty array, which hooks nothing. ` +
+        'Omit `tools` to use the default scope rule, or list at least one tool name.',
+    );
+  }
+}
+
 export async function installCapability(spec: CapabilitySpec): Promise<void> {
+  assertValidHook(spec);
   assertNoConflictingRag(spec);
   assertNoConflictingTranscription(spec);
   setCapability(spec);
