@@ -181,6 +181,11 @@ export async function handleCapabilitiesUpdate(
         allowedTools?: string[];
         backend?: string;
         provider?: import('./capabilities/types.js').RagProviderConfig;
+        hookPoints?: import('./capabilities/types.js').HookPoint[];
+        order?: number;
+        failurePolicy?: 'fail' | 'ignore';
+        timeoutMs?: number;
+        tools?: string[];
       };
     }>;
 
@@ -250,10 +255,19 @@ interface DiscoveryEntryLite {
     allowedTools?: string[];
     backend?: string;
     provider?: import('./capabilities/types.js').RagProviderConfig;
+    hookPoints?: import('./capabilities/types.js').HookPoint[];
+    order?: number;
+    failurePolicy?: 'fail' | 'ignore';
+    timeoutMs?: number;
+    tools?: string[];
   };
 }
 
-function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
+/**
+ * Mirror the orchestrator's authoritative capability list into this
+ * channel pod's local SQLite. Exported for testing.
+ */
+export function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
   const incoming = new Map<string, DiscoveryEntryLite>();
   for (const e of entries) incoming.set(e.name, e);
 
@@ -333,6 +347,24 @@ function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
           ...common,
           kind: 'transcription',
           provider,
+        };
+        break;
+      }
+      case 'hook': {
+        const hookPoints = entry.kindMetadata.hookPoints;
+        // Skip a malformed entry rather than write a row that dispatches nothing.
+        if (!Array.isArray(hookPoints) || hookPoints.length === 0) continue;
+        spec = {
+          ...common,
+          kind: 'hook',
+          hookPoints,
+          order: entry.kindMetadata.order ?? 0,
+          failurePolicy: entry.kindMetadata.failurePolicy ?? 'fail',
+          timeoutMs: entry.kindMetadata.timeoutMs ?? 3000,
+          path: entry.kindMetadata.path ?? '/hook',
+          ...(entry.kindMetadata.tools
+            ? { tools: entry.kindMetadata.tools }
+            : {}),
         };
         break;
       }

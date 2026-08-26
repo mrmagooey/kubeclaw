@@ -5,6 +5,7 @@ import {
   getMcpEntriesAsync,
   getTranscriptionEntry,
   getWorkflowEntry,
+  getHookEntries,
 } from './client.js';
 import { cacheSchemas } from '../per-group-capabilities/schema-cache.js';
 
@@ -142,5 +143,46 @@ describe('getMcpEntriesAsync', () => {
     const dis = await getMcpEntriesAsync('discord', undefined);
     expect(tel).toEqual([]);
     expect(dis).toHaveLength(1);
+  });
+});
+
+describe('getHookEntries', () => {
+  it('returns only hooks subscribed to the point, ordered by order then name', () => {
+    setCapability({
+      kind: 'hook',
+      name: 'zeta',
+      image: 'i:1',
+      hookPoints: ['tool.pre'],
+      order: 1,
+    });
+    setCapability({
+      kind: 'hook',
+      name: 'alpha',
+      image: 'i:1',
+      hookPoints: ['tool.pre'],
+      order: 1,
+    });
+    setCapability({
+      kind: 'hook',
+      name: 'first',
+      image: 'i:1',
+      hookPoints: ['tool.pre'],
+      order: 0,
+    });
+    setCapability({
+      kind: 'hook',
+      name: 'post-only',
+      image: 'i:1',
+      hookPoints: ['tool.post'],
+    });
+
+    expect(getHookEntries('http', 'tool.pre').map((e) => e.name)).toEqual([
+      'first',
+      'alpha',
+      'zeta',
+    ]);
+    expect(getHookEntries('http', 'tool.post').map((e) => e.name)).toEqual([
+      'post-only',
+    ]);
   });
 });
