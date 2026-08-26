@@ -201,12 +201,21 @@ v1 ships `tool.pre` / `tool.post` only. To add one:
 2. Add a payload/response shape for it in `src/hooks/types.ts` (extend `HookRequest`/
    `HookResponse` or branch `parseHookResponse` if the new point has different valid
    decisions — e.g. a point with no `deny` concept, the way `tool.post` has none).
-3. Add exactly one call site where that action already happens (mirroring the
-   `dispatchPreToolHooks`/`dispatchPostToolHooks` call sites around the tool-call loop in
-   `src/runtime/direct-llm-runner.ts`).
+3. Add a new exported dispatch function in `src/hooks/dispatcher.ts`, analogous to
+   `dispatchPreToolHooks`/`dispatchPostToolHooks`. Those two are **not** generic over
+   `HookPoint` — each hardcodes its point as a literal (`applicable(a, 'tool.pre')`,
+   `point: 'tool.pre'` in the request) and is typed to tool-call-shaped `PreArgs`/`PostArgs`.
+   The point-agnostic part — scope filtering, ordering, the chain budget, failure-policy
+   resolution — already lives in the private `applicable()` helper in that file, which the
+   new function reuses; only the request-shape and decision-handling wrapper around it is new.
+4. Add exactly one call site where that action already happens, calling the new dispatch
+   function (mirroring the `dispatchPreToolHooks`/`dispatchPostToolHooks` call sites around
+   the tool-call loop in `src/runtime/direct-llm-runner.ts`).
 
-No dispatcher, client, or capability-pipeline changes are needed — `src/hooks/dispatcher.ts`
-and `src/hooks/client.ts` are already generic over `HookPoint`.
+`src/hooks/client.ts` needs no change — `callHook` is already generic over `HookPoint` (it
+just POSTs a `HookRequest` and validates the response via `parseHookResponse(req.point, ...)`).
+No capability-pipeline changes are needed either — `specToDiscoveryEntry` and
+`getHookEntries` already carry `hookPoints: HookPoint[]` and filter generically.
 
 ## Limitations (v1)
 
