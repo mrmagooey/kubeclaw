@@ -204,14 +204,14 @@ export interface WorkflowCapabilitySpec extends CapabilityBase {
   kind: 'workflow';
 }
 
-/** Named points at which admin-registered hook containers are invoked. */
-export type HookPoint = 'tool.pre' | 'tool.post';
-
 /**
- * Runtime mirror of `HookPoint`. Kept next to the type so the two cannot
- * drift; update both together when adding a point.
+ * Named points at which admin-registered hook containers are invoked. This
+ * array is the single source of truth — `HookPoint` is derived from it, so
+ * adding a point here is the only edit needed; the type cannot drift out of
+ * sync because it has no independent literal list to fall out of date.
  */
-export const HOOK_POINTS: readonly HookPoint[] = ['tool.pre', 'tool.post'];
+export const HOOK_POINTS = ['tool.pre', 'tool.post'] as const;
+export type HookPoint = (typeof HOOK_POINTS)[number];
 
 export interface HookCapabilitySpec extends CapabilityBase {
   kind: 'hook';

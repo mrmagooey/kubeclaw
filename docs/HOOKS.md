@@ -211,7 +211,8 @@ sequence sees the previous hook's output, not the original request. The first `d
 
 v1 ships `tool.pre` / `tool.post` only. To add one:
 
-1. Add the new point to the `HookPoint` union in `src/capabilities/types.ts`.
+1. Add the new point to the `HOOK_POINTS` array in `src/capabilities/types.ts` — `HookPoint`
+   is derived from it, so this is the only place to edit.
 2. Add a payload/response shape for it in `src/hooks/types.ts` (extend `HookRequest`/
    `HookResponse` or branch `parseHookResponse` if the new point has different valid
    decisions — e.g. a point with no `deny` concept, the way `tool.post` has none).
@@ -305,4 +306,7 @@ http
   .listen(8080, () => console.log('tool-guard hook listening on :8080'));
 ```
 
-Register it (Helm) with `hookPoints: [tool.pre]` and default `path: /hook`, `port: 8080`.
+Deploy it with `hookPoints: [tool.pre]` and default `path: /hook`, `port: 8080` — either as
+a Helm `capabilities:` entry (renders the pod only) or with an image already reachable, then
+register it with `install_capability` via the admin shell as shown above. Only the admin
+shell makes the hook actually fire.
