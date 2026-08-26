@@ -33,6 +33,13 @@ export type PreArgs = CommonArgs & { args: Record<string, unknown> };
 export type PostArgs = CommonArgs & {
   args: Record<string, unknown>;
   result: string;
+  /**
+   * Same cap the tool-job pod applies before it returns a result. Applied
+   * here too because a tool.post `mutate` can otherwise reintroduce an
+   * unbounded string after the pod-side truncation already happened.
+   * Undefined means no cap was configured — skip clamping, don't invent one.
+   */
+  maxToolOutputBytes?: number;
 };
 
 export type PreResult =
@@ -205,8 +212,12 @@ export async function dispatchPostToolHooks(a: PostArgs): Promise<string> {
       point: 'tool.post',
       decision: res.decision,
     });
-    if (res.decision === 'mutate' && typeof res.result === 'string')
-      result = res.result;
+    if (res.decision === 'mutate' && typeof res.result === 'string') {
+      result =
+        a.maxToolOutputBytes !== undefined
+          ? res.result.slice(0, a.maxToolOutputBytes)
+          : res.result;
+    }
   }
 
   return result;

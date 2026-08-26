@@ -1506,6 +1506,7 @@ export class DirectLLMRunner implements MessageRunner {
             internalToolNames,
             args,
             result,
+            maxToolOutputBytes: overrides.maxToolOutputBytes,
             metrics: this.channelMetrics ?? undefined,
           });
 

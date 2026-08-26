@@ -215,6 +215,35 @@ describe('dispatchPostToolHooks', () => {
     expect(out).toContain('a');
     expect(out).not.toContain('raw');
   });
+
+  it('clamps a mutated result to maxToolOutputBytes', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([entry('a')] as never);
+    vi.mocked(callHook).mockResolvedValue({
+      decision: 'mutate',
+      result: 'x'.repeat(100),
+    });
+    const out = await dispatchPostToolHooks({
+      ...base,
+      args: {},
+      result: 'raw',
+      maxToolOutputBytes: 10,
+    });
+    expect(out).toBe('x'.repeat(10));
+  });
+
+  it('does not clamp when maxToolOutputBytes is undefined', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([entry('a')] as never);
+    vi.mocked(callHook).mockResolvedValue({
+      decision: 'mutate',
+      result: 'x'.repeat(100),
+    });
+    const out = await dispatchPostToolHooks({
+      ...base,
+      args: {},
+      result: 'raw',
+    });
+    expect(out).toBe('x'.repeat(100));
+  });
 });
 
 describe('hook enumeration failure (fail open)', () => {

@@ -353,4 +353,47 @@ describe('syncCapabilitiesToLocalDb — hook sync', () => {
       getAllCapabilities().filter((c) => c.name === 'malformed-hook'),
     ).toHaveLength(0);
   });
+
+  it('derives endpointScheme from the entry endpoint so an https hook is not called in plaintext', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'secure-guard',
+        kind: 'hook',
+        endpoint: 'https://kubeclaw-cap-secure-guard:8443',
+        kindMetadata: { hookPoints: ['tool.pre'] },
+      },
+    ]);
+    const stored = getAllCapabilities().find((c) => c.name === 'secure-guard');
+    expect(stored).toMatchObject({ endpointScheme: 'https' });
+  });
+
+  it('deletes the stale row when an update for an existing hook becomes malformed', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'flaky-hook',
+        kind: 'hook',
+        endpoint: 'http://x:8080',
+        kindMetadata: { hookPoints: ['tool.pre'] },
+      },
+    ]);
+    expect(
+      getAllCapabilities().filter((c) => c.name === 'flaky-hook'),
+    ).toHaveLength(1);
+
+    // Same name reappears in the incoming set (so the delete-stale pass at the
+    // top of syncCapabilitiesToLocalDb spares it), but this time the
+    // kindMetadata is malformed. The old row must not be left firing with
+    // stale config.
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'flaky-hook',
+        kind: 'hook',
+        endpoint: 'http://x:8080',
+        kindMetadata: {},
+      },
+    ]);
+    expect(
+      getAllCapabilities().filter((c) => c.name === 'flaky-hook'),
+    ).toHaveLength(0);
+  });
 });

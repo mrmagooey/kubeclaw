@@ -809,7 +809,7 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
     function: {
       name: 'install_capability',
       description:
-        'Install or update a long-lived capability pod. Spec is a JSON object with kind ("mcp" | "rag" | "http"), name, image, and kind-specific fields.',
+        'Install or update a long-lived capability pod. Spec is a JSON object with kind ("mcp" | "rag" | "http" | "transcription" | "workflow" | "hook"), name, image, and kind-specific fields.',
       parameters: {
         type: 'object',
         required: ['spec'],
