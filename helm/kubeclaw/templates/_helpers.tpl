@@ -76,10 +76,12 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
   volumeMounts:
     - { name: envoy-config, mountPath: /etc/envoy, readOnly: true }
     - { name: broker-token, mountPath: /var/run/secrets/tokens, readOnly: true }
-    # The egress CA is deliberately NOT mounted here. Mounting a Secret volume at
-    # /etc/ssl/certs replaces the directory, deleting ca-certificates.crt — which is
-    # exactly the file envoy-sidecar-config.yaml's validation_context.trusted_ca reads.
-    # Envoy never references the private CA. The workload container mounts it instead.
+    # The egress CA is deliberately NOT mounted here (nor anywhere else). Mounting
+    # a Secret volume at /etc/ssl/certs replaces the directory, deleting
+    # ca-certificates.crt — which is exactly the file envoy-sidecar-config.yaml's
+    # validation_context.trusted_ca reads. Envoy never references the private CA
+    # (no tls_certificate on the downstream listener), and the workload doesn't
+    # need it either — see src/credential-injection/workload-env.ts.
   resources: {{ toYaml .Values.credentialInjection.sidecar.resources | nindent 4 }}
   securityContext:
     runAsNonRoot: true
@@ -100,10 +102,13 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
           audience: kubeclaw-credential-broker
           expirationSeconds: 600
           path: broker-token
-- name: egress-ca
-  secret:
-    secretName: kubeclaw-egress-ca-tls
-    items: [{ key: ca.crt, path: kubeclaw-egress-ca.crt }]
+{{/*
+  No egress-ca volume: neither Envoy (no tls_certificate/private_key on the
+  downstream listener in envoy-sidecar-config.yaml — it never MITMs TLS) nor
+  the workload (built-in/catalog destinations are rewritten to http:// base
+  URLs; see kubeclaw.llmBrokerEnv and workload-env.ts) ever reads the private
+  CA.
+*/}}
 {{- end -}}
 
 {{- define "kubeclaw.credentialSidecarEnv" -}}
@@ -111,8 +116,6 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
 - { name: HTTP_PROXY,         value: "http://127.0.0.1:{{ .Values.credentialInjection.sidecar.listenPort }}" }
 {{/* keep in sync with src/credential-injection/workload-env.ts workloadEnvForSidecar */}}
 - { name: NO_PROXY,           value: "localhost,127.0.0.1,kubeclaw-redis,kubeclaw-credential-broker,ollama,.svc,.svc.cluster.local,.cluster.local" }
-- { name: NODE_EXTRA_CA_CERTS, value: "/etc/ssl/certs/kubeclaw-egress-ca.crt" }
-- { name: SSL_CERT_FILE,       value: "/etc/ssl/certs/kubeclaw-egress-ca.crt" }
 {{- end -}}
 
 {{/*

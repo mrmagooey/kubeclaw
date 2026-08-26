@@ -46,10 +46,10 @@ describe('sidecarVolumes', () => {
 });
 
 describe('volume / mount parity', () => {
-  it('every volume has a matching sidecar mount, except egress-ca which is pod-level only (mounted into the workload container, not the sidecar)', () => {
+  it('every declared sidecar volume has a matching mount (no egress-ca — nothing reads the private CA)', () => {
     const volumeNames = new Set(sidecarVolumes().map((v) => v.name));
     const mountNames = new Set(sidecarVolumeMounts().map((m) => m.name));
-    volumeNames.delete('egress-ca');
+    expect(volumeNames).not.toContain('egress-ca');
     expect(volumeNames).toEqual(mountNames);
   });
 });
