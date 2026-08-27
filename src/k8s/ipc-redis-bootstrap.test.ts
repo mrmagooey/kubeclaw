@@ -171,6 +171,11 @@ describe('processCommitChannelConfig', () => {
       'kubeclaw:bootstrap:job-abc-123',
       expect.stringContaining('ready'),
     );
+    const envelope = JSON.parse(
+      (deps.publishSse as ReturnType<typeof vi.fn>).mock.calls[0][1],
+    );
+    expect(envelope.type).toBe('result');
+    expect(envelope.text).toContain('ready');
   });
 
   it('releases the bootstrap instance name after success', async () => {
@@ -481,6 +486,33 @@ describe('processCommitChannelConfig — manifest hash mismatch (Story 176)', ()
       .calls[0][1];
     expect(sseText).toContain('telegram');
     expect(sseText).toContain('No channel was created');
+  });
+
+  // Story 176 follow-up: MANIFEST_DIVERGENCE previously reached only the
+  // bootstrap pod's reply channel — the SSE arg was a raw string that the
+  // kubeclaw:bootstrap:* subscriber's JSON.parse rejects, so nothing ever
+  // reached the admin. Assert the publishSse payload is now the JSON
+  // envelope the subscriber understands.
+  it('SSE rejection message on mismatch is a { type: "result" } JSON envelope', async () => {
+    const deps = makeDeps({
+      getManifestHash: vi.fn().mockResolvedValue(APPROVED_HASH),
+      readPvcFiles: vi.fn().mockResolvedValue({
+        packageJson: DEVIATED_PKG_JSON,
+        packageLockJson: DEVIATED_LOCK_JSON,
+      }),
+    });
+    await processCommitChannelConfig(
+      validPayload,
+      deps,
+      'kubeclaw-test',
+      'kubeclaw-agent:latest',
+    );
+    const sseArg = (deps.publishSse as ReturnType<typeof vi.fn>).mock
+      .calls[0][1];
+    const envelope = JSON.parse(sseArg);
+    expect(envelope.type).toBe('result');
+    expect(envelope.text).toContain('Bootstrap rejected');
+    expect(typeof envelope.ts).toBe('string');
   });
 
   it('releases the instance name from activeBootstraps on mismatch', async () => {

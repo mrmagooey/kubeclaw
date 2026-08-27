@@ -284,6 +284,17 @@ export function startBootstrapTaskWatcher(): void {
               'bootstrap timeout received; forwarding to admin SSE',
             );
             _bootstrapSsePublisher?.('bootstrap', data.text.slice(0, 500));
+          } else if (data.type === 'result' && typeof data.text === 'string') {
+            // Story 176 follow-up: terminal commit_channel_config outcomes
+            // (success, MANIFEST_DIVERGENCE rejection, and any other
+            // processing failure) published by processCommitChannelConfig
+            // in ipc-redis-bootstrap.ts. A single generic type covers all of
+            // them rather than special-casing each outcome individually.
+            logger.info(
+              { bootstrapJobId },
+              'bootstrap commit result received; forwarding to admin SSE',
+            );
+            _bootstrapSsePublisher?.('bootstrap', data.text.slice(0, 500));
           }
         } catch (err) {
           logger.warn(

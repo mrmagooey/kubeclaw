@@ -2478,6 +2478,42 @@ describe('startBootstrapTaskWatcher — bootstrap topic messages → SSE forward
 
     expect(capturedSseEvents).toHaveLength(0);
   });
+
+  // Story 176 follow-up: processCommitChannelConfig (ipc-redis-bootstrap.ts)
+  // publishes terminal commit outcomes — success, MANIFEST_DIVERGENCE
+  // rejection, and generic failure — as { type: "result" } envelopes. Before
+  // this type was recognised here, none of those outcomes ever reached the
+  // admin SSE stream (a security-relevant gap for MANIFEST_DIVERGENCE).
+  it('forwards a { type: "result" } message to the SSE publisher', () => {
+    startBootstrapTaskWatcher();
+    subscriberOnRef.pmessageHandler!(
+      'kubeclaw:bootstrap:*',
+      'kubeclaw:bootstrap:job-divergence-4',
+      JSON.stringify({
+        type: 'result',
+        text: "Bootstrap rejected: runtime PVC packages don't match the `telegram` manifest. No channel was created.",
+        ts: '2026-08-27T00:00:00.000Z',
+      }),
+    );
+
+    expect(capturedSseEvents).toHaveLength(1);
+    expect(capturedSseEvents[0].type).toBe('bootstrap');
+    expect(capturedSseEvents[0].text).toContain('Bootstrap rejected');
+    expect(capturedSseEvents[0].text).toContain('No channel was created');
+  });
+
+  it('truncates a { type: "result" } message text to 500 chars before forwarding', () => {
+    startBootstrapTaskWatcher();
+    const longText = 'x'.repeat(600);
+    subscriberOnRef.pmessageHandler!(
+      'kubeclaw:bootstrap:*',
+      'kubeclaw:bootstrap:job-long-5',
+      JSON.stringify({ type: 'result', text: longText }),
+    );
+
+    expect(capturedSseEvents).toHaveLength(1);
+    expect(capturedSseEvents[0].text).toHaveLength(500);
+  });
 });
 
 // ─── A1: job.cancel error path (stopJob throws) ──────────────────────────────

@@ -22,6 +22,24 @@ import type { SidecarSpec } from '../skills/orchestrator/channel-manifest-regist
 import { logger } from '../logger.js';
 import { computeManifestHash, nextRuntimePvcName } from './bootstrap-runner.js';
 
+/**
+ * Wrap a human-readable admin notice in the `{type, text, ts}` envelope the
+ * `kubeclaw:bootstrap:*` subscriber (ipc-redis.ts) understands — the same
+ * shape already used for `step`/`question`/`timeout` messages. Without this
+ * envelope the subscriber's `JSON.parse` throws on a raw string and the
+ * message is silently dropped, so every admin-facing notice from this module
+ * (success, MANIFEST_DIVERGENCE rejection, generic failure) previously never
+ * reached the admin SSE stream. Caps at 500 chars, matching the existing
+ * question/timeout cap.
+ */
+function sseResultPayload(text: string): string {
+  return JSON.stringify({
+    type: 'result',
+    text: text.slice(0, 500),
+    ts: new Date().toISOString(),
+  });
+}
+
 // ─── Story 182: replica cap helper ────────────────────────────────────────────
 
 /**
@@ -83,7 +101,13 @@ export interface CommitChannelConfigDeps {
     replyChannel: string,
     payload: { ok: boolean; error?: string; code?: string },
   ): Promise<void>;
-  /** Publish a message to the admin's SSE stream via Redis */
+  /**
+   * Publish a message to the admin's SSE stream via Redis. `text` must be
+   * the JSON-encoded `{type, text, ts}` envelope produced by
+   * `sseResultPayload` — the `kubeclaw:bootstrap:*` subscriber (ipc-redis.ts)
+   * JSON.parses every message on this topic and drops anything that isn't
+   * valid JSON with a recognised `type`.
+   */
   publishSse(topic: string, text: string): Promise<void>;
   /** Look up the expected manifest hash for a channel type from the ConfigMap (null if unknown) */
   getManifestHash(channelType: string): Promise<string | null>;
@@ -309,7 +333,7 @@ export async function processCommitChannelConfig(
           `No channel was created.`,
         ].join(' ');
         await deps
-          .publishSse(sseTopic, sseText)
+          .publishSse(sseTopic, sseResultPayload(sseText))
           .catch((e) => logger.warn({ e }, 'Failed to publish mismatch SSE'));
 
         // (f) Release instance name so a retry can reuse it (Story 176 AC5)
@@ -372,7 +396,9 @@ export async function processCommitChannelConfig(
 
       await deps.publishSse(
         sseTopic,
-        `Channel ${channel_type}/${instance_name} upgraded and ready. Deployment patched to ${pvcName}. Old PVC ${oldPvcName} will be deleted after grace period.`,
+        sseResultPayload(
+          `Channel ${channel_type}/${instance_name} upgraded and ready. Deployment patched to ${pvcName}. Old PVC ${oldPvcName} will be deleted after grace period.`,
+        ),
       );
 
       logger.info(
@@ -857,7 +883,9 @@ export async function processCommitChannelConfig(
       // 7. Notify admin via SSE
       await deps.publishSse(
         sseTopic,
-        `Channel ${channel_type}/${instance_name} ready. Steady-state Deployment "${deploymentName}" created.`,
+        sseResultPayload(
+          `Channel ${channel_type}/${instance_name} ready. Steady-state Deployment "${deploymentName}" created.`,
+        ),
       );
 
       logger.info(
@@ -877,7 +905,7 @@ export async function processCommitChannelConfig(
       .catch((e) => logger.warn({ e }, 'Failed to publish failure reply'));
 
     await deps
-      .publishSse(sseTopic, `Bootstrap failed: ${errorMsg}`)
+      .publishSse(sseTopic, sseResultPayload(`Bootstrap failed: ${errorMsg}`))
       .catch((e) => logger.warn({ e }, 'Failed to publish failure SSE'));
 
     // Story 180: record terminal outcome in bootstrap_history

@@ -30,20 +30,19 @@
  * is exactly the TOCTOU scenario Story 176 defends against: the orchestrator
  * must reject even when the agent is not lying about what it installed.
  *
- * KNOWN GAP (documented, not fixed — out of scope for this test file):
- * `processCommitChannelConfig`'s mismatch branch (ipc-redis-bootstrap.ts:311)
- * publishes the rejection text to the admin via `publishSse(sseTopic, sseText)`
- * as a RAW STRING. The subscriber that would forward it to the admin's
- * `/events` SSE stream (`kubeclaw:bootstrap:*` pmessage handler in
- * src/k8s/ipc-redis.ts, lines ~248-293) `JSON.parse()`s every message on that
- * topic and only forwards `{type: 'step'|'question'|'timeout'}` payloads to
- * `registerBootstrapSsePublisher`'s callback. A raw (non-JSON) string fails
- * `JSON.parse`, is caught, logged as a warning, and is NEVER forwarded to the
- * admin SSE stream. So "mismatch triggers MANIFEST_DIVERGENCE SSE message" is
- * not observable through any live interface today — see the `it.todo` below.
- * Everything else the mismatch handler does (metric increment, PVC/Job
- * deletion, activeBootstraps release) is unaffected by this gap and is
- * covered by real, executable tests.
+ * SSE OBSERVABILITY (previously a known gap, now fixed):
+ * `processCommitChannelConfig`'s mismatch branch (ipc-redis-bootstrap.ts)
+ * used to publish the rejection text to `publishSse(sseTopic, sseText)` as a
+ * RAW STRING. The subscriber that forwards messages to the admin's `/events`
+ * SSE stream (`kubeclaw:bootstrap:*` pmessage handler in src/k8s/ipc-redis.ts)
+ * `JSON.parse()`s every message on that topic, so a raw string always failed
+ * to parse and was silently dropped — MANIFEST_DIVERGENCE rejections (and
+ * every other terminal commit_channel_config outcome) never reached the
+ * admin. The fix wraps these notices in the same `{type, text, ts}` envelope
+ * already used for `step`/`question`/`timeout` messages (a new `type:
+ * 'result'` the subscriber now recognises) so they're forwarded like any
+ * other bootstrap SSE event. See the SSE test below, which opens `/events`
+ * before triggering the divergence and asserts the rejection text arrives.
  *
  * Pattern after: e2e/minikube-live-channel-src-push.test.ts (full bootstrap
  * dialogue via /chat), e2e/minikube-live-bootstrap-channel.test.ts (admin
@@ -158,6 +157,60 @@ async function postChatAndCollectReply(
     eventsController.abort();
   }
   return null;
+}
+
+/**
+ * Open `/events` and push the `text` of every `{type: 'bootstrap'}` SSE
+ * message into `sink` until `signal` aborts. Fire-and-forget: the caller
+ * starts this before triggering a bootstrap so events published mid-`beforeAll`
+ * (like the MANIFEST_DIVERGENCE rejection notice) are captured, then reads
+ * `sink` from an `it()` body afterwards. Connection/read errors after abort
+ * are expected (the fetch is torn down) and are swallowed.
+ */
+async function collectBootstrapSseEvents(
+  authHeader: string,
+  signal: AbortSignal,
+  sink: string[],
+): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${ADMIN_URL}/events`, {
+      headers: { Authorization: authHeader, Accept: 'text/event-stream' },
+      signal,
+    });
+  } catch {
+    return;
+  }
+  if (res.status !== 200 || !res.body) return;
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        try {
+          const payload = JSON.parse(line.slice(5).trim()) as {
+            type?: string;
+            text?: string;
+          };
+          if (payload.type === 'bootstrap' && payload.text) {
+            sink.push(payload.text);
+          }
+        } catch {
+          // not JSON — ignore
+        }
+      }
+    }
+  } catch {
+    // expected once `signal` aborts and tears down the read
+  }
 }
 
 /** Poll `kubectl logs job/kubeclaw-bootstrap-<instance>` until `pattern` matches. */
@@ -297,6 +350,11 @@ describe('Story 176: manifest hash mismatch e2e', () => {
   let authHeader = '';
   let metricsPortForward: ChildProcess | null = null;
   let baselineMismatchCount = 0;
+  // SSE observability: populated by collectBootstrapSseEvents, which is
+  // started before INSTANCE_A's bootstrap+mismatch is triggered below so it
+  // captures the MANIFEST_DIVERGENCE rejection notice as it's published.
+  const bootstrapSseEvents: string[] = [];
+  let bootstrapSseAbort: AbortController | null = null;
 
   beforeAll(async () => {
     const pwdResult = kubectl([
@@ -355,6 +413,18 @@ describe('Story 176: manifest hash mismatch e2e', () => {
       CHANNEL_TYPE,
     ).catch(() => 0);
 
+    // Start the SSE collector before triggering anything so the
+    // MANIFEST_DIVERGENCE notice published later in this beforeAll is
+    // captured, not missed by connecting after the fact.
+    bootstrapSseAbort = new AbortController();
+    void collectBootstrapSseEvents(
+      authHeader,
+      bootstrapSseAbort.signal,
+      bootstrapSseEvents,
+    );
+    // Give the /events fetch a moment to establish before triggering.
+    await sleep(500);
+
     // ── Trigger bootstrap A, mutate its runtime PVC, and let it get rejected ──
     await postChatAndCollectReply(
       authHeader,
@@ -382,9 +452,16 @@ describe('Story 176: manifest hash mismatch e2e', () => {
       () => !resourceExists('job', `kubeclaw-bootstrap-${INSTANCE_A}`),
       120_000,
     );
+
+    // Grace period: the SSE notice is published by processCommitChannelConfig
+    // immediately after the Job delete call returns (not after K8s finishes
+    // deleting it), but still needs a Redis publish + SSE broadcast round
+    // trip to reach the collector above.
+    await sleep(2000);
   }, 300_000);
 
   afterAll(() => {
+    bootstrapSseAbort?.abort();
     if (metricsPortForward) {
       metricsPortForward.kill('SIGTERM');
       metricsPortForward = null;
@@ -393,18 +470,21 @@ describe('Story 176: manifest hash mismatch e2e', () => {
     deleteInstanceResources(INSTANCE_B);
   });
 
-  // ── SSE observability — see KNOWN GAP header comment ──────────────────────
+  // ── SSE observability ──────────────────────────────────────────────────────
 
-  it.todo(
-    'mismatch triggers MANIFEST_DIVERGENCE SSE message — BLOCKED: ' +
-      'processCommitChannelConfig publishes the rejection as a raw string ' +
-      '(ipc-redis-bootstrap.ts:311-313), but the kubeclaw:bootstrap:* ' +
-      'subscriber that forwards messages to the admin /events stream ' +
-      '(ipc-redis.ts ~248-293) JSON.parses every message and only forwards ' +
-      "{type:'step'|'question'|'timeout'} payloads; a raw string fails " +
-      'JSON.parse, is caught, logged as a warning, and is never forwarded. ' +
-      'No live interface currently surfaces this message to observe.',
-  );
+  it('mismatch triggers a MANIFEST_DIVERGENCE SSE message on /events', () => {
+    if (!provisioned) return;
+
+    const match = bootstrapSseEvents.find(
+      (text) => /rejected/i.test(text) && /manifest/i.test(text),
+    );
+    expect(
+      match,
+      `expected a bootstrap SSE event describing the MANIFEST_DIVERGENCE ` +
+        `rejection on /events; captured events: ${JSON.stringify(bootstrapSseEvents)}`,
+    ).toBeDefined();
+    expect(match).toContain(CHANNEL_TYPE);
+  });
 
   // ── Resource cleanup on rejection ─────────────────────────────────────────
 
