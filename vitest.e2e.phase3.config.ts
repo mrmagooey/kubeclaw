@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
 export default defineConfig({
   test: {
@@ -9,7 +10,7 @@ export default defineConfig({
     testTimeout: 120000,
     hookTimeout: 120000,
     teardownTimeout: 30000,
-    reporters: ['verbose'],
+    reporters: ['verbose', new SkipReporter()],
     env: {
       KUBECLAW_NAMESPACE: process.env.NAMESPACE || 'kubeclaw',
       KUBECLAW_CHANNEL: process.env.KUBECLAW_CHANNEL || 'mock',
