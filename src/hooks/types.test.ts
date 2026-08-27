@@ -48,6 +48,14 @@ describe('parseHookResponse', () => {
     });
   });
 
+  it('rejects an array as the arguments object for mutate at tool.pre', () => {
+    expect(
+      parseHookResponse('tool.pre', { decision: 'mutate', arguments: [1, 2] }),
+    ).toEqual({
+      error: "mutate at tool.pre requires an 'arguments' object",
+    });
+  });
+
   it('requires a result string for mutate at tool.post', () => {
     expect(
       parseHookResponse('tool.post', {
