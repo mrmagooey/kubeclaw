@@ -205,6 +205,14 @@ spec:
             - name: TOOL_GROUP_MOUNT_ALLOWLIST
               value: {{ .Values.orchestrator.toolGroupMountAllowlist | quote }}
             {{- end }}
+            {{- if .Values.orchestrator.autoToolTtlMs }}
+            - name: AUTO_TOOL_TTL_MS
+              value: {{ .Values.orchestrator.autoToolTtlMs | quote }}
+            {{- end }}
+            {{- if .Values.orchestrator.autoToolSweepMs }}
+            - name: AUTO_TOOL_SWEEP_MS
+              value: {{ .Values.orchestrator.autoToolSweepMs | quote }}
+            {{- end }}
             {{- if .Values.mcpServers }}
             - name: MCP_SERVERS_VALUES
               value: {{ .Values.mcpServers | toJson | quote }}

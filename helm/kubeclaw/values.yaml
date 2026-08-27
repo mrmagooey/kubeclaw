@@ -34,6 +34,12 @@ orchestrator:
   # Images permitted to mount the group PVC into their tool container.
   # Default-deny: empty allows nothing. alpine:* enables the bash_persist tool.
   toolGroupMountAllowlist: "alpine:*"
+  # Idle-TTL (ms) before an auto-acquired tool (library/discovered provenance)
+  # is pruned, and how often the sweep runs. Unset = orchestrator hardcoded
+  # defaults (14d TTL, hourly sweep). Override for e2e tests that need to
+  # observe pruning without waiting 14 days.
+  autoToolTtlMs: ""
+  autoToolSweepMs: ""
   resources:
     requests:
       memory: 256Mi

@@ -57,4 +57,24 @@ describe('sweepStaleAutoTools', () => {
     });
     expect(reconciled).toBe(0);
   });
+
+  it('never prunes a manually-registered tool, even one older than the TTL', async () => {
+    // Registered directly (no recordAutoTool call) — mirrors admin-shell
+    // registration. Never appears in auto_tool_meta, so pruneStaleAutoTools
+    // has nothing to find for it regardless of age.
+    registerTool({ ...spec, name: 'manual_tool' });
+    let reconciled = 0;
+    const pruned = await sweepStaleAutoTools({
+      now: 10_000,
+      ttlMs: 5_000,
+      reconcile: async () => {
+        reconciled++;
+      },
+    });
+    expect(pruned).toEqual([]);
+    expect(listToolOverrides().some((t) => t.name === 'manual_tool')).toBe(
+      true,
+    );
+    expect(reconciled).toBe(0);
+  });
 });

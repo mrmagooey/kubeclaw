@@ -28,6 +28,21 @@ describe('provenance store', () => {
     expect(m?.lastUsedAt).toBe(1000);
   });
 
+  it('records and reads back sourceDigest, transcript, and scopeGroup', () => {
+    recordAutoTool({
+      name: 'discovered_thing',
+      provenance: 'discovered',
+      scopeGroup: 'group-a',
+      sourceDigest: 'sha256:abc123',
+      transcript: 'discovery transcript text',
+      now: 1000,
+    });
+    const m = getAutoTool('discovered_thing');
+    expect(m?.scopeGroup).toBe('group-a');
+    expect(m?.sourceDigest).toBe('sha256:abc123');
+    expect(m?.transcript).toBe('discovery transcript text');
+  });
+
   it('touch updates last_used_at only', () => {
     recordAutoTool({
       name: 't',
