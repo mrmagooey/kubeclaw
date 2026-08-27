@@ -1,8 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import {
-  setResponseTemplate,
-  clearResponseTemplates,
-} from './lib/mock-llm-server.js';
+import type { MockResponseTemplate } from './lib/mock-llm-server.js';
 import { createTestDb, type TestDatabase } from './lib/test-db.js';
 import {
   createMockChannel,
@@ -12,6 +9,34 @@ import {
   resetMockChannel,
 } from './lib/mock-channel.js';
 import { getMockLlmPort } from './setup.js';
+
+// e2e/setup.ts's beforeAll runs once per test *file*, and under
+// vitest.e2e.config.ts's fileParallelism (on for local runs), each e2e file
+// gets its own module instance of mock-llm-server.ts. Only one of those
+// instances actually wins the bind on the shared mock LLM port; the rest
+// are "shadow" instances whose local state is never read by the real
+// listener. Calling setResponseTemplate()/clearResponseTemplates() directly
+// only mutates *this file's* instance, which does nothing when this file
+// isn't the real owner. Routing through HTTP always reaches whichever
+// process is actually listening, so it's safe regardless of ownership.
+function llmBase(): string {
+  return `http://localhost:${getMockLlmPort()}`;
+}
+
+async function setTemplate(
+  key: string,
+  response: MockResponseTemplate,
+): Promise<void> {
+  await fetch(`${llmBase()}/control/set-response-template`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, response }),
+  });
+}
+
+async function clearTemplates(): Promise<void> {
+  await fetch(`${llmBase()}/control/clear`, { method: 'POST' });
+}
 
 // Helper function to retry fetch with exponential backoff
 async function fetchWithRetry(
@@ -50,7 +75,7 @@ describe('Mock E2E Usage', () => {
     testDb = await createTestDb();
     clearMessageQueue();
     resetMockChannel();
-    clearResponseTemplates();
+    await clearTemplates();
   });
 
   afterEach(async () => {
@@ -59,7 +84,7 @@ describe('Mock E2E Usage', () => {
       testDb = null;
     }
     resetMockChannel();
-    clearResponseTemplates();
+    await clearTemplates();
   });
 
   describe('Message Routing', () => {
@@ -93,7 +118,7 @@ describe('Mock E2E Usage', () => {
     });
 
     it('should get response from mock LLM', async () => {
-      setResponseTemplate('default', {
+      await setTemplate('default', {
         role: 'assistant',
         content: 'Hello! How can I help you today?',
       });
@@ -142,7 +167,7 @@ describe('Mock E2E Usage', () => {
     });
 
     it('should handle end-to-end conversation flow', async () => {
-      setResponseTemplate('default', {
+      await setTemplate('default', {
         role: 'assistant',
         content: 'Mock response to your message',
       });
@@ -195,12 +220,12 @@ describe('Mock E2E Usage', () => {
     });
 
     it('should support custom response templates', async () => {
-      setResponseTemplate('greeting', {
+      await setTemplate('greeting', {
         role: 'assistant',
         content: 'Hi there! Nice to meet you!',
       });
 
-      setResponseTemplate('help', {
+      await setTemplate('help', {
         role: 'assistant',
         content: "I'm here to help! What would you like to do?",
       });
