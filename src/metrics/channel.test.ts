@@ -71,4 +71,18 @@ describe('createChannelMetrics', () => {
     );
     expect(inputRow?.value).toBe(500);
   });
+
+  it('recordHookCall increments with hook/point/decision labels', async () => {
+    const registry = new Registry();
+    const m = createChannelMetrics(registry);
+    m.recordHookCall({ hook: 'guard', point: 'tool.pre', decision: 'deny' });
+    const metrics = await registry.getMetricsAsJSON();
+    const counter = metrics.find(
+      (m) => m.name === 'kubeclaw_channel_hook_calls_total',
+    );
+    expect(counter?.values[0]?.value).toBe(1);
+    expect(counter?.values[0]?.labels?.hook).toBe('guard');
+    expect(counter?.values[0]?.labels?.point).toBe('tool.pre');
+    expect(counter?.values[0]?.labels?.decision).toBe('deny');
+  });
 });

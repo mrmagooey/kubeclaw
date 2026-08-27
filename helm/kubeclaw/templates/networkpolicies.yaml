@@ -98,6 +98,14 @@ spec:
       ports:
         - protocol: TCP
           port: 6379
+    # Channel pods must reach capability pods (MCP, RAG, transcription, hook, …)
+    # on whatever port the capability declares. The capability policy's ingress
+    # rule is what restricts *who* may connect; this is the egress counterpart.
+    - to:
+        - podSelector:
+            matchExpressions:
+              - key: kubeclaw/capability
+                operator: Exists
     {{- if eq .Values.credentialInjection.mode "off" }}
     - to: []
       ports:

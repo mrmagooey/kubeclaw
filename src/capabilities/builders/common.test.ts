@@ -153,3 +153,22 @@ describe('renderDeploymentAndService scheduling/security/gpu', () => {
     });
   });
 });
+
+describe('renderDeploymentAndService labels', () => {
+  it('labels the pod template with kubeclaw/capability for NetworkPolicy selection', () => {
+    const yaml = renderDeploymentAndService({
+      name: 'kubeclaw-cap-probe',
+      namespace: 'kubeclaw',
+      component: 'capability-http',
+      image: 'example/probe:1',
+      port: 8080,
+      capabilityName: 'probe',
+    });
+    // The pod template must carry the label the capability NetworkPolicy selects on.
+    const podTemplate = yaml.slice(
+      yaml.indexOf('template:'),
+      yaml.indexOf('---'),
+    );
+    expect(podTemplate).toContain('kubeclaw/capability: probe');
+  });
+});

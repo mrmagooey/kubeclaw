@@ -27,6 +27,7 @@ export interface CommonRenderArgs {
   storage?: CapabilityStorage;
   scheduling?: CapabilityScheduling;
   podSecurity?: CapabilityPodSecurity;
+  capabilityName?: string;
 }
 
 const TARGET_INDENT = '            '; // 12 spaces (under <probe>: at 10)
@@ -131,6 +132,9 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
   const gpuLine = a.resources?.gpu
     ? `\n              nvidia.com/gpu: ${a.resources.gpu}`
     : '';
+  const capLabel = a.capabilityName
+    ? `\n        kubeclaw/capability: ${a.capabilityName}`
+    : '';
   const envBlock = a.env
     ? Object.entries(a.env)
         .map(
@@ -202,7 +206,7 @@ spec:
     metadata:
       labels:
         app: ${a.name}
-        kubeclaw-component: ${a.component}
+        kubeclaw-component: ${a.component}${capLabel}
     spec:
       automountServiceAccountToken: false
 ${renderPodLevel(a.scheduling, a.podSecurity)}      containers:

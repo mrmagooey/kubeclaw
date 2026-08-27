@@ -393,4 +393,119 @@ describe('registry', () => {
       expect(groupEntry?.toolSchemas).toBeDefined();
     });
   });
+
+  describe('specToDiscoveryEntry — hook', () => {
+    it('defaults every kindMetadata field', () => {
+      const entry = specToDiscoveryEntry({
+        kind: 'hook',
+        name: 'guard',
+        image: 'example/guard:1',
+        hookPoints: ['tool.pre', 'tool.post'],
+      });
+      expect(entry).toEqual({
+        name: 'guard',
+        kind: 'hook',
+        endpoint: 'http://kubeclaw-cap-guard:8080',
+        kindMetadata: {
+          hookPoints: ['tool.pre', 'tool.post'],
+          order: 0,
+          failurePolicy: 'fail',
+          timeoutMs: 3000,
+          path: '/hook',
+        },
+      });
+    });
+
+    it('clamps timeoutMs to the 10s hard cap and passes tools through', () => {
+      const entry = specToDiscoveryEntry({
+        kind: 'hook',
+        name: 'guard',
+        image: 'example/guard:1',
+        hookPoints: ['tool.pre'],
+        timeoutMs: 60_000,
+        tools: ['search_web'],
+        failurePolicy: 'ignore',
+        order: 5,
+      });
+      expect(entry.kindMetadata).toMatchObject({
+        timeoutMs: 10_000,
+        tools: ['search_web'],
+        failurePolicy: 'ignore',
+        order: 5,
+      });
+    });
+  });
+
+  describe('installCapability — hook validation', () => {
+    const hook = (overrides: Record<string, unknown> = {}) => ({
+      kind: 'hook' as const,
+      name: 'guard',
+      image: 'example/guard:1',
+      hookPoints: ['tool.pre'],
+      ...overrides,
+    });
+
+    it('installs a valid hook spec', async () => {
+      await installCapability(hook());
+      expect(listCapabilities()).toHaveLength(1);
+      expect(mockApply).toHaveBeenCalledOnce();
+    });
+
+    it('rejects a missing hookPoints', async () => {
+      const spec = hook();
+      delete (spec as Record<string, unknown>).hookPoints;
+      await expect(installCapability(spec)).rejects.toThrow(
+        /guard.*hookPoints/is,
+      );
+      expect(listCapabilities()).toHaveLength(0);
+      expect(mockApply).not.toHaveBeenCalled();
+    });
+
+    it('rejects a non-array hookPoints', async () => {
+      await expect(
+        installCapability(hook({ hookPoints: 'tool.pre' })),
+      ).rejects.toThrow(/guard.*hookPoints/is);
+      expect(listCapabilities()).toHaveLength(0);
+    });
+
+    it('rejects an empty hookPoints array', async () => {
+      await expect(installCapability(hook({ hookPoints: [] }))).rejects.toThrow(
+        /guard.*hookPoints/is,
+      );
+      expect(listCapabilities()).toHaveLength(0);
+    });
+
+    it('rejects an unknown hook point', async () => {
+      await expect(
+        installCapability(hook({ hookPoints: ['tool.before'] })),
+      ).rejects.toThrow(/guard.*tool\.before/is);
+      expect(listCapabilities()).toHaveLength(0);
+    });
+
+    it('rejects an empty tools allowlist', async () => {
+      await expect(installCapability(hook({ tools: [] }))).rejects.toThrow(
+        /guard.*tools/is,
+      );
+      expect(listCapabilities()).toHaveLength(0);
+    });
+
+    it('allows an absent tools field', async () => {
+      await installCapability(hook());
+      expect(listCapabilities()).toHaveLength(1);
+    });
+
+    it('does not clamp timeoutMs into a rejection', async () => {
+      await installCapability(hook({ timeoutMs: 60_000 }));
+      expect(listCapabilities()).toHaveLength(1);
+    });
+
+    it('leaves non-hook kinds unaffected', async () => {
+      await installCapability({
+        kind: 'mcp',
+        name: 'weather',
+        image: 'mcp/weather:1.0',
+      });
+      expect(listCapabilities()).toHaveLength(1);
+    });
+  });
 });

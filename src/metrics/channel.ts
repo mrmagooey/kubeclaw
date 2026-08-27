@@ -15,6 +15,11 @@ export interface ChannelMetrics {
     count: number;
   }): void;
   recordToolCall(labels: { tool: string; status: 'success' | 'failure' }): void;
+  recordHookCall(labels: {
+    hook: string;
+    point: string;
+    decision: 'allow' | 'deny' | 'mutate' | 'error';
+  }): void;
   recordSkillLoad(labels: { group: string }): void;
   setConversationHistorySize(labels: { group: string }, size: number): void;
 }
@@ -49,6 +54,13 @@ export function createChannelMetrics(registry: Registry): ChannelMetrics {
     registers: [registry],
   });
 
+  const hookCallsTotal = new Counter({
+    name: 'kubeclaw_channel_hook_calls_total',
+    help: 'Total hook invocations by point and decision',
+    labelNames: ['hook', 'point', 'decision'] as const,
+    registers: [registry],
+  });
+
   const skillLoadsTotal = new Counter({
     name: 'kubeclaw_channel_skill_loads_total',
     help: 'Total skill injections into the system prompt',
@@ -78,6 +90,9 @@ export function createChannelMetrics(registry: Registry): ChannelMetrics {
     },
     recordToolCall({ tool, status }) {
       toolCallsTotal.inc({ tool, status });
+    },
+    recordHookCall({ hook, point, decision }) {
+      hookCallsTotal.inc({ hook, point, decision });
     },
     recordSkillLoad({ group }) {
       skillLoadsTotal.inc({ group });

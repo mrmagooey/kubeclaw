@@ -13,6 +13,8 @@ MINIKUBE_DRIVER ?= docker
 MINIKUBE_MEMORY ?= 8192
 MINIKUBE_CPUS ?= 2
 KUBERNETES_VERSION ?= v1.29.0
+# Istio 1.24 is EOL (2025-06); 1.30.x covers k8s 1.29. Matches setup/minikube.ts.
+ISTIO_VERSION ?= 1.30.2
 
 # Directories
 E2E_DIR := $(CURDIR)
@@ -27,6 +29,7 @@ FILE_ADAPTER_IMAGE := kubeclaw-file-adapter:latest
 HTTP_ADAPTER_IMAGE := kubeclaw-http-adapter:latest
 TEST_FILE_ECHO_IMAGE := kubeclaw-test-file-echo:latest
 TEST_HTTP_ECHO_IMAGE := kubeclaw-test-http-echo:latest
+TEST_HOOK_DENY_IMAGE := kubeclaw-test-hook-deny:latest
 
 # Colors for output
 GREEN := \033[0;32m
@@ -74,9 +77,9 @@ setup-minikube: ## Setup minikube cluster
 		echo "$(GREEN)Istio already installed — skipping$(NC)"; \
 	else \
 		if ! command -v istioctl &>/dev/null; then \
-			echo "$(YELLOW)Downloading istioctl 1.24.3...$(NC)"; \
-			curl -L https://istio.io/downloadIstio | ISTIO_VERSION=1.24.3 sh -; \
-			export PATH="$$PWD/istio-1.24.3/bin:$$PATH"; \
+			echo "$(YELLOW)Downloading istioctl $(ISTIO_VERSION)...$(NC)"; \
+			curl -L https://istio.io/downloadIstio | ISTIO_VERSION=$(ISTIO_VERSION) sh -; \
+			export PATH="$$PWD/istio-$(ISTIO_VERSION)/bin:$$PATH"; \
 		fi; \
 		istioctl install \
 			--set profile=minimal \
@@ -104,6 +107,7 @@ build-test-containers: ## Build test container images for sidecar e2e tests
 	@echo "$(GREEN)Building test container images...$(NC)"
 	@cd $(E2E_DIR)/test-containers/file-echo && docker build -t $(TEST_FILE_ECHO_IMAGE) .
 	@cd $(E2E_DIR)/test-containers/http-echo && docker build -t $(TEST_HTTP_ECHO_IMAGE) .
+	@cd $(E2E_DIR)/test-containers/hook-deny && docker build -t $(TEST_HOOK_DENY_IMAGE) .
 	@echo "$(GREEN)Test images built:$(NC)"
 	@docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep kubeclaw-test || true
 
@@ -111,6 +115,7 @@ load-test-containers: ## Load test container images into minikube
 	@echo "$(GREEN)Loading test images into minikube...$(NC)"
 	@minikube image load $(TEST_FILE_ECHO_IMAGE)
 	@minikube image load $(TEST_HTTP_ECHO_IMAGE)
+	@minikube image load $(TEST_HOOK_DENY_IMAGE)
 	@echo "$(GREEN)Test images loaded$(NC)"
 
 deploy-k8s: ## Deploy to Kubernetes

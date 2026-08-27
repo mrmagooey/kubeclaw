@@ -160,6 +160,20 @@ describe('admin-shell capability tools', () => {
     expect(mockInstall).not.toHaveBeenCalled();
   });
 
+  it('install_capability appends the agent job limitation notice for kind hook', async () => {
+    const result = await executeTool('install_capability', {
+      spec: {
+        kind: 'hook',
+        name: 'tool-guard',
+        image: 'example/tool-guard:1',
+        hookPoints: ['tool.pre'],
+      },
+    });
+    expect(result).toContain(
+      'inside a running agent job are not individually hooked',
+    );
+  });
+
   it('remove_capability delegates by name', async () => {
     const result = await executeTool('remove_capability', { name: 'weather' });
     expect(mockRemove).toHaveBeenCalledWith('weather');
