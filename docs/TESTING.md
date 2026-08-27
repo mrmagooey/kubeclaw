@@ -73,6 +73,34 @@ The repo ships a `.dockerignore` so `docker build` works from a git worktree
 | `KUBECLAW_SKIP_HELM_INSTALL=true` | `global-setup` does **not** install the baseline `kubeclaw` release; the calling suite manages its own install. |
 | `KUBECLAW_MINIKUBE_PROFILE`       | Use a non-default minikube profile for `docker-env`.                                                            |
 
+## Alerts and dashboards (Helm)
+
+Three plain shell scripts under `tests/` cover the Prometheus alerting rules
+and Grafana dashboards shipped by the Helm chart. They aren't vitest suites —
+run them directly or via the npm scripts below.
+
+```bash
+npm run test:alerts      # tests/helm/alerts.test.sh
+npm run test:dashboards  # tests/helm/dashboards.test.sh
+npm run test:helm        # both of the above
+npm run test:alerts:e2e  # tests/e2e/alerts-fire.test.sh
+```
+
+- **`test:alerts`** (`tests/helm/alerts.test.sh`) — `helm template` renders
+  the chart's `PrometheusRule`, validated with `promtool check rules` and
+  `kubeconform` when those are installed (skipped otherwise). No cluster.
+  Requires `helm`, `python3` (with PyYAML). Seconds to run.
+- **`test:dashboards`** (`tests/helm/dashboards.test.sh`) — `helm template`
+  renders the Grafana dashboard ConfigMaps and checks the embedded JSON is
+  valid with the expected panel count. No cluster. Requires `helm`, `python3`
+  (with PyYAML). Seconds to run.
+- **`test:alerts:e2e`** (`tests/e2e/alerts-fire.test.sh`) — spins up a
+  **`kind`** cluster (separate from the minikube cluster the rest of e2e
+  uses), installs kube-prometheus-stack plus the kubeclaw chart, pushes a
+  synthetic metric, and verifies the `KubeclawGroupQueueSaturated` alert
+  actually fires. Requires `kind`, `helm`, `kubectl`, `jq`. ~5-8 minutes;
+  tears down the `kind` cluster on exit.
+
 ## Credential-injection e2e (sidecar vs istio)
 
 `credentialInjection` runs in `off`, `sidecar`, or `istio` mode. The two live

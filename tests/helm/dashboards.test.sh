@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 # tests/helm/dashboards.test.sh
 # Integration-level: render dashboards and verify JSON validity with jq/python3.
+#
+# Prerequisites: helm, python3 with PyYAML on PATH. No cluster required.
 set -euo pipefail
+
+for bin in helm python3; do
+  command -v "$bin" >/dev/null 2>&1 || {
+    echo "ERROR: '$bin' is required but not found on PATH." >&2
+    exit 1
+  }
+done
+python3 -c "import yaml" 2>/dev/null || {
+  echo "ERROR: python3 module 'PyYAML' is required (pip install pyyaml)." >&2
+  exit 1
+}
 
 CHART="./helm/kubeclaw"
 NAMESPACE="kubeclaw-test"
