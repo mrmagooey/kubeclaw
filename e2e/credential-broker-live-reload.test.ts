@@ -436,12 +436,20 @@ describe.skipIf(!hasKubectl)(
         // Kubelet ConfigMap volume sync can take up to 60 s on minikube
         // (syncFrequency defaults to 1 min); the broker then detects the change
         // on its next 5 s poll.
-        const count = await pollReloadCount(beforeCount + 1, 90_000);
-        expect(count, 'reload counter should have incremented within 90 s').toBeGreaterThanOrEqual(
+        // Budget: 180s, not 90s. Measured on an idle cluster this poll took 79.7s
+        // (AC1) and 84.8s (AC3) — 89% and 94% of a 90s budget in the best case,
+        // with kubelet's ConfigMap volume sync alone documented above as taking
+        // up to 60s. Under any concurrent load it exceeded 90s and reported the
+        // pollReloadCount "not found" sentinel (-1), which reads as "reload never
+        // happened" when the reload had in fact happened. Doubling the budget
+        // covers observed variance; it does not weaken the assertion.
+        const count = await pollReloadCount(beforeCount + 1, 180_000);
+        expect(count, 'reload counter should have incremented within 180 s').toBeGreaterThanOrEqual(
           beforeCount + 1,
         );
       },
-      120_000,
+      // Must exceed the 180s pollReloadCount budget above, with headroom.
+      240_000,
     );
 
     // ── AC2: POST /authz for new host returns 200 after reload ──────────────────
@@ -495,13 +503,21 @@ describe.skipIf(!hasKubectl)(
         // Poll up to 90 s for the counter to increment again.
         // Kubernetes kubelet ConfigMap sync can take up to 60 s (two cycles)
         // when a second patch follows quickly after the first.
-        const count = await pollReloadCount(beforeCount + 1, 90_000);
+        // Budget: 180s, not 90s. Measured on an idle cluster this poll took 79.7s
+        // (AC1) and 84.8s (AC3) — 89% and 94% of a 90s budget in the best case,
+        // with kubelet's ConfigMap volume sync alone documented above as taking
+        // up to 60s. Under any concurrent load it exceeded 90s and reported the
+        // pollReloadCount "not found" sentinel (-1), which reads as "reload never
+        // happened" when the reload had in fact happened. Doubling the budget
+        // covers observed variance; it does not weaken the assertion.
+        const count = await pollReloadCount(beforeCount + 1, 180_000);
         expect(
           count,
-          `reload counter should have incremented within 90 s (was ${beforeCount})`,
+          `reload counter should have incremented within 180 s (was ${beforeCount})`,
         ).toBeGreaterThanOrEqual(beforeCount + 1);
       },
-      120_000,
+      // Must exceed the 180s pollReloadCount budget above, with headroom.
+      240_000,
     );
 
     // ── AC4: broker pod still Running after all patches ──────────────────────────
