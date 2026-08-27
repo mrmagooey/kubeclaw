@@ -21,16 +21,13 @@
  * orchestrator ingests this env var as a one-shot startup sync
  * (`src/index.ts`, `CAPABILITIES_VALUES` block) and calls the SAME
  * `installCapability()` the admin shell's `install_capability` IPC path
- * calls — so, contrary to both this file's original comments and
- * docs/HOOKS.md's "Via Helm values (renders a pod, does not register it)"
- * section and the matching comment above `capabilities:` in
- * helm/kubeclaw/values.yaml, a hook declared via Helm values IS now
- * persisted, discoverable, and dispatched to, exactly like one registered
- * via the admin shell. Those docs are stale as of this refactor; this is
- * flagged here rather than fixed, since fixing docs/HOOKS.md and
- * values.yaml's prose is outside this file's scope. The helm-template suite
- * below asserts against CAPABILITIES_VALUES instead of a rendered pod, which
- * is the only mechanism `helm template` can still observe.
+ * calls — so a hook declared via Helm values IS persisted, discoverable, and
+ * dispatched to, exactly like one registered via the admin shell.
+ * docs/HOOKS.md and the comment above `capabilities:` in
+ * helm/kubeclaw/values.yaml have been updated to describe this; this comment
+ * just explains why the helm-template suite below asserts against
+ * CAPABILITIES_VALUES instead of a rendered pod, which is the only mechanism
+ * `helm template` can still observe.
  *
  * The cluster-gated suite still installs hooks via the `install_capability`
  * Redis IPC path (mirroring the admin shell), not Helm values — that

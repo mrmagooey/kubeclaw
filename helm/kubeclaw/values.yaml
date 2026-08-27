@@ -294,13 +294,18 @@ perGroupCapabilities: []
 #       timeoutMs: 3000
 #       # tools: [search_web]    # omit = all tools that execute outside the channel pod
 #
-# NOTE: entries under this `capabilities:` block get their Deployment/Service
-# rendered by capability-pods.yaml, but the orchestrator never registers them —
-# it is not wired to ingest them at startup, so they are never persisted,
-# health-probed, or broadcast to channels for discovery. The pod runs but is
-# unreachable via the capability system. To actually register a hook (or any
-# capability), use the admin shell's `install_capability` — see docs/HOOKS.md
-# and docs/INSTALLING_A_CHANNEL.md.
+# NOTE: entries under this `capabilities:` block are NOT rendered as Helm
+# templates — there is no per-capability Deployment/Service template. This map
+# is converted to a JSON array and passed to the orchestrator via the
+# CAPABILITIES_VALUES env var (orchestrator.yaml); the orchestrator ingests it
+# once at startup and calls the same installCapability() the admin shell's
+# `install_capability` calls, so the pod IS created (directly against the K8s
+# API, not by Helm), persisted, health-probed, and broadcast to channels for
+# discovery — identically to registering it via the admin shell. The one
+# difference: this only takes effect on orchestrator startup (a `helm upgrade`
+# triggers that automatically via the pod-template change), and removing an
+# entry here does not deregister it — use the admin shell's
+# `remove_capability` for that. See docs/HOOKS.md and docs/INSTALLING_A_CHANNEL.md.
 capabilities:
   filesystem:
     kind: mcp
