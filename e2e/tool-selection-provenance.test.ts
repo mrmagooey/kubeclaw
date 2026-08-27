@@ -73,11 +73,16 @@ function sqliteInOrchestrator(script: string): string {
     const r = spawnSync(
       'kubectl',
       [
-        '-n', NAMESPACE,
-        'exec', 'deployment/kubeclaw-orchestrator',
-        '-c', 'orchestrator',
+        '-n',
+        NAMESPACE,
+        'exec',
+        'deployment/kubeclaw-orchestrator',
+        '-c',
+        'orchestrator',
         '--',
-        'node', '-e', script,
+        'node',
+        '-e',
+        script,
       ],
       { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
     );
@@ -200,18 +205,22 @@ function toolOverrideExists(name: string): boolean {
 
 async function restartOrchestratorAndWait(timeoutMs = 150_000): Promise<void> {
   const restart = kubectl([
-    'rollout', 'restart',
+    'rollout',
+    'restart',
     'deployment/kubeclaw-orchestrator',
-    '-n', NAMESPACE,
+    '-n',
+    NAMESPACE,
   ]);
   if (!restart.ok) {
     throw new Error(`rollout restart failed: ${restart.stderr}`);
   }
   const status = kubectl(
     [
-      'rollout', 'status',
+      'rollout',
+      'status',
       'deployment/kubeclaw-orchestrator',
-      '-n', NAMESPACE,
+      '-n',
+      NAMESPACE,
       `--timeout=${Math.floor(timeoutMs / 1000)}s`,
     ],
     { timeout: timeoutMs + 10_000 },
