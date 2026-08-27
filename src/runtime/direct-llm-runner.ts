@@ -1175,9 +1175,16 @@ export class DirectLLMRunner implements MessageRunner {
       // the turn it was generated on. Re-fetch and re-inject it here so
       // every caller of runAgent (the single shared assembly path) gets it.
       if (!activeSummaryMarker) {
-        const latestSummary = getLatestSummary(input.groupFolder);
-        if (latestSummary) {
-          activeSummaryMarker = `[summary_id=${latestSummary.id}] ${latestSummary.summaryText}`;
+        try {
+          const latestSummary = getLatestSummary(input.groupFolder);
+          if (latestSummary) {
+            activeSummaryMarker = `[summary_id=${latestSummary.id}] ${latestSummary.summaryText}`;
+          }
+        } catch (err) {
+          // Degrade to "no summary this turn" rather than failing the whole
+          // turn — matches how the compression path above guards its own DB
+          // access. A dropped summary costs context; a throw costs the reply.
+          logger.warn({ err }, 'summary re-injection failed; continuing without');
         }
       }
     }

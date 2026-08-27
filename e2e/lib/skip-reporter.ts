@@ -33,14 +33,22 @@ export class SkipReporter implements Reporter {
     let passed = 0;
     let failed = 0;
     let skipped = 0;
+    let todo = 0;
     const lines: string[] = [];
 
     for (const mod of testModules) {
       const tests = [...mod.children.allTests()];
-      const skippedTests = tests.filter((t) => t.result().state === 'skipped');
+      // `it.todo` also reports state 'skipped', but it means "deliberately
+      // unimplemented", not "environment gated". Counting todos in the ratio
+      // would let a growing backlog of todo markers trip the floor for a
+      // reason that has nothing to do with cluster health, so split them out.
+      const skippedTests = tests.filter(
+        (t) => t.result().state === 'skipped' && t.options.mode !== 'todo',
+      );
       passed += tests.filter((t) => t.result().state === 'passed').length;
       failed += tests.filter((t) => t.result().state === 'failed').length;
       skipped += skippedTests.length;
+      todo += tests.filter((t) => t.options.mode === 'todo').length;
       if (skippedTests.length === 0) continue;
 
       const file = mod.moduleId.replace(`${process.cwd()}/`, '');
@@ -59,7 +67,8 @@ export class SkipReporter implements Reporter {
     console.log('\n=== e2e skip summary ===');
     console.log(lines.length ? lines.join('\n') : '  (no skipped tests)');
     console.log(
-      `\nExecuted ${executed}/${total} tests (${passed} passed, ${failed} failed, ${skipped} skipped).`,
+      `\nExecuted ${executed}/${total} tests (${passed} passed, ${failed} failed, ` +
+        `${skipped} skipped)${todo ? `, plus ${todo} todo (excluded from the ratio)` : ''}.`,
     );
 
     if (MIN_EXECUTED_RATIO > 0 && total > 0) {
