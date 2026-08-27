@@ -54,3 +54,9 @@ e2e/.pre-merge-backup/
 
 # Per-session scratch — not for upstream
 future_work.md
+
+# Superpowers SDD scratch workspace (ledgers, briefs, per-task reports)
+.superpowers/
+
+# CodeGraph index
+.codegraph/
