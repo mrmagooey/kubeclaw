@@ -28,7 +28,11 @@
     "test:e2e:cleanup": "cd e2e && make cleanup",
     "test:workflow-engine": "vitest run --config container/workflow-engine/vitest.config.ts",
     "test:live-llm": "vitest run --config vitest.live-llm.config.ts",
-    "test:minikube-live": "vitest run --config vitest.minikube-live.config.ts"
+    "test:minikube-live": "vitest run --config vitest.minikube-live.config.ts",
+    "test:alerts": "bash tests/helm/alerts.test.sh",
+    "test:dashboards": "bash tests/helm/dashboards.test.sh",
+    "test:helm": "npm run test:alerts && npm run test:dashboards",
+    "test:alerts:e2e": "bash tests/e2e/alerts-fire.test.sh"
   },
   "dependencies": {
     "@kubernetes/client-node": "^1.0.0",

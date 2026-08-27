@@ -2,7 +2,21 @@
 # tests/helm/alerts.test.sh
 # Unit-level: checks promtool parses and validates all rule expressions.
 # Integration-level: renders the full chart and pipes ALL rule files through promtool and kubeconform.
+#
+# Prerequisites: helm, python3 with PyYAML on PATH. No cluster required.
+# promtool and kubeconform are optional — their checks are skipped if absent.
 set -euo pipefail
+
+for bin in helm python3; do
+  command -v "$bin" >/dev/null 2>&1 || {
+    echo "ERROR: '$bin' is required but not found on PATH." >&2
+    exit 1
+  }
+done
+python3 -c "import yaml" 2>/dev/null || {
+  echo "ERROR: python3 module 'PyYAML' is required (pip install pyyaml)." >&2
+  exit 1
+}
 
 CHART="./helm/kubeclaw"
 NAMESPACE="kubeclaw-test"

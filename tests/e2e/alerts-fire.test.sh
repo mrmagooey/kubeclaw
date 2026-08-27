@@ -3,9 +3,16 @@
 # E2E: kind cluster + kube-prometheus-stack + kubeclaw chart.
 # Feeds a synthetic metric via a test exporter and verifies the alert fires.
 #
-# Prerequisites: kind, helm, kubectl, promtool installed and on PATH.
+# Prerequisites: kind, helm, kubectl, jq installed and on PATH.
 # Run time: ~5-8 minutes (cluster creation + stack install + alert evaluation cycle).
 set -euo pipefail
+
+for bin in kind helm kubectl jq; do
+  command -v "$bin" >/dev/null 2>&1 || {
+    echo "ERROR: '$bin' is required but not found on PATH." >&2
+    exit 1
+  }
+done
 
 CLUSTER_NAME="kubeclaw-alerts-e2e"
 NAMESPACE="kubeclaw"
