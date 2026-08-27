@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import { existsSync, readFileSync } from 'fs';
+import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
 /**
  * Minikube-live suite — exercises a real helm-deployed kubeclaw in minikube
@@ -40,7 +41,7 @@ export default defineConfig({
     testTimeout: 180_000,
     hookTimeout: 600_000, // helm install + image build can take a while
     teardownTimeout: 120_000,
-    reporters: ['verbose'],
+    reporters: ['verbose', new SkipReporter()],
     pool: 'forks',
     // Run both test files in the SAME worker process. Running them in
     // parallel forks overwhelms `kubectl port-forward` (it briefly drops

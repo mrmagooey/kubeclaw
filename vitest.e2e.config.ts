@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
 export default defineConfig({
   test: {
@@ -17,7 +18,7 @@ export default defineConfig({
     testTimeout: 120000, // 2 minutes for e2e tests
     hookTimeout: 120000,
     teardownTimeout: 30000,
-    reporters: ['verbose', 'json'],
+    reporters: ['verbose', 'json', new SkipReporter()],
     outputFile: {
       json: 'e2e/results/test-results.json',
     },
