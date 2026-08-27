@@ -22,6 +22,5 @@ export function buildHttpYaml(spec: HttpCapabilitySpec): string {
     scheduling: spec.scheduling,
     podSecurity: spec.podSecurity,
     capabilityName: spec.name,
-    scope: spec.scope,
   });
 }

@@ -36,20 +36,17 @@ export interface CommonRenderArgs {
   /**
    * Raw (unprefixed) capability name — e.g. "probe", not "kubeclaw-cap-probe".
    * Drives the kubeclaw/capability pod label (NetworkPolicy selection),
-   * KUBECLAW_CAPABILITY env var, and — for cluster scope — the
-   * kubeclaw-capability-<name> ServiceAccount name.
+   * the KUBECLAW_CAPABILITY env var, and the kubeclaw-cap-<name>
+   * ServiceAccount name.
    */
   capabilityName?: string;
-  /**
-   * Deployment scope. Default 'cluster' (matches CapabilityBase.scope).
-   * Group-scoped capabilities use their own credentialing model (no
-   * dedicated ServiceAccount, no Redis IPC env, no credential sidecar).
-   * installCapability()/reconcileAllOnStartup() in ../registry.ts and
-   * ../reconciler.ts never call buildYaml() (this builder) for scope:
-   * "group" specs at all — those are deployed on demand, one per group, by
-   * src/per-group-capabilities/ instead.
-   */
-  scope?: 'cluster' | 'group';
+  // No `scope` field: renderDeploymentAndService() is only ever reached for
+  // scope: "cluster" specs. installCapability()/reconcileAllOnStartup() in
+  // ../registry.ts and applySpec() in ../reconciler.ts gate on
+  // getScope(spec) === 'cluster' before calling buildYaml() (this builder)
+  // at all — group-scoped capabilities are deployed on demand, one per
+  // group, by src/per-group-capabilities/ instead. A second scope check in
+  // here would be an unreachable branch duplicating that gate.
 }
 
 // Mirrors src/config.ts's own fallbacks. Not imported from config.js directly
@@ -111,16 +108,6 @@ const ISTIO_BASE_URL_ENV: Array<{ name: string; value: string }> = [
   { name: 'OPENROUTER_BASE_URL', value: 'http://openrouter.ai' },
 ];
 
-const REDIS_ENV_BLOCK = `            - name: REDIS_URL
-              value: redis://kubeclaw-redis:6379
-            - name: REDIS_USERNAME
-              value: channel
-            - name: REDIS_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: kubeclaw-redis
-                  key: channel-password`;
-
 const TARGET_INDENT = '            '; // 12 spaces (under <probe>: at 10)
 const PROBE_INDENT = '          '; // 10 spaces (container-level)
 const CONTAINER_ITEM_INDENT = '        '; // 8 spaces (containers:/volumes: list items)
@@ -156,7 +143,11 @@ function renderProbeTarget(
 
 function renderTiming(
   probe: ProbeConfig | undefined,
-  fallback: { initialDelaySeconds: number; periodSeconds: number },
+  fallback: {
+    initialDelaySeconds: number;
+    periodSeconds: number;
+    timeoutSeconds?: number;
+  },
 ): string {
   const lines = [
     `${TARGET_INDENT}initialDelaySeconds: ${probe?.initialDelaySeconds ?? fallback.initialDelaySeconds}`,
@@ -164,8 +155,9 @@ function renderTiming(
   ];
   if (probe?.failureThreshold !== undefined)
     lines.push(`${TARGET_INDENT}failureThreshold: ${probe.failureThreshold}`);
-  if (probe?.timeoutSeconds !== undefined)
-    lines.push(`${TARGET_INDENT}timeoutSeconds: ${probe.timeoutSeconds}`);
+  const timeoutSeconds = probe?.timeoutSeconds ?? fallback.timeoutSeconds;
+  if (timeoutSeconds !== undefined)
+    lines.push(`${TARGET_INDENT}timeoutSeconds: ${timeoutSeconds}`);
   return lines.join('\n');
 }
 
@@ -175,12 +167,26 @@ function renderProbes(
   containerPort: number,
 ): string {
   const target = renderProbeTarget(probe, healthPath, containerPort);
+  // The deleted capability-pods.yaml set timeoutSeconds: 5 unconditionally
+  // (vs. the K8s default of 1). Only a truly bare spec (no probe, no
+  // healthPath) needs the default restored here — any explicit probe keeps
+  // relying on its own timeoutSeconds (or the K8s default if it doesn't set one).
+  const bareSpec = probe === undefined && healthPath === undefined;
+  const defaultTimeoutSeconds = bareSpec ? 5 : undefined;
   const readiness =
     `${PROBE_INDENT}readinessProbe:\n${target}\n` +
-    renderTiming(probe, { initialDelaySeconds: 5, periodSeconds: 10 });
+    renderTiming(probe, {
+      initialDelaySeconds: 5,
+      periodSeconds: 10,
+      timeoutSeconds: defaultTimeoutSeconds,
+    });
   const liveness =
     `${PROBE_INDENT}livenessProbe:\n${target}\n` +
-    renderTiming(probe, { initialDelaySeconds: 15, periodSeconds: 30 });
+    renderTiming(probe, {
+      initialDelaySeconds: 15,
+      periodSeconds: 30,
+      timeoutSeconds: defaultTimeoutSeconds,
+    });
   let startup = '';
   if (probe?.startup) {
     const s = probe.startup;
@@ -246,8 +252,7 @@ function reindentList(items: unknown): string {
 }
 
 export function renderDeploymentAndService(a: CommonRenderArgs): string {
-  const isClusterScope = a.scope !== 'group';
-  const injectionMode = isClusterScope ? getInjectionMode() : 'off';
+  const injectionMode = getInjectionMode();
 
   // Defaults match values.yaml's capabilityPod.resources (the static
   // template's fallback when a capability doesn't declare its own),
@@ -260,13 +265,13 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     ? `\n              nvidia.com/gpu: ${a.resources.gpu}`
     : '';
 
-  // Env order mirrors capability-pods.yaml: Redis IPC vars, then
-  // KUBECLAW_CAPABILITY, then operator-supplied env, then credential env.
+  // Env order mirrors capability-pods.yaml: KUBECLAW_CAPABILITY, then
+  // operator-supplied env, then credential env. (The deleted template also
+  // injected REDIS_URL/REDIS_USERNAME/REDIS_ADMIN_PASSWORD here — dropped:
+  // no capability-kind image reads them, and for runtime-registered
+  // capabilities it was a brand-new credential grant with no consumer.)
   const fixedEnvEntries: string[] = [];
-  if (isClusterScope) {
-    fixedEnvEntries.push(REDIS_ENV_BLOCK);
-  }
-  if (isClusterScope && a.capabilityName) {
+  if (a.capabilityName) {
     fixedEnvEntries.push(
       renderEnvEntry('KUBECLAW_CAPABILITY', a.capabilityName),
     );
@@ -307,12 +312,8 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     : '';
   const argsBlock = a.args ? `          args: ${JSON.stringify(a.args)}\n` : '';
 
-  const metricsContainerPort = isClusterScope
-    ? `\n            - containerPort: ${METRICS_PORT}\n              name: metrics`
-    : '';
-  const metricsServicePort = isClusterScope
-    ? `\n    - name: metrics\n      port: ${METRICS_PORT}\n      targetPort: metrics\n      protocol: TCP`
-    : '';
+  const metricsContainerPort = `\n            - containerPort: ${METRICS_PORT}\n              name: metrics`;
+  const metricsServicePort = `\n    - name: metrics\n      port: ${METRICS_PORT}\n      targetPort: metrics\n      protocol: TCP`;
 
   const volumeMounts = a.storage
     ? `          volumeMounts:
@@ -325,26 +326,25 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     ? `\n        kubeclaw/capability: ${a.capabilityName}`
     : '';
 
-  // NOTE on naming: today's serviceaccounts.yaml still creates
-  // kubeclaw-capability-<name> (the static template's scheme). Task C3
-  // (deleting capability-pods.yaml) is planned to rename that SA to
-  // kubeclaw-cap-<name> so it matches deploymentName() — see
-  // task-C3-brief.md. We deliberately target THAT future name (== a.name,
-  // already deploymentName()-prefixed) rather than today's, so C3 doesn't
-  // also need to touch this file. This does mean a capability declared with
-  // credentialInjection.mode != "off" will fail to schedule (missing SA)
-  // until C3 lands — acceptable on a branch that isn't deployed standalone
-  // (see progress.md's C1->C3 ordering hazard), but flag it if that changes.
-  // Group-scoped capabilities use their own credentialing model instead —
-  // gated by the credentialsFrom: 'none' | 'secret' field (types.ts), not by
-  // any pod annotation. (reconciler.ts's applySpec() calls buildYaml()/
-  // applyYamlToK8s() directly; no kubeclaw.io/owner-group annotation is ever
-  // injected on the capabilities builder path — that annotation is stamped
-  // only by job-runner.ts for tool jobs.)
+  // ServiceAccount name matches deploymentName() (a.name is already
+  // prefixed, e.g. kubeclaw-cap-probe). The orchestrator itself creates
+  // this SA (see the serviceAccountDoc below, applied by
+  // src/k8s/job-runner.ts's applyYamlToK8s()) — Helm no longer creates
+  // per-capability ServiceAccounts, so this builder is the single owner of
+  // both the Deployment that references the SA and the SA itself.
   const serviceAccountBlock =
-    isClusterScope && a.capabilityName && injectionMode !== 'off'
+    a.capabilityName && injectionMode !== 'off'
       ? `      serviceAccountName: ${a.name}\n`
       : '';
+  const serviceAccountDoc = serviceAccountBlock
+    ? `apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${a.name}
+  namespace: ${a.namespace}
+---
+`
+    : '';
 
   const wantsSidecarContainer = injectionMode === 'sidecar';
   const sidecarContainerBlock = wantsSidecarContainer
@@ -387,7 +387,7 @@ spec:
 `
     : '';
 
-  return `apiVersion: apps/v1
+  return `${serviceAccountDoc}apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ${a.name}

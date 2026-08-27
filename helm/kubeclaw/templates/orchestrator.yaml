@@ -48,9 +48,15 @@ rules:
     resources: ["services"]
     verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
   # remove_channel: delete the per-channel ServiceAccount (Helm-created).
+  # create: the runtime reconciler creates the per-capability ServiceAccount
+  # itself (src/capabilities/builders/common.ts's renderDeploymentAndService()
+  # emits it; src/k8s/job-runner.ts's applyYamlToK8s() applies it). Without
+  # `create` here, that call 403s, is silently swallowed (create-then-ignore
+  # pattern, matching the PVC case), and the capability's Deployment can never
+  # schedule a pod under credentialInjection.mode != "off" — confirmed live.
   - apiGroups: [""]
     resources: ["serviceaccounts"]
-    verbs: ["get", "list", "delete"]
+    verbs: ["create", "get", "list", "delete"]
   # Admin shell: create per-channel PVCs; RAG capability removal deletes them
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]

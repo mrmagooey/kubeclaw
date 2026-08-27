@@ -41,6 +41,20 @@ describe('renderDeploymentAndService probes', () => {
     expect(c.startupProbe).toBeUndefined();
   });
 
+  it('defaults timeoutSeconds to 5 on a bare spec — the deleted template set it unconditionally (K8s default is 1)', () => {
+    const c = container(renderDeploymentAndService(base));
+    expect(c.readinessProbe.timeoutSeconds).toBe(5);
+    expect(c.livenessProbe.timeoutSeconds).toBe(5);
+  });
+
+  it('does not force a default timeoutSeconds when healthPath is set (not a bare spec)', () => {
+    const c = container(
+      renderDeploymentAndService({ ...base, healthPath: '/healthz' }),
+    );
+    expect(c.readinessProbe.timeoutSeconds).toBeUndefined();
+    expect(c.livenessProbe.timeoutSeconds).toBeUndefined();
+  });
+
   it('derives the httpGet path from healthPath when probe is absent', () => {
     const c = container(
       renderDeploymentAndService({ ...base, healthPath: '/healthz' }),
@@ -263,12 +277,24 @@ describe('renderDeploymentAndService — capability label + service account (par
       else process.env.CREDENTIAL_INJECTION_MODE = original;
     });
 
-    it('sets serviceAccountName to deploymentName() (kubeclaw-cap-<name>) in sidecar mode — the SA name task C3 will create', () => {
+    it('sets serviceAccountName to deploymentName() (kubeclaw-cap-<name>) in sidecar mode, and the builder also emits a matching ServiceAccount doc', () => {
       process.env.CREDENTIAL_INJECTION_MODE = 'sidecar';
-      const ps = podSpec(
-        renderDeploymentAndService({ ...base, capabilityName: 'probe' }),
-      );
+      const yaml = renderDeploymentAndService({
+        ...base,
+        capabilityName: 'probe',
+      });
+      const ps = podSpec(yaml);
       expect(ps.serviceAccountName).toBe(base.name);
+      const docs = parseAllDocuments(yaml).map((d) => d.toJSON());
+      const sa = docs.find((d) => d.kind === 'ServiceAccount');
+      expect(sa.metadata.name).toBe(base.name);
+      expect(sa.metadata.namespace).toBe(base.namespace);
+      // The ServiceAccount doc must precede the Deployment doc so
+      // job-runner.ts's applyYamlToK8s() creates it before pod admission
+      // needs it (documents are applied in order).
+      expect(docs.findIndex((d) => d.kind === 'ServiceAccount')).toBeLessThan(
+        docs.findIndex((d) => d.kind === 'Deployment'),
+      );
     });
 
     it('sets serviceAccountName in istio mode too (SPIFFE identity, no sidecar container)', () => {
@@ -284,37 +310,16 @@ describe('renderDeploymentAndService — capability label + service account (par
       ).toBe(false);
     });
 
-    it('does not set serviceAccountName for group-scoped capabilities (own credentialing model)', () => {
+    it('omits the ServiceAccount doc when serviceAccountName is not set (no capabilityName)', () => {
       process.env.CREDENTIAL_INJECTION_MODE = 'sidecar';
-      const ps = podSpec(
-        renderDeploymentAndService({
-          ...base,
-          capabilityName: 'probe',
-          scope: 'group',
-        }),
-      );
-      expect(ps.serviceAccountName).toBeUndefined();
+      const yaml = renderDeploymentAndService(base);
+      const docs = parseAllDocuments(yaml).map((d) => d.toJSON());
+      expect(docs.some((d) => d.kind === 'ServiceAccount')).toBe(false);
     });
   });
 });
 
-describe('renderDeploymentAndService — Redis IPC + self-identification env (parity with capability-pods.yaml)', () => {
-  it('injects REDIS_URL/REDIS_USERNAME/REDIS_ADMIN_PASSWORD for cluster-scoped capabilities', () => {
-    const c = container(renderDeploymentAndService(base));
-    expect(c.env).toEqual(
-      expect.arrayContaining([
-        { name: 'REDIS_URL', value: 'redis://kubeclaw-redis:6379' },
-        { name: 'REDIS_USERNAME', value: 'channel' },
-      ]),
-    );
-    const adminPassword = c.env.find(
-      (e: { name: string }) => e.name === 'REDIS_ADMIN_PASSWORD',
-    );
-    expect(adminPassword.valueFrom).toEqual({
-      secretKeyRef: { name: 'kubeclaw-redis', key: 'channel-password' },
-    });
-  });
-
+describe('renderDeploymentAndService — self-identification env (parity with capability-pods.yaml)', () => {
   it('injects KUBECLAW_CAPABILITY when capabilityName is set', () => {
     const c = container(
       renderDeploymentAndService({ ...base, capabilityName: 'probe' }),
@@ -324,16 +329,17 @@ describe('renderDeploymentAndService — Redis IPC + self-identification env (pa
     );
   });
 
-  it('omits the Redis block for group-scoped capabilities', () => {
+  it('does not inject any Redis credentials — no capability-kind image consumes them, and it would be a new credential grant for runtime-registered capabilities', () => {
     const c = container(
-      renderDeploymentAndService({ ...base, scope: 'group' }),
+      renderDeploymentAndService({ ...base, capabilityName: 'probe' }),
     );
-    expect(
-      (c.env ?? []).some((e: { name: string }) => e.name === 'REDIS_URL'),
-    ).toBe(false);
+    const names = (c.env ?? []).map((e: { name: string }) => e.name);
+    expect(names).not.toContain('REDIS_URL');
+    expect(names).not.toContain('REDIS_USERNAME');
+    expect(names).not.toContain('REDIS_ADMIN_PASSWORD');
   });
 
-  it('places operator-supplied env after the fixed Redis/capability block', () => {
+  it('places operator-supplied env after the fixed capability-identification block', () => {
     const c = container(
       renderDeploymentAndService({
         ...base,
@@ -361,13 +367,6 @@ describe('renderDeploymentAndService — metrics port (parity with capability-po
         { name: 'metrics', port: 9091, targetPort: 'metrics', protocol: 'TCP' },
       ]),
     );
-  });
-
-  it('omits the metrics port for group-scoped capabilities', () => {
-    const c = container(
-      renderDeploymentAndService({ ...base, scope: 'group' }),
-    );
-    expect(c.ports).toEqual([{ containerPort: 8080, name: 'http' }]);
   });
 
   // Regression: a cluster-scoped Service has two ports (http + metrics). K8s
@@ -426,19 +425,6 @@ describe('renderDeploymentAndService — credential sidecar (parity with capabil
         { name: 'ANTHROPIC_BASE_URL', value: 'http://api.anthropic.com' },
       ]),
     );
-  });
-
-  it('adds neither sidecar nor Redis/SA env for group-scoped capabilities even in sidecar mode', () => {
-    process.env.CREDENTIAL_INJECTION_MODE = 'sidecar';
-    const ps = podSpec(
-      renderDeploymentAndService({
-        ...base,
-        capabilityName: 'probe',
-        scope: 'group',
-      }),
-    );
-    expect(ps.containers).toHaveLength(1);
-    expect(ps.serviceAccountName).toBeUndefined();
   });
 
   it('does not add the sidecar in off mode (default test env)', () => {

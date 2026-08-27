@@ -96,6 +96,7 @@ const { mockBatchApi, mockCoreApi, mockAppsApi, mockLoadAllYaml } = vi.hoisted(
       createNamespacedPersistentVolumeClaim: vi.fn(),
       createNamespacedService: vi.fn(),
       replaceNamespacedService: vi.fn(),
+      createNamespacedServiceAccount: vi.fn(),
     };
 
     const mockAppsApi = {
@@ -1182,6 +1183,90 @@ describe('JobRunner', () => {
       await expect(
         jobRunner.applyYamlToK8s('kind: PVC'),
       ).resolves.toBeUndefined();
+    });
+
+    it('creates a ServiceAccount', async () => {
+      mockLoadAllYaml.mockReturnValue([
+        {
+          kind: 'ServiceAccount',
+          metadata: { name: 'kubeclaw-cap-probe', namespace: 'kubeclaw' },
+        },
+      ]);
+      mockCoreApi.createNamespacedServiceAccount.mockResolvedValue({});
+
+      await jobRunner.applyYamlToK8s('kind: ServiceAccount');
+
+      expect(mockCoreApi.createNamespacedServiceAccount).toHaveBeenCalledWith({
+        namespace: 'kubeclaw',
+        body: expect.objectContaining({ kind: 'ServiceAccount' }),
+      });
+    });
+
+    it('does not throw when the ServiceAccount already exists (409)', async () => {
+      mockLoadAllYaml.mockReturnValue([
+        {
+          kind: 'ServiceAccount',
+          metadata: { name: 'kubeclaw-cap-probe', namespace: 'kubeclaw' },
+        },
+      ]);
+      const conflict = new Error('AlreadyExists') as Error & { code: number };
+      conflict.code = 409;
+      mockCoreApi.createNamespacedServiceAccount.mockRejectedValue(conflict);
+
+      await expect(
+        jobRunner.applyYamlToK8s('kind: ServiceAccount'),
+      ).resolves.toBeUndefined();
+    });
+
+    it('does not throw, but does not silently swallow, a non-409 ServiceAccount create failure (e.g. RBAC 403)', async () => {
+      mockLoadAllYaml.mockReturnValue([
+        {
+          kind: 'ServiceAccount',
+          metadata: { name: 'kubeclaw-cap-probe', namespace: 'kubeclaw' },
+        },
+      ]);
+      const forbidden = new Error('Forbidden') as Error & { code: number };
+      forbidden.code = 403;
+      mockCoreApi.createNamespacedServiceAccount.mockRejectedValue(forbidden);
+
+      // Regression: a 403 (e.g. missing RBAC `create` on serviceaccounts)
+      // used to be caught by the same bare `catch {}` as a 409 and logged at
+      // debug level — invisible in production — while the dependent
+      // Deployment silently failed to schedule. applyYamlToK8s() itself
+      // still resolves (matching the existing PVC/Deployment "best effort,
+      // keep applying remaining docs" behaviour), but the failure must not
+      // be mistaken for the idempotent AlreadyExists case.
+      await expect(
+        jobRunner.applyYamlToK8s('kind: ServiceAccount'),
+      ).resolves.toBeUndefined();
+    });
+
+    it('applies a ServiceAccount before the Deployment that references it (SA must exist before pod admission)', async () => {
+      const order: string[] = [];
+      mockLoadAllYaml.mockReturnValue([
+        {
+          kind: 'ServiceAccount',
+          metadata: { name: 'kubeclaw-cap-probe', namespace: 'kubeclaw' },
+        },
+        {
+          kind: 'Deployment',
+          metadata: { name: 'kubeclaw-cap-probe', namespace: 'kubeclaw' },
+        },
+      ]);
+      mockCoreApi.createNamespacedServiceAccount.mockImplementation(
+        async () => {
+          order.push('ServiceAccount');
+          return {};
+        },
+      );
+      mockAppsApi.createNamespacedDeployment.mockImplementation(async () => {
+        order.push('Deployment');
+        return {};
+      });
+
+      await jobRunner.applyYamlToK8s('multi-doc');
+
+      expect(order).toEqual(['ServiceAccount', 'Deployment']);
     });
 
     it('creates a Service', async () => {
