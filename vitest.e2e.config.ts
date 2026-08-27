@@ -14,6 +14,18 @@ export default defineConfig({
       'e2e/results',
       'e2e/.pre-merge-backup/**',
       'e2e/minikube-live*.test.ts',
+      // live-llm.test.ts owns its own setup (no minikube/helm) and probes
+      // LIVE_LLM_BASE_URL (default localhost:11434, the Ollama default) at
+      // module load. e2e/setup.ts's global mock LLM server also binds
+      // localhost:11434 for every other e2e file, and that port is shared
+      // across concurrent agents/processes on this host — so whenever any
+      // e2e run (this file's own or a sibling file's, in this worktree or
+      // another agent's) has that mock server up, the probe sees it as a
+      // reachable "provider" and the suite runs its assertions against
+      // canned mock replies instead of skipping. It has its own dedicated
+      // config (vitest.live-llm.config.ts / npm run test:live-llm) which
+      // does not start the mock server — run it only there.
+      'e2e/live-llm.test.ts',
     ],
     testTimeout: 120000, // 2 minutes for e2e tests
     hookTimeout: 120000,
