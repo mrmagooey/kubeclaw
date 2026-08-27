@@ -30,9 +30,13 @@
  *      that inspects `active[]` (reads them) go through `/chat`, copying the proven
  *      pattern from minikube-live-channel-upgrade.test.ts's `postChatAndCollectReply`.
  *      Caveat: this makes those specific assertions depend on the live e2e LLM correctly
- *      relaying the tool's raw JSON result in its final chat reply — the same soft
- *      dependency every admin-shell e2e test that reads a tool's structured return value
- *      through `/chat` already carries (there is no `/tools` HTTP endpoint — see below).
+ *      relaying the tool's raw JSON result in its final chat reply. Sibling `/chat` tests
+ *      depend on the LLM following instructions too, but asking it to echo a tool's raw
+ *      JSON for parsing is specific to this file — no other e2e test does it, so treat it
+ *      as a novel dependency rather than a proven one. It is accepted here only because
+ *      `active[]` lives solely in the live process's memory and there is no `/tools` HTTP
+ *      endpoint (see below), so no side-channel exists. `extractJson` fails loud with the
+ *      raw reply embedded rather than mis-parsing quietly.
  *
  * Sequencing: `bootstrap_channel_from_skill` (chat) starts the instance in the live
  * orchestrator, which is also what makes AC2 possible — the orchestrator's own
