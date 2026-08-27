@@ -2082,16 +2082,24 @@ describe('JobRunner', () => {
       vi.mocked(configModule.getInjectionMode).mockReturnValue('sidecar');
     });
 
-    it('appends credential-sidecar container and adds HTTPS_PROXY (raw keys pass through without catalog)', () => {
+    it('appends credential-sidecar as a native init-sidecar (not a regular container) and adds HTTPS_PROXY (raw keys pass through without catalog)', () => {
       // Without catalog entries the LLM key stripping is entirely catalog-driven.
       // The sidecar machinery only adds the Envoy container and proxy env vars.
       const manifest = jobRunner.generateJobManifest(credInjectionSpec);
       const containers = manifest.spec?.template?.spec?.containers ?? [];
-      expect(containers).toHaveLength(2);
+      const initContainers = manifest.spec?.template?.spec?.initContainers ?? [];
+      // Regression: the credential-sidecar must NOT be a regular container —
+      // Envoy never exits on its own, so a plain `containers` entry would keep
+      // the Job's pod running forever after "agent" finishes, and the Job
+      // would never reach Succeeded/Failed until activeDeadlineSeconds fires.
+      expect(containers).toHaveLength(1);
       expect(containers.some((c) => c.name === 'credential-sidecar')).toBe(
+        false,
+      );
+      expect(initContainers.some((c) => c.name === 'credential-sidecar')).toBe(
         true,
       );
-      const main = containers.find((c) => c.name !== 'credential-sidecar')!;
+      const main = containers[0]!;
       const envNames = (main.env ?? []).map((e) => e.name);
       // Keys pass through as secretKeyRefs when no catalog covers them
       expect(envNames).toContain('ANTHROPIC_API_KEY');
@@ -2121,14 +2129,17 @@ describe('JobRunner', () => {
       expect(volumeNames).not.toContain('egress-ca');
     });
 
-    it('credential-sidecar container uses correct image and port', () => {
+    it('credential-sidecar init-container uses correct image, port, and restartPolicy', () => {
       const manifest = jobRunner.generateJobManifest(credInjectionSpec);
-      const sidecar = manifest.spec?.template?.spec?.containers?.find(
+      const sidecar = manifest.spec?.template?.spec?.initContainers?.find(
         (c) => c.name === 'credential-sidecar',
       );
       expect(sidecar).toBeDefined();
       expect(sidecar?.image).toBe('envoyproxy/envoy:v1.31-latest');
       expect(sidecar?.ports?.[0]?.containerPort).toBe(8443);
+      // K8s 1.29+ native-sidecar marker — required so kubelet terminates Envoy
+      // once the main "agent" container exits, letting the Job complete.
+      expect((sidecar as any)?.restartPolicy).toBe('Always');
     });
   });
 
@@ -2447,14 +2458,14 @@ describe('JobRunner', () => {
       expect(names).toContain('OPENROUTER_API_KEY');
     });
 
-    it('still injects the Envoy sidecar container when mode=sidecar and auditOnly=true', () => {
+    it('still injects the Envoy sidecar as a native init-sidecar when mode=sidecar and auditOnly=true', () => {
       process.env.CREDENTIAL_INJECTION_MODE = 'sidecar';
       process.env.CREDENTIAL_INJECTION_AUDIT_ONLY = 'true';
       const manifest = runner.generateJobManifest(makeSpec());
-      const containerNames = manifest.spec!.template.spec!.containers.map(
-        (c: any) => c.name,
-      );
-      expect(containerNames).toContain('credential-sidecar');
+      const initContainerNames = (
+        manifest.spec!.template.spec!.initContainers ?? []
+      ).map((c: any) => c.name);
+      expect(initContainerNames).toContain('credential-sidecar');
     });
 
     it('does NOT inject sidecar or strip envs when mode=off', () => {
