@@ -1,5 +1,9 @@
 import { getEntriesForChannel, listCapabilities } from './registry.js';
-import type { CapabilityDiscoveryEntry, GroupMcpEntry } from './types.js';
+import type {
+  CapabilityDiscoveryEntry,
+  GroupMcpEntry,
+  HookPoint,
+} from './types.js';
 import { getCachedSchemas } from '../per-group-capabilities/schema-cache.js';
 import { getScope } from '../per-group-capabilities/types.js';
 
@@ -29,6 +33,26 @@ export function getHttpEntry(
     (e): e is Extract<CapabilityDiscoveryEntry, { kind: 'http' }> =>
       e.kind === 'http' && e.name === name,
   );
+}
+
+/**
+ * Hooks subscribed to `point`, in dispatch order (order asc, then name asc).
+ * The dispatcher relies on this ordering and does not re-sort.
+ */
+export function getHookEntries(
+  channelName: string,
+  point: HookPoint,
+): Array<Extract<CapabilityDiscoveryEntry, { kind: 'hook' }>> {
+  return getEntriesForChannel(channelName)
+    .filter(
+      (e): e is Extract<CapabilityDiscoveryEntry, { kind: 'hook' }> =>
+        e.kind === 'hook' && e.kindMetadata.hookPoints.includes(point),
+    )
+    .sort(
+      (a, b) =>
+        a.kindMetadata.order - b.kindMetadata.order ||
+        a.name.localeCompare(b.name),
+    );
 }
 
 export function getWorkflowEntry(

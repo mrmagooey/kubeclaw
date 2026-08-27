@@ -204,12 +204,38 @@ export interface WorkflowCapabilitySpec extends CapabilityBase {
   kind: 'workflow';
 }
 
+/**
+ * Named points at which admin-registered hook containers are invoked. This
+ * array is the single source of truth — `HookPoint` is derived from it, so
+ * adding a point here is the only edit needed; the type cannot drift out of
+ * sync because it has no independent literal list to fall out of date.
+ */
+export const HOOK_POINTS = ['tool.pre', 'tool.post'] as const;
+export type HookPoint = (typeof HOOK_POINTS)[number];
+
+export interface HookCapabilitySpec extends CapabilityBase {
+  kind: 'hook';
+  /** Points this hook subscribes to. Must be non-empty. */
+  hookPoints: HookPoint[];
+  /** Ascending dispatch order within a point; ties broken by name. Default 0. */
+  order?: number;
+  /** Behaviour on timeout / unreachable / malformed response. Default 'fail'. */
+  failurePolicy?: 'fail' | 'ignore';
+  /** Per-call timeout in ms. Default 3000, clamped to 10000. */
+  timeoutMs?: number;
+  /** Exact tool names. Omitted = the default scope rule (see src/hooks/types.ts). */
+  tools?: string[];
+  /** POST path on the hook container. Default '/hook'. */
+  path?: string;
+}
+
 export type CapabilitySpec =
   | McpCapabilitySpec
   | RagCapabilitySpec
   | TranscriptionCapabilitySpec
   | HttpCapabilitySpec
-  | WorkflowCapabilitySpec;
+  | WorkflowCapabilitySpec
+  | HookCapabilitySpec;
 
 export type CapabilityKind = CapabilitySpec['kind'];
 
@@ -288,6 +314,21 @@ export type CapabilityDiscoveryEntry =
       kind: 'workflow';
       endpoint: string;
       kindMetadata: Record<string, never>;
+      state?: 'ready' | 'warming' | 'failed';
+      error?: string;
+    }
+  | {
+      name: string;
+      kind: 'hook';
+      endpoint: string;
+      kindMetadata: {
+        hookPoints: HookPoint[];
+        order: number;
+        failurePolicy: 'fail' | 'ignore';
+        timeoutMs: number;
+        path: string;
+        tools?: string[];
+      };
       state?: 'ready' | 'warming' | 'failed';
       error?: string;
     }

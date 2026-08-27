@@ -274,6 +274,27 @@ perGroupCapabilities: []
 #         limits:
 #           memory: "512Mi"
 #           cpu: "500m"
+#
+# A hook capability (kind: hook) is called by channel pods before/after each
+# eligible tool call to mutate or deny it. See docs/HOOKS.md.
+#
+#   capabilities:
+#     tool-guard:
+#       kind: hook
+#       image: example/tool-guard:1
+#       hookPoints: [tool.pre, tool.post]
+#       order: 0
+#       failurePolicy: fail      # 'ignore' for audit/logging hooks
+#       timeoutMs: 3000
+#       # tools: [search_web]    # omit = all tools that execute outside the channel pod
+#
+# NOTE: entries under this `capabilities:` block get their Deployment/Service
+# rendered by capability-pods.yaml, but the orchestrator never registers them —
+# it is not wired to ingest them at startup, so they are never persisted,
+# health-probed, or broadcast to channels for discovery. The pod runs but is
+# unreachable via the capability system. To actually register a hook (or any
+# capability), use the admin shell's `install_capability` — see docs/HOOKS.md
+# and docs/INSTALLING_A_CHANNEL.md.
 capabilities:
   filesystem:
     kind: mcp

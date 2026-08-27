@@ -73,6 +73,11 @@ All notable changes to KubeClaw will be documented in this file.
   entries with `scope: group`, leaving their deployment to the
   orchestrator reconciler. Prevents double-deployment of group-scoped
   capabilities.
+- **New `hook` capability kind.** Admins register a container that channel
+  pods call at `tool.pre`/`tool.post` to allow, deny, or mutate a tool call.
+  Reuses the capability pipeline (`install_capability` via the admin shell,
+  persistence, reconciliation, health probing, `channels[]` ACL). See
+  `docs/HOOKS.md`.
 
 ### Fixes
 

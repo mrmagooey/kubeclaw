@@ -157,7 +157,10 @@ vi.mock('./router.js', async (importOriginal) => {
 // ── Imports under test ────────────────────────────────────────────────────────
 
 import { getAllCapabilities } from './capabilities/db.js';
-import { handleCapabilitiesUpdate } from './channel-runner.js';
+import {
+  handleCapabilitiesUpdate,
+  syncCapabilitiesToLocalDb,
+} from './channel-runner.js';
 import { resetRagProvider } from './rag/provider.js';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
@@ -290,6 +293,107 @@ describe('handleCapabilitiesUpdate — transcription sync', () => {
     } as never);
     expect(
       getAllCapabilities().filter((c) => c.kind === 'transcription'),
+    ).toHaveLength(0);
+  });
+});
+
+describe('syncCapabilitiesToLocalDb — hook sync', () => {
+  it('mirrors a hook entry into the local DB with its kindMetadata intact', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'guard',
+        kind: 'hook',
+        endpoint: 'http://kubeclaw-cap-guard:8080',
+        kindMetadata: {
+          hookPoints: ['tool.pre'],
+          order: 3,
+          failurePolicy: 'ignore',
+          timeoutMs: 2000,
+          path: '/check',
+          tools: ['search_web'],
+        },
+      },
+    ]);
+    const stored = getAllCapabilities().find((c) => c.name === 'guard');
+    expect(stored).toMatchObject({
+      kind: 'hook',
+      hookPoints: ['tool.pre'],
+      order: 3,
+      failurePolicy: 'ignore',
+      timeoutMs: 2000,
+      path: '/check',
+      tools: ['search_web'],
+    });
+  });
+
+  it('skips a hook entry with an empty hookPoints array', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'noop-hook',
+        kind: 'hook',
+        endpoint: 'http://x:8080',
+        kindMetadata: { hookPoints: [] },
+      },
+    ]);
+    expect(
+      getAllCapabilities().filter((c) => c.name === 'noop-hook'),
+    ).toHaveLength(0);
+  });
+
+  it('skips a hook entry missing hookPoints entirely', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'malformed-hook',
+        kind: 'hook',
+        endpoint: 'http://x:8080',
+        kindMetadata: {},
+      },
+    ]);
+    expect(
+      getAllCapabilities().filter((c) => c.name === 'malformed-hook'),
+    ).toHaveLength(0);
+  });
+
+  it('derives endpointScheme from the entry endpoint so an https hook is not called in plaintext', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'secure-guard',
+        kind: 'hook',
+        endpoint: 'https://kubeclaw-cap-secure-guard:8443',
+        kindMetadata: { hookPoints: ['tool.pre'] },
+      },
+    ]);
+    const stored = getAllCapabilities().find((c) => c.name === 'secure-guard');
+    expect(stored).toMatchObject({ endpointScheme: 'https' });
+  });
+
+  it('deletes the stale row when an update for an existing hook becomes malformed', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'flaky-hook',
+        kind: 'hook',
+        endpoint: 'http://x:8080',
+        kindMetadata: { hookPoints: ['tool.pre'] },
+      },
+    ]);
+    expect(
+      getAllCapabilities().filter((c) => c.name === 'flaky-hook'),
+    ).toHaveLength(1);
+
+    // Same name reappears in the incoming set (so the delete-stale pass at the
+    // top of syncCapabilitiesToLocalDb spares it), but this time the
+    // kindMetadata is malformed. The old row must not be left firing with
+    // stale config.
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'flaky-hook',
+        kind: 'hook',
+        endpoint: 'http://x:8080',
+        kindMetadata: {},
+      },
+    ]);
+    expect(
+      getAllCapabilities().filter((c) => c.name === 'flaky-hook'),
     ).toHaveLength(0);
   });
 });
