@@ -63,6 +63,45 @@ const CREDENTIAL_SIDECAR_PORT = parseInt(
 );
 const METRICS_PORT = parseInt(process.env.METRICS_PORT ?? '9091', 10);
 
+// Default resources for a capability that declares no `resources:` of its
+// own. Sourced from values.yaml's capabilityPod.resources via the
+// orchestrator's CAPABILITY_POD_RESOURCES_VALUES env var (raw K8s
+// requests/limits shape, set by orchestrator.yaml). Falls back to
+// values.yaml's own defaults (256Mi/100m req, 512Mi/500m limit) if the env
+// var is absent or unparseable, so unit tests and non-Helm invocations still
+// get a sane default.
+interface RawPodResources {
+  requests?: { memory?: string; cpu?: string };
+  limits?: { memory?: string; cpu?: string };
+}
+function parseDefaultPodResources(): {
+  memReq: string;
+  memLim: string;
+  cpuReq: string;
+  cpuLim: string;
+} {
+  const fallback = {
+    memReq: '256Mi',
+    memLim: '512Mi',
+    cpuReq: '100m',
+    cpuLim: '500m',
+  };
+  const raw = process.env.CAPABILITY_POD_RESOURCES_VALUES;
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as RawPodResources;
+    return {
+      memReq: parsed.requests?.memory ?? fallback.memReq,
+      cpuReq: parsed.requests?.cpu ?? fallback.cpuReq,
+      memLim: parsed.limits?.memory ?? fallback.memLim,
+      cpuLim: parsed.limits?.cpu ?? fallback.cpuLim,
+    };
+  } catch {
+    return fallback;
+  }
+}
+const DEFAULT_POD_RESOURCES = parseDefaultPodResources();
+
 // keep in sync with helm/kubeclaw/templates/_helpers.tpl kubeclaw.istioBaseUrlEnv
 const ISTIO_BASE_URL_ENV: Array<{ name: string; value: string }> = [
   { name: 'OPENAI_BASE_URL', value: 'http://api.openai.com' },
@@ -197,13 +236,12 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
   const injectionMode = isClusterScope ? getInjectionMode() : 'off';
 
   // Defaults match values.yaml's capabilityPod.resources (the static
-  // template's fallback when a capability doesn't declare its own). Full
-  // operator configurability of this default via orchestrator.yaml env is
-  // deferred to Task C2, which already edits that file.
-  const memReq = a.resources?.memoryRequest ?? '256Mi';
-  const memLim = a.resources?.memoryLimit ?? '512Mi';
-  const cpuReq = a.resources?.cpuRequest ?? '100m';
-  const cpuLim = a.resources?.cpuLimit ?? '500m';
+  // template's fallback when a capability doesn't declare its own),
+  // sourced from CAPABILITY_POD_RESOURCES_VALUES (see parseDefaultPodResources).
+  const memReq = a.resources?.memoryRequest ?? DEFAULT_POD_RESOURCES.memReq;
+  const memLim = a.resources?.memoryLimit ?? DEFAULT_POD_RESOURCES.memLim;
+  const cpuReq = a.resources?.cpuRequest ?? DEFAULT_POD_RESOURCES.cpuReq;
+  const cpuLim = a.resources?.cpuLimit ?? DEFAULT_POD_RESOURCES.cpuLim;
   const gpuLine = a.resources?.gpu
     ? `\n              nvidia.com/gpu: ${a.resources.gpu}`
     : '';

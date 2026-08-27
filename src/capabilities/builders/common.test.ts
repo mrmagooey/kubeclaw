@@ -120,6 +120,49 @@ describe('renderDeploymentAndService scheduling/security/gpu', () => {
     });
   });
 
+  it('honours CAPABILITY_POD_RESOURCES_VALUES (operator override of the default) — C2 fix', async () => {
+    const original = process.env.CAPABILITY_POD_RESOURCES_VALUES;
+    process.env.CAPABILITY_POD_RESOURCES_VALUES = JSON.stringify({
+      requests: { memory: '1Gi', cpu: '250m' },
+      limits: { memory: '2Gi', cpu: '750m' },
+    });
+    vi.resetModules();
+    try {
+      const { renderDeploymentAndService: render } =
+        await import('./common.js');
+      const c = podSpec(render(base)).containers[0];
+      expect(c.resources).toEqual({
+        requests: { memory: '1Gi', cpu: '250m' },
+        limits: { memory: '2Gi', cpu: '750m' },
+      });
+    } finally {
+      if (original === undefined)
+        delete process.env.CAPABILITY_POD_RESOURCES_VALUES;
+      else process.env.CAPABILITY_POD_RESOURCES_VALUES = original;
+      vi.resetModules();
+    }
+  });
+
+  it('falls back to values.yaml defaults when CAPABILITY_POD_RESOURCES_VALUES is unparseable JSON', async () => {
+    const original = process.env.CAPABILITY_POD_RESOURCES_VALUES;
+    process.env.CAPABILITY_POD_RESOURCES_VALUES = '{not json';
+    vi.resetModules();
+    try {
+      const { renderDeploymentAndService: render } =
+        await import('./common.js');
+      const c = podSpec(render(base)).containers[0];
+      expect(c.resources).toEqual({
+        requests: { memory: '256Mi', cpu: '100m' },
+        limits: { memory: '512Mi', cpu: '500m' },
+      });
+    } finally {
+      if (original === undefined)
+        delete process.env.CAPABILITY_POD_RESOURCES_VALUES;
+      else process.env.CAPABILITY_POD_RESOURCES_VALUES = original;
+      vi.resetModules();
+    }
+  });
+
   it('renders gpu into requests and limits', () => {
     const c = podSpec(
       renderDeploymentAndService({ ...base, resources: { gpu: 2 } }),
