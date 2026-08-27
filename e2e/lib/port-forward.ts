@@ -65,6 +65,29 @@ export function freePort(port: number): void {
   spawnSync('fuser', ['-k', `${port}/tcp`], { stdio: 'ignore' });
 }
 
+/**
+ * Kill `proc` and everything under it. `proc` is always spawned detached
+ * (its pid is also its process-group id), so signaling `-pid` reaches
+ * grandchildren too — required for `reconnect: true`, where `proc` is a
+ * `bash -c 'while true; do kubectl ...; done'` wrapper: a plain
+ * `proc.kill()` only kills bash and orphans the running `kubectl`, which
+ * keeps the local port bound. Never throws; safe to call after the process
+ * has already exited.
+ */
+function killGroup(proc: ChildProcess): void {
+  if (proc.pid == null) return;
+  try {
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch {
+    // Group already gone (ESRCH) — fall back to a direct kill, just in case.
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // Already exited — fine.
+    }
+  }
+}
+
 /** Poll a raw TCP connect to `port` until it succeeds or `timeoutMs` elapses. */
 export async function waitForPortOpen(
   port: number,
@@ -116,6 +139,7 @@ export async function startPortForward(
       `|| true; sleep ${delaySec}; done`;
     proc = spawn('bash', ['-c', cmd], {
       stdio: ['ignore', 'ignore', stdio === 'inherit' ? 'inherit' : 'ignore'],
+      detached: true,
     });
   } else {
     const args = [
@@ -126,38 +150,44 @@ export async function startPortForward(
       opts.target,
       `${opts.localPort}:${opts.remotePort}`,
     ];
-    proc = spawn('kubectl', args, { stdio, detached: false });
+    proc = spawn('kubectl', args, { stdio, detached: true });
   }
 
-  const probeTimeoutMs = opts.probeTimeoutMs ?? 30_000;
-  if (opts.probe) {
-    const intervalMs = opts.probeIntervalMs ?? 1000;
-    const deadline = Date.now() + probeTimeoutMs;
-    let ready = false;
-    while (Date.now() < deadline) {
-      if (await opts.probe()) {
-        ready = true;
-        break;
-      }
-      await sleep(intervalMs);
-    }
-    if (!ready) {
-      throw new Error(
-        `Port-forward to localhost:${opts.localPort} not ready after ${probeTimeoutMs}ms`,
-      );
-    }
-  } else {
-    await waitForPortOpen(opts.localPort, probeTimeoutMs);
-  }
-
-  return {
-    proc,
-    stop() {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // Already exited — fine.
-      }
-    },
+  let stopped = false;
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    killGroup(proc);
   };
+
+  // Any failure past this point must kill `proc` before propagating —
+  // otherwise the caller never gets the handle back and the port-forward
+  // (or, in reconnect mode, the whole respawn loop) leaks past the test.
+  try {
+    const probeTimeoutMs = opts.probeTimeoutMs ?? 30_000;
+    if (opts.probe) {
+      const intervalMs = opts.probeIntervalMs ?? 1000;
+      const deadline = Date.now() + probeTimeoutMs;
+      let ready = false;
+      while (Date.now() < deadline) {
+        if (await opts.probe()) {
+          ready = true;
+          break;
+        }
+        await sleep(intervalMs);
+      }
+      if (!ready) {
+        throw new Error(
+          `Port-forward to localhost:${opts.localPort} not ready after ${probeTimeoutMs}ms`,
+        );
+      }
+    } else {
+      await waitForPortOpen(opts.localPort, probeTimeoutMs);
+    }
+  } catch (err) {
+    stop();
+    throw err;
+  }
+
+  return { proc, stop };
 }
