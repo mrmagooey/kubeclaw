@@ -8,18 +8,26 @@
  *   - Bootstrap history is pruned after BOOTSTRAP_HISTORY_RETENTION_HOURS expires.
  *
  * Strategy:
- *   - Use the admin-shell IPC HTTP API (POST /tools with tool_name / input).
+ *   - Call admin-shell tools via `kubectl exec` into the orchestrator pod, invoking
+ *     `executeTool()` from the built admin-shell module directly (no LLM, no HTTP —
+ *     see `runAdminTool` below). admin-shell.ts wires exactly three HTTP routes
+ *     (`/`, `/events`, `POST /chat`) — there is no `/tools` HTTP endpoint — so this
+ *     is the proven pattern used by sibling e2e files (e.g.
+ *     minikube-live-channel-declarative-install-remove.test.ts,
+ *     minikube-live-channel-sidecar.test.ts, specialist-catalog.test.ts) for
+ *     deterministic single-tool invocations that must not depend on an LLM
+ *     interpreting free text.
  *   - Start a real bootstrap via bootstrap_channel_from_skill so we have a live active entry.
  *   - Call bootstrap_status to confirm the active entry appears.
- *   - Let the bootstrap time out (or call commit_channel_config via a stub) to produce a
- *     recent[] entry, then restart the orchestrator pod and confirm recent[] persists.
+ *   - Let the bootstrap time out to produce a recent[] entry, then restart the
+ *     orchestrator pod and confirm recent[] persists.
  *   - Use the channel_type_filter param to filter to only that channel type.
  *   - Confirm that setting BOOTSTRAP_HISTORY_RETENTION_HOURS=0 disables GC (no rows deleted
  *     on the first GC tick).
  *
  * Prerequisites:
  *   - minikube-live global setup (e2e/minikube-live-setup.ts) — the orchestrator must be
- *     deployed and accessible at KUBECLAW_LIVE_ADMIN_LOCAL_PORT.
+ *     deployed and reachable via `kubectl exec deployment/kubeclaw-orchestrator`.
  *   - A bootstrap skill "bootstrap-telegram" must be registered in the
  *     kubeclaw-bootstrap-skills ConfigMap (injected by the e2e setup helm values).
  *
@@ -30,39 +38,16 @@
  *   AC5: BOOTSTRAP_HISTORY_RETENTION_HOURS=0 means no GC scheduled (row count unchanged)
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import {
-  KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
-  KUBECLAW_LIVE_ADMIN_USERNAME,
-} from './minikube-live-setup.js';
 
 const NAMESPACE = 'kubeclaw-live';
-const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
 const INSTANCE_NAME = 'e2e-bs-status-test';
 const CHANNEL_TYPE = 'telegram';
 const SKILL_NAME = 'bootstrap-telegram';
 
 /** Timeout for this entire test file — we wait for pod timeouts */
 const FILE_TIMEOUT_MS = 8 * 60 * 1000; // 8 minutes
-
-function basicAuth(user: string, pass: string): string {
-  return 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64');
-}
-
-function getAdminPassword(): string {
-  const r = spawnSync(
-    'kubectl',
-    [
-      'get', 'secret', 'kubeclaw-admin-password',
-      '-n', NAMESPACE,
-      '-o', 'jsonpath={.data.password}',
-    ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: 10_000 },
-  );
-  if (r.status !== 0) throw new Error('Could not fetch admin password: ' + r.stderr);
-  return Buffer.from(r.stdout.trim(), 'base64').toString('utf8');
-}
 
 function kubectl(
   args: string[],
@@ -85,26 +70,47 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * POST to the admin-shell tools endpoint and return the parsed JSON response.
- * admin-shell exposes tools via POST /tools with { tool_name, input }.
+ * Call an admin-shell tool by `kubectl exec`-ing into the running orchestrator
+ * pod and invoking `executeTool()` directly from the built module. No HTTP, no
+ * LLM — matches the pattern in minikube-live-channel-declarative-install-remove.test.ts.
  */
-async function callTool(
+function runAdminTool(
   toolName: string,
   input: Record<string, unknown>,
-  adminPassword: string,
-): Promise<unknown> {
-  const resp = await fetch(`${ADMIN_URL}/tools`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: basicAuth(KUBECLAW_LIVE_ADMIN_USERNAME, adminPassword),
-    },
-    body: JSON.stringify({ tool_name: toolName, input }),
-  });
-  if (!resp.ok) {
-    throw new Error(`/tools returned ${resp.status}: ${await resp.text()}`);
+  opts: { timeout?: number } = {},
+): { ok: boolean; stdout: string; stderr: string } {
+  const script = `import('/app/dist/admin-shell.js').then(async m => {
+  const result = await m.executeTool(${JSON.stringify(toolName)}, ${JSON.stringify(input)});
+  process.stdout.write(result + '\\n');
+}).catch(e => { process.stderr.write(String(e) + '\\n'); process.exit(1); });`;
+  const r = spawnSync(
+    'kubectl',
+    [
+      '-n', NAMESPACE,
+      'exec', 'deployment/kubeclaw-orchestrator',
+      '-c', 'orchestrator',
+      '--', 'node', '--input-type=module', '-e', script,
+    ],
+    { encoding: 'utf8', stdio: 'pipe', timeout: opts.timeout ?? 60_000 },
+  );
+  return { ok: r.status === 0, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/** Run a tool call, return the raw string result. Throws if the exec itself failed. */
+function callTool(toolName: string, input: Record<string, unknown>): string {
+  const r = runAdminTool(toolName, input);
+  if (!r.ok) {
+    throw new Error(`executeTool(${toolName}) failed: ${r.stderr || r.stdout}`);
   }
-  return resp.json();
+  return r.stdout.trim();
+}
+
+/** Run a tool call and JSON-parse the result (bootstrap_status always returns JSON). */
+function callToolJson<T = unknown>(
+  toolName: string,
+  input: Record<string, unknown>,
+): T {
+  return JSON.parse(callTool(toolName, input)) as T;
 }
 
 /** Wait for a kubectl condition with a poll loop. */
@@ -124,12 +130,6 @@ async function waitForKubectl(
 }
 
 // ── Test state ─────────────────────────────────────────────────────────────────
-
-let adminPassword: string;
-
-beforeAll(async () => {
-  adminPassword = getAdminPassword();
-}, 30_000);
 
 afterAll(async () => {
   // Best-effort cleanup: delete the bootstrap Job and PVC if they still exist.
@@ -152,12 +152,15 @@ describe(
   () => {
     it(
       'AC1: bootstrap_status returns { active, recent } shape',
-      async () => {
-        const result = await callTool('bootstrap_status', {}, adminPassword);
+      () => {
+        const result = callToolJson<{ active: unknown[]; recent: unknown[] }>(
+          'bootstrap_status',
+          {},
+        );
         expect(result).toHaveProperty('active');
         expect(result).toHaveProperty('recent');
-        expect(Array.isArray((result as Record<string, unknown>).active)).toBe(true);
-        expect(Array.isArray((result as Record<string, unknown>).recent)).toBe(true);
+        expect(Array.isArray(result.active)).toBe(true);
+        expect(Array.isArray(result.recent)).toBe(true);
       },
       30_000,
     );
@@ -165,26 +168,23 @@ describe(
     it(
       'AC1: active[] includes a live bootstrap after bootstrap_channel_from_skill',
       async () => {
-        // Start a bootstrap so we have an active entry.
-        const startResult = await callTool(
-          'bootstrap_channel_from_skill',
-          {
-            skill_name: SKILL_NAME,
-            channel_type: CHANNEL_TYPE,
-            instance_name: INSTANCE_NAME,
-          },
-          adminPassword,
-        );
-        expect(startResult).toHaveProperty('bootstrapJobId');
+        // Start a bootstrap so we have an active entry. handleBootstrapChannelFromSkill
+        // returns a human-readable text summary (not JSON) — extract the job id from it.
+        const startOutput = callTool('bootstrap_channel_from_skill', {
+          skill_name: SKILL_NAME,
+          channel_type: CHANNEL_TYPE,
+          instance_name: INSTANCE_NAME,
+        });
+        expect(startOutput).toMatch(/Bootstrap started successfully/);
+        expect(startOutput).toMatch(/bootstrapJobId:\s*\S+/);
 
         // Give the Job a moment to register in the in-memory map.
         await sleep(3_000);
 
-        const statusResult = (await callTool(
-          'bootstrap_status',
-          {},
-          adminPassword,
-        )) as { active: Array<Record<string, unknown>>; recent: unknown[] };
+        const statusResult = callToolJson<{
+          active: Array<Record<string, unknown>>;
+          recent: unknown[];
+        }>('bootstrap_status', {});
 
         const entry = statusResult.active.find(
           (e) => e.instanceName === INSTANCE_NAME,
@@ -198,12 +198,11 @@ describe(
 
     it(
       'AC3: channel_type_filter filters active and recent entries',
-      async () => {
-        const statusResult = (await callTool(
+      () => {
+        const statusResult = callToolJson<{ active: unknown[]; recent: unknown[] }>(
           'bootstrap_status',
           { channel_type_filter: 'nonexistent-type' },
-          adminPassword,
-        )) as { active: unknown[]; recent: unknown[] };
+        );
 
         expect(statusResult.active).toHaveLength(0);
         expect(statusResult.recent).toHaveLength(0);
@@ -213,14 +212,13 @@ describe(
 
     it(
       'AC3: limit caps the recent[] array',
-      async () => {
+      () => {
         // limit=0 is invalid — should be treated as no limit or return an error, not crash.
         // Use limit=1 which is always valid.
-        const statusResult = (await callTool(
+        const statusResult = callToolJson<{ active: unknown[]; recent: unknown[] }>(
           'bootstrap_status',
           { limit: 1 },
-          adminPassword,
-        )) as { active: unknown[]; recent: unknown[] };
+        );
 
         expect(statusResult.recent.length).toBeLessThanOrEqual(1);
       },
@@ -251,7 +249,9 @@ describe(
           '-n', NAMESPACE,
         ]);
 
-        // Wait for the orchestrator to be ready again.
+        // Wait for the orchestrator to be ready again. `kubectl exec` (used by
+        // runAdminTool/callTool below) talks straight to the API server — no
+        // port-forward involved — so once the rollout reports ready it's usable.
         await waitForKubectl(
           [
             'rollout', 'status', 'deployment/kubeclaw-orchestrator',
@@ -262,15 +262,11 @@ describe(
           5_000,
         );
 
-        // Give the port-forward a moment to reconnect.
-        await sleep(5_000);
-
         // Now check that recent[] still has the entry from before the restart.
-        const statusResult = (await callTool(
-          'bootstrap_status',
-          { channel_type_filter: CHANNEL_TYPE },
-          adminPassword,
-        )) as { active: unknown[]; recent: Array<Record<string, unknown>> };
+        const statusResult = callToolJson<{
+          active: unknown[];
+          recent: Array<Record<string, unknown>>;
+        }>('bootstrap_status', { channel_type_filter: CHANNEL_TYPE });
 
         const recentEntry = statusResult.recent.find(
           (e) => e.instanceName === INSTANCE_NAME,
@@ -283,17 +279,16 @@ describe(
 
     it(
       'AC5: BOOTSTRAP_HISTORY_RETENTION_HOURS=0 disables GC (no rows deleted)',
-      async () => {
+      () => {
         // This AC is validated at the unit level in admin-shell.ts / db.ts.
         // At e2e level we verify that the recent[] entry from the previous test
         // still exists (i.e. GC did not remove it in the time window we care about).
         // The cluster is deployed with BOOTSTRAP_HISTORY_RETENTION_HOURS=24 by default
         // so the row should still be present.
-        const statusResult = (await callTool(
-          'bootstrap_status',
-          { channel_type_filter: CHANNEL_TYPE, limit: 10 },
-          adminPassword,
-        )) as { active: unknown[]; recent: Array<Record<string, unknown>> };
+        const statusResult = callToolJson<{
+          active: unknown[];
+          recent: Array<Record<string, unknown>>;
+        }>('bootstrap_status', { channel_type_filter: CHANNEL_TYPE, limit: 10 });
 
         // We don't assert a specific count since other tests might have added rows,
         // but we assert the row is still there (not pruned within seconds).
