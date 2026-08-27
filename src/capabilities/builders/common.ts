@@ -37,15 +37,17 @@ export interface CommonRenderArgs {
    * Raw (unprefixed) capability name — e.g. "probe", not "kubeclaw-cap-probe".
    * Drives the kubeclaw/capability pod label (NetworkPolicy selection),
    * KUBECLAW_CAPABILITY env var, and — for cluster scope — the
-   * kubeclaw-capability-<name> ServiceAccount name. Parity with
-   * capability-pods.yaml.
+   * kubeclaw-capability-<name> ServiceAccount name.
    */
   capabilityName?: string;
   /**
    * Deployment scope. Default 'cluster' (matches CapabilityBase.scope).
    * Group-scoped capabilities use their own credentialing model (no
-   * dedicated ServiceAccount, no Redis IPC env, no credential sidecar) —
-   * see capability-pods.yaml, which never renders for scope: "group".
+   * dedicated ServiceAccount, no Redis IPC env, no credential sidecar).
+   * installCapability()/reconcileAllOnStartup() in ../registry.ts and
+   * ../reconciler.ts never call buildYaml() (this builder) for scope:
+   * "group" specs at all — those are deployed on demand, one per group, by
+   * src/per-group-capabilities/ instead.
    */
   scope?: 'cluster' | 'group';
 }

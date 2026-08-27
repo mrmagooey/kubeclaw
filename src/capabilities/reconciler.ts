@@ -4,6 +4,7 @@ import { logger } from '../logger.js';
 import { buildYaml } from './builders/index.js';
 import { deploymentName } from './builders/common.js';
 import type { CapabilitySpec } from './types.js';
+import { getScope } from '../per-group-capabilities/types.js';
 
 /**
  * Apply (create or replace) a capability's K8s resources.
@@ -51,11 +52,18 @@ export async function deleteSpec(spec: CapabilitySpec): Promise<void> {
 
 /**
  * Reconcile DB-declared capabilities against Kubernetes on startup.
+ *
+ * Group-scoped specs are skipped here for the same reason installCapability()
+ * skips them: they are one-instance-per-group and owned by
+ * src/per-group-capabilities/, not a single cluster Deployment. Without this
+ * filter, restarting the orchestrator after a group-scoped capability was
+ * ever registered would recreate a bogus cluster Deployment for it.
  */
 export async function reconcileAllOnStartup(
   specs: CapabilitySpec[],
 ): Promise<void> {
   for (const spec of specs) {
+    if (getScope(spec) !== 'cluster') continue;
     try {
       await applySpec(spec);
     } catch (err) {

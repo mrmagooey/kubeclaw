@@ -80,6 +80,22 @@ describe('reconciler', () => {
     expect(secondCallYaml).toContain('kubeclaw-cap-b');
   });
 
+  it('reconcileAllOnStartup skips group-scoped specs (per-group subsystem owns those)', async () => {
+    await reconcileAllOnStartup([
+      { kind: 'mcp', name: 'weather', image: 'mcp/weather:1' },
+      {
+        kind: 'mcp',
+        name: 'filesystem',
+        image: 'agent:latest',
+        scope: 'group',
+      },
+    ]);
+
+    expect(mockApplyYaml).toHaveBeenCalledOnce();
+    const yaml = mockApplyYaml.mock.calls[0][0] as string;
+    expect(yaml).toContain('kubeclaw-cap-weather');
+  });
+
   it('deleteSpec also removes PVC when storage was declared', async () => {
     await deleteSpec({
       kind: 'http',

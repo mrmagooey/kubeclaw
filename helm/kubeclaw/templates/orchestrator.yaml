@@ -213,9 +213,13 @@ spec:
             already a list). .Values.capabilities is a MAP keyed by name, so
             it's converted to a list here, injecting each key as the spec's
             `name` field (installCapability requires `name`). Cluster- and
-            group-scoped entries are both included — the orchestrator's
-            registry (not this template) is what decides how each scope gets
-            deployed. An empty/absent map produces an empty list, which is
+            group-scoped entries are both included — installCapability() and
+            reconcileAllOnStartup() (src/capabilities/registry.ts /
+            reconciler.ts) gate scope: group specs out of cluster Deployment/
+            Service rendering; they are still persisted and discoverable,
+            just deployed on demand by src/per-group-capabilities/ instead of
+            as a single cluster-wide Deployment. An empty/absent map produces
+            an empty list, which is
             falsy in Helm's template language, so the env var is omitted
             entirely rather than rendering something for JSON.parse to choke
             on (mirrors how PER_GROUP_CAPABILITIES_VALUES omits itself).

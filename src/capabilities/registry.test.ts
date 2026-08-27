@@ -68,6 +68,42 @@ describe('registry', () => {
     expect(mockPublish).toHaveBeenCalled();
   });
 
+  it('install of a group-scoped spec persists and notifies but never applies K8s resources', async () => {
+    await installCapability({
+      kind: 'mcp',
+      name: 'filesystem',
+      image: 'kubeclaw-agent:latest',
+      scope: 'group',
+    });
+    expect(mockApply).not.toHaveBeenCalled();
+    expect(listCapabilities()).toHaveLength(1);
+    expect(mockPublish).toHaveBeenCalled();
+  });
+
+  it('install of a cluster-scoped spec still applies K8s resources', async () => {
+    await installCapability({
+      kind: 'mcp',
+      name: 'weather',
+      image: 'mcp/weather:1.0',
+      scope: 'cluster',
+    });
+    expect(mockApply).toHaveBeenCalledOnce();
+  });
+
+  it('remove of a group-scoped spec deletes the DB row but never deletes K8s resources', async () => {
+    await installCapability({
+      kind: 'mcp',
+      name: 'filesystem',
+      image: 'kubeclaw-agent:latest',
+      scope: 'group',
+    });
+    mockPublish.mockClear();
+    await removeCapability('filesystem');
+    expect(mockDelete).not.toHaveBeenCalled();
+    expect(listCapabilities()).toHaveLength(0);
+    expect(mockPublish).toHaveBeenCalled();
+  });
+
   it('install of a duplicate name updates the spec', async () => {
     await installCapability({
       kind: 'mcp',
