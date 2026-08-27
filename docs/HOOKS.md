@@ -4,18 +4,18 @@ A hook is a `kind: 'hook'` capability — an admin-registered container that cha
 call over HTTP at specific points in the tool-call lifecycle, so it can **allow**, **deny**,
 or **mutate** the call.
 
-**Register hooks via the admin shell's `install_capability`.** That is the working
-registration path today: the spec is validated, persisted, reconciled, health-probed, and
-broadcast to channels for discovery, the same way it is for `mcp`/`rag`/`http`/`workflow`.
-The channel pod then talks to the hook container directly — the orchestrator does not
-relay hook traffic.
-
-The Helm `capabilities:` values block (see `values.yaml`) renders the same Deployment and
-Service via `capability-pods.yaml`, so a hook declared there does start a running,
-health-probed pod — but the orchestrator does not currently ingest `capabilities:` entries
-at startup, so that pod is never registered: it is never persisted, never discoverable,
-and never dispatched to. Use the admin shell for any capability, hook or otherwise, that
-you need channels to actually find.
+**Register hooks via the admin shell's `install_capability`, or via the Helm
+`capabilities:` values block — both go through the same path.** There is no separate
+Helm-rendered pod: capability pods (hook or otherwise) are created dynamically by the
+orchestrator against the live K8s API, never by a Helm template. `install_capability`
+sends its spec over Redis IPC; a `capabilities:` values entry reaches the same
+`installCapability()` (`src/capabilities/registry.ts`) via a one-shot startup ingest of
+the `CAPABILITIES_VALUES` env var (`src/index.ts`) that the orchestrator Deployment
+template sets from `.Values.capabilities` (`helm/kubeclaw/templates/orchestrator.yaml`).
+Either way the spec is validated, persisted, reconciled (a Deployment + Service applied
+directly to the cluster), health-probed, and broadcast to channels for discovery. The
+channel pod then talks to the hook container directly — the orchestrator does not relay
+hook traffic.
 
 Design background: `docs/superpowers/specs/2026-08-26-hook-capability-kind-design.md`.
 Code: `src/hooks/` (wire contract, HTTP client, dispatcher), `src/capabilities/types.ts`
@@ -40,7 +40,7 @@ post-`tool.pre`-mutation, not whatever the LLM originally emitted.
 
 ## Registering a hook
 
-### Via the admin shell (working path)
+### Via the admin shell
 
 ```json
 {
@@ -55,7 +55,7 @@ post-`tool.pre`-mutation, not whatever the LLM originally emitted.
 ```
 
 Call `install_capability` with that spec. The result message for any `kind: 'hook'`
-install carries a fixed notice:
+install carries a fixed notice (`src/admin-shell.ts`):
 
 > Note: tool calls made inside a running agent job are not individually hooked. The
 > execute_agent dispatch itself is hooked, so a hook can deny or mutate the whole job and
@@ -63,7 +63,7 @@ install carries a fixed notice:
 
 See [Limitations](#limitations-v1) below for what that means.
 
-### Via Helm values (renders a pod, does not register it)
+### Via Helm values
 
 ```yaml
 capabilities:
@@ -78,10 +78,27 @@ capabilities:
 ```
 
 See the commented example above the `capabilities:` block in `helm/kubeclaw/values.yaml`.
-This starts a Deployment + Service and it will pass health probes, but the orchestrator
-does not ingest `capabilities:` values entries at startup — the spec is never persisted,
-never discoverable, and no channel is ever told about it. Use the admin shell above to
-actually register the hook.
+`helm upgrade`/`helm install` sets this map as the `CAPABILITIES_VALUES` env var on the
+orchestrator Deployment (`helm/kubeclaw/templates/orchestrator.yaml`, converting the
+`capabilities:` map to a JSON array and injecting each key as the spec's `name`); the
+orchestrator ingests it once at startup (`src/index.ts`) and calls the same
+`installCapability()` the admin shell path calls. The spec is validated, persisted,
+applied to the cluster (Deployment + Service), health-probed, and broadcast to channels —
+identically to registering it through the admin shell. There is no separate
+Helm-rendered pod to worry about being unregistered: `helm template` shows only the
+`CAPABILITIES_VALUES` env var, not a rendered Deployment/Service for the capability
+itself, because the orchestrator — not Helm — creates that pod.
+
+One practical difference from the admin shell path: `CAPABILITIES_VALUES` is only
+ingested once, at orchestrator startup (`src/index.ts`) — there is no watch or live
+reload. A `helm upgrade` that changes a `capabilities:` entry changes the env var's value
+in the Deployment's pod template, which Kubernetes rolls out as a fresh orchestrator pod
+automatically, so the new spec does take effect without any extra manual step — but only
+because the pod restarts, not because the running orchestrator noticed the change.
+Removing an entry from `capabilities:` and running `helm upgrade` does **not** call
+`removeCapability` for it — the startup ingest only installs/updates what is present in
+the env var, it never diffs against what was previously registered. Use the admin shell's
+`remove_capability` to actually deregister a capability.
 
 ## Spec fields and defaults
 
@@ -377,6 +394,6 @@ http
 ```
 
 Deploy it with `hookPoints: [tool.pre]` and default `path: /hook`, `port: 8080` — either as
-a Helm `capabilities:` entry (renders the pod only) or with an image already reachable, then
-register it with `install_capability` via the admin shell as shown above. Only the admin
-shell makes the hook actually fire.
+a Helm `capabilities:` entry or via `install_capability` through the admin shell as shown
+above. Both paths register the hook and make it fire; pick whichever fits your deployment
+workflow.
