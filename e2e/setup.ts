@@ -67,25 +67,44 @@ beforeAll(async () => {
 
   const { default: Redis } = await import('ioredis');
 
-  // Socket-level reconnect backoff — handles Redis pod restarts mid-test.
-  sharedRedis = new Redis(redisUrl, {
-    connectTimeout: 10000,
-    maxRetriesPerRequest: 3,
-    lazyConnect: true,
-    retryStrategy: (times: number) => Math.min(times * 200, 3_000),
-  });
-
-  // global-setup.ts already verified Redis connectivity before any tests
-    // run.  Try once; skip if unavailable.
+  // global-setup.ts already verified Redis connectivity before any tests run,
+  // but other e2e files run concurrently in separate worker processes (vitest's
+  // default fileParallelism, off only under CI) and at least one of them
+  // (state-persistence.test.ts) deliberately `kubectl delete pod`s
+  // kubeclaw-redis-0 and waits up to 120s for the replacement to become Ready.
+  // A file whose beforeAll happens to run during that window must not give up
+  // on the very first connection attempt — retry for up to that same ~120s
+  // budget before concluding Redis is genuinely unavailable.
+  const CONNECT_ATTEMPTS = 24;
+  const CONNECT_RETRY_DELAY_MS = 5000;
+  for (let attempt = 1; attempt <= CONNECT_ATTEMPTS; attempt++) {
+    sharedRedis = new Redis(redisUrl, {
+      connectTimeout: 10000,
+      // null (infinite) so a command in flight when Redis blips mid-test keeps
+      // retrying via retryStrategy instead of throwing MaxRetriesPerRequestError
+      // after 3 attempts — mirrors the stream-watcher pattern in
+      // src/k8s/redis-client.ts, which exists for exactly this scenario.
+      maxRetriesPerRequest: null,
+      lazyConnect: true,
+      retryStrategy: (times: number) => Math.min(times * 200, 3_000),
+    });
     try {
       await sharedRedis.connect();
       await sharedRedis.ping();
       console.log('✅ Redis connected successfully\n');
+      break;
     } catch (error) {
       await sharedRedis.quit().catch(() => {});
       sharedRedis = null;
-      console.warn(`⚠️  Redis not available at ${redisUrl} — tests that require Redis will be skipped\n`);
+      if (attempt < CONNECT_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, CONNECT_RETRY_DELAY_MS));
+      } else {
+        console.warn(
+          `⚠️  Redis not available at ${redisUrl} after ${CONNECT_ATTEMPTS} attempts — tests that require Redis will be skipped\n`,
+        );
+      }
     }
+  }
 
   testNamespace = `test-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
   // 180s, not the 120s config default. The mock-LLM lock acquisition
@@ -118,7 +137,23 @@ afterAll(async () => {
 
 beforeEach(async () => {
   if (sharedRedis && sharedRedis.status === 'ready') {
-    await scanDel(sharedRedis, `${NAMESPACE}:test-*`);
+    // Opportunistic cleanup — race against a short deadline and swallow
+    // failures. sharedRedis.status can still read 'ready' for a moment after
+    // a concurrently-running test (e.g. state-persistence.test.ts) restarts
+    // the Redis pod, in which case a command sent on the stale socket can
+    // hang until the drop is detected. Cleanup is not correctness-critical
+    // for the test about to run (each test uses its own uniquely-timestamped
+    // keys), so a blip here must never turn into a hard test failure.
+    try {
+      await Promise.race([
+        scanDel(sharedRedis, `${NAMESPACE}:test-*`),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('scanDel timed out')), 5000),
+        ),
+      ]);
+    } catch (error) {
+      console.warn('   beforeEach cleanup skipped:', error);
+    }
   }
 }, 10000);
 

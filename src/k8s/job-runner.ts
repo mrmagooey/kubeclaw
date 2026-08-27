@@ -1177,7 +1177,7 @@ export class JobRunner {
     } as any;
 
     // Browser sidecar as K8s 1.29+ sidecar init container (starts before agent, restarts on failure)
-    const initContainers = spec.browserSidecar
+    const initContainers: any[] = spec.browserSidecar
       ? [
           {
             name: 'browser',
@@ -1202,18 +1202,24 @@ export class JobRunner {
             restartPolicy: 'Always', // K8s 1.29+ sidecar pattern
           },
         ]
-      : undefined;
+      : [];
 
     // Build final containers and volumes arrays, appending credential sidecar when active
     const containers: any[] = [agentContainer];
     const finalVolumes: any[] = [...volumes];
     if (injectionMode === 'sidecar') {
-      containers.push(
-        sidecarContainerSpec({
+      // K8s 1.29+ native sidecar (initContainers + restartPolicy: 'Always'), same
+      // pattern as the browser sidecar above. Envoy never exits on its own; as a
+      // plain `containers` entry it would keep the Job's pod running forever
+      // after the "agent" container finishes, so the Job would never reach
+      // Succeeded/Failed until activeDeadlineSeconds (tens of minutes) fires.
+      initContainers.push({
+        ...sidecarContainerSpec({
           image: CREDENTIAL_SIDECAR_IMAGE,
           port: CREDENTIAL_SIDECAR_PORT,
         }),
-      );
+        restartPolicy: 'Always',
+      });
       finalVolumes.push(...sidecarVolumes());
     }
 
@@ -1248,7 +1254,7 @@ export class JobRunner {
             restartPolicy: 'Never',
             serviceAccountName: podServiceAccountName,
             automountServiceAccountToken: false,
-            ...(initContainers && { initContainers }),
+            ...(initContainers.length > 0 && { initContainers }),
             containers,
             volumes: finalVolumes,
             ...(spec.nodeSelector && { nodeSelector: spec.nodeSelector }),
