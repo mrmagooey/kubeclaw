@@ -112,6 +112,14 @@ describe('renderDeploymentAndService scheduling/security/gpu', () => {
     expect(c.resources.requests['nvidia.com/gpu']).toBeUndefined();
   });
 
+  it('defaults resources to values.yaml capabilityPod.resources (256Mi/100m req, 512Mi/500m limit)', () => {
+    const c = podSpec(renderDeploymentAndService(base)).containers[0];
+    expect(c.resources).toEqual({
+      requests: { memory: '256Mi', cpu: '100m' },
+      limits: { memory: '512Mi', cpu: '500m' },
+    });
+  });
+
   it('renders gpu into requests and limits', () => {
     const c = podSpec(
       renderDeploymentAndService({ ...base, resources: { gpu: 2 } }),

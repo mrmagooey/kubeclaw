@@ -196,9 +196,13 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
   const isClusterScope = a.scope !== 'group';
   const injectionMode = isClusterScope ? getInjectionMode() : 'off';
 
-  const memReq = a.resources?.memoryRequest ?? '128Mi';
-  const memLim = a.resources?.memoryLimit ?? '256Mi';
-  const cpuReq = a.resources?.cpuRequest ?? '50m';
+  // Defaults match values.yaml's capabilityPod.resources (the static
+  // template's fallback when a capability doesn't declare its own). Full
+  // operator configurability of this default via orchestrator.yaml env is
+  // deferred to Task C2, which already edits that file.
+  const memReq = a.resources?.memoryRequest ?? '256Mi';
+  const memLim = a.resources?.memoryLimit ?? '512Mi';
+  const cpuReq = a.resources?.cpuRequest ?? '100m';
   const cpuLim = a.resources?.cpuLimit ?? '500m';
   const gpuLine = a.resources?.gpu
     ? `\n              nvidia.com/gpu: ${a.resources.gpu}`
@@ -279,8 +283,12 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
   // credentialInjection.mode != "off" will fail to schedule (missing SA)
   // until C3 lands — acceptable on a branch that isn't deployed standalone
   // (see progress.md's C1->C3 ordering hazard), but flag it if that changes.
-  // Group-scoped capabilities use their own credentialing model instead
-  // (identity via the kubeclaw.io/owner-group pod annotation).
+  // Group-scoped capabilities use their own credentialing model instead —
+  // gated by the credentialsFrom: 'none' | 'secret' field (types.ts), not by
+  // any pod annotation. (reconciler.ts's applySpec() calls buildYaml()/
+  // applyYamlToK8s() directly; no kubeclaw.io/owner-group annotation is ever
+  // injected on the capabilities builder path — that annotation is stamped
+  // only by job-runner.ts for tool jobs.)
   const serviceAccountBlock =
     isClusterScope && a.capabilityName && injectionMode !== 'off'
       ? `      serviceAccountName: ${a.name}\n`
