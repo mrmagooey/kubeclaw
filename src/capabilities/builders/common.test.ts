@@ -358,7 +358,7 @@ describe('renderDeploymentAndService — metrics port (parity with capability-po
     const svc = service(yaml);
     expect(svc.spec.ports).toEqual(
       expect.arrayContaining([
-        { port: 9091, targetPort: 'metrics', protocol: 'TCP' },
+        { name: 'metrics', port: 9091, targetPort: 'metrics', protocol: 'TCP' },
       ]),
     );
   });
@@ -368,6 +368,19 @@ describe('renderDeploymentAndService — metrics port (parity with capability-po
       renderDeploymentAndService({ ...base, scope: 'group' }),
     );
     expect(c.ports).toEqual([{ containerPort: 8080, name: 'http' }]);
+  });
+
+  // Regression: a cluster-scoped Service has two ports (http + metrics). K8s
+  // rejects any Service with >1 port unless every port has a unique `name`
+  // (422 "spec.ports[0].name: Required value"). The primary port used to be
+  // unnamed, which only surfaced once a real cluster-scoped capability (e.g.
+  // a Helm-declared `capabilities:` entry) was actually applied to a live
+  // API server — `helm template` and unit tests never caught it.
+  it('names every Service port so K8s accepts a multi-port Service', () => {
+    const svc = service(renderDeploymentAndService(base));
+    const names = svc.spec.ports.map((p: { name?: string }) => p.name);
+    expect(names).toEqual(['http', 'metrics']);
+    expect(new Set(names).size).toBe(names.length);
   });
 });
 

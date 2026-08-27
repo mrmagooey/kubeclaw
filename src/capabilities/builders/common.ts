@@ -309,7 +309,7 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     ? `\n            - containerPort: ${METRICS_PORT}\n              name: metrics`
     : '';
   const metricsServicePort = isClusterScope
-    ? `\n    - port: ${METRICS_PORT}\n      targetPort: metrics\n      protocol: TCP`
+    ? `\n    - name: metrics\n      port: ${METRICS_PORT}\n      targetPort: metrics\n      protocol: TCP`
     : '';
 
   const volumeMounts = a.storage
@@ -435,7 +435,8 @@ spec:
   selector:
     app: ${a.name}
   ports:
-    - port: ${a.port}
+    - name: http
+      port: ${a.port}
       targetPort: http
       protocol: TCP${metricsServicePort}
 ${pvc}`;
