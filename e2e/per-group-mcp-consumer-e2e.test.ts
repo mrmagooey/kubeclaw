@@ -1,16 +1,13 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, beforeAll, afterAll } from 'vitest';
 import { execSync } from 'child_process';
-import { isKubernetesAvailable } from './setup.js';
 
-const K8S_AVAILABLE = isKubernetesAvailable();
-const SKIP_E2E = process.env.SKIP_E2E === '1';
 const NAMESPACE = 'kubeclaw';
 
 function sh(cmd: string): string {
   return execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-describe.skipIf(!K8S_AVAILABLE || SKIP_E2E)('per-group MCP consumer e2e', () => {
+describe('per-group MCP consumer e2e', () => {
   beforeAll(async () => {
     // The global-setup may already have kubeclaw installed; this test assumes
     // the standard kubeclaw release exists. Build + load the echo image so
@@ -40,16 +37,16 @@ describe.skipIf(!K8S_AVAILABLE || SKIP_E2E)('per-group MCP consumer e2e', () => 
     }
   });
 
-  it('placeholder: full LLM roundtrip pending Phase B Spec 2/3', () => {
-    // The integration test in e2e/per-group-mcp-consumer-integration.test.ts
-    // covers: schema scrape + cached, endpoint resolves, MCP HTTP call works.
-    //
-    // The full LLM-driven path (orchestrator pushes mcp-group entry in
-    // capabilities_update → channel runtime sees mcp__echo__echo in tool
-    // list → LLM calls it → response reaches the user) requires a mock-LLM
-    // + channel-pod orchestration harness that doesn't exist in e2e/ yet.
-    // Phase B Spec 2 (filesystem) ships the first real consumer test of
-    // that path; this file is a placeholder so the task ledger has an entry.
-    expect(true).toBe(true);
-  });
+  // The integration test in e2e/per-group-mcp-consumer-integration.test.ts
+  // covers: schema scrape + cached, endpoint resolves, MCP HTTP call works.
+  //
+  // The full LLM-driven path (orchestrator pushes mcp-group entry in
+  // capabilities_update → channel runtime sees mcp__echo__echo in tool
+  // list → LLM calls it → response reaches the user) requires a mock-LLM
+  // + channel-pod orchestration harness that doesn't exist in e2e/ yet.
+  // Phase B Spec 2 (filesystem) ships the first real consumer test of
+  // that path; this file is a placeholder so the task ledger has an entry.
+  it.todo(
+    'per-group MCP consumer: full LLM roundtrip via orchestrator capability push',
+  );
 });
