@@ -1883,13 +1883,26 @@ describe.skipIf(!hasHelm)(
 // template outright — the orchestrator's runtime reconciler
 // (src/capabilities/builders/) is now the only thing that ever creates
 // capability Deployments/Services, under the kubeclaw-cap-<name> name
-// (deploymentName() in common.ts). Helm now only needs to pre-create the
-// ServiceAccount and ServiceMonitor those runtime-rendered pods reference.
+// (deploymentName() in common.ts).
+//
+// A later fix ("orchestrator is the single owner of cluster capabilities",
+// commit c0a1f86) went further: the kubeclaw-cap-<name> ServiceAccount is no
+// longer Helm-rendered either. serviceaccounts.yaml explicitly does not
+// create it (see its comment); renderDeploymentAndService() in
+// src/capabilities/builders/common.ts emits the ServiceAccount doc itself,
+// and src/k8s/job-runner.ts's applyYamlToK8s() creates it — this was needed
+// so runtime-registered capabilities (which Helm never sees) get a
+// ServiceAccount too, not just Helm-declared ones. So `helm template` now
+// only pre-creates the ServiceMonitor for a declared capability; the
+// ServiceAccount is created by the orchestrator at apply time and out of
+// helm-template's reach. The only Helm-visible trace of the declared spec
+// is CAPABILITIES_VALUES on the orchestrator Deployment (verified below,
+// same mechanism e2e/phase-3-hook-capability.test.ts asserts against).
 
 describe.skipIf(!hasHelm)(
   'helm template — capability-pods.yaml deleted (C3 fix)',
   () => {
-    it('a declared cluster-scoped capability renders NO kubeclaw-capability- resources, and a kubeclaw-cap- ServiceAccount instead', () => {
+    it('a declared cluster-scoped capability renders NO kubeclaw-capability- resources, a ServiceMonitor, and a CAPABILITIES_VALUES entry (ServiceAccount is orchestrator-created, not Helm-rendered)', () => {
       const result = spawnSync(
         'helm',
         [
@@ -1920,6 +1933,10 @@ describe.skipIf(!hasHelm)(
       expect(result.stdout).toContain('kubeclaw-cap-smoketest');
 
       const docs = result.stdout.split(/\n---\n/);
+
+      // Helm must NOT render the capability's ServiceAccount — that would
+      // resurrect the double-owner bug c0a1f86 fixed (a Helm-created SA for
+      // Helm-declared capabilities but none for runtime-registered ones).
       const sa = docs.find(
         (d) =>
           /^kind: ServiceAccount$/m.test(d) &&
@@ -1927,8 +1944,8 @@ describe.skipIf(!hasHelm)(
       );
       expect(
         sa,
-        'kubeclaw-cap-smoketest ServiceAccount not found',
-      ).toBeDefined();
+        'kubeclaw-cap-smoketest ServiceAccount should NOT be Helm-rendered — the orchestrator creates it at apply time (src/capabilities/builders/common.ts)',
+      ).toBeUndefined();
 
       const sm = docs.find(
         (d) =>
@@ -1940,6 +1957,25 @@ describe.skipIf(!hasHelm)(
         'kubeclaw-cap-smoketest ServiceMonitor not found',
       ).toBeDefined();
       expect(sm).toContain('app: kubeclaw-cap-smoketest');
+
+      // The declared spec must still reach the orchestrator via
+      // CAPABILITIES_VALUES so its runtime reconciler creates the
+      // Deployment/Service/ServiceAccount itself.
+      const orchMatch = result.stdout.match(
+        /name: CAPABILITIES_VALUES\s*\n\s*value: "((?:[^"\\]|\\.)*)"/,
+      );
+      expect(
+        orchMatch,
+        'CAPABILITIES_VALUES not found on orchestrator env',
+      ).toBeTruthy();
+      const yaml = require('js-yaml');
+      const rendered = yaml.load(`v: "${orchMatch![1]}"`) as { v: string };
+      const specs = JSON.parse(rendered.v) as Array<Record<string, unknown>>;
+      const smoketest = specs.find((s) => s.name === 'smoketest');
+      expect(smoketest).toBeDefined();
+      expect(smoketest?.kind).toBe('http');
+      expect(smoketest?.image).toBe('busybox:latest');
+      expect(smoketest?.port).toBe(8080);
     });
   },
 );

@@ -12,11 +12,21 @@
  * belongs to src/capabilities/builders/workflow.test.ts, which already
  * covers it.
  *
- * What's left for Helm to own: the ServiceAccount the workflow pod's
- * serviceAccountName references (kubeclaw-cap-<name>, see
- * serviceaccounts.yaml) and CAPABILITIES_VALUES carrying the declared spec
- * to the orchestrator (orchestrator.yaml). This suite verifies those two
- * things and confirms Helm no longer renders a Deployment/Service itself.
+ * What's left for Helm to own: CAPABILITIES_VALUES carrying the declared
+ * spec to the orchestrator (orchestrator.yaml). This suite verifies that
+ * and confirms Helm no longer renders a Deployment/Service itself.
+ *
+ * Note: the workflow pod's serviceAccountName (kubeclaw-cap-<name>) is
+ * NOT Helm-rendered either, despite an earlier version of this comment
+ * saying otherwise. The "orchestrator is the single owner of cluster
+ * capabilities" fix (commit c0a1f86) moved ServiceAccount creation into
+ * the orchestrator's runtime reconciler too: renderDeploymentAndService()
+ * in src/capabilities/builders/common.ts emits the ServiceAccount doc
+ * itself, and src/k8s/job-runner.ts's applyYamlToK8s() creates it — see
+ * serviceaccounts.yaml, which explicitly does not create a
+ * kubeclaw-cap-<name> ServiceAccount. This was needed so
+ * runtime-registered capabilities (which Helm never sees) also get a
+ * ServiceAccount, not just Helm-declared ones.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { spawnSync } from 'child_process';
@@ -50,7 +60,7 @@ describe.skipIf(!hasHelm)('workflow capability — helm template e2e', () => {
     void isKubernetesAvailable();
   });
 
-  it('renders a ServiceAccount + CAPABILITIES_VALUES entry for a declared cluster-scoped workflow capability, but no Deployment/Service (orchestrator-owned)', () => {
+  it('renders a CAPABILITIES_VALUES entry for a declared cluster-scoped workflow capability, but no ServiceAccount/Deployment/Service (all orchestrator-owned)', () => {
     const out = render([
       '--set',
       'capabilities.dag-runner.kind=workflow',
@@ -60,8 +70,14 @@ describe.skipIf(!hasHelm)('workflow capability — helm template e2e', () => {
       'capabilities.dag-runner.port=3000',
     ]);
 
-    // Helm still owns the ServiceAccount the orchestrator-rendered pod
-    // references (deploymentName() in common.ts: kubeclaw-cap-<name>).
+    // Helm must NOT render the kubeclaw-cap-dag-runner ServiceAccount that
+    // the orchestrator-rendered pod references (deploymentName() in
+    // common.ts). The "orchestrator is the single owner of cluster
+    // capabilities" fix (c0a1f86) moved SA creation into
+    // renderDeploymentAndService() (src/capabilities/builders/common.ts),
+    // applied by src/k8s/job-runner.ts's applyYamlToK8s() — a Helm-rendered
+    // SA here would resurrect the bug where runtime-registered capabilities
+    // (which Helm never sees) got no ServiceAccount at all.
     const docs = out.split(/\n---\n/);
     const sa = docs.find(
       (d) =>
@@ -70,8 +86,8 @@ describe.skipIf(!hasHelm)('workflow capability — helm template e2e', () => {
     );
     expect(
       sa,
-      'kubeclaw-cap-dag-runner ServiceAccount not found',
-    ).toBeDefined();
+      'kubeclaw-cap-dag-runner ServiceAccount should NOT be Helm-rendered — the orchestrator creates it at apply time',
+    ).toBeUndefined();
 
     // Helm no longer renders the pod itself — no Deployment/Service under
     // either the old (kubeclaw-capability-) or new (kubeclaw-cap-) naming.
