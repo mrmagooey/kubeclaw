@@ -31,10 +31,11 @@ function podSpec(yaml: string) {
 }
 
 describe('renderDeploymentAndService probes', () => {
-  it('defaults to an httpGet probe on /health (no probe, no healthPath)', () => {
+  it('defaults to a tcpSocket probe on a bare spec (no probe, no healthPath) — matches the deleted capability-pods.yaml', () => {
     const c = container(renderDeploymentAndService(base));
-    expect(c.readinessProbe.httpGet.path).toBe('/health');
-    expect(c.readinessProbe.httpGet.port).toBe(8080);
+    expect(c.readinessProbe.tcpSocket.port).toBe(8080);
+    expect(c.livenessProbe.tcpSocket.port).toBe(8080);
+    expect(c.readinessProbe.httpGet).toBeUndefined();
     expect(c.readinessProbe.initialDelaySeconds).toBe(5);
     expect(c.livenessProbe.initialDelaySeconds).toBe(15);
     expect(c.startupProbe).toBeUndefined();
@@ -46,6 +47,18 @@ describe('renderDeploymentAndService probes', () => {
     );
     expect(c.readinessProbe.httpGet.path).toBe('/healthz');
     expect(c.livenessProbe.httpGet.path).toBe('/healthz');
+  });
+
+  it('renders an httpGet probe on /health when probe.type is explicitly http (no path)', () => {
+    const c = container(
+      renderDeploymentAndService({
+        ...base,
+        probe: { type: 'http' },
+      }),
+    );
+    expect(c.readinessProbe.httpGet.path).toBe('/health');
+    expect(c.readinessProbe.httpGet.port).toBe(8080);
+    expect(c.readinessProbe.tcpSocket).toBeUndefined();
   });
 
   it('renders a tcpSocket probe when type is tcp', () => {

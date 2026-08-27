@@ -133,7 +133,19 @@ function renderProbeTarget(
   containerPort: number,
 ): string {
   const port = probe?.port ?? containerPort;
-  if ((probe?.type ?? 'http') === 'tcp') {
+  // The deleted capability-pods.yaml used an unconditional tcpSocket probe
+  // for every Helm-declared cluster capability — it had no way to know
+  // whether the image serves /health. Builders that pass an explicit
+  // healthPath (rag/transcription/mcp) have always relied on httpGet here
+  // and must keep doing so. So the tcp default only kicks in for a truly
+  // bare spec (no probe, no healthPath) — the exact shape the deleted
+  // template covered. Do not flatten this back to a single default: a bare
+  // Helm cluster capability without a /health endpoint will crashloop under
+  // httpGet (readiness never succeeds, liveness kills it in a loop) with a
+  // green `helm template`.
+  const bareSpec = probe === undefined && healthPath === undefined;
+  const type = probe?.type ?? (bareSpec ? 'tcp' : 'http');
+  if (type === 'tcp') {
     return `${TARGET_INDENT}tcpSocket:\n${TARGET_INDENT}  port: ${port}`;
   }
   const path = probe?.path ?? healthPath ?? '/health';
