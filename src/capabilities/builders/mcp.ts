@@ -20,5 +20,7 @@ export function buildMcpYaml(spec: McpCapabilitySpec): string {
     probe: spec.probe,
     scheduling: spec.scheduling,
     podSecurity: spec.podSecurity,
+    capabilityName: spec.name,
+    scope: spec.scope,
   });
 }

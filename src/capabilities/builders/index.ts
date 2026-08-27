@@ -33,6 +33,8 @@ function buildRagYaml(spec: RagCapabilitySpec): string {
     probe: spec.probe,
     scheduling: spec.scheduling,
     podSecurity: spec.podSecurity,
+    capabilityName: spec.name,
+    scope: spec.scope,
   });
 }
 
@@ -53,6 +55,8 @@ function buildTranscriptionYaml(spec: TranscriptionCapabilitySpec): string {
     probe: spec.probe,
     scheduling: spec.scheduling,
     podSecurity: spec.podSecurity,
+    capabilityName: spec.name,
+    scope: spec.scope,
   });
 }
 

@@ -6,6 +6,12 @@ import type {
   CapabilityScheduling,
   CapabilityPodSecurity,
 } from '../types.js';
+import { getInjectionMode } from '../../credential-injection/mode.js';
+import {
+  sidecarContainerSpec,
+  sidecarVolumes,
+} from '../../credential-injection/sidecar-spec.js';
+import { workloadEnvForSidecar } from '../../credential-injection/workload-env.js';
 
 export function deploymentName(name: string): string {
   return `kubeclaw-cap-${name}`;
@@ -27,10 +33,60 @@ export interface CommonRenderArgs {
   storage?: CapabilityStorage;
   scheduling?: CapabilityScheduling;
   podSecurity?: CapabilityPodSecurity;
+  /**
+   * Raw (unprefixed) capability name — e.g. "probe", not "kubeclaw-cap-probe".
+   * Drives the kubeclaw/capability pod label (NetworkPolicy selection),
+   * KUBECLAW_CAPABILITY env var, and — for cluster scope — the
+   * kubeclaw-capability-<name> ServiceAccount name. Parity with
+   * capability-pods.yaml.
+   */
+  capabilityName?: string;
+  /**
+   * Deployment scope. Default 'cluster' (matches CapabilityBase.scope).
+   * Group-scoped capabilities use their own credentialing model (no
+   * dedicated ServiceAccount, no Redis IPC env, no credential sidecar) —
+   * see capability-pods.yaml, which never renders for scope: "group".
+   */
+  scope?: 'cluster' | 'group';
 }
+
+// Mirrors src/config.ts's own fallbacks. Not imported from config.js directly
+// because several builder tests (http.test.ts, mcp.test.ts, workflow.test.ts)
+// vi.mock('../../config.js', ...) with a minimal shape (KUBECLAW_NAMESPACE
+// only); importing named exports config.js doesn't mock would break those
+// mocks at module-link time.
+const CREDENTIAL_SIDECAR_IMAGE =
+  process.env.CREDENTIAL_SIDECAR_IMAGE ?? 'envoyproxy/envoy:v1.31-latest';
+const CREDENTIAL_SIDECAR_PORT = parseInt(
+  process.env.CREDENTIAL_SIDECAR_PORT ?? '8443',
+  10,
+);
+const METRICS_PORT = parseInt(process.env.METRICS_PORT ?? '9091', 10);
+
+// keep in sync with helm/kubeclaw/templates/_helpers.tpl kubeclaw.istioBaseUrlEnv
+const ISTIO_BASE_URL_ENV: Array<{ name: string; value: string }> = [
+  { name: 'OPENAI_BASE_URL', value: 'http://api.openai.com' },
+  { name: 'ANTHROPIC_BASE_URL', value: 'http://api.anthropic.com' },
+  { name: 'OPENROUTER_BASE_URL', value: 'http://openrouter.ai' },
+];
+
+const REDIS_ENV_BLOCK = `            - name: REDIS_URL
+              value: redis://kubeclaw-redis:6379
+            - name: REDIS_USERNAME
+              value: channel
+            - name: REDIS_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kubeclaw-redis
+                  key: channel-password`;
 
 const TARGET_INDENT = '            '; // 12 spaces (under <probe>: at 10)
 const PROBE_INDENT = '          '; // 10 spaces (container-level)
+const CONTAINER_ITEM_INDENT = '        '; // 8 spaces (containers:/volumes: list items)
+
+function renderEnvEntry(name: string, value: string): string {
+  return `            - name: ${name}\n              value: ${JSON.stringify(value)}`;
+}
 
 function renderProbeTarget(
   probe: ProbeConfig | undefined,
@@ -89,9 +145,12 @@ function renderPodLevel(
   scheduling: CapabilityScheduling | undefined,
   podSecurity: CapabilityPodSecurity | undefined,
 ): string {
-  let out = '';
+  // Matches capability-pods.yaml:30-32 — every capability pod gets a
+  // RuntimeDefault seccomp profile, regardless of other podSecurity fields.
+  let out =
+    '      securityContext:\n        seccompProfile:\n          type: RuntimeDefault\n';
   if (podSecurity?.fsGroup !== undefined) {
-    out += `      securityContext:\n        fsGroup: ${podSecurity.fsGroup}\n`;
+    out += `        fsGroup: ${podSecurity.fsGroup}\n`;
   }
   if (scheduling?.runtimeClassName) {
     out += `      runtimeClassName: ${scheduling.runtimeClassName}\n`;
@@ -123,7 +182,20 @@ function renderContainerSecurity(
             allowPrivilegeEscalation: false`;
 }
 
+// Reindents a yaml.stringify()'d list (one line per item, dash included) so
+// it nests correctly under a `containers:`/`volumes:` key at CONTAINER_ITEM_INDENT.
+function reindentList(items: unknown): string {
+  return stringify(items)
+    .trimEnd()
+    .split('\n')
+    .map((line) => `${CONTAINER_ITEM_INDENT}${line}`)
+    .join('\n');
+}
+
 export function renderDeploymentAndService(a: CommonRenderArgs): string {
+  const isClusterScope = a.scope !== 'group';
+  const injectionMode = isClusterScope ? getInjectionMode() : 'off';
+
   const memReq = a.resources?.memoryRequest ?? '128Mi';
   const memLim = a.resources?.memoryLimit ?? '256Mi';
   const cpuReq = a.resources?.cpuRequest ?? '50m';
@@ -131,14 +203,40 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
   const gpuLine = a.resources?.gpu
     ? `\n              nvidia.com/gpu: ${a.resources.gpu}`
     : '';
-  const envBlock = a.env
-    ? Object.entries(a.env)
-        .map(
-          ([k, v]) =>
-            `            - name: ${k}\n              value: ${JSON.stringify(v)}`,
-        )
-        .join('\n')
-    : '';
+
+  // Env order mirrors capability-pods.yaml: Redis IPC vars, then
+  // KUBECLAW_CAPABILITY, then operator-supplied env, then credential env.
+  const fixedEnvEntries: string[] = [];
+  if (isClusterScope) {
+    fixedEnvEntries.push(REDIS_ENV_BLOCK);
+  }
+  if (isClusterScope && a.capabilityName) {
+    fixedEnvEntries.push(
+      renderEnvEntry('KUBECLAW_CAPABILITY', a.capabilityName),
+    );
+  }
+  const operatorEnvEntries = a.env
+    ? Object.entries(a.env).map(([k, v]) => renderEnvEntry(k, v))
+    : [];
+  const credentialEnvEntries: string[] = [];
+  if (injectionMode === 'sidecar') {
+    // credentialSidecarEnv sets HTTPS_PROXY regardless of auditOnly so the
+    // sidecar observes traffic even in audit-only mode (see capability-pods.yaml).
+    credentialEnvEntries.push(
+      ...workloadEnvForSidecar({ port: CREDENTIAL_SIDECAR_PORT }).map((e) =>
+        renderEnvEntry(e.name, e.value),
+      ),
+    );
+  } else if (injectionMode === 'istio') {
+    credentialEnvEntries.push(
+      ...ISTIO_BASE_URL_ENV.map((e) => renderEnvEntry(e.name, e.value)),
+    );
+  }
+  const envBlock = [
+    ...fixedEnvEntries,
+    ...operatorEnvEntries,
+    ...credentialEnvEntries,
+  ].join('\n');
 
   const envFromBlock = a.envFromSecrets?.length
     ? `          envFrom:\n` +
@@ -153,18 +251,62 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     : '';
   const argsBlock = a.args ? `          args: ${JSON.stringify(a.args)}\n` : '';
 
+  const metricsContainerPort = isClusterScope
+    ? `\n            - containerPort: ${METRICS_PORT}\n              name: metrics`
+    : '';
+  const metricsServicePort = isClusterScope
+    ? `\n    - port: ${METRICS_PORT}\n      targetPort: metrics\n      protocol: TCP`
+    : '';
+
   const volumeMounts = a.storage
     ? `          volumeMounts:
             - name: data
               mountPath: ${a.storage.mountPath}
 `
     : '';
-  const volumes = a.storage
-    ? `      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: ${a.name}-data
-`
+
+  const capabilityLabel = a.capabilityName
+    ? `\n        kubeclaw/capability: ${a.capabilityName}`
+    : '';
+
+  // NOTE on naming: today's serviceaccounts.yaml still creates
+  // kubeclaw-capability-<name> (the static template's scheme). Task C3
+  // (deleting capability-pods.yaml) is planned to rename that SA to
+  // kubeclaw-cap-<name> so it matches deploymentName() — see
+  // task-C3-brief.md. We deliberately target THAT future name (== a.name,
+  // already deploymentName()-prefixed) rather than today's, so C3 doesn't
+  // also need to touch this file. This does mean a capability declared with
+  // credentialInjection.mode != "off" will fail to schedule (missing SA)
+  // until C3 lands — acceptable on a branch that isn't deployed standalone
+  // (see progress.md's C1->C3 ordering hazard), but flag it if that changes.
+  // Group-scoped capabilities use their own credentialing model instead
+  // (identity via the kubeclaw.io/owner-group pod annotation).
+  const serviceAccountBlock =
+    isClusterScope && a.capabilityName && injectionMode !== 'off'
+      ? `      serviceAccountName: ${a.name}\n`
+      : '';
+
+  const wantsSidecarContainer = injectionMode === 'sidecar';
+  const sidecarContainerBlock = wantsSidecarContainer
+    ? reindentList([
+        sidecarContainerSpec({
+          image: CREDENTIAL_SIDECAR_IMAGE,
+          port: CREDENTIAL_SIDECAR_PORT,
+        }),
+      ]) + '\n'
+    : '';
+
+  const volumeItems: string[] = [];
+  if (a.storage) {
+    volumeItems.push(
+      `${CONTAINER_ITEM_INDENT}- name: data\n          persistentVolumeClaim:\n            claimName: ${a.name}-data`,
+    );
+  }
+  if (wantsSidecarContainer) {
+    volumeItems.push(reindentList(sidecarVolumes()));
+  }
+  const volumes = volumeItems.length
+    ? `      volumes:\n${volumeItems.join('\n')}\n`
     : '';
 
   const pvc = a.storage
@@ -202,16 +344,16 @@ spec:
     metadata:
       labels:
         app: ${a.name}
-        kubeclaw-component: ${a.component}
+        kubeclaw-component: ${a.component}${capabilityLabel}
     spec:
       automountServiceAccountToken: false
-${renderPodLevel(a.scheduling, a.podSecurity)}      containers:
+${serviceAccountBlock}${renderPodLevel(a.scheduling, a.podSecurity)}      containers:
         - name: ${a.component}
           image: ${a.image}
           imagePullPolicy: IfNotPresent
 ${commandBlock}${argsBlock}          ports:
             - containerPort: ${a.port}
-              name: http
+              name: http${metricsContainerPort}
 ${envBlock ? `          env:\n${envBlock}\n` : ''}${envFromBlock}          resources:
             requests:
               memory: ${memReq}
@@ -221,7 +363,7 @@ ${envBlock ? `          env:\n${envBlock}\n` : ''}${envFromBlock}          resou
               cpu: ${cpuLim}${gpuLine}
 ${volumeMounts}${renderProbes(a.probe, a.healthPath, a.port)}
 ${renderContainerSecurity(a.podSecurity)}
-${volumes}---
+${sidecarContainerBlock}${volumes}---
 apiVersion: v1
 kind: Service
 metadata:
@@ -237,6 +379,6 @@ spec:
   ports:
     - port: ${a.port}
       targetPort: http
-      protocol: TCP
+      protocol: TCP${metricsServicePort}
 ${pvc}`;
 }

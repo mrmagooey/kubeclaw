@@ -73,7 +73,20 @@ describe('buildMcpYaml', () => {
         env: { LOG_LEVEL: 'debug', FOO: 'bar' },
       });
       const container = getDeploymentContainer(yamlStr);
+      // Cluster-scoped capabilities (the default) always carry the Redis IPC
+      // block and KUBECLAW_CAPABILITY ahead of operator-supplied env — parity
+      // with capability-pods.yaml. See common.test.ts for isolated coverage
+      // of those fixed entries.
       expect(container.env).toEqual([
+        { name: 'REDIS_URL', value: 'redis://kubeclaw-redis:6379' },
+        { name: 'REDIS_USERNAME', value: 'channel' },
+        {
+          name: 'REDIS_ADMIN_PASSWORD',
+          valueFrom: {
+            secretKeyRef: { name: 'kubeclaw-redis', key: 'channel-password' },
+          },
+        },
+        { name: 'KUBECLAW_CAPABILITY', value: 'weather' },
         { name: 'LOG_LEVEL', value: 'debug' },
         { name: 'FOO', value: 'bar' },
       ]);
