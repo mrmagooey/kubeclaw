@@ -79,7 +79,11 @@ function killGroup(proc: ChildProcess): void {
   try {
     process.kill(-proc.pid, 'SIGTERM');
   } catch {
-    // Group already gone (ESRCH) — fall back to a direct kill, just in case.
+    // Usually ESRCH (group already gone). We don't discriminate on errno:
+    // any failure to signal the group falls back to killing the direct
+    // child. ponytail: on EPERM that would reap only the wrapper and leave
+    // a grandchild running — same-uid children make this near-impossible
+    // here; check err.code if that ever stops being true.
     try {
       proc.kill('SIGTERM');
     } catch {

@@ -814,7 +814,12 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     ).toBe(true);
 
     // Give any accepted call's LLM turn + tool execution time to settle.
-    await sleep(15_000);
+      // ponytail: fixed settle-wait + one-shot count assertion below. Under
+      // provider latency this can read Job/PVC state before the upgrade lands,
+      // giving an intermittent false failure. Replace with a poll that retries
+      // the count check (see waitFor in e2e/setup.ts) when a cluster is
+      // available to validate the rewrite against.
+      await sleep(15_000);
 
     // Load-bearing, layer-independent assertion (Story 181 AC3): regardless
     // of which layer rejected the race, only one upgrade Job and one new
