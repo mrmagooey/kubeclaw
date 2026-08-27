@@ -35,6 +35,42 @@
  * rather than driving the LLM-based discovery path — that path is covered by
  * e2e/dynamic-tool-selection-discovery.test.ts (owned by another agent, not
  * touched here). This file is scoped to the sweep/prune behavior itself.
+ *
+ * IMPORTANT — why we stop the orchestrator before seeding (found by empirical
+ * repro, not just reading source): src/db.ts uses sql.js, an in-memory SQLite
+ * engine. Persisting a change is always a *full* `db.export()` +
+ * `fs.writeFileSync` of the whole file (src/db.ts saveDatabase()); loading is
+ * always a full `fs.readFileSync` at process start. There is no live reload —
+ * a running process never notices a file changed out from under it.
+ *
+ * The orchestrator has a capability health-probe loop (PROBE_INTERVAL_MS =
+ * 30_000 in src/capabilities/health.ts) that calls updateCapabilityStatus()
+ * on every tick for every installed capability (two are installed by
+ * default: database, filesystem), and that function unconditionally calls
+ * saveDatabase() (src/capabilities/db.ts). So at least once every 30s, the
+ * live orchestrator flushes its *entire* in-memory DB back to disk — using
+ * whatever it has in memory, which does NOT include rows written by some
+ * other process.
+ *
+ * Originally this test seeded fixtures via `kubectl exec` into the
+ * *already-running* orchestrator pod (a second, independent sql.js process
+ * touching the same file) and then did a plain `kubectl rollout restart`.
+ * Repro confirmed two independent ways this loses the seed:
+ *   1. Even with zero restart involved, seeding into a live pod and
+ *      re-reading the file 20-30s later shows the rows gone — the pod's own
+ *      health-probe tick clobbered them.
+ *   2. A rollout restart makes it worse: Kubernetes' default Deployment
+ *      strategy (maxSurge=25%, maxUnavailable=25%) brings up a new pod
+ *      *before* killing the old one for a single-replica Deployment
+ *      (confirmed via `kubectl get pods` showing two orchestrator pods
+ *      simultaneously mid-restart) — so the outgoing pod's health-probe loop
+ *      keeps ticking (and clobbering) throughout the whole overlap window.
+ *
+ * Fix: scale the orchestrator to 0 replicas (no live sql.js process exists
+ * to race with), seed via a short-lived helper Pod that mounts the same
+ * `kubeclaw-store` PVC, delete the helper pod, then scale back to 1. The
+ * fresh orchestrator process's initDatabase() is the *only* reader/writer of
+ * the file for its whole lifetime, so the seed survives deterministically.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
@@ -47,6 +83,12 @@ import { isKubernetesAvailable, waitFor } from './setup.js';
 const NAMESPACE = 'kubeclaw-e2e-tsa-sweep';
 const STALE_TOOL = 'e2e_stale_auto_tool';
 const MANUAL_TOOL = 'e2e_manual_tool';
+const ORCHESTRATOR_DEPLOYMENT = 'deployment/kubeclaw-orchestrator';
+const SEED_HELPER_POD = 'e2e-seed-helper';
+// Same image the orchestrator Deployment runs (helm/kubeclaw/values.yaml
+// image.tag=latest, no registry by default) — already loaded into minikube
+// by e2e/global-setup.ts, so this never triggers a pull.
+const ORCHESTRATOR_IMAGE = 'kubeclaw-orchestrator:latest';
 
 // TTL well under the sweep interval, and fixtures seeded far enough in the
 // past that they are already stale the instant the DB rows exist — no need
@@ -74,23 +116,21 @@ function kubectl(
   };
 }
 
-function sqliteInOrchestrator(script: string): string {
+/**
+ * Run a node script inside a pod/deployment via `kubectl exec`. `target`
+ * defaults to the orchestrator Deployment (used for post-boot DB reads); the
+ * seeding step instead targets the standalone helper pod (see module doc
+ * comment for why: the orchestrator process must not be alive while we seed).
+ */
+function sqliteInOrchestrator(
+  script: string,
+  target: string = ORCHESTRATOR_DEPLOYMENT,
+): string {
   let lastErr = '';
   for (let attempt = 0; attempt < 5; attempt++) {
     const r = spawnSync(
       'kubectl',
-      [
-        '-n',
-        NAMESPACE,
-        'exec',
-        'deployment/kubeclaw-orchestrator',
-        '-c',
-        'orchestrator',
-        '--',
-        'node',
-        '-e',
-        script,
-      ],
+      ['-n', NAMESPACE, 'exec', target, '-c', 'orchestrator', '--', 'node', '-e', script],
       { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
     );
     if (r.status === 0) return (r.stdout ?? '').trim();
@@ -133,7 +173,9 @@ function toolSpecJson(name: string): string {
 
 /** Seed STALE_TOOL (registered + recorded as an auto-tool, last used long
  * ago — already past AUTO_TOOL_TTL_MS) and MANUAL_TOOL (registered, but
- * never recorded in auto_tool_meta — mirrors admin-shell registration). */
+ * never recorded in auto_tool_meta — mirrors admin-shell registration).
+ * Must run against SEED_HELPER_POD while the orchestrator is scaled to 0 —
+ * see the module doc comment for why. */
 function seedFixtures(): void {
   const now = Date.now();
   const longAgo = now - 100_000; // 100s ago, well past the 2s TTL
@@ -152,8 +194,108 @@ function seedFixtures(): void {
       console.log('ok');
     }).catch(e => { console.error(e.message); process.exit(1); });
   `;
-  const result = sqliteInOrchestrator(script);
+  const result = sqliteInOrchestrator(script, SEED_HELPER_POD);
   if (!result.includes('ok')) throw new Error(`seedFixtures failed: ${result}`);
+}
+
+// ─── Orchestrator stop/seed/start (avoids the sql.js single-writer race) ────
+
+function scaleOrchestrator(replicas: number): void {
+  const r = kubectl([
+    'scale',
+    ORCHESTRATOR_DEPLOYMENT,
+    '-n',
+    NAMESPACE,
+    `--replicas=${replicas}`,
+  ]);
+  if (!r.ok) throw new Error(`scale to ${replicas} failed: ${r.stderr}`);
+}
+
+async function waitForOrchestratorPodCount(
+  count: number,
+  timeoutMs = 60_000,
+): Promise<void> {
+  await waitFor(
+    () => {
+      const r = kubectl([
+        '-n',
+        NAMESPACE,
+        'get',
+        'pods',
+        '-l',
+        'app=kubeclaw-orchestrator',
+        '--no-headers',
+      ]);
+      const lines = r.stdout.trim() ? r.stdout.trim().split('\n') : [];
+      return lines.length === count;
+    },
+    timeoutMs,
+    2_000,
+  );
+}
+
+/** Bring up a standalone pod mounting the same `kubeclaw-store` PVC the
+ * orchestrator uses, so fixture seeding has exclusive access to the file. */
+function applySeedHelperPod(): void {
+  const manifest = `apiVersion: v1
+kind: Pod
+metadata:
+  name: ${SEED_HELPER_POD}
+  namespace: ${NAMESPACE}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: orchestrator
+      image: ${ORCHESTRATOR_IMAGE}
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "600"]
+      volumeMounts:
+        - name: store
+          mountPath: /app/store
+  volumes:
+    - name: store
+      persistentVolumeClaim:
+        claimName: kubeclaw-store
+`;
+  const r = spawnSync('kubectl', ['apply', '-f', '-'], {
+    input: manifest,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 30_000,
+  });
+  if (r.status !== 0)
+    throw new Error(`apply seed helper pod failed: ${r.stderr}`);
+}
+
+async function waitForSeedHelperPodReady(timeoutMs = 60_000): Promise<void> {
+  const r = kubectl(
+    [
+      '-n',
+      NAMESPACE,
+      'wait',
+      '--for=condition=Ready',
+      `pod/${SEED_HELPER_POD}`,
+      `--timeout=${Math.floor(timeoutMs / 1000)}s`,
+    ],
+    { timeout: timeoutMs + 10_000 },
+  );
+  if (!r.ok) throw new Error(`seed helper pod never Ready: ${r.stderr}`);
+}
+
+function deleteSeedHelperPod(): void {
+  kubectl(
+    [
+      '-n',
+      NAMESPACE,
+      'delete',
+      'pod',
+      SEED_HELPER_POD,
+      '--ignore-not-found',
+      '--grace-period=0',
+      '--force',
+    ],
+    { timeout: 30_000 },
+  );
 }
 
 function autoToolMetaExists(name: string): boolean {
@@ -195,20 +337,14 @@ function configMapToolNames(): Set<string> {
   return new Set(parsed.tools.map((t) => t.name));
 }
 
-async function restartOrchestratorAndWait(timeoutMs = 150_000): Promise<void> {
-  const restart = kubectl([
-    'rollout',
-    'restart',
-    'deployment/kubeclaw-orchestrator',
-    '-n',
-    NAMESPACE,
-  ]);
-  if (!restart.ok) throw new Error(`rollout restart failed: ${restart.stderr}`);
+async function waitForOrchestratorRolloutReady(
+  timeoutMs = 150_000,
+): Promise<void> {
   const status = kubectl(
     [
       'rollout',
       'status',
-      'deployment/kubeclaw-orchestrator',
+      ORCHESTRATOR_DEPLOYMENT,
       '-n',
       NAMESPACE,
       `--timeout=${Math.floor(timeoutMs / 1000)}s`,
@@ -254,16 +390,46 @@ describe('tool-selection sweep (e2e)', () => {
       quiet: true,
     });
 
-    seedFixtures();
+    // Stop the orchestrator entirely before touching its SQLite file — a
+    // live process would clobber our seed within ~30s via its own
+    // capability-health-probe save loop (see module doc comment).
+    scaleOrchestrator(0);
+    await waitForOrchestratorPodCount(0);
 
-    // Restart so the fresh process (a) picks up the tiny TTL/sweep env vars
-    // and starts its setInterval clock at a known point, and (b) runs its
-    // startup toolReconciler.apply() reflecting both fixtures in the
-    // kubeclaw-tools ConfigMap before any sweep tick can prune anything.
-    await restartOrchestratorAndWait();
+    // Seed via a standalone helper pod, not the (now-stopped) orchestrator —
+    // there is no live sql.js process to race against.
+    applySeedHelperPod();
+    await waitForSeedHelperPodReady();
+    try {
+      seedFixtures();
+    } finally {
+      deleteSeedHelperPod();
+    }
 
-    // Capture "before" state promptly after Ready — well inside the 30s
-    // sweep window, before the first tick can have fired.
+    // Scale back up. `extraSet` values (tiny TTL/sweep) were already baked
+    // into the Deployment by the initial helm install in setupTestCluster(),
+    // so this fresh process boots with them and, per src/index.ts:929-931,
+    // awaits a full toolReconciler.apply() reflecting both fixtures before
+    // continuing to start its sweep setInterval.
+    scaleOrchestrator(1);
+    await waitForOrchestratorRolloutReady();
+
+    // Capture "before" state — poll rather than a single read, since pod
+    // Ready (src/index.ts readyz: healthRedisReady && healthGroupsLoaded,
+    // both set early) does not itself guarantee the startup tools-ConfigMap
+    // reconcile a few hundred lines later has finished yet. Bounded well
+    // under the 30s sweep interval so we still observe the pre-sweep state.
+    await waitFor(
+      () => {
+        const names = configMapToolNames();
+        return names.has(STALE_TOOL) && names.has(MANUAL_TOOL);
+      },
+      25_000,
+      2_000,
+    ).catch(() => {
+      // Let the assertion below report the actual (missing) state instead of
+      // throwing here — a timeout means the precondition genuinely failed.
+    });
     state.beforeConfigMapNames = configMapToolNames();
 
     // Wait past (at least) one sweep tick for the prune + reconcile to land.
