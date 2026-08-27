@@ -10,7 +10,17 @@
  *   - remove_bootstrap_skill removes admin entries, refuses baseline, is idempotent (AC5).
  *
  * Strategy:
- *   - Use the admin-shell IPC HTTP API (POST /tools with { tool_name, input }).
+ *   - Call admin-shell tools via `kubectl exec` into the orchestrator pod, invoking
+ *     `executeTool()` from the built admin-shell module directly (no LLM, no HTTP —
+ *     see `runAdminTool` below). admin-shell.ts wires exactly three HTTP routes
+ *     (`/`, `/events`, `POST /chat`) — there is no `/tools` HTTP endpoint — so this
+ *     is the proven pattern used by sibling e2e files (e.g.
+ *     minikube-live-channel-declarative-install-remove.test.ts,
+ *     minikube-live-channel-sidecar.test.ts, specialist-catalog.test.ts) for
+ *     deterministic single-tool invocations that must not depend on an LLM
+ *     interpreting free text (important here: several assertions check the
+ *     *exact* rejection reason for malformed frontmatter, which an LLM
+ *     free-text relay could not guarantee).
  *   - The Helm baseline contains at least the "bootstrap-http-echo" skill
  *     (installed via --set-file bootstrap.skills.bootstrap-http-echo in minikube-live-setup.ts).
  *   - AC1: call list_bootstrap_skills — at least one baseline entry expected.
@@ -20,8 +30,19 @@
  *   - AC5: remove the admin-registered skill (removed), remove again (already absent),
  *     attempt to remove the Helm baseline skill (PROTECTED_BASELINE), confirm baseline persists.
  *
+ * Note on frontmatter fixtures: `registerBootstrapSkill` validates via
+ * `parseBootstrapSkillFrontmatter`, which first calls the shared `parseSkill`
+ * (src/runtime/skill-format.ts) for base-field validation. That base validator
+ * requires `created` and `source` fields (used by the unrelated learned-skills
+ * system) in addition to `name`/`description` — see
+ * src/skills/orchestrator/bootstrap-skill-registry.test.ts, whose fixtures all
+ * include them. Every markdown fixture below includes `created`/`source` so
+ * each AC3 case fails for the *intended* reason instead of tripping the
+ * unrelated "missing created" check first.
+ *
  * Prerequisites:
- *   - minikube-live global setup — orchestrator deployed at KUBECLAW_LIVE_ADMIN_LOCAL_PORT.
+ *   - minikube-live global setup — orchestrator deployed and reachable via
+ *     `kubectl exec deployment/kubeclaw-orchestrator`.
  *   - At least one Helm baseline skill ("bootstrap-http-echo") and at least one Helm baseline
  *     manifest ("http-echo") must exist so AC3(d) cross-validation has something to check against.
  *
@@ -33,36 +54,13 @@
  *   AC5: remove_bootstrap_skill removes/refuses/is-idempotent per spec
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import {
-  KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
-  KUBECLAW_LIVE_ADMIN_USERNAME,
-} from './minikube-live-setup.js';
 
 const NAMESPACE = 'kubeclaw-live';
-const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
 
 /** Timeout for the entire file */
 const FILE_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
-
-function basicAuth(user: string, pass: string): string {
-  return 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64');
-}
-
-function getAdminPassword(): string {
-  const r = spawnSync(
-    'kubectl',
-    [
-      'get', 'secret', 'kubeclaw-admin-password',
-      '-n', NAMESPACE,
-      '-o', 'jsonpath={.data.password}',
-    ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: 10_000 },
-  );
-  if (r.status !== 0) throw new Error('Could not fetch admin password: ' + r.stderr);
-  return Buffer.from(r.stdout.trim(), 'base64').toString('utf8');
-}
 
 function kubectl(
   args: string[],
@@ -81,30 +79,55 @@ function kubectl(
 }
 
 /**
- * POST to the admin-shell tools endpoint and return the parsed JSON response.
+ * Call an admin-shell tool by `kubectl exec`-ing into the running orchestrator
+ * pod and invoking `executeTool()` directly from the built module. No HTTP, no
+ * LLM — matches the pattern in minikube-live-channel-declarative-install-remove.test.ts.
  */
-async function callTool(
+function runAdminTool(
   toolName: string,
   input: Record<string, unknown>,
-  adminPassword: string,
-): Promise<unknown> {
-  const resp = await fetch(`${ADMIN_URL}/tools`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: basicAuth(KUBECLAW_LIVE_ADMIN_USERNAME, adminPassword),
-    },
-    body: JSON.stringify({ tool_name: toolName, input }),
-  });
-  if (!resp.ok) {
-    throw new Error(`/tools returned ${resp.status}: ${await resp.text()}`);
+  opts: { timeout?: number } = {},
+): { ok: boolean; stdout: string; stderr: string } {
+  const script = `import('/app/dist/admin-shell.js').then(async m => {
+  const result = await m.executeTool(${JSON.stringify(toolName)}, ${JSON.stringify(input)});
+  process.stdout.write(result + '\\n');
+}).catch(e => { process.stderr.write(String(e) + '\\n'); process.exit(1); });`;
+  const r = spawnSync(
+    'kubectl',
+    [
+      '-n', NAMESPACE,
+      'exec', 'deployment/kubeclaw-orchestrator',
+      '-c', 'orchestrator',
+      '--', 'node', '--input-type=module', '-e', script,
+    ],
+    { encoding: 'utf8', stdio: 'pipe', timeout: opts.timeout ?? 60_000 },
+  );
+  return { ok: r.status === 0, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/**
+ * Run a tool call, return the raw string result. Throws only if the exec
+ * itself failed (e.g. pod unreachable) — a tool-level rejection (bad
+ * frontmatter etc.) is a normal string/JSON return, not a thrown error, so
+ * callers inspect the returned text themselves.
+ */
+function callTool(toolName: string, input: Record<string, unknown>): string {
+  const r = runAdminTool(toolName, input);
+  if (!r.ok) {
+    throw new Error(`executeTool(${toolName}) failed: ${r.stderr || r.stdout}`);
   }
-  return resp.json();
+  return r.stdout.trim();
+}
+
+/** Run a tool call and JSON-parse the result. */
+function callToolJson<T = unknown>(
+  toolName: string,
+  input: Record<string, unknown>,
+): T {
+  return JSON.parse(callTool(toolName, input)) as T;
 }
 
 // ── Test state ─────────────────────────────────────────────────────────────────
-
-let adminPassword: string;
 
 /**
  * A valid bootstrap skill for the "http-echo" channel type.
@@ -115,6 +138,8 @@ const VALID_SKILL_NAME = 'e2e-test-bootstrap-http-echo-v2';
 const VALID_SKILL_MARKDOWN = `---
 name: ${VALID_SKILL_NAME}
 description: E2E test bootstrap skill for http-echo channel
+created: 2026-01-01
+source: manual
 bootstrap:
   channelType: http-echo
   manifestVersion: "1.0.0"
@@ -126,10 +151,6 @@ This is a synthetic bootstrap skill registered by the e2e test suite.
 It is not intended to be run against a real cluster.
 `;
 
-beforeAll(async () => {
-  adminPassword = getAdminPassword();
-}, 30_000);
-
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
 describe(
@@ -137,8 +158,8 @@ describe(
   () => {
     it(
       'AC1: list_bootstrap_skills returns an array with source-labelled entries',
-      async () => {
-        const result = await callTool('list_bootstrap_skills', {}, adminPassword);
+      () => {
+        const result = callToolJson<unknown>('list_bootstrap_skills', {});
         // Returns an array when skills exist, or a string "No bootstrap skills registered."
         expect(Array.isArray(result)).toBe(true);
         const entries = result as Array<Record<string, unknown>>;
@@ -156,10 +177,12 @@ describe(
 
     it(
       'AC1: Helm baseline bootstrap-http-echo skill is present with source: helm-baseline',
-      async () => {
-        const result = await callTool('list_bootstrap_skills', {}, adminPassword);
-        const entries = result as Array<Record<string, unknown>>;
-        const baseline = entries.find((e) => e.name === 'bootstrap-http-echo');
+      () => {
+        const result = callToolJson<Array<Record<string, unknown>>>(
+          'list_bootstrap_skills',
+          {},
+        );
+        const baseline = result.find((e) => e.name === 'bootstrap-http-echo');
         expect(baseline).toBeDefined();
         expect(baseline!.source).toBe('helm-baseline');
         expect(baseline!.content_hash).toBeTruthy();
@@ -169,16 +192,15 @@ describe(
 
     it(
       'AC2: register_bootstrap_skill accepts valid frontmatter, returns {name, content_hash, source}',
-      async () => {
-        const result = await callTool(
+      () => {
+        const result = callToolJson<Record<string, unknown>>(
           'register_bootstrap_skill',
           { name: VALID_SKILL_NAME, markdown: VALID_SKILL_MARKDOWN },
-          adminPassword,
         );
         expect(result).toHaveProperty('name', VALID_SKILL_NAME);
         expect(result).toHaveProperty('content_hash');
-        expect(typeof (result as Record<string, unknown>).content_hash).toBe('string');
-        expect((result as Record<string, unknown>).content_hash).toHaveLength(64);
+        expect(typeof result.content_hash).toBe('string');
+        expect(result.content_hash).toHaveLength(64);
         expect(result).toHaveProperty('source', 'admin-registered');
       },
       30_000,
@@ -186,10 +208,12 @@ describe(
 
     it(
       'AC2: registered skill appears in list_bootstrap_skills with source: admin-registered',
-      async () => {
-        const result = await callTool('list_bootstrap_skills', {}, adminPassword);
-        const entries = result as Array<Record<string, unknown>>;
-        const entry = entries.find((e) => e.name === VALID_SKILL_NAME);
+      () => {
+        const result = callToolJson<Array<Record<string, unknown>>>(
+          'list_bootstrap_skills',
+          {},
+        );
+        const entry = result.find((e) => e.name === VALID_SKILL_NAME);
         expect(entry).toBeDefined();
         expect(entry!.source).toBe('admin-registered');
         expect(entry!.channel_type).toBe('http-echo');
@@ -199,10 +223,12 @@ describe(
 
     it(
       'AC3(a): register_bootstrap_skill rejects when frontmatter name does not match argument',
-      async () => {
+      () => {
         const badMarkdown = `---
 name: some-other-name
 description: A skill with mismatched name
+created: 2026-01-01
+source: manual
 bootstrap:
   channelType: http-echo
   manifestVersion: "1.0.0"
@@ -211,22 +237,22 @@ bootstrap:
 ---
 Body.
 `;
-        const result = await callTool(
-          'register_bootstrap_skill',
-          { name: VALID_SKILL_NAME, markdown: badMarkdown },
-          adminPassword,
-        );
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
-        expect(resultStr).toMatch(/frontmatter name mismatch|name.*mismatch/i);
+        const result = callTool('register_bootstrap_skill', {
+          name: VALID_SKILL_NAME,
+          markdown: badMarkdown,
+        });
+        expect(result).toMatch(/frontmatter name mismatch|name.*mismatch/i);
       },
       30_000,
     );
 
     it(
       'AC3(b): register_bootstrap_skill rejects when description is missing',
-      async () => {
+      () => {
         const badMarkdown = `---
 name: ${VALID_SKILL_NAME}
+created: 2026-01-01
+source: manual
 bootstrap:
   channelType: http-echo
   manifestVersion: "1.0.0"
@@ -235,23 +261,23 @@ bootstrap:
 ---
 Body.
 `;
-        const result = await callTool(
-          'register_bootstrap_skill',
-          { name: VALID_SKILL_NAME, markdown: badMarkdown },
-          adminPassword,
-        );
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
-        expect(resultStr).toMatch(/description/i);
+        const result = callTool('register_bootstrap_skill', {
+          name: VALID_SKILL_NAME,
+          markdown: badMarkdown,
+        });
+        expect(result).toMatch(/description/i);
       },
       30_000,
     );
 
     it(
       'AC3(c): register_bootstrap_skill rejects when bootstrap.channelType is missing',
-      async () => {
+      () => {
         const badMarkdown = `---
 name: ${VALID_SKILL_NAME}
 description: Valid description
+created: 2026-01-01
+source: manual
 bootstrap:
   manifestVersion: "1.0.0"
   expectedQuestions:
@@ -259,23 +285,23 @@ bootstrap:
 ---
 Body.
 `;
-        const result = await callTool(
-          'register_bootstrap_skill',
-          { name: VALID_SKILL_NAME, markdown: badMarkdown },
-          adminPassword,
-        );
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
-        expect(resultStr).toMatch(/channelType|channel.*type/i);
+        const result = callTool('register_bootstrap_skill', {
+          name: VALID_SKILL_NAME,
+          markdown: badMarkdown,
+        });
+        expect(result).toMatch(/channelType|channel.*type/i);
       },
       30_000,
     );
 
     it(
       'AC3(d): register_bootstrap_skill rejects when bootstrap.manifestVersion does not match any registered manifest',
-      async () => {
+      () => {
         const badMarkdown = `---
 name: ${VALID_SKILL_NAME}
 description: Valid description
+created: 2026-01-01
+source: manual
 bootstrap:
   channelType: telegramm
   manifestVersion: "1.0.0"
@@ -284,13 +310,11 @@ bootstrap:
 ---
 Body.
 `;
-        const result = await callTool(
-          'register_bootstrap_skill',
-          { name: VALID_SKILL_NAME, markdown: badMarkdown },
-          adminPassword,
-        );
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
-        expect(resultStr).toMatch(/manifestVersion|manifest.*version|channelType=telegramm/i);
+        const result = callTool('register_bootstrap_skill', {
+          name: VALID_SKILL_NAME,
+          markdown: badMarkdown,
+        });
+        expect(result).toMatch(/manifestVersion|manifest.*version|channelType=telegramm/i);
 
         // Crucial AC3 assertion: the typo skill must NOT appear in the ConfigMap.
         const cm = kubectl([
@@ -306,10 +330,12 @@ Body.
 
     it(
       'AC3(e): register_bootstrap_skill rejects when bootstrap.expectedQuestions is missing or empty',
-      async () => {
+      () => {
         const badMarkdown = `---
 name: ${VALID_SKILL_NAME}
 description: Valid description
+created: 2026-01-01
+source: manual
 bootstrap:
   channelType: http-echo
   manifestVersion: "1.0.0"
@@ -317,20 +343,18 @@ bootstrap:
 ---
 Body.
 `;
-        const result = await callTool(
-          'register_bootstrap_skill',
-          { name: VALID_SKILL_NAME, markdown: badMarkdown },
-          adminPassword,
-        );
-        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
-        expect(resultStr).toMatch(/expectedQuestions/i);
+        const result = callTool('register_bootstrap_skill', {
+          name: VALID_SKILL_NAME,
+          markdown: badMarkdown,
+        });
+        expect(result).toMatch(/expectedQuestions/i);
       },
       30_000,
     );
 
     it(
       'AC4: second register_bootstrap_skill with identical content does not bump ConfigMap resourceVersion',
-      async () => {
+      () => {
         // Read the current ConfigMap resourceVersion.
         const before = kubectl([
           'get', 'configmap', 'kubeclaw-bootstrap-skills',
@@ -341,10 +365,9 @@ Body.
         const rvBefore = before.stdout.trim();
 
         // Register the same skill again (same content → idempotent short-circuit).
-        const result = await callTool(
+        const result = callToolJson<Record<string, unknown>>(
           'register_bootstrap_skill',
           { name: VALID_SKILL_NAME, markdown: VALID_SKILL_MARKDOWN },
-          adminPassword,
         );
         expect(result).toHaveProperty('source', 'admin-registered');
 
@@ -362,7 +385,7 @@ Body.
 
     it(
       'AC4: second register_bootstrap_skill with different content bumps ConfigMap resourceVersion',
-      async () => {
+      () => {
         const before = kubectl([
           'get', 'configmap', 'kubeclaw-bootstrap-skills',
           '-n', NAMESPACE,
@@ -372,13 +395,11 @@ Body.
         const rvBefore = before.stdout.trim();
 
         const updatedMarkdown = VALID_SKILL_MARKDOWN + '\n<!-- updated -->\n';
-        const result = await callTool(
+        const result = callToolJson<Record<string, unknown>>(
           'register_bootstrap_skill',
           { name: VALID_SKILL_NAME, markdown: updatedMarkdown },
-          adminPassword,
         );
-        const reg = result as Record<string, unknown>;
-        expect(reg.source).toBe('admin-registered');
+        expect(result.source).toBe('admin-registered');
 
         const after = kubectl([
           'get', 'configmap', 'kubeclaw-bootstrap-skills',
@@ -394,17 +415,16 @@ Body.
 
     it(
       'AC5: remove_bootstrap_skill returns status: removed for an admin-registered skill',
-      async () => {
-        const result = await callTool(
+      () => {
+        const result = callToolJson<Record<string, unknown>>(
           'remove_bootstrap_skill',
           { name: VALID_SKILL_NAME },
-          adminPassword,
         );
         expect(result).toHaveProperty('name', VALID_SKILL_NAME);
         expect(result).toHaveProperty('status', 'removed');
 
         // Skill must no longer appear in list_bootstrap_skills as admin-registered.
-        const listResult = await callTool('list_bootstrap_skills', {}, adminPassword);
+        const listResult = callToolJson<unknown>('list_bootstrap_skills', {});
         const entries = Array.isArray(listResult)
           ? (listResult as Array<Record<string, unknown>>)
           : [];
@@ -418,11 +438,10 @@ Body.
 
     it(
       'AC5: remove_bootstrap_skill returns status: already absent on second removal',
-      async () => {
-        const result = await callTool(
+      () => {
+        const result = callToolJson<Record<string, unknown>>(
           'remove_bootstrap_skill',
           { name: VALID_SKILL_NAME },
-          adminPassword,
         );
         expect(result).toHaveProperty('name', VALID_SKILL_NAME);
         expect(result).toHaveProperty('status', 'already absent');
@@ -432,16 +451,14 @@ Body.
 
     it(
       'AC5: remove_bootstrap_skill returns PROTECTED_BASELINE for a Helm baseline skill',
-      async () => {
-        const result = await callTool(
+      () => {
+        const result = callToolJson<Record<string, unknown>>(
           'remove_bootstrap_skill',
           { name: 'bootstrap-http-echo' },
-          adminPassword,
         );
-        const res = result as Record<string, unknown>;
-        expect(res.code).toBe('PROTECTED_BASELINE');
-        expect(res.source).toBe('helm-baseline');
-        expect(res.name).toBe('bootstrap-http-echo');
+        expect(result.code).toBe('PROTECTED_BASELINE');
+        expect(result.source).toBe('helm-baseline');
+        expect(result.name).toBe('bootstrap-http-echo');
 
         // The baseline skill must still appear in the ConfigMap.
         const cm = kubectl([
