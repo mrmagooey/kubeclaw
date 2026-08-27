@@ -65,11 +65,18 @@ export default defineConfig({
     // mock LLM server + a host-side kubectl port-forward + an external
     // minikube docker daemon; concurrent test files contend for ports
     // and IO and produce sporadic `fetch failed`, `ECONNRESET`, and
-    // pod-not-ready blips that pass on the next try. Cap at 2 retries
-    // (3 attempts total) so persistent bugs still surface.
-    // TODO: after 1 CI run identifies flaky tests, annotate them with
-    // test.retry(n) on specific tests and drop retry to 0. If >5 tests
-    // flake in that run, revert to retry: 2 and file an issue.
+    // pod-not-ready blips that pass on the next try. This retry masks the
+    // symptom rather than fixing it.
+    //
+    // This suite still doesn't run in CI, so the "let a CI run identify
+    // flaky tests" plan this TODO used to describe was never actionable —
+    // nobody has collected the pass/fail-on-retry data needed to annotate
+    // specific tests with test.retry(n) and drop this back to 0. The e2e
+    // consolidation pass (see e2e/lib/README.md) reduced *duplication* in
+    // the port-forward/wait/helm-install code paths that produce this
+    // contention, which may reduce flakiness, but nothing here has measured
+    // that — do not lower this value without first running the suite
+    // enough times to compare failure rates.
     retry: process.env.CI === 'true' ? 1 : 0,
   },
 });

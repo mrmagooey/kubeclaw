@@ -35,7 +35,7 @@
 
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
-import { isKubernetesAvailable } from './setup.js';
+import { isKubernetesAvailable, waitFor } from './setup.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -102,23 +102,9 @@ function kcCluster(
   return (r.stdout ?? '').trim();
 }
 
-async function waitUntil(
-  fn: () => boolean,
-  timeoutMs: number,
-  label: string,
-  intervalMs = 3000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fn()) return;
-    await sleep(intervalMs);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
-}
-
 /** Wait for the channel-http pod to be Ready. */
 async function waitForChannelPod(timeoutMs = 180_000): Promise<void> {
-  await waitUntil(
+  await waitFor(
     () => {
       const r = spawnSync(
         'kubectl',
@@ -135,7 +121,7 @@ async function waitForChannelPod(timeoutMs = 180_000): Promise<void> {
       return statuses.length > 0 && statuses.every((s) => s === 'True');
     },
     timeoutMs,
-    'channel-http pod Ready',
+    3000,
   );
 }
 

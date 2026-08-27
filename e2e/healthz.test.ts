@@ -17,8 +17,10 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
+import { waitFor } from './setup.js';
+import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -55,21 +57,6 @@ function sh(
     );
   }
   return r.stdout ?? '';
-}
-
-/** Poll until fn() returns truthy or timeoutMs elapses. */
-async function waitUntil(
-  fn: () => boolean,
-  timeoutMs: number,
-  label: string,
-  intervalMs = 2000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fn()) return;
-    await sleep(intervalMs);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
 }
 
 /** Make an HTTP request and return status, headers, and body. */
@@ -114,33 +101,7 @@ if (!clusterAvailable) {
 
 // ── Port-forward lifecycle ────────────────────────────────────────────────────
 
-let portForwardProcess: ChildProcess | null = null;
-
-async function startPortForward(): Promise<void> {
-  if (portForwardProcess) {
-    portForwardProcess.kill();
-    portForwardProcess = null;
-  }
-  // Kill any leftover port-forward from a previous run.
-  spawnSync('pkill', ['-f', `port-forward.*${HTTP_LOCAL_PORT}:80`], { stdio: 'pipe' });
-  await sleep(1500);
-
-  portForwardProcess = spawn(
-    'bash',
-    [
-      '-c',
-      `while true; do kubectl --context ${KUBE_CONTEXT} port-forward -n ${NAMESPACE} svc/kubeclaw-channel-http ${HTTP_LOCAL_PORT}:80 2>&1 || true; sleep 0.1; done`,
-    ],
-    { stdio: ['ignore', 'ignore', 'inherit'], detached: false },
-  );
-
-  for (let i = 0; i < 20; i++) {
-    await sleep(1000);
-    const nc = spawnSync('nc', ['-z', 'localhost', String(HTTP_LOCAL_PORT)], { stdio: 'pipe' });
-    if (nc.status === 0) return;
-  }
-  throw new Error(`Port-forward to localhost:${HTTP_LOCAL_PORT} did not come up within 20s`);
-}
+let portForward: PortForwardHandle | null = null;
 
 // ── Helm install ──────────────────────────────────────────────────────────────
 
@@ -209,7 +170,7 @@ describe.skipIf(!clusterAvailable)(
       }
 
       // Wait for the channel pod to be Ready.
-      await waitUntil(
+      await waitFor(
         () => {
           const r = spawnSync(
             'kubectl',
@@ -226,17 +187,25 @@ describe.skipIf(!clusterAvailable)(
           return statuses.length > 0 && statuses.every((s) => s === 'True');
         },
         120_000,
-        'channel-http pod Ready',
+        2000,
       );
 
-      await startPortForward();
+      portForward = await startPortForward({
+        namespace: NAMESPACE,
+        target: 'svc/kubeclaw-channel-http',
+        localPort: HTTP_LOCAL_PORT,
+        remotePort: 80,
+        context: KUBE_CONTEXT,
+        reconnect: true,
+        probeTimeoutMs: 20_000,
+      });
     }, 8 * 60 * 1000);
 
     afterAll(() => {
       if (!clusterAvailable) return;
-      if (portForwardProcess) {
-        portForwardProcess.kill();
-        portForwardProcess = null;
+      if (portForward) {
+        portForward.stop();
+        portForward = null;
       }
       spawnSync('pkill', ['-f', `port-forward.*${HTTP_LOCAL_PORT}:80`], { stdio: 'pipe' });
       spawnSync(

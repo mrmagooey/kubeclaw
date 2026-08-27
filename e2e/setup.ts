@@ -161,13 +161,13 @@ export async function flushTestKeys(
  * meaningful message rather than a confusing assertion on stale state.
  */
 export async function waitFor(
-  condition: () => boolean,
+  condition: () => boolean | Promise<boolean>,
   timeoutMs: number = 3000,
   intervalMs: number = 50,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (condition()) return;
+    if (await condition()) return;
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error(`Condition not met within ${timeoutMs}ms`);

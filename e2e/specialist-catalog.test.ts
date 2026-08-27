@@ -34,9 +34,10 @@ import {
   beforeEach,
 } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
-import { isKubernetesAvailable } from './setup.js';
+import { isKubernetesAvailable, waitFor } from './setup.js';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY, probeLiveLlm }
   from './lib/live-llm.js';
+import { preCreateHelmNamespace } from './lib/per-test-cluster.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -127,24 +128,9 @@ function kcCluster(
   };
 }
 
-/** Poll until fn() returns truthy or timeout expires. */
-async function waitUntil(
-  fn: () => boolean,
-  timeoutMs: number,
-  label: string,
-  intervalMs = 3000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fn()) return;
-    await sleep(intervalMs);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
-}
-
 /** Wait for the channel HTTP pod to be Ready. */
 async function waitForChannelPod(timeoutMs = 120_000): Promise<void> {
-  await waitUntil(
+  await waitFor(
     () => {
       const r = kc([
         'get', 'pods',
@@ -156,13 +142,13 @@ async function waitForChannelPod(timeoutMs = 120_000): Promise<void> {
       return statuses.length > 0 && statuses.every((s) => s === 'True');
     },
     timeoutMs,
-    'channel-http pod Ready',
+    3000,
   );
 }
 
 /** Wait for the orchestrator pod to be Ready. */
 async function waitForOrchestrator(timeoutMs = 120_000): Promise<void> {
-  await waitUntil(
+  await waitFor(
     () => {
       const r = kc([
         'get', 'pods',
@@ -174,7 +160,7 @@ async function waitForOrchestrator(timeoutMs = 120_000): Promise<void> {
       return statuses.length > 0 && statuses.every((s) => s === 'True');
     },
     timeoutMs,
-    'orchestrator pod Ready',
+    3000,
   );
 }
 
@@ -451,21 +437,7 @@ beforeAll(async () => {
   );
 
   // Pre-create the namespace with Helm ownership metadata.
-  spawnSync('kubectl', ['create', 'namespace', NAMESPACE], { encoding: 'utf8' });
-  spawnSync(
-    'kubectl',
-    ['label', 'namespace', NAMESPACE, 'app.kubernetes.io/managed-by=Helm'],
-    { encoding: 'utf8' },
-  );
-  spawnSync(
-    'kubectl',
-    [
-      'annotate', 'namespace', NAMESPACE,
-      `meta.helm.sh/release-name=${RELEASE}`,
-      `meta.helm.sh/release-namespace=${NAMESPACE}`,
-    ],
-    { encoding: 'utf8' },
-  );
+  preCreateHelmNamespace(NAMESPACE, RELEASE);
 
   // Initial install with empty specialist list; individual tests will
   // helm-upgrade with their specific values.

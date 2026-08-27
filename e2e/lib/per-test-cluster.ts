@@ -13,7 +13,7 @@
  * `kubeclaw-orchestrator:latest` and `kubeclaw-agent:latest` into minikube's
  * docker daemon. It does NOT rebuild.
  */
-import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import { spawnSync, type ChildProcess } from 'child_process';
 import {
   closeSync,
   existsSync,
@@ -24,6 +24,7 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { startPortForward } from './port-forward.js';
 
 // ─── Lock ────────────────────────────────────────────────────────────────────
 
@@ -134,6 +135,45 @@ async function waitFor(
     await sleep(intervalMs);
   }
   throw new Error(`[per-test-cluster] Timed out after ${timeoutMs}ms: ${label}`);
+}
+
+/**
+ * Create `namespace` and tag it with the Helm ownership labels/annotations
+ * that `helm upgrade --install --create-namespace` expects to already be on
+ * a pre-existing namespace, so the chart's namespace.yaml PATCHes it cleanly
+ * instead of erroring on ownership metadata.
+ *
+ * Best-effort: mirrors the several e2e test files that ran these same three
+ * kubectl calls without checking exit status (namespace may already exist
+ * from a previous partial run). Caller is responsible for deleting any stale
+ * namespace first.
+ */
+export function preCreateHelmNamespace(
+  namespace: string,
+  releaseName: string,
+  context?: string,
+): void {
+  const ctx = context ? ['--context', context] : [];
+  run('kubectl', [...ctx, 'create', 'namespace', namespace], {
+    allowFailure: true,
+  });
+  run(
+    'kubectl',
+    [...ctx, 'label', 'namespace', namespace, 'app.kubernetes.io/managed-by=Helm'],
+    { allowFailure: true },
+  );
+  run(
+    'kubectl',
+    [
+      ...ctx,
+      'annotate',
+      'namespace',
+      namespace,
+      `meta.helm.sh/release-name=${releaseName}`,
+      `meta.helm.sh/release-namespace=${namespace}`,
+    ],
+    { allowFailure: true },
+  );
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
@@ -405,38 +445,25 @@ export async function setupTestCluster(
     if (opts.httpChannel) {
       // svc/kubeclaw-channel-http exposes port 80 → targetPort http (httpPort).
       // Forward to the *service* port (80), not the targetPort.
-      const proc = spawn(
-        'kubectl',
-        [
-          'port-forward',
-          '-n',
-          opts.namespace,
-          'svc/kubeclaw-channel-http',
-          `${opts.httpChannel.localPort}:80`,
-        ],
-        { stdio: opts.quiet ? 'ignore' : 'inherit', detached: false },
-      );
-      portForwards.push(proc);
-      await waitForPortForward(
-        `127.0.0.1:${opts.httpChannel.localPort}`,
-        30_000,
-      );
+      const pf = await startPortForward({
+        namespace: opts.namespace,
+        target: 'svc/kubeclaw-channel-http',
+        localPort: opts.httpChannel.localPort,
+        remotePort: 80,
+        quiet: opts.quiet,
+      });
+      portForwards.push(pf.proc);
     }
 
     if (opts.redisLocalPort) {
-      const proc = spawn(
-        'kubectl',
-        [
-          'port-forward',
-          '-n',
-          opts.namespace,
-          'svc/kubeclaw-redis',
-          `${opts.redisLocalPort}:6379`,
-        ],
-        { stdio: opts.quiet ? 'ignore' : 'inherit', detached: false },
-      );
-      portForwards.push(proc);
-      await waitForPortForward(`127.0.0.1:${opts.redisLocalPort}`, 30_000);
+      const pf = await startPortForward({
+        namespace: opts.namespace,
+        target: 'svc/kubeclaw-redis',
+        localPort: opts.redisLocalPort,
+        remotePort: 6379,
+        quiet: opts.quiet,
+      });
+      portForwards.push(pf.proc);
     }
 
     return {
@@ -450,35 +477,6 @@ export async function setupTestCluster(
     await teardown().catch(() => {});
     throw err;
   }
-}
-
-async function waitForPortForward(
-  hostPort: string,
-  timeoutMs: number,
-): Promise<void> {
-  const [host, portStr] = hostPort.split(':');
-  const port = parseInt(portStr, 10);
-  const { createConnection } = await import('net');
-  const deadline = Date.now() + timeoutMs;
-
-  while (Date.now() < deadline) {
-    const ok = await new Promise<boolean>((resolve) => {
-      const socket = createConnection({ host, port }, () => {
-        socket.end();
-        resolve(true);
-      });
-      socket.on('error', () => resolve(false));
-      socket.setTimeout(2000, () => {
-        socket.destroy();
-        resolve(false);
-      });
-    });
-    if (ok) return;
-    await sleep(500);
-  }
-  throw new Error(
-    `[per-test-cluster] Port-forward ${hostPort} not reachable after ${timeoutMs}ms`,
-  );
 }
 
 /**

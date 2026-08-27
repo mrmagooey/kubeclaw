@@ -18,11 +18,11 @@
 
 import http from 'node:http';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { execSync, spawn, spawnSync } from 'child_process';
+import { execSync, spawnSync } from 'child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import type { ChildProcess } from 'child_process';
+import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
 
 const NS = 'kubeclaw-e2e-attach';
 const RELEASE = 'ke2e-attach';
@@ -46,7 +46,7 @@ const MINIMAL_JPEG = Buffer.from([
   0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
 ]);
 
-let portForwardProc: ChildProcess | null = null;
+let portForward: PortForwardHandle | null = null;
 
 // ── Skip guard ──────────────────────────────────────────────────────────────
 
@@ -109,47 +109,31 @@ function rawGet(rawPath: string, authHeader?: string): Promise<number> {
   });
 }
 
-async function waitForPortForward(timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://localhost:${LOCAL_PORT}/`, {
-        signal: AbortSignal.timeout(2000),
-        headers: { Authorization: basicAuth('probe', 'x') },
-      });
-      if (res.status > 0) return;
-    } catch {
-      // not ready yet
-    }
-    await sleep(1000);
-  }
-  throw new Error(
-    `Port-forward to localhost:${LOCAL_PORT} not ready after ${timeoutMs}ms`,
-  );
-}
-
-async function startPortForward(): Promise<ChildProcess> {
-  execSync(`fuser -k ${LOCAL_PORT}/tcp 2>/dev/null || true`, { shell: true });
-  await sleep(1000);
-
+async function openPortForward(): Promise<PortForwardHandle> {
   const channelPodName = kube(
     `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
   );
 
-  const pf = spawn(
-    'kubectl',
-    [
-      '--context', CONTEXT,
-      '--namespace', NS,
-      'port-forward',
-      `pod/${channelPodName}`,
-      `${LOCAL_PORT}:${HTTP_PORT}`,
-    ],
-    { stdio: 'ignore', detached: false },
-  );
-
-  await waitForPortForward(30_000);
-  return pf;
+  return startPortForward({
+    namespace: NS,
+    context: CONTEXT,
+    target: `pod/${channelPodName}`,
+    localPort: LOCAL_PORT,
+    remotePort: HTTP_PORT,
+    freePortFirst: true,
+    probe: async () => {
+      try {
+        const res = await fetch(`http://localhost:${LOCAL_PORT}/`, {
+          signal: AbortSignal.timeout(2000),
+          headers: { Authorization: basicAuth('probe', 'x') },
+        });
+        return res.status > 0;
+      } catch {
+        return false;
+      }
+    },
+    probeTimeoutMs: 30_000,
+  });
 }
 
 /**
@@ -363,7 +347,7 @@ describe.skipIf(!clusterReachable)(
         { stdio: 'inherit' },
       );
 
-      portForwardProc = await startPortForward();
+      portForward = await openPortForward();
       await sleep(2000);
 
       // Upload one image as alice and one as bob to use across ACs
@@ -375,9 +359,9 @@ describe.skipIf(!clusterReachable)(
     }, INSTALL_TIMEOUT);
 
     afterAll(() => {
-      if (portForwardProc) {
-        portForwardProc.kill();
-        portForwardProc = null;
+      if (portForward) {
+        portForward.stop();
+        portForward = null;
       }
       if (installed) {
         execSync(
