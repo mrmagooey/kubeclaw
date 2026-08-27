@@ -17,7 +17,8 @@
  *     no-cluster run stays green; set it (e.g. `0.5`) in CI to catch a
  *     mass-skip masquerading as success.
  */
-import type { Reporter, TestCase, TestModule } from 'vitest/reporters';
+import type { Reporter } from 'vitest/reporters';
+import type { TestCase, TestModule } from 'vitest/node';
 
 const MIN_EXECUTED_RATIO = Number(process.env.E2E_MIN_EXECUTED_RATIO ?? 0);
 
