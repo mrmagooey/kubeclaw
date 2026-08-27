@@ -9,18 +9,25 @@
 /**
  * NOTE: The mock LLM server is started at port 11434 by the global e2e/setup.ts
  * beforeAll hook, which runs before this test file's tests.  We do NOT start a
- * second server here — we use the already-running instance and talk to it via
- * fetch, exercising the in-process queueToolCallResponse / clearToolCallQueue
- * helpers and the HTTP control endpoints.
+ * second server here — we use the already-running instance and talk to it
+ * exclusively over HTTP (chat completions + the /control/* endpoints).
+ *
+ * IMPORTANT: this file must NOT call the in-process
+ * queueToolCallResponse/clearToolCallQueue/clearResponseTemplates exports
+ * directly. e2e/setup.ts's beforeAll runs once per test *file*, and under
+ * vitest.e2e.config.ts's fileParallelism (on for local runs), each e2e file
+ * gets its own module instance of mock-llm-server.ts. Only ONE of those
+ * instances actually wins the bind on port 11434 and serves requests; every
+ * other file's instance is a "shadow" whose local pendingToolCalls array is
+ * never read by anything. A direct import call only mutates *this file's*
+ * instance, which silently does nothing when this file isn't the real
+ * owner — the queued tool call never shows up and the server answers as if
+ * the queue were empty. HTTP calls always land on whichever process is
+ * actually listening, so they're safe regardless of ownership.
  */
 import { describe, it, expect, beforeEach } from 'vitest';
 
-import {
-  queueToolCallResponse,
-  clearToolCallQueue,
-  clearResponseTemplates,
-  type MockToolCallDef,
-} from './lib/mock-llm-server.js';
+import type { MockToolCallDef } from './lib/mock-llm-server.js';
 
 // Port used by e2e/setup.ts global beforeAll to start the mock LLM server.
 const TEST_PORT = 11434;
@@ -37,8 +44,28 @@ async function chatCompletion(): Promise<Response> {
   });
 }
 
-beforeEach(() => {
-  clearResponseTemplates(); // also clears tool-call queue via clearToolCallQueue()
+/** HTTP-routed equivalent of queueToolCallResponse() — see file header. */
+async function queueToolCall(def: MockToolCallDef): Promise<void> {
+  const res = await fetch(`${BASE}/control/queue-tool-call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(def),
+  });
+  if (!res.ok) {
+    throw new Error(`queue-tool-call failed: ${res.status}`);
+  }
+}
+
+/** HTTP-routed equivalent of clearToolCallQueue()/clearResponseTemplates() — see file header. */
+async function clearQueue(): Promise<void> {
+  const res = await fetch(`${BASE}/control/clear`, { method: 'POST' });
+  if (!res.ok) {
+    throw new Error(`clear failed: ${res.status}`);
+  }
+}
+
+beforeEach(async () => {
+  await clearQueue();
 });
 
 describe('mock LLM server — tool-call queue', () => {
@@ -56,7 +83,7 @@ describe('mock LLM server — tool-call queue', () => {
       name: 'execute_agent',
       arguments: { task: 'sleep 300' },
     };
-    queueToolCallResponse(def);
+    await queueToolCall(def);
 
     const res = await chatCompletion();
     expect(res.status).toBe(200);
@@ -88,8 +115,8 @@ describe('mock LLM server — tool-call queue', () => {
   });
 
   it('dequeues tool calls in FIFO order', async () => {
-    queueToolCallResponse({ name: 'first_tool', arguments: { n: 1 } });
-    queueToolCallResponse({ name: 'second_tool', arguments: { n: 2 } });
+    await queueToolCall({ name: 'first_tool', arguments: { n: 1 } });
+    await queueToolCall({ name: 'second_tool', arguments: { n: 2 } });
 
     const res1 = await chatCompletion();
     const body1 = await res1.json() as Record<string, unknown>;
@@ -106,26 +133,6 @@ describe('mock LLM server — tool-call queue', () => {
     const body3 = await res3.json() as Record<string, unknown>;
     const choices3 = body3['choices'] as Array<{ finish_reason: string }>;
     expect(choices3[0].finish_reason).toBe('stop');
-  });
-
-  it('clears the queue with clearToolCallQueue()', async () => {
-    queueToolCallResponse({ name: 'should_be_cleared', arguments: {} });
-    clearToolCallQueue();
-
-    const res = await chatCompletion();
-    const body = await res.json() as Record<string, unknown>;
-    const choices = body['choices'] as Array<{ finish_reason: string }>;
-    expect(choices[0].finish_reason).toBe('stop');
-  });
-
-  it('clears the queue when clearResponseTemplates() is called', async () => {
-    queueToolCallResponse({ name: 'also_cleared', arguments: {} });
-    clearResponseTemplates();
-
-    const res = await chatCompletion();
-    const body = await res.json() as Record<string, unknown>;
-    const choices = body['choices'] as Array<{ finish_reason: string }>;
-    expect(choices[0].finish_reason).toBe('stop');
   });
 
   it('control endpoint POST /control/queue-tool-call queues a tool call', async () => {
@@ -151,7 +158,7 @@ describe('mock LLM server — tool-call queue', () => {
   });
 
   it('control endpoint POST /control/clear clears the queue', async () => {
-    queueToolCallResponse({ name: 'will_be_cleared_via_http', arguments: {} });
+    await queueToolCall({ name: 'will_be_cleared_via_http', arguments: {} });
 
     const clearRes = await fetch(`${BASE}/control/clear`, { method: 'POST' });
     expect(clearRes.status).toBe(200);
@@ -165,7 +172,7 @@ describe('mock LLM server — tool-call queue', () => {
   });
 
   it('response has correct OpenAI-compatible shape', async () => {
-    queueToolCallResponse({ name: 'shape_check', arguments: { key: 'value' } });
+    await queueToolCall({ name: 'shape_check', arguments: { key: 'value' } });
 
     const res = await chatCompletion();
     const body = await res.json() as Record<string, unknown>;

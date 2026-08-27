@@ -6,6 +6,34 @@ import * as path from 'path';
 
 const LOCK_FILE = path.join(process.cwd(), 'e2e', '.mock-llm-lock');
 const PID_FILE = path.join(process.cwd(), 'e2e', '.mock-llm-pid');
+// Cross-process consumer count for the one shared mock LLM server. Every
+// e2e test *file* gets its own module instance of this file (vitest
+// isolates modules per file), but only one instance ever wins the real
+// bind on the port — the rest are "shadow" instances that just reuse it.
+// The in-memory usageCount below only reflects a single instance's own
+// calls, so it can't tell the real owner "other files are still using the
+// server" when that owner's own tests finish first. This file-backed
+// counter is the cross-process signal that fixes that.
+// ponytail: plain read-modify-write on a text file, not a real semaphore —
+// good enough for a local test harness with a handful of concurrent forks.
+// Replace with a proper lock/IPC primitive if this ever races in practice.
+const REFCOUNT_FILE = path.join(process.cwd(), 'e2e', '.mock-llm-refcount');
+
+function readRefCount(): number {
+  try {
+    return parseInt(fs.readFileSync(REFCOUNT_FILE, 'utf-8'), 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function bumpRefCount(delta: number): number {
+  const next = Math.max(0, readRefCount() + delta);
+  try {
+    fs.writeFileSync(REFCOUNT_FILE, String(next));
+  } catch {}
+  return next;
+}
 
 export interface MockResponseTemplate {
   role: 'assistant';
@@ -278,6 +306,7 @@ export async function startMockLLMServer(
 
   if (serverRunning && server) {
     usageCount++;
+    bumpRefCount(1);
     console.log(
       `[Mock LLM] Server already running in this process, reusing (count: ${usageCount})`,
     );
@@ -289,6 +318,7 @@ export async function startMockLLMServer(
     console.log(`[Mock LLM] Server already running on port ${port}, reusing`);
     serverRunning = true;
     usageCount = 1;
+    bumpRefCount(1);
     config = createMockLLMServer(overrides);
     return port;
   }
@@ -303,10 +333,17 @@ export async function startMockLLMServer(
     if (verifyRunning) {
       serverRunning = true;
       usageCount = 1;
+      bumpRefCount(1);
       config = createMockLLMServer(overrides);
       return port;
     }
   }
+
+  // We're establishing a brand-new real server — reset the shared counter
+  // in case a previous run left a stale value behind.
+  try {
+    fs.writeFileSync(REFCOUNT_FILE, '0');
+  } catch {}
 
   config = createMockLLMServer(overrides);
 
@@ -352,6 +389,23 @@ export async function startMockLLMServer(
         clearResponseTemplates();
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ cleared: true }));
+      } else if (url.pathname === '/control/set-response-template' && req.method === 'POST') {
+        let body = '';
+        req.on('data', (chunk) => (body += chunk));
+        req.on('end', () => {
+          try {
+            const { key, response } = JSON.parse(body) as {
+              key: string;
+              response: MockResponseTemplate;
+            };
+            setResponseTemplate(key, response);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ set: true }));
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid request body' }));
+          }
+        });
       } else {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Not found' }));
@@ -364,6 +418,7 @@ export async function startMockLLMServer(
         server = null;
         serverRunning = true;
         usageCount = 1;
+        bumpRefCount(1);
         console.log(
           `[Mock LLM] Port ${port} already in use (race), reusing`,
         );
@@ -376,6 +431,7 @@ export async function startMockLLMServer(
     const port = config?.port || 11434;
     server.listen(port, () => {
       serverRunning = true;
+      bumpRefCount(1);
       console.log(`[Mock LLM] Server running on port ${port}`);
       resolve(port);
     });
@@ -384,6 +440,7 @@ export async function startMockLLMServer(
 
 export async function stopMockLLMServer(): Promise<void> {
   usageCount--;
+  const remaining = bumpRefCount(-1);
 
   if (usageCount > 0) {
     console.log(
@@ -392,20 +449,40 @@ export async function stopMockLLMServer(): Promise<void> {
     return;
   }
 
+  if (!server) {
+    // Shadow instance — we never held the real listener, nothing to close.
+    serverRunning = false;
+    releaseLock();
+    return;
+  }
+
+  // We hold the real listener. Other concurrently-running e2e test files
+  // may still be relying on it (see REFCOUNT_FILE comment above) — wait
+  // for them to release their share before tearing down the one shared
+  // server out from under them.
+  const deadline = Date.now() + 30_000;
+  let count = remaining;
+  while (count > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200));
+    count = readRefCount();
+  }
+  if (count > 0) {
+    console.warn(
+      `[Mock LLM] Timed out waiting for ${count} other consumer(s) to finish; closing anyway`,
+    );
+  }
+
   return new Promise((resolve) => {
-    if (server) {
-      server.close(() => {
-        server = null;
-        serverRunning = false;
-        releaseLock();
-        console.log('[Mock LLM] Server stopped');
-        resolve();
-      });
-    } else {
+    server!.close(() => {
+      server = null;
       serverRunning = false;
       releaseLock();
+      try {
+        fs.unlinkSync(REFCOUNT_FILE);
+      } catch {}
+      console.log('[Mock LLM] Server stopped');
       resolve();
-    }
+    });
   });
 }
 
