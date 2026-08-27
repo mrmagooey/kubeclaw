@@ -60,3 +60,7 @@ future_work.md
 
 # CodeGraph index
 .codegraph/
+
+# Mock LLM server runtime coordination files (e2e harness, see e2e/lib/mock-llm-server.ts)
+e2e/.mock-llm-lock
+e2e/.mock-llm-refcount
