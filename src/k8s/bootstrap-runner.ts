@@ -17,6 +17,8 @@ import { randomUUID } from 'node:crypto';
 import type { CoreV1Api, BatchV1Api } from '@kubernetes/client-node';
 import { logger } from '../logger.js';
 import { insertBootstrapAuditRow } from '../skills/orchestrator/bootstrap-audit.js';
+import { loadBaselineFromDisk as loadBootstrapSkillBaselineFromDisk } from '../bootstrap-skills/reconciler.js';
+import { listBootstrapSkillOverrides } from '../skills/orchestrator/bootstrap-skill-registry.js';
 
 // ─── Stage-runtime init container helper ─────────────────────────────────────
 
@@ -492,6 +494,57 @@ export async function bootstrapChannelFromSkill(
   return { bootstrapJobId };
 }
 
+/**
+ * Lightly extract channel_type from a skill's markdown frontmatter — mirrors
+ * the same regex used by bootstrap-skills/reconciler.ts and admin-shell.ts's
+ * handleListBootstrapSkills. Full validation happens at register time.
+ */
+function extractSkillChannelType(markdown: string): string {
+  const m = /channelType:\s*(\S+)/.exec(markdown);
+  return m ? m[1] : '';
+}
+
+/**
+ * Resolve the bootstrap skill name that targets a given channel type, from the
+ * same live catalog (Helm baseline + admin overrides) used to render the
+ * `kubeclaw-bootstrap-skills` ConfigMap. Admin overrides win on name collision.
+ *
+ * Used by `runUpgrade` to derive `KUBECLAW_BOOTSTRAP_SKILL` for the upgrade
+ * Job: the tool only takes `instance_name` + `target_manifest_hash`, so the
+ * skill that re-drives the upgrade agent must be found from the channel type
+ * (itself derived from the live Deployment), not asked of the caller. Using
+ * the live catalog (rather than the original bootstrap's historical audit
+ * record) means an admin-updated skill is what upgrades use going forward.
+ *
+ * Throws if zero or more than one skill targets the channel type — an upgrade
+ * must never guess which skill to run.
+ */
+export function resolveBootstrapSkillForChannelType(
+  channelType: string,
+): string {
+  const byName = new Map<string, string>(); // name -> channel_type
+  for (const e of loadBootstrapSkillBaselineFromDisk()) {
+    byName.set(e.name, e.channel_type);
+  }
+  for (const row of listBootstrapSkillOverrides()) {
+    byName.set(row.name, extractSkillChannelType(row.markdown)); // override wins
+  }
+  const matches = [...byName.entries()]
+    .filter(([, ct]) => ct === channelType)
+    .map(([name]) => name);
+  if (matches.length === 0) {
+    throw new Error(
+      `resolveBootstrapSkillForChannelType: no bootstrap skill targets channel_type "${channelType}"; cannot start upgrade.`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new Error(
+      `resolveBootstrapSkillForChannelType: multiple bootstrap skills target channel_type "${channelType}" (${matches.join(', ')}); cannot auto-resolve for upgrade.`,
+    );
+  }
+  return matches[0];
+}
+
 // ─── Story 181: Upgrade runner ────────────────────────────────────────────────
 
 export interface RunUpgradeOpts {
@@ -508,6 +561,13 @@ export interface RunUpgradeOpts {
    * existing channel Deployment's KUBECLAW_CHANNEL_TYPE env var.
    */
   channelType?: string;
+  /**
+   * Bootstrap skill name to drive the upgrade Job's agent (sets
+   * KUBECLAW_BOOTSTRAP_SKILL — see the file header note above `runUpgrade`).
+   * When absent, resolved via `resolveBootstrapSkillForChannelType` from the
+   * (possibly caller-supplied, possibly Deployment-derived) channel type.
+   */
+  skillName?: string;
   /** Shared map — uses composite key `<instance>:upgrade` */
   activeBootstraps: Map<string, string>;
   timeoutSeconds?: number;
@@ -552,8 +612,16 @@ export interface RunUpgradeResult {
  *
  * On success:
  *   - Creates PVC `kubeclaw-channel-<instance>-runtime-v<N+1>`
- *   - Creates Job `kubeclaw-bootstrap-<instance>-upgrade`
+ *   - Creates Job `kubeclaw-bootstrap-<instance>-upgrade`, with
+ *     KUBECLAW_BOOTSTRAP_SKILL + KUBECLAW_BOOTSTRAP_CHANNEL_TYPE set so the
+ *     Job's agent-runner container actually enters bootstrap mode (without
+ *     these, `main()` falls through to the ordinary non-bootstrap path and
+ *     the Job can never call commit_channel_config — see
+ *     resolveBootstrapSkillForChannelType)
  *   - Registers `<instance>:upgrade` in activeBootstraps
+ *
+ * Throws (before creating any resource) if `opts.skillName` is absent and no
+ * exactly-one bootstrap skill targets the resolved channel type.
  */
 export async function runUpgrade(
   opts: RunUpgradeOpts,
@@ -624,6 +692,15 @@ export async function runUpgrade(
     upgradeChannelType = typeEnv?.value ?? instanceName;
   }
 
+  // Resolve the bootstrap skill that will drive the upgrade Job's agent.
+  // Without KUBECLAW_BOOTSTRAP_SKILL set, agent-runner's main() never enters
+  // bootstrap mode and the Job can never call commit_channel_config — see the
+  // file header note above resolveBootstrapSkillForChannelType. Resolved
+  // BEFORE any resource is created so a missing/ambiguous skill fails closed
+  // without leaving an orphaned PVC behind.
+  const upgradeSkillName =
+    opts.skillName ?? resolveBootstrapSkillForChannelType(upgradeChannelType);
+
   const newPvcName = nextRuntimePvcName(currentPvcName);
   const upgradeJobId = randomUUID();
   const jobName = `kubeclaw-bootstrap-${instanceName}-upgrade`;
@@ -665,6 +742,12 @@ export async function runUpgrade(
   // ── Build env vars ──────────────────────────────────────────────────────────
   const envVars: Array<{ name: string; value: string }> = [
     { name: 'KUBECLAW_SUPERUSER', value: 'true' },
+    // Required for agent-runner's main() to enter bootstrap mode at all (see
+    // resolveBootstrapSkillForChannelType above) — mirrors
+    // bootstrapChannelFromSkill's env block so the upgrade Job's agent can
+    // reach commit_channel_config the same way the initial bootstrap does.
+    { name: 'KUBECLAW_BOOTSTRAP_SKILL', value: upgradeSkillName },
+    { name: 'KUBECLAW_BOOTSTRAP_CHANNEL_TYPE', value: upgradeChannelType },
     { name: 'KUBECLAW_BOOTSTRAP_JOB_ID', value: upgradeJobId },
     { name: 'KUBECLAW_BOOTSTRAP_INSTANCE', value: instanceName },
     {

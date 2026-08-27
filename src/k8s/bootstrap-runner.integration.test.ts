@@ -755,6 +755,10 @@ describe('Story 181: runUpgrade + processCommitChannelConfig upgrade (integratio
       namespace: 'kubeclaw-test',
       channelBaseImage: 'kubeclaw-agent:test',
       activeBootstraps,
+      // Explicit override bypasses the live bootstrap-skill-catalog lookup
+      // (resolveBootstrapSkillForChannelType) — this suite does not exercise
+      // the bootstrap_skill_overrides table.
+      skillName: 'bootstrap-telegram',
     });
 
     expect(upgradeResult.alreadyInProgress).toBeUndefined();
