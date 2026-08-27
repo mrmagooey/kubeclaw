@@ -13,11 +13,12 @@
  * 1. web_search (credentials: ['brave-search'], mode=sidecar)
  *    - credential-sidecar container present
  *    - user-tool env has BRAVE_API_KEY matching /^(KC_PH_|injected-by-broker)/
- *    - user-tool env has HTTPS_PROXY + SSL_CERT_FILE (sidecar proxy routing)
+ *    - user-tool env has HTTPS_PROXY (sidecar proxy routing); no private-CA env
+ *      (Envoy never MITMs TLS)
  *    - spec.template.spec.serviceAccountName == 'kubeclaw-tool-job'
  *    - pod-template annotation kubeclaw.io/owner-group == groupFolder
  *    - kubeclaw-tool-bridge container env has NO BRAVE_API_KEY / HTTPS_PROXY
- *    - volumes include envoy-config, broker-token, egress-ca
+ *    - volumes include envoy-config, broker-token; no egress-ca (unused)
  *
  * 2. web_fetch (no credentials)
  *    - NO credential-sidecar container
@@ -291,9 +292,11 @@ describe('web_search credential-injection + web_fetch plain manifest assertions'
       // BRAVE_API_KEY must be a placeholder (fallback sentinel KC_PH_FALLBACK_ or injected-by-broker)
       expect(userEnvMap.BRAVE_API_KEY).toMatch(/^(KC_PH_|injected-by-broker)/);
 
-      // Proxy + cert env must be present (sidecar mode adds them)
+      // Proxy env must be present (sidecar mode adds it). No private-CA env:
+      // Envoy never MITMs TLS (no tls_certificate in envoy-sidecar-config.yaml).
       expect(userEnvMap.HTTPS_PROXY).toBeDefined();
-      expect(userEnvMap.SSL_CERT_FILE).toBeDefined();
+      expect(userEnvMap.SSL_CERT_FILE).toBeUndefined();
+      expect(userEnvMap.NODE_EXTRA_CA_CERTS).toBeUndefined();
 
       // ── service account ───────────────────────────────────────────────────────
       expect(job.spec.template.spec.serviceAccountName).toBe('kubeclaw-tool-job');
@@ -322,7 +325,7 @@ describe('web_search credential-injection + web_fetch plain manifest assertions'
       const volNames = volumes.map((v) => v.name);
       expect(volNames).toContain('envoy-config');
       expect(volNames).toContain('broker-token');
-      expect(volNames).toContain('egress-ca');
+      expect(volNames).not.toContain('egress-ca');
 
       console.log(`web_search credential-sidecar job created: ${jobName}`);
     },

@@ -555,6 +555,12 @@ describe.skipIf(!hasHelm)('helm template — mode=sidecar (no Istio regression)'
     expect(render()).toContain('credential-sidecar');
   });
 
+  it('never mounts anything over the sidecar CA bundle (envoy trusted_ca lives there)', () => {
+    const out = render();
+    expect(out).not.toContain('mountPath: /etc/ssl/certs');
+    expect(out).not.toContain('- name: egress-ca');
+  });
+
   it('does NOT render the test fixture even if requested', () => {
     const out = execSync(
       `helm template helm/kubeclaw \

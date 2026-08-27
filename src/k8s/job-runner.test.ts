@@ -1726,9 +1726,10 @@ describe('JobRunner', () => {
       );
       expect(userEnvMap.BRAVE_API_KEY).toMatch(/^(KC_PH_|injected-by-broker)/);
       expect(userEnvMap.HTTPS_PROXY).toBeDefined();
-      expect(userEnvMap.SSL_CERT_FILE).toBe(
-        '/etc/ssl/certs/kubeclaw-egress-ca.crt',
-      );
+      // No private-CA env: Envoy never MITMs TLS (no tls_certificate in
+      // envoy-sidecar-config.yaml), so the workload has nothing to trust it for.
+      expect(userEnvMap.SSL_CERT_FILE).toBeUndefined();
+      expect(userEnvMap.NODE_EXTRA_CA_CERTS).toBeUndefined();
       const bridge = podSpec.containers.find(
         (c: any) => c.name === 'kubeclaw-tool-bridge',
       );
@@ -1742,7 +1743,10 @@ describe('JobRunner', () => {
         body.spec.template.metadata.annotations['kubeclaw.io/owner-group'],
       ).toBe(baseSpec.groupFolder);
       expect(podSpec.volumes.map((v: any) => v.name)).toEqual(
-        expect.arrayContaining(['envoy-config', 'broker-token', 'egress-ca']),
+        expect.arrayContaining(['envoy-config', 'broker-token']),
+      );
+      expect(podSpec.volumes.map((v: any) => v.name)).not.toContain(
+        'egress-ca',
       );
       delete process.env.CREDENTIAL_INJECTION_MODE;
     });
@@ -2010,7 +2014,9 @@ describe('JobRunner', () => {
       expect(envNames).not.toContain('ANTHROPIC_AUTH_TOKEN');
       expect(envNames).not.toContain('CLAUDE_CODE_OAUTH_TOKEN');
       expect(envNames).toContain('HTTPS_PROXY');
-      expect(envNames).toContain('NODE_EXTRA_CA_CERTS');
+      // No private-CA env: Envoy never MITMs TLS.
+      expect(envNames).not.toContain('NODE_EXTRA_CA_CERTS');
+      expect(envNames).not.toContain('SSL_CERT_FILE');
     });
 
     it('sets serviceAccountName to kubeclaw-tool-job when mode=sidecar', () => {
@@ -2020,14 +2026,14 @@ describe('JobRunner', () => {
       );
     });
 
-    it('adds sidecar volumes (envoy-config, broker-token, egress-ca)', () => {
+    it('adds sidecar volumes (envoy-config, broker-token; no egress-ca)', () => {
       const manifest = jobRunner.generateJobManifest(credInjectionSpec);
       const volumeNames = (manifest.spec?.template?.spec?.volumes ?? []).map(
         (v) => v.name,
       );
       expect(volumeNames).toContain('envoy-config');
       expect(volumeNames).toContain('broker-token');
-      expect(volumeNames).toContain('egress-ca');
+      expect(volumeNames).not.toContain('egress-ca');
     });
 
     it('credential-sidecar container uses correct image and port', () => {

@@ -6,9 +6,10 @@
  * the sidecar at runtime (mount fails / token rejected / cert not trusted):
  *
  *   - `kubeclaw-envoy-sidecar`  → must match ConfigMap in templates/envoy-sidecar-config.yaml
- *   - `kubeclaw-egress-ca-tls`  → must match Secret produced by templates/internal-ca.yaml
  *   - `kubeclaw-credential-broker` → must match BROKER_AUDIENCE in templates/credential-broker.yaml
- *   - `ca.crt` → cert-manager always emits this key in the Secret
+ *
+ * (This file no longer references `kubeclaw-egress-ca-tls` — nothing here
+ * mounts the private CA; see workloadEnvForSidecar() in workload-env.ts for why.)
  */
 
 import type {
@@ -63,13 +64,10 @@ export function sidecarVolumes(): V1Volume[] {
         ],
       },
     },
-    {
-      name: 'egress-ca',
-      secret: {
-        secretName: 'kubeclaw-egress-ca-tls',
-        items: [{ key: 'ca.crt', path: 'kubeclaw-egress-ca.crt' }],
-      },
-    },
+    // No egress-ca volume: neither Envoy (no tls_certificate in
+    // envoy-sidecar-config.yaml) nor the workload (built-in/catalog
+    // destinations are rewritten to http:// base URLs; see workload-env.ts)
+    // ever reads the private CA. See sidecarVolumeMounts() below.
   ];
 }
 
@@ -81,6 +79,11 @@ export function sidecarVolumeMounts(): V1VolumeMount[] {
       mountPath: '/var/run/secrets/tokens',
       readOnly: true,
     },
-    { name: 'egress-ca', mountPath: '/etc/ssl/certs', readOnly: true },
+    // The egress CA is deliberately NOT mounted here (nor anywhere else). Mounting
+    // a Secret volume at /etc/ssl/certs replaces the directory, deleting
+    // ca-certificates.crt — which is exactly the file envoy-sidecar-config.yaml's
+    // validation_context.trusted_ca reads. Envoy never references the private CA
+    // (no tls_certificate on the downstream listener — it doesn't MITM TLS), and
+    // the workload doesn't need it either: see workload-env.ts.
   ];
 }

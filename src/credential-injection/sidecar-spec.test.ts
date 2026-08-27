@@ -14,7 +14,6 @@ describe('sidecarContainerSpec', () => {
     const names = (c.volumeMounts ?? []).map((m) => m.name);
     expect(names).toContain('envoy-config');
     expect(names).toContain('broker-token');
-    expect(names).toContain('egress-ca');
   });
 
   it('runs envoy with the config path', () => {
@@ -23,6 +22,15 @@ describe('sidecarContainerSpec', () => {
       port: 8443,
     });
     expect(c.args).toEqual(['-c', '/etc/envoy/envoy.yaml']);
+  });
+
+  it('does not mount anything over /etc/ssl/certs — envoy.yaml trusted_ca lives there', () => {
+    const mounts = sidecarVolumeMounts();
+    expect(mounts.map((m) => m.mountPath)).not.toContain('/etc/ssl/certs');
+  });
+
+  it('does not mount the private egress CA into the sidecar (envoy never reads it)', () => {
+    expect(sidecarVolumeMounts().map((m) => m.name)).not.toContain('egress-ca');
   });
 });
 
@@ -38,9 +46,10 @@ describe('sidecarVolumes', () => {
 });
 
 describe('volume / mount parity', () => {
-  it('every volume has a matching mount and vice versa', () => {
+  it('every declared sidecar volume has a matching mount (no egress-ca — nothing reads the private CA)', () => {
     const volumeNames = new Set(sidecarVolumes().map((v) => v.name));
     const mountNames = new Set(sidecarVolumeMounts().map((m) => m.name));
+    expect(volumeNames).not.toContain('egress-ca');
     expect(volumeNames).toEqual(mountNames);
   });
 });

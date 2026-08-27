@@ -136,7 +136,11 @@ spec:
                   name: {{ include "kubeclaw.secretName" $ }}
                   key: voyage-api-key
             {{- end }}
-            {{- if or (eq $.Values.credentialInjection.mode "off") $.Values.credentialInjection.auditOnly }}
+            {{- /* Operator-supplied channel config (e.g. HTTP_CHANNEL_USERS), sourced
+                 from the operator's own kubeclaw-channel-<name> Secret. This is
+                 unrelated to LLM-provider credentials — the broker/sidecar never
+                 supplies a substitute for it — so it must render in every
+                 credentialInjection mode, not just "off". */}}
             {{- range $cfg.envVars }}
             - name: {{ .name }}
               valueFrom:
@@ -144,7 +148,6 @@ spec:
                   name: kubeclaw-channel-{{ $name }}
                   key: {{ .key }}
                   optional: {{ default false .optional }}
-            {{- end }}
             {{- end }}
             - name: TOOL_JOBS_RETENTION_DAYS
               value: {{ $.Values.httpChannel.toolJobsRetentionDays | quote }}

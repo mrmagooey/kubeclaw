@@ -1,13 +1,23 @@
 export const ENV_HTTPS_PROXY = 'HTTPS_PROXY';
 export const ENV_HTTP_PROXY = 'HTTP_PROXY';
 export const ENV_NO_PROXY = 'NO_PROXY';
-export const ENV_NODE_EXTRA_CA = 'NODE_EXTRA_CA_CERTS';
-export const ENV_SSL_CERT_FILE = 'SSL_CERT_FILE';
 
 export interface SidecarEnvOpts {
   port: number;
 }
 
+// No NODE_EXTRA_CA_CERTS / SSL_CERT_FILE here: envoy-sidecar-config.yaml has no
+// tls_certificate/private_key on the downstream listener, so Envoy never
+// terminates or MITMs the workload's TLS. Built-in LLM/catalog destinations are
+// rewritten to http:// base URLs (kubeclaw.llmBrokerEnv / baseUrlEnvs) so the
+// workload speaks plaintext to the sidecar and Envoy originates real TLS
+// upstream using the SYSTEM CA bundle. Direct https:// calls the workload makes
+// on its own are NOT tunneled through the sidecar (envoy-sidecar-config.yaml has
+// no upgrade_configs/CONNECT support — its only route is prefix: "/"); a
+// proxy-honoring client would be rejected. Clients that ignore HTTPS_PROXY for
+// https:// (Node's fetch/undici) go direct and validate against their own
+// system trust store — which SSL_CERT_FILE pointing at only the private CA
+// would have broken, since it replaces rather than augments that store.
 export function workloadEnvForSidecar(
   opts: SidecarEnvOpts,
 ): Array<{ name: string; value: string }> {
@@ -21,7 +31,5 @@ export function workloadEnvForSidecar(
       value:
         'localhost,127.0.0.1,kubeclaw-redis,kubeclaw-credential-broker,ollama,.svc,.svc.cluster.local,.cluster.local',
     },
-    { name: ENV_NODE_EXTRA_CA, value: '/etc/ssl/certs/kubeclaw-egress-ca.crt' },
-    { name: ENV_SSL_CERT_FILE, value: '/etc/ssl/certs/kubeclaw-egress-ca.crt' },
   ];
 }

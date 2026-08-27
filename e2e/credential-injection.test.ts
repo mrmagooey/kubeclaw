@@ -39,46 +39,6 @@ function buildBrokerImage(): string {
   return tag;
 }
 
-/**
- * Create a self-signed CA certificate and store it as a TLS Secret named
- * kubeclaw-egress-ca-tls. Also patches in a ca.crt key so that the Envoy
- * egress-ca volume's items mapping (key: ca.crt) finds something to project.
- *
- * The cert is not actually used for TLS termination in this test — we skip
- * the Envoy sidecar container entirely — but kubelet refuses to start pods
- * that reference missing Secrets, so the Secret must exist.
- */
-function createDummyCASecret() {
-  const tmp = mkdtempSync(path.join(tmpdir(), 'ke2e-ca-'));
-  try {
-    execSync(
-      `openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 ` +
-        `-keyout ${tmp}/tls.key -out ${tmp}/tls.crt -days 1 ` +
-        `-subj "/CN=kubeclaw-egress-ca-test"`,
-      { stdio: 'pipe' },
-    );
-    // Create the TLS secret with standard tls.crt / tls.key keys.
-    execSync(
-      `kubectl -n ${NS} create secret tls kubeclaw-egress-ca-tls ` +
-        `--cert=${tmp}/tls.crt --key=${tmp}/tls.key ` +
-        `--dry-run=client -o yaml | kubectl apply -f -`,
-      { stdio: 'pipe' },
-    );
-    // Patch in the ca.crt key that the Envoy sidecar volume's items mapping
-    // expects. cert-manager would populate this automatically; we do it manually.
-    const crtB64 = execSync(`base64 -w0 ${tmp}/tls.crt`, {
-      encoding: 'utf8',
-    }).trim();
-    const patchJson = JSON.stringify({ data: { 'ca.crt': crtB64 } });
-    execSync(
-      `kubectl -n ${NS} patch secret kubeclaw-egress-ca-tls --type=merge --patch '${patchJson}'`,
-      { stdio: 'pipe' },
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
 // File-level lock so both describe blocks in this file (sidecar-mode and
 // audit-only mode) hold the global cluster lock for the whole run — they
 // share the same namespace and would race each other otherwise.
@@ -119,8 +79,6 @@ describe('credential-injection sidecar mode (e2e)', () => {
         `--dry-run=client -o yaml | kubectl apply -f -`,
     );
 
-    createDummyCASecret();
-
     const image = buildBrokerImage();
 
     execSync(
@@ -158,7 +116,9 @@ describe('credential-injection sidecar mode (e2e)', () => {
   it('a tool-job-shape pod has NO API key env vars and HTTPS_PROXY is set', () => {
     // This synthetic pod mirrors the structure that job-runner.ts produces in
     // sidecar mode: serviceAccountName=kubeclaw-tool-job, HTTPS_PROXY set,
-    // NODE_EXTRA_CA_CERTS set, and NO API key environment variables.
+    // and NO API key environment variables. No private-CA env: Envoy never
+    // MITMs TLS, so the workload never gets NODE_EXTRA_CA_CERTS/SSL_CERT_FILE
+    // (see src/credential-injection/workload-env.ts).
     //
     // We intentionally omit the Envoy sidecar container from this pod —
     // the env contract test does not depend on Envoy being up. The unit tests
@@ -197,7 +157,6 @@ spec:
           sleep 3
       env:
         - { name: HTTPS_PROXY, value: "http://127.0.0.1:8443" }
-        - { name: NODE_EXTRA_CA_CERTS, value: "/etc/ssl/certs/kubeclaw-egress-ca.crt" }
 `;
     // Write the pod YAML to a temp file to avoid shell-escaping hazards.
     const tmp = mkdtempSync(path.join(tmpdir(), 'ke2e-pod-'));
@@ -695,7 +654,11 @@ function runSidecarProbe(opts: {
               mountPath: '/var/run/secrets/tokens',
               readOnly: true,
             },
-            { name: 'egress-ca', mountPath: '/etc/ssl/certs', readOnly: true },
+            // No egress-ca mount: this test's Envoy ConfigMap disables
+            // upstream TLS entirely (plain-HTTP mock-upstream), and Envoy
+            // never reads the private CA in production either (see
+            // src/credential-injection/sidecar-spec.ts) — nothing here needs
+            // it.
           ],
           resources: {
             requests: { cpu: '25m', memory: '32Mi' },
@@ -728,13 +691,6 @@ function runSidecarProbe(opts: {
                 },
               },
             ],
-          },
-        },
-        {
-          name: 'egress-ca',
-          secret: {
-            secretName: 'kubeclaw-egress-ca-tls',
-            items: [{ key: 'ca.crt', path: 'kubeclaw-egress-ca.crt' }],
           },
         },
       ],

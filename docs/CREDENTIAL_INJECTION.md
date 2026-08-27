@@ -92,26 +92,15 @@ The Envoy sidecar mounts a projected ServiceAccount token via Kubernetes `TokenR
 
 When the sidecar calls `/authz`, it passes the projected token in the `Authorization` request header. The broker validates it via `TokenReview` (the broker holds the `system:auth-delegator` ClusterRoleBinding to perform this). From a successful review the broker derives the caller's identity as `sa/<serviceaccount-name>` and matches it against the mapping's `identities` list.
 
-## Internal CA
+## Internal CA (unused — no MITM)
 
-The Envoy sidecar must terminate TLS for the workload's outbound HTTPS (since it acts as a proxy). It presents a certificate signed by an internal CA that the workload trusts, then independently re-originates TLS to the upstream using the public CA bundle.
+The Envoy sidecar does **not** terminate or MITM the workload's TLS: `envoy-sidecar-config.yaml`'s downstream listener has no `tls_certificate`/`private_key`, so it never presents a certificate to the workload. Instead:
 
-When `internalCA.autoProvision: true` (the default), the `internal-ca.yaml` template creates:
+- Built-in LLM providers and catalog destinations are rewritten to `http://` base URLs (`kubeclaw.llmBrokerEnv` / `baseUrlEnvs`), so the workload speaks **plaintext HTTP** to the sidecar for those calls — no TLS, no CA needed.
+- Envoy originates the real upstream TLS connection itself, validated against the **system** CA bundle (`/etc/ssl/certs/ca-certificates.crt`), not any internal CA.
+- Direct `https://` egress through the sidecar is **unsupported today**: `envoy-sidecar-config.yaml`'s HTTP connection manager has no `upgrade_configs` and its only route is `match: { prefix: "/" }`, which cannot match a CONNECT request — a proxy-honoring client (curl, Python `requests`) gets rejected, not tunneled. Clients that ignore proxy env vars for HTTPS (Node's `fetch`/undici) go direct instead and validate against their own system trust store.
 
-- A cert-manager self-signed `Issuer` that bootstraps the root
-- A cert-manager `Certificate` that produces the `kubeclaw-egress-ca-tls` Secret
-- A second `Issuer` backed by that Secret, used to sign workload-facing certs
-
-Workload pods mount the CA cert at `/etc/ssl/certs/kubeclaw-egress-ca.crt`. Two environment variables point runtimes at it:
-
-```
-NODE_EXTRA_CA_CERTS=/etc/ssl/certs/kubeclaw-egress-ca.crt
-SSL_CERT_FILE=/etc/ssl/certs/kubeclaw-egress-ca.crt
-```
-
-The upstream connection re-originates from Envoy using the system bundle (`/etc/ssl/certs/ca-certificates.crt`), so the internal CA never appears in any public trust path.
-
-If you bring your own CA, set `internalCA.autoProvision: false` and create the `kubeclaw-egress-ca-tls` Secret manually before installing the chart. The chart will not create or modify that Secret when `autoProvision` is false.
+The chart still renders an `internal-ca.yaml` template (self-signed root `Issuer` → `Certificate` producing the `kubeclaw-egress-ca-tls` Secret → a second `Issuer` backed by that Secret) whenever `internalCA.autoProvision: true` and mode is not `off`, but **nothing in the chart consumes it** — no `Certificate` resource requests a cert from the second Issuer, and no pod mounts the Secret. It is dead infrastructure, kept only because deleting it is a separate cleanup task. Workload pods do **not** mount any CA cert and do **not** get `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` — those env vars no longer exist anywhere in the chart or in `job-runner.ts`.
 
 ## Troubleshooting
 
@@ -121,7 +110,6 @@ If you bring your own CA, set `internalCA.autoProvision: false` and create the `
 | Workload gets `401` from broker                 | SA token rejected — wrong audience or namespace | Check `BROKER_AUDIENCE` env on broker pod; verify `serviceAccountName` on workload pod |
 | Workload gets `403`                             | No mapping matches `(identity, destination)`    | Check broker logs for `authz decision`; add or correct a mapping entry                 |
 | Workload gets `503`                             | Broker cannot read the underlying Secret        | RBAC issue or Secret deleted; check broker pod logs                                    |
-| `x509: certificate signed by unknown authority` | CA cert mount missing or env vars not set       | Verify volume mount and `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` env vars on the pod      |
 | Broker pod not created                          | `credentialInjection.mode` is `"off"`           | Confirm values; run `helm upgrade` after changing mode                                 |
 
 Useful commands:
@@ -135,9 +123,6 @@ kubectl get pod <pod-name> -n kubeclaw -o jsonpath='{.spec.containers[*].name}'
 
 # Inspect the projected SA token audience
 kubectl get pod <pod-name> -n kubeclaw -o yaml | grep -A5 serviceAccountToken
-
-# Verify CA cert is mounted
-kubectl exec <pod-name> -n kubeclaw -- ls -la /etc/ssl/certs/kubeclaw-egress-ca.crt
 ```
 
 ## Testing locally (minikube)
