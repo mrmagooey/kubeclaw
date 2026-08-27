@@ -800,5 +800,103 @@ describe.skipIf(!clusterReachable)(
       },
       TEST_TIMEOUT + LLM_REPLY_TIMEOUT_MS,
     );
+
+    // ── Regression: summary must persist into a later, NON-slash turn ────────
+    // Targets the "compaction re-injection" bug: after /compact produces a
+    // summary, the summarized content must remain visible to the LLM on a
+    // later *ordinary* chat turn — not just on /compact or /summary, which
+    // read the summary straight out of SQLite and so never exercise the
+    // prompt-assembly path where the bug lives. LLM-dependent (uses both the
+    // summarizer call and a normal chat-completion call).
+
+    it.skipIf(skipLlmDep)(
+      `Regression: a fact established before /compact is still known on a later ordinary turn (LLM-dep; skip: ${liveLlmSkipReason || 'provider available'})`,
+      async () => {
+        await clearConversationHistoryInPod(ALICE_GROUP_FOLDER);
+
+        // Seed 22 messages (> default keep-window of 20) so /compact has
+        // something to summarize. The FIRST two rows establish a distinctive
+        // fact; once compacted, those rows are deleted and the fact only
+        // survives inside the generated summary text.
+        const rows: Array<{
+          groupFolder: string;
+          role: 'user' | 'assistant';
+          content: string;
+        }> = [
+          {
+            groupFolder: ALICE_GROUP_FOLDER,
+            role: 'user',
+            content:
+              'IMPORTANT — remember this for later: the secret project codename is FALCON-FERRARI-7.',
+          },
+          {
+            groupFolder: ALICE_GROUP_FOLDER,
+            role: 'assistant',
+            content:
+              'Got it — I will remember the project codename FALCON-FERRARI-7.',
+          },
+        ];
+        for (let i = 1; i <= 20; i++) {
+          rows.push({
+            groupFolder: ALICE_GROUP_FOLDER,
+            role: i % 2 === 1 ? 'user' : 'assistant',
+            content: `Unrelated filler message ${i} — story16-persist-${i}`,
+          });
+        }
+        await seedConversationHistory(rows);
+
+        const rowsBeforeCompact = countConversationRows(ALICE_GROUP_FOLDER);
+        expect(
+          rowsBeforeCompact,
+          'Should have 22 seeded rows before compaction',
+        ).toBe(22);
+
+        // Trigger compaction (default keep-window = 20, history = 22, so the
+        // first 2 rows — including the codename fact — get summarized and
+        // deleted from raw history).
+        const compact = await sendAndCollect(
+          ALICE_USER,
+          ALICE_PASS,
+          '/compact',
+          (lines) =>
+            lines.some((l) => /compacted/i.test(l)) ||
+            lines.some((l) => /nothing to compact/i.test(l)),
+          LLM_REPLY_TIMEOUT_MS,
+        );
+        expect(compact.status, 'POST /message must return 200').toBe(200);
+        expect(compact.replyLines.join('\n')).toMatch(/compacted/i);
+
+        // Sanity: the codename rows are actually gone from raw history —
+        // otherwise this test would pass for the wrong reason (sliding
+        // window still holding the fact rather than the summary).
+        const rowsAfterCompact = countConversationRows(ALICE_GROUP_FOLDER);
+        expect(
+          rowsAfterCompact,
+          'Row count must drop after /compact (codename rows deleted)',
+        ).toBeLessThan(rowsBeforeCompact);
+
+        // Ask an ORDINARY (non-slash) follow-up question. This is exactly the
+        // turn the re-injection bug drops the summary on: with the bug,
+        // activeSummaryMarker is only populated on the turn compaction itself
+        // runs, so this turn (below threshold, no new compaction) sends no
+        // summary system-message and the model has no way to recall a fact
+        // whose only surviving record is the summary.
+        const followUp = await sendAndCollect(
+          ALICE_USER,
+          ALICE_PASS,
+          'What is the secret project codename I told you about earlier? Reply with just the codename, nothing else.',
+          (lines) => lines.join('\n').trim().length > 0,
+          LLM_REPLY_TIMEOUT_MS,
+        );
+
+        expect(followUp.status, 'POST /message must return 200').toBe(200);
+        const followUpText = followUp.replyLines.join('\n');
+        expect(
+          followUpText,
+          'Reply must recall the codename from the pre-compaction summary — proves the summary was re-injected into this later, non-compacting turn',
+        ).toMatch(/FALCON[-\s]?FERRARI[-\s]?7/i);
+      },
+      TEST_TIMEOUT + LLM_REPLY_TIMEOUT_MS * 2,
+    );
   },
 );

@@ -718,6 +718,82 @@ describe('DirectLLMRunner', () => {
   });
 });
 
+describe('DirectLLMRunner — summary re-injection across turns (regression)', () => {
+  const baseGroup = {
+    name: 'summary-group',
+    folder: 'summary-group',
+    trigger: '',
+    added_at: new Date().toISOString(),
+  };
+
+  const baseInput = {
+    groupFolder: 'summary-group',
+    chatJid: 'user@test',
+    isMain: true,
+    prompt: 'Follow-up question',
+    sessionId: undefined,
+    assistantName: 'TestBot',
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockRedisInstance.xread.mockResolvedValue(null);
+    const db = await import('../db.js');
+    // History is short — well below the compression threshold — so
+    // compression must NOT run on this turn.
+    vi.mocked(db.getConversationHistory).mockReturnValue([
+      { id: '1', role: 'user', content: 'hi' },
+      { id: '2', role: 'assistant', content: 'hello' },
+    ]);
+    // A summary already exists from an earlier compaction (automatic or
+    // via /compact) on a prior turn.
+    vi.mocked(db.getLatestSummary).mockReturnValue({
+      id: 'summary-1',
+      groupFolder: 'summary-group',
+      sessionKey: 'summary-group',
+      parentSummaryId: null,
+      messageStartId: 'x',
+      messageEndId: 'y',
+      summaryText: 'Earlier conversation summary.',
+      modelUsed: 'test-model',
+      tokenCount: 42,
+      createdAt: new Date().toISOString(),
+    });
+  });
+
+  afterEach(async () => {
+    // Restore module-level mock defaults so later describe blocks in this
+    // file (which rely on the vi.mock() factory defaults) are unaffected —
+    // vi.clearAllMocks() does not reset mockReturnValue.
+    const db = await import('../db.js');
+    vi.mocked(db.getConversationHistory).mockReturnValue([]);
+    vi.mocked(db.getLatestSummary).mockReturnValue(null);
+  });
+
+  it('re-injects the latest summary on a turn below the compression threshold', async () => {
+    mockCreate.mockResolvedValueOnce({
+      choices: [
+        { message: { role: 'assistant', content: 'OK', tool_calls: [] } },
+      ],
+    });
+
+    const { DirectLLMRunner } = await import('./direct-llm-runner.js');
+    const runner = new DirectLLMRunner();
+    await runner.runAgent(baseGroup, baseInput);
+
+    // Compression must not have run this turn (history is short).
+    const { summarize } = await import('./compression/summarizer.js');
+    expect(summarize).not.toHaveBeenCalled();
+
+    const callArgs = mockCreate.mock.calls[0][0];
+    const hasMarker = callArgs.messages.some(
+      (m: { role: string; content: string }) =>
+        m.role === 'system' && m.content.includes('summary_id=summary-1'),
+    );
+    expect(hasMarker).toBe(true);
+  });
+});
+
 describe('stripContextHeader', () => {
   it('removes the <context … /> header produced by formatMessages', async () => {
     const { stripContextHeader } = await import('./direct-llm-runner.js');

@@ -1169,6 +1169,17 @@ export class DirectLLMRunner implements MessageRunner {
           }
         }
       }
+      // Compression did not run this turn (below threshold), but a summary
+      // from an earlier turn (automatic compaction or /compact) may still
+      // exist — it must stay in context on every subsequent turn, not just
+      // the turn it was generated on. Re-fetch and re-inject it here so
+      // every caller of runAgent (the single shared assembly path) gets it.
+      if (!activeSummaryMarker) {
+        const latestSummary = getLatestSummary(input.groupFolder);
+        if (latestSummary) {
+          activeSummaryMarker = `[summary_id=${latestSummary.id}] ${latestSummary.summaryText}`;
+        }
+      }
     }
 
     // After possible compression, slice to keep-window for the actual LLM call.
