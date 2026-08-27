@@ -440,6 +440,70 @@ describe('DirectLLMRunner compression integration', () => {
     }
   });
 
+  it('re-injects the summary marker on a later turn that falls below the compression threshold (regression)', async () => {
+    process.env.KUBECLAW_COMPRESSION_THRESHOLD_MESSAGES = '3';
+    process.env.MAX_CONVERSATION_HISTORY = '1';
+
+    try {
+      const { appendConversationMessage, clearConversationHistory } =
+        await import('../db.js');
+      clearConversationHistory(groupFolder);
+
+      // Seed 4 messages (>3 threshold) so the first turn triggers compaction.
+      for (let i = 0; i < 4; i++) {
+        appendConversationMessage(
+          groupFolder,
+          i % 2 === 0 ? 'user' : 'assistant',
+          `seed ${i}`,
+        );
+      }
+
+      const client = makeCompressionStub() as any;
+      const { DirectLLMRunner } = await import('./direct-llm-runner.js');
+      const runner = new DirectLLMRunner(client);
+
+      const group = {
+        name: groupFolder,
+        folder: groupFolder,
+        trigger: '',
+        added_at: '',
+      } as any;
+
+      // Turn 1: triggers compaction, produces a summary.
+      await runner.runAgent(group, {
+        groupFolder,
+        chatJid: groupFolder,
+        prompt: 'Turn 1',
+        isMain: false,
+      });
+
+      // Turn 2: history is now back below the threshold (keep-window=1 plus
+      // the new turn's 2 rows), so compaction must NOT fire again — but the
+      // summary produced on turn 1 must still be present in the LLM call.
+      await runner.runAgent(group, {
+        groupFolder,
+        chatJid: groupFolder,
+        prompt: 'Turn 2',
+        isMain: false,
+      });
+
+      const createCalls = (
+        client.chat.completions.create as ReturnType<typeof vi.fn>
+      ).mock.calls;
+      // The last call is turn 2's main LLM call (no summarization call was
+      // made for turn 2, since it's a single non-summarization call).
+      const turn2Call = createCalls[createCalls.length - 1][0];
+      const hasMarker = turn2Call.messages.some(
+        (m: { role: string; content: string }) =>
+          m.role === 'system' && m.content.startsWith('[summary_id='),
+      );
+      expect(hasMarker).toBe(true);
+    } finally {
+      delete process.env.KUBECLAW_COMPRESSION_THRESHOLD_MESSAGES;
+      delete process.env.MAX_CONVERSATION_HISTORY;
+    }
+  });
+
   it('clearConversationHistory purges both history and summaries', async () => {
     const { insertSummary, getLatestSummary, clearConversationHistory } =
       await import('../db.js');
