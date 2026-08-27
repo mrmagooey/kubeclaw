@@ -82,11 +82,11 @@ The `identities` field accepts `["*"]` to allow any KubeClaw ServiceAccount, or 
 
 ## Identity model
 
-Each non-orchestrator pod tier has its own Kubernetes ServiceAccount, created by the `serviceaccounts.yaml` template when `credentialInjection.mode` is not `off`:
+Each non-orchestrator pod tier has its own Kubernetes ServiceAccount when `credentialInjection.mode` is not `off`:
 
-- `kubeclaw-tool-job` — all tool-job pods
-- `kubeclaw-channel-<name>` — one per enabled channel (e.g. `kubeclaw-channel-http`, `kubeclaw-channel-telegram`)
-- `kubeclaw-capability-<name>` — one per capability pod
+- `kubeclaw-tool-job` — all tool-job pods, created by the `serviceaccounts.yaml` Helm template
+- `kubeclaw-channel-<name>` — one per enabled channel (e.g. `kubeclaw-channel-http`, `kubeclaw-channel-telegram`), created by the `serviceaccounts.yaml` Helm template
+- `kubeclaw-cap-<name>` — one per cluster-scoped capability pod, created by the orchestrator itself (`renderDeploymentAndService()` in `src/capabilities/builders/common.ts` emits the ServiceAccount doc; `src/k8s/job-runner.ts`'s `applyYamlToK8s()` applies it before the Deployment that references it). Helm does **not** create these — the orchestrator is the single owner of both the capability's ServiceAccount and its Deployment/Service, for Helm-declared and runtime-registered capabilities alike.
 
 The Envoy sidecar mounts a projected ServiceAccount token via Kubernetes `TokenRequest` with audience `kubeclaw-credential-broker`. This token is short-lived and is automatically rotated by the kubelet.
 

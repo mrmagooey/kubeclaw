@@ -390,7 +390,11 @@ export class JobRunner {
 
   /**
    * Apply multi-document YAML to Kubernetes (create or update).
-   * Supports Deployment, Service, and PersistentVolumeClaim resources.
+   * Supports ServiceAccount, Deployment, Service, and PersistentVolumeClaim
+   * resources. Documents are applied in the order they appear in
+   * `yamlContent`, so a ServiceAccount doc must precede any Deployment doc
+   * that references it via `serviceAccountName` — pod admission checks the
+   * SA exists at the time the ReplicaSet controller creates pods.
    */
   async applyYamlToK8s(yamlContent: string): Promise<void> {
     const docs = (loadAllYaml(yamlContent) as any[]).filter(
@@ -400,6 +404,36 @@ export class JobRunner {
       const ns = doc.metadata?.namespace || this.namespace;
       const name = doc.metadata?.name;
       switch (doc.kind) {
+        case 'ServiceAccount':
+          try {
+            await this.coreApi.createNamespacedServiceAccount({
+              namespace: ns,
+              body: doc,
+            });
+            logger.info(
+              { kind: 'ServiceAccount', name, namespace: ns },
+              'Applied K8s resource',
+            );
+          } catch (err) {
+            // Only a 409 (AlreadyExists) is the expected/idempotent case.
+            // Anything else (e.g. a 403 from missing RBAC `create` on
+            // serviceaccounts) must not be swallowed at debug level — a
+            // capability's Deployment references this SA by name and will
+            // never schedule a pod if it silently failed to be created.
+            const code = (err as { code?: number })?.code;
+            if (code === 409) {
+              logger.debug(
+                { kind: 'ServiceAccount', name },
+                'ServiceAccount already exists, skipping',
+              );
+            } else {
+              logger.error(
+                { err, kind: 'ServiceAccount', name, namespace: ns },
+                'Failed to create ServiceAccount — dependent Deployment will fail to schedule',
+              );
+            }
+          }
+          break;
         case 'Deployment':
           try {
             await this.appsApi.createNamespacedDeployment({

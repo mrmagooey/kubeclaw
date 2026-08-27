@@ -224,6 +224,15 @@ spec:
         - podSelector:
             matchLabels:
               app: kubeclaw-orchestrator
+    # Prometheus (in-cluster, any namespace/pod — same unrestricted `from: []`
+    # pattern as kubeclaw-orchestrator-policy's own metrics ingress rule
+    # above) must reach the metrics port added by the runtime reconciler.
+    # Without this, the ServiceMonitor rendered by metrics-servicemonitor.yaml
+    # can never actually scrape a capability pod under an enforcing CNI.
+    - from: []
+      ports:
+        - protocol: TCP
+          port: {{ .Values.metrics.port }}
   egress:
     - to: []
       ports:

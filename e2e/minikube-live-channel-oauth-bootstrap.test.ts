@@ -48,7 +48,7 @@ const INSTANCE_NAME = 'e2e-oauth';
 // OIDC bootstrap answer — sent as a single combined reply.
 const BOOTSTRAP_ANSWER =
   'public_url=http://127.0.0.1:14082 ' +
-  'issuer=http://kubeclaw-capability-test-oauth:8080 ' +
+  'issuer=http://kubeclaw-cap-test-oauth:8080 ' +
   'client_id=test-client ' +
   'client_secret=test-secret ' +
   `allowed_emails=${KUBECLAW_LIVE_OAUTH_WEBCHAT_USER} ` +
@@ -125,7 +125,10 @@ async function postChatAndCollectReply(
   for (let attempt = 0; attempt < 10; attempt++) {
     chatRes = await fetch(`${ADMIN_URL}/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: authHeader,
+      },
       body: JSON.stringify({ text }),
       signal: AbortSignal.timeout(10_000),
     });
@@ -218,7 +221,11 @@ async function waitForBootstrapJob(
 function httpGet(
   url: string,
   cookieHeader?: string,
-): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+): Promise<{
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}> {
   return new Promise((resolve, reject) => {
     const opts: http.RequestOptions = {
       method: 'GET',
@@ -268,7 +275,9 @@ async function performOauthFlow(): Promise<string> {
   }
 
   const stateCookies = extractCookies(startRes.headers);
-  const stateCookie = stateCookies.find((c) => c.startsWith('oauth-webchat-state='));
+  const stateCookie = stateCookies.find((c) =>
+    c.startsWith('oauth-webchat-state='),
+  );
   if (!stateCookie) {
     throw new Error(
       `No oauth-webchat-state cookie in /login/start response. Cookies: ${JSON.stringify(stateCookies)}`,
@@ -281,10 +290,10 @@ async function performOauthFlow(): Promise<string> {
   }
 
   // The authorize URL references the in-cluster OIDC provider:
-  //   http://kubeclaw-capability-test-oauth:8080/authorize?...
+  //   http://kubeclaw-cap-test-oauth:8080/authorize?...
   // Rewrite the host to use our local port-forward so we can follow it.
   const authorizeUrl = authorizeUrlRaw.replace(
-    /^http:\/\/kubeclaw-capability-test-oauth(:\d+)?/,
+    /^http:\/\/kubeclaw-cap-test-oauth(:\d+)?/,
     TEST_OIDC_URL,
   );
 
@@ -316,10 +325,7 @@ async function performOauthFlow(): Promise<string> {
   // The callback URL should point to http://127.0.0.1:14082/callback?code=...&state=...
   // (the channel pod's PUBLIC_URL is set to that address). If the test-oauth
   // fixture somehow returns a different origin, rewrite it to our port-forward.
-  const callbackFinal = callbackUrl.replace(
-    /^http:\/\/[^/]+/,
-    OAUTH_URL,
-  );
+  const callbackFinal = callbackUrl.replace(/^http:\/\/[^/]+/, OAUTH_URL);
 
   // Step 3: GET /callback with state cookie — expect 302 to / + session cookie
   const callbackRes = await httpGet(callbackFinal, stateCookie);
@@ -336,8 +342,8 @@ async function performOauthFlow(): Promise<string> {
   if (!sessionCookie) {
     throw new Error(
       `No session cookie from /callback. Status: ${callbackRes.status}, ` +
-      `Location: ${callbackRes.headers.location}, ` +
-      `Cookies: ${JSON.stringify(sessionCookies)}`,
+        `Location: ${callbackRes.headers.location}, ` +
+        `Cookies: ${JSON.stringify(sessionCookies)}`,
     );
   }
 
@@ -383,7 +389,9 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       await sleep(1000);
     }
     if (!provisioned) {
-      console.warn(`⚠️  Admin port-forward to ${ADMIN_URL} not reachable — skipping all assertions.`);
+      console.warn(
+        `⚠️  Admin port-forward to ${ADMIN_URL} not reachable — skipping all assertions.`,
+      );
     }
   }, 60_000);
 
@@ -426,7 +434,10 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       prompt,
       RACE_TIMEOUT_MS,
     );
-    const jobAppearedPromise = waitForBootstrapJob(INSTANCE_NAME, RACE_TIMEOUT_MS);
+    const jobAppearedPromise = waitForBootstrapJob(
+      INSTANCE_NAME,
+      RACE_TIMEOUT_MS,
+    );
 
     let jobYaml = '';
     const raceResult = await Promise.race([
@@ -485,11 +496,7 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
 
     // Answer all six settings in one structured reply (matches the skill's
     // key=value example), so the agent parses them in a single turn and commits.
-    await postChatAndCollectReply(
-      authHeader,
-      BOOTSTRAP_ANSWER,
-      60_000,
-    );
+    await postChatAndCollectReply(authHeader, BOOTSTRAP_ANSWER, 60_000);
 
     // Wait for the bootstrap Job to complete. The commit is near-instant but
     // the bootstrap pod then runs one more LLM turn before exiting. Budget
@@ -565,10 +572,20 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
     const hasStoreMount =
       deployYaml.includes('kubeclaw-store') || deployYaml.includes('/store');
     const hasSessionsMount =
-      deployYaml.includes('kubeclaw-sessions') || deployYaml.includes('/sessions');
-    expect(hasGroupsMount, 'Deployment must mount groups volume (channel-runner path)').toBe(true);
-    expect(hasStoreMount, 'Deployment must mount store volume (channel-runner path)').toBe(true);
-    expect(hasSessionsMount, 'Deployment must mount sessions volume (channel-runner path)').toBe(true);
+      deployYaml.includes('kubeclaw-sessions') ||
+      deployYaml.includes('/sessions');
+    expect(
+      hasGroupsMount,
+      'Deployment must mount groups volume (channel-runner path)',
+    ).toBe(true);
+    expect(
+      hasStoreMount,
+      'Deployment must mount store volume (channel-runner path)',
+    ).toBe(true);
+    expect(
+      hasSessionsMount,
+      'Deployment must mount sessions volume (channel-runner path)',
+    ).toBe(true);
 
     // AC3 (httpPort additions): container port 4080 must be declared.
     expect(
@@ -619,7 +636,9 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       `NetworkPolicy kubeclaw-channel-${INSTANCE_NAME}-ingress not found: ${netpolResult.stderr}`,
     ).toBe(true);
     const netpolYaml = netpolResult.stdout;
-    expect(netpolYaml, 'NetworkPolicy must reference port 4080').toContain('4080');
+    expect(netpolYaml, 'NetworkPolicy must reference port 4080').toContain(
+      '4080',
+    );
 
     // Wait for the channel pod to be Ready.
     let ready = false;
@@ -645,18 +664,38 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       // Capture its logs (current + previous, all containers) and describe so the
       // crash reason is in the test output, since afterAll deletes the Deployment.
       const podName = kubectl([
-        'get', 'pod', '-n', NAMESPACE,
-        '-l', `kubeclaw.io/role=channel,kubeclaw/channel=${INSTANCE_NAME}`,
-        '-o', 'jsonpath={.items[0].metadata.name}',
+        'get',
+        'pod',
+        '-n',
+        NAMESPACE,
+        '-l',
+        `kubeclaw.io/role=channel,kubeclaw/channel=${INSTANCE_NAME}`,
+        '-o',
+        'jsonpath={.items[0].metadata.name}',
       ]).stdout.trim();
-      const logs = kubectl(['logs', '-n', NAMESPACE, podName, '--all-containers=true', '--tail=120']);
-      const prev = kubectl(['logs', '-n', NAMESPACE, podName, '--all-containers=true', '--previous', '--tail=120']);
+      const logs = kubectl([
+        'logs',
+        '-n',
+        NAMESPACE,
+        podName,
+        '--all-containers=true',
+        '--tail=120',
+      ]);
+      const prev = kubectl([
+        'logs',
+        '-n',
+        NAMESPACE,
+        podName,
+        '--all-containers=true',
+        '--previous',
+        '--tail=120',
+      ]);
       const desc = kubectl(['describe', 'pod', '-n', NAMESPACE, podName]);
       console.error(
         `[AC3 channel pod not Ready] pod=${podName}\n` +
-        `--- LOGS ---\n${logs.stdout}\n${logs.stderr}\n` +
-        `--- PREVIOUS (crash) LOGS ---\n${prev.stdout}\n${prev.stderr}\n` +
-        `--- DESCRIBE (tail) ---\n${desc.stdout.slice(-2500)}`,
+          `--- LOGS ---\n${logs.stdout}\n${logs.stderr}\n` +
+          `--- PREVIOUS (crash) LOGS ---\n${prev.stdout}\n${prev.stderr}\n` +
+          `--- DESCRIBE (tail) ---\n${desc.stdout.slice(-2500)}`,
       );
     }
     expect(ready, 'channel pod did not reach Ready within 90s').toBe(true);
@@ -691,7 +730,7 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
     expect(
       readyzOk,
       `/readyz did not return 200 within 60s on ${OAUTH_URL}/readyz — ` +
-      `check that the port-forward at :${KUBECLAW_LIVE_OAUTH_WEBCHAT_LOCAL_PORT} connected and the Service + NetworkPolicy exist`,
+        `check that the port-forward at :${KUBECLAW_LIVE_OAUTH_WEBCHAT_LOCAL_PORT} connected and the Service + NetworkPolicy exist`,
     ).toBe(true);
 
     // GET / unauthenticated redirects to /login [HARD]
@@ -711,7 +750,10 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       loginRes.status,
       `GET /login returned ${loginRes.status} instead of 200`,
     ).toBe(200);
-    expect(loginRes.body, "GET /login response must contain '/login/start'").toContain('/login/start');
+    expect(
+      loginRes.body,
+      "GET /login response must contain '/login/start'",
+    ).toContain('/login/start');
 
     // GET /login/start returns 302 to OIDC authorize URL [HARD]
     // This proves the login redirect is configured and the OIDC issuer is wired.
@@ -723,8 +765,8 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
     const authorizeLocation = startRes.headers.location ?? '';
     expect(
       authorizeLocation,
-      'GET /login/start must redirect to OIDC authorize URL (kubeclaw-capability-test-oauth)',
-    ).toMatch(/kubeclaw-capability-test-oauth|authorize/i);
+      'GET /login/start must redirect to OIDC authorize URL (kubeclaw-cap-test-oauth)',
+    ).toMatch(/kubeclaw-cap-test-oauth|authorize/i);
 
     // Full OIDC Authorization Code round-trip: /login/start → /authorize → /callback
     // The test-oauth provider always succeeds — this is deterministic.
@@ -762,7 +804,9 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
     try {
       sessionCookie = await performOauthFlow();
     } catch (err) {
-      console.warn(`[AC4-message] Could not obtain session cookie: ${err} — skipping`);
+      console.warn(
+        `[AC4-message] Could not obtain session cookie: ${err} — skipping`,
+      );
       return;
     }
 
@@ -801,12 +845,16 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       );
       msgStatus = msgRes.status;
     } catch (err) {
-      console.warn(`[AC4-message] POST /message failed: ${err} — skipping log poll`);
+      console.warn(
+        `[AC4-message] POST /message failed: ${err} — skipping log poll`,
+      );
       return;
     }
 
     if (msgStatus !== 200) {
-      console.warn(`[AC4-message] POST /message returned ${msgStatus} — skipping log poll`);
+      console.warn(
+        `[AC4-message] POST /message returned ${msgStatus} — skipping log poll`,
+      );
       return;
     }
 
@@ -819,11 +867,21 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
       const channelPod = getPodName(channelPodLabelSel);
       if (channelPod) {
         const r = kubectl(
-          ['logs', '-n', NAMESPACE, channelPod, '--all-containers=true', '--tail=400'],
+          [
+            'logs',
+            '-n',
+            NAMESPACE,
+            channelPod,
+            '--all-containers=true',
+            '--tail=400',
+          ],
           { timeout: 8_000 },
         );
         channelLogs = r.ok ? r.stdout : '';
-        if (channelLogs.includes(marker) || channelLogs.includes('oauth-webchat message stored')) {
+        if (
+          channelLogs.includes(marker) ||
+          channelLogs.includes('oauth-webchat message stored')
+        ) {
           markerAppeared = true;
           break;
         }
@@ -834,10 +892,10 @@ describe('Minikube-live: bootstrap oauth-webchat channel end-to-end (full lifecy
     if (!markerAppeared) {
       console.warn(
         `[AC4-message] INFORMATIONAL: marker '${marker}' or 'oauth-webchat message stored' ` +
-        `did not appear in channel pod logs within 60s. ` +
-        `This may indicate an LLM or processing latency issue, not a structural failure. ` +
-        `AC3 + AC4 (Deployment + OIDC flow) are the load-bearing assertions.\n` +
-        `Last tail:\n${channelLogs.slice(-1500)}`,
+          `did not appear in channel pod logs within 60s. ` +
+          `This may indicate an LLM or processing latency issue, not a structural failure. ` +
+          `AC3 + AC4 (Deployment + OIDC flow) are the load-bearing assertions.\n` +
+          `Last tail:\n${channelLogs.slice(-1500)}`,
       );
     }
     // No expect() — this is informational. The test always passes.

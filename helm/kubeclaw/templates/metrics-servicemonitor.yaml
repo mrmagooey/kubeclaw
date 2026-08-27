@@ -47,6 +47,10 @@ spec:
 {{- /*
   Group-scoped capabilities are deployed on-demand per (group × capability);
   their ServiceMonitors are managed by the orchestrator reconciler, not here.
+  Cluster-scoped capability pods are also rendered by the orchestrator
+  reconciler (src/capabilities/builders/), which emits `app: kubeclaw-cap-<name>`
+  (deploymentName() in common.ts) — match that label here, not the deleted
+  static template's older per-capability naming scheme.
 */ -}}
 {{- range $name, $cfg := .Values.capabilities }}
 {{- if ne $cfg.scope "group" }}
@@ -55,15 +59,15 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: kubeclaw-capability-{{ $name }}-metrics
+  name: kubeclaw-cap-{{ $name }}-metrics
   namespace: {{ include "kubeclaw.namespace" $ }}
   labels:
-    app: kubeclaw-capability-{{ $name }}
+    app: kubeclaw-cap-{{ $name }}
     kubeclaw/capability: {{ $name }}
 spec:
   selector:
     matchLabels:
-      app: kubeclaw-capability-{{ $name }}
+      app: kubeclaw-cap-{{ $name }}
   namespaceSelector:
     matchNames:
       - {{ include "kubeclaw.namespace" $ }}

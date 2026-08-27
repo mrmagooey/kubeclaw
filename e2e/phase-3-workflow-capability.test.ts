@@ -1,28 +1,30 @@
 /**
- * E2E: 'workflow' capability kind renders via the Helm chart.
+ * E2E: 'workflow' capability kind — Helm-side wiring.
  *
- * This is the outermost-interface test for the new `kind: 'workflow'`
- * capability. It does not require a built kubeclaw-workflow-engine image in
- * the cluster — it verifies that declaring a cluster-scoped workflow
- * capability in `Values.capabilities` renders a Deployment + Service carrying
- * the workflow image, port, and `kubeclaw/capability` label.
+ * This used to be the outermost-interface test proving that declaring a
+ * cluster-scoped workflow capability in `Values.capabilities` made
+ * `helm template` render a Deployment + Service (via the static
+ * `capability-pods.yaml` template). Task C3 (capability-single-owner plan)
+ * deleted that template: capability Deployments/Services are now rendered
+ * exclusively by the orchestrator's runtime reconciler
+ * (src/capabilities/builders/workflow.ts → renderDeploymentAndService()),
+ * never by Helm. Verifying the rendered pod shape (image, port, labels) now
+ * belongs to src/capabilities/builders/workflow.test.ts, which already
+ * covers it.
  *
- * The orchestrator-side buildWorkflowYaml() path (which emits the
- * `kubeclaw-component: capability-workflow` label) is covered by
- * src/capabilities/builders/workflow.test.ts. The registry/discovery wiring
- * is covered by src/capabilities/registry.test.ts and client.test.ts.
- *
- * NOTE: the static capability-pods template is kind-agnostic and defaults
- * the container port to 8080 when `port` is unset, but the workflow engine
- * container listens on 3000. Helm-deployed workflow capabilities must set
- * `port: 3000` explicitly (as the first test case below does).
+ * What's left for Helm to own: the ServiceAccount the workflow pod's
+ * serviceAccountName references (kubeclaw-cap-<name>, see
+ * serviceaccounts.yaml) and CAPABILITIES_VALUES carrying the declared spec
+ * to the orchestrator (orchestrator.yaml). This suite verifies those two
+ * things and confirms Helm no longer renders a Deployment/Service itself.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { spawnSync } from 'child_process';
 import { isKubernetesAvailable } from './setup.js';
 
 const CHART_DIR = './helm/kubeclaw';
-const hasHelm = spawnSync('helm', ['version'], { encoding: 'utf8' }).status === 0;
+const hasHelm =
+  spawnSync('helm', ['version'], { encoding: 'utf8' }).status === 0;
 
 // Base render flags — keep secrets valid so the chart renders cleanly.
 function render(extraArgs: string[] = []): string {
@@ -48,7 +50,7 @@ describe.skipIf(!hasHelm)('workflow capability — helm template e2e', () => {
     void isKubernetesAvailable();
   });
 
-  it('renders a Deployment + Service for a cluster-scoped workflow capability', () => {
+  it('renders a ServiceAccount + CAPABILITIES_VALUES entry for a declared cluster-scoped workflow capability, but no Deployment/Service (orchestrator-owned)', () => {
     const out = render([
       '--set',
       'capabilities.dag-runner.kind=workflow',
@@ -58,21 +60,58 @@ describe.skipIf(!hasHelm)('workflow capability — helm template e2e', () => {
       'capabilities.dag-runner.port=3000',
     ]);
 
-    // The static capability-pods template names resources kubeclaw-capability-<name>.
-    expect(out).toContain('name: kubeclaw-capability-dag-runner');
-    expect(out).toContain('app: kubeclaw-capability-dag-runner');
-    expect(out).toContain('kubeclaw/capability: dag-runner');
-    expect(out).toContain('image: kubeclaw-workflow-engine:latest');
-    expect(out).toContain('containerPort: 3000');
-
-    // A Service must accompany the Deployment, selecting the same app label.
-    expect(out).toMatch(
-      /kind: Service[\s\S]+?name: kubeclaw-capability-dag-runner[\s\S]+?app: kubeclaw-capability-dag-runner/,
+    // Helm still owns the ServiceAccount the orchestrator-rendered pod
+    // references (deploymentName() in common.ts: kubeclaw-cap-<name>).
+    const docs = out.split(/\n---\n/);
+    const sa = docs.find(
+      (d) =>
+        /^kind: ServiceAccount$/m.test(d) &&
+        /^\s*name: kubeclaw-cap-dag-runner$/m.test(d),
     );
+    expect(
+      sa,
+      'kubeclaw-cap-dag-runner ServiceAccount not found',
+    ).toBeDefined();
+
+    // Helm no longer renders the pod itself — no Deployment/Service under
+    // either the old (kubeclaw-capability-) or new (kubeclaw-cap-) naming.
+    expect(out).not.toContain('kubeclaw-capability-dag-runner');
+    const podDoc = docs.find(
+      (d) =>
+        /^kind: (Deployment|Service)$/m.test(d) &&
+        /^\s*name: kubeclaw-cap-dag-runner$/m.test(d),
+    );
+    expect(
+      podDoc,
+      'Helm should not render a Deployment/Service for dag-runner (orchestrator-owned now)',
+    ).toBeUndefined();
+
+    // The declared spec must reach the orchestrator via CAPABILITIES_VALUES
+    // so its runtime reconciler can build and apply the Deployment/Service
+    // itself (src/capabilities/builders/workflow.ts, covered by
+    // workflow.test.ts).
+    const orchMatch = out.match(
+      /name: CAPABILITIES_VALUES\s*\n\s*value: "((?:[^"\\]|\\.)*)"/,
+    );
+    expect(
+      orchMatch,
+      'CAPABILITIES_VALUES not found on orchestrator env',
+    ).toBeTruthy();
+    // The env value is YAML-double-quoted; parse via js-yaml to unescape it
+    // correctly, then JSON.parse the result the way src/index.ts does.
+    const yaml = require('js-yaml');
+    const rendered = yaml.load(`v: "${orchMatch![1]}"`) as { v: string };
+    const specs = JSON.parse(rendered.v) as Array<Record<string, unknown>>;
+    const dagRunner = specs.find((s) => s.name === 'dag-runner');
+    expect(dagRunner).toBeDefined();
+    expect(dagRunner?.kind).toBe('workflow');
+    expect(dagRunner?.image).toBe('kubeclaw-workflow-engine:latest');
+    expect(dagRunner?.port).toBe(3000);
   });
 
-  it('does not render a workflow capability when none is declared', () => {
+  it('does not render a dag-runner ServiceAccount or CAPABILITIES_VALUES entry when none is declared', () => {
     const out = render();
     expect(out).not.toContain('kubeclaw-capability-dag-runner');
+    expect(out).not.toContain('kubeclaw-cap-dag-runner');
   });
 });

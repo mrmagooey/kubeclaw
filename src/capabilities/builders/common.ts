@@ -6,6 +6,12 @@ import type {
   CapabilityScheduling,
   CapabilityPodSecurity,
 } from '../types.js';
+import { getInjectionMode } from '../../credential-injection/mode.js';
+import {
+  sidecarContainerSpec,
+  sidecarVolumes,
+} from '../../credential-injection/sidecar-spec.js';
+import { workloadEnvForSidecar } from '../../credential-injection/workload-env.js';
 
 export function deploymentName(name: string): string {
   return `kubeclaw-cap-${name}`;
@@ -27,11 +33,88 @@ export interface CommonRenderArgs {
   storage?: CapabilityStorage;
   scheduling?: CapabilityScheduling;
   podSecurity?: CapabilityPodSecurity;
+  /**
+   * Raw (unprefixed) capability name — e.g. "probe", not "kubeclaw-cap-probe".
+   * Drives the kubeclaw/capability pod label (NetworkPolicy selection),
+   * the KUBECLAW_CAPABILITY env var, and the kubeclaw-cap-<name>
+   * ServiceAccount name.
+   */
   capabilityName?: string;
+  // No `scope` field: renderDeploymentAndService() is only ever reached for
+  // scope: "cluster" specs. installCapability()/reconcileAllOnStartup() in
+  // ../registry.ts and applySpec() in ../reconciler.ts gate on
+  // getScope(spec) === 'cluster' before calling buildYaml() (this builder)
+  // at all — group-scoped capabilities are deployed on demand, one per
+  // group, by src/per-group-capabilities/ instead. A second scope check in
+  // here would be an unreachable branch duplicating that gate.
 }
+
+// Mirrors src/config.ts's own fallbacks. Not imported from config.js directly
+// because several builder tests (http.test.ts, mcp.test.ts, workflow.test.ts)
+// vi.mock('../../config.js', ...) with a minimal shape (KUBECLAW_NAMESPACE
+// only); importing named exports config.js doesn't mock would break those
+// mocks at module-link time.
+const CREDENTIAL_SIDECAR_IMAGE =
+  process.env.CREDENTIAL_SIDECAR_IMAGE ?? 'envoyproxy/envoy:v1.31-latest';
+const CREDENTIAL_SIDECAR_PORT = parseInt(
+  process.env.CREDENTIAL_SIDECAR_PORT ?? '8443',
+  10,
+);
+const METRICS_PORT = parseInt(process.env.METRICS_PORT ?? '9091', 10);
+
+// Default resources for a capability that declares no `resources:` of its
+// own. Sourced from values.yaml's capabilityPod.resources via the
+// orchestrator's CAPABILITY_POD_RESOURCES_VALUES env var (raw K8s
+// requests/limits shape, set by orchestrator.yaml). Falls back to
+// values.yaml's own defaults (256Mi/100m req, 512Mi/500m limit) if the env
+// var is absent or unparseable, so unit tests and non-Helm invocations still
+// get a sane default.
+interface RawPodResources {
+  requests?: { memory?: string; cpu?: string };
+  limits?: { memory?: string; cpu?: string };
+}
+function parseDefaultPodResources(): {
+  memReq: string;
+  memLim: string;
+  cpuReq: string;
+  cpuLim: string;
+} {
+  const fallback = {
+    memReq: '256Mi',
+    memLim: '512Mi',
+    cpuReq: '100m',
+    cpuLim: '500m',
+  };
+  const raw = process.env.CAPABILITY_POD_RESOURCES_VALUES;
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as RawPodResources;
+    return {
+      memReq: parsed.requests?.memory ?? fallback.memReq,
+      cpuReq: parsed.requests?.cpu ?? fallback.cpuReq,
+      memLim: parsed.limits?.memory ?? fallback.memLim,
+      cpuLim: parsed.limits?.cpu ?? fallback.cpuLim,
+    };
+  } catch {
+    return fallback;
+  }
+}
+const DEFAULT_POD_RESOURCES = parseDefaultPodResources();
+
+// keep in sync with helm/kubeclaw/templates/_helpers.tpl kubeclaw.istioBaseUrlEnv
+const ISTIO_BASE_URL_ENV: Array<{ name: string; value: string }> = [
+  { name: 'OPENAI_BASE_URL', value: 'http://api.openai.com' },
+  { name: 'ANTHROPIC_BASE_URL', value: 'http://api.anthropic.com' },
+  { name: 'OPENROUTER_BASE_URL', value: 'http://openrouter.ai' },
+];
 
 const TARGET_INDENT = '            '; // 12 spaces (under <probe>: at 10)
 const PROBE_INDENT = '          '; // 10 spaces (container-level)
+const CONTAINER_ITEM_INDENT = '        '; // 8 spaces (containers:/volumes: list items)
+
+function renderEnvEntry(name: string, value: string): string {
+  return `            - name: ${name}\n              value: ${JSON.stringify(value)}`;
+}
 
 function renderProbeTarget(
   probe: ProbeConfig | undefined,
@@ -39,7 +122,19 @@ function renderProbeTarget(
   containerPort: number,
 ): string {
   const port = probe?.port ?? containerPort;
-  if ((probe?.type ?? 'http') === 'tcp') {
+  // The deleted capability-pods.yaml used an unconditional tcpSocket probe
+  // for every Helm-declared cluster capability — it had no way to know
+  // whether the image serves /health. Builders that pass an explicit
+  // healthPath (rag/transcription/mcp) have always relied on httpGet here
+  // and must keep doing so. So the tcp default only kicks in for a truly
+  // bare spec (no probe, no healthPath) — the exact shape the deleted
+  // template covered. Do not flatten this back to a single default: a bare
+  // Helm cluster capability without a /health endpoint will crashloop under
+  // httpGet (readiness never succeeds, liveness kills it in a loop) with a
+  // green `helm template`.
+  const bareSpec = probe === undefined && healthPath === undefined;
+  const type = probe?.type ?? (bareSpec ? 'tcp' : 'http');
+  if (type === 'tcp') {
     return `${TARGET_INDENT}tcpSocket:\n${TARGET_INDENT}  port: ${port}`;
   }
   const path = probe?.path ?? healthPath ?? '/health';
@@ -48,7 +143,11 @@ function renderProbeTarget(
 
 function renderTiming(
   probe: ProbeConfig | undefined,
-  fallback: { initialDelaySeconds: number; periodSeconds: number },
+  fallback: {
+    initialDelaySeconds: number;
+    periodSeconds: number;
+    timeoutSeconds?: number;
+  },
 ): string {
   const lines = [
     `${TARGET_INDENT}initialDelaySeconds: ${probe?.initialDelaySeconds ?? fallback.initialDelaySeconds}`,
@@ -56,8 +155,9 @@ function renderTiming(
   ];
   if (probe?.failureThreshold !== undefined)
     lines.push(`${TARGET_INDENT}failureThreshold: ${probe.failureThreshold}`);
-  if (probe?.timeoutSeconds !== undefined)
-    lines.push(`${TARGET_INDENT}timeoutSeconds: ${probe.timeoutSeconds}`);
+  const timeoutSeconds = probe?.timeoutSeconds ?? fallback.timeoutSeconds;
+  if (timeoutSeconds !== undefined)
+    lines.push(`${TARGET_INDENT}timeoutSeconds: ${timeoutSeconds}`);
   return lines.join('\n');
 }
 
@@ -67,12 +167,26 @@ function renderProbes(
   containerPort: number,
 ): string {
   const target = renderProbeTarget(probe, healthPath, containerPort);
+  // The deleted capability-pods.yaml set timeoutSeconds: 5 unconditionally
+  // (vs. the K8s default of 1). Only a truly bare spec (no probe, no
+  // healthPath) needs the default restored here — any explicit probe keeps
+  // relying on its own timeoutSeconds (or the K8s default if it doesn't set one).
+  const bareSpec = probe === undefined && healthPath === undefined;
+  const defaultTimeoutSeconds = bareSpec ? 5 : undefined;
   const readiness =
     `${PROBE_INDENT}readinessProbe:\n${target}\n` +
-    renderTiming(probe, { initialDelaySeconds: 5, periodSeconds: 10 });
+    renderTiming(probe, {
+      initialDelaySeconds: 5,
+      periodSeconds: 10,
+      timeoutSeconds: defaultTimeoutSeconds,
+    });
   const liveness =
     `${PROBE_INDENT}livenessProbe:\n${target}\n` +
-    renderTiming(probe, { initialDelaySeconds: 15, periodSeconds: 30 });
+    renderTiming(probe, {
+      initialDelaySeconds: 15,
+      periodSeconds: 30,
+      timeoutSeconds: defaultTimeoutSeconds,
+    });
   let startup = '';
   if (probe?.startup) {
     const s = probe.startup;
@@ -90,9 +204,12 @@ function renderPodLevel(
   scheduling: CapabilityScheduling | undefined,
   podSecurity: CapabilityPodSecurity | undefined,
 ): string {
-  let out = '';
+  // Matches capability-pods.yaml:30-32 — every capability pod gets a
+  // RuntimeDefault seccomp profile, regardless of other podSecurity fields.
+  let out =
+    '      securityContext:\n        seccompProfile:\n          type: RuntimeDefault\n';
   if (podSecurity?.fsGroup !== undefined) {
-    out += `      securityContext:\n        fsGroup: ${podSecurity.fsGroup}\n`;
+    out += `        fsGroup: ${podSecurity.fsGroup}\n`;
   }
   if (scheduling?.runtimeClassName) {
     out += `      runtimeClassName: ${scheduling.runtimeClassName}\n`;
@@ -124,25 +241,63 @@ function renderContainerSecurity(
             allowPrivilegeEscalation: false`;
 }
 
+// Reindents a yaml.stringify()'d list (one line per item, dash included) so
+// it nests correctly under a `containers:`/`volumes:` key at CONTAINER_ITEM_INDENT.
+function reindentList(items: unknown): string {
+  return stringify(items)
+    .trimEnd()
+    .split('\n')
+    .map((line) => `${CONTAINER_ITEM_INDENT}${line}`)
+    .join('\n');
+}
+
 export function renderDeploymentAndService(a: CommonRenderArgs): string {
-  const memReq = a.resources?.memoryRequest ?? '128Mi';
-  const memLim = a.resources?.memoryLimit ?? '256Mi';
-  const cpuReq = a.resources?.cpuRequest ?? '50m';
-  const cpuLim = a.resources?.cpuLimit ?? '500m';
+  const injectionMode = getInjectionMode();
+
+  // Defaults match values.yaml's capabilityPod.resources (the static
+  // template's fallback when a capability doesn't declare its own),
+  // sourced from CAPABILITY_POD_RESOURCES_VALUES (see parseDefaultPodResources).
+  const memReq = a.resources?.memoryRequest ?? DEFAULT_POD_RESOURCES.memReq;
+  const memLim = a.resources?.memoryLimit ?? DEFAULT_POD_RESOURCES.memLim;
+  const cpuReq = a.resources?.cpuRequest ?? DEFAULT_POD_RESOURCES.cpuReq;
+  const cpuLim = a.resources?.cpuLimit ?? DEFAULT_POD_RESOURCES.cpuLim;
   const gpuLine = a.resources?.gpu
     ? `\n              nvidia.com/gpu: ${a.resources.gpu}`
     : '';
-  const capLabel = a.capabilityName
-    ? `\n        kubeclaw/capability: ${a.capabilityName}`
-    : '';
-  const envBlock = a.env
-    ? Object.entries(a.env)
-        .map(
-          ([k, v]) =>
-            `            - name: ${k}\n              value: ${JSON.stringify(v)}`,
-        )
-        .join('\n')
-    : '';
+
+  // Env order mirrors capability-pods.yaml: KUBECLAW_CAPABILITY, then
+  // operator-supplied env, then credential env. (The deleted template also
+  // injected REDIS_URL/REDIS_USERNAME/REDIS_ADMIN_PASSWORD here — dropped:
+  // no capability-kind image reads them, and for runtime-registered
+  // capabilities it was a brand-new credential grant with no consumer.)
+  const fixedEnvEntries: string[] = [];
+  if (a.capabilityName) {
+    fixedEnvEntries.push(
+      renderEnvEntry('KUBECLAW_CAPABILITY', a.capabilityName),
+    );
+  }
+  const operatorEnvEntries = a.env
+    ? Object.entries(a.env).map(([k, v]) => renderEnvEntry(k, v))
+    : [];
+  const credentialEnvEntries: string[] = [];
+  if (injectionMode === 'sidecar') {
+    // credentialSidecarEnv sets HTTPS_PROXY regardless of auditOnly so the
+    // sidecar observes traffic even in audit-only mode (see capability-pods.yaml).
+    credentialEnvEntries.push(
+      ...workloadEnvForSidecar({ port: CREDENTIAL_SIDECAR_PORT }).map((e) =>
+        renderEnvEntry(e.name, e.value),
+      ),
+    );
+  } else if (injectionMode === 'istio') {
+    credentialEnvEntries.push(
+      ...ISTIO_BASE_URL_ENV.map((e) => renderEnvEntry(e.name, e.value)),
+    );
+  }
+  const envBlock = [
+    ...fixedEnvEntries,
+    ...operatorEnvEntries,
+    ...credentialEnvEntries,
+  ].join('\n');
 
   const envFromBlock = a.envFromSecrets?.length
     ? `          envFrom:\n` +
@@ -157,18 +312,61 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     : '';
   const argsBlock = a.args ? `          args: ${JSON.stringify(a.args)}\n` : '';
 
+  const metricsContainerPort = `\n            - containerPort: ${METRICS_PORT}\n              name: metrics`;
+  const metricsServicePort = `\n    - name: metrics\n      port: ${METRICS_PORT}\n      targetPort: metrics\n      protocol: TCP`;
+
   const volumeMounts = a.storage
     ? `          volumeMounts:
             - name: data
               mountPath: ${a.storage.mountPath}
 `
     : '';
-  const volumes = a.storage
-    ? `      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: ${a.name}-data
+
+  const capabilityLabel = a.capabilityName
+    ? `\n        kubeclaw/capability: ${a.capabilityName}`
+    : '';
+
+  // ServiceAccount name matches deploymentName() (a.name is already
+  // prefixed, e.g. kubeclaw-cap-probe). The orchestrator itself creates
+  // this SA (see the serviceAccountDoc below, applied by
+  // src/k8s/job-runner.ts's applyYamlToK8s()) — Helm no longer creates
+  // per-capability ServiceAccounts, so this builder is the single owner of
+  // both the Deployment that references the SA and the SA itself.
+  const serviceAccountBlock =
+    a.capabilityName && injectionMode !== 'off'
+      ? `      serviceAccountName: ${a.name}\n`
+      : '';
+  const serviceAccountDoc = serviceAccountBlock
+    ? `apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${a.name}
+  namespace: ${a.namespace}
+---
 `
+    : '';
+
+  const wantsSidecarContainer = injectionMode === 'sidecar';
+  const sidecarContainerBlock = wantsSidecarContainer
+    ? reindentList([
+        sidecarContainerSpec({
+          image: CREDENTIAL_SIDECAR_IMAGE,
+          port: CREDENTIAL_SIDECAR_PORT,
+        }),
+      ]) + '\n'
+    : '';
+
+  const volumeItems: string[] = [];
+  if (a.storage) {
+    volumeItems.push(
+      `${CONTAINER_ITEM_INDENT}- name: data\n          persistentVolumeClaim:\n            claimName: ${a.name}-data`,
+    );
+  }
+  if (wantsSidecarContainer) {
+    volumeItems.push(reindentList(sidecarVolumes()));
+  }
+  const volumes = volumeItems.length
+    ? `      volumes:\n${volumeItems.join('\n')}\n`
     : '';
 
   const pvc = a.storage
@@ -189,7 +387,7 @@ spec:
 `
     : '';
 
-  return `apiVersion: apps/v1
+  return `${serviceAccountDoc}apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ${a.name}
@@ -206,16 +404,16 @@ spec:
     metadata:
       labels:
         app: ${a.name}
-        kubeclaw-component: ${a.component}${capLabel}
+        kubeclaw-component: ${a.component}${capabilityLabel}
     spec:
       automountServiceAccountToken: false
-${renderPodLevel(a.scheduling, a.podSecurity)}      containers:
+${serviceAccountBlock}${renderPodLevel(a.scheduling, a.podSecurity)}      containers:
         - name: ${a.component}
           image: ${a.image}
           imagePullPolicy: IfNotPresent
 ${commandBlock}${argsBlock}          ports:
             - containerPort: ${a.port}
-              name: http
+              name: http${metricsContainerPort}
 ${envBlock ? `          env:\n${envBlock}\n` : ''}${envFromBlock}          resources:
             requests:
               memory: ${memReq}
@@ -225,7 +423,7 @@ ${envBlock ? `          env:\n${envBlock}\n` : ''}${envFromBlock}          resou
               cpu: ${cpuLim}${gpuLine}
 ${volumeMounts}${renderProbes(a.probe, a.healthPath, a.port)}
 ${renderContainerSecurity(a.podSecurity)}
-${volumes}---
+${sidecarContainerBlock}${volumes}---
 apiVersion: v1
 kind: Service
 metadata:
@@ -239,8 +437,9 @@ spec:
   selector:
     app: ${a.name}
   ports:
-    - port: ${a.port}
+    - name: http
+      port: ${a.port}
       targetPort: http
-      protocol: TCP
+      protocol: TCP${metricsServicePort}
 ${pvc}`;
 }

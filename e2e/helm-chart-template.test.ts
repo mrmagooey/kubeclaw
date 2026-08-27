@@ -19,7 +19,8 @@ const CHART_DIR = './helm/kubeclaw';
 // Skip the entire suite when helm is not installed (e.g. a CI runner without
 // the helm binary in PATH). Without this guard, spawnSync returns status=null
 // and every expect(null).toBe(0) hard-fails instead of being skipped.
-const hasHelm = spawnSync('helm', ['version'], { encoding: 'utf8' }).status === 0;
+const hasHelm =
+  spawnSync('helm', ['version'], { encoding: 'utf8' }).status === 0;
 
 // ─── 1. Static checks ─────────────────────────────────────────────────────────
 
@@ -155,41 +156,15 @@ describe.skipIf(!hasHelm)('helm chart static checks', () => {
 
 // ─── ClusterRoleBinding scoping (Story 162 regression) ───────────────────────
 
-describe.skipIf(!hasHelm)('ClusterRoleBinding name is release-scoped (collision regression)', () => {
-  it('CRB name contains the release name (not hardcoded)', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'my-release',
-        CHART_DIR,
-        '--set',
-        'credentialInjection.mode=sidecar',
-        '--set',
-        'namespace=kubeclaw',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain(
-      'name: my-release-credential-broker-tokenreview',
-    );
-    expect(result.stdout).not.toContain(
-      'name: kubeclaw-credential-broker-tokenreview',
-    );
-  });
-
-  it('two different release names produce two different CRB names', () => {
-    const renderAs = (releaseName: string) =>
-      spawnSync(
+describe.skipIf(!hasHelm)(
+  'ClusterRoleBinding name is release-scoped (collision regression)',
+  () => {
+    it('CRB name contains the release name (not hardcoded)', () => {
+      const result = spawnSync(
         'helm',
         [
           'template',
-          releaseName,
+          'my-release',
           CHART_DIR,
           '--set',
           'credentialInjection.mode=sidecar',
@@ -202,29 +177,58 @@ describe.skipIf(!hasHelm)('ClusterRoleBinding name is release-scoped (collision 
         ],
         { encoding: 'utf8' },
       );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(
+        'name: my-release-credential-broker-tokenreview',
+      );
+      expect(result.stdout).not.toContain(
+        'name: kubeclaw-credential-broker-tokenreview',
+      );
+    });
 
-    const alpha = renderAs('alpha-release');
-    const beta = renderAs('beta-release');
+    it('two different release names produce two different CRB names', () => {
+      const renderAs = (releaseName: string) =>
+        spawnSync(
+          'helm',
+          [
+            'template',
+            releaseName,
+            CHART_DIR,
+            '--set',
+            'credentialInjection.mode=sidecar',
+            '--set',
+            'namespace=kubeclaw',
+            '--set',
+            'secrets.anthropicApiKey=test',
+            '--set',
+            'redis.password=test',
+          ],
+          { encoding: 'utf8' },
+        );
 
-    expect(alpha.status, alpha.stderr).toBe(0);
-    expect(beta.status, beta.stderr).toBe(0);
+      const alpha = renderAs('alpha-release');
+      const beta = renderAs('beta-release');
 
-    expect(alpha.stdout).toContain(
-      'name: alpha-release-credential-broker-tokenreview',
-    );
-    expect(beta.stdout).toContain(
-      'name: beta-release-credential-broker-tokenreview',
-    );
+      expect(alpha.status, alpha.stderr).toBe(0);
+      expect(beta.status, beta.stderr).toBe(0);
 
-    // The two CRB names must differ so sibling installs never collide.
-    expect(alpha.stdout).not.toContain(
-      'name: beta-release-credential-broker-tokenreview',
-    );
-    expect(beta.stdout).not.toContain(
-      'name: alpha-release-credential-broker-tokenreview',
-    );
-  });
-});
+      expect(alpha.stdout).toContain(
+        'name: alpha-release-credential-broker-tokenreview',
+      );
+      expect(beta.stdout).toContain(
+        'name: beta-release-credential-broker-tokenreview',
+      );
+
+      // The two CRB names must differ so sibling installs never collide.
+      expect(alpha.stdout).not.toContain(
+        'name: beta-release-credential-broker-tokenreview',
+      );
+      expect(beta.stdout).not.toContain(
+        'name: alpha-release-credential-broker-tokenreview',
+      );
+    });
+  },
+);
 
 // ─── Story-165 regression: namespace-scoped resources follow --namespace ──────
 //
@@ -232,54 +236,18 @@ describe.skipIf(!hasHelm)('ClusterRoleBinding name is release-scoped (collision 
 // default) regardless of the --namespace flag, causing install collisions.
 // After the fix, the helper kubeclaw.namespace resolves to .Release.Namespace
 // when .Values.namespace is empty, so all resources land in the correct namespace.
-describe.skipIf(!hasHelm)('helm template — namespace isolation (story-165 regression)', () => {
-  it('all namespace-scoped resources carry the --namespace value, never a hardcoded default', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'kubeclaw-helm-test',
-        CHART_DIR,
-        '--namespace',
-        'foobar-test',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-
-    // Parse out every `namespace:` line (handles both 2- and 4-space indent).
-    const namespaceLines = result.stdout
-      .split('\n')
-      .filter((line) => /^\s+namespace:/.test(line))
-      .map((line) => line.trim());
-
-    // There must be at least one namespace-scoped resource.
-    expect(namespaceLines.length).toBeGreaterThan(0);
-
-    for (const line of namespaceLines) {
-      expect(line, `Expected 'namespace: foobar-test', got: '${line}'`).toBe(
-        'namespace: foobar-test',
-      );
-    }
-
-    // Explicit check: the legacy default 'kubeclaw' must never appear.
-    expect(result.stdout).not.toMatch(/^\s+namespace:\s+kubeclaw\s*$/m);
-  });
-
-  it('two parallel installs into different namespaces produce non-overlapping resource namespaces', () => {
-    const renderNs = (releaseName: string, ns: string) =>
-      spawnSync(
+describe.skipIf(!hasHelm)(
+  'helm template — namespace isolation (story-165 regression)',
+  () => {
+    it('all namespace-scoped resources carry the --namespace value, never a hardcoded default', () => {
+      const result = spawnSync(
         'helm',
         [
           'template',
-          releaseName,
+          'kubeclaw-helm-test',
           CHART_DIR,
           '--namespace',
-          ns,
+          'foobar-test',
           '--set',
           'secrets.anthropicApiKey=test',
           '--set',
@@ -287,37 +255,77 @@ describe.skipIf(!hasHelm)('helm template — namespace isolation (story-165 regr
         ],
         { encoding: 'utf8' },
       );
+      expect(result.status, result.stderr).toBe(0);
 
-    const alpha = renderNs('kubeclaw', 'kubeclaw');
-    const beta = renderNs('kubeclaw-helm-test', 'kubeclaw-helm-test');
+      // Parse out every `namespace:` line (handles both 2- and 4-space indent).
+      const namespaceLines = result.stdout
+        .split('\n')
+        .filter((line) => /^\s+namespace:/.test(line))
+        .map((line) => line.trim());
 
-    expect(alpha.status, alpha.stderr).toBe(0);
-    expect(beta.status, beta.stderr).toBe(0);
+      // There must be at least one namespace-scoped resource.
+      expect(namespaceLines.length).toBeGreaterThan(0);
 
-    // Alpha resources must all be in 'kubeclaw', not 'kubeclaw-helm-test'.
-    const alphaNamespaceLines = alpha.stdout
-      .split('\n')
-      .filter((line) => /^\s+namespace:/.test(line))
-      .map((line) => line.trim());
-    for (const line of alphaNamespaceLines) {
-      expect(line, `Alpha resource should be in kubeclaw, got: '${line}'`).toBe(
-        'namespace: kubeclaw',
-      );
-    }
+      for (const line of namespaceLines) {
+        expect(line, `Expected 'namespace: foobar-test', got: '${line}'`).toBe(
+          'namespace: foobar-test',
+        );
+      }
 
-    // Beta resources must all be in 'kubeclaw-helm-test', not 'kubeclaw'.
-    const betaNamespaceLines = beta.stdout
-      .split('\n')
-      .filter((line) => /^\s+namespace:/.test(line))
-      .map((line) => line.trim());
-    for (const line of betaNamespaceLines) {
-      expect(
-        line,
-        `Beta resource should be in kubeclaw-helm-test, got: '${line}'`,
-      ).toBe('namespace: kubeclaw-helm-test');
-    }
-  });
-});
+      // Explicit check: the legacy default 'kubeclaw' must never appear.
+      expect(result.stdout).not.toMatch(/^\s+namespace:\s+kubeclaw\s*$/m);
+    });
+
+    it('two parallel installs into different namespaces produce non-overlapping resource namespaces', () => {
+      const renderNs = (releaseName: string, ns: string) =>
+        spawnSync(
+          'helm',
+          [
+            'template',
+            releaseName,
+            CHART_DIR,
+            '--namespace',
+            ns,
+            '--set',
+            'secrets.anthropicApiKey=test',
+            '--set',
+            'redis.password=test',
+          ],
+          { encoding: 'utf8' },
+        );
+
+      const alpha = renderNs('kubeclaw', 'kubeclaw');
+      const beta = renderNs('kubeclaw-helm-test', 'kubeclaw-helm-test');
+
+      expect(alpha.status, alpha.stderr).toBe(0);
+      expect(beta.status, beta.stderr).toBe(0);
+
+      // Alpha resources must all be in 'kubeclaw', not 'kubeclaw-helm-test'.
+      const alphaNamespaceLines = alpha.stdout
+        .split('\n')
+        .filter((line) => /^\s+namespace:/.test(line))
+        .map((line) => line.trim());
+      for (const line of alphaNamespaceLines) {
+        expect(
+          line,
+          `Alpha resource should be in kubeclaw, got: '${line}'`,
+        ).toBe('namespace: kubeclaw');
+      }
+
+      // Beta resources must all be in 'kubeclaw-helm-test', not 'kubeclaw'.
+      const betaNamespaceLines = beta.stdout
+        .split('\n')
+        .filter((line) => /^\s+namespace:/.test(line))
+        .map((line) => line.trim());
+      for (const line of betaNamespaceLines) {
+        expect(
+          line,
+          `Beta resource should be in kubeclaw-helm-test, got: '${line}'`,
+        ).toBe('namespace: kubeclaw-helm-test');
+      }
+    });
+  },
+);
 
 // ─── mode=istio (Istio EnvoyFilter / NetworkPolicy) ──────────────────────────
 
@@ -439,18 +447,20 @@ describe.skipIf(!hasHelm)('helm template — mode=istio', () => {
     );
   });
 
-  it('injects http:// base URL envs into channel and capability pods', () => {
-    const out = render(
-      '--set channels.http.enabled=true --set "capabilities.memory.image=kubeclaw-memory:latest"',
-    );
-    expect(out).toContain('value: "http://api.openai.com"');
+  it('injects catalog base URL envs into channel pods', () => {
+    // C3 update: this used to also assert on a capability pod's bare-URL
+    // override (rendered by the now-deleted capability-pods.yaml via the
+    // kubeclaw.istioBaseUrlEnv helper). Capability pods are rendered by the
+    // orchestrator's runtime reconciler (src/capabilities/builders/) at
+    // process runtime, not by `helm template` — that coverage now lives in
+    // common.test.ts ("adds istio base-url overrides ... in istio mode").
+    // The channel pod's URLs come from a different helper
+    // (kubeclaw.llmBrokerEnv / credentialInjection.catalog.baseUrlEnvs) and
+    // carry API-version suffixes that the capability-side helper doesn't.
+    const out = render('--set channels.http.enabled=true');
+    expect(out).toContain('value: "http://api.openai.com/v1"');
     expect(out).toContain('value: "http://api.anthropic.com"');
-    expect(out).toContain('value: "http://openrouter.ai"');
-    // Both pod families must carry them; the simplest check is two distinct
-    // occurrences of OPENAI_BASE_URL in the rendered output.
-    expect((out.match(/OPENAI_BASE_URL/g) ?? []).length).toBeGreaterThanOrEqual(
-      2,
-    );
+    expect(out).toContain('value: "http://openrouter.ai/api/v1"');
   });
 
   describe('with testFixture.enabled=true', () => {
@@ -535,59 +545,62 @@ describe.skipIf(!hasHelm)('helm template — Lua substitution filter', () => {
 
 // ─── mode=sidecar (no Istio regression) ──────────────────────────────────────
 
-describe.skipIf(!hasHelm)('helm template — mode=sidecar (no Istio regression)', () => {
-  const render = () =>
-    execSync(
-      `helm template helm/kubeclaw --set credentialInjection.mode=sidecar --set namespace=kubeclaw --set channels.http.enabled=true`,
-      { encoding: 'utf8' },
-    );
+describe.skipIf(!hasHelm)(
+  'helm template — mode=sidecar (no Istio regression)',
+  () => {
+    const render = () =>
+      execSync(
+        `helm template helm/kubeclaw --set credentialInjection.mode=sidecar --set namespace=kubeclaw --set channels.http.enabled=true`,
+        { encoding: 'utf8' },
+      );
 
-  it('does NOT render Istio resources', () => {
-    const out = render();
-    expect(out).not.toContain('kind: Sidecar');
-    expect(out).not.toContain('kind: ServiceEntry');
-    expect(out).not.toContain('kind: Gateway');
-    expect(out).not.toContain('kind: VirtualService');
-    expect(out).not.toContain('kind: EnvoyFilter');
-  });
+    it('does NOT render Istio resources', () => {
+      const out = render();
+      expect(out).not.toContain('kind: Sidecar');
+      expect(out).not.toContain('kind: ServiceEntry');
+      expect(out).not.toContain('kind: Gateway');
+      expect(out).not.toContain('kind: VirtualService');
+      expect(out).not.toContain('kind: EnvoyFilter');
+    });
 
-  it('renders credential-sidecar container', () => {
-    expect(render()).toContain('credential-sidecar');
-  });
+    it('renders credential-sidecar container', () => {
+      expect(render()).toContain('credential-sidecar');
+    });
 
-  it('never mounts anything over the sidecar CA bundle (envoy trusted_ca lives there)', () => {
-    const out = render();
-    expect(out).not.toContain('mountPath: /etc/ssl/certs');
-    expect(out).not.toContain('- name: egress-ca');
-  });
+    it('never mounts anything over the sidecar CA bundle (envoy trusted_ca lives there)', () => {
+      const out = render();
+      expect(out).not.toContain('mountPath: /etc/ssl/certs');
+      expect(out).not.toContain('- name: egress-ca');
+    });
 
-  it('does NOT render the test fixture even if requested', () => {
-    const out = execSync(
-      `helm template helm/kubeclaw \
+    it('does NOT render the test fixture even if requested', () => {
+      const out = execSync(
+        `helm template helm/kubeclaw \
         --set credentialInjection.mode=sidecar \
         --set namespace=kubeclaw \
         --set credentialInjection.istio.testFixture.enabled=true`,
-      { encoding: 'utf8' },
-    );
-    expect(out).not.toContain('name: kubeclaw-mock-upstream');
-    expect(out).not.toContain('mock-upstream.kubeclaw-test');
-    expect(out).not.toMatch(/id:\s*test-mock/);
-  });
+        { encoding: 'utf8' },
+      );
+      expect(out).not.toContain('name: kubeclaw-mock-upstream');
+      expect(out).not.toContain('mock-upstream.kubeclaw-test');
+      expect(out).not.toMatch(/id:\s*test-mock/);
+    });
 
-  it('renders catalog entries in credential-broker ConfigMap', () => {
-    const out = execSync(
-      `helm template helm/kubeclaw \
+    it('renders catalog entries in credential-broker ConfigMap', () => {
+      const out = execSync(
+        `helm template helm/kubeclaw \
         --set credentialInjection.mode=sidecar \
         --set 'credentialInjection.catalog[0].id=replicate' \
         --set 'credentialInjection.catalog[0].host=api.replicate.com' \
         --set 'credentialInjection.catalog[0].credentialFields[0].name=token' \
         --set 'credentialInjection.catalog[0].credentialFields[0].envVar=REPLICATE_API_TOKEN'`,
-      { encoding: 'utf8' },
-    );
-    expect(out).toContain('id: "replicate"');
-    expect(out).toContain('envVar: "REPLICATE_API_TOKEN"');
-  });
-});
+        { encoding: 'utf8' },
+      );
+      expect(out).toContain('id: "replicate"');
+      expect(out).toContain('envVar: "REPLICATE_API_TOKEN"');
+    });
+  },
+);
 
 // ─── mode=off (no regression) ────────────────────────────────────────────────
 
@@ -614,304 +627,310 @@ describe.skipIf(!hasHelm)('helm template — mode=off (no regression)', () => {
 
 // ─── Story 182: RWX/RWO replica guardrail ────────────────────────────────────
 
-describe.skipIf(!hasHelm)('helm template — story-182 RWX/RWO replica guardrail', () => {
-  const renderWith = (extraArgs: string[]) =>
-    spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
+describe.skipIf(!hasHelm)(
+  'helm template — story-182 RWX/RWO replica guardrail',
+  () => {
+    const renderWith = (extraArgs: string[]) =>
+      spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+          ...extraArgs,
+        ],
+        { encoding: 'utf8' },
+      );
+
+    it('renders HPA with maxReplicas:1 for RWO (default)', () => {
+      const result = renderWith([]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('kind: HorizontalPodAutoscaler');
+      expect(result.stdout).toContain('maxReplicas: 1');
+      expect(result.stdout).toContain('name: kubeclaw-channel-rwo-guardrail');
+    });
+
+    it('HPA annotation names the accessModes constraint', () => {
+      const result = renderWith([]);
+      expect(result.status, result.stderr).toBe(0);
+      // HPA annotation must name the accessModes constraint per story AC3
+      expect(result.stdout).toContain('ReadWriteMany');
+    });
+
+    it('does NOT render HPA guardrail when accessModes is RWX', () => {
+      const result = renderWith([
         '--set',
-        'secrets.anthropicApiKey=test',
+        'bootstrap.runtimePvc.accessModes[0]=ReadWriteMany',
+      ]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('kind: HorizontalPodAutoscaler');
+    });
+
+    it('RWO render includes BOOTSTRAP_RUNTIME_PVC_ACCESS_MODES env var in orchestrator', () => {
+      const result = renderWith([]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('BOOTSTRAP_RUNTIME_PVC_ACCESS_MODES');
+      expect(result.stdout).toContain('ReadWriteOnce');
+    });
+
+    it('RWX render includes BOOTSTRAP_STEADY_STATE_REPLICAS env var with custom value', () => {
+      const result = renderWith([
         '--set',
-        'redis.password=test',
-        ...extraArgs,
-      ],
-      { encoding: 'utf8' },
-    );
-
-  it('renders HPA with maxReplicas:1 for RWO (default)', () => {
-    const result = renderWith([]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('kind: HorizontalPodAutoscaler');
-    expect(result.stdout).toContain('maxReplicas: 1');
-    expect(result.stdout).toContain('name: kubeclaw-channel-rwo-guardrail');
-  });
-
-  it('HPA annotation names the accessModes constraint', () => {
-    const result = renderWith([]);
-    expect(result.status, result.stderr).toBe(0);
-    // HPA annotation must name the accessModes constraint per story AC3
-    expect(result.stdout).toContain('ReadWriteMany');
-  });
-
-  it('does NOT render HPA guardrail when accessModes is RWX', () => {
-    const result = renderWith([
-      '--set',
-      'bootstrap.runtimePvc.accessModes[0]=ReadWriteMany',
-    ]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain('kind: HorizontalPodAutoscaler');
-  });
-
-  it('RWO render includes BOOTSTRAP_RUNTIME_PVC_ACCESS_MODES env var in orchestrator', () => {
-    const result = renderWith([]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('BOOTSTRAP_RUNTIME_PVC_ACCESS_MODES');
-    expect(result.stdout).toContain('ReadWriteOnce');
-  });
-
-  it('RWX render includes BOOTSTRAP_STEADY_STATE_REPLICAS env var with custom value', () => {
-    const result = renderWith([
-      '--set',
-      'bootstrap.runtimePvc.accessModes[0]=ReadWriteMany',
-      '--set',
-      'bootstrap.steadyState.defaultReplicas=3',
-    ]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('BOOTSTRAP_STEADY_STATE_REPLICAS');
-    expect(result.stdout).toContain('"3"');
-  });
-});
+        'bootstrap.runtimePvc.accessModes[0]=ReadWriteMany',
+        '--set',
+        'bootstrap.steadyState.defaultReplicas=3',
+      ]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('BOOTSTRAP_STEADY_STATE_REPLICAS');
+      expect(result.stdout).toContain('"3"');
+    });
+  },
+);
 
 // ─── Story 183: air-gapped npm mirror ────────────────────────────────────────
 
-describe.skipIf(!hasHelm)('helm template — bootstrap.npmRegistry (Story 183)', () => {
-  const baseArgs = [
-    '--set',
-    'secrets.anthropicApiKey=test',
-    '--set',
-    'redis.password=test',
-  ];
+describe.skipIf(!hasHelm)(
+  'helm template — bootstrap.npmRegistry (Story 183)',
+  () => {
+    const baseArgs = [
+      '--set',
+      'secrets.anthropicApiKey=test',
+      '--set',
+      'redis.password=test',
+    ];
 
-  it('orchestrator Deployment gets BOOTSTRAP_NPM_REGISTRY env when npmRegistry is set', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('BOOTSTRAP_NPM_REGISTRY');
-    expect(result.stdout).toContain('https://npm.internal.corp');
-  });
+    it('orchestrator Deployment gets BOOTSTRAP_NPM_REGISTRY env when npmRegistry is set', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('BOOTSTRAP_NPM_REGISTRY');
+      expect(result.stdout).toContain('https://npm.internal.corp');
+    });
 
-  it('orchestrator Deployment has no BOOTSTRAP_NPM_REGISTRY env when npmRegistry is empty', () => {
-    const result = spawnSync(
-      'helm',
-      ['template', 'smoke', CHART_DIR, ...baseArgs],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain('BOOTSTRAP_NPM_REGISTRY');
-  });
+    it('orchestrator Deployment has no BOOTSTRAP_NPM_REGISTRY env when npmRegistry is empty', () => {
+      const result = spawnSync(
+        'helm',
+        ['template', 'smoke', CHART_DIR, ...baseArgs],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('BOOTSTRAP_NPM_REGISTRY');
+    });
 
-  it('credential-broker ConfigMap gets mirror mapping when npmRegistry and secretRef are set', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-        '--set',
-        'bootstrap.npmRegistryAuth.secretRef=my-npm-secret',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('id: npm-mirror');
-    expect(result.stdout).toContain('npm.internal.corp');
-    expect(result.stdout).toContain('my-npm-secret');
-    expect(result.stdout).toContain('auth-token');
-  });
+    it('credential-broker ConfigMap gets mirror mapping when npmRegistry and secretRef are set', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+          '--set',
+          'bootstrap.npmRegistryAuth.secretRef=my-npm-secret',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain('id: npm-mirror');
+      expect(result.stdout).toContain('npm.internal.corp');
+      expect(result.stdout).toContain('my-npm-secret');
+      expect(result.stdout).toContain('auth-token');
+    });
 
-  it('credential-broker ConfigMap has no mirror mapping when npmRegistry is empty', () => {
-    const result = spawnSync(
-      'helm',
-      ['template', 'smoke', CHART_DIR, ...baseArgs],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain('id: npm-mirror');
-  });
+    it('credential-broker ConfigMap has no mirror mapping when npmRegistry is empty', () => {
+      const result = spawnSync(
+        'helm',
+        ['template', 'smoke', CHART_DIR, ...baseArgs],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('id: npm-mirror');
+    });
 
-  it('bootstrap NetworkPolicy removes broad port-443 allow-all when mirror and Cilium enabled', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-        '--set',
-        'ciliumNetworkPolicy.enabled=true',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    const sections = result.stdout.split('---');
-    const bootstrapSection = sections.find(
-      (s) =>
-        s.includes('kubeclaw-bootstrap-policy') &&
-        s.includes('kind: NetworkPolicy'),
-    );
-    expect(
-      bootstrapSection,
-      'kubeclaw-bootstrap-policy not found',
-    ).toBeTruthy();
-    // Should have no port: 443 rule when Cilium handles it
-    const portLines = (bootstrapSection ?? '')
-      .split('\n')
-      .filter((l) => /^\s+port:\s+443\s*$/.test(l));
-    expect(
-      portLines,
-      'Expected no port: 443 in bootstrap NetworkPolicy when Cilium+mirror active',
-    ).toHaveLength(0);
-  });
+    it('bootstrap NetworkPolicy removes broad port-443 allow-all when mirror and Cilium enabled', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+          '--set',
+          'ciliumNetworkPolicy.enabled=true',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const sections = result.stdout.split('---');
+      const bootstrapSection = sections.find(
+        (s) =>
+          s.includes('kubeclaw-bootstrap-policy') &&
+          s.includes('kind: NetworkPolicy'),
+      );
+      expect(
+        bootstrapSection,
+        'kubeclaw-bootstrap-policy not found',
+      ).toBeTruthy();
+      // Should have no port: 443 rule when Cilium handles it
+      const portLines = (bootstrapSection ?? '')
+        .split('\n')
+        .filter((l) => /^\s+port:\s+443\s*$/.test(l));
+      expect(
+        portLines,
+        'Expected no port: 443 in bootstrap NetworkPolicy when Cilium+mirror active',
+      ).toHaveLength(0);
+    });
 
-  it('bootstrap NetworkPolicy keeps broad port-443 rule when mirror set but Cilium disabled', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-        // ciliumNetworkPolicy.enabled defaults to false
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    const sections = result.stdout.split('---');
-    const bootstrapSection = sections.find(
-      (s) =>
-        s.includes('kubeclaw-bootstrap-policy') &&
-        s.includes('kind: NetworkPolicy'),
-    );
-    expect(
-      bootstrapSection,
-      'kubeclaw-bootstrap-policy not found',
-    ).toBeTruthy();
-    expect(bootstrapSection).toContain('port: 443');
-  });
+    it('bootstrap NetworkPolicy keeps broad port-443 rule when mirror set but Cilium disabled', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+          // ciliumNetworkPolicy.enabled defaults to false
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const sections = result.stdout.split('---');
+      const bootstrapSection = sections.find(
+        (s) =>
+          s.includes('kubeclaw-bootstrap-policy') &&
+          s.includes('kind: NetworkPolicy'),
+      );
+      expect(
+        bootstrapSection,
+        'kubeclaw-bootstrap-policy not found',
+      ).toBeTruthy();
+      expect(bootstrapSection).toContain('port: 443');
+    });
 
-  it('bootstrap NetworkPolicy keeps broad port-443 when npmRegistry is unset (backwards compat)', () => {
-    const result = spawnSync(
-      'helm',
-      ['template', 'smoke', CHART_DIR, ...baseArgs],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    const sections = result.stdout.split('---');
-    const bootstrapSection = sections.find(
-      (s) =>
-        s.includes('kubeclaw-bootstrap-policy') &&
-        s.includes('kind: NetworkPolicy'),
-    );
-    expect(
-      bootstrapSection,
-      'kubeclaw-bootstrap-policy not found',
-    ).toBeTruthy();
-    expect(bootstrapSection).toContain('port: 443');
-  });
+    it('bootstrap NetworkPolicy keeps broad port-443 when npmRegistry is unset (backwards compat)', () => {
+      const result = spawnSync(
+        'helm',
+        ['template', 'smoke', CHART_DIR, ...baseArgs],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const sections = result.stdout.split('---');
+      const bootstrapSection = sections.find(
+        (s) =>
+          s.includes('kubeclaw-bootstrap-policy') &&
+          s.includes('kind: NetworkPolicy'),
+      );
+      expect(
+        bootstrapSection,
+        'kubeclaw-bootstrap-policy not found',
+      ).toBeTruthy();
+      expect(bootstrapSection).toContain('port: 443');
+    });
 
-  it('CiliumNetworkPolicy kubeclaw-bootstrap-egress renders when cilium enabled and mirror set', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'ciliumNetworkPolicy.enabled=true',
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    // Look for the actual CiliumNetworkPolicy resource name declaration
-    expect(result.stdout).toContain('name: kubeclaw-bootstrap-egress');
-    expect(result.stdout).toContain('npm.internal.corp');
-  });
+    it('CiliumNetworkPolicy kubeclaw-bootstrap-egress renders when cilium enabled and mirror set', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'ciliumNetworkPolicy.enabled=true',
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      // Look for the actual CiliumNetworkPolicy resource name declaration
+      expect(result.stdout).toContain('name: kubeclaw-bootstrap-egress');
+      expect(result.stdout).toContain('npm.internal.corp');
+    });
 
-  it('kubeclaw-bootstrap-egress CiliumNetworkPolicy does not render when cilium disabled', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-        // ciliumNetworkPolicy.enabled defaults to false
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    // Verify the actual K8s resource name is absent (comments may mention it)
-    expect(result.stdout).not.toContain('name: kubeclaw-bootstrap-egress');
-  });
+    it('kubeclaw-bootstrap-egress CiliumNetworkPolicy does not render when cilium disabled', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+          // ciliumNetworkPolicy.enabled defaults to false
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      // Verify the actual K8s resource name is absent (comments may mention it)
+      expect(result.stdout).not.toContain('name: kubeclaw-bootstrap-egress');
+    });
 
-  it('kubeclaw-bootstrap-egress CiliumNetworkPolicy does not render when mirror is unset', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'ciliumNetworkPolicy.enabled=true',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain('name: kubeclaw-bootstrap-egress');
-  });
+    it('kubeclaw-bootstrap-egress CiliumNetworkPolicy does not render when mirror is unset', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'ciliumNetworkPolicy.enabled=true',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('name: kubeclaw-bootstrap-egress');
+    });
 
-  it('registry.npmjs.org does not appear as allowed matchName in Cilium bootstrap policy', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'ciliumNetworkPolicy.enabled=true',
-        '--set',
-        'bootstrap.npmRegistry=https://npm.internal.corp',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    const lines = result.stdout.split('\n');
-    const matchNameLines = lines.filter(
-      (l) => l.includes('matchName') && l.includes('registry.npmjs.org'),
-    );
-    expect(
-      matchNameLines,
-      'registry.npmjs.org must not appear as an allowed FQDN',
-    ).toHaveLength(0);
-  });
-});
+    it('registry.npmjs.org does not appear as allowed matchName in Cilium bootstrap policy', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'ciliumNetworkPolicy.enabled=true',
+          '--set',
+          'bootstrap.npmRegistry=https://npm.internal.corp',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.split('\n');
+      const matchNameLines = lines.filter(
+        (l) => l.includes('matchName') && l.includes('registry.npmjs.org'),
+      );
+      expect(
+        matchNameLines,
+        'registry.npmjs.org must not appear as an allowed FQDN',
+      ).toHaveLength(0);
+    });
+  },
+);
 
 // ─── Story-174 regression: bootstrap RBAC namespace uses kubeclaw.namespace helper ───
 //
@@ -919,150 +938,160 @@ describe.skipIf(!hasHelm)('helm template — bootstrap.npmRegistry (Story 183)',
 // renders as an empty string when --set namespace=... is omitted. This causes
 // Role/RoleBinding/ServiceAccount to land in the wrong namespace.
 // After the fix, the helper is used, falling back to .Release.Namespace.
-describe.skipIf(!hasHelm)('helm template — bootstrap RBAC namespace (story-174 regression)', () => {
-  it('bootstrap ServiceAccount, Role, and RoleBinding render with the release namespace, not empty', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'kubeclaw',
-        'helm/kubeclaw',
-        '--namespace',
-        'kubeclaw',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8', cwd: process.cwd() },
-    );
-    expect(result.status, result.stderr).toBe(0);
-
-    // Parse the output into per-document blocks for precise assertions.
-    const docs = result.stdout.split(/\n---\n/);
-
-    const saDoc = docs.find(
-      (d) =>
-        d.includes('kind: ServiceAccount') &&
-        d.includes('name: kubeclaw-bootstrap'),
-    );
-    expect(saDoc, 'kubeclaw-bootstrap ServiceAccount not found').toBeDefined();
-    expect(saDoc).toContain('namespace: kubeclaw');
-    expect(saDoc).not.toMatch(/namespace:\s*$/m);
-
-    const roleDoc = docs.find(
-      (d) =>
-        d.includes('kind: Role') && d.includes('name: kubeclaw-bootstrap-role'),
-    );
-    expect(roleDoc, 'kubeclaw-bootstrap-role Role not found').toBeDefined();
-    expect(roleDoc).toContain('namespace: kubeclaw');
-    expect(roleDoc).not.toMatch(/namespace:\s*$/m);
-
-    const rbDoc = docs.find(
-      (d) =>
-        d.includes('kind: RoleBinding') &&
-        d.includes('name: kubeclaw-bootstrap-rolebinding'),
-    );
-    expect(
-      rbDoc,
-      'kubeclaw-bootstrap-rolebinding RoleBinding not found',
-    ).toBeDefined();
-    expect(rbDoc).toContain('namespace: kubeclaw');
-    // The subjects[].namespace must also be set correctly.
-    expect(rbDoc).not.toMatch(/namespace:\s*$/m);
-  });
-
-  it('bootstrap RBAC resources use .Release.Namespace when .Values.namespace is unset', () => {
-    // When --namespace foobar is given but namespace= is NOT set via --set,
-    // the helper must fall back to .Release.Namespace == foobar.
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'kubeclaw',
-        'helm/kubeclaw',
-        '--namespace',
-        'foobar',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-        // NOTE: intentionally NOT setting --set namespace=...
-      ],
-      { encoding: 'utf8', cwd: process.cwd() },
-    );
-    expect(result.status, result.stderr).toBe(0);
-
-    // No empty namespace: lines anywhere in the output.
-    const emptyNsLines = result.stdout
-      .split('\n')
-      .filter((l) => /^\s+namespace:\s*$/.test(l));
-    expect(
-      emptyNsLines,
-      `Found empty namespace: lines: ${JSON.stringify(emptyNsLines)}`,
-    ).toHaveLength(0);
-
-    // Bootstrap resources must all be in 'foobar'.
-    const docs = result.stdout.split(/\n---\n/);
-    for (const name of [
-      'kubeclaw-bootstrap',
-      'kubeclaw-bootstrap-role',
-      'kubeclaw-bootstrap-rolebinding',
-    ]) {
-      const doc = docs.find((d) => d.includes(`name: ${name}`));
-      expect(doc, `${name} document not found`).toBeDefined();
-      expect(doc, `${name} should have namespace: foobar`).toContain(
-        'namespace: foobar',
+describe.skipIf(!hasHelm)(
+  'helm template — bootstrap RBAC namespace (story-174 regression)',
+  () => {
+    it('bootstrap ServiceAccount, Role, and RoleBinding render with the release namespace, not empty', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'kubeclaw',
+          'helm/kubeclaw',
+          '--namespace',
+          'kubeclaw',
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8', cwd: process.cwd() },
       );
-    }
-  });
-});
+      expect(result.status, result.stderr).toBe(0);
+
+      // Parse the output into per-document blocks for precise assertions.
+      const docs = result.stdout.split(/\n---\n/);
+
+      const saDoc = docs.find(
+        (d) =>
+          d.includes('kind: ServiceAccount') &&
+          d.includes('name: kubeclaw-bootstrap'),
+      );
+      expect(
+        saDoc,
+        'kubeclaw-bootstrap ServiceAccount not found',
+      ).toBeDefined();
+      expect(saDoc).toContain('namespace: kubeclaw');
+      expect(saDoc).not.toMatch(/namespace:\s*$/m);
+
+      const roleDoc = docs.find(
+        (d) =>
+          d.includes('kind: Role') &&
+          d.includes('name: kubeclaw-bootstrap-role'),
+      );
+      expect(roleDoc, 'kubeclaw-bootstrap-role Role not found').toBeDefined();
+      expect(roleDoc).toContain('namespace: kubeclaw');
+      expect(roleDoc).not.toMatch(/namespace:\s*$/m);
+
+      const rbDoc = docs.find(
+        (d) =>
+          d.includes('kind: RoleBinding') &&
+          d.includes('name: kubeclaw-bootstrap-rolebinding'),
+      );
+      expect(
+        rbDoc,
+        'kubeclaw-bootstrap-rolebinding RoleBinding not found',
+      ).toBeDefined();
+      expect(rbDoc).toContain('namespace: kubeclaw');
+      // The subjects[].namespace must also be set correctly.
+      expect(rbDoc).not.toMatch(/namespace:\s*$/m);
+    });
+
+    it('bootstrap RBAC resources use .Release.Namespace when .Values.namespace is unset', () => {
+      // When --namespace foobar is given but namespace= is NOT set via --set,
+      // the helper must fall back to .Release.Namespace == foobar.
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'kubeclaw',
+          'helm/kubeclaw',
+          '--namespace',
+          'foobar',
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+          // NOTE: intentionally NOT setting --set namespace=...
+        ],
+        { encoding: 'utf8', cwd: process.cwd() },
+      );
+      expect(result.status, result.stderr).toBe(0);
+
+      // No empty namespace: lines anywhere in the output.
+      const emptyNsLines = result.stdout
+        .split('\n')
+        .filter((l) => /^\s+namespace:\s*$/.test(l));
+      expect(
+        emptyNsLines,
+        `Found empty namespace: lines: ${JSON.stringify(emptyNsLines)}`,
+      ).toHaveLength(0);
+
+      // Bootstrap resources must all be in 'foobar'.
+      const docs = result.stdout.split(/\n---\n/);
+      for (const name of [
+        'kubeclaw-bootstrap',
+        'kubeclaw-bootstrap-role',
+        'kubeclaw-bootstrap-rolebinding',
+      ]) {
+        const doc = docs.find((d) => d.includes(`name: ${name}`));
+        expect(doc, `${name} document not found`).toBeDefined();
+        expect(doc, `${name} should have namespace: foobar`).toContain(
+          'namespace: foobar',
+        );
+      }
+    });
+  },
+);
 
 // ─── SP2 Task 7: Qdrant StatefulSet removed from Helm chart ──────────────────
 //
 // Qdrant is now an installable capability, not baked into the chart.
 // Verify that neither the default render nor --set rag.enabled=true resurrects it.
 
-describe.skipIf(!hasHelm)('helm template — no baked Qdrant StatefulSet (SP2 task 7)', () => {
-  it('does not render a baked Qdrant StatefulSet', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain('name: kubeclaw-qdrant');
-    expect(result.stdout).not.toContain('QDRANT_URL');
-  });
+describe.skipIf(!hasHelm)(
+  'helm template — no baked Qdrant StatefulSet (SP2 task 7)',
+  () => {
+    it('does not render a baked Qdrant StatefulSet', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('name: kubeclaw-qdrant');
+      expect(result.stdout).not.toContain('QDRANT_URL');
+    });
 
-  it('rag.enabled=true no longer resurrects a baked Qdrant (value is gone)', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-        '--set',
-        'rag.enabled=true',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).not.toContain('name: kubeclaw-qdrant');
-  });
-});
+    it('rag.enabled=true no longer resurrects a baked Qdrant (value is gone)', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+          '--set',
+          'rag.enabled=true',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain('name: kubeclaw-qdrant');
+    });
+  },
+);
 
 // ─── channel Service independent of networkPolicy (bug-fix regression) ────────
 //
@@ -1073,123 +1102,128 @@ describe.skipIf(!hasHelm)('helm template — no baked Qdrant StatefulSet (SP2 ta
 // the channel Service renders whenever httpPort is set; the metrics Service
 // always renders (per enabled channel).
 
-describe.skipIf(!hasHelm)('channel Service independent of networkPolicy', () => {
-  const baseArgs = [
-    '--set',
-    'secrets.anthropicApiKey=test',
-    '--set',
-    'redis.password=test',
-    '--set',
-    'channels.http.enabled=true',
-    '--set',
-    'channels.http.type=http',
-    '--set',
-    'channels.http.httpPort=8080',
-  ];
+describe.skipIf(!hasHelm)(
+  'channel Service independent of networkPolicy',
+  () => {
+    const baseArgs = [
+      '--set',
+      'secrets.anthropicApiKey=test',
+      '--set',
+      'redis.password=test',
+      '--set',
+      'channels.http.enabled=true',
+      '--set',
+      'channels.http.type=http',
+      '--set',
+      'channels.http.httpPort=8080',
+    ];
 
-  it('with networkPolicy.enabled=false: renders channel Service and metrics Service, no ingress NetworkPolicy', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'networkPolicy.enabled=false',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
+    it('with networkPolicy.enabled=false: renders channel Service and metrics Service, no ingress NetworkPolicy', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'networkPolicy.enabled=false',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
 
-    // Assert the channel Service document exists (kind:Service + name match),
-    // not just the name string which also appears on Deployment/SA/Secret.
-    const docs = result.stdout.split(/\n---\n/);
-    const channelSvcDoc = docs.find(
-      (d) =>
-        /^kind: Service$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-http$/m.test(d),
-    );
-    expect(
-      channelSvcDoc,
-      'channel Service (kind: Service, name: kubeclaw-channel-http) not found',
-    ).toBeDefined();
-    // The channel Service must expose the http port mapping.
-    expect(channelSvcDoc).toContain('port: 80');
-    expect(channelSvcDoc).toContain('targetPort: http');
+      // Assert the channel Service document exists (kind:Service + name match),
+      // not just the name string which also appears on Deployment/SA/Secret.
+      const docs = result.stdout.split(/\n---\n/);
+      const channelSvcDoc = docs.find(
+        (d) =>
+          /^kind: Service$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-http$/m.test(d),
+      );
+      expect(
+        channelSvcDoc,
+        'channel Service (kind: Service, name: kubeclaw-channel-http) not found',
+      ).toBeDefined();
+      // The channel Service must expose the http port mapping.
+      expect(channelSvcDoc).toContain('port: 80');
+      expect(channelSvcDoc).toContain('targetPort: http');
 
-    expect(result.stdout).toContain('name: kubeclaw-channel-http-metrics');
-    expect(result.stdout).not.toContain('name: kubeclaw-channel-http-ingress');
-    expect(result.stdout).not.toContain('kind: NetworkPolicy');
-  });
+      expect(result.stdout).toContain('name: kubeclaw-channel-http-metrics');
+      expect(result.stdout).not.toContain(
+        'name: kubeclaw-channel-http-ingress',
+      );
+      expect(result.stdout).not.toContain('kind: NetworkPolicy');
+    });
 
-  it('with networkPolicy.enabled=true: renders channel Service, metrics Service, AND ingress NetworkPolicy', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        ...baseArgs,
-        '--set',
-        'networkPolicy.enabled=true',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
+    it('with networkPolicy.enabled=true: renders channel Service, metrics Service, AND ingress NetworkPolicy', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          ...baseArgs,
+          '--set',
+          'networkPolicy.enabled=true',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
 
-    // Assert the channel Service document exists (kind:Service + name match),
-    // not just the name string which also appears on Deployment/SA/Secret.
-    const docs = result.stdout.split(/\n---\n/);
-    const channelSvcDoc = docs.find(
-      (d) =>
-        /^kind: Service$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-http$/m.test(d),
-    );
-    expect(
-      channelSvcDoc,
-      'channel Service (kind: Service, name: kubeclaw-channel-http) not found',
-    ).toBeDefined();
-    // The channel Service must expose the http port mapping.
-    expect(channelSvcDoc).toContain('port: 80');
-    expect(channelSvcDoc).toContain('targetPort: http');
+      // Assert the channel Service document exists (kind:Service + name match),
+      // not just the name string which also appears on Deployment/SA/Secret.
+      const docs = result.stdout.split(/\n---\n/);
+      const channelSvcDoc = docs.find(
+        (d) =>
+          /^kind: Service$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-http$/m.test(d),
+      );
+      expect(
+        channelSvcDoc,
+        'channel Service (kind: Service, name: kubeclaw-channel-http) not found',
+      ).toBeDefined();
+      // The channel Service must expose the http port mapping.
+      expect(channelSvcDoc).toContain('port: 80');
+      expect(channelSvcDoc).toContain('targetPort: http');
 
-    expect(result.stdout).toContain('name: kubeclaw-channel-http-metrics');
-    expect(result.stdout).toContain('name: kubeclaw-channel-http-ingress');
-    expect(result.stdout).toContain('kind: NetworkPolicy');
-  });
+      expect(result.stdout).toContain('name: kubeclaw-channel-http-metrics');
+      expect(result.stdout).toContain('name: kubeclaw-channel-http-ingress');
+      expect(result.stdout).toContain('kind: NetworkPolicy');
+    });
 
-  it('channel pod renders stage-runtime init container, channel-src volume, and /runtime mount', () => {
-    const result = spawnSync(
-      'helm',
-      ['template', 'smoke', CHART_DIR, ...baseArgs],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
+    it('channel pod renders stage-runtime init container, channel-src volume, and /runtime mount', () => {
+      const result = spawnSync(
+        'helm',
+        ['template', 'smoke', CHART_DIR, ...baseArgs],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
 
-    // Find the channel Deployment document.
-    const docs = result.stdout.split(/\n---\n/);
-    const deployDoc = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-http$/m.test(d),
-    );
-    expect(
-      deployDoc,
-      'channel Deployment (kind: Deployment, name: kubeclaw-channel-http) not found',
-    ).toBeDefined();
+      // Find the channel Deployment document.
+      const docs = result.stdout.split(/\n---\n/);
+      const deployDoc = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-http$/m.test(d),
+      );
+      expect(
+        deployDoc,
+        'channel Deployment (kind: Deployment, name: kubeclaw-channel-http) not found',
+      ).toBeDefined();
 
-    // (a) stage-runtime init container must be present.
-    expect(deployDoc).toContain('name: stage-runtime');
+      // (a) stage-runtime init container must be present.
+      expect(deployDoc).toContain('name: stage-runtime');
 
-    // (b) channel-src volume must reference the kubeclaw-channel-src ConfigMap.
-    expect(deployDoc).toContain('name: channel-src');
-    expect(deployDoc).toContain('name: kubeclaw-channel-src');
+      // (b) channel-src volume must reference the kubeclaw-channel-src ConfigMap.
+      expect(deployDoc).toContain('name: channel-src');
+      expect(deployDoc).toContain('name: kubeclaw-channel-src');
 
-    // (c) main container must mount /runtime.
-    expect(deployDoc).toContain('mountPath: /runtime');
-  });
-});
+      // (c) main container must mount /runtime.
+      expect(deployDoc).toContain('mountPath: /runtime');
+    });
+  },
+);
 
 // ─── Channel manifest sidecar rendering ─────────────────────────────────────
 //
@@ -1204,22 +1238,38 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
   // Build helm args that inject a sidecar manifest for the "signal" channel type.
   // Using --set for nested objects requires escaping; easier as individual --set flags.
   const sidecarArgs = [
-    '--set', 'channels.signal.enabled=true',
-    '--set', 'channels.signal.type=signal',
-    '--set', 'bootstrap.channelManifests.signal.packageJson={"name":"runtime"}',
-    '--set', 'bootstrap.channelManifests.signal.packageLockJson={}',
-    '--set', 'bootstrap.channelManifests.signal.manifestHash=testhash',
-    '--set', 'bootstrap.channelManifests.signal.hostMode=channel-runner',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.image=registry.example.com/signal-backend:latest',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.port=8080',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.sessionMountPath=/root/.local/share/signal-cli',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.sessionStorageGi=2',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.healthPath=/.well-known/health',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.apiUrlEnv=SIGNAL_CLI_REST_API_URL',
-    '--set', 'bootstrap.channelManifests.signal.sidecar.egressPorts[0]=8080',
-    '--set', 'networkPolicy.enabled=true',
-    '--set', 'secrets.anthropicApiKey=test',
-    '--set', 'redis.password=test',
+    '--set',
+    'channels.signal.enabled=true',
+    '--set',
+    'channels.signal.type=signal',
+    '--set',
+    'bootstrap.channelManifests.signal.packageJson={"name":"runtime"}',
+    '--set',
+    'bootstrap.channelManifests.signal.packageLockJson={}',
+    '--set',
+    'bootstrap.channelManifests.signal.manifestHash=testhash',
+    '--set',
+    'bootstrap.channelManifests.signal.hostMode=channel-runner',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.image=registry.example.com/signal-backend:latest',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.port=8080',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.sessionMountPath=/root/.local/share/signal-cli',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.sessionStorageGi=2',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.healthPath=/.well-known/health',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.apiUrlEnv=SIGNAL_CLI_REST_API_URL',
+    '--set',
+    'bootstrap.channelManifests.signal.sidecar.egressPorts[0]=8080',
+    '--set',
+    'networkPolicy.enabled=true',
+    '--set',
+    'secrets.anthropicApiKey=test',
+    '--set',
+    'redis.password=test',
   ];
 
   let rendered: string;
@@ -1244,7 +1294,9 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
     );
     expect(deployDoc, 'channel signal Deployment not found').toBeDefined();
     expect(deployDoc).toContain('name: signal-backend');
-    expect(deployDoc).toContain('image: registry.example.com/signal-backend:latest');
+    expect(deployDoc).toContain(
+      'image: registry.example.com/signal-backend:latest',
+    );
     expect(deployDoc).toContain('containerPort: 8080');
   });
 
@@ -1286,7 +1338,9 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
     );
     expect(deployDoc).toBeDefined();
     expect(deployDoc).toContain('name: auxsession');
-    expect(deployDoc).toContain('claimName: kubeclaw-channel-signal-auxsession');
+    expect(deployDoc).toContain(
+      'claimName: kubeclaw-channel-signal-auxsession',
+    );
   });
 
   it('pod securityContext has fsGroup: 1000 when sidecar is present', () => {
@@ -1336,11 +1390,16 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
   it('channel WITHOUT a sidecar renders 1 container and no auxsession PVC', () => {
     // Use the existing http channel base args — no sidecar manifest set for "http"
     const noSidecarArgs = [
-      '--set', 'channels.http.enabled=true',
-      '--set', 'channels.http.type=http',
-      '--set', 'channels.http.httpPort=8080',
-      '--set', 'secrets.anthropicApiKey=test',
-      '--set', 'redis.password=test',
+      '--set',
+      'channels.http.enabled=true',
+      '--set',
+      'channels.http.type=http',
+      '--set',
+      'channels.http.httpPort=8080',
+      '--set',
+      'secrets.anthropicApiKey=test',
+      '--set',
+      'redis.password=test',
     ];
     const result = spawnSync(
       'helm',
@@ -1354,18 +1413,21 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
     // No auxsession PVC
     const auxPvc = allDocs.find(
       (d) =>
-        /^kind: PersistentVolumeClaim$/m.test(d) &&
-        d.includes('auxsession'),
+        /^kind: PersistentVolumeClaim$/m.test(d) && d.includes('auxsession'),
     );
-    expect(auxPvc, 'auxsession PVC should not be rendered for channel without sidecar').toBeUndefined();
+    expect(
+      auxPvc,
+      'auxsession PVC should not be rendered for channel without sidecar',
+    ).toBeUndefined();
 
     // No sidecar-egress NetworkPolicy
     const sidecarNetpol = allDocs.find(
-      (d) =>
-        /^kind: NetworkPolicy$/m.test(d) &&
-        d.includes('sidecar-egress'),
+      (d) => /^kind: NetworkPolicy$/m.test(d) && d.includes('sidecar-egress'),
     );
-    expect(sidecarNetpol, 'sidecar-egress NetworkPolicy should not render without sidecar').toBeUndefined();
+    expect(
+      sidecarNetpol,
+      'sidecar-egress NetworkPolicy should not render without sidecar',
+    ).toBeUndefined();
 
     // No fsGroup in pod securityContext
     const deployDoc = allDocs.find(
@@ -1393,132 +1455,162 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
 // We render with values-minikube.yaml (which includes the full signal sidecar
 // manifest) plus channels.signal.enabled=true to activate the channel.
 
-describe.skipIf(!hasHelm)('signal channel: per-channel sidecar migration (no shared StatefulSet)', () => {
-  // Use values-minikube.yaml which has the full signal sidecar manifest defined.
-  const MINIKUBE_VALUES = './helm/kubeclaw/values-minikube.yaml';
+describe.skipIf(!hasHelm)(
+  'signal channel: per-channel sidecar migration (no shared StatefulSet)',
+  () => {
+    // Use values-minikube.yaml which has the full signal sidecar manifest defined.
+    const MINIKUBE_VALUES = './helm/kubeclaw/values-minikube.yaml';
 
-  let rendered: string;
-  let docs: string[];
+    let rendered: string;
+    let docs: string[];
 
-  beforeAll(() => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template', 'smoke', CHART_DIR,
-        '-f', MINIKUBE_VALUES,
-        '--set', 'channels.signal.enabled=true',
-        '--set', 'channels.signal.type=signal',
-        '--set', 'networkPolicy.enabled=true',
-        '--set', 'secrets.anthropicApiKey=test',
-        '--set', 'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, `helm template failed: ${result.stderr}`).toBe(0);
-    rendered = result.stdout;
-    docs = rendered.split(/\n---\n/);
-  });
+    beforeAll(() => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '-f',
+          MINIKUBE_VALUES,
+          '--set',
+          'channels.signal.enabled=true',
+          '--set',
+          'channels.signal.type=signal',
+          '--set',
+          'networkPolicy.enabled=true',
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, `helm template failed: ${result.stderr}`).toBe(0);
+      rendered = result.stdout;
+      docs = rendered.split(/\n---\n/);
+    });
 
-  it('renders NO kubeclaw-signal-cli StatefulSet', () => {
-    const signalCliSS = docs.find(
-      (d) =>
-        /^kind: StatefulSet$/m.test(d) &&
-        d.includes('kubeclaw-signal-cli'),
-    );
-    expect(signalCliSS, 'kubeclaw-signal-cli StatefulSet must not exist').toBeUndefined();
-  });
+    it('renders NO kubeclaw-signal-cli StatefulSet', () => {
+      const signalCliSS = docs.find(
+        (d) =>
+          /^kind: StatefulSet$/m.test(d) && d.includes('kubeclaw-signal-cli'),
+      );
+      expect(
+        signalCliSS,
+        'kubeclaw-signal-cli StatefulSet must not exist',
+      ).toBeUndefined();
+    });
 
-  it('renders NO kubeclaw-signal-cli Service', () => {
-    const signalCliSvc = docs.find(
-      (d) =>
-        /^kind: Service$/m.test(d) &&
-        /^\s+name: kubeclaw-signal-cli$/m.test(d),
-    );
-    expect(signalCliSvc, 'kubeclaw-signal-cli Service must not exist').toBeUndefined();
-  });
+    it('renders NO kubeclaw-signal-cli Service', () => {
+      const signalCliSvc = docs.find(
+        (d) =>
+          /^kind: Service$/m.test(d) &&
+          /^\s+name: kubeclaw-signal-cli$/m.test(d),
+      );
+      expect(
+        signalCliSvc,
+        'kubeclaw-signal-cli Service must not exist',
+      ).toBeUndefined();
+    });
 
-  it('renders the signal-backend sidecar container in the channel Deployment', () => {
-    const deployDoc = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-signal$/m.test(d),
-    );
-    expect(deployDoc, 'signal channel Deployment not found').toBeDefined();
-    expect(deployDoc).toContain('name: signal-backend');
-    expect(deployDoc).toContain('image: bbernhard/signal-cli-rest-api:0.93');
-  });
+    it('renders the signal-backend sidecar container in the channel Deployment', () => {
+      const deployDoc = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-signal$/m.test(d),
+      );
+      expect(deployDoc, 'signal channel Deployment not found').toBeDefined();
+      expect(deployDoc).toContain('name: signal-backend');
+      expect(deployDoc).toContain('image: bbernhard/signal-cli-rest-api:0.93');
+    });
 
-  it('injects SIGNAL_API_URL=http://localhost:8080 into the channel container env', () => {
-    const deployDoc = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-signal$/m.test(d),
-    );
-    expect(deployDoc, 'signal channel Deployment not found').toBeDefined();
-    expect(deployDoc).toContain('SIGNAL_API_URL');
-    expect(deployDoc).toContain('http://localhost:8080');
-  });
+    it('injects SIGNAL_API_URL=http://localhost:8080 into the channel container env', () => {
+      const deployDoc = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-signal$/m.test(d),
+      );
+      expect(deployDoc, 'signal channel Deployment not found').toBeDefined();
+      expect(deployDoc).toContain('SIGNAL_API_URL');
+      expect(deployDoc).toContain('http://localhost:8080');
+    });
 
-  it('renders the auxsession PVC for the signal channel', () => {
-    const pvcDoc = docs.find(
-      (d) =>
-        /^kind: PersistentVolumeClaim$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-signal-auxsession$/m.test(d),
-    );
-    expect(pvcDoc, 'signal auxsession PVC not found').toBeDefined();
-    expect(pvcDoc).toContain('5Gi');
-  });
+    it('renders the auxsession PVC for the signal channel', () => {
+      const pvcDoc = docs.find(
+        (d) =>
+          /^kind: PersistentVolumeClaim$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-signal-auxsession$/m.test(d),
+      );
+      expect(pvcDoc, 'signal auxsession PVC not found').toBeDefined();
+      expect(pvcDoc).toContain('5Gi');
+    });
 
-  it('renders a per-channel sidecar-egress NetworkPolicy allowing port 443', () => {
-    const npDoc = docs.find(
-      (d) =>
-        /^kind: NetworkPolicy$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-signal-sidecar-egress$/m.test(d),
-    );
-    expect(npDoc, 'signal sidecar-egress NetworkPolicy not found').toBeDefined();
-    expect(npDoc).toContain('port: 443');
-  });
+    it('renders a per-channel sidecar-egress NetworkPolicy allowing port 443', () => {
+      const npDoc = docs.find(
+        (d) =>
+          /^kind: NetworkPolicy$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-signal-sidecar-egress$/m.test(d),
+      );
+      expect(
+        npDoc,
+        'signal sidecar-egress NetworkPolicy not found',
+      ).toBeDefined();
+      expect(npDoc).toContain('port: 443');
+    });
 
-  it('renders fsGroup: 1000 in pod securityContext', () => {
-    const deployDoc = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /^\s+name: kubeclaw-channel-signal$/m.test(d),
-    );
-    expect(deployDoc).toBeDefined();
-    expect(deployDoc).toContain('fsGroup: 1000');
-  });
-});
+    it('renders fsGroup: 1000 in pod securityContext', () => {
+      const deployDoc = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /^\s+name: kubeclaw-channel-signal$/m.test(d),
+      );
+      expect(deployDoc).toBeDefined();
+      expect(deployDoc).toContain('fsGroup: 1000');
+    });
+  },
+);
 
 // ─── Task 9: database capability wiring ───────────────────────────────────────
 //
 // Verifies that the `capabilities.database` entry in values.yaml carries all
 // required fields for the database MCP capability (served by mcp-server.js).
 
-describe.skipIf(!hasHelm)('helm values — database capability declared correctly', () => {
-  it('renders a database capability: group-scoped, pinned, postgres sidecar, read-only by default', () => {
-    // Load values.yaml directly and assert on the structured values object.
-    // This avoids a full helm template render and keeps the test fast.
-    const yaml = require('js-yaml');
-    const fs = require('fs');
-    const valuesRaw = fs.readFileSync('./helm/kubeclaw/values.yaml', 'utf-8');
-    const values = yaml.load(valuesRaw) as Record<string, unknown>;
-    const db = (values.capabilities as Record<string, unknown>).database as Record<string, unknown>;
-    expect(db.kind).toBe('mcp');
-    expect(db.scope).toBe('group');
-    expect(db.pinned).toBe(true);
-    expect(db.image).toBe('kubeclaw-agent:latest');
-    expect(db.command).toEqual(['node', '/app/dist/mcp-server.js', '--server', 'database', '--port', '3000']);
-    expect(db.credentialsFrom).toBe('secret');
-    const sidecars = db.sidecars as Array<Record<string, unknown>>;
-    expect(sidecars?.[0]?.name).toBe('postgres');
-    const storage = db.storage as Record<string, unknown>;
-    expect(storage?.container).toBe('postgres');
-    expect(db.allowedTools).toEqual(['query']);
-    const env = db.env as Record<string, unknown>;
-    expect(env?.PG_RO_USER).toBe('kubeclaw_ro');
-  });
-});
+describe.skipIf(!hasHelm)(
+  'helm values — database capability declared correctly',
+  () => {
+    it('renders a database capability: group-scoped, pinned, postgres sidecar, read-only by default', () => {
+      // Load values.yaml directly and assert on the structured values object.
+      // This avoids a full helm template render and keeps the test fast.
+      const yaml = require('js-yaml');
+      const fs = require('fs');
+      const valuesRaw = fs.readFileSync('./helm/kubeclaw/values.yaml', 'utf-8');
+      const values = yaml.load(valuesRaw) as Record<string, unknown>;
+      const db = (values.capabilities as Record<string, unknown>)
+        .database as Record<string, unknown>;
+      expect(db.kind).toBe('mcp');
+      expect(db.scope).toBe('group');
+      expect(db.pinned).toBe(true);
+      expect(db.image).toBe('kubeclaw-agent:latest');
+      expect(db.command).toEqual([
+        'node',
+        '/app/dist/mcp-server.js',
+        '--server',
+        'database',
+        '--port',
+        '3000',
+      ]);
+      expect(db.credentialsFrom).toBe('secret');
+      const sidecars = db.sidecars as Array<Record<string, unknown>>;
+      expect(sidecars?.[0]?.name).toBe('postgres');
+      const storage = db.storage as Record<string, unknown>;
+      expect(storage?.container).toBe('postgres');
+      expect(db.allowedTools).toEqual(['query']);
+      const env = db.env as Record<string, unknown>;
+      expect(env?.PG_RO_USER).toBe('kubeclaw_ro');
+    });
+  },
+);
 
 // ─── Task 5 (MCP-into-runner): capability images use agent image ──────────────
 //
@@ -1526,19 +1618,30 @@ describe.skipIf(!hasHelm)('helm values — database capability declared correctl
 // kubeclaw-agent image (which now contains mcp-server.js) rather than
 // the old standalone per-server images that have been deleted.
 
-describe.skipIf(!hasHelm)('helm values — filesystem capability uses agent image', () => {
-  it('filesystem capability image is kubeclaw-agent:latest with mcp-server.js command', () => {
-    const yaml = require('js-yaml');
-    const fs = require('fs');
-    const valuesRaw = fs.readFileSync('./helm/kubeclaw/values.yaml', 'utf-8');
-    const values = yaml.load(valuesRaw) as Record<string, unknown>;
-    const fsc = (values.capabilities as Record<string, unknown>).filesystem as Record<string, unknown>;
-    expect(fsc.image).toBe('kubeclaw-agent:latest');
-    expect(fsc.command).toEqual([
-      'node', '/app/dist/mcp-server.js', '--server', 'filesystem', '--root', '/data', '--port', '3000',
-    ]);
-  });
-});
+describe.skipIf(!hasHelm)(
+  'helm values — filesystem capability uses agent image',
+  () => {
+    it('filesystem capability image is kubeclaw-agent:latest with mcp-server.js command', () => {
+      const yaml = require('js-yaml');
+      const fs = require('fs');
+      const valuesRaw = fs.readFileSync('./helm/kubeclaw/values.yaml', 'utf-8');
+      const values = yaml.load(valuesRaw) as Record<string, unknown>;
+      const fsc = (values.capabilities as Record<string, unknown>)
+        .filesystem as Record<string, unknown>;
+      expect(fsc.image).toBe('kubeclaw-agent:latest');
+      expect(fsc.command).toEqual([
+        'node',
+        '/app/dist/mcp-server.js',
+        '--server',
+        'filesystem',
+        '--root',
+        '/data',
+        '--port',
+        '3000',
+      ]);
+    });
+  },
+);
 
 // Note: describe.skipIf is NOT used here — this test reads values.yaml directly
 // and never calls helm, so it runs regardless of helm availability.
@@ -1577,98 +1680,266 @@ describe('helm values — no legacy MCP images in capabilities block', () => {
 // corresponding Helm values are set (fix for detectEgressSubstrate always
 // returning 'none' because the vars were never mounted).
 
-describe.skipIf(!hasHelm)('helm template — substrate env vars on orchestrator (C1 fix)', () => {
-  it('orchestrator container env contains CILIUM_NETWORK_POLICY_ENABLED=true when ciliumNetworkPolicy.enabled=true', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        '--set',
-        'ciliumNetworkPolicy.enabled=true',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
+describe.skipIf(!hasHelm)(
+  'helm template — substrate env vars on orchestrator (C1 fix)',
+  () => {
+    it('orchestrator container env contains CILIUM_NETWORK_POLICY_ENABLED=true when ciliumNetworkPolicy.enabled=true', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'ciliumNetworkPolicy.enabled=true',
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
 
-    // Parse out the orchestrator Deployment document
-    const docs = result.stdout.split(/\n---\n/);
-    const orchDeploy = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /name: kubeclaw-orchestrator/m.test(d),
-    );
-    expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
-    expect(orchDeploy).toContain('CILIUM_NETWORK_POLICY_ENABLED');
-    expect(orchDeploy).toContain('"true"');
-  });
+      // Parse out the orchestrator Deployment document
+      const docs = result.stdout.split(/\n---\n/);
+      const orchDeploy = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /name: kubeclaw-orchestrator/m.test(d),
+      );
+      expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
+      expect(orchDeploy).toContain('CILIUM_NETWORK_POLICY_ENABLED');
+      expect(orchDeploy).toContain('"true"');
+    });
 
-  it('orchestrator container env contains CREDENTIAL_INJECTION_MODE=istio when credentialInjection.mode=istio', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        '--set',
-        'credentialInjection.mode=istio',
-        '--set',
-        'namespace=kubeclaw',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
+    it('orchestrator container env contains CREDENTIAL_INJECTION_MODE=istio when credentialInjection.mode=istio', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'credentialInjection.mode=istio',
+          '--set',
+          'namespace=kubeclaw',
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
 
-    const docs = result.stdout.split(/\n---\n/);
-    const orchDeploy = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /name: kubeclaw-orchestrator/m.test(d),
-    );
-    expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
-    expect(orchDeploy).toContain('CREDENTIAL_INJECTION_MODE');
-    expect(orchDeploy).toContain('istio');
-  });
+      const docs = result.stdout.split(/\n---\n/);
+      const orchDeploy = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /name: kubeclaw-orchestrator/m.test(d),
+      );
+      expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
+      expect(orchDeploy).toContain('CREDENTIAL_INJECTION_MODE');
+      expect(orchDeploy).toContain('istio');
+    });
 
-  it('orchestrator env contains both CILIUM_NETWORK_POLICY_ENABLED and CREDENTIAL_INJECTION_MODE', () => {
-    const result = spawnSync(
-      'helm',
-      [
-        'template',
-        'smoke',
-        CHART_DIR,
-        '--set',
-        'ciliumNetworkPolicy.enabled=true',
-        '--set',
-        'credentialInjection.mode=istio',
-        '--set',
-        'namespace=kubeclaw',
-        '--set',
-        'secrets.anthropicApiKey=test',
-        '--set',
-        'redis.password=test',
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(result.status, result.stderr).toBe(0);
+    it('orchestrator env contains both CILIUM_NETWORK_POLICY_ENABLED and CREDENTIAL_INJECTION_MODE', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'ciliumNetworkPolicy.enabled=true',
+          '--set',
+          'credentialInjection.mode=istio',
+          '--set',
+          'namespace=kubeclaw',
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
 
-    const docs = result.stdout.split(/\n---\n/);
-    const orchDeploy = docs.find(
-      (d) =>
-        /^kind: Deployment$/m.test(d) &&
-        /name: kubeclaw-orchestrator/m.test(d),
-    );
-    expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
-    expect(orchDeploy).toContain('CILIUM_NETWORK_POLICY_ENABLED');
-    expect(orchDeploy).toContain('CREDENTIAL_INJECTION_MODE');
-  });
-});
+      const docs = result.stdout.split(/\n---\n/);
+      const orchDeploy = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /name: kubeclaw-orchestrator/m.test(d),
+      );
+      expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
+      expect(orchDeploy).toContain('CILIUM_NETWORK_POLICY_ENABLED');
+      expect(orchDeploy).toContain('CREDENTIAL_INJECTION_MODE');
+    });
+  },
+);
+
+// ─── C2: CAPABILITIES_VALUES wired onto the orchestrator ─────────────────────
+//
+// Bug C (see capability-single-owner plan): values.yaml's `capabilities:`
+// map was never ingested by the orchestrator because CAPABILITIES_VALUES was
+// never set in the chart. src/index.ts:~1328 parses this env var as a JSON
+// ARRAY of specs (unlike the map source), and process.exit(1)s on invalid
+// JSON, so the empty/absent case must either be valid JSON or be omitted.
+
+describe.skipIf(!hasHelm)(
+  'helm template — CAPABILITIES_VALUES (C2 fix)',
+  () => {
+    it('orchestrator env contains CAPABILITIES_VALUES as a JSON array naming a declared capability', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+
+      const docs = result.stdout.split(/\n---\n/);
+      const orchDeploy = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /name: kubeclaw-orchestrator/m.test(d),
+      );
+      expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
+
+      const match = orchDeploy!.match(
+        /- name: CAPABILITIES_VALUES\s*\n\s*value: "((?:[^"\\]|\\.)*)"/,
+      );
+      expect(
+        match,
+        'CAPABILITIES_VALUES not found on orchestrator env',
+      ).toBeTruthy();
+
+      // The env value is YAML-double-quoted; parse the doc to unescape it,
+      // then JSON.parse the result the way src/index.ts does.
+      const yaml = require('js-yaml');
+      const rendered = yaml.load(`v: "${match![1]}"`) as { v: string };
+      const specs = JSON.parse(rendered.v) as Array<Record<string, unknown>>;
+      expect(Array.isArray(specs)).toBe(true);
+      // values.yaml declares `filesystem` and `database` by default.
+      expect(specs.some((s) => s.name === 'filesystem')).toBe(true);
+      expect(specs.some((s) => s.name === 'database')).toBe(true);
+    });
+
+    it('omits CAPABILITIES_VALUES entirely when .Values.capabilities is empty (JSON.parse-safe, matches PER_GROUP_CAPABILITIES_VALUES)', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+          '--set',
+          'capabilities=null',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+
+      const docs = result.stdout.split(/\n---\n/);
+      const orchDeploy = docs.find(
+        (d) =>
+          /^kind: Deployment$/m.test(d) &&
+          /name: kubeclaw-orchestrator/m.test(d),
+      );
+      expect(orchDeploy, 'orchestrator Deployment not found').toBeDefined();
+
+      const match = orchDeploy!.match(
+        /- name: CAPABILITIES_VALUES\s*\n\s*value: "((?:[^"\\]|\\.)*)"/,
+      );
+      if (match) {
+        // If it does render for some reason, it must still be valid JSON —
+        // src/index.ts process.exit(1)s otherwise.
+        const yaml = require('js-yaml');
+        const rendered = yaml.load(`v: "${match[1]}"`) as { v: string };
+        expect(() => JSON.parse(rendered.v)).not.toThrow();
+      } else {
+        // Preferred outcome: omitted entirely, same as PER_GROUP_CAPABILITIES_VALUES.
+        expect(match).toBeNull();
+      }
+    });
+  },
+);
+
+// ─── C3: static capability-pods.yaml deleted, single owner is the orchestrator ──
+//
+// The static template rendered kubeclaw-capability-<name> Deployment+Service
+// pairs that the orchestrator never knew about (Bug C). C3 deletes that
+// template outright — the orchestrator's runtime reconciler
+// (src/capabilities/builders/) is now the only thing that ever creates
+// capability Deployments/Services, under the kubeclaw-cap-<name> name
+// (deploymentName() in common.ts). Helm now only needs to pre-create the
+// ServiceAccount and ServiceMonitor those runtime-rendered pods reference.
+
+describe.skipIf(!hasHelm)(
+  'helm template — capability-pods.yaml deleted (C3 fix)',
+  () => {
+    it('a declared cluster-scoped capability renders NO kubeclaw-capability- resources, and a kubeclaw-cap- ServiceAccount instead', () => {
+      const result = spawnSync(
+        'helm',
+        [
+          'template',
+          'smoke',
+          CHART_DIR,
+          '--set',
+          'secrets.anthropicApiKey=test',
+          '--set',
+          'redis.password=test',
+          '--set',
+          'metrics.serviceMonitor.enabled=true',
+          '--set',
+          'capabilities.smoketest.kind=http',
+          '--set',
+          'capabilities.smoketest.image=busybox:latest',
+          '--set',
+          'capabilities.smoketest.port=8080',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+
+      // No trace of the deleted per-capability naming scheme anywhere in the
+      // rendered manifest (the one fixed, unrelated NetworkPolicy name
+      // `kubeclaw-capability-policy` predates and is independent of it).
+      expect(result.stdout).not.toContain('kubeclaw-capability-smoketest');
+      expect(result.stdout).toContain('kubeclaw-cap-smoketest');
+
+      const docs = result.stdout.split(/\n---\n/);
+      const sa = docs.find(
+        (d) =>
+          /^kind: ServiceAccount$/m.test(d) &&
+          /name: kubeclaw-cap-smoketest$/m.test(d),
+      );
+      expect(
+        sa,
+        'kubeclaw-cap-smoketest ServiceAccount not found',
+      ).toBeDefined();
+
+      const sm = docs.find(
+        (d) =>
+          /^kind: ServiceMonitor$/m.test(d) &&
+          /name: kubeclaw-cap-smoketest-metrics$/m.test(d),
+      );
+      expect(
+        sm,
+        'kubeclaw-cap-smoketest ServiceMonitor not found',
+      ).toBeDefined();
+      expect(sm).toContain('app: kubeclaw-cap-smoketest');
+    });
+  },
+);

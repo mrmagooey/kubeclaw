@@ -206,7 +206,9 @@ async function ensureIstio(): Promise<void> {
     { allowFail: true },
   );
   if (crdCheck.ok) {
-    console.log('✅ Istio already installed (virtualservices CRD present) — skipping');
+    console.log(
+      '✅ Istio already installed (virtualservices CRD present) — skipping',
+    );
     return;
   }
 
@@ -240,9 +242,12 @@ async function ensureIstio(): Promise<void> {
     istioctlBin,
     [
       'install',
-      '--set', 'profile=minimal',
-      '--set', 'values.global.proxy.resources.requests.cpu=10m',
-      '--set', 'values.global.proxy.resources.requests.memory=40Mi',
+      '--set',
+      'profile=minimal',
+      '--set',
+      'values.global.proxy.resources.requests.cpu=10m',
+      '--set',
+      'values.global.proxy.resources.requests.memory=40Mi',
       '-y',
     ],
     { timeout: 300_000 },
@@ -253,8 +258,11 @@ async function ensureIstio(): Promise<void> {
     'kubectl',
     [
       'wait',
-      '--for=condition=Ready', 'pods', '--all',
-      '-n', 'istio-system',
+      '--for=condition=Ready',
+      'pods',
+      '--all',
+      '-n',
+      'istio-system',
       '--timeout=300s',
     ],
     { timeout: 360_000 },
@@ -478,7 +486,9 @@ function clearStuckPvcs(): void {
   const stuck = stuckTerminatingPvcNames(result.stdout);
   if (stuck.length === 0) return;
 
-  console.log(`🧹 Clearing ${stuck.length} stuck Terminating PVC(s): ${stuck.join(', ')}`);
+  console.log(
+    `🧹 Clearing ${stuck.length} stuck Terminating PVC(s): ${stuck.join(', ')}`,
+  );
 
   for (const name of stuck) {
     // Strip the kubernetes.io/pvc-protection finalizer so the API server can
@@ -503,14 +513,7 @@ function clearStuckPvcs(): void {
   for (const name of stuck) {
     run(
       'kubectl',
-      [
-        'wait',
-        '--for=delete',
-        `pvc/${name}`,
-        '-n',
-        NAMESPACE,
-        '--timeout=30s',
-      ],
+      ['wait', '--for=delete', `pvc/${name}`, '-n', NAMESPACE, '--timeout=30s'],
       { allowFail: true, timeout: 35_000 },
     );
     console.log(`🧹   PVC ${name} deleted`);
@@ -574,9 +577,17 @@ async function helmInstall(): Promise<void> {
     // file (via Redis IPC), not at helm time — this avoids a startup-time race
     // where the orchestrator publishes capabilities_update before the channel
     // pod has subscribed to its control channel.
-    // Use the chart's `capabilities:` helm-time templates to deploy our
-    // test embedding server as a Deployment+Service at
-    // kubeclaw-capability-test-embed:8080 — channel pods reach it by name.
+    // Declare `capabilities:` values so the orchestrator's CAPABILITIES_VALUES
+    // startup ingestion (src/index.ts) deploys these as real cluster-scoped
+    // capabilities via the reconciler — the static capability-pods.yaml
+    // template that used to render them directly is gone (single-owner
+    // migration). `kind=http` is required: a spec with no recognized `kind`
+    // fails buildYaml() and the fixture never gets deployed at all. Names are
+    // `kubeclaw-cap-<name>` (deploymentName(), not the old kubeclaw-capability-
+    // prefix). Deploy our test embedding server at kubeclaw-cap-test-embed:8080
+    // — channel pods reach it by name.
+    '--set',
+    'capabilities.test-embed.kind=http',
     '--set',
     'capabilities.test-embed.image=kubeclaw-test-embedding:latest',
     '--set',
@@ -584,13 +595,16 @@ async function helmInstall(): Promise<void> {
     // Point the embedding client (in channel pod) at the test embedding
     // server. Also override embedding dim to match the fixture (1536).
     '--set-string',
-    `secrets.embeddingBaseUrl=http://kubeclaw-capability-test-embed:8080/v1`,
+    `secrets.embeddingBaseUrl=http://kubeclaw-cap-test-embed:8080/v1`,
     '--set',
     'secrets.embeddingDim=1536',
-    // Deploy the test IRC daemon as a capability pod. The capability template
-    // renders a Deployment+Service named kubeclaw-capability-test-ircd.
-    // Port 6667 is the IRC port; the readiness probe targets it via tcpSocket.
-    // The HTTP side-channel (8080) is only reached via kubectl exec from tests.
+    // Deploy the test IRC daemon as a capability pod, named
+    // kubeclaw-cap-test-ircd by the orchestrator reconciler. Port 6667 is
+    // the IRC port; with no probe/healthPath set, the reconciler defaults a
+    // bare `kind=http` spec to a tcpSocket readiness/liveness probe. The
+    // HTTP side-channel (8080) is only reached via kubectl exec from tests.
+    '--set',
+    'capabilities.test-ircd.kind=http',
     '--set',
     'capabilities.test-ircd.image=kubeclaw-test-ircd:latest',
     '--set',
@@ -599,6 +613,8 @@ async function helmInstall(): Promise<void> {
     // OpenID Connect Authorization Code flow for the oauth-webchat channel.
     // Port 8080 is already allowed by extraEgressPorts — no additional
     // network-policy change needed. The test user is alice@test.local.
+    '--set',
+    'capabilities.test-oauth.kind=http',
     '--set',
     'capabilities.test-oauth.image=kubeclaw-test-oauth:latest',
     '--set',
@@ -673,7 +689,10 @@ async function postChatAndCollectReply(
   for (let attempt = 0; attempt < 10; attempt++) {
     chatRes = await fetch(`${adminUrl}/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: authHeader,
+      },
       body: JSON.stringify({ text }),
       signal: AbortSignal.timeout(10_000),
     });
@@ -742,9 +761,13 @@ async function bootstrapHttpChannel(): Promise<void> {
   const adminUrl = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
   const authHeader =
     'Basic ' +
-    Buffer.from(`${KUBECLAW_LIVE_ADMIN_USERNAME}:${KUBECLAW_LIVE_ADMIN_PASS}`).toString('base64');
+    Buffer.from(
+      `${KUBECLAW_LIVE_ADMIN_USERNAME}:${KUBECLAW_LIVE_ADMIN_PASS}`,
+    ).toString('base64');
 
-  console.log(`🤖 Bootstrapping http channel (instance=${HTTP_BOOTSTRAP_INSTANCE})...`);
+  console.log(
+    `🤖 Bootstrapping http channel (instance=${HTTP_BOOTSTRAP_INSTANCE})...`,
+  );
 
   // Pre-clean any stale bootstrap leftovers from a reused (KUBECLAW_LIVE_KEEP=1)
   // namespace — a surviving bootstrap Job or steady-state resources would make
@@ -758,9 +781,13 @@ async function bootstrapHttpChannel(): Promise<void> {
     ['networkpolicy', `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}-ingress`],
     ['secret', `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}-credentials`],
   ] as const) {
-    run('kubectl', ['delete', kind, name, '-n', NAMESPACE, '--ignore-not-found'], {
-      allowFail: true,
-    });
+    run(
+      'kubectl',
+      ['delete', kind, name, '-n', NAMESPACE, '--ignore-not-found'],
+      {
+        allowFail: true,
+      },
+    );
   }
 
   const prompt =
@@ -769,7 +796,12 @@ async function bootstrapHttpChannel(): Promise<void> {
 
   // Trigger bootstrap + wait for Job to appear (race: reply vs Job appearing).
   const RACE_TIMEOUT_MS = 90_000;
-  const chatReplyPromise = postChatAndCollectReply(adminUrl, authHeader, prompt, RACE_TIMEOUT_MS);
+  const chatReplyPromise = postChatAndCollectReply(
+    adminUrl,
+    authHeader,
+    prompt,
+    RACE_TIMEOUT_MS,
+  );
 
   // Poll for the bootstrap Job to appear.
   const jobAppearedPromise = (async () => {
@@ -777,13 +809,23 @@ async function bootstrapHttpChannel(): Promise<void> {
     while (Date.now() < deadline) {
       const r = run(
         'kubectl',
-        ['get', 'job', `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`, '-n', NAMESPACE, '-o', 'yaml'],
+        [
+          'get',
+          'job',
+          `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
+          '-n',
+          NAMESPACE,
+          '-o',
+          'yaml',
+        ],
         { allowFail: true },
       );
       if (r.ok && r.stdout) return r.stdout;
       await sleep(2000);
     }
-    throw new Error(`bootstrap Job kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE} did not appear within ${RACE_TIMEOUT_MS}ms`);
+    throw new Error(
+      `bootstrap Job kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE} did not appear within ${RACE_TIMEOUT_MS}ms`,
+    );
   })();
 
   // Wait for the Job (chat reply may or may not arrive first).
@@ -800,7 +842,13 @@ async function bootstrapHttpChannel(): Promise<void> {
   while (Date.now() < askDeadline) {
     const logs = run(
       'kubectl',
-      ['logs', '-n', NAMESPACE, `job/kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`, '--tail=300'],
+      [
+        'logs',
+        '-n',
+        NAMESPACE,
+        `job/kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
+        '--tail=300',
+      ],
       { allowFail: true },
     );
     if (logs.ok && /HTTP channel settings/i.test(logs.stdout)) {
@@ -810,12 +858,16 @@ async function bootstrapHttpChannel(): Promise<void> {
     await sleep(3000);
   }
   if (!askAppeared) {
-    throw new Error('bootstrap-http skill did not ask for HTTP channel settings within 120s');
+    throw new Error(
+      'bootstrap-http skill did not ask for HTTP channel settings within 120s',
+    );
   }
 
   // Answer the single combined question: users + port.
   const answer = `users=${HTTP_BOOTSTRAP_USERS} port=4080`;
-  await postChatAndCollectReply(adminUrl, authHeader, answer, 60_000).catch(() => undefined);
+  await postChatAndCollectReply(adminUrl, authHeader, answer, 60_000).catch(
+    () => undefined,
+  );
 
   // Wait for the bootstrap Job to Complete.
   let complete = false;
@@ -824,9 +876,13 @@ async function bootstrapHttpChannel(): Promise<void> {
     const r = run(
       'kubectl',
       [
-        'get', 'job', `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
-        '-n', NAMESPACE,
-        '-o', 'jsonpath={.status.conditions[?(@.type=="Complete")].status}',
+        'get',
+        'job',
+        `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
+        '-n',
+        NAMESPACE,
+        '-o',
+        'jsonpath={.status.conditions[?(@.type=="Complete")].status}',
       ],
       { allowFail: true },
     );
@@ -837,12 +893,16 @@ async function bootstrapHttpChannel(): Promise<void> {
     await sleep(3000);
   }
   if (!complete) {
-    throw new Error(`bootstrap Job kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE} did not Complete within 360s`);
+    throw new Error(
+      `bootstrap Job kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE} did not Complete within 360s`,
+    );
   }
 
   console.log('⏳ Waiting for bootstrapped http channel pod Ready...');
   await waitForPod(`app=kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`, 360_000);
-  console.log(`✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE})\n`);
+  console.log(
+    `✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE})\n`,
+  );
 }
 
 async function startPortForward(): Promise<void> {
@@ -947,7 +1007,7 @@ async function startRedisPortForward(): Promise<void> {
 
 async function startTestOauthPortForward(): Promise<void> {
   console.log(
-    `🔌 Port-forward svc/kubeclaw-capability-test-oauth → localhost:${KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT}`,
+    `🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:${KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT}`,
   );
   // Tests need to follow the /authorize redirect from the host machine, so we
   // port-forward the in-cluster OIDC provider. This is read-only; no Secret
@@ -957,7 +1017,7 @@ async function startTestOauthPortForward(): Promise<void> {
     [
       '-c',
       // The capability Service exposes port 8080 (same as the container port).
-      `while true; do >&2 echo "[port-forward restart $(date +%T)] test-oauth"; kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-capability-test-oauth ${KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT}:8080 || true; sleep 0.1; done`,
+      `while true; do >&2 echo "[port-forward restart $(date +%T)] test-oauth"; kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-cap-test-oauth ${KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT}:8080 || true; sleep 0.1; done`,
     ],
     { stdio: ['ignore', 'ignore', 'inherit'], detached: true },
   );
@@ -1221,7 +1281,9 @@ export default async function setup() {
   // container can't read /workspace/manifests/<type>.json → ENOENT →
   // BackoffLimitExceeded). Force a rollout restart so the orchestrator always
   // re-reconciles the current baseline (and runs the freshly-built image).
-  console.log('♻️  Restarting orchestrator to re-reconcile baseline manifests...');
+  console.log(
+    '♻️  Restarting orchestrator to re-reconcile baseline manifests...',
+  );
   run('kubectl', [
     'rollout',
     'restart',
@@ -1235,11 +1297,11 @@ export default async function setup() {
   console.log('⏳ Waiting for redis pod Ready...');
   await waitForPod('app=kubeclaw-redis', 180_000);
   console.log('⏳ Waiting for test embedding pod Ready...');
-  await waitForPod('app=kubeclaw-capability-test-embed', 240_000);
+  await waitForPod('app=kubeclaw-cap-test-embed', 240_000);
   console.log('⏳ Waiting for test ircd pod Ready...');
-  await waitForPod('app=kubeclaw-capability-test-ircd', 240_000);
+  await waitForPod('app=kubeclaw-cap-test-ircd', 240_000);
   console.log('⏳ Waiting for test oauth provider pod Ready...');
-  await waitForPod('app=kubeclaw-capability-test-oauth', 240_000);
+  await waitForPod('app=kubeclaw-cap-test-oauth', 240_000);
   // The test MCP capability is installed at runtime by the test itself,
   // so we don't wait for it here.
 

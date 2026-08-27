@@ -48,9 +48,15 @@ rules:
     resources: ["services"]
     verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
   # remove_channel: delete the per-channel ServiceAccount (Helm-created).
+  # create: the runtime reconciler creates the per-capability ServiceAccount
+  # itself (src/capabilities/builders/common.ts's renderDeploymentAndService()
+  # emits it; src/k8s/job-runner.ts's applyYamlToK8s() applies it). Without
+  # `create` here, that call 403s, is silently swallowed (create-then-ignore
+  # pattern, matching the PVC case), and the capability's Deployment can never
+  # schedule a pod under credentialInjection.mode != "off" — confirmed live.
   - apiGroups: [""]
     resources: ["serviceaccounts"]
-    verbs: ["get", "list", "delete"]
+    verbs: ["create", "get", "list", "delete"]
   # Admin shell: create per-channel PVCs; RAG capability removal deletes them
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
@@ -207,6 +213,46 @@ spec:
             - name: PER_GROUP_CAPABILITIES_VALUES
               value: {{ .Values.perGroupCapabilities | toJson | quote }}
             {{- end }}
+            {{- /*
+            CAPABILITIES_VALUES: src/index.ts ingests a JSON ARRAY of specs
+            (unlike PER_GROUP_CAPABILITIES_VALUES, whose source value is
+            already a list). .Values.capabilities is a MAP keyed by name, so
+            it's converted to a list here, injecting each key as the spec's
+            `name` field (installCapability requires `name`). Cluster- and
+            group-scoped entries are both included — installCapability() and
+            reconcileAllOnStartup() (src/capabilities/registry.ts /
+            reconciler.ts) gate scope: group specs out of cluster Deployment/
+            Service rendering; they are still persisted and discoverable,
+            just deployed on demand by src/per-group-capabilities/ instead of
+            as a single cluster-wide Deployment. An empty/absent map produces
+            an empty list, which is
+            falsy in Helm's template language, so the env var is omitted
+            entirely rather than rendering something for JSON.parse to choke
+            on (mirrors how PER_GROUP_CAPABILITIES_VALUES omits itself).
+            */}}
+            {{- $capsList := list }}
+            {{- range $name, $cfg := .Values.capabilities }}
+            {{- $capsList = append $capsList (merge (dict "name" $name) $cfg) }}
+            {{- end }}
+            {{- if $capsList }}
+            - name: CAPABILITIES_VALUES
+              value: {{ $capsList | toJson | quote }}
+            {{- end }}
+            # Capability pods without an explicit `resources:` override fall
+            # back to this default (src/capabilities/builders/common.ts).
+            # Without this env var the builder's hardcoded fallback is the
+            # only thing operators can't change via values.yaml.
+            - name: CAPABILITY_POD_RESOURCES_VALUES
+              value: {{ .Values.capabilityPod.resources | toJson | quote }}
+            # Credential sidecar knobs. _helpers.tpl's kubeclaw.credentialSidecarContainer
+            # (channel/tool-job pods) reads these straight from Values; the
+            # capability builder and job-runner.ts read them from these env
+            # vars instead (process-based rendering, not a Helm template) —
+            # keep both sources in sync with credentialInjection.sidecar.*.
+            - name: CREDENTIAL_SIDECAR_IMAGE
+              value: {{ .Values.credentialInjection.sidecar.image | quote }}
+            - name: CREDENTIAL_SIDECAR_PORT
+              value: {{ .Values.credentialInjection.sidecar.listenPort | quote }}
             - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:

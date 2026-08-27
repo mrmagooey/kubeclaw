@@ -17,6 +17,7 @@ import { HOOK_POINTS } from './types.js';
 import { normalizeRagSpec } from './rag-config.js';
 import { normalizeTranscriptionSpec } from './transcription-config.js';
 import { deploymentName } from './builders/common.js';
+import { getScope } from '../per-group-capabilities/types.js';
 const KNOWN_CHANNELS = [
   'http',
   'telegram',
@@ -266,7 +267,14 @@ export async function installCapability(spec: CapabilitySpec): Promise<void> {
   assertNoConflictingRag(spec);
   assertNoConflictingTranscription(spec);
   setCapability(spec);
-  await applySpec(spec);
+  // Group-scoped capabilities are one-instance-per-group, deployed on demand
+  // by src/per-group-capabilities/ — never as a single cluster Deployment.
+  // Registering them here (setCapability + notify) is still required so the
+  // per-group reconciler can discover and scale them; applying K8s resources
+  // for them is not.
+  if (getScope(spec) === 'cluster') {
+    await applySpec(spec);
+  }
   logger.info(
     { name: spec.name, kind: spec.kind, image: spec.image },
     'Capability installed',
@@ -280,7 +288,11 @@ export async function removeCapability(name: string): Promise<void> {
     logger.warn({ name }, 'removeCapability: no such capability');
     return;
   }
-  await deleteSpec(spec);
+  // Mirror of installCapability's gate: group-scoped specs never had cluster
+  // K8s resources created for them, so there is nothing here to delete.
+  if (getScope(spec) === 'cluster') {
+    await deleteSpec(spec);
+  }
   dbDelete(name);
   logger.info({ name }, 'Capability removed');
   await notifyAllChannels(spec.channels ?? []);

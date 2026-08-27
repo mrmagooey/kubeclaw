@@ -73,7 +73,12 @@ describe('buildMcpYaml', () => {
         env: { LOG_LEVEL: 'debug', FOO: 'bar' },
       });
       const container = getDeploymentContainer(yamlStr);
+      // KUBECLAW_CAPABILITY always precedes operator-supplied env — parity
+      // with capability-pods.yaml. See common.test.ts for isolated coverage
+      // of that fixed entry (no Redis credentials are injected: no
+      // capability-kind image reads them).
       expect(container.env).toEqual([
+        { name: 'KUBECLAW_CAPABILITY', value: 'weather' },
         { name: 'LOG_LEVEL', value: 'debug' },
         { name: 'FOO', value: 'bar' },
       ]);
