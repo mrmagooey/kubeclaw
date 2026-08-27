@@ -3,8 +3,8 @@
  *
  * The globalSetup at e2e/minikube-live-setup.ts helm-installs kubeclaw into
  * namespace `kubeclaw-live` with:
- *   - capabilities.test-embed.{image,port} (deploys kubeclaw-capability-test-embed)
- *   - secrets.embeddingBaseUrl=http://kubeclaw-capability-test-embed:8080/v1
+ *   - capabilities.test-embed.{image,port} (deploys kubeclaw-cap-test-embed)
+ *   - secrets.embeddingBaseUrl=http://kubeclaw-cap-test-embed:8080/v1
  *   - secrets.embeddingDim=1536
  *
  * RAG capability is installed at runtime via Redis IPC (no `rag.enabled` helm
@@ -164,8 +164,13 @@ async function waitForDeploymentGone(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const r = kubectl([
-      'get', 'deployment', name, '-n', namespace,
-      '-o', 'jsonpath={.metadata.name}',
+      'get',
+      'deployment',
+      name,
+      '-n',
+      namespace,
+      '-o',
+      'jsonpath={.metadata.name}',
     ]);
     if (!r.ok) return true; // 404 — gone
     await new Promise((res) => setTimeout(res, 3000));
@@ -189,10 +194,14 @@ async function cleanupCapability(
     await redisClient.xadd(
       'kubeclaw:task-requests',
       '*',
-      'type', 'remove_capability',
-      'groupFolder', 'http',
-      'isMain', 'true',
-      'name', name,
+      'type',
+      'remove_capability',
+      'groupFolder',
+      'http',
+      'isMain',
+      'true',
+      'name',
+      name,
     );
   } catch {
     /* best-effort */
@@ -231,8 +240,13 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
 
     // 2. Read the Redis admin password then connect as the 'orchestrator' ACL user.
     const pwd = kubectl([
-      'get', 'secret', '-n', NAMESPACE, 'kubeclaw-redis',
-      '-o', 'jsonpath={.data.admin-password}',
+      'get',
+      'secret',
+      '-n',
+      NAMESPACE,
+      'kubeclaw-redis',
+      '-o',
+      'jsonpath={.data.admin-password}',
     ]);
     if (!pwd.ok || !pwd.stdout) {
       throw new Error(`failed to read redis admin-password: ${pwd.stderr}`);
@@ -266,10 +280,14 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
         await redis.xadd(
           'kubeclaw:task-requests',
           '*',
-          'type', 'install_capability',
-          'groupFolder', 'http',
-          'isMain', 'true',
-          'spec', JSON.stringify({
+          'type',
+          'install_capability',
+          'groupFolder',
+          'http',
+          'isMain',
+          'true',
+          'spec',
+          JSON.stringify({
             kind: 'rag',
             name: RAG_CAPABILITY_NAME,
             backend: 'qdrant',
@@ -283,7 +301,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
               embedding: {
                 provider: 'openai',
                 apiKeyEnv: 'OPENAI_API_KEY',
-                baseUrl: 'http://kubeclaw-capability-test-embed:8080/v1',
+                baseUrl: 'http://kubeclaw-cap-test-embed:8080/v1',
                 dim: 1536,
               },
             },
@@ -308,10 +326,23 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
     let capReady = false;
     while (Date.now() < capReadyDeadline) {
       const r = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', RAG_CAP_LABEL,
-        '-o', 'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
+        'get',
+        'pods',
+        '-n',
+        NAMESPACE,
+        '-l',
+        RAG_CAP_LABEL,
+        '-o',
+        'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
       ]);
-      if (r.ok && r.stdout.trim() && r.stdout.trim().split(/\s+/).every((s) => s === 'True')) {
+      if (
+        r.ok &&
+        r.stdout.trim() &&
+        r.stdout
+          .trim()
+          .split(/\s+/)
+          .every((s) => s === 'True')
+      ) {
         capReady = true;
         break;
       }
@@ -320,8 +351,8 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
     expect(
       capReady,
       `Capability Qdrant pod (${RAG_CAP_LABEL}) was not Ready within 240 s. ` +
-      'Check pod events and logs: podSecurity.fsGroup/runAsUser must be set so ' +
-      'Qdrant can write to its PVC. Failing here to avoid confusing Qdrant-unreachable errors later.',
+        'Check pod events and logs: podSecurity.fsGroup/runAsUser must be set so ' +
+        'Qdrant can write to its PVC. Failing here to avoid confusing Qdrant-unreachable errors later.',
     ).toBe(true);
 
     // 5. Wait for the channel pod to sync the new RAG capability.
@@ -330,8 +361,11 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
     let synced = false;
     while (Date.now() < syncDeadline) {
       const logs = kubectl([
-        'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
+        'logs',
+        '-n',
+        NAMESPACE,
+        'deployment/kubeclaw-channel-http',
+        '--tail=5000',
       ]);
       if (
         logs.ok &&
@@ -346,7 +380,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
     if (!synced) {
       console.warn(
         '⚠️  Did not observe channel pod sync of test-rag within 60 s; ' +
-        'subsequent tests may race.',
+          'subsequent tests may race.',
       );
     }
   }, 360_000);
@@ -367,121 +401,155 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
   });
 
   // ── 1. RAG capability install: cap pod Ready + Deployment + Service exist ─────
-  it(
-    'runtime RAG capability install: cap pod Ready and Deployment + Service exist',
-    () => {
-      expect(provisioned, 'globalSetup port-forward not live').toBe(true);
+  it('runtime RAG capability install: cap pod Ready and Deployment + Service exist', () => {
+    expect(provisioned, 'globalSetup port-forward not live').toBe(true);
 
-      const dep = kubectl([
-        'get', 'deployment', RAG_CAP_SERVICE, '-n', NAMESPACE,
-        '-o', 'jsonpath={.metadata.name}',
-      ]);
-      expect(dep.ok, `expected Deployment ${RAG_CAP_SERVICE} to exist: ${dep.stderr}`).toBe(true);
-      expect(dep.stdout.trim()).toBe(RAG_CAP_SERVICE);
+    const dep = kubectl([
+      'get',
+      'deployment',
+      RAG_CAP_SERVICE,
+      '-n',
+      NAMESPACE,
+      '-o',
+      'jsonpath={.metadata.name}',
+    ]);
+    expect(
+      dep.ok,
+      `expected Deployment ${RAG_CAP_SERVICE} to exist: ${dep.stderr}`,
+    ).toBe(true);
+    expect(dep.stdout.trim()).toBe(RAG_CAP_SERVICE);
 
-      const svc = kubectl([
-        'get', 'service', RAG_CAP_SERVICE, '-n', NAMESPACE,
-        '-o', 'jsonpath={.metadata.name}',
-      ]);
-      expect(svc.ok, `expected Service ${RAG_CAP_SERVICE} to exist: ${svc.stderr}`).toBe(true);
-      expect(svc.stdout.trim()).toBe(RAG_CAP_SERVICE);
+    const svc = kubectl([
+      'get',
+      'service',
+      RAG_CAP_SERVICE,
+      '-n',
+      NAMESPACE,
+      '-o',
+      'jsonpath={.metadata.name}',
+    ]);
+    expect(
+      svc.ok,
+      `expected Service ${RAG_CAP_SERVICE} to exist: ${svc.stderr}`,
+    ).toBe(true);
+    expect(svc.stdout.trim()).toBe(RAG_CAP_SERVICE);
 
-      // The pod must be Ready: podSecurity.fsGroup/runAsUser=1000 gives Qdrant
-      // write access to its PVC so it starts cleanly (no CrashLoopBackOff).
-      const podReady = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', RAG_CAP_LABEL,
-        '-o', 'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
-      ]);
-      const allReady = podReady.ok &&
-        podReady.stdout.trim().length > 0 &&
-        podReady.stdout.trim().split(/\s+/).every((s) => s === 'True');
-      expect(allReady, `capability Qdrant pod not Ready: ${podReady.stdout}`).toBe(true);
-    },
-    180_000,
-  );
+    // The pod must be Ready: podSecurity.fsGroup/runAsUser=1000 gives Qdrant
+    // write access to its PVC so it starts cleanly (no CrashLoopBackOff).
+    const podReady = kubectl([
+      'get',
+      'pods',
+      '-n',
+      NAMESPACE,
+      '-l',
+      RAG_CAP_LABEL,
+      '-o',
+      'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
+    ]);
+    const allReady =
+      podReady.ok &&
+      podReady.stdout.trim().length > 0 &&
+      podReady.stdout
+        .trim()
+        .split(/\s+/)
+        .every((s) => s === 'True');
+    expect(
+      allReady,
+      `capability Qdrant pod not Ready: ${podReady.stdout}`,
+    ).toBe(true);
+  }, 180_000);
 
   // ── 2. POST a message and verify a Qdrant collection grows ───────────────────
-  it(
-    'POST message causes Qdrant collection to be created and contain indexed points',
-    async () => {
-      expect(provisioned, 'globalSetup port-forward not live').toBe(true);
+  it('POST message causes Qdrant collection to be created and contain indexed points', async () => {
+    expect(provisioned, 'globalSetup port-forward not live').toBe(true);
 
-      // Open SSE before posting so we don't miss fast replies.
-      const sse = await openSseStream(KUBECLAW_LIVE_USER, KUBECLAW_LIVE_PASS);
+    // Open SSE before posting so we don't miss fast replies.
+    const sse = await openSseStream(KUBECLAW_LIVE_USER, KUBECLAW_LIVE_PASS);
+    try {
+      // The Gemma "thinking" path returns the actual answer in a
+      // reasoning_content field while leaving `content` empty for some
+      // prompts. DirectLLMRunner only reads content (direct-llm-runner.ts:868)
+      // and skips indexing when content is empty. A directive prompt with
+      // a known short answer reliably produces content — and the marker
+      // phrase is included so the indexed chunk contains it.
+      const res = await postMessage(
+        'Reply with exactly the word noted to acknowledge: purple-orchid-7392',
+      );
+      expect(res.status, 'POST /message returned unexpected status').toBe(200);
+
+      // Wait briefly for SSE — informational only. Under sustained
+      // Gemma load the assistant turn can take 2+ minutes; we don't
+      // want to block the test budget on it. The real signal is the
+      // Qdrant collection growing, polled below with a generous window.
       try {
-        // The Gemma "thinking" path returns the actual answer in a
-        // reasoning_content field while leaving `content` empty for some
-        // prompts. DirectLLMRunner only reads content (direct-llm-runner.ts:868)
-        // and skips indexing when content is empty. A directive prompt with
-        // a known short answer reliably produces content — and the marker
-        // phrase is included so the indexed chunk contains it.
-        const res = await postMessage(
-          'Reply with exactly the word noted to acknowledge: purple-orchid-7392',
-        );
-        expect(res.status, 'POST /message returned unexpected status').toBe(200);
-
-        // Wait briefly for SSE — informational only. Under sustained
-        // Gemma load the assistant turn can take 2+ minutes; we don't
-        // want to block the test budget on it. The real signal is the
-        // Qdrant collection growing, polled below with a generous window.
-        try {
-          await sse.waitFor((l) => l.length > 0, 5_000);
-          console.log(
-            `SSE delivered ${sse.lines.length} line(s) after POST (early):`,
-            sse.lines.slice(0, 3),
-          );
-        } catch {
-          console.log(
-            'SSE not delivered within 5 s — fine, the indexing path is async; ' +
-            'we poll Qdrant directly below.',
-          );
-        }
-      } finally {
-        sse.dispose();
-      }
-
-      // Informational: log whether the provider-selection signal has appeared
-      // by now. Under sustained LLM load the channel pod can spend a long
-      // time inside the chat-completion call before reaching
-      // indexConversationTurn (which is where getRagProvider runs). We don't
-      // hard-fail on this — the real signal is "did the collection get
-      // populated", which we poll below with a generous timeout.
-      const earlyLogs = kubectl([
-        'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
-      ]);
-      const ragLogAlreadySeen =
-        earlyLogs.ok && earlyLogs.stdout.includes('RAG provider: vector-store');
-      if (ragLogAlreadySeen) {
-        console.log('✅ channel pod logged "RAG provider: vector-store" before polling');
-      } else {
+        await sse.waitFor((l) => l.length > 0, 5_000);
         console.log(
-          'ℹ️  "RAG provider: vector-store" not yet logged — will keep polling Qdrant directly',
+          `SSE delivered ${sse.lines.length} line(s) after POST (early):`,
+          sse.lines.slice(0, 3),
+        );
+      } catch {
+        console.log(
+          'SSE not delivered within 5 s — fine, the indexing path is async; ' +
+            'we poll Qdrant directly below.',
         );
       }
+    } finally {
+      sse.dispose();
+    }
 
-      // Locate the channel pod once so we can exec into it for Qdrant queries.
-      const channelPods = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
-        '-o', 'jsonpath={.items[0].metadata.name}',
-      ]);
-      expect(
-        channelPods.ok,
-        `failed to get channel pod name: ${channelPods.stderr}`,
-      ).toBe(true);
-      const channelPod = channelPods.stdout.trim();
-      expect(channelPod, 'no channel pod found').toBeTruthy();
+    // Informational: log whether the provider-selection signal has appeared
+    // by now. Under sustained LLM load the channel pod can spend a long
+    // time inside the chat-completion call before reaching
+    // indexConversationTurn (which is where getRagProvider runs). We don't
+    // hard-fail on this — the real signal is "did the collection get
+    // populated", which we poll below with a generous timeout.
+    const earlyLogs = kubectl([
+      'logs',
+      '-n',
+      NAMESPACE,
+      'deployment/kubeclaw-channel-http',
+      '--tail=5000',
+    ]);
+    const ragLogAlreadySeen =
+      earlyLogs.ok && earlyLogs.stdout.includes('RAG provider: vector-store');
+    if (ragLogAlreadySeen) {
+      console.log(
+        '✅ channel pod logged "RAG provider: vector-store" before polling',
+      );
+    } else {
+      console.log(
+        'ℹ️  "RAG provider: vector-store" not yet logged — will keep polling Qdrant directly',
+      );
+    }
 
-      // Poll for up to 60 s: indexing is fire-and-forget so it may arrive
-      // shortly after the SSE response completes.
-      //
-      // Strategy:
-      //   a) List all collections via GET /collections. Use the known
-      //      EXPECTED_COLLECTION name (kubeclaw-http-http-alice), but also
-      //      accept any collection starting with 'kubeclaw-' in case the group
-      //      folder derivation differed.
-      //   b) Once the collection exists, poll its point count until > 0.
-      const listScript = `
+    // Locate the channel pod once so we can exec into it for Qdrant queries.
+    const channelPods = kubectl([
+      'get',
+      'pods',
+      '-n',
+      NAMESPACE,
+      '-l',
+      'app=kubeclaw-channel-http',
+      '-o',
+      'jsonpath={.items[0].metadata.name}',
+    ]);
+    expect(
+      channelPods.ok,
+      `failed to get channel pod name: ${channelPods.stderr}`,
+    ).toBe(true);
+    const channelPod = channelPods.stdout.trim();
+    expect(channelPod, 'no channel pod found').toBeTruthy();
+
+    // Poll for up to 60 s: indexing is fire-and-forget so it may arrive
+    // shortly after the SSE response completes.
+    //
+    // Strategy:
+    //   a) List all collections via GET /collections. Use the known
+    //      EXPECTED_COLLECTION name (kubeclaw-http-http-alice), but also
+    //      accept any collection starting with 'kubeclaw-' in case the group
+    //      folder derivation differed.
+    //   b) Once the collection exists, poll its point count until > 0.
+    const listScript = `
         const http = require('node:http');
         http.get('http://${RAG_CAP_SERVICE}:6333/collections', (res) => {
           let data = '';
@@ -490,7 +558,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
         }).on('error', (e) => { console.error('ERR:' + e.message); process.exit(1); });
       `;
 
-      const countScript = (collName: string) => `
+    const countScript = (collName: string) => `
         const http = require('node:http');
         // Qdrant's /points/count is a POST endpoint, not GET. With GET you
         // get a "wrong input" error and no result.count field.
@@ -514,112 +582,136 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
         req.end();
       `;
 
-      // Generous 300 s budget — under sustained Gemma load the
-      // indexConversationTurn callback can take 2+ minutes to fire,
-      // and indexing+ensureCollection adds further async work after that.
-      const pollDeadline = Date.now() + 300_000;
-      let collectionName: string | null = null;
-      let pointCount = 0;
+    // Generous 300 s budget — under sustained Gemma load the
+    // indexConversationTurn callback can take 2+ minutes to fire,
+    // and indexing+ensureCollection adds further async work after that.
+    const pollDeadline = Date.now() + 300_000;
+    let collectionName: string | null = null;
+    let pointCount = 0;
 
-      while (Date.now() < pollDeadline) {
-        // Step a: discover the collection.
-        if (!collectionName) {
-          const listExec = kubectl(
-            ['exec', '-n', NAMESPACE, channelPod, '-c', 'channel', '--', 'node', '-e', listScript],
-            { timeout: 15_000 },
-          );
-          if (listExec.ok) {
-            const m = listExec.stdout.match(/COLLECTIONS:(.*)/s);
-            if (m) {
-              try {
-                const parsed = JSON.parse(m[1]) as {
-                  result?: { collections?: Array<{ name: string }> };
-                };
-                const collections = parsed?.result?.collections ?? [];
-                // Prefer the known name, then any kubeclaw- prefixed name.
-                const match =
-                  collections.find((c) => c.name === EXPECTED_COLLECTION) ??
-                  collections.find((c) => c.name.startsWith('kubeclaw-'));
-                if (match) collectionName = match.name;
-              } catch {
-                // JSON parse error — try again
-              }
+    while (Date.now() < pollDeadline) {
+      // Step a: discover the collection.
+      if (!collectionName) {
+        const listExec = kubectl(
+          [
+            'exec',
+            '-n',
+            NAMESPACE,
+            channelPod,
+            '-c',
+            'channel',
+            '--',
+            'node',
+            '-e',
+            listScript,
+          ],
+          { timeout: 15_000 },
+        );
+        if (listExec.ok) {
+          const m = listExec.stdout.match(/COLLECTIONS:(.*)/s);
+          if (m) {
+            try {
+              const parsed = JSON.parse(m[1]) as {
+                result?: { collections?: Array<{ name: string }> };
+              };
+              const collections = parsed?.result?.collections ?? [];
+              // Prefer the known name, then any kubeclaw- prefixed name.
+              const match =
+                collections.find((c) => c.name === EXPECTED_COLLECTION) ??
+                collections.find((c) => c.name.startsWith('kubeclaw-'));
+              if (match) collectionName = match.name;
+            } catch {
+              // JSON parse error — try again
             }
           }
         }
-
-        // Step b: check point count.
-        if (collectionName) {
-          const countExec = kubectl(
-            ['exec', '-n', NAMESPACE, channelPod, '-c', 'channel', '--', 'node', '-e', countScript(collectionName)],
-            { timeout: 15_000 },
-          );
-          if (countExec.ok) {
-            const m = countExec.stdout.match(/COUNT:(.*)/s);
-            if (m) {
-              try {
-                const parsed = JSON.parse(m[1]) as {
-                  result?: { count?: number };
-                };
-                pointCount = parsed?.result?.count ?? 0;
-                if (pointCount > 0) break;
-              } catch {
-                // JSON parse error — try again
-              }
-            }
-          }
-        }
-
-        await new Promise((res) => setTimeout(res, 4000));
       }
 
-      expect(
-        collectionName,
-        `No Qdrant collection starting with 'kubeclaw-' found within 300 s. ` +
-        `Expected '${EXPECTED_COLLECTION}'. Indexing may not have run.`,
-      ).not.toBeNull();
-      expect(
-        pointCount,
-        `Qdrant collection '${collectionName}' has 0 points after 60 s. ` +
-        `Indexing may have failed silently — check channel pod logs for 'Indexed text chunks'.`,
-      ).toBeGreaterThan(0);
+      // Step b: check point count.
+      if (collectionName) {
+        const countExec = kubectl(
+          [
+            'exec',
+            '-n',
+            NAMESPACE,
+            channelPod,
+            '-c',
+            'channel',
+            '--',
+            'node',
+            '-e',
+            countScript(collectionName),
+          ],
+          { timeout: 15_000 },
+        );
+        if (countExec.ok) {
+          const m = countExec.stdout.match(/COUNT:(.*)/s);
+          if (m) {
+            try {
+              const parsed = JSON.parse(m[1]) as {
+                result?: { count?: number };
+              };
+              pointCount = parsed?.result?.count ?? 0;
+              if (pointCount > 0) break;
+            } catch {
+              // JSON parse error — try again
+            }
+          }
+        }
+      }
 
-      console.log(
-        `Qdrant collection '${collectionName}' created with ${pointCount} point(s).`,
-      );
-    },
-    360_000,
-  );
+      await new Promise((res) => setTimeout(res, 4000));
+    }
+
+    expect(
+      collectionName,
+      `No Qdrant collection starting with 'kubeclaw-' found within 300 s. ` +
+        `Expected '${EXPECTED_COLLECTION}'. Indexing may not have run.`,
+    ).not.toBeNull();
+    expect(
+      pointCount,
+      `Qdrant collection '${collectionName}' has 0 points after 60 s. ` +
+        `Indexing may have failed silently — check channel pod logs for 'Indexed text chunks'.`,
+    ).toBeGreaterThan(0);
+
+    console.log(
+      `Qdrant collection '${collectionName}' created with ${pointCount} point(s).`,
+    );
+  }, 360_000);
 
   // ── 3. Indexed content retrievable via direct Qdrant search ──────────────────
-  it(
-    'indexed phrase purple-orchid-7392 is retrievable via Qdrant vector search (reads from the capability Qdrant service)',
-    () => {
-      expect(provisioned, 'globalSetup port-forward not live').toBe(true);
+  it('indexed phrase purple-orchid-7392 is retrievable via Qdrant vector search (reads from the capability Qdrant service)', () => {
+    expect(provisioned, 'globalSetup port-forward not live').toBe(true);
 
-      const channelPods = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
-        '-o', 'jsonpath={.items[0].metadata.name}',
-      ]);
-      expect(
-        channelPods.ok,
-        `failed to get channel pod name: ${channelPods.stderr}`,
-      ).toBe(true);
-      const channelPod = channelPods.stdout.trim();
-      expect(channelPod, 'no channel pod found').toBeTruthy();
+    const channelPods = kubectl([
+      'get',
+      'pods',
+      '-n',
+      NAMESPACE,
+      '-l',
+      'app=kubeclaw-channel-http',
+      '-o',
+      'jsonpath={.items[0].metadata.name}',
+    ]);
+    expect(
+      channelPods.ok,
+      `failed to get channel pod name: ${channelPods.stderr}`,
+    ).toBe(true);
+    const channelPod = channelPods.stdout.trim();
+    expect(channelPod, 'no channel pod found').toBeTruthy();
 
-      // This script runs inside the channel pod.
-      // Steps:
-      //   1. POST to the deterministic test embedding server to get a vector
-      //      for "purple-orchid-7392". Because the embedding server is
-      //      deterministic, the same input always produces the same vector.
-      //   2. Use that vector to search the capability Qdrant service for the top-5 closest points.
-      //   3. Assert at least one result exists and its payload.text contains
-      //      the phrase "purple-orchid-7392".
-      //
-      // The collection name is EXPECTED_COLLECTION but we also discover it
-      // dynamically in case the group folder differed at runtime.
-      const searchScript = `
+    // This script runs inside the channel pod.
+    // Steps:
+    //   1. POST to the deterministic test embedding server to get a vector
+    //      for "purple-orchid-7392". Because the embedding server is
+    //      deterministic, the same input always produces the same vector.
+    //   2. Use that vector to search the capability Qdrant service for the top-5 closest points.
+    //   3. Assert at least one result exists and its payload.text contains
+    //      the phrase "purple-orchid-7392".
+    //
+    // The collection name is EXPECTED_COLLECTION but we also discover it
+    // dynamically in case the group folder differed at runtime.
+    const searchScript = `
         const http = require('node:http');
 
         function httpRequest(opts, body) {
@@ -642,7 +734,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
             input: 'purple-orchid-7392',
           });
           const embedRes = await httpRequest({
-            host: 'kubeclaw-capability-test-embed',
+            host: 'kubeclaw-cap-test-embed',
             port: 8080,
             path: '/v1/embeddings',
             method: 'POST',
@@ -748,36 +840,53 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
         main().catch((e) => { console.error('SCRIPT_ERR:' + e.message); process.exit(9); });
       `;
 
-      const exec = kubectl(
-        ['exec', '-n', NAMESPACE, channelPod, '-c', 'channel', '--', 'node', '-e', searchScript],
-        { timeout: 60_000 },
-      );
-      expect(
-        exec.ok,
-        `Qdrant search script failed:\nstdout: ${exec.stdout}\nstderr: ${exec.stderr}`,
-      ).toBe(true);
-      expect(
-        exec.stdout,
-        `expected 'SEARCH_OK:phrase_found=true' in output — ` +
+    const exec = kubectl(
+      [
+        'exec',
+        '-n',
+        NAMESPACE,
+        channelPod,
+        '-c',
+        'channel',
+        '--',
+        'node',
+        '-e',
+        searchScript,
+      ],
+      { timeout: 60_000 },
+    );
+    expect(
+      exec.ok,
+      `Qdrant search script failed:\nstdout: ${exec.stdout}\nstderr: ${exec.stderr}`,
+    ).toBe(true);
+    expect(
+      exec.stdout,
+      `expected 'SEARCH_OK:phrase_found=true' in output — ` +
         `phrase 'purple-orchid-7392' was not found in top Qdrant results.\n` +
         `stdout: ${exec.stdout}\nstderr: ${exec.stderr}`,
-      ).toContain('SEARCH_OK:phrase_found=true');
+    ).toContain('SEARCH_OK:phrase_found=true');
 
-      // Assert the retrieval path was used: channel pod should have logged the RAG provider name.
-      const channelLogs = kubectl([
-        'logs', '-n', NAMESPACE, 'deployment/kubeclaw-channel-http', '--tail=5000',
-      ]);
-      expect(
-        channelLogs.ok && channelLogs.stdout.includes('RAG provider: vector-store'),
-        `expected channel pod to log 'RAG provider: vector-store' confirming retrieval was wired; ` +
+    // Assert the retrieval path was used: channel pod should have logged the RAG provider name.
+    const channelLogs = kubectl([
+      'logs',
+      '-n',
+      NAMESPACE,
+      'deployment/kubeclaw-channel-http',
+      '--tail=5000',
+    ]);
+    expect(
+      channelLogs.ok &&
+        channelLogs.stdout.includes('RAG provider: vector-store'),
+      `expected channel pod to log 'RAG provider: vector-store' confirming retrieval was wired; ` +
         `got: ${channelLogs.stdout.slice(-500)}`,
-      ).toBe(true);
+    ).toBe(true);
 
-      console.log(
-        'RAG end-to-end verified:',
-        exec.stdout.split('\n').filter((l) => l.startsWith('SEARCH_OK:')).join(' | '),
-      );
-    },
-    240_000,
-  );
+    console.log(
+      'RAG end-to-end verified:',
+      exec.stdout
+        .split('\n')
+        .filter((l) => l.startsWith('SEARCH_OK:'))
+        .join(' | '),
+    );
+  }, 240_000);
 });

@@ -32,7 +32,7 @@ reliable).
 **Call the `ask_admin` tool now** with:
 
 ```
-question: "Provide all OIDC settings on one line. Example: public_url=https://chat.example.com issuer=http://kubeclaw-capability-test-oauth:8080 client_id=kubeclaw client_secret=s3cr3t allowed_emails=alice@example.com,@example.org cookie_secret=<32+ random chars>
+question: "Provide all OIDC settings on one line. Example: public_url=https://chat.example.com issuer=http://kubeclaw-cap-test-oauth:8080 client_id=kubeclaw client_secret=s3cr3t allowed_emails=alice@example.com,@example.org cookie_secret=<32+ random chars>
 
 Fields:
 - public_url: externally-reachable base URL the OIDC provider redirects back to (browser-reachable; NOT in-cluster DNS)

@@ -12,12 +12,12 @@
  *     Deployment (command: node dist/channel-runner.js), NOT the standalone path
  *   - The Deployment must mount groups/store/sessions PVCs (not just /runtime)
  *
- * The test-ircd (kubeclaw-capability-test-ircd) is deployed by minikube-live-setup.ts
+ * The test-ircd (kubeclaw-cap-test-ircd) is deployed by minikube-live-setup.ts
  * as a capability pod. Its HTTP side-channel (port 8080) is reached via kubectl exec
  * and used to inject IRC messages and poll the event log.
  *
  * The bootstrap skill answers four questions:
- *   1. IRC server hostname? → kubeclaw-capability-test-ircd
+ *   1. IRC server hostname? → kubeclaw-cap-test-ircd
  *   2. IRC port?           → 6667
  *   3. Bot nickname?       → kubeclaw-bot
  *   4. Channels to join?   → #live-test
@@ -61,7 +61,7 @@ const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
 const INSTANCE_NAME = 'e2e-irc';
 
 // IRC parameters answered during the bootstrap dialogue.
-const IRC_SERVER = 'kubeclaw-capability-test-ircd';
+const IRC_SERVER = 'kubeclaw-cap-test-ircd';
 const IRC_PORT = '6667';
 const IRC_NICK = 'kubeclaw-bot';
 const IRC_CHANNEL = '#live-test';
@@ -168,7 +168,16 @@ function httpPostInIrcdPod(
 function httpGetIrcdLog(
   ircdPodName: string,
   timeoutMs = 10_000,
-): { ok: boolean; events: Array<{ type: string; from: string; channel: string; text?: string; injected?: boolean }> } {
+): {
+  ok: boolean;
+  events: Array<{
+    type: string;
+    from: string;
+    channel: string;
+    text?: string;
+    injected?: boolean;
+  }>;
+} {
   const script = `
     const http = require('node:http');
     http.get('http://localhost:8080/irc/log', (res) => {
@@ -180,7 +189,15 @@ function httpGetIrcdLog(
   const r = nodeExecInPod(ircdPodName, 'capability', script, timeoutMs);
   if (!r.ok) return { ok: false, events: [] };
   try {
-    const parsed = JSON.parse(r.stdout) as { events: Array<{ type: string; from: string; channel: string; text?: string; injected?: boolean }> };
+    const parsed = JSON.parse(r.stdout) as {
+      events: Array<{
+        type: string;
+        from: string;
+        channel: string;
+        text?: string;
+        injected?: boolean;
+      }>;
+    };
     return { ok: true, events: parsed.events ?? [] };
   } catch {
     return { ok: false, events: [] };
@@ -344,15 +361,19 @@ describe('Minikube-live: bootstrap IRC channel end-to-end (channel-runner host p
       await sleep(1000);
     }
     if (!provisioned) {
-      console.warn(`⚠️  Admin port-forward to ${ADMIN_URL} not reachable — skipping all assertions.`);
+      console.warn(
+        `⚠️  Admin port-forward to ${ADMIN_URL} not reachable — skipping all assertions.`,
+      );
       return;
     }
 
     // Locate the test-ircd pod (deployed by minikube-live-setup.ts as a
-    // capability pod labelled app=kubeclaw-capability-test-ircd).
-    ircdPodName = getPodName('app=kubeclaw-capability-test-ircd');
+    // capability pod labelled app=kubeclaw-cap-test-ircd).
+    ircdPodName = getPodName('app=kubeclaw-cap-test-ircd');
     if (!ircdPodName) {
-      console.warn('⚠️  test-ircd pod not found — IRC connectivity assertions will skip.');
+      console.warn(
+        '⚠️  test-ircd pod not found — IRC connectivity assertions will skip.',
+      );
     }
 
     // The irc manifest + bootstrap-irc skill are installed at helm-install time
@@ -400,7 +421,10 @@ describe('Minikube-live: bootstrap IRC channel end-to-end (channel-runner host p
       prompt,
       RACE_TIMEOUT_MS,
     );
-    const jobAppearedPromise = waitForBootstrapJob(INSTANCE_NAME, RACE_TIMEOUT_MS);
+    const jobAppearedPromise = waitForBootstrapJob(
+      INSTANCE_NAME,
+      RACE_TIMEOUT_MS,
+    );
 
     let jobYaml = '';
     const raceResult = await Promise.race([
@@ -538,10 +562,20 @@ describe('Minikube-live: bootstrap IRC channel end-to-end (channel-runner host p
     const hasStoreMount =
       deployYaml.includes('kubeclaw-store') || deployYaml.includes('/store');
     const hasSessionsMount =
-      deployYaml.includes('kubeclaw-sessions') || deployYaml.includes('/sessions');
-    expect(hasGroupsMount, 'Deployment must mount groups volume (channel-runner path)').toBe(true);
-    expect(hasStoreMount, 'Deployment must mount store volume (channel-runner path)').toBe(true);
-    expect(hasSessionsMount, 'Deployment must mount sessions volume (channel-runner path)').toBe(true);
+      deployYaml.includes('kubeclaw-sessions') ||
+      deployYaml.includes('/sessions');
+    expect(
+      hasGroupsMount,
+      'Deployment must mount groups volume (channel-runner path)',
+    ).toBe(true);
+    expect(
+      hasStoreMount,
+      'Deployment must mount store volume (channel-runner path)',
+    ).toBe(true);
+    expect(
+      hasSessionsMount,
+      'Deployment must mount sessions volume (channel-runner path)',
+    ).toBe(true);
 
     // AC3 (negative): the bootstrap-specific env must not be present in the
     // steady-state Deployment — this confirms commit produced a clean manifest.
@@ -571,18 +605,38 @@ describe('Minikube-live: bootstrap IRC channel end-to-end (channel-runner host p
       // Capture its logs (current + previous, all containers) and describe so the
       // crash reason is in the test output, since afterAll deletes the Deployment.
       const podName = kubectl([
-        'get', 'pod', '-n', NAMESPACE,
-        '-l', `kubeclaw.io/role=channel,kubeclaw/channel=${INSTANCE_NAME}`,
-        '-o', 'jsonpath={.items[0].metadata.name}',
+        'get',
+        'pod',
+        '-n',
+        NAMESPACE,
+        '-l',
+        `kubeclaw.io/role=channel,kubeclaw/channel=${INSTANCE_NAME}`,
+        '-o',
+        'jsonpath={.items[0].metadata.name}',
       ]).stdout.trim();
-      const logs = kubectl(['logs', '-n', NAMESPACE, podName, '--all-containers=true', '--tail=120']);
-      const prev = kubectl(['logs', '-n', NAMESPACE, podName, '--all-containers=true', '--previous', '--tail=120']);
+      const logs = kubectl([
+        'logs',
+        '-n',
+        NAMESPACE,
+        podName,
+        '--all-containers=true',
+        '--tail=120',
+      ]);
+      const prev = kubectl([
+        'logs',
+        '-n',
+        NAMESPACE,
+        podName,
+        '--all-containers=true',
+        '--previous',
+        '--tail=120',
+      ]);
       const desc = kubectl(['describe', 'pod', '-n', NAMESPACE, podName]);
       console.error(
         `[AC3 channel pod not Ready] pod=${podName}\n` +
-        `--- LOGS ---\n${logs.stdout}\n${logs.stderr}\n` +
-        `--- PREVIOUS (crash) LOGS ---\n${prev.stdout}\n${prev.stderr}\n` +
-        `--- DESCRIBE (tail) ---\n${desc.stdout.slice(-2500)}`,
+          `--- LOGS ---\n${logs.stdout}\n${logs.stderr}\n` +
+          `--- PREVIOUS (crash) LOGS ---\n${prev.stdout}\n${prev.stderr}\n` +
+          `--- DESCRIBE (tail) ---\n${desc.stdout.slice(-2500)}`,
       );
     }
     expect(ready, 'channel pod did not reach Ready within 90s').toBe(true);
@@ -658,10 +712,9 @@ describe('Minikube-live: bootstrap IRC channel end-to-end (channel-runner host p
       () => {
         const channelPod = getPodName(channelPodLabelSel);
         if (!channelPod) return false;
-        const r = kubectl(
-          ['logs', '-n', NAMESPACE, channelPod, '--tail=400'],
-          { timeout: 8_000 },
-        );
+        const r = kubectl(['logs', '-n', NAMESPACE, channelPod, '--tail=400'], {
+          timeout: 8_000,
+        });
         channelLogs = r.ok ? r.stdout : '';
         return channelLogs.includes(marker);
       },
@@ -729,7 +782,9 @@ describe('Minikube-live: bootstrap IRC channel end-to-end (channel-runner host p
         );
         if (botReply) {
           replyArrived = true;
-          console.log(`[AC4-reply] kubeclaw-bot replied: "${botReply.text ?? ''}"`);
+          console.log(
+            `[AC4-reply] kubeclaw-bot replied: "${botReply.text ?? ''}"`,
+          );
           break;
         }
       }

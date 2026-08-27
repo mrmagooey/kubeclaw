@@ -86,7 +86,7 @@ Each non-orchestrator pod tier has its own Kubernetes ServiceAccount, created by
 
 - `kubeclaw-tool-job` — all tool-job pods
 - `kubeclaw-channel-<name>` — one per enabled channel (e.g. `kubeclaw-channel-http`, `kubeclaw-channel-telegram`)
-- `kubeclaw-capability-<name>` — one per capability pod
+- `kubeclaw-cap-<name>` — one per capability pod
 
 The Envoy sidecar mounts a projected ServiceAccount token via Kubernetes `TokenRequest` with audience `kubeclaw-credential-broker`. This token is short-lived and is automatically rotated by the kubelet.
 

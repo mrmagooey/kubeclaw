@@ -458,7 +458,7 @@ Apply with:
 helm upgrade --install kubeclaw ./helm/kubeclaw -n kubeclaw -f your-values.yaml
 ```
 
-Channel pods discover this via the orchestrator's discovery registry and call `http://kubeclaw-capability-whisper:9000/asr`.
+Channel pods discover this via the orchestrator's discovery registry and call `http://kubeclaw-cap-whisper:9000/asr`.
 
 ### `mcpServers:` example — `ollama-tool`
 
