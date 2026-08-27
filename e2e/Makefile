@@ -30,6 +30,9 @@ HTTP_ADAPTER_IMAGE := kubeclaw-http-adapter:latest
 TEST_FILE_ECHO_IMAGE := kubeclaw-test-file-echo:latest
 TEST_HTTP_ECHO_IMAGE := kubeclaw-test-http-echo:latest
 TEST_HOOK_DENY_IMAGE := kubeclaw-test-hook-deny:latest
+TEST_HOOK_MUTATE_IMAGE := kubeclaw-test-hook-mutate:latest
+TEST_HOOK_INSPECT_IMAGE := kubeclaw-test-hook-inspect:latest
+TEST_HOOK_HANG_IMAGE := kubeclaw-test-hook-hang:latest
 
 # Colors for output
 GREEN := \033[0;32m
@@ -108,6 +111,9 @@ build-test-containers: ## Build test container images for sidecar e2e tests
 	@cd $(E2E_DIR)/test-containers/file-echo && docker build -t $(TEST_FILE_ECHO_IMAGE) .
 	@cd $(E2E_DIR)/test-containers/http-echo && docker build -t $(TEST_HTTP_ECHO_IMAGE) .
 	@cd $(E2E_DIR)/test-containers/hook-deny && docker build -t $(TEST_HOOK_DENY_IMAGE) .
+	@cd $(E2E_DIR)/test-containers/hook-mutate && docker build -t $(TEST_HOOK_MUTATE_IMAGE) .
+	@cd $(E2E_DIR)/test-containers/hook-inspect && docker build -t $(TEST_HOOK_INSPECT_IMAGE) .
+	@cd $(E2E_DIR)/test-containers/hook-hang && docker build -t $(TEST_HOOK_HANG_IMAGE) .
 	@echo "$(GREEN)Test images built:$(NC)"
 	@docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep kubeclaw-test || true
 
@@ -116,6 +122,9 @@ load-test-containers: ## Load test container images into minikube
 	@minikube image load $(TEST_FILE_ECHO_IMAGE)
 	@minikube image load $(TEST_HTTP_ECHO_IMAGE)
 	@minikube image load $(TEST_HOOK_DENY_IMAGE)
+	@minikube image load $(TEST_HOOK_MUTATE_IMAGE)
+	@minikube image load $(TEST_HOOK_INSPECT_IMAGE)
+	@minikube image load $(TEST_HOOK_HANG_IMAGE)
 	@echo "$(GREEN)Test images loaded$(NC)"
 
 deploy-k8s: ## Deploy to Kubernetes

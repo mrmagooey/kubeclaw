@@ -1,0 +1,9 @@
+{
+  "name": "kubeclaw-test-hook-inspect",
+  "version": "1.0.0",
+  "description": "Test container for the hook capability kind — observes whether hook-mutate's mutation reached it via the chain",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  }
+}

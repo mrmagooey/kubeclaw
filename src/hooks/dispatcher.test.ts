@@ -244,6 +244,48 @@ describe('dispatchPostToolHooks', () => {
     });
     expect(out).toBe('x'.repeat(100));
   });
+
+  it('skips an ignore-policy hook that errors and continues the chain', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a', { failurePolicy: 'ignore' }),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook)
+      .mockResolvedValueOnce({ error: 'timeout' })
+      .mockResolvedValueOnce({ decision: 'mutate', result: 'from-b' });
+    await expect(
+      dispatchPostToolHooks({ ...base, args: {}, result: 'raw' }),
+    ).resolves.toBe('from-b');
+    expect(callHook).toHaveBeenCalledTimes(2);
+  });
+
+  it('resolves remaining hooks by policy once the chain budget is exhausted', async () => {
+    vi.mocked(getHookEntries).mockReturnValue([
+      entry('a'),
+      entry('b'),
+    ] as never);
+    vi.mocked(callHook).mockResolvedValueOnce({ decision: 'allow' });
+    let t = 0;
+    const now = () => (t += 5001);
+    const record = vi.fn();
+    const out = await dispatchPostToolHooks({
+      ...base,
+      args: {},
+      result: 'raw',
+      now,
+      metrics: { recordHookCall: record },
+    });
+    // Hook 'b' never gets called (budget exhausted) and resolves via its
+    // default failurePolicy 'fail', which at tool.post withholds the result.
+    expect(callHook).toHaveBeenCalledTimes(1);
+    expect(out).toContain('b');
+    expect(out).not.toContain('raw');
+    expect(record).toHaveBeenCalledWith({
+      hook: 'b',
+      point: 'tool.post',
+      decision: 'error',
+    });
+  });
 });
 
 describe('hook enumeration failure (fail open)', () => {
