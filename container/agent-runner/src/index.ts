@@ -1340,11 +1340,44 @@ async function waitForAdminReply(
   });
 }
 
+/**
+ * Build the `commit_channel_config` task-channel message published to
+ * `kubeclaw:bootstrap-task:<jobId>`. Extracted as a pure function so the
+ * upgrade-vs-initial-bootstrap branch selection (which lives entirely in
+ * `upgradeFromPvc`'s presence — see processCommitChannelConfig in
+ * src/k8s/ipc-redis-bootstrap.ts) has a unit test independent of the Redis/
+ * Agent plumbing around it.
+ *
+ * `upgradeFromPvc` is orchestrator plumbing (read from
+ * KUBECLAW_UPGRADE_FROM_PVC), never LLM-supplied — the agent's tool-call
+ * arguments (`args`) never contain it.
+ */
+export function buildCommitChannelConfigMessage(
+  args: Record<string, unknown>,
+  jobId: string,
+  upgradeFromPvc: string | undefined,
+): Record<string, unknown> {
+  return {
+    type: 'commit_channel_config',
+    bootstrapJobId: jobId,
+    channel_type: args.channel_type,
+    instance_name: args.instance_name,
+    secret_data: args.secret_data,
+    runtime_pvc_lock_hash: args.runtime_pvc_lock_hash,
+    ...(upgradeFromPvc ? { upgradeFromPvc } : {}),
+  };
+}
+
 async function runBootstrapMode(redis: RedisClientType): Promise<void> {
   const skillName = process.env.KUBECLAW_BOOTSTRAP_SKILL!;
   const jobId = process.env.KUBECLAW_BOOTSTRAP_JOB_ID || '';
   const instanceName = process.env.KUBECLAW_BOOTSTRAP_INSTANCE || '';
   const channelType = process.env.KUBECLAW_BOOTSTRAP_CHANNEL_TYPE || '';
+  // Set only on upgrade Jobs (see runUpgrade in src/k8s/bootstrap-runner.ts).
+  // Its presence, not its value, is what tells this container it is re-driving
+  // an existing channel rather than installing a new one — plumbing only, never
+  // shown to or decided by the LLM.
+  const upgradeFromPvc = process.env.KUBECLAW_UPGRADE_FROM_PVC || undefined;
   const redisUrl = buildRedisUrlForBootstrap();
 
   if (!jobId || !instanceName || !channelType) {
@@ -1389,6 +1422,14 @@ async function runBootstrapMode(redis: RedisClientType): Promise<void> {
     `Channel type:     ${channelType}`,
     `Instance name:    ${instanceName}`,
     `Bootstrap job ID: ${jobId}`,
+    ...(upgradeFromPvc
+      ? [
+          `Mode:             UPGRADE of an existing, already-running channel ` +
+            `(not a first-time install). Existing credentials are already ` +
+            `available as environment variables in this container — check ` +
+            `with local_bash before asking the admin for anything already set.`,
+        ]
+      : []),
     '',
     `## Mounted paths`,
     `  /workspace/skills/    — skill files`,
@@ -1428,14 +1469,9 @@ async function runBootstrapMode(redis: RedisClientType): Promise<void> {
       try {
         await redis.publish(
           taskChannel,
-          JSON.stringify({
-            type: 'commit_channel_config',
-            bootstrapJobId: jobId,
-            channel_type: a.channel_type,
-            instance_name: a.instance_name,
-            secret_data: a.secret_data,
-            runtime_pvc_lock_hash: a.runtime_pvc_lock_hash,
-          }),
+          JSON.stringify(
+            buildCommitChannelConfigMessage(a, jobId, upgradeFromPvc),
+          ),
         );
         const reply = await waitForBootstrapCommitReply(
           redisUrl,

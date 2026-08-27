@@ -22,6 +22,7 @@ import {
   parseRuntimePvcVersion,
   nextRuntimePvcName,
   buildStageRuntimeInitContainer,
+  resolveBootstrapSkillForChannelType,
   type BootstrapMeta,
   type BootstrapStatusDeps,
 } from './bootstrap-runner.js';
@@ -1424,6 +1425,10 @@ function makeBaseUpgradeOpts(
     namespace: 'kubeclaw-test',
     channelBaseImage: 'kubeclaw-agent:latest',
     activeBootstraps,
+    // Caller-supplied override — see the dedicated
+    // "runUpgrade — bootstrap skill resolution" describe block below for the
+    // catalog-lookup fallback this bypasses.
+    skillName: 'bootstrap-telegram',
   };
 }
 
@@ -1656,6 +1661,7 @@ describe('bootstrapChannelFromSkill — Story 183: NPM_CONFIG_REGISTRY injection
       namespace: 'test-ns',
       channelBaseImage: 'kubeclaw-agent:latest',
       activeBootstraps: active,
+      skillName: 'bootstrap-telegram',
     });
     const jobBody = fakeK8s183.createdJobs[0].body as {
       spec: {
@@ -1725,6 +1731,7 @@ describe('runUpgrade — Story 181 AC4: credential reuse', () => {
       namespace: 'test-ns',
       channelBaseImage: 'kubeclaw-agent:latest',
       activeBootstraps: active,
+      skillName: 'bootstrap-telegram',
     });
 
     const jobBody = k8sDeps.createdJobs[0].body as {
@@ -1766,6 +1773,7 @@ describe('runUpgrade — Story 181 AC4: credential reuse', () => {
       channelBaseImage: 'kubeclaw-agent:latest',
       activeBootstraps: active,
       injectCredentialSecret: false,
+      skillName: 'bootstrap-telegram',
     });
 
     const jobBody = k8sDeps.createdJobs[0].body as {
@@ -1819,6 +1827,7 @@ describe('runUpgrade — Story 181 AC4: credential reuse', () => {
       namespace: 'test-ns',
       channelBaseImage: 'kubeclaw-agent:latest',
       activeBootstraps: active,
+      skillName: 'bootstrap-telegram',
     });
 
     const jobBody = k8sDeps.createdJobs[0].body as {
@@ -2040,5 +2049,181 @@ describe('bootstrapChannelFromSkill — stage-runtime init container', () => {
     expect(inspector).toBeTruthy();
     expect(inspector?.restartPolicy).toBe('Always');
     expect(inspector?.command).toEqual(['sleep', 'infinity']);
+  });
+});
+
+// ─── Regression: upgrade Job must carry KUBECLAW_BOOTSTRAP_SKILL /
+// KUBECLAW_BOOTSTRAP_CHANNEL_TYPE, or agent-runner's main() never enters
+// bootstrap mode and the upgrade Job can never call commit_channel_config ────
+
+import { registerBootstrapSkill } from '../skills/orchestrator/bootstrap-skill-registry.js';
+import { _initTestDatabase, __resetDbForTest } from '../db.js';
+import type { KnownManifest } from '../runtime/skill-format.js';
+
+const RESOLVE_KNOWN_MANIFESTS: KnownManifest[] = [
+  { channelType: 'telegram', manifestVersion: '1.0.0' },
+  { channelType: 'discord', manifestVersion: '1.0.0' },
+];
+
+function makeResolveTestMarkdown(name: string, channelType: string): string {
+  return [
+    '---',
+    `name: ${name}`,
+    `description: test skill`,
+    `created: 2026-06-06`,
+    `source: manual`,
+    `bootstrap:`,
+    `  channelType: ${channelType}`,
+    `  manifestVersion: 1.0.0`,
+    `  expectedQuestions:`,
+    `    - "q"`,
+    '---',
+    '',
+    'Skill body.',
+  ].join('\n');
+}
+
+describe('resolveBootstrapSkillForChannelType', () => {
+  beforeEach(async () => {
+    await _initTestDatabase();
+    __resetDbForTest();
+  });
+
+  it('finds the one admin-registered skill targeting the channel type', () => {
+    const r = registerBootstrapSkill(
+      {
+        name: 'bootstrap-telegram',
+        markdown: makeResolveTestMarkdown('bootstrap-telegram', 'telegram'),
+      },
+      RESOLVE_KNOWN_MANIFESTS,
+    );
+    expect(r.ok).toBe(true);
+    expect(resolveBootstrapSkillForChannelType('telegram')).toBe(
+      'bootstrap-telegram',
+    );
+  });
+
+  it('throws when no skill targets the channel type', () => {
+    expect(() => resolveBootstrapSkillForChannelType('telegram')).toThrow(
+      /no bootstrap skill targets channel_type "telegram"/,
+    );
+  });
+
+  it('throws when more than one skill targets the same channel type', () => {
+    expect(
+      registerBootstrapSkill(
+        {
+          name: 'bootstrap-telegram-a',
+          markdown: makeResolveTestMarkdown(
+            'bootstrap-telegram-a',
+            'telegram',
+          ),
+        },
+        RESOLVE_KNOWN_MANIFESTS,
+      ).ok,
+    ).toBe(true);
+    expect(
+      registerBootstrapSkill(
+        {
+          name: 'bootstrap-telegram-b',
+          markdown: makeResolveTestMarkdown(
+            'bootstrap-telegram-b',
+            'telegram',
+          ),
+        },
+        RESOLVE_KNOWN_MANIFESTS,
+      ).ok,
+    ).toBe(true);
+    expect(() => resolveBootstrapSkillForChannelType('telegram')).toThrow(
+      /multiple bootstrap skills target channel_type "telegram"/,
+    );
+  });
+});
+
+describe('runUpgrade — env vars required for agent-runner bootstrap mode', () => {
+  beforeEach(async () => {
+    await _initTestDatabase();
+    __resetDbForTest();
+  });
+
+  function envMapFromJob(k8sDeps: {
+    batchV1: { createNamespacedJob: ReturnType<typeof vi.fn> };
+  }): Record<string, string> {
+    const jobBody = k8sDeps.batchV1.createNamespacedJob.mock.calls[0][0]
+      .body as {
+      spec: {
+        template: {
+          spec: { containers: [{ env: { name: string; value: string }[] }] };
+        };
+      };
+    };
+    return Object.fromEntries(
+      jobBody.spec.template.spec.containers[0].env.map((e) => [
+        e.name,
+        e.value,
+      ]),
+    );
+  }
+
+  it('sets KUBECLAW_BOOTSTRAP_SKILL and KUBECLAW_BOOTSTRAP_CHANNEL_TYPE from an explicit skillName override', async () => {
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-my-telegram-runtime');
+    await runUpgrade({
+      instanceName: 'my-telegram',
+      targetManifestHash: 'abc123',
+      k8sDeps,
+      namespace: 'kubeclaw-test',
+      channelBaseImage: 'kubeclaw-agent:latest',
+      activeBootstraps: new Map(),
+      skillName: 'bootstrap-telegram',
+    });
+    const envMap = envMapFromJob(k8sDeps);
+    expect(envMap['KUBECLAW_BOOTSTRAP_SKILL']).toBe('bootstrap-telegram');
+    // channelType falls back to the Deployment's KUBECLAW_CHANNEL_TYPE, which
+    // makeUpgradeK8sDeps's fake Deployment does not set — falls back further
+    // to instanceName (see runUpgrade's channelType-resolution block).
+    expect(envMap['KUBECLAW_BOOTSTRAP_CHANNEL_TYPE']).toBe('my-telegram');
+  });
+
+  it('resolves KUBECLAW_BOOTSTRAP_SKILL from the live skill catalog when skillName is omitted', async () => {
+    const r = registerBootstrapSkill(
+      {
+        name: 'bootstrap-my-telegram',
+        markdown: makeResolveTestMarkdown(
+          'bootstrap-my-telegram',
+          'my-telegram',
+        ),
+      },
+      [{ channelType: 'my-telegram', manifestVersion: '1.0.0' }],
+    );
+    expect(r.ok).toBe(true);
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-my-telegram-runtime');
+    await runUpgrade({
+      instanceName: 'my-telegram',
+      targetManifestHash: 'abc123',
+      k8sDeps,
+      namespace: 'kubeclaw-test',
+      channelBaseImage: 'kubeclaw-agent:latest',
+      activeBootstraps: new Map(),
+    });
+    const envMap = envMapFromJob(k8sDeps);
+    expect(envMap['KUBECLAW_BOOTSTRAP_SKILL']).toBe('bootstrap-my-telegram');
+  });
+
+  it('rejects the upgrade before creating any resource when no skill can be resolved', async () => {
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-my-telegram-runtime');
+    await expect(
+      runUpgrade({
+        instanceName: 'my-telegram',
+        targetManifestHash: 'abc123',
+        k8sDeps,
+        namespace: 'kubeclaw-test',
+        channelBaseImage: 'kubeclaw-agent:latest',
+        activeBootstraps: new Map(),
+      }),
+    ).rejects.toThrow(/no bootstrap skill targets channel_type/);
+    expect(
+      k8sDeps.coreV1.createNamespacedPersistentVolumeClaim,
+    ).not.toHaveBeenCalled();
+    expect(k8sDeps.batchV1.createNamespacedJob).not.toHaveBeenCalled();
   });
 });

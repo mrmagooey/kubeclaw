@@ -6,36 +6,42 @@
  * real, previously-bootstrapped `http-echo` channel instance in the shared
  * `kubeclaw-live` minikube namespace.
  *
- * KNOWN GAP (documented, not fixed — out of scope for this test file):
- * `runUpgrade` creates the upgrade Job WITHOUT setting `KUBECLAW_BOOTSTRAP_SKILL`
- * (see the Job env block in src/k8s/bootstrap-runner.ts's `runUpgrade`, and
- * compare with `bootstrapChannelFromSkill`'s env block, which always sets it).
- * `container/agent-runner/src/index.ts`'s `main()` only enters bootstrap mode
- * (`runBootstrapMode`, which loads a skill and drives the agent loop that can
- * call `commit_channel_config`) when `KUBECLAW_BOOTSTRAP_SKILL` is set — grep
- * confirms `KUBECLAW_BOOTSTRAP_TARGET_MANIFEST_HASH` and
- * `KUBECLAW_UPGRADE_FROM_PVC` (the two env vars unique to upgrade Jobs) are
- * read NOWHERE in agent-runner. So today, an upgrade Job's container falls
- * through to the ordinary (non-bootstrap) agent-runner path and never calls
- * `commit_channel_config` on its own — there is no live, black-box way to
- * complete an upgrade end-to-end through the admin chat alone.
+ * PREVIOUSLY (fixed): `runUpgrade` created the upgrade Job WITHOUT setting
+ * `KUBECLAW_BOOTSTRAP_SKILL` or `KUBECLAW_BOOTSTRAP_CHANNEL_TYPE`, so
+ * `container/agent-runner/src/index.ts`'s `main()` never entered bootstrap
+ * mode for an upgrade Job — it fell through to the ordinary (non-bootstrap)
+ * agent-runner path and never called `commit_channel_config`. Separately,
+ * even with bootstrap mode entered, the agent's `commit_channel_config` tool
+ * never included `upgradeFromPvc` on the published message, so
+ * `processCommitChannelConfig` would have taken the initial-bootstrap branch
+ * instead of patching the existing Deployment.
  *
- * To still exercise the real orchestrator-side commit/rollback logic (which
- * IS fully implemented — see `processCommitChannelConfig`'s
- * `payload.upgradeFromPvc` branch), the tests below publish the
- * `commit_channel_config` message directly on the same Redis pub/sub channel
- * the agent would use (`kubeclaw:bootstrap-task:<bootstrapJobId>`, verified
- * against `container/agent-runner/src/index.ts`'s `commitTool.execute` and
- * `src/k8s/ipc-redis.ts`'s `startBootstrapTaskWatcher`). This is a deliberate
- * simulation of the missing agent step over the system's real, stable wire
- * contract — not a mock and not a change to any source file — clearly marked
- * at each call site below.
+ * Both gaps are now closed:
+ *   - `runUpgrade` resolves the bootstrap skill for the channel type (from
+ *     the live Helm-baseline + admin-override skill catalog — see
+ *     `resolveBootstrapSkillForChannelType`) and sets both
+ *     `KUBECLAW_BOOTSTRAP_SKILL` and `KUBECLAW_BOOTSTRAP_CHANNEL_TYPE` on the
+ *     upgrade Job, mirroring `bootstrapChannelFromSkill`'s env block.
+ *   - `container/agent-runner/src/index.ts`'s `commitTool` now reads
+ *     `KUBECLAW_UPGRADE_FROM_PVC` and includes it as `upgradeFromPvc` on the
+ *     `commit_channel_config` task-channel message whenever it is set.
  *
- * Divergence for the rollback scenario is induced the same way as in
- * e2e/minikube-live-bootstrap-hash-mismatch.test.ts: `kubectl exec` into the
- * upgrade Job's "inspector" native sidecar to mutate the new runtime PVC's
- * package.json before the (simulated) commit — deterministic, offline-safe,
- * and exercises the identical inspector-exec read path the orchestrator uses.
+ * The upgrade Job's agent-runner container therefore now drives the exact
+ * same skill-loaded ask_admin → commit_channel_config loop as the initial
+ * bootstrap (see `bootstrap-http-echo.md`), and this suite drives that real
+ * flow end to end through the admin chat interface — no direct Redis publish
+ * simulation remains. `reply_to_bootstrap` already supported the upgrade's
+ * composite `<instance>:upgrade` activeBootstraps key before this fix (see
+ * `handleReplyToBootstrap` in src/admin-shell.ts), so answering the upgrade
+ * Job's port question works exactly like the initial-bootstrap dialogue.
+ *
+ * Nothing here still requires simulation: the MANIFEST_DIVERGENCE rollback
+ * scenario is induced by mutating the runtime PVC via `kubectl exec` into the
+ * "inspector" native sidecar BEFORE answering the port question (the agent
+ * only computes/commits the hash after that answer arrives) — deterministic,
+ * offline-safe, and exercises the identical inspector-exec read path the
+ * orchestrator uses, same technique as
+ * e2e/minikube-live-bootstrap-hash-mismatch.test.ts.
  *
  * `UPGRADE_OLD_PVC_GRACE_SECONDS` is not overridden anywhere in
  * minikube-live-setup.ts, so the grace-period test waits out the real
@@ -58,8 +64,7 @@
  *
  * Pattern after: e2e/minikube-live-channel-src-push.test.ts (full bootstrap
  * dialogue to steady state), e2e/minikube-live-bootstrap-hash-mismatch.test.ts
- * (inspector-exec PVC mutation), e2e/minikube-live-orchestrator-restart.test.ts
- * (direct ioredis client against the live Redis port-forward).
+ * (inspector-exec PVC mutation).
  *
  * Cleanup: afterAll deletes the upgrade Job, all versioned runtime PVCs, the
  * steady-state Deployment/Secret, and restores the original http-echo
@@ -69,11 +74,10 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import Redis from 'ioredis';
+import { waitFor } from './setup.js';
 import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
-  KUBECLAW_LIVE_REDIS_LOCAL_PORT,
 } from './minikube-live-setup.js';
 
 const NAMESPACE = 'kubeclaw-live';
@@ -300,19 +304,6 @@ function getJobEnv(jobName: string): Array<{ name: string; value?: string }> {
   return JSON.parse(r.stdout.trim());
 }
 
-function getJobBootstrapJobId(jobName: string): string {
-  const r = kubectl([
-    'get',
-    'job',
-    jobName,
-    '-n',
-    NAMESPACE,
-    '-o',
-    "jsonpath={.metadata.labels['kubeclaw\\.io/bootstrap-job-id']}",
-  ]);
-  return r.stdout.trim();
-}
-
 function getDeploymentPvcName(instanceName: string): string {
   const r = kubectl([
     'get',
@@ -392,7 +383,6 @@ function deleteAllInstanceResources(): void {
 describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
   let provisioned = false;
   let authHeader = '';
-  let redis: Redis | null = null;
 
   beforeAll(async () => {
     const pwdResult = kubectl([
@@ -428,31 +418,6 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     if (!provisioned) {
       console.warn(`⚠️  Admin port-forward to ${ADMIN_URL} not reachable.`);
       return;
-    }
-
-    // Redis client — same ACL user + port-forward pattern as
-    // e2e/minikube-live-orchestrator-restart.test.ts. The port-forward itself
-    // is already established by globalSetup at KUBECLAW_LIVE_REDIS_LOCAL_PORT.
-    const redisPwd = kubectl([
-      'get',
-      'secret',
-      '-n',
-      NAMESPACE,
-      'kubeclaw-redis',
-      '-o',
-      'jsonpath={.data.admin-password}',
-    ]);
-    if (redisPwd.ok && redisPwd.stdout) {
-      const password = Buffer.from(redisPwd.stdout, 'base64').toString('utf8');
-      redis = new Redis(
-        `redis://orchestrator:${password}@127.0.0.1:${KUBECLAW_LIVE_REDIS_LOCAL_PORT}`,
-        {
-          maxRetriesPerRequest: 20,
-          connectTimeout: 15_000,
-          retryStrategy: (times: number) => Math.min(times * 200, 3_000),
-        },
-      );
-      await redis.ping();
     }
 
     // ── Precondition 1: bootstrap INSTANCE_NAME to full steady state ─────────
@@ -550,15 +515,11 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
         30_000,
       ).catch(() => null);
     }
-    if (redis) {
-      await redis.quit().catch(() => undefined);
-      redis = null;
-    }
   }, 60_000);
 
   // ── Happy path ─────────────────────────────────────────────────────────────
 
-  it('happy path: upgrade_channel creates versioned PVC and upgrade Job', async () => {
+  it('happy path: upgrade_channel creates versioned PVC and upgrade Job with bootstrap-mode env vars', async () => {
     if (!provisioned) return;
 
     await postChatAndCollectReply(
@@ -593,32 +554,36 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     );
     expect(targetHashVar?.value).toBe(V2_MANIFEST_HASH);
     expect(upgradeFromVar?.value).toBe(OLD_PVC_NAME);
+
+    // The fix under test: without these two, agent-runner's main() never
+    // enters bootstrap mode and the upgrade Job's agent could never call
+    // commit_channel_config (see the file header).
+    const skillVar = env.find((e) => e.name === 'KUBECLAW_BOOTSTRAP_SKILL');
+    const channelTypeVar = env.find(
+      (e) => e.name === 'KUBECLAW_BOOTSTRAP_CHANNEL_TYPE',
+    );
+    expect(skillVar?.value).toBe(SKILL_NAME);
+    expect(channelTypeVar?.value).toBe(CHANNEL_TYPE);
   }, 120_000);
 
-  // ── Happy path: simulated commit ─────────────────────────────────────────
-  // See the file header KNOWN GAP note: the upgrade Job's agent does not
-  // currently call commit_channel_config on its own, so this test publishes
-  // the real Redis message the orchestrator listens for directly.
+  // ── Happy path: real commit, driven end to end through the admin chat ────
 
-  it('happy path: Deployment is patched to new PVC after commit_channel_config', async () => {
-    if (!provisioned || !redis) return;
+  it('happy path: Deployment is patched to new PVC after the upgrade agent autonomously calls commit_channel_config', async () => {
+    if (!provisioned) return;
 
-    const bootstrapJobId = getJobBootstrapJobId(UPGRADE_JOB_NAME);
+    // The upgrade Job's agent now genuinely enters bootstrap mode and runs
+    // the bootstrap-http-echo skill, which asks for the port exactly like the
+    // initial bootstrap — see the file header for what changed.
+    const asked = await waitForJobLogsMatch(UPGRADE_JOB_NAME, /port/i, 90_000);
     expect(
-      bootstrapJobId,
-      'upgrade Job missing kubeclaw.io/bootstrap-job-id label',
-    ).toBeTruthy();
+      asked,
+      'upgrade Job did not ask the port question within 90s — agent never entered bootstrap mode',
+    ).toBe(true);
 
-    await redis.publish(
-      `kubeclaw:bootstrap-task:${bootstrapJobId}`,
-      JSON.stringify({
-        type: 'commit_channel_config',
-        bootstrapJobId,
-        channel_type: CHANNEL_TYPE,
-        instance_name: INSTANCE_NAME,
-        secret_data: {},
-        upgradeFromPvc: OLD_PVC_NAME,
-      }),
+    await postChatAndCollectReply(
+      authHeader,
+      `Use port ${CHANNEL_PORT}.`,
+      60_000,
     );
 
     const patched = await pollUntil(
@@ -629,7 +594,7 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
       patched,
       `Deployment runtime volume did not switch to ${V2_PVC_NAME} within 60s`,
     ).toBe(true);
-  }, 90_000);
+  }, 150_000);
 
   it('happy path: old PVC is deleted after grace period', async () => {
     if (!provisioned) return;
@@ -650,13 +615,11 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
   // ── Rollback ───────────────────────────────────────────────────────────────
 
   it('rollback: MANIFEST_DIVERGENCE deletes new PVC, Deployment retains old PVC', async () => {
-    if (!provisioned || !redis) return;
+    if (!provisioned) return;
 
-    // The previous (v1→v2) upgrade Job never exits on its own (KNOWN GAP —
-    // its container falls through to the ordinary agent-runner path, which
-    // has no task to run and never terminates), so it is still occupying
-    // the fixed upgrade Job name. Clear it before starting a new upgrade —
-    // `runUpgrade` does not delete a stale prior upgrade Job itself.
+    // Clear the completed v1→v2 upgrade Job before starting a new upgrade —
+    // `runUpgrade` does not delete a stale prior upgrade Job itself, and both
+    // upgrades share the same fixed Job name.
     kubectl(
       [
         'delete',
@@ -696,22 +659,25 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     );
     expect(jobAppeared).toBe(true);
 
+    // Wait for the agent to reach the port question — Step 1 of
+    // bootstrap-http-echo.md — BEFORE answering it, so the divergence is in
+    // place before the agent (in Step 2) reads package.json to compute the
+    // commit hash.
+    const asked = await waitForJobLogsMatch(UPGRADE_JOB_NAME, /port/i, 90_000);
+    expect(
+      asked,
+      'upgrade Job did not ask the port question within 90s',
+    ).toBe(true);
+
     // Induce divergence deterministically via inspector-exec, same
-    // technique as the Story 176 mismatch suite.
+    // technique as the Story 176 mismatch suite — before the admin answers,
+    // so the agent's Step 2 hash computation reads the mutated file.
     mutateRuntimePackageJson(UPGRADE_JOB_NAME);
 
-    const bootstrapJobId = getJobBootstrapJobId(UPGRADE_JOB_NAME);
-    expect(bootstrapJobId).toBeTruthy();
-    await redis.publish(
-      `kubeclaw:bootstrap-task:${bootstrapJobId}`,
-      JSON.stringify({
-        type: 'commit_channel_config',
-        bootstrapJobId,
-        channel_type: CHANNEL_TYPE,
-        instance_name: INSTANCE_NAME,
-        secret_data: {},
-        upgradeFromPvc: V2_PVC_NAME,
-      }),
+    await postChatAndCollectReply(
+      authHeader,
+      `Use port ${CHANNEL_PORT}.`,
+      60_000,
     );
 
     const newPvcDeleted = await pollUntil(
@@ -727,7 +693,7 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
       getDeploymentPvcName(INSTANCE_NAME),
       'Deployment must still mount the pre-upgrade (v2) PVC after rollback',
     ).toBe(V2_PVC_NAME);
-  }, 150_000);
+  }, 210_000);
 
   it('rollback: instance upgrade key freed after MANIFEST_DIVERGENCE — retry allowed', async () => {
     if (!provisioned) return;
@@ -769,7 +735,9 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
 
     // Clear whatever the previous test left behind so this test starts
     // from a clean slate (no upgrade in flight, no stale versioned PVC
-    // blocking the fixed-name upgrade Job).
+    // blocking the fixed-name upgrade Job). The previous test's upgrade Job
+    // is still waiting on its port question (never answered) — deleting it
+    // is safe cleanup, not an interruption of a completing flow.
     kubectl(
       [
         'delete',
@@ -813,51 +781,61 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
       `second concurrent call returned unexpected status ${resB.status}`,
     ).toBe(true);
 
-    // Give any accepted call's LLM turn + tool execution time to settle.
-      // ponytail: fixed settle-wait + one-shot count assertion below. Under
-      // provider latency this can read Job/PVC state before the upgrade lands,
-      // giving an intermittent false failure. Replace with a poll that retries
-      // the count check (see waitFor in e2e/setup.ts) when a cluster is
-      // available to validate the rewrite against.
-      await sleep(15_000);
-
     // Load-bearing, layer-independent assertion (Story 181 AC3): regardless
     // of which layer rejected the race, only one upgrade Job and one new
-    // versioned PVC may exist.
-    const jobCount = kubectl([
-      'get',
-      'job',
-      '-n',
-      NAMESPACE,
-      '-l',
-      `kubeclaw-channel=${INSTANCE_NAME},kubeclaw.io/upgrade=true`,
-      '-o',
-      'jsonpath={.items[*].metadata.name}',
-    ])
-      .stdout.trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    expect(
-      jobCount.length,
-      `expected exactly one upgrade Job, found ${jobCount.join(',')}`,
-    ).toBe(1);
+    // versioned PVC may exist. Poll (rather than a fixed sleep) so the
+    // common case resolves fast and a genuinely-broken case (an extra
+    // Job/PVC that never converges to 1) still fails after the same
+    // worst-case wait as the fixed sleep it replaces.
+    let jobNames: string[] = [];
+    let pvcNames: string[] = [];
+    const countJobs = () => {
+      jobNames = kubectl([
+        'get',
+        'job',
+        '-n',
+        NAMESPACE,
+        '-l',
+        `kubeclaw-channel=${INSTANCE_NAME},kubeclaw.io/upgrade=true`,
+        '-o',
+        'jsonpath={.items[*].metadata.name}',
+      ])
+        .stdout.trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      return jobNames;
+    };
+    const countPvcs = () => {
+      pvcNames = kubectl([
+        'get',
+        'pvc',
+        '-n',
+        NAMESPACE,
+        '-l',
+        `kubeclaw-channel=${INSTANCE_NAME},kubeclaw.io/runtime=true`,
+        '-o',
+        'jsonpath={.items[*].metadata.name}',
+      ])
+        .stdout.trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      return pvcNames;
+    };
+    await waitFor(
+      () => countJobs().length === 1 && countPvcs().length === 1,
+      20_000,
+      1000,
+    ).catch(() => {
+      // fall through to the assertions below for a clear per-resource failure message
+    });
 
-    const pvcCount = kubectl([
-      'get',
-      'pvc',
-      '-n',
-      NAMESPACE,
-      '-l',
-      `kubeclaw-channel=${INSTANCE_NAME},kubeclaw.io/runtime=true`,
-      '-o',
-      'jsonpath={.items[*].metadata.name}',
-    ])
-      .stdout.trim()
-      .split(/\s+/)
-      .filter(Boolean);
     expect(
-      pvcCount.length,
-      `expected exactly one new versioned runtime PVC, found ${pvcCount.join(',')}`,
+      jobNames.length,
+      `expected exactly one upgrade Job, found ${jobNames.join(',')}`,
+    ).toBe(1);
+    expect(
+      pvcNames.length,
+      `expected exactly one new versioned runtime PVC, found ${pvcNames.join(',')}`,
     ).toBe(1);
   }, 60_000);
 });
