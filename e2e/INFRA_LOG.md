@@ -73,6 +73,32 @@ and a repeatability proof needs two runs. So:
 Selected by `KC_E2E_PHASE`. Verified no destructive file leaks into the parallel
 phase. Commits `0366ea6` (serial default), two-phase split added later.
 
+### 2.6 The quarantine had to grow from 15 files to 50 — and it still may not be enough
+
+Two two-phase runs at the same commit, same 128-file parallel phase:
+
+| Run | Tests failed | Tests passed |
+|-----|--------------|--------------|
+| T1  | **3**        | 774          |
+| T2  | **28**       | 720          |
+
+Still not repeatable. The 15-file quarantine (grep for `delete pod` / `rollout
+restart`) was too narrow. A broader search for cluster mutation —
+`kubectl apply|patch|delete`, `helm install|upgrade|uninstall`, `rollout restart` —
+finds **50 of 128 files**, and only **10** files in the whole suite isolate
+themselves with `setupTestCluster` (own namespace + helm release).
+
+So roughly **40 files mutate shared cluster state with no isolation**. That is an
+architectural property of the suite, not a race that can be patched in the
+harness. Parallelism is only safe for files that either touch nothing shared or
+own their own namespace.
+
+Quarantine now covers all 50 mutating files: parallel phase = 76 files.
+
+**The real fix, if fast parallel runs are wanted:** migrate the unisolated
+mutating files onto `setupTestCluster` (per-test namespace + release), the
+pattern 10 files already use. That is a substantial refactor, not a config change.
+
 ### 2.2 `probeLiveLlm` could not tell the mock from a real provider
 `LIVE_BASE_URL` defaults to `http://localhost:11434/v1` — Ollama's port, which
 is **exactly what `e2e/lib/mock-llm-server.ts` binds**. The mock answers
