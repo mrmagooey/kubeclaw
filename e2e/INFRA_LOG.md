@@ -135,10 +135,14 @@ The connect-retry loop and the bounded/swallowed `beforeEach` cleanup are both
 
 ### 3.1 Counting `✓`/`×` while ignoring `↓` skips
 ~92% of this suite skips. Grepping only for pass/fail lines makes a healthy run
-look catastrophically slow. **This happened twice** and produced a fictional
-"7+ hour serial suite" figure, which I then used to justify killing a perfectly
-good serial run and switching to parallel. Both the panic and the decision were
-wrong.
+look catastrophically slow. **This happened twice.** It caused a *parallel* run
+at 92/143 files — perfectly healthy — to be misread as stalled.
+
+The follow-on error was worse: having spotted the miscount, I then applied the
+correction to the *serial* run too and declared its "~7h" estimate fictional. It
+was not. Measured properly by files-touched, serial really is ~3 min/file ≈ 7h.
+So a correct number was discarded along with an incorrect one. **Check which run
+a correction actually applies to before generalising it.**
 
 Correct progress check:
 ```
