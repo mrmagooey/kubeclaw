@@ -374,11 +374,22 @@ export async function startMockLLMServer(
     }
   }
 
-  // We're establishing a brand-new real server — reset the shared counter
-  // in case a previous run left a stale value behind.
-  try {
-    fs.writeFileSync(REFCOUNT_FILE, '0');
-  } catch {}
+  // We're establishing a brand-new real server. Register ourselves as a
+  // holder — do NOT reset the file.
+  //
+  // This used to `writeFileSync(REFCOUNT_FILE, '0')` "in case a previous run
+  // left a stale value behind". That was a leftover from the bare-count era
+  // and it is both redundant and actively harmful now that holders are PIDs:
+  //   - redundant, because livePids() already drops dead holders, which is the
+  //     whole reason the scheme moved to PIDs;
+  //   - harmful, because it erases the registrations of forks that are using
+  //     the server RIGHT NOW. Measured in a parallel run: one fork took this
+  //     path, wiped a peer's PID, then saw refcount 0 at teardown and closed
+  //     the shared server out from under it — mock-llm-toolcall.test.ts failed
+  //     all 6 tests with "fetch failed".
+  // It also never registered the owner itself, so the owner was invisible to
+  // its own refcount.
+  bumpRefCount(1);
 
   config = createMockLLMServer(overrides);
 
@@ -484,14 +495,19 @@ export async function startMockLLMServer(
 
 export async function stopMockLLMServer(): Promise<void> {
   usageCount--;
-  const remaining = bumpRefCount(-1);
 
   if (usageCount > 0) {
+    // Still in use *within this process* — we remain a holder, so do NOT
+    // release our shared registration yet. Releasing here would advertise us
+    // as finished while we keep issuing requests, letting a peer close the
+    // shared server out from under us.
     console.log(
       `[Mock LLM] Server still in use (count: ${usageCount}), not stopping`,
     );
     return;
   }
+
+  const remaining = bumpRefCount(-1);
 
   if (!server) {
     // Shadow instance — we never held the real listener, nothing to close.
