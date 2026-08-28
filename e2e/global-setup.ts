@@ -1,5 +1,6 @@
 import { execSync, spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'fs';
+import { createConnection } from 'net';
 import { join } from 'path';
 
 import { installCertManager } from '../setup/cert-manager.js';
@@ -105,6 +106,31 @@ async function waitForRedisPod(): Promise<void> {
  *
  * Runs once before all test suites
  */
+
+/**
+ * Resolve once nothing is accepting connections on `port`, or after `timeoutMs`.
+ * Returns true if the port became free, false on timeout (caller decides whether
+ * that is fatal — the subsequent bind will produce the clearer error).
+ */
+async function waitForPortFree(port: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const inUse = await new Promise<boolean>((resolve) => {
+      const sock = createConnection({ port, host: '127.0.0.1' });
+      const done = (v: boolean) => {
+        sock.destroy();
+        resolve(v);
+      };
+      sock.once('connect', () => done(true));
+      sock.once('error', () => done(false));
+      setTimeout(() => done(false), 1000);
+    });
+    if (!inUse) return true;
+    await sleep(250);
+  }
+  return false;
+}
+
 export default async function setup() {
   console.log('🚀 E2E Global Setup starting...\n');
 
@@ -529,7 +555,14 @@ export default async function setup() {
     ['-f', `port-forward.*${KUBECLAW_REDIS_LOCAL_PORT}:6379`],
     { stdio: 'pipe' },
   );
-  await sleep(500);
+  // A fixed sleep here is not enough. `pkill` returns as soon as the signal is
+  // sent, but the old holder's socket can stay bound for longer — and the
+  // forward is a `bash -c "while true; do kubectl ..."` wrapper, so the inner
+  // kubectl is a separate process that may outlive its parent by a moment.
+  // Observed in practice: killing a run and immediately starting the next one
+  // made global-setup fail with "port-forward failed after 30s", because 500ms
+  // had elapsed but the port was still held. Poll until it is actually free.
+  await waitForPortFree(KUBECLAW_REDIS_LOCAL_PORT, 20_000);
 
   // `kubectl port-forward svc/X` resolves to a single backing pod at start
   // time and does not follow the service if that pod is deleted/replaced
