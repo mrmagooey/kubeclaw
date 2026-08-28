@@ -40,6 +40,7 @@
  *     --config vitest.e2e.config.ts specialist-mention-routing
  */
 
+import { kubeContext } from './lib/kube-context.js';
 import {
   describe,
   it,
@@ -49,7 +50,6 @@ import {
 } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY, probeLiveLlm }
-import { kubeContext } from './lib/kube-context.js';
   from './lib/live-llm.js';
 
 // ─── Constants ──────────────────────────────────────────────────────────────

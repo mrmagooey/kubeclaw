@@ -25,6 +25,7 @@
  *  - KUBECLAW_SKIP_HELM_INSTALL=true (prevent global-setup from racing install)
  */
 
+import { kubeContext } from './lib/kube-context.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync, spawn, spawnSync } from 'child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
@@ -32,7 +33,6 @@ import { tmpdir } from 'os';
 import path from 'path';
 import type { ChildProcess } from 'child_process';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY, probeLiveLlm }
-import { kubeContext } from './lib/kube-context.js';
   from './lib/live-llm.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
