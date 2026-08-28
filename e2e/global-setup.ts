@@ -637,6 +637,15 @@ export default async function setup() {
   process.env.REDIS_URL = process.env.KUBECLAW_REDIS_URL;
 
   console.log('✅ E2E Global Setup complete\n');
+
+  // Return the teardown so vitest actually runs it. A NAMED `teardown` export
+  // is only honoured when setup is also a named `setup` export; with a default
+  // export as setup, vitest never calls it. This file has had a default export
+  // and a named teardown for its whole life, so the teardown below — killing
+  // the redis port-forward, `helm uninstall`, deleting the namespace — has
+  // never once executed. That is why the cluster accumulates leaked
+  // deployments and stray port-forwards across runs.
+  return teardown;
 }
 
 /**
@@ -676,7 +685,11 @@ function sweepLeakedGroupCapabilities(): void {
       '-n',
       NAMESPACE,
       '-o',
-      'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}',
+      // NB: the backslashes must survive into the argv kubectl receives. A
+      // single-quoted TS string turns \t / \n into real control characters,
+      // and kubectl's jsonpath parser then dies with "unterminated quoted
+      // string" — silently, because we ignore a non-zero exit.
+      'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.metadata.creationTimestamp}{"\\n"}{end}',
     ],
     { encoding: 'utf8', stdio: 'pipe' },
   );
