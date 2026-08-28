@@ -562,7 +562,25 @@ export default async function setup() {
   // Observed in practice: killing a run and immediately starting the next one
   // made global-setup fail with "port-forward failed after 30s", because 500ms
   // had elapsed but the port was still held. Poll until it is actually free.
-  await waitForPortFree(KUBECLAW_REDIS_LOCAL_PORT, 20_000);
+  if (!(await waitForPortFree(KUBECLAW_REDIS_LOCAL_PORT, 10_000))) {
+    // Still held. Waiting politely is not enough: an interrupted run leaves an
+    // orphaned `kubectl port-forward` (the inner child of the bash restart
+    // wrapper) that survives its parent, and `pkill -f` above can miss it if
+    // the cmdline differs. Evict whoever actually owns the socket, by PID.
+    const owner = spawnSync(
+      'bash',
+      ['-c', `ss -ltnp 2>/dev/null | grep ':${KUBECLAW_REDIS_LOCAL_PORT} ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | head -1`],
+      { encoding: 'utf8' },
+    );
+    const pid = parseInt((owner.stdout || '').trim(), 10);
+    if (Number.isInteger(pid) && pid > 0) {
+      console.log(`   Port ${KUBECLAW_REDIS_LOCAL_PORT} still held by pid ${pid} — evicting`);
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+    await waitForPortFree(KUBECLAW_REDIS_LOCAL_PORT, 15_000);
+  }
 
   // `kubectl port-forward svc/X` resolves to a single backing pod at start
   // time and does not follow the service if that pod is deleted/replaced
