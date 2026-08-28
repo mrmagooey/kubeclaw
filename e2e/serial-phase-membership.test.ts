@@ -99,4 +99,27 @@ describe('serial phase membership', () => {
         `exactly as they did in the parallel phase. Move them to SERIAL_ONLY.`,
     ).toEqual([]);
   });
+
+  it('no two BOUNDED files share a Kubernetes namespace', () => {
+    // BOUNDED files run concurrently, so two of them installing into the same
+    // namespace race each other's helm release. Five files share
+    // 'kubeclaw-test-pgc' — they are deliberately NOT all in BOUNDED for this
+    // reason. Own-namespace is the property that makes a file safe here.
+    const nsRe = /'(kubeclaw-(?:e2e|test)-[a-z0-9-]+)'/g;
+    const byNs = new Map<string, string[]>();
+    for (const rel of listFromConfig('BOUNDED')) {
+      const src = readFileSync(join(process.cwd(), rel), 'utf8');
+      for (const ns of new Set(
+        Array.from(src.matchAll(nsRe)).map((m) => m[1]),
+      )) {
+        byNs.set(ns, [...(byNs.get(ns) ?? []), rel]);
+      }
+    }
+    const clashes = [...byNs.entries()].filter(([, files]) => files.length > 1);
+    expect(
+      clashes.map(([ns, files]) => `${ns}: ${files.join(', ')}`),
+      'These BOUNDED files share a namespace and would race each other. ' +
+        'Move all but one to SERIAL_ONLY, or give them separate namespaces.',
+    ).toEqual([]);
+  });
 });
