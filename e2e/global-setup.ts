@@ -567,17 +567,42 @@ export default async function setup() {
     // orphaned `kubectl port-forward` (the inner child of the bash restart
     // wrapper) that survives its parent, and `pkill -f` above can miss it if
     // the cmdline differs. Evict whoever actually owns the socket, by PID.
-    const owner = spawnSync(
-      'bash',
-      ['-c', `ss -ltnp 2>/dev/null | grep ':${KUBECLAW_REDIS_LOCAL_PORT} ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | head -1`],
-      { encoding: 'utf8' },
-    );
-    const pid = parseInt((owner.stdout || '').trim(), 10);
-    if (Number.isInteger(pid) && pid > 0) {
-      console.log(`   Port ${KUBECLAW_REDIS_LOCAL_PORT} still held by pid ${pid} — evicting`);
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {}
+    // Evict EVERY holder, repeatedly — not just the first.
+    //
+    // Killing the bash restart wrapper does not kill the `kubectl` it most
+    // recently spawned; that child is orphaned and keeps the socket. Each
+    // interrupted run therefore leaves behind another orphan, and they
+    // accumulate. Observed live: two orphaned `kubectl port-forward ...
+    // 16379:6379` processes from earlier killed runs, one holding the port
+    // and one queued behind it.
+    //
+    // The previous implementation took `head -1` and evicted a single PID, so
+    // with two or more orphans it killed one and the next immediately bound
+    // the port — the eviction could never converge and setup hung. Loop until
+    // the port is genuinely free.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const owners = spawnSync(
+        'bash',
+        [
+          '-c',
+          `ss -ltnp 2>/dev/null | grep ':${KUBECLAW_REDIS_LOCAL_PORT} ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u`,
+        ],
+        { encoding: 'utf8' },
+      );
+      const pids = (owners.stdout || '')
+        .split('\n')
+        .map((l) => parseInt(l.trim(), 10))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (pids.length === 0) break;
+      console.log(
+        `   Port ${KUBECLAW_REDIS_LOCAL_PORT} still held by pid(s) ${pids.join(', ')} — evicting`,
+      );
+      for (const pid of pids) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {}
+      }
+      if (await waitForPortFree(KUBECLAW_REDIS_LOCAL_PORT, 5_000)) break;
     }
     await waitForPortFree(KUBECLAW_REDIS_LOCAL_PORT, 15_000);
   }
@@ -697,7 +722,11 @@ function sweepLeakedGroupCapabilities(): void {
 
   // <capability>-<10-hex-char group hash>, the per-group reconciler's scheme.
   const perGroup = /^[a-z0-9-]+-[0-9a-f]{10}$/;
-  const STALE_AFTER_MS = 60 * 60 * 1000;
+  // 10 min: a full parallel run is ~2 min, so this cannot match anything the
+  // run that just finished created, while still reclaiming fast enough to
+  // keep up with back-to-back runs. At 1h the leak outpaced the sweep
+  // (deployments climbed 32 -> 34 -> 36 across three consecutive runs).
+  const STALE_AFTER_MS = 10 * 60 * 1000;
   const cutoff = Date.now() - STALE_AFTER_MS;
   const stale = res.stdout
     .split('\n')
@@ -725,9 +754,21 @@ export async function teardown() {
 
   if (portForwardProcess) {
     try {
-      portForwardProcess.kill();
+      // Kill the whole process GROUP, not just the bash wrapper. The wrapper
+      // is spawned detached, so it leads its own group; killing only the
+      // wrapper leaves the `kubectl port-forward` it most recently spawned
+      // running as an orphan, still holding the port. Those orphans
+      // accumulate across interrupted runs and eventually stall setup.
+      if (portForwardProcess.pid) {
+        process.kill(-portForwardProcess.pid, 'SIGKILL');
+      }
     } catch {
-      // Best-effort — process may have already exited
+      // Group already gone — fall back to killing the wrapper alone.
+      try {
+        portForwardProcess.kill();
+      } catch {
+        // Best-effort — process may have already exited
+      }
     }
     portForwardProcess = null;
   }
