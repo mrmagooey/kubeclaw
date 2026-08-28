@@ -66,10 +66,19 @@ export default defineConfig({
     // interleaving is enough to race shared in-process singletons (e.g.
     // the mock LLM server's response queue in e2e/lib/mock-llm-server.ts)
     // even though only one fork is ever running.
-    fileParallelism: process.env.CI !== 'true',
+    // Serial, single-fork ALWAYS — not just under CI. Measured: two full runs
+    // at the same commit gave 6 failures and 17 failures with almost disjoint
+    // failure sets, because parallel files race the shared mock LLM server
+    // (one OS port, per-file module state), the shared kubectl port-forward,
+    // and the shared cluster — state-persistence.test.ts deliberately deletes
+    // the Redis pod out from under whatever else is running. A suite whose
+    // result depends on scheduling order cannot be used to judge a change.
+    // Serial is slower; a reproducible result is worth more than the minutes.
+    // Override with KC_E2E_PARALLEL=1 only to deliberately hunt races.
+    fileParallelism: process.env.KC_E2E_PARALLEL === '1',
     poolOptions: {
       forks: {
-        singleFork: process.env.CI === 'true',
+        singleFork: process.env.KC_E2E_PARALLEL !== '1',
       },
     },
     bail: 0,
