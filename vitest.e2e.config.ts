@@ -19,7 +19,14 @@ import { defineConfig } from 'vitest/config';
 //       each time (run 1: tool-job-oomkill; run 2: gif-webp-attachment,
 //       tool-job-timeout) — the single largest source of run-to-run churn.
 //
-// e2e/serial-phase-membership.test.ts enforces (2) automatically.
+//   (3) It asserts on mutable state of the ONE shared mock-LLM server
+//       (port 11434), whose tool-call queue is global. Any neighbour issuing
+//       a chat completion dequeues an entry, so FIFO assertions fail with
+//       "expected 'second_tool' to be 'first_tool'". Observed once in five
+//       runs — rare, but it is a guaranteed race, not a flake.
+//
+// e2e/serial-phase-membership.test.ts enforces (2) automatically. (1) and (3)
+// still need a human to notice; add the file and say which reason applies.
 //
 // So the suite runs in two phases (see the test:e2e script):
 //   phase "parallel"  — everything else, in parallel, fast
@@ -54,6 +61,7 @@ const DESTRUCTIVE = [
   'e2e/inbound-message-persistence.test.ts',
   'e2e/message-id-ack.test.ts',
   'e2e/method-not-allowed.test.ts',
+  'e2e/mock-llm-toolcall.test.ts',
   'e2e/orchestrator-metrics.test.ts',
   'e2e/orchestrator-restart-resilience.test.ts',
   'e2e/orchestrator.test.ts',
