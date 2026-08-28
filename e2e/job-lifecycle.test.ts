@@ -23,7 +23,16 @@ function createLifecycleJob(jobName: string, marker: string): boolean {
     metadata: { name: jobName, namespace: NAMESPACE },
     spec: {
       ttlSecondsAfterFinished: 120,
-      activeDeadlineSeconds: 60,
+      // 240s, not 60s. This is a KUBERNETES-side deadline: the API server kills
+      // the Job when it expires, no matter how long the client is willing to
+      // wait. Under an 83-file parallel run the pod's schedule + image-pull
+      // alone can exceed 60s, so the Job was being killed and the test failed
+      // with DeadlineExceededError. Raising only the client-side
+      // waitForJobCompletion budget (done first) did NOT fix it — wrong knob.
+      // Must stay above the 150s client wait so the client is the binding
+      // constraint on the success path. The deliberate deadline-exceeded test
+      // below sets its own 5s value and is unaffected.
+      activeDeadlineSeconds: 240,
       backoffLimit: 0,
       template: {
         spec: {
