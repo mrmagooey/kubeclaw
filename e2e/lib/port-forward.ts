@@ -62,7 +62,60 @@ function sleep(ms: number): Promise<void> {
 
 /** Best-effort: kill anything already bound to `port`. Never throws. */
 export function freePort(port: number): void {
-  spawnSync('fuser', ['-k', `${port}/tcp`], { stdio: 'ignore' });
+  reclaimPort(port);
+}
+
+/**
+ * Reclaim `port` from anything still holding it, including orphans left by a
+ * PREVIOUS run that was killed before its teardown ran.
+ *
+ * `fuser -k` (what this used to be) is not enough on its own. With
+ * `reconnect: true` the forward is a detached
+ * `bash -c 'while true; do kubectl ...; done'` wrapper: kill the `kubectl` that
+ * holds the socket and the wrapper respawns it within `reconnectDelaySec`, so
+ * the port is never actually free and the eviction never converges. Measured on
+ * a live host: FOUR orphaned wrappers plus two orphaned `kubectl` children all
+ * fighting over port 14122, left by four runs killed mid-flight.
+ *
+ * Detached wrappers survive their parent by design (that is what makes the
+ * forward outlive vitest's fork transitions), so a killed run always leaks one.
+ * Startup must therefore be self-healing: kill the WRAPPERS first so nothing
+ * respawns, then evict whoever still owns the socket, and verify.
+ */
+export function reclaimPort(port: number): void {
+  // 1. Wrappers and their kubectl children, matched on this exact local port.
+  //    The `[^0-9]` guard stops port 1412 from matching 14122.
+  spawnSync('pkill', ['-f', `port-forward.*[^0-9]${port}:`], {
+    stdio: 'ignore',
+  });
+  spawnSync('pkill', ['-f', `while true; do kubectl.*[^0-9]${port}:`], {
+    stdio: 'ignore',
+  });
+
+  // 2. Whoever still owns the socket, by PID — all of them, not just the first.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const owners = spawnSync(
+      'bash',
+      [
+        '-c',
+        `ss -ltnp 2>/dev/null | grep ':${port} ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u`,
+      ],
+      { encoding: 'utf8' },
+    );
+    const pids = (owners.stdout || '')
+      .split('\n')
+      .map((l) => parseInt(l.trim(), 10))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (pids.length === 0) return;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+    spawnSync('sleep', ['0.3']);
+  }
 }
 
 /**
@@ -126,8 +179,13 @@ export async function waitForPortOpen(
 export async function startPortForward(
   opts: PortForwardOpts,
 ): Promise<PortForwardHandle> {
+  // Always reclaim, not just when the caller opts in. Orphans from a killed
+  // run are not the caller's fault and affect every caller equally: whoever
+  // forwards this port next inherits a wrapper that keeps stealing it back.
+  // Scoped to this one local port, and ports are unique per test file, so this
+  // cannot disturb a concurrently-running file.
+  reclaimPort(opts.localPort);
   if (opts.freePortFirst) {
-    freePort(opts.localPort);
     await sleep(1000);
   }
 
