@@ -816,3 +816,62 @@ loop" as a finding about the suite. It was a defect in my own `--set` list.
 
 When profiling something the tests do, copy the tests' invocation exactly —
 paraphrasing it measures a configuration nobody runs.
+
+---
+
+## 18. Where the ~100s of a helm install actually goes
+
+Instrumented a single install of the standard e2e configuration, capturing pod
+conditions, container start/finish times and the full event stream against a
+common T0. Critical path is the **channel pod, Ready at +94s**.
+
+| phase | window | cost | what is happening |
+|---|---|---|---|
+| helm apply | 0 → 5s | **5s** | manifests applied; PVCs created |
+| PVC provisioning | 5 → 6s | **1s** | minikube-hostpath is fast |
+| scheduler backoff | 6 → 20s | **14s** | see below |
+| mount + init sequencing | 20 → 51s | **31s** | FailedMount retry, then 2 init containers |
+| container start → Ready | 51 → 94s | **43s** | app listens ~6s in; rest is probe lag |
+
+### The 14s scheduler backoff is avoidable
+
+At +5s every pod fails to schedule:
+
+```
+FailedScheduling: 0/1 nodes are available: pod has unbound immediate PersistentVolumeClaims
+```
+
+The PVCs finish provisioning at +6s — but the pods are not scheduled until
++20/+25/+26s. That gap is the scheduler's exponential backoff after the failed
+attempt, not real work. The cause is `immediate` volume binding: pods are created
+before their PVCs bind, so the first scheduling attempt is guaranteed to fail.
+A `WaitForFirstConsumer` storage class (or `emptyDir` for tests that do not
+assert on persistence) removes the failed attempt entirely.
+
+### The orchestrator's 30s probe delay is real but NOT on the critical path
+
+Orchestrator: container starts at +47s, Ready at +79s = 32s, which is almost
+exactly its `readinessProbe.initialDelaySeconds: 30`. So that 30s is pure dead
+time — **and this explains why the `probes.fastStartup` experiment in §17 showed
+no gain.** Shortening it moves the orchestrator from 79s to ~50s, but the channel
+is Ready at 94s, so the install finishes no sooner. Fixing the orchestrator probe
+only pays off if the channel's 43s is fixed too.
+
+### The channel's 43s is only partly explained
+
+The app logs `HTTP channel listening` ~6s after its first log line, and `/readyz`
+gates only on db + redis (checked: it does **not** wait for the orchestrator, so
+the obvious dependency hypothesis is wrong). Yet the first probe fails at +64s
+with connection refused and the pod is not Ready until +94s. With
+`periodSeconds: 10` the probe cadence accounts for at most ~10s of that.
+
+**~30s here remains unexplained and needs in-pod instrumentation to attribute.**
+Recorded as open rather than guessed at.
+
+### Ranked levers
+
+1. **~30s** — the channel's unexplained readiness lag (investigate first; it is
+   both the largest block and the critical path).
+2. **~14s** — scheduler backoff, fixed by `WaitForFirstConsumer`/`emptyDir`.
+3. **~10s** — probe cadence (`periodSeconds: 10` → 2) on the channel.
+4. **~28s** — orchestrator `initialDelaySeconds: 30`, but only after (1).
