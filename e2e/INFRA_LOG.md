@@ -286,6 +286,32 @@ fixed to run both and OR the exit codes.
 
 ---
 
+## 6b. Serial determinism — measured
+
+Same 4 files (`tool-job`, `redis-acl-isolation`, `unicode-roundtrip`,
+`job-lifecycle`), run twice serially, failure sets diffed:
+
+```
+RUN 1: Test Files 4 passed (4) | Tests 22 passed (22)
+RUN 2: Test Files 4 passed (4) | Tests 22 passed (22)
+FAILURE SET DIFF: IDENTICAL
+```
+
+Two of those files (`redis-acl-isolation`, `tool-job`) are exactly the ones that
+diverged between the two parallel runs. They are stable under serial execution.
+
+**Caveat, stated honestly:** both runs were green, so the diff was empty-vs-empty.
+That demonstrates *stability*, not that identical failures reproduce. A stronger
+proof would sample files with known persistent failures. Full-suite serial
+repeatability was never measured — it needs 2 × ~7h.
+
+**Current recommendation:** serial (`npm run test:e2e`, the committed default) is
+the configuration to trust. Two-phase (`test:e2e:2phase`) is faster and much
+better than all-parallel, but is **demonstrably not repeatable** (T1=3 failures,
+T2=28) and should only be used for quick signal, never to judge a change.
+
+---
+
 ## 7. Definition of done
 
 **Two consecutive serial runs producing the same failure set.** Not a lower
