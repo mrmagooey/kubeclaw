@@ -19,20 +19,55 @@ const PID_FILE = path.join(process.cwd(), 'e2e', '.mock-llm-pid');
 // Replace with a proper lock/IPC primitive if this ever races in practice.
 const REFCOUNT_FILE = path.join(process.cwd(), 'e2e', '.mock-llm-refcount');
 
-function readRefCount(): number {
+// Stored as one PID per line, NOT a bare count. A bare count leaks: if a run is
+// killed (Ctrl-C, a harness stopping a background job, a crashed fork) its
+// decrement never happens, the count never returns to 0, and from then on every
+// owner teardown burns the full 30s wait below — permanently, across runs, until
+// someone deletes the file by hand. Observed exactly that: a leaked count of 3.
+// PIDs are self-healing because a dead holder can be detected and dropped.
+function livePids(): number[] {
+  let raw: string;
   try {
-    return parseInt(fs.readFileSync(REFCOUNT_FILE, 'utf-8'), 10) || 0;
+    raw = fs.readFileSync(REFCOUNT_FILE, 'utf-8');
   } catch {
-    return 0;
+    return [];
   }
+  const pids = raw
+    .split('\n')
+    .map((l) => parseInt(l.trim(), 10))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return pids.filter((pid) => {
+    try {
+      process.kill(pid, 0); // existence check only, sends no signal
+      return true;
+    } catch {
+      return false; // holder died without releasing — drop it
+    }
+  });
+}
+
+function writePids(pids: number[]): void {
+  try {
+    if (pids.length === 0) fs.unlinkSync(REFCOUNT_FILE);
+    else fs.writeFileSync(REFCOUNT_FILE, pids.join('\n'));
+  } catch {}
+}
+
+function readRefCount(): number {
+  return livePids().length;
 }
 
 function bumpRefCount(delta: number): number {
-  const next = Math.max(0, readRefCount() + delta);
-  try {
-    fs.writeFileSync(REFCOUNT_FILE, String(next));
-  } catch {}
-  return next;
+  const pids = livePids();
+  const self = process.pid;
+  if (delta > 0) {
+    if (!pids.includes(self)) pids.push(self);
+  } else if (delta < 0) {
+    const i = pids.indexOf(self);
+    if (i !== -1) pids.splice(i, 1);
+  }
+  writePids(pids);
+  return pids.length;
 }
 
 export interface MockResponseTemplate {
