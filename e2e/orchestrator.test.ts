@@ -1,37 +1,59 @@
 /**
  * Real Orchestrator E2E Tests
  *
- * Tests the actual orchestrator running in Kubernetes, not mocked.
+ * Tests the actual orchestrator running in Kubernetes, not mocked. Deploys
+ * its own orchestrator + Redis via Helm into an isolated namespace
+ * (kubeclaw-e2e-orchestrator) — no shared `kubeclaw` namespace dependency,
+ * so this file's `kubectl delete pods -l e2e-test=true` and its Redis
+ * publishes ('kubeclaw:spawn-agent-job', 'kubeclaw:messages', etc.) never
+ * touch what other e2e files rely on. See the NAMESPACE/RELEASE comment
+ * above for the isolation rationale.
+ *
+ * The orchestrator boots without any channel configured (channels run in
+ * dedicated pods and are optional at orchestrator startup), so no channel
+ * credentials are required — the IRC integration sub-suite below drives the
+ * orchestrator directly over Redis rather than through an in-cluster channel
+ * pod.
+ *
  * Prerequisites:
  * - Kubernetes cluster accessible (minikube or real)
- * - Redis deployed in the cluster
- * - Docker running locally to build the image
+ * - kubeclaw-orchestrator:e2e-test image pre-loaded (see e2e/global-setup.ts)
  *
  * Running:
- *   npm run test:e2e -- --testNamePattern='Real Orchestrator'
- *
- * Note: The orchestrator requires at least one messaging channel (WhatsApp, Telegram,
- * Slack, etc.) to be configured. Without channel credentials, the orchestrator will
- * fail to start with "No channels connected". In this case, tests will verify:
- * - Docker image builds correctly
- * - Pod is created and attempts to start
- * - Redis connection is established
- * - Full integration tests are skipped gracefully
+ *   npx vitest run --config vitest.e2e.config.ts e2e/orchestrator.test.ts
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync, spawnSync } from 'child_process';
-import { requireKubernetes, getSharedRedis, getNamespace, redisAvailable } from './setup.js';
+import { isKubernetesAvailable } from './setup.js';
+import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
 
-const NAMESPACE = getNamespace();
+// Own namespace/release — not the shared `kubeclaw` one — so this file's
+// Redis publishes, `kubectl delete pods -l e2e-test=true`, and job-creation
+// polling never touch the orchestrator/Redis other e2e files depend on. This
+// file deploys its own orchestrator + Redis via Helm (see beforeAll) and
+// talks to them through their own port-forward, mirroring the pattern used
+// by e2e/redis-acl-isolation.test.ts and e2e/group-queue-concurrency.test.ts.
+const NAMESPACE =
+  process.env.ORCHESTRATOR_E2E_NAMESPACE || 'kubeclaw-e2e-orchestrator';
+const RELEASE = 'ke2e-orchestrator';
+const CHART_DIR = './helm/kubeclaw';
 const ORCHESTRATOR_APP = 'kubeclaw-orchestrator';
 const TEST_LABEL = 'e2e-test=true';
+/** Unique local port — does not clash with any other e2e port-forward. */
+const REDIS_LOCAL_PORT = 16384;
+const REDIS_PASSWORD = 'e2e-orchestrator-redis-pass';
+const REDIS_URL = `redis://orchestrator:${REDIS_PASSWORD}@localhost:${REDIS_LOCAL_PORT}`;
 
 let orchestratorAvailable = false;
-let orchestratorPodName = '';
 
-// Evaluated at module-load time (after global setup.ts beforeAll has run).
-// When false, describe.skipIf reports all tests as SKIPPED, not passed.
-const redisIsUp = redisAvailable();
+// Evaluated at module-load time. When false, describe.skipIf reports all
+// tests as SKIPPED, not passed.
+const clusterAvailable = isKubernetesAvailable();
+
+// Assigned in beforeAll before orchestratorAvailable is set true; every test
+// body that touches `redis` first checks `if (!orchestratorAvailable) ctx.skip();`.
+let redis: import('ioredis').default;
+let redisPortForward: PortForwardHandle | null = null;
 
 interface KubernetesPod {
   metadata: {
@@ -71,212 +93,36 @@ interface KubernetesJob {
   };
 }
 
-const FAILURE_STATES = [
-  'Error',
-  'CrashLoopBackOff',
-  'ImagePullBackOff',
-  'CreateContainerConfigError',
-  'Evicted',
-  'ErrImagePull',
-  'InvalidImageName',
-  'ContainerCannotRun',
-  'CreateContainerError',
-];
-
-function getPodFailureDetails(pod: KubernetesPod): string {
-  const parts: string[] = [];
-
-  parts.push(`Pod: ${pod.metadata.name}`);
-  parts.push(`Phase: ${pod.status.phase}`);
-
-  if (pod.status.reason) {
-    parts.push(`Reason: ${pod.status.reason}`);
-  }
-
-  if (pod.status.message) {
-    parts.push(`Message: ${pod.status.message}`);
-  }
-
-  if (pod.status.containerStatuses && pod.status.containerStatuses.length > 0) {
-    pod.status.containerStatuses.forEach((container) => {
-      const state = container.state;
-      const waiting = state.waiting as
-        | { reason?: string; message?: string }
-        | undefined;
-      const terminated = state.terminated as
-        | { exitCode?: number; reason?: string; message?: string }
-        | undefined;
-
-      if (waiting) {
-        parts.push(
-          `Container "${container.name}" waiting: ${waiting.reason || 'unknown reason'}`,
-        );
-        if (waiting.message) {
-          parts.push(`  Waiting message: ${waiting.message}`);
-        }
-      }
-
-      if (terminated) {
-        parts.push(
-          `Container "${container.name}" terminated: exit code ${terminated.exitCode ?? 'unknown'}`,
-        );
-        if (terminated.reason) {
-          parts.push(`  Termination reason: ${terminated.reason}`);
-        }
-        if (terminated.message) {
-          parts.push(`  Termination message: ${terminated.message}`);
-        }
-      }
-
-      const lastState = container.lastState;
-      const lastTerminated = lastState?.terminated as
-        | { exitCode?: number; reason?: string; message?: string }
-        | undefined;
-      if (lastTerminated) {
-        parts.push(
-          `Container "${container.name}" last termination: exit code ${lastTerminated.exitCode ?? 'unknown'}`,
-        );
-        if (lastTerminated.reason) {
-          parts.push(`  Last termination reason: ${lastTerminated.reason}`);
-        }
-      }
-    });
-  }
-
-  if (pod.status.conditions && pod.status.conditions.length > 0) {
-    const failedConditions = pod.status.conditions.filter(
-      (c) => c.status !== 'True' && (c.message || c.reason),
+/**
+ * Poll a Deployment's readyReplicas rather than inspect individual container
+ * termination history. This is the same idiom already used by
+ * e2e/redis-acl-isolation.test.ts, e2e/group-queue-concurrency.test.ts, and
+ * e2e/tool-job-result.test.ts for isolated-namespace bring-up: a fresh pod's
+ * first boot can hit a transient, self-recovering crash (e.g. an early
+ * Redis-connect race before the ConfigMap/Redis are fully warm), and a
+ * container-state-based "is this a permanent failure" heuristic is prone to
+ * false positives on that history — Kubernetes does not clear
+ * `containerStatuses[].lastState` just because the container recovered.
+ * readyReplicas=1 sidesteps that entirely.
+ */
+async function waitUntilDeploymentReady(
+  deploymentName: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const r = spawnSync(
+      'kubectl',
+      [
+        '-n', NAMESPACE, 'get', 'deployment', deploymentName,
+        '-o', 'jsonpath={.status.readyReplicas}',
+      ],
+      { encoding: 'utf8', stdio: 'pipe', timeout: 15_000 },
     );
-    if (failedConditions.length > 0) {
-      parts.push('Conditions:');
-      failedConditions.forEach((condition) => {
-        parts.push(`  ${condition.type}: ${condition.status}`);
-        if (condition.reason) parts.push(`    Reason: ${condition.reason}`);
-        if (condition.message) parts.push(`    Message: ${condition.message}`);
-      });
-    }
+    if (r.status === 0 && r.stdout.trim() === '1') return;
+    await new Promise((resolve) => setTimeout(resolve, 3000));
   }
-
-  return parts.join('\n');
-}
-
-function isPodInFailureState(pod: KubernetesPod): boolean {
-  // Check if the pod phase itself is a failure state
-  if (FAILURE_STATES.includes(pod.status.phase)) {
-    return true;
-  }
-
-  // Check container statuses for failure states
-  if (pod.status.containerStatuses) {
-    for (const container of pod.status.containerStatuses) {
-      const state = container.state;
-
-      // Check waiting state
-      const waiting = state.waiting as { reason?: string } | undefined;
-      if (waiting?.reason && FAILURE_STATES.includes(waiting.reason)) {
-        return true;
-      }
-
-      // Check terminated state with error
-      const terminated = state.terminated as
-        | { exitCode?: number; reason?: string }
-        | undefined;
-      if (terminated) {
-        if (terminated.exitCode !== 0) {
-          return true;
-        }
-        if (terminated.reason && FAILURE_STATES.includes(terminated.reason)) {
-          return true;
-        }
-      }
-
-      // Check last terminated state for crash loops
-      const lastState = container.lastState;
-      const lastTerminated = lastState?.terminated as
-        | { exitCode?: number; reason?: string }
-        | undefined;
-      if (lastTerminated && lastTerminated.exitCode !== 0) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-async function waitForPodReady(
-  namespace: string,
-  label: string,
-  timeoutMs: number = 120000,
-): Promise<KubernetesPod> {
-  const start = Date.now();
-
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const output = execSync(
-        `kubectl get pods -n ${namespace} -l ${label} -o json`,
-        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] },
-      );
-      const podList: { items: KubernetesPod[] } = JSON.parse(output);
-
-      // Ignore pods being deleted (e.g. rolling-update leftover from a previous deployment).
-      const activePods = podList.items.filter((p) => !p.metadata.deletionTimestamp);
-
-      if (activePods.length === 0) {
-        await new Promise((r) => setTimeout(r, 2000));
-        continue;
-      }
-
-      const pod = activePods[0];
-
-      // Check for failure states first
-      if (isPodInFailureState(pod)) {
-        const details = getPodFailureDetails(pod);
-        throw new Error(
-          `Pod ${pod.metadata.name} is in failure state:\n${details}`,
-        );
-      }
-
-      const containerReady = pod.status.containerStatuses?.every(
-        (c) => c.ready,
-      );
-
-      if (pod.status.phase === 'Running' && containerReady) {
-        return pod;
-      }
-    } catch (error) {
-      // Re-throw errors that already contain failure details
-      if (
-        error instanceof Error &&
-        error.message.includes('is in failure state')
-      ) {
-        throw error;
-      }
-      // Pod not ready yet - continue waiting
-    }
-
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-
-  // Try to get final pod status for better error message
-  try {
-    const output = execSync(
-      `kubectl get pods -n ${namespace} -l ${label} -o json`,
-      { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] },
-    );
-    const podList: { items: KubernetesPod[] } = JSON.parse(output);
-    if (podList.items.length > 0) {
-      const pod = podList.items[0];
-      const details = getPodFailureDetails(pod);
-      throw new Error(
-        `Pod with label ${label} did not become ready in time.\nCurrent status:\n${details}`,
-      );
-    }
-  } catch {
-    // Fall through to generic error
-  }
-
-  throw new Error(`Pod with label ${label} did not become ready in time`);
+  throw new Error(`Deployment ${deploymentName} not ready after ${timeoutMs}ms`);
 }
 
 async function waitForJob(
@@ -340,177 +186,87 @@ async function getOrchestratorStartupLogs(namespace: string): Promise<string> {
   }
 }
 
-describe.skipIf(!redisIsUp)('Real Orchestrator E2E', () => {
-  // Redis is guaranteed available here; describe.skipIf ensures this.
-  const redis = getSharedRedis()!;
-
+describe.skipIf(!clusterAvailable)('Real Orchestrator E2E', () => {
   beforeAll(async () => {
-    // Require Kubernetes - will throw and fail all tests if not available
-    requireKubernetes();
-
-    // redis is available (describe.skipIf ensures this), so no null guard needed.
-
-    console.log('🔍 Checking if orchestrator is already running...');
-    let orchestratorRunning = false;
-    try {
-      const output = execSync(
-        `kubectl get pods -n ${NAMESPACE} -l app=${ORCHESTRATOR_APP} -o json`,
-        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] },
-      );
-      const podList: { items: KubernetesPod[] } = JSON.parse(output);
-      if (podList.items.length > 0) {
-        const pod = podList.items[0];
-        if (pod.status.phase === 'Running') {
-          const containerReady = pod.status.containerStatuses?.every(
-            (c) => c.ready,
-          );
-          if (containerReady) {
-            orchestratorRunning = true;
-            console.log(
-              `✅ Orchestrator already running: ${pod.metadata.name}`,
-            );
-          }
-        }
-      }
-    } catch {
-      // No orchestrator running
-    }
-
-    if (!orchestratorRunning) {
-      console.log('\n🔨 Building orchestrator image into minikube daemon...');
-      {
-        // Build directly into minikube's Docker daemon so the image is available
-        // to pods without a registry pull.  Without `eval $(minikube docker-env)`
-        // the build targets the host daemon and the image is invisible to minikube.
-        const orchBuild = spawnSync(
-          'bash',
-          ['-c', 'eval $(minikube docker-env) && docker build -t kubeclaw-orchestrator:latest .'],
-          { stdio: 'inherit', cwd: process.cwd() },
-        );
-        if (orchBuild.status !== 0) {
-          throw new Error(`Orchestrator image build failed with exit code ${orchBuild.status}`);
-        }
-        console.log('✅ Build complete');
-      }
-
-      // ── Build and load IRC mock image into minikube ─────────────────────
-      // k8s/15-irc-mock.yaml uses imagePullPolicy: Never, so kubeclaw-irc-mock:latest
-      // must exist inside minikube's Docker daemon before the Deployment is applied.
-      // Without this step the pod stays stuck in ErrImageNeverPull and the
-      // orchestrator crashloops with "No channels connected".
-      console.log('🔨 Building kubeclaw-irc-mock:latest...');
-      try {
-        const ircMockCheck = spawnSync(
-          'bash',
-          ['-c', 'eval $(minikube docker-env) && docker image inspect kubeclaw-irc-mock:latest -f "{{.Id}}" 2>/dev/null'],
-          { encoding: 'utf8', stdio: 'pipe' },
-        );
-        if (ircMockCheck.status === 0 && ircMockCheck.stdout.trim()) {
-          console.log('✅ kubeclaw-irc-mock:latest already present in minikube, skipping build');
-        } else {
-          // Build to host daemon via the existing helper script, then load into minikube.
-          const buildResult = spawnSync(
-            'bash',
-            ['-c', 'scripts/build-irc-mock.sh latest'],
-            { stdio: 'inherit', cwd: process.cwd() },
-          );
-          if (buildResult.status !== 0) {
-            throw new Error(`IRC mock image build failed with exit code ${buildResult.status}`);
-          }
-          console.log('📤 Loading kubeclaw-irc-mock:latest into minikube...');
-          const loadResult = spawnSync(
-            'minikube',
-            ['image', 'load', 'kubeclaw-irc-mock:latest'],
-            { stdio: 'inherit' },
-          );
-          if (loadResult.status !== 0) {
-            throw new Error(`minikube image load failed with exit code ${loadResult.status}`);
-          }
-          console.log('✅ kubeclaw-irc-mock:latest loaded into minikube');
-        }
-      } catch (error) {
-        console.error('❌ Failed to build/load IRC mock image:', error);
-        throw error;
-      }
-
-      // Apply IRC mock first and wait for it to be ready.
-      // The orchestrator exits immediately with "No channels connected" if it
-      // starts before the IRC mock is reachable, so sequence the deploys.
-      console.log('📦 Applying IRC mock...');
-      spawnSync('kubectl', ['apply', '-f', 'k8s/15-irc-mock.yaml', '--server-side'], { stdio: 'inherit' });
-      console.log('⏳ Waiting for IRC mock to be ready...');
-      try {
-        await waitForPodReady(NAMESPACE, 'app=kubeclaw-irc-mock', 60000);
-        console.log('✅ IRC mock ready');
-      } catch {
-        console.log('⚠️  IRC mock pod not ready within timeout, proceeding anyway');
-      }
-
-      // Delete old crashing orchestrator pods so waitForPodReady sees only the new pod.
+    // Deploy a fresh, isolated orchestrator + Redis via Helm — no shared
+    // 'kubeclaw' namespace, no dependency on channel credentials (this test's
+    // own IRC sub-suite talks to Redis directly, not through a channel pod).
+    const skipInstall = process.env.KUBECLAW_SKIP_HELM_INSTALL === 'true';
+    if (!skipInstall) {
       spawnSync(
         'kubectl',
-        ['delete', 'pods', '-n', NAMESPACE, '-l', `app=${ORCHESTRATOR_APP}`, '--ignore-not-found'],
-        { stdio: 'ignore' },
+        ['delete', 'namespace', NAMESPACE, '--ignore-not-found', '--timeout=60s'],
+        { stdio: 'pipe', timeout: 90_000 },
+      );
+      spawnSync(
+        'kubectl',
+        ['wait', '--for=delete', `ns/${NAMESPACE}`, '--timeout=90s'],
+        { stdio: 'pipe', timeout: 100_000 },
       );
 
-      console.log('📦 Deploying orchestrator to Kubernetes...');
-      try {
-        // Apply only the orchestrator manifest (not all of k8s/ — that would
-        // overwrite the helm-managed kubeclaw-redis secret with a placeholder,
-        // breaking Redis authentication).
-        execSync(`kubectl apply -f k8s/35-configmaps.yaml -f k8s/40-agent-job-template.yaml -f k8s/30-orchestrator.yaml --server-side --force-conflicts`, { stdio: 'inherit' });
-        console.log('✅ Deployment applied');
-      } catch (error) {
-        console.log('⚠️  Apply had warnings, checking deployment...');
-      }
-    }
-
-    console.log('⏳ Waiting for orchestrator pod...');
-    try {
-      const pod = await waitForPodReady(NAMESPACE, `app=${ORCHESTRATOR_APP}`);
-      console.log(`✅ Orchestrator pod running: ${pod.metadata.name}`);
-    } catch (error) {
-      // Get detailed pod status for error diagnosis
-      let podStatus: KubernetesPod | null = null;
-      try {
-        const output = execSync(
-          `kubectl get pods -n ${NAMESPACE} -l app=${ORCHESTRATOR_APP} -o json`,
-          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] },
+      console.log(`📦 Installing kubeclaw into isolated namespace ${NAMESPACE}...`);
+      const install = spawnSync(
+        'helm',
+        [
+          'upgrade', '--install',
+          RELEASE, CHART_DIR,
+          '--namespace', NAMESPACE,
+          '--create-namespace',
+          '--timeout', '180s',
+          '--set', `namespace=${NAMESPACE}`,
+          '--set', 'secrets.anthropicApiKey=test-key',
+          '--set', 'image.tag=e2e-test',
+          '--set', 'image.pullPolicy=IfNotPresent',
+          '--set', 'orchestrator.replicas=1',
+          '--set', 'orchestrator.admin.enabled=false',
+          '--set', 'credentialInjection.mode=off',
+          '--set', `redis.password=${REDIS_PASSWORD}`,
+        ],
+        { encoding: 'utf8', stdio: 'pipe', timeout: 240_000 },
+      );
+      if (install.status !== 0) {
+        throw new Error(
+          `helm install failed (exit ${install.status}):\nstderr: ${install.stderr}\nstdout: ${install.stdout}`,
         );
-        const podList: { items: KubernetesPod[] } = JSON.parse(output);
-        if (podList.items.length > 0) {
-          podStatus = podList.items[0];
-        }
-      } catch {
-        // Could not get pod status
       }
-
-      // Check if it's an infrastructure failure (pod in Error state)
-      if (podStatus && isPodInFailureState(podStatus)) {
-        const details = getPodFailureDetails(podStatus);
-        console.warn('⚠️  Orchestrator pod in failure state (image may not be loaded into minikube):');
-        console.warn(details);
-        orchestratorAvailable = false;
-        return;
-      }
-
-      // Check logs for the "No channels connected" case
-      const logs = await getOrchestratorPodLogs(NAMESPACE);
-      if (logs) {
-        console.log('📝 Pod logs:', logs);
-      }
-
-      if (logs.includes('No channels connected')) {
-        console.log('\n⚠️  Orchestrator needs channel credentials to run.');
-        orchestratorAvailable = false;
-        return;
-      }
-
-      // Pod not ready for unknown reason — treat as unavailable rather than failing
-      console.warn('⚠️  Orchestrator pod not ready (pod may be pending image pull), treating as unavailable');
-      orchestratorAvailable = false;
-      return;
+      console.log('✅ Helm install complete');
     }
+
+    // Poll Deployment readyReplicas rather than inspect individual container
+    // termination history: a fresh pod's first boot can hit a transient crash
+    // (e.g. an early Redis-connect race) and recover on its own kubelet
+    // restart, which the old pod-failure-state heuristic in this file used to
+    // mistake for a permanent failure. readyReplicas=1 is the same idiom
+    // e2e/redis-acl-isolation.test.ts and e2e/group-queue-concurrency.test.ts
+    // already use for isolated-namespace orchestrator bring-up.
+    console.log('⏳ Waiting for orchestrator deployment to be Ready...');
+    await waitUntilDeploymentReady(ORCHESTRATOR_APP, 240_000);
+    console.log('✅ Orchestrator deployment Ready');
+
+    console.log('⏳ Waiting for Redis StatefulSet...');
+    spawnSync(
+      'kubectl',
+      ['-n', NAMESPACE, 'rollout', 'status', 'statefulset/kubeclaw-redis', '--timeout=180s'],
+      { stdio: 'inherit', timeout: 190_000 },
+    );
+
+    redisPortForward = await startPortForward({
+      namespace: NAMESPACE,
+      target: 'svc/kubeclaw-redis',
+      localPort: REDIS_LOCAL_PORT,
+      remotePort: 6379,
+      reconnect: true,
+      probeTimeoutMs: 30_000,
+    });
+
+    const { default: Redis } = await import('ioredis');
+    redis = new Redis(REDIS_URL, {
+      connectTimeout: 10_000,
+      maxRetriesPerRequest: 3,
+      lazyConnect: true,
+    });
+    await redis.connect();
+    await redis.ping();
 
     console.log('⏳ Waiting for orchestrator to initialize...');
     await new Promise((r) => setTimeout(r, 10000));
@@ -519,30 +275,10 @@ describe.skipIf(!redisIsUp)('Real Orchestrator E2E', () => {
     console.log('📝 Initial logs:');
     console.log(logs);
 
-    if (logs.includes('No channels connected')) {
-      console.log('\n⚠️  Orchestrator needs channel credentials to run.');
-      console.log(
-        '   Setting orchestratorAvailable=false - tests will verify image builds correctly.',
-      );
-      orchestratorAvailable = false;
-      return;
-    }
-
     orchestratorAvailable = true;
-    const podOutput = execSync(
-      `kubectl get pods -n ${NAMESPACE} -l app=${ORCHESTRATOR_APP} -o json`,
-      { encoding: 'utf8' },
-    );
-    const podList: { items: KubernetesPod[] } = JSON.parse(podOutput);
-    if (podList.items.length > 0) {
-      orchestratorPodName = podList.items[0].metadata.name;
-    }
-  }, 300000);
+  }, 420000);
 
   afterAll(async () => {
-    // Kubernetes is required, so we can skip the check here
-    // If Kubernetes wasn't available, beforeAll would have thrown
-
     console.log('\n🧹 Cleaning up test resources...');
 
     try {
@@ -562,7 +298,26 @@ describe.skipIf(!redisIsUp)('Real Orchestrator E2E', () => {
     } catch {
       // Ignore if pods don't exist
     }
-  });
+
+    if (redis) {
+      await redis.quit().catch(() => {});
+    }
+    if (redisPortForward) {
+      redisPortForward.stop();
+      redisPortForward = null;
+    }
+
+    spawnSync('helm', ['uninstall', RELEASE, '--namespace', NAMESPACE], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 60_000,
+    });
+    spawnSync(
+      'kubectl',
+      ['delete', 'namespace', NAMESPACE, '--ignore-not-found', '--timeout=60s'],
+      { encoding: 'utf8', stdio: 'pipe', timeout: 90_000 },
+    );
+  }, 120_000);
 
   it('should have orchestrator pod running', async () => {
     if (!orchestratorAvailable) {
@@ -734,11 +489,13 @@ describe.skipIf(!redisIsUp)('Real Orchestrator E2E', () => {
       },
     };
 
-    // Subscribe before publishing so we don't miss the message
+    // Subscribe before publishing so we don't miss the message. Must use our
+    // own isolated Redis (REDIS_URL), not process.env.REDIS_URL — that env
+    // var points at the shared 'kubeclaw' namespace's Redis (set by
+    // e2e/setup.ts's global beforeAll), which is a different Redis instance
+    // than the one `redis.publish()` below talks to.
     const { default: Redis } = await import('ioredis');
-    const subscriber = new Redis(
-      process.env.REDIS_URL || 'redis://localhost:16379',
-    );
+    const subscriber = new Redis(REDIS_URL);
     const echoed: string[] = [];
 
     try {

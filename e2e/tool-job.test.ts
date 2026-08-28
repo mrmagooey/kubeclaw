@@ -1,8 +1,11 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync, spawn } from 'child_process';
-import { requireKubernetes, getNamespace } from './setup.js';
+import { requireKubernetes } from './setup.js';
 
-const NAMESPACE = getNamespace();
+// Own namespace — not the shared `kubeclaw` namespace — so this file's Job
+// creation/deletion and its `kubectl delete pods -l type=tool-job` cleanup in
+// afterAll never touch pods belonging to other e2e files or a live install.
+const NAMESPACE = process.env.TOOL_JOB_E2E_NAMESPACE || 'kubeclaw-e2e-tooljob';
 const TOOL_JOBLabels = { app: 'kubeclaw-agent', type: 'tool-job' };
 const TEST_JOB_NAME = 'e2e-test-tool-job';
 
@@ -53,6 +56,16 @@ describe('Tool Job Lifecycle', () => {
     } catch {
       // Pods may already be deleted
     }
+
+    // Own namespace — created in beforeAll if missing — so tear it down too.
+    try {
+      execSync(
+        `kubectl delete namespace ${NAMESPACE} --ignore-not-found --timeout=60s`,
+        { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+    } catch {
+      // Best-effort — do not fail the suite on teardown issues.
+    }
   });
 
   describe('Tool Job Templates', () => {
@@ -77,9 +90,9 @@ describe('Tool Job Lifecycle', () => {
       }
     });
 
-    it('should have permission to create jobs in kubeclaw namespace', async () => {
+    it('should have permission to create jobs in the test namespace', async () => {
       const canCreate = execSync(
-        'kubectl auth can-i create jobs --namespace=kubeclaw',
+        `kubectl auth can-i create jobs --namespace=${NAMESPACE}`,
         {
           encoding: 'utf8',
           stdio: ['pipe', 'pipe', 'ignore'],

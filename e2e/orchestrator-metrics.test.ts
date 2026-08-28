@@ -26,9 +26,12 @@ import { join } from 'node:path';
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
-const NAMESPACE = 'kubeclaw';
+// Own namespace/release — not the shared `kubeclaw` one — so this file's
+// `rollout restart deployment/kubeclaw-orchestrator` (AC5) only ever restarts
+// its own orchestrator, never the one other e2e files depend on.
+const NAMESPACE = 'kubeclaw-e2e-metrics';
 const CHART_DIR = './helm/kubeclaw';
-const RELEASE = 'kubeclaw';
+const RELEASE = 'ke2e-metrics';
 const MANIFESTS_DIR = join(process.cwd(), 'e2e', 'manifests');
 
 /**
@@ -208,6 +211,19 @@ afterAll(async () => {
     portForwardProc.kill();
     portForwardProc = null;
   }
+  spawnSync('pkill', ['-f', `port-forward.*${METRICS_LOCAL_PORT}`], { stdio: 'pipe' });
+
+  if (!contextAvailable) return;
+  spawnSync(
+    'helm',
+    ['--kube-context', KUBE_CONTEXT, 'uninstall', RELEASE, '--namespace', NAMESPACE],
+    { encoding: 'utf8', stdio: 'pipe', timeout: 60_000 },
+  );
+  spawnSync(
+    'kubectl',
+    ['--context', KUBE_CONTEXT, 'delete', 'namespace', NAMESPACE, '--ignore-not-found', '--timeout=60s'],
+    { encoding: 'utf8', stdio: 'pipe', timeout: 90_000 },
+  );
 });
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
