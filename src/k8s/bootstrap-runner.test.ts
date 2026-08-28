@@ -2114,10 +2114,7 @@ describe('resolveBootstrapSkillForChannelType', () => {
       registerBootstrapSkill(
         {
           name: 'bootstrap-telegram-a',
-          markdown: makeResolveTestMarkdown(
-            'bootstrap-telegram-a',
-            'telegram',
-          ),
+          markdown: makeResolveTestMarkdown('bootstrap-telegram-a', 'telegram'),
         },
         RESOLVE_KNOWN_MANIFESTS,
       ).ok,
@@ -2126,10 +2123,7 @@ describe('resolveBootstrapSkillForChannelType', () => {
       registerBootstrapSkill(
         {
           name: 'bootstrap-telegram-b',
-          markdown: makeResolveTestMarkdown(
-            'bootstrap-telegram-b',
-            'telegram',
-          ),
+          markdown: makeResolveTestMarkdown('bootstrap-telegram-b', 'telegram'),
         },
         RESOLVE_KNOWN_MANIFESTS,
       ).ok,

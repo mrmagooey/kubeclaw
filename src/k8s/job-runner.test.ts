@@ -2087,7 +2087,8 @@ describe('JobRunner', () => {
       // The sidecar machinery only adds the Envoy container and proxy env vars.
       const manifest = jobRunner.generateJobManifest(credInjectionSpec);
       const containers = manifest.spec?.template?.spec?.containers ?? [];
-      const initContainers = manifest.spec?.template?.spec?.initContainers ?? [];
+      const initContainers =
+        manifest.spec?.template?.spec?.initContainers ?? [];
       // Regression: the credential-sidecar must NOT be a regular container —
       // Envoy never exits on its own, so a plain `containers` entry would keep
       // the Job's pod running forever after "agent" finishes, and the Job

@@ -1184,7 +1184,10 @@ export class DirectLLMRunner implements MessageRunner {
           // Degrade to "no summary this turn" rather than failing the whole
           // turn — matches how the compression path above guards its own DB
           // access. A dropped summary costs context; a throw costs the reply.
-          logger.warn({ err }, 'summary re-injection failed; continuing without');
+          logger.warn(
+            { err },
+            'summary re-injection failed; continuing without',
+          );
         }
       }
     }
