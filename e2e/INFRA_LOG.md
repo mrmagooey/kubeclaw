@@ -758,3 +758,61 @@ with ~25 files short-circuiting. Treat those numbers as optimistic.
 this is mistake #2 in §3, repeated. Caught by reading `--stat` on the commit,
 reset, and re-applied surgically (158 insertions). **Never run prettier over
 `e2e/`; `npm run format` is scoped to `src/**/*.ts` for this reason.**
+
+---
+
+## 17. Why the suite cannot hit 20 minutes by tuning concurrency
+
+### The unit of work is a helm install, and it costs ~100s
+
+Profiled a single install of the standard e2e configuration (http channel +
+orchestrator + redis) on an idle cluster:
+
+```
+helm upgrade --install returns      3-4s
+all three pods Ready              ~100s
+```
+
+**`helm` is not the bottleneck — pod readiness is**, and the chain is largely
+serial: namespace create → PVCs bind → pods schedule → redis Ready →
+orchestrator Ready → channel Ready.
+
+### The arithmetic
+
+51 e2e files perform a helm install (27 BOUNDED, 11 SERIAL, 13 PARALLEL).
+
+```
+51 installs x 100s = 85 minutes of install work
+```
+
+To fit that in 20 minutes needs ~4.5x sustained effective concurrency. Measured
+efficiency is far worse than linear: bounded phase, 11 files at 6 workers took
+**408s** where perfect scaling predicts ~183s — about 45% efficiency, on 12
+cores, and 6 workers already produced `Timed out waiting for Redis pod Running`.
+
+**Concurrency alone cannot get there.** The lever has to be fewer or cheaper
+installs:
+- give tests a way to install only the components they use (many need the
+  channel but never touch the orchestrator, and vice versa) — fewer pods means
+  a shorter dependency chain, not just less CPU;
+- share one release across read-only tests, accepting that shared state is
+  exactly the flakiness source this log spent its length eliminating.
+
+### Rejected: probes.fastStartup
+
+The orchestrator's readiness probe has `initialDelaySeconds: 30`, which looked
+like an obvious 30s of dead time per install. Added a `probes.fastStartup` flag
+(2s instead of 30s), measured it properly, and **reverted it**: 104s → 100s,
+inside the noise. The orchestrator is not on the critical path; the channel pod
+is. Recording it so nobody re-derives the same idea and assumes it works.
+
+### Mistake 18: profiled a misconfigured install and nearly reported it
+
+The first two profiling runs omitted the `channels.http.envVars[...]` mappings
+that real tests pass, so `HTTP_CHANNEL_USERS` never reached the pod and the
+channel **crash-looped**. That inflated the measurement to 185s and then 303s,
+and I was one step from reporting "installs are slow because containers crash
+loop" as a finding about the suite. It was a defect in my own `--set` list.
+
+When profiling something the tests do, copy the tests' invocation exactly —
+paraphrasing it measures a configuration nobody runs.
