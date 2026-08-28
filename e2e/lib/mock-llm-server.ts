@@ -293,7 +293,14 @@ function checkPortInUse(port: number): Promise<boolean> {
 
 async function isMockServerRunning(port: number): Promise<boolean> {
   try {
-    const response = await fetch(`http://localhost:${port}/health`);
+    // MUST have a timeout. Node's fetch has none by default, and this probe
+    // gates startMockLLMServer(): a port that is bound but not answering
+    // (a server mid-close, a half-open socket left by a killed fork) makes
+    // this hang forever and the whole run stalls with no output. Observed as
+    // a parallel run that sat idle until the outer harness killed it.
+    const response = await fetch(`http://localhost:${port}/health`, {
+      signal: AbortSignal.timeout(3000),
+    });
     return response.ok;
   } catch {
     return false;
