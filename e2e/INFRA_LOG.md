@@ -640,3 +640,65 @@ poll 60s against a 300s job deadline — the same shape. They are **excluded** f
 `vitest.e2e.config.ts` (they belong to `vitest.minikube-live.config.ts`), so they
 did not affect any measurement here and were deliberately left alone rather than
 changed blind. Check them before trusting that suite.
+
+---
+
+## 15. Final state (2026-08-28)
+
+### Parallel phase — repeatable
+
+**5 consecutive runs in the final configuration, identical results, all with real
+exit codes (never a timeout kill):**
+
+```
+run G  108s  0 failures      run J  106s  0 failures
+run H  150s  0 failures      run K  129s  0 failures
+run I   88s  0 failures
+```
+
+83 files, ~630 tests, ~90–150s. Before this work the same suite took ~7h serially
+and gave 26 vs 17 failures on two runs at the same commit.
+
+### Serial phase — one file measured, deterministic
+
+`phase-3-hook-capability.test.ts` run twice in isolation produced **identical
+non-empty failure sets** (2 failed / 11 passed both times, same two tests, ~440s
+each). Matching *non-empty* sets is much stronger evidence than matching empty
+ones — it shows the outcome is reproduced, not merely absent.
+
+The phase as a whole (61 files, ~270s/file, **~4.6h**) has still never been run
+end to end. Two runs would be ~9h.
+
+### Those 2 failures are a REAL DEFECT, not flakiness
+
+They reproduce exactly with the file running alone, zero contention. The pattern
+is diagnostic:
+
+| test | tool.pre | tool.post |
+|---|---|---|
+| mutation chains to the next hook | ✓ | **✗** |
+| fails closed when a hook times out | ✓ | **✗** |
+
+Both failures are the `tool.post` counterparts of passing `tool.pre` tests.
+
+- `chains a tool.post mutation to the next hook` — the second hook does not
+  observe the first hook's rewritten result.
+- `fails closed at tool.post when an individual hook times out` — the raw result
+  reaches the LLM instead of being withheld. **This one is a security-relevant
+  fail-open**: a redaction hook that hangs lets unredacted output through.
+
+Investigated and NOT explained by: `src/hooks/dispatcher.ts` (the loop correctly
+feeds the mutated `result` into the next request and returns the withheld message
+on failure), the call site (`src/runtime/direct-llm-runner.ts:1523` assigns the
+return value straight into the tool message), or a stale image (global-setup
+rebuilds orchestrator/agent on source change). Needs dedicated debugging —
+it is a product bug, not a harness one, and was hidden all session behind the
+assumption that e2e failures were flakiness.
+
+### What is still NOT established
+
+- Serial-phase repeatability beyond that single file.
+- Whether the ~4.6h serial phase can be shortened. §13 shows the lever is
+  **bounded concurrency or a bigger node**, not more isolation — 15 fully
+  isolated files moved to parallel still failed, because each does its own
+  `helm install` and the single minikube node cannot absorb them.
