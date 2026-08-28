@@ -385,6 +385,15 @@ export async function startMockLLMServer(
             res.end(JSON.stringify({ error: 'Invalid request body' }));
           }
         });
+      } else if (url.pathname === '/control/identity' && req.method === 'GET') {
+        // Identity beacon. LIVE_BASE_URL defaults to http://localhost:11434/v1
+        // (Ollama's default) — the exact port this mock binds. Without a way to
+        // tell them apart, probeLiveLlm() sees the mock answering /models,
+        // concludes a real provider is present, and lets provider-dependent
+        // tests run against canned replies. Whether that happened depended on
+        // which other files were in the run, making results irreproducible.
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ mockLlmServer: true }));
       } else if (url.pathname === '/control/clear' && req.method === 'POST') {
         clearResponseTemplates();
         res.writeHead(200, { 'Content-Type': 'application/json' });

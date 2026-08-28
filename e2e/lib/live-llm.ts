@@ -44,6 +44,35 @@ export async function probeLiveLlm(
   extraCheck?: (baseUrl: string, apiKey: string) => Promise<LlmProbeResult>,
 ): Promise<LlmProbeResult> {
   try {
+    // Is the thing answering on this port actually our own mock? LIVE_BASE_URL
+    // defaults to Ollama's port 11434, which is exactly what e2e/lib/mock-llm-
+    // server.ts binds. The mock answers /models perfectly well, so without this
+    // check a provider-dependent test sees "provider available", runs against
+    // canned replies, and fails on content — and whether that happened depended
+    // on whether some other file had the mock up, i.e. on run composition.
+    // Skipping deterministically beats running against the wrong server.
+    try {
+      const root = LIVE_BASE_URL.replace(/\/v1\/?$/, '');
+      const idRes = await fetch(`${root}/control/identity`, {
+        signal: AbortSignal.timeout(2_000),
+      });
+      if (idRes.ok) {
+        const body = (await idRes.json()) as { mockLlmServer?: boolean };
+        if (body?.mockLlmServer === true) {
+          const result: LlmProbeResult = {
+            ok: false,
+            reason:
+              `${LIVE_BASE_URL} is the e2e mock LLM server, not a real provider. ` +
+              `Set LIVE_LLM_BASE_URL to a real endpoint (and LIVE_LLM_API_KEY) to run these tests.`,
+          };
+          warnUnreachable(result.reason);
+          return result;
+        }
+      }
+    } catch {
+      // No identity beacon → not our mock. Fall through to the real probe.
+    }
+
     const modelsRes = await fetch(`${LIVE_BASE_URL}/models`, {
       signal: AbortSignal.timeout(5_000),
     });
