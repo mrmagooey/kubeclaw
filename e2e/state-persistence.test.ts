@@ -1,3 +1,23 @@
+/**
+ * State Persistence Integration — isolated Redis.
+ *
+ * This file installs its OWN Redis (own Helm release, own namespace) instead
+ * of sharing `kubeclaw`'s. The "State Recovery After Redis Restart" suite
+ * below deliberately runs `kubectl delete pod` on Redis and waits up to 120s
+ * for the replacement — see e2e/INFRA_LOG.md §2.1 for why doing that against
+ * the shared Redis broke ~101 other test files (522 ECONNRESET) when run in
+ * parallel. Isolating it here removes that blast radius entirely.
+ *
+ * Namespace scheme: kubeclaw-e2e-state-persistence (own Helm release), the
+ * same idiom as e2e/redis-acl-isolation.test.ts and
+ * e2e/group-queue-concurrency.test.ts. Does NOT use setupTestCluster
+ * (e2e/lib/per-test-cluster.ts) — that helper takes a global file lock that
+ * would serialize this file against every other file using it.
+ *
+ * Only Redis is actually needed for these tests, so the orchestrator
+ * Deployment is installed at replicas=0 (cheaper, avoids scheduling a pod
+ * that would otherwise crash-loop on placeholder secrets).
+ */
 import {
   describe,
   it,
@@ -7,19 +27,52 @@ import {
   beforeEach,
   afterEach,
 } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import Redis from 'ioredis';
-import {
-  isKubernetesAvailable,
-  isRedisAvailable,
-  getSharedRedis,
-  getNamespace,
-  createTestNamespace,
-  flushTestKeys,
-  getRedisUrlForTests,
-} from './setup.js';
 
-const NAMESPACE = getNamespace();
+// ── Isolated cluster config ─────────────────────────────────────────────────
+
+const K8S_NAMESPACE =
+  process.env.STATE_PERSISTENCE_TEST_NAMESPACE ||
+  'kubeclaw-e2e-state-persistence';
+const RELEASE = 'kubeclaw-e2e-state-persistence';
+const CHART_DIR = './helm/kubeclaw';
+const REDIS_PASSWORD = 'e2e-state-persistence-redis-pass';
+/** Unique local port for this file's own Redis — does not clash with the
+ *  shared kubeclaw-redis forward (16379) or any other file's port. */
+const REDIS_LOCAL_PORT = 16383;
+
+/** Redis key prefix used throughout this suite (cosmetic — not a k8s namespace). */
+const NAMESPACE = 'kubeclaw';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createTestNamespace(): string {
+  return `test-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+}
+
+/** Delete all keys matching `${NAMESPACE}:${prefix}` via SCAN (never a blocking KEYS). */
+async function flushTestKeys(
+  redis: import('ioredis').Redis,
+  prefix: string,
+): Promise<number> {
+  let cursor = '0';
+  let deleted = 0;
+  do {
+    const [next, keys] = await redis.scan(
+      cursor,
+      'MATCH',
+      `${NAMESPACE}:${prefix}`,
+      'COUNT',
+      100,
+    );
+    cursor = next;
+    if (keys.length > 0) deleted += await redis.del(...keys);
+  } while (cursor !== '0');
+  return deleted;
+}
 
 interface MessageState {
   id: string;
@@ -44,20 +97,161 @@ interface GroupState {
   registeredAt: number;
 }
 
-describe('State Persistence Integration', () => {
-  let redis: import('ioredis').Redis;
+// ── Cluster/helm helpers (own namespace, no shared cluster helper) ─────────
+
+function kubectl(
+  args: string[],
+  opts: { allowFail?: boolean; timeout?: number } = {},
+): { ok: boolean; stdout: string; stderr: string } {
+  const r = spawnSync('kubectl', args, {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: opts.timeout ?? 30_000,
+  });
+  return {
+    ok: r.status === 0,
+    stdout: r.stdout ?? '',
+    stderr: r.stderr ?? '',
+  };
+}
+
+function isKubernetesAvailable(): boolean {
+  return (
+    spawnSync('kubectl', ['cluster-info'], { stdio: 'pipe' }).status === 0
+  );
+}
+
+let portForwardProcess: ChildProcess | null = null;
+
+/** Start (or restart) the port-forward to this file's own svc/kubeclaw-redis. */
+async function startPortForward(): Promise<void> {
+  spawnSync('pkill', ['-f', `port-forward.*${REDIS_LOCAL_PORT}:6379`], {
+    stdio: 'pipe',
+  });
+  await sleep(500);
+  // `kubectl port-forward svc/X` resolves to a single backing pod at start
+  // time and does not follow the service if that pod is deleted/replaced
+  // (which is exactly what this file's Redis-restart tests do) — the process
+  // just exits. Wrap it in a restart loop so a dropped forward re-resolves
+  // to the current pod (same idiom as e2e/global-setup.ts).
+  portForwardProcess = spawn(
+    'bash',
+    [
+      '-c',
+      `while true; do kubectl port-forward -n ${K8S_NAMESPACE} svc/kubeclaw-redis ${REDIS_LOCAL_PORT}:6379; sleep 1; done`,
+    ],
+    { stdio: 'ignore', detached: false },
+  );
+  for (let i = 0; i < 20; i++) {
+    await sleep(1_000);
+    const nc = spawnSync('nc', ['-z', 'localhost', String(REDIS_LOCAL_PORT)], {
+      stdio: 'pipe',
+    });
+    if (nc.status === 0) return;
+  }
+  throw new Error(
+    `Port-forward to localhost:${REDIS_LOCAL_PORT} did not come up within 20 s`,
+  );
+}
+
+function getRedisUrlForTests(): string {
+  return `redis://orchestrator:${REDIS_PASSWORD}@localhost:${REDIS_LOCAL_PORT}`;
+}
+
+// ── Suite ────────────────────────────────────────────────────────────────────
+
+const clusterReachable = isKubernetesAvailable();
+
+describe.skipIf(!clusterReachable)('State Persistence Integration', () => {
+  let redis: import('ioredis').Redis | undefined;
   let testGroup: string;
   let testGroup2: string;
+  let helmInstalled = false;
 
   beforeAll(async () => {
-    redis = getSharedRedis()!;
-    if (!redis) {
-      console.warn('⚠️  Redis not available, skipping tests');
-      return;
+    // ── 1. Clean up any leftover namespace from a prior run ────────────────
+    kubectl(['delete', 'ns', K8S_NAMESPACE, '--wait=false'], {
+      allowFail: true,
+    });
+    kubectl(['wait', '--for=delete', `ns/${K8S_NAMESPACE}`, '--timeout=120s'], {
+      allowFail: true,
+      timeout: 130_000,
+    });
+
+    // ── 2. Install an isolated Redis (orchestrator at replicas=0 — this
+    //      suite only needs Redis + its AOF-backed PVC). ───────────────────
+    const install = spawnSync(
+      'helm',
+      [
+        'upgrade',
+        '--install',
+        RELEASE,
+        CHART_DIR,
+        '--namespace',
+        K8S_NAMESPACE,
+        '--create-namespace',
+        '--timeout',
+        '180s',
+        '--set',
+        `namespace=${K8S_NAMESPACE}`,
+        '--set',
+        'image.tag=e2e-test',
+        '--set',
+        'image.pullPolicy=IfNotPresent',
+        '--set',
+        'orchestrator.replicas=0',
+        '--set',
+        'orchestrator.admin.enabled=false',
+        '--set',
+        'credentialInjection.mode=off',
+        '--set',
+        'secrets.anthropicApiKey=test-key',
+        '--set',
+        `redis.password=${REDIS_PASSWORD}`,
+        '--set-json',
+        "redis.resources=null",
+      ],
+      { encoding: 'utf8', stdio: 'pipe', timeout: 200_000 },
+    );
+    if (install.status !== 0) {
+      throw new Error(
+        `helm install failed (exit ${install.status}):\nstderr: ${install.stderr}\nstdout: ${install.stdout}`,
+      );
     }
+    helmInstalled = true;
+
+    const rollout = kubectl(
+      [
+        '-n',
+        K8S_NAMESPACE,
+        'rollout',
+        'status',
+        'statefulset/kubeclaw-redis',
+        '--timeout=180s',
+      ],
+      { timeout: 190_000 },
+    );
+    if (!rollout.ok) {
+      throw new Error(
+        `Redis statefulset did not become ready: ${rollout.stderr}`,
+      );
+    }
+
+    await startPortForward();
+
+    const client = new Redis(getRedisUrlForTests(), {
+      connectTimeout: 10_000,
+      maxRetriesPerRequest: 3,
+      retryStrategy: (times: number) => Math.min(times * 200, 3_000),
+      lazyConnect: true,
+    });
+    await client.connect();
+    await client.ping();
+    redis = client;
+
     testGroup = createTestNamespace();
     testGroup2 = createTestNamespace();
-  }, 30000);
+  }, 8 * 60 * 1000);
 
   beforeEach(async () => {
     if (redis) {
@@ -77,8 +271,28 @@ describe('State Persistence Integration', () => {
     if (redis) {
       await flushTestKeys(redis, `*:${testGroup}`);
       await flushTestKeys(redis, `*:${testGroup2}`);
+      await redis.quit().catch(() => {});
     }
-  }, 10000);
+    if (portForwardProcess) {
+      portForwardProcess.kill();
+      portForwardProcess = null;
+    }
+    spawnSync('pkill', ['-f', `port-forward.*${REDIS_LOCAL_PORT}:6379`], {
+      stdio: 'pipe',
+    });
+
+    if (helmInstalled) {
+      spawnSync('helm', ['uninstall', RELEASE, '--namespace', K8S_NAMESPACE], {
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 60_000,
+      });
+      kubectl(
+        ['delete', 'namespace', K8S_NAMESPACE, '--ignore-not-found', '--timeout=90s'],
+        { allowFail: true, timeout: 100_000 },
+      );
+    }
+  }, 150_000);
 
   describe('Message State Storage and Retrieval', () => {
     it('should store and retrieve message state using string', async () => {
@@ -612,27 +826,6 @@ describe('State Persistence Integration', () => {
     // ── Helpers ────────────────────────────────────────────────────────────
 
     /**
-     * Run a kubectl command synchronously. Returns ok/stdout/stderr.
-     * Uses the `kubeclaw` namespace by default (where the regular e2e suite
-     * deploys Redis via global-setup.ts).
-     */
-    function kubectl(
-      args: string[],
-      opts: { timeout?: number } = {},
-    ): { ok: boolean; stdout: string; stderr: string } {
-      const r = spawnSync('kubectl', args, {
-        encoding: 'utf8',
-        stdio: 'pipe',
-        timeout: opts.timeout ?? 30_000,
-      });
-      return {
-        ok: r.status === 0,
-        stdout: r.stdout ?? '',
-        stderr: r.stderr ?? '',
-      };
-    }
-
-    /**
      * Delete the Redis pod (by label selector) and wait for a new pod with
      * a different name to become Ready, or the timeout to expire.
      *
@@ -691,7 +884,7 @@ describe('State Persistence Integration', () => {
 
     /**
      * Poll the given Redis client with PING until it succeeds or the
-     * timeout elapses.  The port-forward bash loop in global-setup
+     * timeout elapses.  The port-forward bash loop started in beforeAll
      * automatically reconnects to the new pod; ioredis's retryStrategy
      * handles the brief ECONNREFUSED window.  Returns true when reachable.
      */
@@ -732,12 +925,8 @@ describe('State Persistence Integration', () => {
           console.warn('⚠️  Redis not available, skipping test');
           return;
         }
-        if (!isKubernetesAvailable()) {
-          console.warn('⚠️  Kubernetes not available, skipping Redis restart test');
-          return;
-        }
 
-        const ns = 'kubeclaw';
+        const ns = K8S_NAMESPACE;
 
         // ── 1. Write state (string, hash, sorted-set) before restart ──────
         const strKey  = `${NAMESPACE}:rst:str:${testGroup}`;
@@ -777,9 +966,10 @@ describe('State Persistence Integration', () => {
         ).toBe(true);
 
         // ── 3. Wait for ioredis to reconnect via the port-forward ──────────
-        // The global-setup port-forward is a plain `kubectl port-forward svc/kubeclaw-redis`
-        // that will reconnect on its own (svc endpoint switches to the new pod).
-        // ioredis's built-in reconnection loop retries the TCP connect.
+        // The port-forward started in beforeAll is a plain
+        // `kubectl port-forward svc/kubeclaw-redis` that will reconnect on
+        // its own (svc endpoint switches to the new pod). ioredis's built-in
+        // reconnection loop retries the TCP connect.
         const reconnected = await waitForRedisReachable(redis, 60_000);
         expect(
           reconnected,
@@ -831,12 +1021,8 @@ describe('State Persistence Integration', () => {
           console.warn('⚠️  Redis not available, skipping test');
           return;
         }
-        if (!isKubernetesAvailable()) {
-          console.warn('⚠️  Kubernetes not available, skipping Redis restart test');
-          return;
-        }
 
-        const ns = 'kubeclaw';
+        const ns = K8S_NAMESPACE;
         const redisUrl = getRedisUrlForTests();
 
         // Open a dedicated client with an explicit retryStrategy so we can
@@ -916,12 +1102,8 @@ describe('State Persistence Integration', () => {
           console.warn('⚠️  Redis not available, skipping test');
           return;
         }
-        if (!isKubernetesAvailable()) {
-          console.warn('⚠️  Kubernetes not available, skipping Redis restart test');
-          return;
-        }
 
-        const ns = 'kubeclaw';
+        const ns = K8S_NAMESPACE;
         const MAX_RECONNECT_MS = 120_000;
 
         // Write a canary value we can verify after reconnect.
