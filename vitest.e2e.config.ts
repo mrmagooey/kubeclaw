@@ -1,4 +1,36 @@
 import { defineConfig } from 'vitest/config';
+
+// Files that mutate SHARED cluster infrastructure — they `kubectl delete pod`
+// or `rollout restart` a Deployment that other test files depend on
+// (kubeclaw-redis-0, kubeclaw-channel-http, kubeclaw-credential-broker, the
+// orchestrator). Running any of these concurrently with anything else takes the
+// other files down: a parallel run measured 522 ioredis ECONNRESET and 101 test
+// FILES failing in setup while only 3 individual tests failed.
+//
+// So the suite runs in two phases (see the test:e2e script):
+//   phase "parallel"  — everything else, in parallel, fast
+//   phase "serial"    — these files only, one at a time
+// Selected via KC_E2E_PHASE. Unset = run everything serially (always safe).
+const DESTRUCTIVE = [
+  'e2e/clear-slash-command.test.ts',
+  'e2e/compact-summary.test.ts',
+  'e2e/credential-broker-authz.test.ts',
+  'e2e/credential-injection-istio.test.ts',
+  'e2e/credential-injection.test.ts',
+  'e2e/inbound-message-persistence.test.ts',
+  'e2e/orchestrator-metrics.test.ts',
+  'e2e/orchestrator-restart-resilience.test.ts',
+  'e2e/orchestrator.test.ts',
+  'e2e/search-slash-command.test.ts',
+  'e2e/specialist-catalog.test.ts',
+  'e2e/state-persistence.test.ts',
+  'e2e/tool-job.test.ts',
+  'e2e/tool-selection-provenance.test.ts',
+  'e2e/tool-selection-sweep.test.ts',
+];
+const PHASE = process.env.KC_E2E_PHASE;
+const PARALLEL_PHASE = PHASE === 'parallel';
+
 import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
 export default defineConfig({
@@ -6,7 +38,10 @@ export default defineConfig({
     name: 'e2e',
     globals: true,
     environment: 'node',
-    include: ['e2e/**/*.test.ts', 'e2e/**/*.spec.ts'],
+    include:
+      PHASE === 'serial'
+        ? DESTRUCTIVE
+        : ['e2e/**/*.test.ts', 'e2e/**/*.spec.ts'],
     exclude: [
       'node_modules',
       'dist',
@@ -14,6 +49,7 @@ export default defineConfig({
       'e2e/results',
       'e2e/.pre-merge-backup/**',
       'e2e/minikube-live*.test.ts',
+      ...(PARALLEL_PHASE ? DESTRUCTIVE : []),
       // live-llm.test.ts owns its own setup (no minikube/helm) and probes
       // LIVE_LLM_BASE_URL (default localhost:11434, the Ollama default) at
       // module load. e2e/setup.ts's global mock LLM server also binds
@@ -75,10 +111,10 @@ export default defineConfig({
     // result depends on scheduling order cannot be used to judge a change.
     // Serial is slower; a reproducible result is worth more than the minutes.
     // Override with KC_E2E_PARALLEL=1 only to deliberately hunt races.
-    fileParallelism: process.env.KC_E2E_PARALLEL === '1',
+    fileParallelism: PARALLEL_PHASE || process.env.KC_E2E_PARALLEL === '1',
     poolOptions: {
       forks: {
-        singleFork: process.env.KC_E2E_PARALLEL !== '1',
+        singleFork: !PARALLEL_PHASE && process.env.KC_E2E_PARALLEL !== '1',
       },
     },
     bail: 0,

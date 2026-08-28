@@ -47,8 +47,31 @@ harness bug that can be patched — it is a destructive test that requires
 exclusivity. **Do not re-enable parallelism** without first isolating
 `state-persistence.test.ts` into its own run.
 
-Current setting: serial by default; `KC_E2E_PARALLEL=1` opts in for deliberately
-hunting races. Commit `0366ea6`.
+**It is not one file.** 15 non-minikube-live files restart shared infrastructure:
+
+```
+clear-slash-command  compact-summary  credential-broker-authz
+credential-injection-istio  credential-injection  inbound-message-persistence
+orchestrator-metrics  orchestrator-restart-resilience  orchestrator
+search-slash-command  specialist-catalog  state-persistence
+tool-job  tool-selection-provenance  tool-selection-sweep
+```
+They `rollout restart` `deployment/kubeclaw-channel-http` (4 files),
+`kubeclaw-credential-broker`, the orchestrator (several), or `delete pod
+kubeclaw-redis-0`. Isolating `state-persistence` alone would NOT have been enough.
+
+**Resolution — two-phase run.** Serial-everything is safe but ~3 min/file ≈ 7h,
+and a repeatability proof needs two runs. So:
+
+| Script | What |
+|---|---|
+| `npm run test:e2e:parallel-phase` | the 96 non-destructive files, in parallel |
+| `npm run test:e2e:serial-phase` | the 15 destructive files, one at a time |
+| `npm run test:e2e:2phase` | both, in order |
+| `npm run test:e2e` | unchanged — everything serially (always safe, slow) |
+
+Selected by `KC_E2E_PHASE`. Verified no destructive file leaks into the parallel
+phase. Commits `0366ea6` (serial default), two-phase split added later.
 
 ### 2.2 `probeLiveLlm` could not tell the mock from a real provider
 `LIVE_BASE_URL` defaults to `http://localhost:11434/v1` — Ollama's port, which
