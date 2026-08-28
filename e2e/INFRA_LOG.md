@@ -419,3 +419,123 @@ cd e2e && grep -rhoE "(PORT|Port)[A-Za-z_]* *= *1[4-9][0-9]{3}" *.test.ts \
 Empty output = no collisions. Note the isolation work *created* one of these
 collisions — isolating a namespace does not isolate a port, and it is easy to
 pick a "free" port that a sibling file already took.
+
+---
+
+## 10. Repeatability achieved for the parallel phase (2026-08-28)
+
+**Result: three consecutive runs, identical failure sets (all empty), 109/118/116s,
+84 files.** This is the first time in this work that repeated runs agreed.
+
+Getting there required five mechanisms, found in this order. Each was invisible
+until the previous one was fixed, which is why earlier two-run comparisons kept
+producing contradictory conclusions.
+
+### 10.1 Duplicate local ports (commit cd0336a)
+Five pairs of files hard-coded the same `localhost` port. See §9.
+
+### 10.2 The global cluster lock vs. the phase split (commit 80d54a3)
+`setupTestCluster()` takes `/tmp/kubeclaw-e2e-cluster.lock`, so its callers are
+serialised against each other **no matter which phase they run in**. Six of the
+11 callers were in the parallel phase, where they queued behind one another —
+and the queue wait happens inside vitest's `beforeAll`, whose hook timeout knows
+nothing about the lock. A different arbitrary subset died with
+`Hook timed out in 600000ms` each run (run 1: `tool-job-oomkill`; run 2:
+`gif-webp-attachment`, `tool-job-timeout`). Nondeterminism by construction.
+
+Moving lock-takers to the serial phase cost nothing (they were already
+serialised) and took the parallel phase from **984s to 82s** — the lock queue
+*was* the critical path.
+
+`e2e/serial-phase-membership.test.ts` now enforces this automatically.
+
+### 10.3 Shared mock-LLM state (commits 0b67361, bc603ad)
+Two distinct bugs:
+- `startMockLLMServer` reset the refcount file to `'0'` on the new-server path,
+  erasing the registrations of forks using the server *right now*. The wiping
+  fork then saw refcount 0 at teardown and closed the shared server out from
+  under its peers — `mock-llm-toolcall` failed all 6 tests with `fetch failed`.
+  The reset was a leftover from the bare-count era: under PIDs it is redundant
+  (`livePids()` already drops dead holders) **and** harmful.
+- `stopMockLLMServer` released the shared registration *before* the
+  `usageCount > 0` early return, advertising a process as finished while it kept
+  issuing requests.
+
+Separately, files that **assert on** shared mock-LLM state (its tool-call queue
+or response templates) cannot run in parallel with anything that issues a chat
+completion — a neighbour dequeues their entry. Five files do this; all are now
+serial. Reason (3) in the config.
+
+### 10.4 The global teardown had NEVER run (commit c518699)
+`global-setup.ts` exported setup as `export default` and teardown as a **named**
+export. Vitest only honours a named `teardown` alongside a named `setup`. So the
+port-forward cleanup, `helm uninstall` and namespace deletion never executed —
+for the entire life of the file. Verified with a sentinel file: absent before,
+written after.
+
+Fix: return `teardown` from `setup`, which is vitest's supported shape.
+
+### 10.5 Interrupted runs poisoned every later run (commit 55a0288)
+**This was the ~1-in-4 whole-run stall.** The redis forward is a detached
+`while true; do kubectl port-forward ...; done`. Teardown killed only the bash
+wrapper, so the `kubectl` child it had most recently spawned survived as an
+orphan still holding port 16379. Every killed run added another. Setup's
+eviction took `head -1` and killed a single PID, so with two or more holders it
+killed one and the next immediately bound the port — eviction never converged
+and setup hung past all its bounded waits.
+
+Self-perpetuating: one interrupted run degrades every later run until someone
+kills the orphans by hand. Combined with §10.4 (teardown never ran at all), this
+had been accumulating indefinitely.
+
+Fixes: teardown kills the process **group**; setup evicts **every** holder and
+retries until the port is free. Regression tested — a run killed mid-flight left
+2 orphan kubectls + 1 wrapper, and the follow-up run that previously hung
+completed in 175s with 0 orphans left.
+
+### 10.6 Cluster drift (commits c518699, 55a0288)
+Tests with randomised group folders make the orchestrator provision
+`<capability>-<groupHash>` Deployments; a new random group means a new hash, so
+each run leaks fresh ones. Measured **43 leaked Deployments**, up from 5 earlier
+in the same session, most stuck in `ImagePullBackOff` retrying forever, host load
+average above 12.
+
+This is a *repeatability* problem, not tidiness: each run started from a dirtier
+cluster than the last, so run N+1 was slower and flakier than run N. **That drift
+silently invalidated every two-run comparison made before it was found.**
+
+The sweep discriminates on **age, not readiness** — per-group capabilities scale
+to zero by design (`per-group-capability-wake-from-zero.test.ts`), so 0 replicas
+is routinely healthy. A readiness filter would have deleted 43 including live
+ones. Threshold is 10 min (a run is ~2 min); at 1h the leak outpaced the sweep
+(32 → 34 → 36 over three runs). After the fix: 38 → 8, then stable at 8–10.
+
+## 11. Mistakes made in this round
+
+10. **Read a 300s "stall" as a reproduction without checking what I launched.**
+    The hunt loop was missing `KC_E2E_PHASE=parallel`, so it ran the whole suite
+    *serially*, where ~3 min for one file is normal. Expecting a stall made me
+    see one. Always echo the command being measured.
+11. **Filtered the leaked-deployment sweep on readiness.** Would have deleted
+    healthy scale-to-zero capabilities. The dry run caught it. Dry-run any
+    destructive sweep and read the KEEP list, not just the DELETE list.
+12. **`grep` for `'kubeclaw'` flags `state-persistence.test.ts` as un-isolated.**
+    That constant is a Redis key prefix, documented as such one line above. Read
+    the declaration, not the token.
+13. **Backticks in a `-m` commit message got executed by the shell.** zsh ran
+    `helm uninstall` (harmless — it failed on missing args) and stripped three
+    fragments from the message. Use `-F file` with a quoted heredoc.
+14. **Trusted a heuristic classification of "why is this file serial".** It
+    reported 34 of 61 files as having no reason to be serial, while also marking
+    `phase-1-infrastructure` as clean when it demonstrably uses `-n kubeclaw`.
+    Do not mass-migrate on a grep; that is how the quarantine list got so big.
+
+## 12. What is NOT yet established
+
+- **The serial phase (61 files) has never been measured**, for time or for
+  repeatability. Claims about "the suite" being reliable cover the parallel
+  phase only.
+- The two `phase-3-hook-capability` failures that were stable across the two
+  earliest runs are now inside the serial phase and remain uninvestigated.
+- Whether the 34 files with no apparent reason to be serial can safely move back
+  to parallel. Doing so is the main remaining lever on total wall time.
