@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { acquireClusterLock } from './lib/per-test-cluster.js';
 import { execSync, spawn, spawnSync } from 'child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
@@ -38,18 +37,6 @@ function buildBrokerImage(): string {
   );
   return tag;
 }
-
-// File-level lock so both describe blocks in this file (sidecar-mode and
-// audit-only mode) hold the global cluster lock for the whole run — they
-// share the same namespace and would race each other otherwise.
-let _releaseFileClusterLock: (() => void) | null = null;
-beforeAll(async () => {
-  _releaseFileClusterLock = await acquireClusterLock();
-}, 30 * 60 * 1000);
-
-afterAll(() => {
-  if (_releaseFileClusterLock) _releaseFileClusterLock();
-});
 
 describe('credential-injection sidecar mode (e2e)', () => {
   beforeAll(() => {
@@ -201,9 +188,16 @@ describe('audit-only mode (mode=sidecar, auditOnly=true)', () => {
     // namespace with --wait=false. If it's still terminating, the helm
     // install below races against deleting Secrets / RoleBindings and
     // fails with "exists ... cannot be imported into the current release".
-    // Block here until the namespace is fully gone, then recreate it.
+    // `kubectl wait --for=delete` against a namespace that the API server
+    // hasn't yet registered as deleting returns immediately (same footgun
+    // documented in the sidecar-mode beforeAll above) — so issue our own
+    // delete first to guarantee termination has actually started, then
+    // block until it finishes, before recreating.
     execSync(
-      `kubectl wait --for=delete ns/${NS} --timeout=60s 2>/dev/null || true`,
+      `kubectl delete ns ${NS} --ignore-not-found --wait=false 2>/dev/null || true`,
+    );
+    execSync(
+      `kubectl wait --for=delete ns/${NS} --timeout=120s 2>/dev/null || true`,
     );
     execSync(`kubectl create ns ${NS} 2>/dev/null || true`);
 
@@ -235,6 +229,13 @@ describe('audit-only mode (mode=sidecar, auditOnly=true)', () => {
 
   afterAll(() => {
     execSync(`helm uninstall ${AUDIT_RELEASE} --namespace ${NS}`, {
+      stdio: 'pipe',
+    });
+    // This describe is the last one using NS — clean it up so the namespace
+    // doesn't linger indefinitely after the file finishes (the sidecar-mode
+    // describe above only deletes it in preparation for THIS describe to
+    // reuse it, not as final cleanup).
+    execSync(`kubectl delete ns ${NS} --wait=false 2>/dev/null || true`, {
       stdio: 'pipe',
     });
   });
@@ -306,13 +307,21 @@ describe('audit-only mode (mode=sidecar, auditOnly=true)', () => {
 
 // ── Per-group secrets e2e (mode=sidecar) ─────────────────────────────────────
 //
-// This suite layers on top of the existing kubeclaw helm release that
-// global-setup installs (release=kubeclaw, namespace=kubeclaw, mode=sidecar).
-// It uses `helm upgrade --reuse-values` to add the catalog entries needed for
-// per-group credential tests, deploys a plain-HTTP mock echo upstream into
-// the kubeclaw namespace, creates per-group K8s Secrets directly (the same
-// format SecretManager writes), and drives probe pods that exercise the full
+// This suite installs its own dedicated kubeclaw release (mode=sidecar) into
+// its own namespace, with the per-group catalog entries baked into the
+// initial install. It deploys a plain-HTTP mock echo upstream into that same
+// namespace, creates per-group K8s Secrets directly (the same format
+// SecretManager writes), and drives probe pods that exercise the full
 // broker → resolver → substitution pipeline.
+//
+// This suite used to layer on top of global-setup's shared `kubeclaw` release
+// via `helm upgrade --reuse-values` plus a forced `rollout restart` of the
+// broker Deployment. That made this file destructive to every other e2e file
+// sharing the `kubeclaw` namespace/release, and required holding a global
+// cross-file lock to avoid racing concurrent broker restarts. Installing a
+// fresh, isolated release from the start removes both problems: the catalog
+// is present at pod-creation time (no restart needed), and nothing here
+// touches shared cluster state, so no lock is needed either.
 //
 // Test strategy:
 //   Tests 1–4 and 6–7: probe pod reads its own projected SA token and calls
@@ -328,13 +337,11 @@ describe('audit-only mode (mode=sidecar, auditOnly=true)', () => {
 //     Lua filter returns 503 before the request reaches the upstream.  The
 //     test Envoy ConfigMap connects to the mock over plain HTTP (no TLS).
 //
-// Prerequisites: kubectl pointing at a cluster; global-setup must have
-//   installed the kubeclaw release in sidecar mode.
+// Prerequisites: kubectl pointing at a cluster.
 // Guard: the describe block is skipped when kubectl cluster-info fails.
 
-// Re-use global-setup's existing release — do NOT install a parallel release.
-const PG_NS = 'kubeclaw';
-const PG_RELEASE = 'kubeclaw';
+const PG_NS = 'kubeclaw-e2e-inject-pg';
+const PG_RELEASE = 'ke2e-inject-pg';
 
 // Check cluster accessibility once at module evaluation time.
 const hasCluster =
@@ -364,15 +371,18 @@ function kg(args: string): string {
 
 function buildPgBrokerImage(): string {
   const tag = 'kubeclaw-orchestrator:e2e-pg';
-  // Set KC_E2E_SKIP_BUILD=1 to skip the docker build step when the image is
-  // already loaded into the cluster (e.g. CI that pre-builds the image, or
-  // non-minikube clusters where eval $(minikube docker-env) would fail).
+  // Set KC_E2E_SKIP_BUILD=1 to skip the build when the image is already
+  // loaded into the cluster (non-minikube clusters, CI pre-build, etc.).
   if (process.env.KC_E2E_SKIP_BUILD === '1') return tag;
   const profileFlag = process.env.KUBECLAW_MINIKUBE_PROFILE
     ? `-p ${process.env.KUBECLAW_MINIKUBE_PROFILE}`
     : '';
+  // Re-tag kubeclaw-orchestrator:latest (built by e2e/global-setup.ts) rather
+  // than running a fresh `docker build` — avoids BuildKit races against other
+  // e2e files' beforeAll hooks building against the same context concurrently.
   execSync(
-    `eval $(minikube ${profileFlag} docker-env) && docker build -t ${tag} .`,
+    `eval $(minikube ${profileFlag} docker-env) && ` +
+      `docker tag kubeclaw-orchestrator:latest ${tag}`,
     { encoding: 'utf8', shell: '/bin/bash', stdio: 'inherit' },
   );
   return tag;
@@ -488,17 +498,33 @@ function runAuthzProbe(opts: {
   const mockHeaderFlags = mockHeaders.map((h) => `-H "${h}"`).join(' ');
 
   // Shell script: read SA token, call broker, optionally call mock.
+  //
+  // The broker resolves owner-group via its PodInformer (this pod's
+  // annotation) and per-group credentials via its Secret informer — both
+  // are K8s watches with eventual-consistency lag between "kubectl apply"
+  // and the informer's local cache reflecting it. A fixed short sleep is not
+  // reliable, especially under a busy cluster. Retry on 403 for up to ~20s
+  // before giving up: a *genuinely* expected 403 (no credential registered
+  // for this group) just burns the retry budget and still asserts 403; a
+  // transient "informer hasn't caught up yet" 403 self-corrects. This does
+  // not weaken any assertion — it only waits out eventual consistency before
+  // making the call the test actually checks, mirroring the poll-based
+  // retries already used in credential-injection-istio.test.ts.
   const script = [
     'set -e',
-    // Wait a moment for broker to be ready.
     'sleep 2',
     'TOKEN=$(cat /var/run/secrets/tokens/broker-token)',
-    // Call broker /authz and capture response headers + status.
-    `AUTHZ_RESP=$(curl -sS -D /tmp/authz-headers.txt -o /dev/null -w "%{http_code}" \\`,
-    `  -H "Authorization: Bearer $TOKEN" \\`,
-    `  -H "X-Forwarded-Authority: ${catalogHost}" \\`,
-    `  ${authzFlags} \\`,
-    `  -X POST ${brokerUrl})`,
+    'i=0',
+    'while true; do',
+    `  AUTHZ_RESP=$(curl -sS -D /tmp/authz-headers.txt -o /dev/null -w "%{http_code}" \\`,
+    `    -H "Authorization: Bearer $TOKEN" \\`,
+    `    -H "X-Forwarded-Authority: ${catalogHost}" \\`,
+    `    ${authzFlags} \\`,
+    `    -X POST ${brokerUrl})`,
+    '  if [ "$AUTHZ_RESP" != "403" ] || [ $i -ge 9 ]; then break; fi',
+    '  i=$((i+1))',
+    '  sleep 2',
+    'done',
     'echo "AUTHZ_STATUS=$AUTHZ_RESP"',
     'cat /tmp/authz-headers.txt',
     // If mockUrl is set, call the mock-upstream and print the response.
@@ -764,12 +790,26 @@ describe.skipIf(!hasCluster)(
   { timeout: 600_000 },
   () => {
     beforeAll(async () => {
-      // The kubeclaw namespace and release already exist — they were installed by
-      // global-setup.  Do NOT create a new release (that would collide with the
-      // hardcoded kubeclaw-credential-broker-tokenreview ClusterRoleBinding).
-      //
-      // Instead, upgrade the existing release with --reuse-values so that only
-      // the catalog entries are added; everything else is left unchanged.
+      // Fresh, isolated namespace + release. Clean up any leftover namespace
+      // from a prior aborted run before creating it.
+      execSync(
+        `kubectl delete ns ${PG_NS} --ignore-not-found --wait=false 2>/dev/null || true`,
+      );
+      execSync(
+        `kubectl wait --for=delete ns/${PG_NS} --timeout=120s 2>/dev/null || true`,
+      );
+      execSync(`kubectl create ns ${PG_NS} || true`);
+
+      // Placeholder values — nothing in this suite validates them, the
+      // credentials under test come from the per-group Secrets created below.
+      execSync(
+        `kubectl -n ${PG_NS} create secret generic kubeclaw-secrets ` +
+          `--from-literal=anthropic-api-key=sk-ant-test ` +
+          `--from-literal=openai-api-key=sk-test ` +
+          `--from-literal=openrouter-api-key=or-test ` +
+          `--from-literal=voyage-api-key=v-test ` +
+          `--dry-run=client -o yaml | kubectl apply -f -`,
+      );
 
       const image = buildPgBrokerImage();
 
@@ -851,15 +891,19 @@ describe.skipIf(!hasCluster)(
         rmSync(tmpMock, { recursive: true, force: true });
       }
 
-      // ── Helm upgrade (reuse-values + add catalog) ──────────────────────────
-      // Layer the per-group catalog entries onto the existing release so the
-      // broker serves these hosts.  --reuse-values preserves all existing
-      // values (redis password, secrets, mode, etc.).
+      // ── Helm install (fresh release, catalog baked in from the start) ──────
+      // A fresh install means the broker pod is created with the correct
+      // image and catalog from the outset — no forced rollout restart needed.
       execSync(
         [
-          `helm upgrade ${PG_RELEASE} ./helm/kubeclaw -n ${PG_NS}`,
-          `--reuse-values`,
+          `helm upgrade --install ${PG_RELEASE} ./helm/kubeclaw -n ${PG_NS}`,
+          `--set namespace=${PG_NS}`,
+          `--set credentialInjection.mode=sidecar`,
+          `--set credentialInjection.internalCA.autoProvision=false`,
           `--set credentialInjection.broker.image=${image}`,
+          `--set secrets.existingSecret=kubeclaw-secrets`,
+          `--set orchestrator.admin.enabled=false`,
+          `--set orchestrator.replicas=0`,
           // Catalog entry 1: single-field bearer, positions: header+body
           `--set credentialInjection.catalog[0].id=testbearer`,
           `--set credentialInjection.catalog[0].host=${MOCK_SVC}`,
@@ -888,17 +932,6 @@ describe.skipIf(!hasCluster)(
         { stdio: 'inherit' },
       );
 
-      // Force-restart the broker deployment so the pod picks up the freshly
-      // built image. The helm upgrade above re-sets the same image tag, so
-      // the deployment's pod template hash is unchanged and no rollout
-      // fires automatically — kubelet keeps running the stale imageID that
-      // was current when the pod was first created. Without this restart,
-      // bug fixes to the broker (e.g. /authz path matching) never reach
-      // tests that rebuild kubeclaw-orchestrator:* without bumping the tag.
-      execSync(
-        `kubectl -n ${PG_NS} rollout restart deployment/kubeclaw-credential-broker`,
-        { stdio: 'pipe' },
-      );
       execSync(
         `kubectl -n ${PG_NS} rollout status deployment/kubeclaw-credential-broker --timeout=120s`,
         { stdio: 'inherit' },
@@ -940,31 +973,13 @@ describe.skipIf(!hasCluster)(
     }, 600_000);
 
     afterAll(() => {
-      // Do NOT uninstall the kubeclaw release — global-setup owns it and will
-      // handle teardown.  Only clean up the per-group test resources that we
-      // created on top of the existing release.
-
-      // Delete per-group Secrets created by tests.
-      execSync(
-        `kubectl -n ${PG_NS} delete secret -l kubeclaw.io/group-secrets=true --ignore-not-found 2>/dev/null || true`,
-        { stdio: 'pipe' },
-      );
-
-      // Delete the mock upstream Deployment, Service, and ExternalName aliases.
-      execSync(
-        `kubectl -n ${PG_NS} delete deploy mock-upstream --ignore-not-found 2>/dev/null || true`,
-        { stdio: 'pipe' },
-      );
-      execSync(
-        `kubectl -n ${PG_NS} delete svc mock-upstream testbasic testbody --ignore-not-found 2>/dev/null || true`,
-        { stdio: 'pipe' },
-      );
-
-      // Delete the test-only Envoy ConfigMap.
-      execSync(
-        `kubectl -n ${PG_NS} delete configmap kubeclaw-envoy-sidecar-pg --ignore-not-found 2>/dev/null || true`,
-        { stdio: 'pipe' },
-      );
+      // This is our own dedicated release/namespace — tear it all down.
+      execSync(`helm uninstall ${PG_RELEASE} -n ${PG_NS} 2>/dev/null || true`, {
+        stdio: 'pipe',
+      });
+      execSync(`kubectl delete ns ${PG_NS} --wait=false 2>/dev/null || true`, {
+        stdio: 'pipe',
+      });
     }, 60_000);
 
     // ── Test 1: Single-field bearer substitution ─────────────────────────────
@@ -1187,6 +1202,15 @@ describe.skipIf(!hasCluster)(
             // a substitution list to count, the request flows through to the
             // upstream, and we get 200/404 instead of 503.
             'TOKEN=$(cat /var/run/secrets/tokens/broker-token)',
+            // Warm-up request with a single (well under the total=50 limit)
+            // placeholder occurrence, retried on 403: the broker's PodInformer
+            // (owner-group by pod annotation) and Secret informer (per-group
+            // credential) are K8s watches with eventual-consistency lag after
+            // this pod and the Secret above were just created. A transient
+            // 403 here self-corrects once the informers catch up; a genuinely
+            // missing credential would keep failing here too, in which case
+            // the real request below fails identically (no assertion weakened).
+            `w=0; while true; do wstatus=$(curl -sS -x http://127.0.0.1:8443 -X POST -H "Authorization: Bearer $TOKEN" -H "X-Kubeclaw-Group: ${group}" -H "Content-Type: text/plain" --data-binary "${placeholder}" -o /dev/null -w "%{http_code}" http://${MOCK_SVC}/echo); if [ "$wstatus" != "403" ] || [ $w -ge 9 ]; then break; fi; w=$((w+1)); sleep 2; done`,
             `status=$(curl -sS -x http://127.0.0.1:8443 -X POST -H "Authorization: Bearer $TOKEN" -H "X-Kubeclaw-Group: ${group}" -H "Content-Type: text/plain" --data-binary '${repeats}' -o /dev/null -w "%{http_code}" http://${MOCK_SVC}/echo)`,
             'echo "HTTP_STATUS=$status"',
           ].join('; ');
