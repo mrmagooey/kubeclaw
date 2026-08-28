@@ -35,7 +35,7 @@
     "test:alerts:e2e": "bash tests/e2e/alerts-fire.test.sh",
     "test:e2e:parallel-phase": "KC_E2E_PHASE=parallel vitest run --config vitest.e2e.config.ts",
     "test:e2e:serial-phase": "KC_E2E_PHASE=serial vitest run --config vitest.e2e.config.ts",
-    "test:e2e:2phase": "npm run test:e2e:parallel-phase && npm run test:e2e:serial-phase"
+    "test:e2e:2phase": "npm run test:e2e:parallel-phase; p=$?; npm run test:e2e:serial-phase; s=$?; exit $(( p || s ))"
   },
   "dependencies": {
     "@kubernetes/client-node": "^1.0.0",

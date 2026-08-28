@@ -236,7 +236,12 @@ to **poll their own runs to completion inside the turn**.
 | Repeat | parallel, same commit | 17 failed / 843 passed / 292 skipped |
 | After defect fixes + cluster reset | parallel | 6 failed / 872 passed / 274 skipped; **0 infra errors** (was 13) |
 | Parallel with all singleton races fixed | parallel | **101 files failed**, 3 tests failed, 1096 skipped, 522 ECONNRESET |
-| Serial | in progress | — |
+| Two-phase (parallel phase only — serial phase was skipped by a `&&` bug) | 17 files failed, **3 tests failed, 774 passed**, 252 skipped, **0 ECONNRESET** |
+
+The two-phase split works: passes went 59 → 774 and ECONNRESET 522 → 0 versus the
+all-parallel run. Note the `&&` in the original `test:e2e:2phase` short-circuits
+whenever the parallel phase has any failure, silently skipping the serial phase —
+fixed to run both and OR the exit codes.
 
 ---
 
