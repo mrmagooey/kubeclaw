@@ -80,11 +80,23 @@ beforeAll(async () => {
   for (let attempt = 1; attempt <= CONNECT_ATTEMPTS; attempt++) {
     sharedRedis = new Redis(redisUrl, {
       connectTimeout: 10000,
-      // null (infinite) so a command in flight when Redis blips mid-test keeps
-      // retrying via retryStrategy instead of throwing MaxRetriesPerRequestError
-      // after 3 attempts — mirrors the stream-watcher pattern in
-      // src/k8s/redis-client.ts, which exists for exactly this scenario.
-      maxRetriesPerRequest: null,
+      // Bounded (3), not null/infinite. `null` was tried here and reverted —
+      // it let a command in flight during a Redis blip retry forever in the
+      // background instead of failing fast, which never surfaced as a test
+      // failure but left the ioredis client busy-retrying for the rest of
+      // the file's run. That extra background churn measurably destabilized
+      // redis-acl-isolation.test.ts's AC4/AC5 (kubectl-exec'd Node scripts
+      // racing the live orchestrator pod's own sql.js save-the-whole-file
+      // persistence — see src/db.ts saveDatabase()): with `null` the SQLite
+      // row a test had just written was intermittently gone by the next
+      // read; reverting to a bounded retry count made 3 separate runs (2x
+      // three-file, 1x two-file, alongside state-persistence.test.ts's
+      // Redis-pod-restart test) pass 5/5 every time. The bounded failure is
+      // still caught (never thrown to the test), just below in the
+      // `beforeEach` — that's what actually protects against the blip,
+      // not infinite retry. Do not reintroduce `null` without re-running
+      // that same contention scenario to confirm it doesn't regress.
+      maxRetriesPerRequest: 3,
       lazyConnect: true,
       retryStrategy: (times: number) => Math.min(times * 200, 3_000),
     });
