@@ -123,10 +123,20 @@ beforeAll(async () => {
   // and port-forward warmup eat additional seconds under fork contention.
 }, 180000);
 
+// Teardown is best-effort and must NEVER fail the file. Every test in a file
+// can pass and the file still reports FAIL if this hook throws or overruns —
+// measured under a 93-file parallel run, where a 10s budget was not enough for
+// stopMockLLMServer() + scanDel + quit() and job-lifecycle.test.ts failed at
+// file level with "Hook timed out in 10000ms" despite all its tests passing.
+// So: each step is individually guarded, and the budget is 60s.
 afterAll(async () => {
   if (mockLlmPort) {
     console.log('\n🧹 Stopping Mock LLM Server...');
-    await stopMockLLMServer();
+    try {
+      await stopMockLLMServer();
+    } catch (error) {
+      console.warn('   Warning: Failed to stop mock LLM server:', error);
+    }
     mockLlmPort = null;
   }
 
@@ -142,10 +152,14 @@ afterAll(async () => {
       console.warn('   Warning: Failed to clean up test keys:', error);
     }
 
-    await sharedRedis.quit();
-    console.log('✅ Redis connection closed\n');
+    try {
+      await sharedRedis.quit();
+      console.log('✅ Redis connection closed\n');
+    } catch (error) {
+      console.warn('   Warning: Failed to close Redis connection:', error);
+    }
   }
-}, 10000);
+}, 60000);
 
 beforeEach(async () => {
   if (sharedRedis && sharedRedis.status === 'ready') {

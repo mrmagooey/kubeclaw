@@ -1,17 +1,33 @@
 import { defineConfig } from 'vitest/config';
 
-// Files that mutate SHARED cluster infrastructure — they `kubectl delete pod`
-// or `rollout restart` a Deployment that other test files depend on
-// (kubeclaw-redis-0, kubeclaw-channel-http, kubeclaw-credential-broker, the
-// orchestrator). Running any of these concurrently with anything else takes the
-// other files down: a parallel run measured 522 ioredis ECONNRESET and 101 test
-// FILES failing in setup while only 3 individual tests failed.
+// Files that CANNOT run concurrently. Two independent reasons qualify a file,
+// and both are load-bearing — see e2e/INFRA_LOG.md §9/§10.
+//
+//   (1) It mutates SHARED cluster infrastructure that other files depend on
+//       (kubeclaw-redis-0, kubeclaw-channel-http, kubeclaw-credential-broker,
+//       the orchestrator), or uses the shared `kubeclaw` namespace directly.
+//       A parallel run measured 522 ioredis ECONNRESET and 101 test FILES
+//       failing in setup while only 3 individual tests failed.
+//
+//   (2) It calls setupTestCluster(), which acquires the GLOBAL cluster lock
+//       (/tmp/kubeclaw-e2e-cluster.lock). Lock holders are serialised against
+//       each other no matter which phase they run in, so putting them in the
+//       parallel phase buys nothing and actively breaks them: the queue wait
+//       happens INSIDE vitest's beforeAll, whose hook timeout is not aware of
+//       the lock. Measured across two 93-file parallel runs, a different
+//       arbitrary subset of lock-takers died with "Hook timed out in 600000ms"
+//       each time (run 1: tool-job-oomkill; run 2: gif-webp-attachment,
+//       tool-job-timeout) — the single largest source of run-to-run churn.
+//
+// e2e/serial-phase-membership.test.ts enforces (2) automatically.
 //
 // So the suite runs in two phases (see the test:e2e script):
 //   phase "parallel"  — everything else, in parallel, fast
 //   phase "serial"    — these files only, one at a time
 // Selected via KC_E2E_PHASE. Unset = run everything serially (always safe).
 const DESTRUCTIVE = [
+  'e2e/batch-slash-command.test.ts',
+  'e2e/cancel-command.test.ts',
   'e2e/capabilities-slash-command.test.ts',
   'e2e/clear-slash-command.test.ts',
   'e2e/compact-summary.test.ts',
@@ -25,6 +41,7 @@ const DESTRUCTIVE = [
   'e2e/empty-message.test.ts',
   'e2e/export.test.ts',
   'e2e/filesystem-mcp-integration.test.ts',
+  'e2e/gif-webp-attachment.test.ts',
   'e2e/group-queue-concurrency.test.ts',
   'e2e/group-secrets-ipc.test.ts',
   'e2e/healthz.test.ts',
@@ -45,6 +62,10 @@ const DESTRUCTIVE = [
   'e2e/per-group-capability-wake-from-zero.test.ts',
   'e2e/per-group-mcp-consumer-e2e.test.ts',
   'e2e/per-group-mcp-consumer-integration.test.ts',
+  'e2e/phase-1-infrastructure.test.ts',
+  'e2e/phase-2-integration.test.ts',
+  'e2e/phase-3-end-to-end.test.ts',
+  'e2e/phase-3-hook-capability.test.ts',
   'e2e/rate-limit-status.test.ts',
   'e2e/rate-limit.test.ts',
   'e2e/readyz.test.ts',
@@ -56,8 +77,10 @@ const DESTRUCTIVE = [
   'e2e/specialists-list.test.ts',
   'e2e/sse-keepalive.test.ts',
   'e2e/state-persistence.test.ts',
+  'e2e/tool-job-oomkill.test.ts',
   'e2e/tool-job-prune.test.ts',
   'e2e/tool-job-result.test.ts',
+  'e2e/tool-job-timeout.test.ts',
   'e2e/tool-job.test.ts',
   'e2e/tool-selection-provenance.test.ts',
   'e2e/tool-selection-sweep.test.ts',
