@@ -2,7 +2,7 @@
  * Story 47 — CORS preflight end-to-end tests
  *
  * Target: minikube cluster, namespace `kubeclaw-e2e-cors`,
- * HTTP channel on port 14131.
+ * HTTP channel on port 14170.
  *
  * These tests fire real OPTIONS requests against a live channel pod and assert
  * that browser clients can complete CORS preflight for cross-origin POST /message
@@ -13,7 +13,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
-const CHANNEL_PORT = 14131;
+const CHANNEL_PORT = 14170;
 const CHANNEL_HOST = process.env.HTTP_CHANNEL_HOST ?? 'localhost';
 const BASE_URL = `http://${CHANNEL_HOST}:${CHANNEL_PORT}`;
 

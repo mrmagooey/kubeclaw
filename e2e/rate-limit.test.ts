@@ -38,7 +38,7 @@ const NAMESPACE = 'kubeclaw-e2e-ratelimit';
 const RELEASE = 'ke2e-ratelimit';
 const CHART_DIR = './helm/kubeclaw';
 const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
-const HTTP_LOCAL_PORT = 14119;
+const HTTP_LOCAL_PORT = 14169;
 
 const HTTP_USER_ALICE = 'alice';
 const HTTP_PASS_ALICE = 'alicepass';

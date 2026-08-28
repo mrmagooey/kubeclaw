@@ -37,7 +37,7 @@ import type { ChildProcess } from 'child_process';
 const NS = 'kubeclaw-e2e-skills';
 const RELEASE = 'ke2e-skills';
 const CONTEXT = 'kind-kubeclaw-e2e-istio';
-const LOCAL_PORT = 14097;
+const LOCAL_PORT = 14168;
 const HTTP_PORT = 4080; // channel pod's httpPort (default)
 
 // Users

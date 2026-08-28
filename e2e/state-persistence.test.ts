@@ -40,7 +40,7 @@ const CHART_DIR = './helm/kubeclaw';
 const REDIS_PASSWORD = 'e2e-state-persistence-redis-pass';
 /** Unique local port for this file's own Redis — does not clash with the
  *  shared kubeclaw-redis forward (16379) or any other file's port. */
-const REDIS_LOCAL_PORT = 16383;
+const REDIS_LOCAL_PORT = 16385;
 
 /** Redis key prefix used throughout this suite (cosmetic — not a k8s namespace). */
 const NAMESPACE = 'kubeclaw';

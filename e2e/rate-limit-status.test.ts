@@ -17,7 +17,7 @@
  *
  * LLM-independent: peekRateLimit never touches the LLM pipeline.
  *
- * Namespace: kubeclaw-e2e-ratelimit-status. Port: 14140.
+ * Namespace: kubeclaw-e2e-ratelimit-status. Port: 14171.
  *
  * Run (manual):
  *   docker build -t kubeclaw-orchestrator:e2e-test . \
@@ -38,7 +38,7 @@ const NAMESPACE = 'kubeclaw-e2e-ratelimit-status';
 const RELEASE = 'ke2e-rls';
 const CHART_DIR = './helm/kubeclaw';
 const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
-const HTTP_LOCAL_PORT = 14140;
+const HTTP_LOCAL_PORT = 14171;
 
 const HTTP_USER_ALICE = 'alice';
 const HTTP_PASS_ALICE = 'alicepass';
