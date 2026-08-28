@@ -286,6 +286,37 @@ fixed to run both and OR the exit codes.
 
 ---
 
+### 2.7 CORRECTION: the isolation target is 9 files, not 40 — and `setupTestCluster` is not the answer
+
+Two corrections to §2.6, both material:
+
+**(a) `setupTestCluster` takes a GLOBAL LOCK.** `e2e/lib/per-test-cluster.ts:248`
+acquires `/tmp/kubeclaw-e2e-cluster.lock` before doing anything. Every file using
+it is serialised against every other file using it. Migrating files onto it buys
+correctness but **zero parallelism** — the opposite of the goal. The earlier
+recommendation to "migrate onto `setupTestCluster`" was wrong.
+
+**(b) Only 9 files actually share the `kubeclaw` namespace.** Of the 50
+cluster-mutating files, **40 already use their own namespace** (typically
+`process.env.SOME_TEST_NAMESPACE || 'kubeclaw-<purpose>'`). The real refactor
+target is the 9 that touch the shared one:
+
+```
+credential-broker-authz      credential-injection      credential-injection-istio
+orchestrator                 orchestrator-metrics      per-group-mcp-consumer-e2e
+state-persistence            tool-job                  tool-job-result
+```
+
+`helm-chart-template.test.ts` was a false positive — its only `helm install` match
+is inside a comment; it is pure `helm template`, no cluster interaction.
+
+**`state-persistence.test.ts` is the single highest-value file**: it deletes the
+shared `kubeclaw-redis-0`, which is what produced 522 ECONNRESET and 101 failing
+files. Isolating that one file removes the largest blocker to parallelism.
+
+Approach: give each of the 9 its own namespace/release following the idiom the
+other 40 already use. Explicitly NOT `setupTestCluster`, because of (a).
+
 ## 6b. Serial determinism — measured
 
 Same 4 files (`tool-job`, `redis-acl-isolation`, `unicode-roundtrip`,

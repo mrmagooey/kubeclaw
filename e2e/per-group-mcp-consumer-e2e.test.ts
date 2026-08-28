@@ -1,7 +1,10 @@
 import { describe, it, beforeAll, afterAll } from 'vitest';
 import { execSync } from 'child_process';
 
-const NAMESPACE = 'kubeclaw';
+// Own namespace — mirrors e2e/per-group-mcp-consumer-integration.test.ts's
+// PGC_TEST_NAMESPACE idiom — so this file never touches the shared `kubeclaw`
+// namespace/release used by e2e/global-setup.ts.
+const NAMESPACE = process.env.PGC_E2E_TEST_NAMESPACE || 'kubeclaw-test-pgc-e2e';
 
 function sh(cmd: string): string {
   return execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -9,9 +12,15 @@ function sh(cmd: string): string {
 
 describe('per-group MCP consumer e2e', () => {
   beforeAll(async () => {
-    // The global-setup may already have kubeclaw installed; this test assumes
-    // the standard kubeclaw release exists. Build + load the echo image so
-    // the orchestrator can scrape it.
+    try {
+      sh(
+        `kubectl create namespace ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -`,
+      );
+    } catch (err) {
+      console.warn('namespace setup failed:', err);
+    }
+    // Build + load the echo image so a future implementation of the roundtrip
+    // test below can scrape it from this namespace.
     try {
       sh(`./container/echo-mcp/build.sh kubeclaw-echo-mcp:test`);
       sh(`minikube image load kubeclaw-echo-mcp:test 2>&1 || true`);
@@ -21,7 +30,8 @@ describe('per-group MCP consumer e2e', () => {
   }, 300_000);
 
   afterAll(() => {
-    // Best-effort cleanup of any per-group Deployments left over.
+    // Best-effort cleanup of any per-group Deployments left over, then the
+    // namespace itself — this file must not leak cluster state.
     try {
       sh(
         `kubectl delete deployment -l kubeclaw.io/capability=echo -n ${NAMESPACE} 2>&1 || true`,
@@ -31,6 +41,9 @@ describe('per-group MCP consumer e2e', () => {
       );
       sh(
         `kubectl delete networkpolicy -l kubeclaw.io/capability=echo -n ${NAMESPACE} 2>&1 || true`,
+      );
+      sh(
+        `kubectl delete namespace ${NAMESPACE} --ignore-not-found --timeout=90s 2>&1 || true`,
       );
     } catch {
       // ignore
