@@ -702,3 +702,59 @@ assumption that e2e failures were flakiness.
   **bounded concurrency or a bigger node**, not more isolation — 15 fully
   isolated files moved to parallel still failed, because each does its own
   `helm install` and the single minikube node cannot absorb them.
+
+---
+
+## 16. RETRACTION of §13, and the biggest find: 31 files aimed at a cluster that isn't there
+
+**§13 concluded "the binding constraint is node capacity, not isolation". That
+conclusion is wrong and is retracted.**
+
+31 e2e test files hard-coded the kubectl context `'kind-kubeclaw-e2e-istio'`.
+That context exists only on a machine that has run the Istio kind-cluster setup.
+Everywhere else — including on a perfectly healthy minikube — every one of them
+fails 100% of the time with:
+
+```
+Kubernetes cluster unreachable: context "kind-kubeclaw-e2e-istio" does not exist
+```
+
+They fail in about 2 seconds, so **the suite looked fast while roughly a quarter
+of it was testing nothing at all.**
+
+### How this hid, and how it produced a wrong conclusion
+
+Nearly all 31 sit in the serial phase, which has never been run end to end. The
+only time any of them ran was the §13 experiment that briefly moved 15 files to
+the parallel phase. Six failed — and **the six that failed were exactly the six
+kind-pinned files in that batch**. I attributed it to fifteen concurrent
+`helm install`s overwhelming the node. The node was never the problem.
+
+The tell was there and I missed it: the failures were in `beforeAll`, and a
+capacity problem would have hit the *other* nine files too, not precisely the six
+with a distinguishing property.
+
+### Fix
+
+All 31 resolve through `e2e/lib/kube-context.ts`, which returns `'minikube'`.
+**This suite targets minikube only.** `KUBECLAW_E2E_KUBE_CONTEXT` survives only
+for a non-default minikube *profile* (`minikube -p ci` names its context after
+the profile) — it is not a way to aim the suite at another cluster type.
+
+### The suite is now SLOWER, and that is correct
+
+These files now do real helm installs and real assertions instead of erroring on
+contact. Bounded phase, shard 2 (7 files): **15 passed, 0 failed**, where before
+they died instantly. Both bounded shards now exceed a 560s measurement window
+that shard 1 previously cleared in 123s — because the work is real now.
+
+Any historical timing in this log that predates this fix is measuring a suite
+with ~25 files short-circuiting. Treat those numbers as optimistic.
+
+### Mistake 17: ran prettier across e2e again
+
+`npx prettier --write` on the touched files turned a 2-lines-per-file change into
+**2857 insertions across 35 files**. `e2e/` has never been prettier-formatted —
+this is mistake #2 in §3, repeated. Caught by reading `--stat` on the commit,
+reset, and re-applied surgically (158 insertions). **Never run prettier over
+`e2e/`; `npm run format` is scoped to `src/**/*.ts` for this reason.**
