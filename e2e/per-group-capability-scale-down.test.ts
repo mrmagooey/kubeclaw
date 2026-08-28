@@ -55,7 +55,7 @@ import { createHash } from 'crypto';
 const NS = 'kubeclaw-e2e-scaledown';
 const RELEASE = 'kubeclaw-scaledown';
 const CHART_DIR = './helm/kubeclaw';
-const CONTEXT = 'kind-kubeclaw-e2e-istio';
+const CONTEXT = kubeContext();
 
 /** Group whose instance is idle and SHOULD be scaled down. */
 const GROUP_IDLE = 'e2e-sd-idle';
@@ -346,6 +346,7 @@ describe('Story 7 — live per-group capability idle scale-down', () => {
 
     const seedPy = `
 import sqlite3, sys, os
+import { kubeContext } from './lib/kube-context.js';
 
 DB = '/app/store/messages.db'
 if not os.path.exists(DB):

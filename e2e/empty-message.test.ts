@@ -30,6 +30,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { waitFor } from './setup.js';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -45,7 +46,7 @@ const HTTP_URL = `http://127.0.0.1:${HTTP_LOCAL_PORT}`;
 // to target the correct cluster.  In CI the kind cluster is the sole context so
 // this env var is optional.
 const KUBE_CONTEXT =
-  process.env.KUBECLAW_E2E_KUBE_CONTEXT ?? 'kind-kubeclaw-e2e-istio';
+  kubeContext();
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

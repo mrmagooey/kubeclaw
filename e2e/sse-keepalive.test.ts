@@ -32,6 +32,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
 import { isKubernetesAvailable } from './setup.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -39,7 +40,7 @@ const NAMESPACE = 'kubeclaw-e2e-keepalive';
 const RELEASE = 'kubeclaw-e2e-keepalive';
 const CHART_DIR = './helm/kubeclaw';
 const KUBE_CONTEXT =
-  process.env.KUBECLAW_E2E_KUBE_CONTEXT ?? 'kind-kubeclaw-e2e-istio';
+  kubeContext();
 const HTTP_LOCAL_PORT = 14109;
 const CHANNEL_HTTP_PORT = 4080;
 

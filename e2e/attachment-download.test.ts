@@ -23,10 +23,11 @@ import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
+import { kubeContext } from './lib/kube-context.js';
 
 const NS = 'kubeclaw-e2e-attach';
 const RELEASE = 'ke2e-attach';
-const CONTEXT = 'kind-kubeclaw-e2e-istio';
+const CONTEXT = kubeContext();
 const LOCAL_PORT = 14104; // unique: no other e2e test uses this port
 const HTTP_PORT = 4080; // channel pod's httpPort (default)
 

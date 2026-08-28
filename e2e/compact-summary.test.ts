@@ -32,13 +32,14 @@ import { tmpdir } from 'os';
 import path from 'path';
 import type { ChildProcess } from 'child_process';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY, probeLiveLlm }
+import { kubeContext } from './lib/kube-context.js';
   from './lib/live-llm.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 const NS = 'kubeclaw-e2e-compact';
 const RELEASE = 'ke2e-compact';
-const CONTEXT = 'kind-kubeclaw-e2e-istio';
+const CONTEXT = kubeContext();
 const LOCAL_PORT = 14101;
 const HTTP_PORT = 4080;
 

@@ -95,8 +95,49 @@ const DESTRUCTIVE = [
   'e2e/tool-selection-sweep.test.ts',
   'e2e/unicode-roundtrip.test.ts',
 ];
+/**
+ * Files that are individually well-isolated — own namespace, own unique port —
+ * but EXPENSIVE, because each does its own `helm install` + rollout wait. They
+ * do not need to be alone; they need to not all start at once.
+ *
+ * Measured (see INFRA_LOG §13): moving these 15 into the unbounded parallel
+ * phase took it from 83 files/110s/0 failures to 98 files/439s/6 failures, and
+ * all six failures were these files timing out in `beforeAll`. The constraint
+ * is NODE CAPACITY, not isolation. Running them at a bounded concurrency gets
+ * most of the speedup without overwhelming the single minikube node.
+ *
+ * Invariant: BOUNDED must be a subset of DESTRUCTIVE (so the guard test's
+ * lock-taker rule still covers them) and must contain no `setupTestCluster`
+ * caller — lock-takers serialise on the global lock regardless of worker count,
+ * and their queue wait would blow vitest's beforeAll timeout. Both enforced by
+ * e2e/serial-phase-membership.test.ts.
+ */
+const BOUNDED = [
+  'e2e/concurrent-sse.test.ts',
+  'e2e/content-type-validation.test.ts',
+  'e2e/empty-message.test.ts',
+  'e2e/export.test.ts',
+  'e2e/healthz.test.ts',
+  'e2e/helm-chart-template.test.ts',
+  'e2e/help-slash-command.test.ts',
+  'e2e/history-delete.test.ts',
+  'e2e/history-pagination.test.ts',
+  'e2e/message-id-ack.test.ts',
+  'e2e/method-not-allowed.test.ts',
+  'e2e/secret-slash-command.test.ts',
+  'e2e/specialist-mention-routing.test.ts',
+  'e2e/specialists-list.test.ts',
+  'e2e/sse-keepalive.test.ts',
+];
+
+/** DESTRUCTIVE minus BOUNDED — the files that genuinely must run alone. */
+const SERIAL_ONLY = DESTRUCTIVE.filter((f) => !BOUNDED.includes(f));
+
 const PHASE = process.env.KC_E2E_PHASE;
 const PARALLEL_PHASE = PHASE === 'parallel';
+const BOUNDED_PHASE = PHASE === 'bounded';
+/** Concurrency for the bounded phase. 4 fits the node; tune with evidence. */
+const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 4);
 
 import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
@@ -105,9 +146,10 @@ export default defineConfig({
     name: 'e2e',
     globals: true,
     environment: 'node',
-    include:
-      PHASE === 'serial'
-        ? DESTRUCTIVE
+    include: BOUNDED_PHASE
+      ? BOUNDED
+      : PHASE === 'serial'
+        ? SERIAL_ONLY
         : ['e2e/**/*.test.ts', 'e2e/**/*.spec.ts'],
     exclude: [
       'node_modules',
@@ -178,12 +220,15 @@ export default defineConfig({
     // result depends on scheduling order cannot be used to judge a change.
     // Serial is slower; a reproducible result is worth more than the minutes.
     // Override with KC_E2E_PARALLEL=1 only to deliberately hunt races.
-    fileParallelism: PARALLEL_PHASE || process.env.KC_E2E_PARALLEL === '1',
-    poolOptions: {
-      forks: {
-        singleFork: !PARALLEL_PHASE && process.env.KC_E2E_PARALLEL !== '1',
-      },
-    },
+    fileParallelism:
+      PARALLEL_PHASE || BOUNDED_PHASE || process.env.KC_E2E_PARALLEL === '1',
+    // Bounded phase only: cap concurrent workers so N helm installs run at a
+    // time instead of all of them. Elsewhere this is left to vitest --
+    // `fileParallelism: false` already forces maxWorkers to 1, which is what
+    // the old `poolOptions.forks.singleFork` was expressing. That block was
+    // DEAD CONFIG: `test.poolOptions` was removed in Vitest 4 (it printed a
+    // deprecation on every run) and was being ignored outright.
+    ...(BOUNDED_PHASE ? { maxWorkers: BOUNDED_WORKERS } : {}),
     bail: 0,
     // Auto-retry transient failures. The e2e suite shares an in-process
     // mock LLM server + a host-side kubectl port-forward + an external

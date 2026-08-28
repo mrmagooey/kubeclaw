@@ -33,10 +33,11 @@ import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import type { ChildProcess } from 'child_process';
+import { kubeContext } from './lib/kube-context.js';
 
 const NS = 'kubeclaw-e2e-skills';
 const RELEASE = 'ke2e-skills';
-const CONTEXT = 'kind-kubeclaw-e2e-istio';
+const CONTEXT = kubeContext();
 const LOCAL_PORT = 14168;
 const HTTP_PORT = 4080; // channel pod's httpPort (default)
 

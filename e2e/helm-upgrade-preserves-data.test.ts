@@ -36,10 +36,11 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { isKubernetesAvailable, waitFor } from './setup.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT = kubeContext();
 const NAMESPACE = 'kubeclaw-e2e-upgrade';
 const RELEASE = 'kubeclaw-upgrade';
 const CHART_DIR = './helm/kubeclaw';

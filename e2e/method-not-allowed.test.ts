@@ -22,13 +22,14 @@ import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
 import { waitFor } from './setup.js';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const NS = 'kubeclaw-e2e-405';
 const RELEASE = 'ke2e-405';
 const CHART_DIR = './helm/kubeclaw';
-const CONTEXT = 'kind-kubeclaw-e2e-istio';
+const CONTEXT = kubeContext();
 const LOCAL_PORT = 14116;
 
 const HTTP_USER = 'alice';

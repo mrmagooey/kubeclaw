@@ -49,11 +49,12 @@ import {
 } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY, probeLiveLlm }
+import { kubeContext } from './lib/kube-context.js';
   from './lib/live-llm.js';
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT = kubeContext();
 const NAMESPACE = 'kubeclaw-e2e-specialist';
 const RELEASE = 'kubeclaw-e2e-specialist';
 const CHART_DIR = './helm/kubeclaw';

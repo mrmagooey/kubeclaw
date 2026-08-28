@@ -27,6 +27,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { waitFor } from './setup.js';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -39,7 +40,7 @@ const HTTP_PASS = 'alicepass';
 const HTTP_URL = `http://127.0.0.1:${HTTP_LOCAL_PORT}`;
 
 const KUBE_CONTEXT =
-  process.env.KUBECLAW_E2E_KUBE_CONTEXT ?? 'kind-kubeclaw-e2e-istio';
+  kubeContext();
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

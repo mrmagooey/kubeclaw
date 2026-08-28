@@ -32,6 +32,7 @@ import { spawnSync } from 'node:child_process';
 import { isKubernetesAvailable, waitFor } from './setup.js';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
 import { preCreateHelmNamespace } from './lib/per-test-cluster.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -39,7 +40,7 @@ const NAMESPACE = 'kubeclaw-e2e-help';
 const RELEASE = 'kubeclaw-e2e-help';
 const CHART_DIR = './helm/kubeclaw';
 const KUBE_CONTEXT =
-  process.env.KUBECLAW_E2E_KUBE_CONTEXT ?? 'kind-kubeclaw-e2e-istio';
+  kubeContext();
 const HTTP_LOCAL_PORT = 14102;
 
 const HTTP_USER = 'alice';

@@ -22,10 +22,11 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
+import { kubeContext } from './lib/kube-context.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT = kubeContext();
 // Own namespace/release — not the shared `kubeclaw` one — so this file's
 // `rollout restart deployment/kubeclaw-orchestrator` (AC5) only ever restarts
 // its own orchestrator, never the one other e2e files depend on.

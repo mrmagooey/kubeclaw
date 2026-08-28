@@ -28,10 +28,11 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync, spawn } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import { Redis } from 'ioredis';
+import { kubeContext } from './lib/kube-context.js';
 
 const NS = 'kubeclaw-e2e-grpsec';
 const RELEASE = 'ke2e-grpsec';
-const CONTEXT = 'kind-kubeclaw-e2e-istio';
+const CONTEXT = kubeContext();
 const REDIS_LOCAL_PORT = 16382; // unique — does not conflict with any other e2e test
 const REDIS_SERVICE_PORT = 6379;
 

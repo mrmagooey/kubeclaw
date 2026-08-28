@@ -29,13 +29,14 @@ import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
 import { waitFor } from './setup.js';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
+import { kubeContext } from './lib/kube-context.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const NAMESPACE = 'kubeclaw-e2e-export';
 const RELEASE = 'ke2e-export';
 const CHART_DIR = './helm/kubeclaw';
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT = kubeContext();
 const HTTP_LOCAL_PORT = 14135; // unique: no other e2e test uses this port
 
 const HTTP_USER = 'alice';

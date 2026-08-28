@@ -19,12 +19,12 @@ import { join } from 'path';
 const E2E_DIR = join(process.cwd(), 'e2e');
 const CONFIG = join(process.cwd(), 'vitest.e2e.config.ts');
 
-function serialPhaseFiles(): Set<string> {
+function listFromConfig(name: string): Set<string> {
   const src = readFileSync(CONFIG, 'utf8');
-  const start = src.indexOf('const DESTRUCTIVE = [');
+  const start = src.indexOf(`const ${name} = [`);
   const end = src.indexOf('];', start);
   if (start === -1 || end === -1) {
-    throw new Error('could not locate DESTRUCTIVE list in vitest.e2e.config.ts');
+    throw new Error(`could not locate ${name} list in vitest.e2e.config.ts`);
   }
   return new Set(
     Array.from(src.slice(start, end).matchAll(/'(e2e\/[^']+)'/g)).map(
@@ -33,15 +33,21 @@ function serialPhaseFiles(): Set<string> {
   );
 }
 
+function serialPhaseFiles(): Set<string> {
+  return listFromConfig('DESTRUCTIVE');
+}
+
 function lockTakingFiles(): string[] {
-  return readdirSync(E2E_DIR)
-    .filter((f) => f.endsWith('.test.ts'))
-    // Exclude this file — it names the symbol in prose and would self-match.
-    .filter((f) => f !== 'serial-phase-membership.test.ts')
-    .filter((f) =>
-      /\bsetupTestCluster\s*\(/.test(readFileSync(join(E2E_DIR, f), 'utf8')),
-    )
-    .map((f) => `e2e/${f}`);
+  return (
+    readdirSync(E2E_DIR)
+      .filter((f) => f.endsWith('.test.ts'))
+      // Exclude this file — it names the symbol in prose and would self-match.
+      .filter((f) => f !== 'serial-phase-membership.test.ts')
+      .filter((f) =>
+        /\bsetupTestCluster\s*\(/.test(readFileSync(join(E2E_DIR, f), 'utf8')),
+      )
+      .map((f) => `e2e/${f}`)
+  );
 }
 
 describe('serial phase membership', () => {
@@ -67,5 +73,30 @@ describe('serial phase membership', () => {
     expect(stale, `stale entries in DESTRUCTIVE: ${stale.join(', ')}`).toEqual(
       [],
     );
+  });
+
+  it('BOUNDED is a subset of DESTRUCTIVE', () => {
+    const serial = serialPhaseFiles();
+    const stray = [...listFromConfig('BOUNDED')].filter((f) => !serial.has(f));
+    expect(
+      stray,
+      `BOUNDED entries missing from DESTRUCTIVE: ${stray.join(', ')}. ` +
+        `SERIAL_ONLY is derived as DESTRUCTIVE minus BOUNDED, so a BOUNDED ` +
+        `file that is not in DESTRUCTIVE would run in NO phase at all and ` +
+        `silently stop being tested.`,
+    ).toEqual([]);
+  });
+
+  it('no BOUNDED file takes the global cluster lock', () => {
+    const bounded = listFromConfig('BOUNDED');
+    const offenders = lockTakingFiles().filter((f) => bounded.has(f));
+    expect(
+      offenders,
+      `These files call setupTestCluster() and are in BOUNDED: ` +
+        `${offenders.join(', ')}. Lock-takers serialise on the global lock no ` +
+        `matter how many workers run, and the queue wait happens inside ` +
+        `vitest's beforeAll — so they would time out nondeterministically ` +
+        `exactly as they did in the parallel phase. Move them to SERIAL_ONLY.`,
+    ).toEqual([]);
   });
 });

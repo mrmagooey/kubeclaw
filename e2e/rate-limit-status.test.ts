@@ -31,13 +31,14 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
 import * as http from 'node:http';
+import { kubeContext } from './lib/kube-context.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 const NAMESPACE = 'kubeclaw-e2e-ratelimit-status';
 const RELEASE = 'ke2e-rls';
 const CHART_DIR = './helm/kubeclaw';
-const KUBE_CONTEXT = 'kind-kubeclaw-e2e-istio';
+const KUBE_CONTEXT = kubeContext();
 const HTTP_LOCAL_PORT = 14171;
 
 const HTTP_USER_ALICE = 'alice';
