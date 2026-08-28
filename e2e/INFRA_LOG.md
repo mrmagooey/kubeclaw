@@ -348,3 +348,74 @@ T2=28) and should only be used for quick signal, never to judge a change.
 **Two consecutive serial runs producing the same failure set.** Not a lower
 failure count — the same *set*. A single green run proves nothing about
 repeatability, which is the property that was missing.
+
+---
+
+## 8. Namespace isolation — done (2026-08-27)
+
+All 9 files that shared the `kubeclaw` namespace now install their own Helm
+release into their own namespace. Verified test counts before/after, so no
+coverage was traded for isolation:
+
+| file | tests | assertions |
+|---|---|---|
+| `orchestrator.test.ts` | 8 → 8 | 21 → 21 |
+| `orchestrator-metrics.test.ts` | 9 → 9 | 17 → 17 |
+| `tool-job.test.ts` | 1 → 1 | 3 → 3 |
+| `tool-job-result.test.ts` | 4 → 4 | 10 → 10 |
+| `state-persistence.test.ts` | 24 → 24 | — |
+| `credential-injection.test.ts` | 15 → 15 | — |
+| `credential-injection-istio.test.ts` | 19 → 19 | — |
+
+`credential-broker-authz.test.ts` and `per-group-mcp-consumer-e2e.test.ts` were
+already isolated and needed no change.
+
+**Blast-radius proof.** With the (now isolated) Redis being deleted concurrently,
+`unicode-roundtrip` passed 5/5 with **0 ECONNRESET**, `tool-job` 9/9,
+`credential-injection` 15/15. The same overlap previously produced 522 ECONNRESET
+and 101 files failing in setup.
+
+### False positive worth remembering
+
+`state-persistence.test.ts` still contains `const NAMESPACE = 'kubeclaw';`. That
+is a **Redis key prefix, not a Kubernetes namespace** — the line above it says so.
+A `grep` for `'kubeclaw'` flags this file as un-isolated. It isn't. Read the
+declaration, don't match the string. (This is mistake #3-class: pattern-matching
+a token instead of its meaning.)
+
+### Bugs found while isolating (none were the goal)
+
+1. `orchestrator.test.ts` IPC test published to the isolated Redis but subscribed
+   to `process.env.REDIS_URL` (the shared one) — the round trip could never succeed.
+2. `credential-injection.test.ts`'s audit-only branch never deleted its namespace,
+   leaking one namespace per run.
+3. `orchestrator.test.ts`'s pod-readiness helper treated a container's `lastState`
+   as evidence of a permanent crash. Kubernetes never clears `lastState` after a
+   successful restart, so a transient first-boot crash false-flagged forever.
+
+## 9. Duplicate local ports — the *other* parallelism blocker
+
+Namespaces were not the only shared resource. Five pairs of files hard-coded the
+same `localhost` port for `kubectl port-forward`; in parallel, whichever lost the
+race failed to forward.
+
+```
+14097  skills-slash-command   / clear-slash-command
+14119  helm-upgrade-preserves-data / rate-limit
+14131  tool-job-timeout       / cors-preflight
+14140  gif-webp-attachment    / rate-limit-status
+16383  tool-job-result        / state-persistence   <- introduced by the isolation work itself
+```
+
+Fixed in `cd0336a` by moving one of each pair to 14168–14171 / 16385.
+
+**Check before adding a test that port-forwards:**
+
+```sh
+cd e2e && grep -rhoE "(PORT|Port)[A-Za-z_]* *= *1[4-9][0-9]{3}" *.test.ts \
+  | grep -oE "1[4-9][0-9]{3}" | sort | uniq -cd
+```
+
+Empty output = no collisions. Note the isolation work *created* one of these
+collisions — isolating a namespace does not isolate a port, and it is easy to
+pick a "free" port that a sibling file already took.
