@@ -539,3 +539,52 @@ ones. Threshold is 10 min (a run is ~2 min); at 1h the leak outpaced the sweep
   earliest runs are now inside the serial phase and remain uninvestigated.
 - Whether the 34 files with no apparent reason to be serial can safely move back
   to parallel. Doing so is the main remaining lever on total wall time.
+
+---
+
+## 13. Migrating files back to parallel: tried, measured, reverted
+
+Hypothesis: the 61-file serial phase (~270s/file, **~4.6h projected**) is mostly
+files quarantined defensively rather than for cause, so many could return to the
+parallel phase and cut total wall time.
+
+15 candidates were checked individually — every one had its **own namespace and
+its own unique port**, and its `helm install` targeted only its own namespace,
+which is exactly how the 40 already-parallel files operate. On that evidence they
+looked safe.
+
+**They were not.** Result with all 15 moved to parallel:
+
+```
+before:  83 files, ~110s, 0 failures, repeatable over 3 runs
+after:   98 files, 439s, 6 file-level failures — ALL SIX were migrated files
+```
+
+The six failed in `beforeAll` (setup), not in assertions. **The binding constraint
+is node capacity, not per-file isolation.** Each of these files does its own
+`helm install` + rollout wait; fifteen more of those at once overwhelms the single
+minikube node and they time out during setup. Reverted.
+
+The lever on the serial phase is therefore NOT "isolate more files". It would be
+bounded concurrency — a third phase running helm-installing files a few at a time
+— or a bigger node. Isolation is necessary but not sufficient.
+
+### Mistake 15: a vacuous "IDENTICAL"
+
+The validation batch reported `failures=0` three times and `ALL THREE IDENTICAL`.
+All three runs had actually hit their 400s `timeout` (`rc=124`) and produced **no
+FAIL lines because they never finished** — so the comparison was three empty files
+against each other. Always check the exit code before believing a green diff; this
+is the same shape as the earlier "counted ✓/× and ignored ↓ skips" error.
+
+### Mistake 16: fixed the neighbour of the root cause
+
+`job-lifecycle` was the suite's most persistent flake. First fix raised
+`waitForJobCompletion`'s client-side budget 60s → 150s. The test then failed
+again with a *different* error: `DeadlineExceededError`, because the Job manifest
+itself set `activeDeadlineSeconds: 60`. That is a Kubernetes-side deadline — the
+API server kills the Job when it expires regardless of how long the client waits.
+Raising the client budget could never have fixed it.
+
+When a timeout fix doesn't take, check whether the deadline that fired belongs to
+someone else entirely.
