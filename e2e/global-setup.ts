@@ -642,7 +642,74 @@ export default async function setup() {
 /**
  * E2E Global Teardown
  */
+/**
+ * Delete per-group capability Deployments left behind in the shared namespace.
+ *
+ * Tests that use a randomised group folder (filesystem-mcp-integration,
+ * per-group-capability-scale-down, per-group-capabilities-integration,
+ * per-group-mcp-consumer-integration) make the orchestrator provision a
+ * Deployment named <capability>-<groupHash>. A new random group means a new
+ * hash, so every run leaks a fresh one and nothing ever reaps it. Measured:
+ * 5 leaked Deployments grew to 19 over a session of repeated runs, all stuck
+ * in ImagePullBackOff and retrying forever.
+ *
+ * This matters for repeatability, not tidiness: the leak makes each run start
+ * from a dirtier cluster than the last, so run N+1 is slower and flakier than
+ * run N. That is drift, and it defeats any attempt to compare two runs.
+ *
+ * Discriminator is AGE, not readiness. Readiness looks tempting but is wrong:
+ * per-group capabilities scale to zero by design (see
+ * per-group-capability-wake-from-zero.test.ts), so a 0-replica Deployment is
+ * routinely healthy and expected. Anything older than STALE_AFTER_MS cannot
+ * belong to the run that just finished — e2e files complete in minutes — so
+ * age cleanly separates "leaked by an earlier run" from "in use right now",
+ * and it stays safe if another agent is running the suite concurrently.
+ * ponytail: sweep at teardown rather than making each test clean up after
+ * itself — one place to fix, and it also catches runs killed mid-flight.
+ */
+function sweepLeakedGroupCapabilities(): void {
+  const res = spawnSync(
+    'kubectl',
+    [
+      'get',
+      'deployments',
+      '-n',
+      NAMESPACE,
+      '-o',
+      'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}',
+    ],
+    { encoding: 'utf8', stdio: 'pipe' },
+  );
+  if (res.status !== 0 || !res.stdout) return;
+
+  // <capability>-<10-hex-char group hash>, the per-group reconciler's scheme.
+  const perGroup = /^[a-z0-9-]+-[0-9a-f]{10}$/;
+  const STALE_AFTER_MS = 60 * 60 * 1000;
+  const cutoff = Date.now() - STALE_AFTER_MS;
+  const stale = res.stdout
+    .split('\n')
+    .map((line) => line.split('\t'))
+    .filter(([name, created]) => {
+      if (!name || !perGroup.test(name)) return false;
+      const t = Date.parse(created ?? '');
+      return Number.isFinite(t) && t < cutoff;
+    })
+    .map(([name]) => name);
+
+  if (stale.length === 0) return;
+  console.log(
+    `🧹 Sweeping ${stale.length} leaked per-group capability deployment(s)`,
+  );
+  spawnSync('kubectl', ['delete', 'deployment', '-n', NAMESPACE, ...stale], {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 60_000,
+  });
+}
+
 export async function teardown() {
+  sweepLeakedGroupCapabilities();
+
   if (portForwardProcess) {
     try {
       portForwardProcess.kill();
