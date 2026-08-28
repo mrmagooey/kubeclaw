@@ -121,7 +121,12 @@ describe('Tool Execution Round-Trip', () => {
 
     // Pod starts, connects to Redis, reads from beginning of stream,
     // executes bash, writes result. Allow up to 90s for pod startup + execution.
-    const { result, error } = await pollToolResult(redis, toolResultsStream, requestId, 90_000);
+    // 180s: MUST exceed the tool job's own 'timeout' of 120000 set above.
+    // At 90s the client gave up while the job was still legitimately running —
+    // under an 83-file parallel run the pod's schedule + image-pull alone eats
+    // a large part of the budget. A client deadline shorter than the work's own
+    // deadline aborts healthy jobs and reports it as a test failure.
+    const { result, error } = await pollToolResult(redis, toolResultsStream, requestId, 180_000);
 
     if (error) {
       // A bash execution error is OK — the round-trip worked
@@ -134,7 +139,7 @@ describe('Tool Execution Round-Trip', () => {
     // In both cases, the result stream entry must exist
     const entries = await redis.xrange(toolResultsStream, '-', '+');
     expect(entries.length).toBeGreaterThan(0);
-  }, 120_000);
+  }, 240_000);
 
   it('read tool call returns file contents via Redis streams', async (ctx) => {
     if (!orchestratorRunning) ctx.skip();
@@ -170,7 +175,12 @@ describe('Tool Execution Round-Trip', () => {
 
     console.log(`⏳ Waiting for read tool result on ${toolResultsStream}...`);
 
-    const { result, error } = await pollToolResult(redis, toolResultsStream, requestId, 90_000);
+    // 180s: MUST exceed the tool job's own 'timeout' of 120000 set above.
+    // At 90s the client gave up while the job was still legitimately running —
+    // under an 83-file parallel run the pod's schedule + image-pull alone eats
+    // a large part of the budget. A client deadline shorter than the work's own
+    // deadline aborts healthy jobs and reports it as a test failure.
+    const { result, error } = await pollToolResult(redis, toolResultsStream, requestId, 180_000);
 
     // Either result exists or a known error (file access restricted in some configs)
     if (error) {
@@ -183,5 +193,5 @@ describe('Tool Execution Round-Trip', () => {
 
     const entries = await redis.xrange(toolResultsStream, '-', '+');
     expect(entries.length).toBeGreaterThan(0);
-  }, 120_000);
+  }, 240_000);
 });
