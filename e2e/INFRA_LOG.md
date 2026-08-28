@@ -588,3 +588,55 @@ Raising the client budget could never have fixed it.
 
 When a timeout fix doesn't take, check whether the deadline that fired belongs to
 someone else entirely.
+
+---
+
+## 14. The "client wait shorter than the work's own deadline" bug class
+
+Two of the last flakes were the same bug wearing different clothes. Both are
+worth recognising on sight, because the obvious fix is the wrong one.
+
+**`job-lifecycle`** (commit fc69a3b). Failed ~30% of runs. First fix raised the
+client budget `waitForJobCompletion(job, 60_000 -> 150_000)`. It failed again,
+now with `DeadlineExceededError`, because the Job manifest set
+`activeDeadlineSeconds: 60` — a *Kubernetes-side* deadline. The API server kills
+the Job when that expires no matter how patient the client is, so raising the
+client budget could never have worked. Fixed by raising the Job's own deadline to
+240s, above the 150s client wait. Confirmed necessary: a later passing run took
+**105s** for that job, well past the old 60s limit.
+
+**`tool-execution`** (commit after it). Polled 90s for a result while creating the
+tool job with `'timeout', '120000'`. The client deadline was *shorter than the
+work's own deadline*, so it aborted healthy jobs and called it a failure. Poll
+raised to 180s.
+
+**The rule:** a client-side wait must be longer than the deadline of the thing it
+is waiting for. When it isn't, the test fails while the system under test is
+behaving correctly — and the failure looks like flakiness, so the reflex is to
+widen the client budget, which is the knob that cannot fix it.
+
+**When a timeout fix doesn't take, find out which deadline actually owns the
+work.** Widening the one in front of you is a coin flip.
+
+### Sweep for the pattern
+
+```sh
+cd e2e && for f in *.test.ts; do
+  grep -qE "activeDeadlineSeconds|'timeout', *'[0-9]+'" "$f" || continue
+  grep -nE "activeDeadlineSeconds: *[0-9]+|'timeout', *'[0-9]+'|pollToolResult\(|waitForJobCompletion\(" "$f" \
+    | sed "s|^|$f:|"
+done
+```
+
+Compare each pair **by hand**. An automated min/max comparison produces false
+positives: it flagged `job-lifecycle`'s `waitForJobCompletion(job, 30_000)`, which
+is the *deliberate* deadline-exceeded test correctly paired with
+`activeDeadlineSeconds: 5`.
+
+### Latent, not fixed: the minikube-live suite
+
+`minikube-live-agent-catalog.test.ts` and `minikube-live-tool-pods.test.ts` both
+poll 60s against a 300s job deadline — the same shape. They are **excluded** from
+`vitest.e2e.config.ts` (they belong to `vitest.minikube-live.config.ts`), so they
+did not affect any measurement here and were deliberately left alone rather than
+changed blind. Check them before trusting that suite.
