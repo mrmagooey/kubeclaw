@@ -54,7 +54,12 @@ import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 
-const NS = 'kubeclaw';
+// Dedicated namespace + release — NOT the shared `kubeclaw` namespace — so
+// this suite never collides with, or has to uninstall, the release other
+// e2e files depend on. Still gated on Istio CRDs being present (hasIstio
+// below); on a cluster without Istio the whole describe block is skipped.
+const NS = 'kubeclaw-e2e-istio';
+const RELEASE = 'ke2e-istio';
 const TIMEOUT_MS = 15 * 60 * 1000; // extended for per-group credential suite
 
 // Persistent probe pod for broker calls (lifecycle managed in beforeAll/afterAll).
@@ -118,7 +123,7 @@ function callBrokerAuthz(
 ): { status: string; out: string } {
   // Minimal XFCC: only URI= is required by the SPIFFE parser.
   // Subject="" is omitted to avoid shell quoting hazards.
-  const xfcc = `By=spiffe://cluster.local/ns/kubeclaw/sa/kubeclaw-istio-egressgateway;Hash=0;URI=${xfccSpiffe}`;
+  const xfcc = `By=spiffe://cluster.local/ns/${NS}/sa/kubeclaw-istio-egressgateway;Hash=0;URI=${xfccSpiffe}`;
   const curlCmd = [
     `curl -sS -i -X POST`,
     `http://kubeclaw-credential-broker.${NS}.svc:8080/authz`,
@@ -210,28 +215,18 @@ const hasIstio =
     stdio: 'pipe',
   }).status === 0;
 
-// The istio suite installs kubeclaw with credentialInjection.mode=istio, which
-// requires an Istio-equipped cluster and a fresh (no pre-existing) release.
-// When the regular e2e suite's global-setup has already installed the kubeclaw
-// release (mode=sidecar or off), we must skip this entire suite — running
-// beforeAll would collide on the hardcoded kubeclaw-credential-broker-
-// tokenreview ClusterRoleBinding, and afterAll would destroy the global-setup
-// release out from under the rest of the test run.
-//
-// This guard is the correct mitigation for the ClusterRoleBinding collision
-// described in the credential-injection per-group test fix:
-//   e2e/credential-injection.test.ts layers on global-setup's kubeclaw release
-//   via `helm upgrade --reuse-values`; this istio suite requires its own fresh
-//   install with Istio mode enabled and therefore runs only in the dedicated
-//   istio CI workflow (e2e-istio.yml), where no global-setup kubeclaw release
-//   pre-exists.
-// When KUBECLAW_SKIP_HELM_INSTALL=true the caller has manually installed a
-// kubeclaw release with mode=istio and wants to run the suite against it.
-// In that case we treat the existing release as "not colliding" so the guard
-// does not skip the entire describe block.
+// The istio suite installs its own dedicated release+namespace (RELEASE/NS
+// above, not the shared `kubeclaw` release), so it no longer collides with
+// global-setup's install regardless of what mode that release runs in.
+// This guard now only protects against re-running against a stale leftover
+// of *this suite's own* release (e.g. a killed prior run), and supports
+// KUBECLAW_SKIP_HELM_INSTALL=true for a caller that has manually installed
+// RELEASE/NS with mode=istio and wants the suite to run against it as-is
+// (skip guard treats that as "not colliding" so beforeAll's install/afterAll's
+// uninstall still run against it — see the beforeAll comment below).
 const hasExistingRelease =
   process.env.KUBECLAW_SKIP_HELM_INSTALL !== 'true' &&
-  spawnSync('helm', ['status', 'kubeclaw', '--namespace', NS], {
+  spawnSync('helm', ['status', RELEASE, '--namespace', NS], {
     stdio: 'pipe',
   }).status === 0;
 
@@ -329,7 +324,7 @@ describe.skipIf(!hasIstio || hasExistingRelease)(
 
         helm(
           [
-            'upgrade --install kubeclaw helm/kubeclaw',
+            `upgrade --install ${RELEASE} helm/kubeclaw`,
             `--namespace ${NS}`,
             `-f ${valuesFile}`,
             '--set image.tag=e2e-test',
@@ -489,13 +484,13 @@ spec:
         { stdio: 'pipe' },
       );
       // Always uninstall when we installed; the env var only suppresses
-      // global-setup install, not this suite's lifecycle.
+      // the "already installed" skip guard, not this suite's lifecycle.
       if (!installed) return;
-      execSync('helm uninstall kubeclaw --namespace kubeclaw', {
+      execSync(`helm uninstall ${RELEASE} --namespace ${NS}`, {
         encoding: 'utf8',
         stdio: 'inherit',
       });
-      execSync('kubectl delete namespace kubeclaw --wait=false', {
+      execSync(`kubectl delete namespace ${NS} --wait=false`, {
         encoding: 'utf8',
         stdio: 'inherit',
       });
@@ -743,8 +738,7 @@ spec:
     // catalog-only hosts (api.e2e-basic.kubeclaw-test, api.e2e-bodyonly.kubeclaw-test).
     // ══════════════════════════════════════════════════════════════════════════
 
-    const TOOL_JOB_SPIFFE =
-      'spiffe://cluster.local/ns/kubeclaw/sa/kubeclaw-tool-job';
+    const TOOL_JOB_SPIFFE = `spiffe://cluster.local/ns/${NS}/sa/kubeclaw-tool-job`;
 
     // ── Test 1: single-field bearer — broker 200 for cataloged host ──────────
     it(

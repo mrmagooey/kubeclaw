@@ -1,0 +1,313 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw/.claude/worktrees/agent-af1dcf19e03a56edf[39m
+
+🚀 E2E Global Setup starting...
+
+✅ Kubernetes cluster is accessible
+
+🐳 Checking for kubeclaw-mock-llm:latest in minikube...
+✅ kubeclaw-mock-llm:latest already present, skipping build
+
+🐳 Checking for kubeclaw-agent:latest in minikube...
+✅ kubeclaw-agent:latest already present, skipping build
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube...
+✅ kubeclaw-orchestrator:latest is up to date, skipping build
+
+{"level":30,"time":1787901659399,"pid":3670618,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+✅ kubeclaw release already deployed — skipping helm install (teardown will also skip uninstall to preserve the live installation)
+
+🔑 Using live kubeclaw-redis admin password from secret
+
+⏳ Waiting for Redis pod to be Running...
+✅ Redis pod running
+
+🔑 Verifying Redis ACL connectivity with orchestrator user...
+✅ Redis ACL verified (orchestrator user)
+
+🔌 Starting kubectl port-forward kubeclaw-redis → localhost:16379
+✅ kubeclaw-redis port-forward active on localhost:16379
+
+✅ E2E Global Setup complete
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m
+🚀 Starting Mock LLM Server...
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m[Mock LLM] Server already running on port 11434, reusing
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m   Mock LLM running on port 11434
+
+🗄️ Initializing test database...
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m✅ Test database initialized
+
+
+🔌 Connecting to Redis: redis://orchestrator:kubeclaw-e2e-redis-pass@localhost:16379
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m✅ Redis connected successfully
+
+
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mMessage State Storage and Retrieval[2m > [22mshould store and retrieve message state using string[32m 70[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mMessage State Storage and Retrieval[2m > [22mshould store multiple messages using hash[32m 65[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mMessage State Storage and Retrieval[2m > [22mshould retrieve all messages using hash[32m 34[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mMessage State Storage and Retrieval[2m > [22mshould handle message state updates[32m 32[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mSession State Persistence[2m > [22mshould store session state using string[32m 37[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mSession State Persistence[2m > [22mshould store multiple sessions using hash[32m 35[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mSession State Persistence[2m > [22mshould track session activity with sorted set[32m 56[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mSession State Persistence[2m > [22mshould retrieve all sessions[32m 58[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mTTL/Expiration Handling for State Data[2m > [22mshould set TTL on message state[33m 2120[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mTTL/Expiration Handling for State Data[2m > [22mshould set TTL on session state[32m 32[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mTTL/Expiration Handling for State Data[2m > [22mshould refresh TTL on state access[32m 57[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mTTL/Expiration Handling for State Data[2m > [22mshould handle hash with individual field TTL using sorted sets[32m 73[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mTTL/Expiration Handling for State Data[2m > [22mshould auto-expire old session activity[32m 72[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mAtomic State Updates[2m > [22mshould use MULTI/EXEC for atomic updates[32m 31[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mAtomic State Updates[2m > [22mshould use WATCH for optimistic locking[32m 37[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mAtomic State Updates[2m > [22mshould use HSCAN for atomic hash updates[32m 38[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mAtomic State Updates[2m > [22mshould use Lua script for atomic read-modify-write[32m 39[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mGroup State Isolation[2m > [22mshould isolate state between groups using namespace[32m 37[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mGroup State Isolation[2m > [22mshould isolate hash state between groups[32m 47[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mGroup State Isolation[2m > [22mshould isolate sorted set activity between groups[32m 70[2mms[22m[39m
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mGroup State Isolation[2m > [22mshould use separate keys for each group[32m 47[2mms[22m[39m
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mAOF persistence: state survives Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mState Recovery After Redis Restart[2m > [22mAOF persistence: state survives Redis pod restart[33m 21079[2mms[22m[39m
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mioredis retryStrategy: client reconnects automatically after Redis pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mState Recovery After Redis Restart[2m > [22mioredis retryStrategy: client reconnects automatically after Redis pod restart[33m 20131[2mms[22m[39m
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstderr[2m | e2e/state-persistence.test.ts[2m > [22m[2mState Persistence Integration[2m > [22m[2mState Recovery After Redis Restart[2m > [22m[2mreconnect window is bounded: Redis reachable within 120 s of pod restart
+[22m[39m[ioredis] Unhandled error event: AggregateError: 
+    at internalConnectMultiple (node:net:1194:18)
+    at afterConnectMultiple (node:net:1784:7)
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m
+🧹 Stopping Mock LLM Server...
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m
+🧹 Cleaning up test data...
+
+[90mstdout[2m | e2e/state-persistence.test.ts
+[22m[39m✅ Redis connection closed
+
+
+ [32m✓[39m [30m[45m e2e [49m[39m e2e/state-persistence.test.ts[2m > [22mState Persistence Integration[2m > [22mState Recovery After Redis Restart[2m > [22mreconnect window is bounded: Redis reachable within 120 s of pod restart[33m 18646[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m1 passed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[32m24 passed[39m[22m[90m (24)[39m
+[2m   Start at [22m 20:20:55
+[2m   Duration [22m 134.35s[2m (transform 628ms, setup 885ms, import 242ms, tests 123.70s, environment 1ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 24/24 tests (24 passed, 0 failed, 0 skipped).
+JSON report written to ~/projects/kubeclaw/.claude/worktrees/agent-af1dcf19e03a56edf/e2e/results/test-results.json
