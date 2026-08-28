@@ -62,6 +62,7 @@ const DESTRUCTIVE = [
   'e2e/message-id-ack.test.ts',
   'e2e/method-not-allowed.test.ts',
   'e2e/mock-llm-toolcall.test.ts',
+  'e2e/mock-usage.test.ts',
   'e2e/orchestrator-metrics.test.ts',
   'e2e/orchestrator-restart-resilience.test.ts',
   'e2e/orchestrator.test.ts',

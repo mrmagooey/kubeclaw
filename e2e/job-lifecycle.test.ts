@@ -85,11 +85,16 @@ describe('K8s Job Lifecycle', () => {
 
     console.log(`⏳ Waiting for job ${jobName} to complete...`);
 
-    // waitForJobCompletion polls K8s until status.succeeded > 0
-    await expect(jobRunner.waitForJobCompletion(jobName, 60_000)).resolves.toBeUndefined();
+    // waitForJobCompletion polls K8s until status.succeeded > 0.
+    // 150s, not 60s: this asserts that completion is DETECTED, not that it is
+    // fast. In an 84-file parallel run the single minikube node is scheduling
+    // many pods at once and a real Job's schedule -> pull -> run -> complete
+    // cycle regularly exceeded 60s, making this the most frequent flake in the
+    // suite. A too-tight budget here tests node load, not the code.
+    await expect(jobRunner.waitForJobCompletion(jobName, 150_000)).resolves.toBeUndefined();
 
     console.log(`✅ Job ${jobName} completed successfully`);
-  }, 90_000);
+  }, 180_000);
 
   it('getJobLogs retrieves stdout from a completed job pod', async (ctx) => {
     if (!agentImageAvailable) ctx.skip();
@@ -101,14 +106,15 @@ describe('K8s Job Lifecycle', () => {
     const created = createLifecycleJob(jobName, marker);
     expect(created).toBe(true);
 
-    // Wait for job to complete first
-    await jobRunner.waitForJobCompletion(jobName, 60_000);
+    // Wait for job to complete first (150s — see the note above; this test is
+    // about log retrieval, so the wait must not be the thing that fails).
+    await jobRunner.waitForJobCompletion(jobName, 150_000);
 
     const logs = await jobRunner.getJobLogs(jobName);
 
     expect(logs).toContain(marker);
     console.log(`✅ Job logs retrieved (${logs.length} chars), contains expected marker`);
-  }, 90_000);
+  }, 180_000);
 
   it('waitForJobCompletion throws when a job exceeds activeDeadlineSeconds', async (ctx) => {
     if (!agentImageAvailable) ctx.skip();
