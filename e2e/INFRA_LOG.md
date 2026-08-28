@@ -1,0 +1,235 @@
+# E2E Test Infrastructure — Engineering Log
+
+Running log of work on making the e2e suite **reliably runnable and repeatable**.
+Read this before touching `e2e/setup.ts`, `e2e/global-setup.ts`, `e2e/lib/*`, or
+`vitest.e2e.config.ts`. It exists mainly to stop the next person repeating
+mistakes that already cost hours — the **Mistakes** section is the important part.
+
+Last updated: 2026-08-27.
+
+---
+
+## 1. The core problem
+
+The suite did not produce the same result twice. Two full runs at the same
+commit, same cluster:
+
+| Run | Failed | Passed | Skipped |
+|-----|--------|--------|---------|
+| A   | 26     | 839    | 296     |
+| B   | 17     | 843    | 292     |
+
+The failure *sets* were almost disjoint — only one file appeared in both. A
+suite in that state cannot be used to judge whether a change is good, which
+makes every downstream "is this fixed?" question unanswerable.
+
+---
+
+## 2. Root causes found (in order of discovery)
+
+### 2.1 Parallel execution is unsafe — **serial is mandatory**
+`vitest.e2e.config.ts` had `fileParallelism: process.env.CI !== 'true'` —
+serial in CI, **parallel locally**. Parallel is not merely racy, it is broken:
+
+`e2e/state-persistence.test.ts` deliberately runs `kubectl delete pod
+kubeclaw-redis-0` and waits up to 120s for the replacement. Under parallelism
+every other fork holding a Redis connection is reset at once. Measured result of
+one parallel run **with all other known races already fixed**:
+
+```
+Test Files  101 failed | 1 passed | 41 skipped (143)
+Tests         3 failed | 59 passed | 1096 skipped (1162)
+522 × [ioredis] Unhandled error event: Error: read ECONNRESET
+```
+
+101 *files* failed in setup while only 3 individual tests did. This is not a
+harness bug that can be patched — it is a destructive test that requires
+exclusivity. **Do not re-enable parallelism** without first isolating
+`state-persistence.test.ts` into its own run.
+
+Current setting: serial by default; `KC_E2E_PARALLEL=1` opts in for deliberately
+hunting races. Commit `0366ea6`.
+
+### 2.2 `probeLiveLlm` could not tell the mock from a real provider
+`LIVE_BASE_URL` defaults to `http://localhost:11434/v1` — Ollama's port, which
+is **exactly what `e2e/lib/mock-llm-server.ts` binds**. The mock answers
+`/models` convincingly, so `probeLiveLlm()` reported "provider available" and
+provider-dependent tests ran against canned replies and failed on content.
+Whether that happened depended on whether some *other* file had the mock up,
+i.e. on run composition — a direct source of irreproducibility.
+
+Fix: mock exposes `GET /control/identity` → `{mockLlmServer: true}`;
+`probeLiveLlm` rejects it with an explicit reason. Commit `87d9f95`.
+
+Six files gate on this: `clear-slash-command`, `compact-summary`,
+`group-queue-concurrency`, `live-llm`, `specialist-catalog`,
+`specialist-mention-routing`.
+
+### 2.3 Port-forward teardown race poisoned the *next* run
+`global-setup.ts` `pkill`ed the stale Redis port-forward then slept a fixed
+**500ms**. `pkill` returns on signal-send, and the forward is a
+`bash -c "while true; do kubectl ...; done"` wrapper whose inner `kubectl` is a
+separate process that outlives its parent briefly. Killing a run and starting
+another immediately gave:
+
+```
+Error: Redis port-forward to localhost:16379 failed after 30s.
+```
+
+Fix: poll until the port genuinely accepts no connections (20s budget).
+Commit `75f23c2`.
+
+### 2.4 Mock-LLM refcount leaked permanently
+The cross-process refcount was a **bare integer in a file**, decremented only on
+clean teardown. Any killed run leaked its increment forever, so the server owner
+waited the **full 30s timeout at every file teardown**, across runs, until
+someone deleted the file by hand. Observed leaked value: `3`.
+
+Fix: store one PID per line, filter dead holders via `process.kill(pid, 0)`.
+Self-healing. Commit `2f65678`.
+
+### 2.5 `maxRetriesPerRequest: null` broke ACL tests
+An earlier fix set `maxRetriesPerRequest: null` on the shared test Redis client
+so in-flight commands survive a Redis blip. Side effect: a command in flight when
+Redis restarts retries **forever** in the background — `Promise.race`'s timeout
+abandons the local `await` but cannot cancel the command. This broke
+`redis-acl-isolation` AC4/AC5.
+
+Resolution (bisected one element at a time, under *real* contention):
+
+| Variant | Result |
+|---|---|
+| `maxRetriesPerRequest: null` + retry loop + swallowed cleanup | ACL AC5 fails |
+| Full revert (no retry loop, no swallow) | ACL AC2 fails — uncaught error from a global hook kills an unrelated test |
+| **retry loop + swallow kept, `maxRetriesPerRequest: 3`** | **5/5 pass** |
+
+The connect-retry loop and the bounded/swallowed `beforeEach` cleanup are both
+**load-bearing** — do not revert them. Commit `d0bb78a`.
+
+---
+
+## 3. Mistakes made — do not repeat these
+
+### 3.1 Counting `✓`/`×` while ignoring `↓` skips
+~92% of this suite skips. Grepping only for pass/fail lines makes a healthy run
+look catastrophically slow. **This happened twice** and produced a fictional
+"7+ hour serial suite" figure, which I then used to justify killing a perfectly
+good serial run and switching to parallel. Both the panic and the decision were
+wrong.
+
+Correct progress check:
+```
+grep -oE 'e2e/[a-z0-9.-]+\.test\.ts' run.log | sort -u | wc -l   # files touched / 143
+grep -cE '^ *✓ ' run.log; grep -cE '^ *× ' run.log; grep -cE '^ *↓ ' run.log
+```
+
+### 3.2 Running `git merge` from inside a worktree
+`cd <worktree> && git merge <that-same-branch>` is a **no-op** (merging a branch
+into itself), and `git diff --stat` afterwards shows the worktree's own diff,
+which looks like success. This happened **three times**. Always merge from the
+main checkout, and **verify by reading the merged file content**, not the exit
+code.
+
+### 3.3 `pgrep -f PATTERN` matches the command running it
+Produced three false "leaked process" alarms, and one invalidated attempt to
+verify a process-group kill. Use a bracketed pattern (`child_[T]AG`) or check
+PID liveness with `process.kill(pid, 0)` / pidfiles instead of cmdline matching.
+
+### 3.4 Deleting `storage-provisioner` expecting it to be recreated
+It is a **standalone pod**, not a Deployment — nothing recreates it, and without
+it every PVC stays `Pending`. Restore with
+`minikube addons disable storage-provisioner && minikube addons enable storage-provisioner`,
+then verify with a real PVC bind before trusting any test result.
+
+### 3.5 A/B testing without reproducing the contention
+Comparing two `setup.ts` variants using a 2-file run generated **no contention**,
+so the pre-change version looked clean and I wrongly concluded "we regressed a
+passing test". Adding `state-persistence.test.ts` (which restarts Redis) showed
+*both* variants were broken, differently. **Include the destructive file when
+A/B testing Redis behaviour.**
+
+### 3.6 Attributing a benefit to the wrong change
+Claimed the Redis connect-retry "exposed" 5 silently-skipped tests in
+`group-queue-concurrency`. It did not — that file gates on `probeLiveLlm`, so the
+port-11434 collision decided whether it ran. Check what a file's `shouldSkip`
+actually depends on before crediting a change.
+
+### 3.7 Enumerating known races and concluding "parallel is safe now"
+Three races were fixed at source, so parallel was retested — and collapsed via a
+**fourth** race (§2.1) that none of the fixes touched. Absence of *known* races
+is not evidence of safety.
+
+### 3.8 Telling agents to run `prettier --write` across `e2e/**`
+`e2e/` has **never** been prettier-formatted — `npm run format` is scoped to
+`src/**/*.ts`, and 167 e2e files fail `prettier --check` on clean `main`. A
+repo-wide `--write` reformatted 177 files and buried the real change. Format only
+files you actually edited.
+
+### 3.9 Subagents parking on background runs
+Five separate agents ended their turn with "waiting for the background run" —
+which ends the turn, so nothing wakes them and no report arrives. Instruct agents
+to **poll their own runs to completion inside the turn**.
+
+---
+
+## 4. Environment facts that bite
+
+- **Worktrees start ~51 commits stale.** Always `git fetch . main && git merge FETCH_HEAD`
+  and verify with `git log --oneline -1` before reading source.
+- **Worktrees do not share `node_modules`.** Expect to `npm install` at the root
+  and in `container/agent-runner/`.
+- **`tsc --noEmit` typechecks no test file.** Root `tsconfig.json` has
+  `include: ["src/**/*"]` and `exclude: ["**/*.test.ts"]`. To typecheck tests,
+  use an ad-hoc config including `e2e/**/*.ts` + `src/**/*.ts`. Pre-existing
+  baseline: **366 errors** — only judge errors on lines you added.
+- **`e2e/results/test-results.json` is a tracked generated artifact.** Every run
+  dirties it; it has caused a merge conflict and a blocked checkout. Consider
+  gitignoring it.
+- **sql.js clobber.** `src/db.ts` is fully in-memory; `src/capabilities/health.ts`
+  (`PROBE_INTERVAL_MS = 30_000`) flushes the whole DB over the file every 30s.
+  Seeding fixtures into a *running* orchestrator pod is a race you usually win
+  and sometimes lose — and a clobbered seed makes absence-assertions pass
+  **vacuously**. Working pattern in `e2e/tool-selection-sweep.test.ts`: scale the
+  Deployment to 0, seed via a helper pod on the same PVC, scale back to 1.
+- **No LLM provider credentials on this host.** `npm run test:minikube-live` (52
+  files) cannot run. Needs `LIVE_LLM_API_KEY` in `.env.test.local`.
+- **The cluster degrades over long sessions.** After ~21h of churn:
+  `storage-provisioner` and `cilium-operator` in CrashLoopBackOff, 41 pods across
+  18 namespaces, API server intermittently refusing connections, `etcdserver:
+  request timed out`. Symptoms look like code failures but are not. Check
+  `kubectl get pods -A | grep -v Running` and host load before believing a run.
+
+---
+
+## 5. Measurements
+
+| Run | Config | Result |
+|-----|--------|--------|
+| Baseline | parallel, degraded cluster | 26 failed / 839 passed / 296 skipped |
+| Repeat | parallel, same commit | 17 failed / 843 passed / 292 skipped |
+| After defect fixes + cluster reset | parallel | 6 failed / 872 passed / 274 skipped; **0 infra errors** (was 13) |
+| Parallel with all singleton races fixed | parallel | **101 files failed**, 3 tests failed, 1096 skipped, 522 ECONNRESET |
+| Serial | in progress | — |
+
+---
+
+## 6. Open issues
+
+1. **Skip rate.** ~1096 of 1162 tests skipped in the last parallel run; ~296 in
+   healthier runs. A suite that reliably skips most of itself is reliably testing
+   little. Worth confronting separately from repeatability.
+2. **Non-shared Redis clients** still carry default `maxRetriesPerRequest`
+   (errors showed `limit (which is 3)` from clients other than the shared one).
+3. **`retry: 1` under CI** masks flakes rather than surfacing them.
+4. **`state-persistence.test.ts` needs isolation** if parallelism is ever wanted
+   back — it is the blocker, not the mock server.
+5. **Two `kubeclaw-live` capability pods** have been in CrashLoopBackOff for 25h
+   (300+ restarts). Unrelated to the suite but they add cluster churn.
+
+---
+
+## 7. Definition of done
+
+**Two consecutive serial runs producing the same failure set.** Not a lower
+failure count — the same *set*. A single green run proves nothing about
+repeatability, which is the property that was missing.

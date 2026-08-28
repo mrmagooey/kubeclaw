@@ -2,6 +2,13 @@
 
 End-to-end testing suite for KubeClaw Kubernetes deployment.
 
+> **Before changing `setup.ts`, `global-setup.ts`, `lib/*` or `vitest.e2e.config.ts`,
+> read [INFRA_LOG.md](./INFRA_LOG.md).** It records why this suite runs serially,
+> which races have already been found and fixed, and a list of debugging mistakes
+> that have each cost hours. Notably: **do not re-enable `fileParallelism`** —
+> `state-persistence.test.ts` deletes the shared Redis pod and takes every
+> concurrent file down with it (101 files failed in setup when last tried).
+
 ## Prerequisites
 
 - [kubectl](https://kubernetes.io/docs/tasks/tools/)
