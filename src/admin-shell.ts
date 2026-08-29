@@ -2886,10 +2886,22 @@ async function main() {
   // HTTP-only mode: process stays alive as long as the server is running
 }
 
+// "Was this process started AS the admin shell?" — matched on the entry
+// filename, not on module identity.
+//
+// The obvious form, `new URL(import.meta.url).pathname === argv[1]`, compares
+// this module's identity against the process entry. That is correct when every
+// module is its own file, but it breaks under bundling: esbuild merges this
+// module into dist/index.js, so import.meta.url becomes index.js and the guard
+// fires while the ORCHESTRATOR is booting. It then starts a second admin HTTP
+// server and the pod dies with "EADDRINUSE :::9090", restart-looping.
+//
+// Matching the entry filename keeps `node dist/admin-shell.js` working exactly
+// as documented while staying false when this code is merged into another
+// entrypoint.
 const isDirectRun =
-  process.argv[1] &&
-  new URL(import.meta.url).pathname ===
-    new URL(`file://${process.argv[1]}`).pathname;
+  process.argv[1] !== undefined &&
+  /(?:^|[\\/])admin-shell(?:\.[cm]?js)?$/.test(process.argv[1]);
 
 if (isDirectRun) {
   main().catch((err) => {
