@@ -42,7 +42,25 @@ import {
 } from './types.js';
 export type { RunAgentOverrides };
 import { createLLMClient, DEFAULT_DIRECT_MODEL } from './llm-client.js';
-import { jobRunner } from '../k8s/job-runner.js';
+// NOT a static import: ../k8s/job-runner.js pulls in @kubernetes/client-node,
+// which costs ~19s to parse and evaluate (measured in-pod, CPU-bound, and no
+// faster on a warm page cache). That cost lands on EVERY channel pod's startup
+// even though the channel only reaches the two call sites below on tool-spawn
+// paths — and per the architecture the channel is low-privilege and has no
+// business holding a Kubernetes client at all.
+//
+// Deferring it takes ~19s off channel startup, which is on the critical path of
+// every one of the ~51 helm installs the e2e suite performs. The first call
+// pays the load once per process; both call sites are already async.
+let jobRunnerPromise:
+  | Promise<(typeof import('../k8s/job-runner.js'))['jobRunner']>
+  | undefined;
+function getJobRunner(): Promise<
+  (typeof import('../k8s/job-runner.js'))['jobRunner']
+> {
+  jobRunnerPromise ??= import('../k8s/job-runner.js').then((m) => m.jobRunner);
+  return jobRunnerPromise;
+}
 import type { McpServerStatus, ToolSpec } from '../types.js';
 import type { GroupMcpEntry } from '../capabilities/types.js';
 import { McpManager } from './mcp-manager.js';
@@ -483,7 +501,9 @@ async function executeToolViaK8s(
         'DirectLLMRunner: requested tool pod from orchestrator',
       );
     } else {
-      await jobRunner.createSidecarToolPodJob({
+      await (
+        await getJobRunner()
+      ).createSidecarToolPodJob({
         agentJobId: toolJobId,
         groupFolder,
         toolName,
@@ -582,31 +602,39 @@ async function executeToolJob(
       added_at: new Date().toISOString(),
     };
     // Run asynchronously and write result to stream when done
-    jobRunner
-      .runToolJob(group, { groupFolder, chatJid, isMain: false, prompt: task })
-      .then(
-        async (output) => {
-          const result = output.result ?? output.error ?? 'Tool job completed';
-          await redis.xadd(
-            resultStream,
-            '*',
-            'result',
-            String(result),
-            'status',
-            output.status,
-          );
-        },
-        async (err) => {
-          await redis.xadd(
-            resultStream,
-            '*',
-            'result',
-            String(err),
-            'status',
-            'error',
-          );
-        },
-      );
+    void getJobRunner().then((jobRunner) =>
+      jobRunner
+        .runToolJob(group, {
+          groupFolder,
+          chatJid,
+          isMain: false,
+          prompt: task,
+        })
+        .then(
+          async (output) => {
+            const result =
+              output.result ?? output.error ?? 'Tool job completed';
+            await redis.xadd(
+              resultStream,
+              '*',
+              'result',
+              String(result),
+              'status',
+              output.status,
+            );
+          },
+          async (err) => {
+            await redis.xadd(
+              resultStream,
+              '*',
+              'result',
+              String(err),
+              'status',
+              'error',
+            );
+          },
+        ),
+    );
   }
 
   // Block-read for the final result

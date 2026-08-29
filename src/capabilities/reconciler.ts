@@ -1,5 +1,18 @@
 import { KUBECLAW_NAMESPACE } from '../config.js';
-import { jobRunner } from '../k8s/job-runner.js';
+// Deferred: ../k8s/job-runner.js imports @kubernetes/client-node (~19s to
+// parse). This module is reachable from channel-runner.ts via
+// rag/provider -> capabilities/client -> capabilities/registry, so a static
+// import made every channel pod pay that cost at startup for orchestrator-only
+// reconciliation it never performs.
+let jobRunnerPromise:
+  | Promise<(typeof import('../k8s/job-runner.js'))['jobRunner']>
+  | undefined;
+function getJobRunner(): Promise<
+  (typeof import('../k8s/job-runner.js'))['jobRunner']
+> {
+  jobRunnerPromise ??= import('../k8s/job-runner.js').then((m) => m.jobRunner);
+  return jobRunnerPromise;
+}
 import { logger } from '../logger.js';
 import { buildYaml } from './builders/index.js';
 import { deploymentName } from './builders/common.js';
@@ -11,7 +24,7 @@ import { getScope } from '../per-group-capabilities/types.js';
  */
 export async function applySpec(spec: CapabilitySpec): Promise<void> {
   const yaml = buildYaml(spec);
-  await jobRunner.applyYamlToK8s(yaml);
+  await (await getJobRunner()).applyYamlToK8s(yaml);
   logger.info(
     { name: spec.name, kind: spec.kind },
     'Capability resources applied',
@@ -27,12 +40,12 @@ export async function deleteSpec(spec: CapabilitySpec): Promise<void> {
   // ever supports cross-namespace deployment, derive `ns` from the spec.
   const ns = KUBECLAW_NAMESPACE;
   try {
-    await jobRunner.deleteDeployment(dep, ns);
+    await (await getJobRunner()).deleteDeployment(dep, ns);
   } catch (err) {
     logger.warn({ err, dep, ns }, 'Failed to delete Deployment');
   }
   try {
-    await jobRunner.deleteService(dep, ns);
+    await (await getJobRunner()).deleteService(dep, ns);
   } catch (err) {
     logger.warn({ err, dep, ns }, 'Failed to delete Service');
   }
@@ -42,7 +55,9 @@ export async function deleteSpec(spec: CapabilitySpec): Promise<void> {
   const hasPvc = spec.kind === 'rag' || !!spec.storage;
   if (hasPvc) {
     try {
-      await jobRunner.deletePersistentVolumeClaim(`${dep}-data`, ns);
+      await (
+        await getJobRunner()
+      ).deletePersistentVolumeClaim(`${dep}-data`, ns);
     } catch (err) {
       logger.warn({ err, dep, ns }, 'Failed to delete PVC');
     }

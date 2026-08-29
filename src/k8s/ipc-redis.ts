@@ -37,7 +37,22 @@ import {
   createStreamWatcherClient,
 } from './redis-client.js';
 import { TaskRequest } from './types.js';
-import { jobRunner } from './job-runner.js';
+// Deferred, not static: ./job-runner.js imports @kubernetes/client-node, which
+// costs ~19s to parse and evaluate (measured in-pod; CPU-bound, unchanged by a
+// warm page cache). channel-runner.ts imports THIS module for startIpcWatcher /
+// startControlChannelWatcher, so a static import made every channel pod pay
+// that 19s at startup — on the critical path of every helm install the e2e
+// suite performs — for orchestrator-only job handling it never invokes. Channel
+// pods are low-privilege and hold no Kubernetes client by design.
+let jobRunnerPromise:
+  | Promise<(typeof import('./job-runner.js'))['jobRunner']>
+  | undefined;
+function getJobRunner(): Promise<
+  (typeof import('./job-runner.js'))['jobRunner']
+> {
+  jobRunnerPromise ??= import('./job-runner.js').then((m) => m.jobRunner);
+  return jobRunnerPromise;
+}
 import { ASSISTANT_NAME } from '../config.js';
 import {
   installCapability,
@@ -50,12 +65,17 @@ import type { OrchestratorMetrics } from '../metrics/orchestrator.js';
 import type { PerGroupK8sClient } from '../per-group-capabilities/k8s-client.js';
 import { resolveToolByName } from '../tools/reconciler.js';
 import type { ToolSpec } from '../tools/types.js';
+// Import from the concrete module, NOT the ../per-group-capabilities/index.js
+// barrel. That barrel value-re-exports RealPerGroupK8sClient from
+// ./k8s-client.js, which pulls in @kubernetes/client-node (~19s to parse) for
+// every importer — including channel pods, which reach this file via
+// channel-runner.ts and never touch a Kubernetes client.
 import {
   provisionCapability,
   listGroupCapabilities,
   removeCapabilityInstance,
   type ProvisionDeps,
-} from '../per-group-capabilities/index.js';
+} from '../per-group-capabilities/provision.js';
 import { processCommitChannelConfig } from './ipc-redis-bootstrap.js';
 import type { CommitChannelConfigDeps } from './ipc-redis-bootstrap.js';
 import {
@@ -802,7 +822,7 @@ export async function processTaskIpc(
       }
       if (data.yaml) {
         try {
-          await jobRunner.applyYamlToK8s(data.yaml);
+          await (await getJobRunner()).applyYamlToK8s(data.yaml);
           logger.info({ sourceGroup }, 'Channel deployment applied');
         } catch (err) {
           logger.error({ err }, 'Failed to apply channel deployment');
@@ -917,7 +937,7 @@ export async function cleanupToolPods(agentJobId: string): Promise<void> {
   toolPodsByAgent.delete(agentJobId);
   for (const podJobId of pods) {
     try {
-      await jobRunner.stopJob(podJobId);
+      await (await getJobRunner()).stopJob(podJobId);
       logger.info({ agentJobId, podJobId }, 'Tool pod cleaned up');
     } catch (err) {
       logger.warn({ agentJobId, podJobId, err }, 'Failed to cleanup tool pod');
@@ -1076,7 +1096,9 @@ export async function startToolPodSpawnWatcher(
             // maxToolOutputBytes is not forwarded to catalog sidecar tools —
             // output sizing for the tool-bridge path is out of scope here
             // (tracked under spawn-path hardening, not the catalog work).
-            await jobRunner.createSidecarToolPodJob({
+            await (
+              await getJobRunner()
+            ).createSidecarToolPodJob({
               agentJobId,
               groupFolder,
               toolName: category,
@@ -1144,8 +1166,9 @@ export async function startToolJobSpawnWatcher(): Promise<void> {
       );
     },
   };
-  jobRunner.timeoutPublisher = failurePublisher;
-  jobRunner.oomKillPublisher = failurePublisher;
+  const jr = await getJobRunner();
+  jr.timeoutPublisher = failurePublisher;
+  jr.oomKillPublisher = failurePublisher;
 
   logger.info('Tool job spawn watcher started');
 
@@ -1204,112 +1227,117 @@ export async function startToolJobSpawnWatcher(): Promise<void> {
             llmProvider: parentGroup?.llmProvider,
           };
 
-          jobRunner
-            .runToolJob(
-              group,
-              {
-                groupFolder,
-                chatJid,
-                isMain: false,
-                prompt: resolvedPrompt,
-                assistantName: ASSISTANT_NAME,
-                groupsPvc,
-                sessionsPvc,
-              },
-              // onProcess: as soon as the K8s Job exists, write an end-of-input
-              // (eoi) signal so the agent pod exits its follow-up wait loop after
-              // completing the initial prompt. Without this the pod waits
-              // indefinitely for further input and the K8s Job never reaches
-              // Succeeded state, causing waitForJobCompletion — and therefore the
-              // result write to resultStream — to never fire.
-              // NOTE: this is NOT a cancel signal — the agent must finish its
-              // current work (including in-flight tool rounds) before exiting.
-              (jobName: string) => {
-                // Record the job so orphan reconciliation can detect it on restart.
-                // messageId is the user-facing ID from the POST /message
-                // response (Story 25) — passed through the IPC envelope so the
-                // interruption notice (AC2) can reference it.
-                try {
-                  recordToolJob(
-                    jobName,
-                    groupFolder,
-                    chatJid,
-                    messageId ?? null,
-                  );
-                } catch (err) {
-                  logger.warn(
-                    { jobName, groupFolder, err },
-                    'Failed to record tool job for orphan tracking',
-                  );
-                }
-                // Track so job.cancel IPC can find the K8s job name by groupFolder.
-                activeAgentJobsByGroup.set(groupFolder, jobName);
-                const inputStream = getInputStream(jobName);
-                redis
-                  .xadd(inputStream, '*', 'type', 'eoi')
-                  .then(() =>
-                    logger.debug(
-                      { agentJobId, jobName },
-                      'Sent end-of-input signal to single-prompt tool job',
-                    ),
-                  )
-                  .catch((err) =>
+          void getJobRunner().then((jr) =>
+            jr
+              .runToolJob(
+                group,
+                {
+                  groupFolder,
+                  chatJid,
+                  isMain: false,
+                  prompt: resolvedPrompt,
+                  assistantName: ASSISTANT_NAME,
+                  groupsPvc,
+                  sessionsPvc,
+                },
+                // onProcess: as soon as the K8s Job exists, write an end-of-input
+                // (eoi) signal so the agent pod exits its follow-up wait loop after
+                // completing the initial prompt. Without this the pod waits
+                // indefinitely for further input and the K8s Job never reaches
+                // Succeeded state, causing waitForJobCompletion — and therefore the
+                // result write to resultStream — to never fire.
+                // NOTE: this is NOT a cancel signal — the agent must finish its
+                // current work (including in-flight tool rounds) before exiting.
+                (jobName: string) => {
+                  // Record the job so orphan reconciliation can detect it on restart.
+                  // messageId is the user-facing ID from the POST /message
+                  // response (Story 25) — passed through the IPC envelope so the
+                  // interruption notice (AC2) can reference it.
+                  try {
+                    recordToolJob(
+                      jobName,
+                      groupFolder,
+                      chatJid,
+                      messageId ?? null,
+                    );
+                  } catch (err) {
                     logger.warn(
-                      { agentJobId, jobName, err },
-                      'Failed to send end-of-input signal to tool job',
-                    ),
-                  );
-              },
-            )
-            .then(async (output) => {
-              // Job done — remove from active tracking.
-              activeAgentJobsByGroup.delete(groupFolder);
-              // Mark the job as completed so it is not treated as an orphan.
-              // Story 43: skip for 'timeout' — job-runner already called
-              // resolveToolJob(jobId, 'timeout') in the DeadlineExceeded branch.
-              // Story 46: same for 'oomkill' — already resolved by the OOMKill
-              // branch in job-runner. The DB row's WHERE status='active' guard
-              // would no-op anyway, but skip explicitly to avoid the warn log
-              // on the (always-empty) result set.
-              if (
-                output.jobId &&
-                output.status !== 'timeout' &&
-                output.status !== 'oomkill'
-              ) {
-                try {
-                  resolveToolJob(output.jobId, 'completed');
-                } catch (err) {
-                  logger.warn(
-                    { jobId: output.jobId, err },
-                    'Failed to resolve tool job tracking record',
-                  );
+                      { jobName, groupFolder, err },
+                      'Failed to record tool job for orphan tracking',
+                    );
+                  }
+                  // Track so job.cancel IPC can find the K8s job name by groupFolder.
+                  activeAgentJobsByGroup.set(groupFolder, jobName);
+                  const inputStream = getInputStream(jobName);
+                  redis
+                    .xadd(inputStream, '*', 'type', 'eoi')
+                    .then(() =>
+                      logger.debug(
+                        { agentJobId, jobName },
+                        'Sent end-of-input signal to single-prompt tool job',
+                      ),
+                    )
+                    .catch((err) =>
+                      logger.warn(
+                        { agentJobId, jobName, err },
+                        'Failed to send end-of-input signal to tool job',
+                      ),
+                    );
+                },
+              )
+              .then(async (output) => {
+                // Job done — remove from active tracking.
+                activeAgentJobsByGroup.delete(groupFolder);
+                // Mark the job as completed so it is not treated as an orphan.
+                // Story 43: skip for 'timeout' — job-runner already called
+                // resolveToolJob(jobId, 'timeout') in the DeadlineExceeded branch.
+                // Story 46: same for 'oomkill' — already resolved by the OOMKill
+                // branch in job-runner. The DB row's WHERE status='active' guard
+                // would no-op anyway, but skip explicitly to avoid the warn log
+                // on the (always-empty) result set.
+                if (
+                  output.jobId &&
+                  output.status !== 'timeout' &&
+                  output.status !== 'oomkill'
+                ) {
+                  try {
+                    resolveToolJob(output.jobId, 'completed');
+                  } catch (err) {
+                    logger.warn(
+                      { jobId: output.jobId, err },
+                      'Failed to resolve tool job tracking record',
+                    );
+                  }
                 }
-              }
-              const result =
-                output.result ?? output.error ?? 'Tool job completed';
-              await redis.xadd(
-                resultStream,
-                '*',
-                'result',
-                String(result),
-                'status',
-                output.status,
-              );
-              logger.debug({ agentJobId }, 'Tool job result written to stream');
-            })
-            .catch(async (err) => {
-              // Job errored — remove from active tracking.
-              activeAgentJobsByGroup.delete(groupFolder);
-              logger.error({ agentJobId, err }, 'Tool job failed');
-              await redis.xadd(
-                resultStream,
-                '*',
-                'result',
-                String(err),
-                'status',
-                'error',
-              );
-            });
+                const result =
+                  output.result ?? output.error ?? 'Tool job completed';
+                await redis.xadd(
+                  resultStream,
+                  '*',
+                  'result',
+                  String(result),
+                  'status',
+                  output.status,
+                );
+                logger.debug(
+                  { agentJobId },
+                  'Tool job result written to stream',
+                );
+              })
+              .catch(async (err) => {
+                // Job errored — remove from active tracking.
+                activeAgentJobsByGroup.delete(groupFolder);
+                logger.error({ agentJobId, err }, 'Tool job failed');
+                await redis.xadd(
+                  resultStream,
+                  '*',
+                  'result',
+                  String(err),
+                  'status',
+                  'error',
+                );
+              }),
+          );
 
           logger.debug(
             { agentJobId, groupFolder },
@@ -1871,7 +1899,7 @@ export async function startTaskRequestWatcher(
                     );
                 } else {
                   try {
-                    await jobRunner.stopJob(jobName);
+                    await (await getJobRunner()).stopJob(jobName);
                     activeAgentJobsByGroup.delete(groupFolder);
                     logger.info(
                       { groupFolder, cancelJobId, jobName },
@@ -1923,7 +1951,7 @@ export async function startTaskRequestWatcher(
                   );
               } else {
                 try {
-                  await jobRunner.stopJob(jobName);
+                  await (await getJobRunner()).stopJob(jobName);
                   // Clear the map entry immediately on success so a subsequent
                   // /cancel returns "no active job" rather than failing on a
                   // stale entry. (stopJob already silently swallows NotFound.)
@@ -2003,7 +2031,7 @@ export async function startTaskRequestWatcher(
               if (!row) {
                 response = JSON.stringify({ ok: false, error: 'not_found' });
               } else {
-                const logs = await jobRunner.getJobLogs(jobId);
+                const logs = await (await getJobRunner()).getJobLogs(jobId);
                 response = JSON.stringify({ ok: true, result: logs });
               }
             } catch (err) {

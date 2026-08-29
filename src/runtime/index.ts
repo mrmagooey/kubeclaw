@@ -13,7 +13,8 @@
 import fs from 'fs';
 import path from 'path';
 
-import { JobRunner, buildJobName } from '../k8s/job-runner.js';
+// Type-only: the value import is deferred (see getJobRunner below).
+import type { JobRunner } from '../k8s/job-runner.js';
 import { RawAttachment } from '../k8s/types.js';
 import { DirectLLMRunner } from './direct-llm-runner.js';
 import {
@@ -48,12 +49,29 @@ export type {
  * DirectLLMRunner is configured.
  */
 class KubernetesToolJobRunner implements MessageRunner {
-  private jobRunner: JobRunner;
+  private jobRunnerPromise?: Promise<JobRunner>;
   private groupIpcPaths: Map<string, string>;
 
   constructor() {
-    this.jobRunner = new JobRunner();
     this.groupIpcPaths = new Map();
+  }
+
+  /**
+   * Load ../k8s/job-runner.js on first use rather than at module scope.
+   *
+   * That module imports @kubernetes/client-node, which costs ~19s to parse and
+   * evaluate (measured in-pod; CPU-bound, and no faster on a warm page cache).
+   * This file is imported by every channel pod for getDirectLLMRunner, so a
+   * static import made every channel pay that cost at startup for a class the
+   * channel never instantiates — this runner is, per the comment above, only
+   * used by the orchestrator. Channel pods are also low-privilege and have no
+   * business holding a Kubernetes client.
+   */
+  private getJobRunner(): Promise<JobRunner> {
+    this.jobRunnerPromise ??= import('../k8s/job-runner.js').then(
+      (m) => new m.JobRunner(),
+    );
+    return this.jobRunnerPromise;
   }
 
   async runAgent(
@@ -64,13 +82,16 @@ class KubernetesToolJobRunner implements MessageRunner {
     _overrides: RunAgentOverrides = {},
   ): Promise<ContainerOutput> {
     // Add job ID if not present
+    const { buildJobName } = await import('../k8s/job-runner.js');
     const jobInput = {
       ...input,
       jobId: buildJobName(group.folder),
     };
 
     try {
-      const result = await this.jobRunner.runToolJob(
+      const result = await (
+        await this.getJobRunner()
+      ).runToolJob(
         group,
         jobInput,
         onProcess ? (jobName) => onProcess(jobName, jobName) : undefined,
@@ -103,7 +124,11 @@ class KubernetesToolJobRunner implements MessageRunner {
     attachments: RawAttachment[],
     opts?: { groupsPvc?: string },
   ): Promise<boolean> {
-    return this.jobRunner.runPreprocessingJob(group, attachments, opts);
+    return (await this.getJobRunner()).runPreprocessingJob(
+      group,
+      attachments,
+      opts,
+    );
   }
 
   writeTasksSnapshot(
@@ -157,7 +182,9 @@ class KubernetesToolJobRunner implements MessageRunner {
   }
 
   async shutdown(): Promise<void> {
-    await this.jobRunner.cleanup();
+    // Only clean up if we ever created one — do not pay the ~19s import just
+    // to shut down a runner that was never used.
+    if (this.jobRunnerPromise) await (await this.jobRunnerPromise).cleanup();
     logger.info('Kubernetes runtime shutdown complete');
   }
 
