@@ -1155,3 +1155,54 @@ The remaining honest options are a **scope decision**, not a tuning one:
    (orchestrator + Redis + channel) when they exercise one component.
 3. **Accept ~50 min** for the full suite and focus purely on the 19 contention
    failures.
+
+---
+
+## 28. Concurrency tuning reshuffles failures rather than fixing them
+
+Two complete bounded-phase runs, identical file set, only the worker count
+differing:
+
+```
+6 workers   19 of 60 files failed
+4 workers   21 of 60 files failed
+```
+
+The sets are NOT the same failures:
+
+- fixed by dropping to 4: `clear-slash-command`, `compact-summary`,
+  `per-group-capability-wake-from-zero`
+- **newly broken at 4**: `image-attachment`, `redis-acl-isolation`,
+  `search-slash-command`, `specialists-list`, `tool-job`
+- failed at both: **16 files**
+
+**Retraction.** §27's "4 workers is the knee" was based on a controlled
+comparison of four files that all failed at 6 and all passed at 4. That was a
+lucky sample, not a threshold. Concurrency changes *which* files lose the race,
+not how many. Do not tune the worker count expecting fewer failures.
+
+### The 16 consistent failures split cleanly in two
+
+**9 were revived by the kind-context fix (1763074)** — `attachment-list`,
+`export`, `group-secrets-ipc`, `inbound-message-persistence`,
+`per-group-capability-scale-down`, `rate-limit-status`, `rate-limit`, `readyz`.
+Before that fix they failed in ~2s against a cluster that did not exist, so they
+have never actually run here. Treat them as **untriaged**, not flaky: they may
+have been broken for a long time behind a green-looking suite.
+
+**7 are heavy files this session moved from serial into bounded** —
+`credential-broker{,-authz,-live-reload}`, `credential-injection{,-istio}`,
+`helm-chart`, `orchestrator`, `tool-selection-provenance`. Each performs
+multiple installs. They fail at both 4 and 6 workers, so concurrency itself is
+the differentiator, and they are now moved back to SERIAL_ONLY where they run
+one at a time.
+
+Phase split is now parallel=77, bounded=52, serial=16.
+
+### Mistake 23: read a stale log as a fresh result
+
+While checking the in-flight run I read `/tmp/full-serial.log` and reported a
+complete serial result — but the serial phase had only just started and
+truncated its log a second earlier. The content was the *previous* run's. Caught
+by comparing file mtimes against the run's START timestamp. **When a runner
+overwrites per-phase logs, check mtime before trusting content.**
