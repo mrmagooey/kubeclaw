@@ -46,6 +46,7 @@
  *     npx vitest run --config vitest.e2e.config.ts per-group-capability-scale-down
  */
 
+import { kubeContext } from './lib/kube-context.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -346,7 +347,6 @@ describe('Story 7 — live per-group capability idle scale-down', () => {
 
     const seedPy = `
 import sqlite3, sys, os
-import { kubeContext } from './lib/kube-context.js';
 
 DB = '/app/store/messages.db'
 if not os.path.exists(DB):

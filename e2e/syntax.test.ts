@@ -33,4 +33,33 @@ describe('e2e sources parse', () => {
     }
     expect(broken, `Unparseable e2e files:\n${broken.join('\n')}`).toEqual([]);
   });
+
+  it('helper imports are real top-level imports, not text inside a string', () => {
+    // A scripted edit once inserted `import { kubeContext } from ...` directly
+    // after `import sqlite3, sys, os` — a PYTHON import inside an embedded
+    // heredoc. The file still parsed (it was just string content), grepping for
+    // the import text matched it, and the failure only appeared at runtime as
+    // "ReferenceError: kubeContext is not defined". Syntax checking cannot
+    // catch that; position can.
+    const offenders: string[] = [];
+    const files = readdirSync(E2E_DIR)
+      .filter((n) => n.endsWith('.test.ts'))
+      // Exclude this file — it names kubeContext() in prose and in the regex
+      // below, so it would flag itself.
+      .filter((n) => n !== 'syntax.test.ts');
+    for (const f of files) {
+      const src = readFileSync(join(E2E_DIR, f), 'utf8');
+      const lines = src.split('\n');
+      const useIdx = lines.findIndex((l) => /\bkubeContext\(/.test(l));
+      if (useIdx === -1) continue;
+      // A real import sits at column 0; string content is always indented here.
+      const impIdx = lines.findIndex((l) =>
+        /^import \{[^}]*\bkubeContext\b[^}]*\} from '/.test(l),
+      );
+      if (impIdx === -1) offenders.push(`${f}: uses kubeContext() with no top-level import`);
+      else if (impIdx > useIdx)
+        offenders.push(`${f}: import at line ${impIdx + 1} is after first use at line ${useIdx + 1}`);
+    }
+    expect(offenders, offenders.join('\n')).toEqual([]);
+  });
 });
