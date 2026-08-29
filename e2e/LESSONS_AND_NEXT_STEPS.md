@@ -399,3 +399,41 @@ wrong". Each looked convincing from code reading. The DB dump and the
 orchestrator log settled in one attempt what three rounds of reading could not —
 **and one of those wrong turns came from comparing two probes taken in different
 runs of a nondeterministic test.**
+
+### 12b. Narrowed further: the orchestrator never writes either Deployment
+
+`managedFields` after the sweep, same run:
+
+```
+mcp-e2e-cap-short-…  replicas=1  writers=kubectl-client-side-apply | kube-controller-manager
+mcp-e2e-cap-long-…   replicas=0  writers=kubectl-client-side-apply | kube-controller-manager
+```
+
+**Neither object carries a write from the orchestrator's Kubernetes client** —
+only the test's `kubectl apply` and `kube-controller-manager`. Yet the DB row was
+updated to 0 and the orchestrator logged `per_group_capability_scale_down`, so
+`patchDeploymentReplicas` returned **without throwing**:
+
+```ts
+await args.client.patchDeploymentReplicas(ns, inst.deploymentName, 0); // no throw
+setReplicas(inst.groupFolder, inst.capabilityName, 0);                 // therefore runs
+```
+
+Two readings, both worth checking:
+
+1. **The scale write silently no-ops.** `replaceNamespacedDeploymentScale` may
+   be succeeding against a stale or different resourceVersion, or the RBAC patch
+   this test applies grants the verb without the write landing. If so, the
+   sweeper reports success while changing nothing — a **real defect**, and one
+   that would be invisible in production except as capabilities that never
+   actually scale down.
+2. **Something else set the long Deployment to 0**, and the short one was never
+   scaled at all. `kube-controller-manager` wrote long at 15:33:18 and short at
+   15:33:46, but that manager routinely touches Deployments, so the attribution
+   is not conclusive on its own.
+
+**Do not conclude from `managedFields` alone** — scale-subresource writes are not
+always attributed to a distinct manager. The decisive next step is to watch the
+API server's view directly: `kubectl get deployment <name> -w -o jsonpath` across
+the sweep window, or enable audit logging, and see the exact transition and its
+requester.
