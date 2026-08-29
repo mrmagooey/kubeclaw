@@ -933,3 +933,55 @@ catastrophic regression. Cause: four earlier profiling namespaces
 node. I had already logged this exact error once (§17 cleanup) and repeated it.
 **Delete profiling namespaces before measuring, and check `kubectl get pods -A`
 first.**
+
+---
+
+## 21. Bundling is the lever: 31.6s -> 6.5s per pod start
+
+Measured in-pod, same container, back-to-back:
+
+```
+import dist/channel-runner.js  (7000 files)   31605 ms
+import a single esbuild bundle                 6496 ms
+```
+
+**~25s saved per pod start, 5x faster.** Both the channel and the orchestrator
+are on the install's critical path, so this is worth roughly 25s of a ~90s
+install — the only lever measured so far that is larger than the noise.
+
+Bundle: `npx esbuild dist/channel-runner.js --bundle --platform=node
+--format=esm` → ~9.9MB single file. sql.js bundles fine (must NOT be marked
+external, or resolution fails from a non-/app directory).
+
+Open questions before shipping it in the Dockerfile:
+- the runtime channel adapter is loaded at runtime from `/runtime/channel-entry.js`
+  and must stay external;
+- native modules (better-sqlite3) need `--external`;
+- esbuild will inline the deferred `import()` calls added in §19 unless code
+  splitting is used — but that matters less once the whole graph parses in 6.5s.
+
+## 22. The cluster is now too noisy to measure a 10s win
+
+Repeated identical installs on an idle-ish cluster:
+
+```
+90s, 92s, 97s, 85s, 119s, 87s, 118s, 91s, 95s
+```
+
+**Range 85-119s (±30%).** Two of the optimisations tried in this session
+(`probes.fastStartup`, raising pod CPU limits) produce differences smaller than
+that spread, so they are unmeasurable here regardless of whether they help.
+
+**Consequence for future work:** only pursue changes with a mechanism large
+enough to clear ~30s, or run A/B pairs interleaved and repeated (5+ each) before
+believing a result. Do not accept a single-sample improvement.
+
+### Mistake 20: a --set that silently did nothing
+
+The first CPU-limit A/B used `--set channels.http.resources.limits.cpu=3`. That
+path does not exist — channel pod resources come from `channelPod.resources`.
+Helm accepts unknown `--set` paths silently, so the "experiment" changed nothing
+and the null result looked like evidence that CPU is not the constraint.
+
+**Always `helm template ... | grep` the value you think you are setting before
+trusting an A/B built on it.**
