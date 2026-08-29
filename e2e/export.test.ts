@@ -26,6 +26,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import * as http from 'node:http';
 import { waitFor } from './setup.js';
 import { startPortForward, type PortForwardHandle } from './lib/port-forward.js';
@@ -158,6 +159,21 @@ function helmInstall(): void {
     { stdio: 'pipe', timeout: 100_000 },
   );
 
+  // The mock LLM must exist before the channel starts resolving its base URL.
+  spawnSync(
+    'kubectl',
+    ['--context', KUBE_CONTEXT, 'create', 'namespace', NAMESPACE],
+    { stdio: 'pipe', timeout: 30_000 },
+  );
+  const mockApply = spawnSync(
+    'kubectl',
+    ['--context', KUBE_CONTEXT, 'apply', '-f', join(process.cwd(), 'e2e', 'manifests', 'mock-llm.yaml'), '-n', NAMESPACE],
+    { encoding: 'utf8', stdio: 'pipe', timeout: 60_000 },
+  );
+  if (mockApply.status !== 0) {
+    throw new Error(`Failed to apply mock-llm.yaml:\n${mockApply.stderr}`);
+  }
+
   const result = spawnSync(
     'helm',
     [
@@ -170,6 +186,23 @@ function helmInstall(): void {
       '--timeout', '180s',
       '--set', `namespace=${NAMESPACE}`,
       '--set', 'secrets.anthropicApiKey=test-key',
+      // Point DirectLLMRunner at the in-cluster mock LLM. Without this the
+      // runner calls the real OpenAI API with the literal key "no-key", gets a
+      // 401, and runAgent fails BEFORE appending to conversation_history — so
+      // /export and /history stay empty and AC2 fails with
+      // "expected 0 to be greater than or equal to 1".
+      //
+      // The file's previous comment claimed the history row "is written
+      // synchronously ... even if the LLM does not respond". It is not: the
+      // append happens inside runAgent. Confirmed from the channel pod's own
+      // logs (Processing messages -> API error 401 -> Agent error -> retry) and
+      // by ruling out both timing (a 20s wait changed nothing) and the missing
+      // trigger prefix (posting "@Andy ..." also produced no history).
+      '--set', `secrets.openaiBaseUrl=http://kubeclaw-mock-llm.${NAMESPACE}.svc:11434/v1`,
+      // The mock LLM is not a kubeclaw-role pod, so the default channel egress
+      // NetworkPolicy would block channel->mock. Same reason cancel-command.test.ts
+      // and phase-3-hook-capability.test.ts disable it for this class of test.
+      '--set', 'networkPolicy.enabled=false',
       '--set', 'channels.http.enabled=true',
       '--set', 'channels.http.type=http',
       '--set', 'channels.http.httpPort=4080',
