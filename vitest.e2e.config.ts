@@ -33,6 +33,9 @@ import { defineConfig } from 'vitest/config';
 //   phase "serial"    — these files only, one at a time
 // Selected via KC_E2E_PHASE. Unset = run everything serially (always safe).
 const DESTRUCTIVE = [
+  'e2e/attachment-download.test.ts',
+  'e2e/attachment-head.test.ts',
+  'e2e/attachment-list.test.ts',
   'e2e/batch-slash-command.test.ts',
   'e2e/cancel-command.test.ts',
   'e2e/capabilities-slash-command.test.ts',
@@ -58,6 +61,7 @@ const DESTRUCTIVE = [
   'e2e/help-slash-command.test.ts',
   'e2e/history-delete.test.ts',
   'e2e/history-pagination.test.ts',
+  'e2e/image-attachment.test.ts',
   'e2e/inbound-message-persistence.test.ts',
   'e2e/message-id-ack.test.ts',
   'e2e/method-not-allowed.test.ts',
@@ -68,6 +72,7 @@ const DESTRUCTIVE = [
   'e2e/orchestrator.test.ts',
   'e2e/per-group-capabilities-e2e.test.ts',
   'e2e/per-group-capabilities-integration.test.ts',
+  'e2e/per-group-capability-scale-down.test.ts',
   'e2e/per-group-capability-wake-from-zero.test.ts',
   'e2e/per-group-mcp-consumer-e2e.test.ts',
   'e2e/per-group-mcp-consumer-integration.test.ts',
@@ -81,6 +86,8 @@ const DESTRUCTIVE = [
   'e2e/redis-acl-isolation.test.ts',
   'e2e/search-slash-command.test.ts',
   'e2e/secret-slash-command.test.ts',
+  'e2e/sender-allowlist-drop.test.ts',
+  'e2e/skills-slash-command.test.ts',
   'e2e/specialist-catalog.test.ts',
   'e2e/specialist-mention-routing.test.ts',
   'e2e/specialists-list.test.ts',
@@ -113,6 +120,9 @@ const DESTRUCTIVE = [
  * e2e/serial-phase-membership.test.ts.
  */
 const BOUNDED = [
+  'e2e/attachment-download.test.ts',
+  'e2e/attachment-head.test.ts',
+  'e2e/attachment-list.test.ts',
   'e2e/concurrent-sse.test.ts',
   'e2e/content-type-validation.test.ts',
   'e2e/credential-broker-live-reload.test.ts',
@@ -128,8 +138,10 @@ const BOUNDED = [
   'e2e/help-slash-command.test.ts',
   'e2e/history-delete.test.ts',
   'e2e/history-pagination.test.ts',
+  'e2e/image-attachment.test.ts',
   'e2e/message-id-ack.test.ts',
   'e2e/method-not-allowed.test.ts',
+  'e2e/per-group-capability-scale-down.test.ts',
   'e2e/per-group-capability-wake-from-zero.test.ts',
   'e2e/phase-1-infrastructure.test.ts',
   'e2e/phase-2-integration.test.ts',
@@ -139,6 +151,8 @@ const BOUNDED = [
   'e2e/readyz.test.ts',
   'e2e/redis-acl-isolation.test.ts',
   'e2e/secret-slash-command.test.ts',
+  'e2e/sender-allowlist-drop.test.ts',
+  'e2e/skills-slash-command.test.ts',
   'e2e/specialist-mention-routing.test.ts',
   'e2e/specialists-list.test.ts',
   'e2e/sse-keepalive.test.ts',
