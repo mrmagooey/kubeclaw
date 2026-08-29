@@ -1087,3 +1087,71 @@ The largest untried lever is therefore **narrowing or removing the global
 cluster lock** in `e2e/lib/per-test-cluster.ts`. Each caller already installs
 into its own namespace, so it is worth establishing what the lock actually
 protects before assuming it is load-bearing.
+
+---
+
+## 26. First complete measured full run (2026-08-28)
+
+Run detached so it could outlive the measurement window. **All three phases,
+start to finish.**
+
+| phase | files | duration | result |
+|---|---|---|---|
+| parallel | 77 | **153s** | 634 passed, **0 failed** |
+| bounded @6 | 60 | **1951s (32.5 min)** | 31 passed, **19 files failed** |
+| serial | 8 | **925s (15.4 min)** | 7 passed, 1 failed (the hook file) |
+| **TOTAL** | 145 | **3029s = 50.5 min** | |
+
+Every earlier phase figure in this log was extrapolated from a partial run and
+should be treated as unreliable — file costs span ~50x (11s to 460s), so linear
+extrapolation does not work. These are the first honest numbers.
+
+### The parallel phase is genuinely healthy
+
+77 files, 634 tests, **zero failures, 2.5 minutes**. If a fast pre-commit signal
+is wanted, this is it and it already works.
+
+### The bounded phase is where the problem lives
+
+19 of 60 files failed, and the causes are contention rather than logic:
+`kubectl rollout status` failures, helm install failures, hook timeouts. One
+install is ~47s; running 60 of them six-at-a-time saturates a 12-core node.
+
+**The suite degrades itself mid-run.** PVs went 62 -> 132 (44 Released) during
+this single run: 60 installs x 8 PVCs each. That is the same spiral that
+distorted every measurement before §24, now happening *within* one run. The
+Released-PV sweep now runs at SETUP as well as teardown, so each phase at least
+starts clean.
+
+### storage.ephemeral cannot rescue this
+
+Checked every one of the 19 failing files for whether it could drop PVCs: a file
+qualifies only if it never restarts a pod, never scales, and never asserts
+persistence. **Only ~8 of 19 qualify**, and each needs individual verification
+(`per-group-capability-wake-from-zero` looked safe to a regex but scales to zero
+through the orchestrator, so it must keep real storage). Ephemeral is a real
+option for a minority of files, not a fix for the phase.
+
+### Mistake 22: a zsh loop that silently did nothing
+
+The first pass at that analysis reported "0 of 19 files are safe" — a decisive
+negative that would have closed off the option entirely. Cause: `for f in
+$FAILING` in **zsh does not word-split**, so the whole list was one word, every
+iteration hit `continue`, and the loop printed nothing. The giveaway was that
+not even the "skip" branch printed. **In zsh use an explicit list or `${=VAR}`;
+and treat a loop that produces no output at all as broken, not as a result.**
+
+## 27. Where 20 minutes actually stands
+
+Measured total is **50.5 min**. The gap is not schedulable away — bounded alone
+is 32.5 min, and raising workers makes it worse (bounded@10 completed the same
+number of files as @6 with more failures).
+
+The remaining honest options are a **scope decision**, not a tuning one:
+
+1. **Fast subset for routine use** — the parallel phase: 77 files, 634 tests,
+   153s, zero failures today. Full suite reserved for pre-merge.
+2. **Reduce what each heavy file installs** — most install the whole stack
+   (orchestrator + Redis + channel) when they exercise one component.
+3. **Accept ~50 min** for the full suite and focus purely on the 19 contention
+   failures.
