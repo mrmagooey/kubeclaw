@@ -601,40 +601,44 @@ async function executeToolJob(
       trigger: '',
       added_at: new Date().toISOString(),
     };
+    // Resolve the (deferred) job-runner module BEFORE dispatching, so the
+    // runToolJob call still happens within this async function's own turn.
+    // Wrapping the dispatch itself in .then() would push it a microtask later,
+    // which changes observable ordering: a fire-and-forget spawn could then
+    // land after the caller moved on — in the unit suite it landed after the
+    // next test's vi.clearAllMocks(), so one test saw another's spawn.
+    const jobRunner = await getJobRunner();
     // Run asynchronously and write result to stream when done
-    void getJobRunner().then((jobRunner) =>
-      jobRunner
-        .runToolJob(group, {
-          groupFolder,
-          chatJid,
-          isMain: false,
-          prompt: task,
-        })
-        .then(
-          async (output) => {
-            const result =
-              output.result ?? output.error ?? 'Tool job completed';
-            await redis.xadd(
-              resultStream,
-              '*',
-              'result',
-              String(result),
-              'status',
-              output.status,
-            );
-          },
-          async (err) => {
-            await redis.xadd(
-              resultStream,
-              '*',
-              'result',
-              String(err),
-              'status',
-              'error',
-            );
-          },
-        ),
-    );
+    void jobRunner
+      .runToolJob(group, {
+        groupFolder,
+        chatJid,
+        isMain: false,
+        prompt: task,
+      })
+      .then(
+        async (output) => {
+          const result = output.result ?? output.error ?? 'Tool job completed';
+          await redis.xadd(
+            resultStream,
+            '*',
+            'result',
+            String(result),
+            'status',
+            output.status,
+          );
+        },
+        async (err) => {
+          await redis.xadd(
+            resultStream,
+            '*',
+            'result',
+            String(err),
+            'status',
+            'error',
+          );
+        },
+      );
   }
 
   // Block-read for the final result
