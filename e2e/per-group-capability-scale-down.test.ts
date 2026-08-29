@@ -381,11 +381,16 @@ for (grp, cap, dep, grphash, reps, luat) in [
     ),
 ]:
     db.execute(
+        # NB: value order must match the column order above. This previously
+        # read (grp, cap, dep, dep, grphash, ...) — group_hash got the
+        # deployment name and service_name got the hash. deployment_name,
+        # current_replicas and last_used_at were unaffected, which is why the
+        # sweeper still targeted the right Deployment.
         """INSERT OR REPLACE INTO per_group_capability_instances
            (group_folder, capability_name, group_hash, deployment_name,
             service_name, current_replicas, last_used_at, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (grp, cap, dep, dep, grphash, reps, luat, ${seedEpoch})
+        (grp, cap, grphash, dep, dep, reps, luat, ${seedEpoch})
     )
 
 db.commit()

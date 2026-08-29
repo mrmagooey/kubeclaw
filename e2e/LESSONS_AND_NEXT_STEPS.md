@@ -345,3 +345,57 @@ TypeScript (the snippet landed inside the `it(...)` argument list) — the trap
 restored the file, but budget ~6 minutes per attempt: this file scales the
 orchestrator to zero, seeds SQLite via a helper Job, restarts, and waits a full
 60s sweep cycle.
+
+### 12a. `per-group-capability-scale-down` — narrowed to a DB/cluster divergence
+
+Measured **in a single run** (an earlier cross-run comparison of these two
+numbers was invalid — this file is nondeterministic, 1–2 failures per run at the
+same commit):
+
+```
+cluster:  short=1  long=0     <- the WRONG deployment is at zero
+db:       short=0  long=1     <- correct bookkeeping
+```
+
+Both come from the same `inst` inside `sweepIdleInstances`:
+
+```ts
+await args.client.patchDeploymentReplicas(ns, inst.deploymentName, 0);
+setReplicas(inst.groupFolder, inst.capabilityName, 0);
+```
+
+The DB row that moved to 0 is `mcp-e2e-cap-short-…`, and the orchestrator logged
+`per_group_capability_scale_down capability=e2e-cap-short`. So the sweeper chose
+the short instance correctly and its TTL logic is right.
+
+**Ruled out:**
+- Sweeper TTL logic — the log shows only ONE scale_down event, for the short
+  capability. The 86400s instance was correctly skipped.
+- Seed SQL — the DB dump shows both rows with the correct `deployment_name`.
+  (The column/value misalignment found earlier is a genuine defect and is fixed,
+  but it is **not** the cause.)
+- `patchDeploymentReplicas` — uses `name` consistently for the path parameter
+  and the body metadata.
+- Deployment naming — `deploymentName(CAP_SHORT, idleHash)` matches the DB rows
+  and the created stubs exactly.
+- Stub creation — a probe confirms **both** deployments are at `replicas=1`
+  immediately after creation.
+
+**What is left:** something between the successful patch and the assertion moves
+the replica counts. The per-group reconciler runs on the same lifecycle timer
+(`periodicReconcileMs: 300000`, `sweepIntervalMs: 60000`) and is the obvious
+suspect — it could reconcile the short deployment back to 1 and take the long
+one to 0 independently.
+
+**Next:** watch the Deployments' events/managedFields across the sweep window to
+see which controller writes each change. This is product debugging rather than
+test-infra work; the test may be reporting a real defect.
+
+### Method note
+
+Four successive hypotheses on this one file were wrong: "sweeper ignores the
+TTL", "seed SQL misalignment", "deployment names swapped", "the test's reader is
+wrong". Each looked convincing from code reading. The DB dump and the
+orchestrator log settled in one attempt what three rounds of reading could not —
+**and one of those wrong turns came from comparing two probes taken in different
+runs of a nondeterministic test.**
