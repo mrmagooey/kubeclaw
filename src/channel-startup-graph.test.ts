@@ -36,11 +36,19 @@ function staticDeps(file: string): string[] {
   const src = readFileSync(file, 'utf8');
   const out: string[] = [];
   // `import ... from 'x'` / `export ... from 'x'` / bare `import 'x'`.
+  // NOTE the [\s\S] rather than [^\n]: import statements in this codebase are
+  // routinely multi-line —
+  //     import {
+  //       KubeConfig,
+  //     } from '@kubernetes/client-node';
+  // A single-line-only regex silently misses those, which made an earlier
+  // version of this guard pass while the very edge it exists to catch was
+  // present. Caught by a red/green check that refused to go red.
   for (const m of src.matchAll(
-    /(?:^|\n)\s*(?:import|export)([^;\n]*?)from\s+'([^']+)'/g,
+    /(?:^|\n)\s*(?:import|export)\b([\s\S]*?)from\s+'([^']+)'/g,
   )) {
     // `import type { X } from` is erased at compile time — not a runtime edge.
-    if (/^\s+type\b/.test(m[1])) continue;
+    if (/^\s*type\b/.test(m[1])) continue;
     out.push(m[2]);
   }
   for (const m of src.matchAll(/(?:^|\n)\s*import\s+'([^']+)'/g))
