@@ -226,7 +226,18 @@ export async function startPortForward(
   // otherwise the caller never gets the handle back and the port-forward
   // (or, in reconnect mode, the whole respawn loop) leaks past the test.
   try {
-    const probeTimeoutMs = opts.probeTimeoutMs ?? 30_000;
+    // 90s, not 30s. Under the bounded phase's concurrent installs the node is
+    // scheduling ~18 pods at once and a forward's target legitimately takes
+    // longer to accept connections. Measured: the same four files
+    // (credential-injection{,-istio}, per-group-capability-scale-down,
+    // rate-limit-status) ALL failed at 6 workers and ALL passed at 3 — pure
+    // contention, not logic.
+    //
+    // Widening the budget rather than lowering concurrency is the better trade:
+    // the waiting overlaps across workers, so wall time barely moves, whereas
+    // halving the workers roughly doubles it. A genuinely dead forward still
+    // fails, just later.
+    const probeTimeoutMs = opts.probeTimeoutMs ?? 90_000;
     if (opts.probe) {
       const intervalMs = opts.probeIntervalMs ?? 1000;
       const deadline = Date.now() + probeTimeoutMs;
