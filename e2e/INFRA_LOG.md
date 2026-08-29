@@ -1206,3 +1206,43 @@ complete serial result — but the serial phase had only just started and
 truncated its log a second earlier. The content was the *previous* run's. Caught
 by comparing file mtimes against the run's START timestamp. **When a runner
 overwrites per-phase logs, check mtime before trusting content.**
+
+---
+
+## 29. Triage of the revived files: three are real, four are contention
+
+Failure reasons for the 8 files that the kind-context fix revived and that fail
+consistently in the bounded phase:
+
+**Assertion failures — real behaviour, not timing:**
+
+| file | assertion |
+|---|---|
+| `export` | `expected 0 to be greater than or equal to 1` — export produced nothing |
+| `group-secrets-ipc` | response contains the string `"token"` |
+| `per-group-capability-scale-down` | `Expected mcp-e2e-cap-short-… to be scaled to 0: expected 1 to be 0` |
+
+**Infrastructure/timing — contention:**
+`inbound-message-persistence` (90s test timeout), `readyz` (kubectl scale
+failed), `rate-limit` (helm install failed), `rate-limit-status` (channel pod
+not Ready). `attachment-list` did not fail in this run at all — churn.
+
+### The group-secrets one is NOT a credential leak
+
+Worth stating explicitly, because the assertion name invites the opposite
+reading. The test makes two checks:
+
+```ts
+expect(respStr).not.toContain('test-token-value-ac1');  // the real secret — PASSES
+expect(respStr).not.toContain('"token"');               // FAILS
+```
+
+The raw credential value is **not** leaked. What fails is the second, broader
+check — and `"token"` is a legitimate *field name* in the catalog schema
+(`credentialFields: [{ name: token, envVar: REPLICATE_API_TOKEN }]`), so a
+response carrying catalog metadata contains that string with no value attached.
+
+Most likely an over-strict assertion rather than a defect. Confirm against the
+full response payload before changing either side — the truncated failure
+message is not enough to be certain, and "possible credential leak" is exactly
+the claim that should not be made on partial evidence.
