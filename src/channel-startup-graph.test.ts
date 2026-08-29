@@ -20,23 +20,31 @@
  *
  * Dynamic `import()` is intentionally NOT counted — deferring the load is the
  * fix, so `await import('../k8s/job-runner.js')` inside a function is fine.
+ *
+ * Analysed over `src/**` (TypeScript), NOT `dist/`. dist/channel-runner.js is
+ * now an esbuild bundle (scripts/bundle-entrypoints.mjs) whose only remaining
+ * imports are externals, so a dist-based check would pass vacuously and this
+ * guard would silently stop guarding anything.
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync, existsSync } from 'fs';
 import { join, dirname, normalize } from 'path';
-import { globSync } from 'fs';
 
-const DIST = join(process.cwd(), 'dist');
+const SRC = join(process.cwd(), 'src');
 
 function staticDeps(file: string): string[] {
   const src = readFileSync(file, 'utf8');
   const out: string[] = [];
   // `import ... from 'x'` / `export ... from 'x'` / bare `import 'x'`.
   for (const m of src.matchAll(
-    /(?:^|\n)\s*(?:import|export)[^;\n]*?from\s+'([^']+)'/g,
-  ))
+    /(?:^|\n)\s*(?:import|export)([^;\n]*?)from\s+'([^']+)'/g,
+  )) {
+    // `import type { X } from` is erased at compile time — not a runtime edge.
+    if (/^\s+type\b/.test(m[1])) continue;
+    out.push(m[2]);
+  }
+  for (const m of src.matchAll(/(?:^|\n)\s*import\s+'([^']+)'/g))
     out.push(m[1]);
-  for (const m of src.matchAll(/(?:^|\n)\s*import\s+'([^']+)'/g)) out.push(m[1]);
   return out;
 }
 
@@ -48,8 +56,10 @@ function pathToKubernetesClient(entry: string): string[] | null {
     const cur = queue.shift()!;
     if (!existsSync(cur)) continue;
     for (const spec of staticDeps(cur)) {
+      // Source imports are written with a .js suffix (NodeNext) but resolve to
+      // .ts on disk.
       const next = spec.startsWith('.')
-        ? normalize(join(dirname(cur), spec))
+        ? normalize(join(dirname(cur), spec)).replace(/\.js$/, '.ts')
         : `EXT:${spec}`;
       if (prev.has(next)) continue;
       prev.set(next, cur);
@@ -57,7 +67,7 @@ function pathToKubernetesClient(entry: string): string[] | null {
         const chain: string[] = [];
         let n: string | null | undefined = next;
         while (n) {
-          chain.push(n.replace(DIST + '/', ''));
+          chain.push(n.replace(SRC + '/', ''));
           n = prev.get(n);
         }
         return chain.reverse();
@@ -70,19 +80,17 @@ function pathToKubernetesClient(entry: string): string[] | null {
 
 describe('channel startup import graph', () => {
   it('channel-runner does not statically reach @kubernetes/client-node', () => {
-    const entry = join(DIST, 'channel-runner.js');
-    if (!existsSync(entry)) {
-      throw new Error('dist/channel-runner.js missing — run `npm run build`');
-    }
+    const entry = join(SRC, 'channel-runner.ts');
+    if (!existsSync(entry)) throw new Error('src/channel-runner.ts missing');
     const chain = pathToKubernetesClient(entry);
     expect(
       chain,
       chain
         ? `Static import chain re-introduced (~19s on every channel pod ` +
-          `start):\n  ${chain.join('\n    -> ')}\n` +
-          `Fix: make the offending edge a dynamic import() at the call site, ` +
-          `or import from the concrete module instead of a barrel that ` +
-          `value-re-exports a k8s type.`
+            `start):\n  ${chain.join('\n    -> ')}\n` +
+            `Fix: make the offending edge a dynamic import() at the call site, ` +
+            `or import from the concrete module instead of a barrel that ` +
+            `value-re-exports a k8s type.`
         : '',
     ).toBeNull();
   });
