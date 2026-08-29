@@ -1046,3 +1046,44 @@ exact edge being guarded.
 Both were caught only because the red/green check **refused to go red**. A guard
 that has never been observed failing is not a guard. Always verify red, not just
 green.
+
+---
+
+## 25. Measured phase costs on a healthy cluster (2026-08-28)
+
+First set of numbers taken after the leaked-PV cleanup, so unlike everything
+before §24 these are not distorted by a degraded cluster.
+
+| phase | files | measured | projected |
+|---|---|---|---|
+| parallel | 77 | 113s | ~2 min |
+| bounded @6 | 38 | 30 files in 560s | ~12 min |
+| serial | 30 | 14 files in 540s (~38s/file) | ~19 min |
+| **total** | **145** | | **~33 min** |
+
+**Worker count is not the lever.** bounded@10 reached the *same* 30/38 files in
+560s as bounded@6, with 3 failures instead of 2 and fewer tests passed. Node
+capacity per file is the constraint; 6 workers stays.
+
+### The shared-release idea has lost most of its value
+
+Earlier analysis (when a fresh install cost 88s) put "shared release +
+`helm upgrade` per test" at ~26 min versus ~77 min of installs. That gap has
+closed: a fresh install is now **47s** and a pod-spec `helm upgrade` is **40s**.
+Sharing a release also forces those tests to run *serially* against it, whereas
+independent installs parallelise. 39 files × 40s serial ≈ 26 min is now **worse**
+than parallelised 47s installs. **Do not pursue shared releases for speed** —
+the only remaining argument for them is reducing cluster churn.
+
+### What actually stands between here and 20 minutes
+
+The serial phase (~19 min for 30 files) is the dominant block. Of those:
+- **11 take the global cluster lock** (`setupTestCluster`), so they serialise
+  against each other no matter what phase they are in — roughly 8.6 min.
+- 5 assert on shared mock-LLM state.
+- The rest mutate shared infrastructure.
+
+The largest untried lever is therefore **narrowing or removing the global
+cluster lock** in `e2e/lib/per-test-cluster.ts`. Each caller already installs
+into its own namespace, so it is worth establishing what the lock actually
+protects before assuming it is load-bearing.
