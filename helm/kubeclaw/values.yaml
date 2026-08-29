@@ -65,6 +65,28 @@ redis:
       cpu: "1"
 
 storage:
+  # Back the data volumes with emptyDir instead of PersistentVolumeClaims.
+  #
+  # FOR TESTS ONLY. Data is lost when a pod restarts, so any test asserting
+  # persistence across a restart (state-persistence, helm-upgrade-preserves-data)
+  # must leave this false.
+  #
+  # Why it exists: each install creates 8 PVCs. Deleting the namespace releases
+  # the PVs but does not reliably reclaim them, so `Released` PVs accumulate —
+  # 466 of them were measured against 61 legitimately Bound. The minikube
+  # storage-provisioner then crash-loops and stops binding new PVCs, leaving
+  # pods Pending on "unbound immediate PersistentVolumeClaims" indefinitely.
+  # It is self-reinforcing: the resulting timeouts kill runs before teardown,
+  # which leaks more PVs.
+  #
+  # Cleaning up those PVs took a fresh install from 85-119s to 49-54s and cut
+  # the run-to-run spread from +/-30% to +/-5%. Ephemeral goes further: no PVC
+  # means no dynamic provisioning at all, and it also removes the ~14s of
+  # scheduler backoff every pod pays for being created before its PVC binds.
+  #
+  # `medium: Memory` (tmpfs) is deliberately NOT used: it counts against the
+  # pod's memory limit, and the channel pod's is 256Mi.
+  ephemeral: false
   # ReadWriteOnce: suitable for single-node / minikube (no concurrent agents).
   # ReadWriteMany: required for production with concurrent tool jobs.
   #   Needs a CSI driver that supports RWX (e.g. EFS, Azure Files, NFS, Ceph).

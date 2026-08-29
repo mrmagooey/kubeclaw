@@ -84,6 +84,12 @@ spec:
               mountPath: /data
           resources:
             {{- toYaml .Values.redis.resources | nindent 12 }}
+      {{- if .Values.storage.ephemeral }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
+  {{- if not .Values.storage.ephemeral }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -94,6 +100,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.redis.storage }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: Service

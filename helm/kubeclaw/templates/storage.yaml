@@ -1,3 +1,4 @@
+{{- if not .Values.storage.ephemeral }}
 ---
 # Groups: per-group agent filesystems. Requires ReadWriteMany for concurrent agents.
 apiVersion: v1
@@ -130,6 +131,7 @@ spec:
   resources:
     requests:
       storage: {{ $sidecar.sessionStorageGi }}Gi
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

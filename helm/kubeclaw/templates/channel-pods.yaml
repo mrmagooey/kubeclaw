@@ -285,14 +285,11 @@ spec:
           configMap:
             name: kubeclaw-channel-manifests-baseline
         - name: groups
-          persistentVolumeClaim:
-            claimName: kubeclaw-channel-{{ $name }}-groups
+          {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" (printf "kubeclaw-channel-%s-groups" $name)) | nindent 10 }}
         - name: store
-          persistentVolumeClaim:
-            claimName: kubeclaw-channel-{{ $name }}-store
+          {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" (printf "kubeclaw-channel-%s-store" $name)) | nindent 10 }}
         - name: sessions
-          persistentVolumeClaim:
-            claimName: kubeclaw-channel-{{ $name }}-sessions
+          {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" (printf "kubeclaw-channel-%s-sessions" $name)) | nindent 10 }}
         - name: specialists-catalog
           configMap:
             name: kubeclaw-specialists

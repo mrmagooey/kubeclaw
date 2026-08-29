@@ -373,14 +373,11 @@ spec:
             {{- toYaml .Values.orchestrator.resources | nindent 12 }}
       volumes:
         - name: groups
-          persistentVolumeClaim:
-            claimName: kubeclaw-groups
+          {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" "kubeclaw-groups") | nindent 10 }}
         - name: store
-          persistentVolumeClaim:
-            claimName: kubeclaw-store
+          {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" "kubeclaw-store") | nindent 10 }}
         - name: sessions
-          persistentVolumeClaim:
-            claimName: kubeclaw-sessions
+          {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" "kubeclaw-sessions") | nindent 10 }}
         - name: specialists-baseline
           configMap:
             name: kubeclaw-specialists-baseline

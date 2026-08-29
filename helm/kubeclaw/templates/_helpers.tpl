@@ -250,3 +250,16 @@ true
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Data volume source: a PVC reference normally, emptyDir when storage.ephemeral.
+Call with (dict "root" $ "claim" "<pvc-name>").
+*/}}
+{{- define "kubeclaw.dataVolumeSource" -}}
+{{- if .root.Values.storage.ephemeral -}}
+emptyDir: {}
+{{- else -}}
+persistentVolumeClaim:
+  claimName: {{ .claim }}
+{{- end -}}
+{{- end }}
