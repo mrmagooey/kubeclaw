@@ -255,3 +255,45 @@ red/green — each was observed *failing* before being trusted.
   recorded mistakes with the evidence that produced them.
 - Memory: `e2e-cluster-hygiene`, `e2e-infra-log-pointer`,
   `hook-tool-post-fail-open`, `e2e-sqlite-seeding-clobber`.
+
+---
+
+## 11. Addendum (2026-08-29, later): `export` root-caused to a product question
+
+`export` AC2 is now understood end to end.
+
+**Fixed:** the test hit the real OpenAI API with key `no-key`, got a 401, and
+`runAgent` failed before writing history — so `/export` was empty. It now uses
+the in-cluster mock LLM (`e2e/manifests/mock-llm.yaml` + `secrets.openaiBaseUrl`
++ `networkPolicy.enabled=false`). Verified from inside the channel pod:
+`OPENAI_BASE_URL` resolves to the mock service and `GET /v1/models` → **HTTP
+200**. History is now populated.
+
+**Remaining — a product question, not a test bug.** The assertion expects the
+user's raw text (`Hello from e2e test`); what is stored and exported is the
+XML-wrapped prompt:
+
+```
+<messages>\n<message sender="alice" timestamp="...">Hello from e2e test</message>...
+```
+
+`stripContextHeader` (src/runtime/direct-llm-runner.ts) already strips the
+`<context ... />` header before persisting, with the rationale that ephemeral
+LLM-formatting "should not pollute history". The same argument applies to the
+`<messages>` wrapper, which is *not* stripped.
+
+So `/export` — a user-facing "download your conversation history" feature —
+returns internal LLM formatting rather than what the user typed. **Decide which
+side is wrong before changing either.** Relaxing the assertion to match would
+bake in the current behaviour; stripping the wrapper changes what every history
+consumer sees.
+
+### Method note: check the right occurrence when verifying a `--set`
+
+While verifying this I grepped the rendered chart for `OPENAI_BASE_URL`, saw
+`http://api.openai.com/v1`, and concluded the `--set` was a silent no-op — the
+fourth such no-op this session, so it was a plausible reading. It was wrong: the
+channel pod reads that variable via `secretKeyRef`, so the effective value lives
+in the rendered **Secret** (`openai-base-url`), and the inline string I found
+belonged to an unrelated template section. Grep the consumer, not the first
+match.
