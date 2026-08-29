@@ -875,3 +875,61 @@ Recorded as open rather than guessed at.
 2. **~14s** — scheduler backoff, fixed by `WaitForFirstConsumer`/`emptyDir`.
 3. **~10s** — probe cadence (`periodSeconds: 10` → 2) on the channel.
 4. **~28s** — orchestrator `initialDelaySeconds: 30`, but only after (1).
+
+---
+
+## 19. Channel startup: ~19s of Kubernetes client, removed (commit 52c222b)
+
+`@kubernetes/client-node` costs **~19s** to parse and evaluate. Measured in-pod,
+and it is **CPU-bound, not I/O**: 2nd and 3rd imports in the same container took
+29.8s and 32.5s, no faster than the first. 294MB of `node_modules`, ~7000 JS
+files.
+
+Channel pods paid it at every startup through **five** separate static chains,
+for orchestrator-only code they never invoke — including one via a *barrel
+value-re-export* (`per-group-capabilities/index.ts` re-exports
+`RealPerGroupK8sClient`, so every importer of the barrel loads the k8s client).
+
+Result:
+
+```
+channel-runner import   27.8s -> 14.9s
+channel listening      +92.2s -> +76.0s
+install all-pods-ready  95-99s -> 91s
+```
+
+`src/channel-startup-graph.test.ts` now fails if any static path is
+reintroduced. Fixing five edges one at a time was whack-a-mole; the invariant is
+checkable now. Channel pods are also low-privilege by design, so this is an
+architecture fix as much as a performance one.
+
+## 20. probes.fastStartup: proposed, measured, rejected — TWICE
+
+First attempt (§17) was reverted as noise. After the channel fix moved the
+orchestrator onto the critical path, it looked justified — the orchestrator
+reaches Ready at +79s and its `readinessProbe.initialDelaySeconds` is 30.
+
+Re-measured properly on an **unloaded** cluster, 2 samples each:
+
+```
+fastStartup=false: 119s, 85s
+fastStartup=true:   91s, 92s
+```
+
+Variance (85–119s) swamps the difference. And the events explain why: the
+orchestrator's `/health` returns **503** at +77s — it is **app-limited, not
+probe-limited**. The 30s floor overlaps real startup work rather than adding to
+it, so removing the floor exposes an app that still is not ready.
+
+Reverted again. **Do not re-derive this a third time**: the orchestrator's own
+startup (~75s) is the constraint, and it legitimately needs the Kubernetes
+client, so it cannot use the §19 trick.
+
+### Mistake 19: measured on a cluster I had dirtied myself
+
+The first fastStartup re-measurement returned 155s vs 91s — apparently a
+catastrophic regression. Cause: four earlier profiling namespaces
+(`kubeclaw-prof5..8`) were still running, 12 extra pods of load on a 12-core
+node. I had already logged this exact error once (§17 cleanup) and repeated it.
+**Delete profiling namespaces before measuring, and check `kubectl get pods -A`
+first.**
