@@ -131,8 +131,53 @@ async function waitForPortFree(port: number, timeoutMs: number): Promise<boolean
   return false;
 }
 
+
+/**
+ * Delete PersistentVolumes stuck in `Released`.
+ *
+ * Every install creates 8 PVCs. Deleting the namespace releases the PVs but
+ * does not reliably reclaim them, so `Released` PVs accumulate and the minikube
+ * storage-provisioner eventually crash-loops (observed exit 255, 62 restarts)
+ * and stops binding new PVCs. Pods then sit Pending on "unbound immediate
+ * PersistentVolumeClaims", beforeAll hooks time out, and the resulting killed
+ * runs skip teardown — leaking more PVs. Self-reinforcing.
+ *
+ * Measured: 466 leaked PVs made a fresh install take 85-119s with a +/-30%
+ * spread; after cleanup, 49-54s at +/-5%. The suite also does this to ITSELF
+ * mid-run — one full run took PVs from 62 to 132 (44 Released) — which is why
+ * this runs at SETUP as well as teardown: each phase then starts clean instead
+ * of inheriting the previous phase's debris.
+ *
+ * Only `Released` PVs are touched. `Bound` ones are in use.
+ */
+function sweepReleasedPvs(label: string): void {
+  const res = spawnSync(
+    'bash',
+    [
+      '-c',
+      "kubectl get pv --no-headers 2>/dev/null | awk '$5==\"Released\"{print $1}'",
+    ],
+    { encoding: 'utf8', stdio: 'pipe' },
+  );
+  const names = (res.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  if (names.length === 0) return;
+  console.log(`🧹 [${label}] deleting ${names.length} Released PersistentVolume(s)`);
+  // Batched: a single argv with hundreds of names can exceed the limit.
+  for (let i = 0; i < names.length; i += 50) {
+    spawnSync('kubectl', ['delete', 'pv', '--wait=false', ...names.slice(i, i + 50)], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 60_000,
+    });
+  }
+}
+
 export default async function setup() {
   console.log('🚀 E2E Global Setup starting...\n');
+
+  // Before anything else: a phase that inherits leaked PVs from the previous
+  // phase starts degraded (see sweepReleasedPvs).
+  sweepReleasedPvs('setup');
 
   // Ensure results directory exists
   const resultsDir = join(process.cwd(), 'e2e', 'results');
@@ -751,6 +796,7 @@ function sweepLeakedGroupCapabilities(): void {
 
 export async function teardown() {
   sweepLeakedGroupCapabilities();
+  sweepReleasedPvs('teardown');
 
   if (portForwardProcess) {
     try {
