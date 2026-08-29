@@ -297,3 +297,51 @@ channel pod reads that variable via `secretKeyRef`, so the effective value lives
 in the rendered **Secret** (`openai-base-url`), and the inline string I found
 belonged to an unrelated template section. Grep the consumer, not the first
 match.
+
+---
+
+## 12. `per-group-capability-scale-down` — partial triage (unresolved)
+
+Deterministic in isolation: **1 failed / 3 passed, 325s**. The failing case is
+AC2+AC4 — the deployment with `scaleDownAfterIdleSeconds: 86400` **was scaled to
+0** when it should have been retained (`expected 0 to be 1`). The short-TTL case
+(60s) correctly scales to 0, so both deployments end up at 0.
+
+For the sweeper to scale the long-TTL instance it must have seen an effective
+threshold ≤ 70s (the seeded idle age), or `lastUsedAt === null` (which yields
+`Infinity` and always scales).
+
+### Ruled out
+
+- **Unit mismatch.** `sweepIdleInstances` uses `Math.floor(Date.now()/1000)` and
+  the test seeds `Math.floor(Date.now()/1000) - 70`. Both seconds.
+- **`gcGroup`.** It *deletes* by label rather than scaling, so it cannot produce
+  `replicas=0`.
+- **Missing spec.** A spec not found (`!spec`) or non-`group` scope would
+  `continue`, leaving replicas at 1 — the opposite of what is observed.
+- **Default threshold.** `spec.scaleDownAfterIdleSeconds ?? 600` — even the
+  fallback (600) exceeds the 70s idle age, so it would retain.
+
+### Found on the way: a real bug in the test's seed SQL
+
+The per-instance INSERT misaligns columns and values:
+
+```
+columns: (group_folder, capability_name, group_hash, deployment_name, service_name, ...)
+values:  (grp,          cap,             dep,        dep,             grphash,     ...)
+```
+
+`group_hash` receives the deployment name and `service_name` receives the group
+hash. `deployment_name`, `current_replicas` and `last_used_at` all land
+correctly, so **this does not obviously explain the failure** — the sweeper keys
+off `deploymentName` and `capabilityName`. Fix it regardless, but do not assume
+it is the cause.
+
+### Next step
+
+Read the orchestrator's own sweep logs (`per_group_capability_scale_down`) to
+see which threshold it applied. An attempt to inject that probe produced invalid
+TypeScript (the snippet landed inside the `it(...)` argument list) — the trap
+restored the file, but budget ~6 minutes per attempt: this file scales the
+orchestrator to zero, seeds SQLite via a helper Job, restarts, and waits a full
+60s sweep cycle.
