@@ -336,11 +336,28 @@ describe.skipIf(!clusterReachable)(
         expect(typeof entry!.registeredAt).toBe('string');
         expect(entry!.registeredAt).toBeTruthy();
 
-        // The response payload must not contain the raw credential value
+        // The response payload must not contain the raw credential VALUE.
         const respStr = JSON.stringify(resp);
         expect(respStr).not.toContain('test-token-value-ac1');
-        // Verify no 'value' or 'token' field leaks from the blob
-        expect(respStr).not.toContain('"token"');
+
+        // It MAY contain credential field NAMES: Story 73 deliberately added
+        // `fields_present` to secret.list ("key names only — never values") so
+        // a caller can see which fields are set without seeing them. The
+        // previous assertion here banned the substring '"token"' outright,
+        // which contradicts that feature — `replicate`'s credential field is
+        // literally named `token`, so the response legitimately reads
+        //   {"catalogId":"replicate","registeredAt":"…","fields_present":["token"]}
+        //
+        // This test never caught the contradiction because the file was one of
+        // the ~25 pinned to a non-existent kind cluster (see INFRA_LOG §16) and
+        // had not actually run since long before Story 73 landed.
+        //
+        // Assert the real contract instead: field names are allowed, values are
+        // not, and nothing carries a `value` key.
+        const listed = entry as unknown as { fields_present?: string[] };
+        expect(Array.isArray(listed.fields_present)).toBe(true);
+        expect(listed.fields_present).toContain('token');
+        expect(respStr).not.toContain('"value"');
       },
       TEST_TIMEOUT,
     );
