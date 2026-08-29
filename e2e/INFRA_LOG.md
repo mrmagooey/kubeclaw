@@ -985,3 +985,64 @@ and the null result looked like evidence that CPU is not the constraint.
 
 **Always `helm template ... | grep` the value you think you are setting before
 trusting an A/B built on it.**
+
+---
+
+## 23. Bundling shipped; the bottleneck moved rather than shrank
+
+`scripts/bundle-entrypoints.mjs` bundles `channel-runner` and `index` with
+esbuild (wired into the Dockerfile). Channel pod first log: **+86s → +69.8s**.
+All pods healthy, zero restarts.
+
+**Install wall time did NOT measurably improve**: 85–92s bundled, against an
+85–119s unbundled spread. Re-measuring the phases explains why — the bottleneck
+moved to everything *before* the application runs:
+
+| phase | unbundled | bundled |
+|---|---|---|
+| created → scheduled | ~20s | ~30s |
+| scheduled → initialized | ~25s | ~25s |
+| main start → Ready | ~43s | 22–33s |
+
+The app phase improved as designed. **Pre-app phases now dominate (~57s of
+~90s)**: scheduler backoff on unbound PVCs (§18) plus init containers. Those are
+the next lever, and neither is touched by anything tried so far.
+
+### Two traps bundling hit
+
+1. **sql.js must stay external.** CommonJS, uses `__dirname` to find its `.wasm`
+   → `ReferenceError: __dirname is not defined`. A banner defining `__dirname`
+   does *not* fix it (it would resolve to the bundle's directory, not
+   `node_modules/sql.js/dist`), and defining `__filename` collides with
+   esbuild's own locals.
+2. **Entry-point guards break under bundling.** `admin-shell.ts` used
+   `new URL(import.meta.url).pathname === argv[1]` — module *identity*. Merged
+   into `dist/index.js`, that fired while the orchestrator booted, starting a
+   second admin server: `EADDRINUSE :::9090`, restart loop. Guard now matches
+   the entry *filename*.
+
+## 24. probes.fastStartup: rejected a THIRD time
+
+Predicted that once bundling made the app fast, the orchestrator's 30s probe
+floor would become binding and `fastStartup` would finally pay. Measured
+bundled + fastStartup: **92s, 88s, 84s** — indistinguishable from bundled alone,
+and one run restarted (2s delay / 2s period is aggressive). Reverted again.
+
+**Do not attempt this a fourth time** without first fixing the pre-app phases;
+the probe floor is not the constraint while scheduling + init cost ~57s.
+
+### Mistake 21: a guard test that could not fail
+
+`src/channel-startup-graph.test.ts` was written against `dist/`. Once bundling
+landed, `dist/channel-runner.js` became a single file importing only externals,
+so the guard passed **vacuously** — it would not have caught a reintroduced
+static import.
+
+Worse, when repointed at `src/`, it *still* could not fail: the regex required
+`from` on the same line as `import`, and this codebase writes multi-line imports
+— including `import {\n KubeConfig,\n} from '@kubernetes/client-node'`, the
+exact edge being guarded.
+
+Both were caught only because the red/green check **refused to go red**. A guard
+that has never been observed failing is not a guard. Always verify red, not just
+green.
