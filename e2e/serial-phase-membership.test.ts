@@ -87,16 +87,30 @@ describe('serial phase membership', () => {
     ).toEqual([]);
   });
 
-  it('no BOUNDED file takes the global cluster lock', () => {
+  it('setupTestCluster callers are bounded, never unbounded-parallel', () => {
+    // The global cluster lock is now OPT-IN (KC_E2E_CLUSTER_LOCK=1), so being a
+    // lock-taker no longer forces a file into SERIAL_ONLY. Measured over the 10
+    // callers on a healthy cluster: serial managed 3/10 files in 540s, while 5
+    // concurrent workers finished all 10 in 456s.
+    //
+    // What still holds is that each does a full helm install, so they must not
+    // land in the UNBOUNDED parallel phase — membership in DESTRUCTIVE (which
+    // the first test above enforces) keeps them in bounded or serial, where
+    // concurrency is capped.
+    //
+    // This replaces an earlier assertion that no BOUNDED file may take the
+    // lock. That invariant was written when the lock was mandatory and is now
+    // obsolete; keeping it would have blocked the 4x speedup above.
     const bounded = listFromConfig('BOUNDED');
-    const offenders = lockTakingFiles().filter((f) => bounded.has(f));
+    const serial = serialPhaseFiles();
+    const stray = lockTakingFiles().filter(
+      (f) => !bounded.has(f) && !serial.has(f),
+    );
     expect(
-      offenders,
-      `These files call setupTestCluster() and are in BOUNDED: ` +
-        `${offenders.join(', ')}. Lock-takers serialise on the global lock no ` +
-        `matter how many workers run, and the queue wait happens inside ` +
-        `vitest's beforeAll — so they would time out nondeterministically ` +
-        `exactly as they did in the parallel phase. Move them to SERIAL_ONLY.`,
+      stray,
+      `These files call setupTestCluster() but are in neither BOUNDED nor ` +
+        `SERIAL_ONLY, so they would run in the unbounded parallel phase and ` +
+        `saturate the node: ${stray.join(', ')}`,
     ).toEqual([]);
   });
 

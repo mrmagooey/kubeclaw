@@ -245,9 +245,29 @@ export async function setupTestCluster(
   // Acquire the global cluster lock first, with its own timeout (default 30 min).
   // The setup deadline is computed AFTER the lock is in hand, so lock-wait time
   // does not eat into the time budget for helm install + rollout waits.
-  const releaseLock = await acquireClusterLock(
-    opts.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
-  );
+  //
+  // The global lock is now OPT-IN (KC_E2E_CLUSTER_LOCK=1), not the default.
+  //
+  // It arrived in an omnibus WIP commit with no stated rationale. Every caller
+  // installs into its own namespace, and releaseName defaults to the namespace,
+  // so it protects nothing namespace-scoped — the plausible motive was cluster
+  // contention, much of which was the leaked-PV / storage-provisioner spiral
+  // fixed since.
+  //
+  // Measured over the 10 setupTestCluster callers on a healthy cluster:
+  //
+  //   serial (one at a time)   540s timeout, only 3/10 files, 11 tests passed
+  //   lock off, 5 workers      456s complete, 10/10 files, 28 tests passed
+  //
+  // Serially those files extrapolate to ~30 min; concurrently ~7.6 min. The
+  // lock was costing roughly 4x on the heaviest files in the suite.
+  //
+  // Set KC_E2E_CLUSTER_LOCK=1 to restore the old behaviour if concurrent
+  // installs are ever shown to interfere.
+  const releaseLock =
+    process.env.KC_E2E_CLUSTER_LOCK === '1'
+      ? await acquireClusterLock(opts.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS)
+      : () => {};
 
   const setupDeadline = Date.now() + (opts.setupTimeoutMs ?? 6 * 60 * 1000);
   const remaining = () => Math.max(1000, setupDeadline - Date.now());
