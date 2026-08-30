@@ -1,7 +1,7 @@
 import type { CapabilitySpec } from '../capabilities/types.js';
 import type { PerGroupK8sClient } from './k8s-client.js';
 import { getScope } from './types.js';
-import { listAllInstances } from './db.js';
+import { listAllInstances, setReplicas } from './db.js';
 import {
   cacheSchemas,
   getCachedSchemas,
@@ -80,6 +80,18 @@ export async function scrapeMissingSchemas(args: ScrapeArgs): Promise<void> {
           instance.deploymentName,
           1,
         );
+        // Record it. This scraper was the ONLY component that changed
+        // Deployment replicas without writing SQLite -- scale-down-sweeper.ts
+        // and scale-up.ts both call setReplicas. That made the DB and the
+        // cluster disagree for the whole scrape window.
+        //
+        // Measured 2026-08-30 in per-group-capability-scale-down: the DB was
+        // entirely correct (short=0 swept, long=1 retained, correct TTLs and
+        // deployment names) while the live cluster read short=1, long=0. It
+        // also explains why the orchestrator logged exactly ONE
+        // per_group_capability_scale_down while TWO Deployments changed: there
+        // were always two writers, and only one kept books.
+        setReplicas(instance.groupFolder, instance.capabilityName, 1);
         scaleUpDone = true;
       }
       await args.client.waitForReady(
@@ -123,6 +135,7 @@ export async function scrapeMissingSchemas(args: ScrapeArgs): Promise<void> {
             instance.deploymentName,
             0,
           );
+          setReplicas(instance.groupFolder, instance.capabilityName, 0);
         } catch (err) {
           logger.warn(
             { err, deployment: instance.deploymentName },

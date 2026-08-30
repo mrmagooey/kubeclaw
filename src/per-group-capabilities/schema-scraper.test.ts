@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { _initTestDatabase, __resetDbForTest } from '../db.js';
 import { FakePerGroupK8sClient } from './k8s-client.js';
 import { scrapeMissingSchemas } from './schema-scraper.js';
-import { setReplicas, upsertInstance } from './db.js';
+import { getInstance, setReplicas, upsertInstance } from './db.js';
 import { getCachedSchemas } from './schema-cache.js';
 import type { CapabilitySpec } from '../capabilities/types.js';
 
@@ -78,6 +78,62 @@ describe('scrapeMissingSchemas', () => {
     ]);
     const dep = await client.readDeployment('kubeclaw', 'mcp-echo-h1');
     expect(dep?.spec?.replicas).toBe(0);
+  });
+
+  it('records its scale-up and scale-down in SQLite', async () => {
+    // The scraper was the only component patching Deployment replicas without
+    // calling setReplicas (scale-down-sweeper.ts and scale-up.ts both do), so
+    // the DB and the cluster disagreed for the whole scrape window.
+    const client = new FakePerGroupK8sClient();
+    upsertInstance({
+      groupFolder: 'Family',
+      capabilityName: 'echo',
+      groupHash: 'h7',
+      deploymentName: 'mcp-echo-h7',
+      serviceName: 'mcp-echo-h7',
+    });
+    await client.applyDeployment({
+      apiVersion: 'apps/v1',
+      kind: 'Deployment',
+      metadata: { name: 'mcp-echo-h7', namespace: 'kubeclaw' },
+      spec: {
+        replicas: 0,
+        selector: { matchLabels: {} },
+        template: { metadata: {}, spec: { containers: [] } },
+      },
+    });
+    setTimeout(() => client.markReady('kubeclaw', 'mcp-echo-h7'), 5);
+
+    // Capture what SQLite says WHILE the deployment is scaled up. Asserting the
+    // end state is useless -- the scraper returns it to 0 either way, so that
+    // assertion passes against the unfixed code too (verified).
+    let replicasDuringScrape: number | undefined;
+    const callToolsList = vi.fn().mockImplementation(async () => {
+      replicasDuringScrape = getInstance('Family', 'echo')?.currentReplicas;
+      return [
+        { name: 'echo', description: 'echoes', inputSchema: { type: 'object' } },
+      ];
+    });
+
+    await scrapeMissingSchemas({
+      client,
+      namespace: 'kubeclaw',
+      specs: [echoSpec],
+      callToolsList,
+    });
+
+    expect(
+      replicasDuringScrape,
+      'SQLite must say 1 while the scraper has the deployment scaled up — ' +
+        'otherwise the DB and the cluster disagree for the whole scrape window',
+    ).toBe(1);
+
+    const dep = await client.readDeployment('kubeclaw', 'mcp-echo-h7');
+    expect(dep?.spec?.replicas, 'cluster back at 0 after scrape').toBe(0);
+    expect(
+      getInstance('Family', 'echo')?.currentReplicas,
+      'SQLite back at 0 after scrape',
+    ).toBe(0);
   });
 
   it('does NOT scale down an instance that was already running', async () => {
