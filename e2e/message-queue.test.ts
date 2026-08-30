@@ -19,7 +19,8 @@ import {
 const NAMESPACE = getNamespace();
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 
-// Evaluated at module-load time (after global setup.ts beforeAll has run).
+// Evaluated at COLLECTION time, which is before setup.ts's beforeAll runs --
+// so this must not depend on anything that beforeAll establishes.
 // When false, describe.skipIf reports all tests as SKIPPED, not passed.
 const redisIsUp = redisConfigured();
 
@@ -31,11 +32,14 @@ interface TestMessage {
 }
 
 describe.skipIf(!redisIsUp)('Message Queue Integration', () => {
-  // Redis is guaranteed available here; describe.skipIf ensures this.
-  const redis = getSharedRedis()!;
+  // Acquired in beforeAll, NOT here. A describe body runs during collection,
+  // before setup.ts's beforeAll has connected Redis, so getSharedRedis() is
+  // null at this point and the `!` would assert non-null on a guaranteed null.
+  let redis: NonNullable<ReturnType<typeof getSharedRedis>>;
   let testGroup: string;
 
   beforeAll(async () => {
+    redis = getSharedRedis()!;
     testGroup = createTestNamespace();
   }, 30000);
 

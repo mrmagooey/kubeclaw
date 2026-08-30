@@ -745,10 +745,24 @@ describe.skipIf(!K8S_AVAILABLE)(
           30_000,
           2000,
         );
-        expect(
-          propagated,
-          "guard-inspect-post's failure reason should show it observed guard-mutate-post's rewritten result",
-        ).toBe(true);
+        // A 3-substring AND cannot say WHICH part is missing, which is the
+        // difference between "the hook was never called" (propagation race),
+        // "it was called but never saw the marker" (chaining broke) and "it
+        // behaved correctly but the channel log line differs". Report all
+        // three, plus each hook container's OWN log, so one run settles it.
+        if (!propagated) {
+          const logs = channelLogsSince(logCheckpoint);
+          throw new Error(
+            "guard-inspect-post's failure reason should show it observed " +
+              "guard-mutate-post's rewritten result. Which parts were present:\n" +
+              `  'tool result suppressed by failing hook': ${logs.includes('tool result suppressed by failing hook')}\n` +
+              `  'guard-inspect-post':                     ${logs.includes('guard-inspect-post')}\n` +
+              `  "decision 'deny' is not valid at tool.post": ${logs.includes("decision 'deny' is not valid at tool.post")}\n` +
+              `--- hook-mutate own log ---\n${hookLogs('guard-mutate-post')}\n` +
+              `--- hook-inspect own log ---\n${hookLogs('guard-inspect-post')}\n` +
+              `--- channel log since checkpoint ---\n${logs}`,
+          );
+        }
       } finally {
         await removeHook('guard-mutate-post');
         await removeHook('guard-inspect-post');
@@ -834,10 +848,18 @@ describe.skipIf(!K8S_AVAILABLE)(
           30_000,
           2000,
         );
-        expect(
-          withheld,
-          'an unresponsive tool.post hook should withhold the result (fail closed), not let the raw result through',
-        ).toBe(true);
+        if (!withheld) {
+          const logs = channelLogsSince(logCheckpoint);
+          throw new Error(
+            'an unresponsive tool.post hook should withhold the result (fail ' +
+              'closed), not let the raw result through. Which parts were present:\n' +
+              `  'tool result suppressed by failing hook': ${logs.includes('tool result suppressed by failing hook')}\n` +
+              `  "hook 'guard-hang-post' failed":          ${logs.includes("hook 'guard-hang-post' failed")}\n` +
+              `  "failurePolicy is 'fail'":                ${logs.includes("failurePolicy is 'fail'")}\n` +
+              `--- hook-hang own log ---\n${hookLogs('guard-hang-post')}\n` +
+              `--- channel log since checkpoint ---\n${logs}`,
+          );
+        }
       } finally {
         await removeHook('guard-hang-post');
       }

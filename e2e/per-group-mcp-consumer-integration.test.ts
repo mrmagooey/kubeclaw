@@ -148,7 +148,7 @@ describe.skipIf(!K8S_AVAILABLE)('per-group MCP consumer (real K8s + Redis)', () 
     _resetDiscoveryDepsForTest();
   });
 
-  it('schema scraper end-to-end: scales up, scrapes tools/list, caches, scales back', async () => {
+  it('schema scraper end-to-end: scrapes tools/list, caches, and leaves an in-use capability running', async () => {
     __resetDbForTest();
     client = new RealPerGroupK8sClient();
     await reconcileGroupCapabilities({
@@ -232,9 +232,17 @@ describe.skipIf(!K8S_AVAILABLE)('per-group MCP consumer (real K8s + Redis)', () 
     expect(cached).not.toBeNull();
     expect(cached?.some((s) => s.name === 'echo')).toBe(true);
 
-    // Scraper should scale the deployment back to 0 after scraping.
+    // The scraper must NOT scale this deployment down: THIS TEST scaled it up
+    // (scaleUpInstance above, so kubectl could proxy a live pod), so from the
+    // scraper's point of view the capability is IN USE. Restoring only what it
+    // scaled up itself is the fix in a748ff7 -- previously it scaled any
+    // instance to zero on every 60s tick, ignoring the idle TTL and skipping
+    // the SQLite write, which is what made the cluster and DB disagree.
+    //
+    // This assertion read `toBe(0)` (unchanged since 2026-05-18) and was
+    // asserting the OLD buggy behaviour; it now guards the corrected one.
     const dep = await client.readDeployment(NAMESPACE, `mcp-echo-${hash}`);
-    expect(dep?.spec?.replicas).toBe(0);
+    expect(dep?.spec?.replicas).toBe(1);
   }, 180_000);
 
   it('discovery client round-trip: scale up instance, verify endpoint, MCP call returns expected result', async () => {

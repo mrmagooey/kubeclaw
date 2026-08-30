@@ -29,17 +29,31 @@ describe('collection-time gates', () => {
     expect(files.length).toBeGreaterThan(50);
   });
 
-  it('no file calls a runtime-only helper at module scope', () => {
+  it('no file calls a runtime-only helper before beforeAll runs', () => {
     const offenders: string[] = [];
+    // A `describe` BODY also runs at collection time, so an indented
+    // `const redis = getSharedRedis()!` inside describe() is just as broken as
+    // one at column 0 -- message-queue.test.ts had exactly that, with a comment
+    // asserting the opposite. Walk back to the nearest enclosing callback: if
+    // it is describe(), the call happens during collection.
+    const OPENER = /\b(describe|beforeAll|beforeEach|afterAll|afterEach|it|test)\b\s*[.(]/;
     for (const file of files) {
       const src = readFileSync(file, 'utf8');
-      src.split('\n').forEach((line, i) => {
-        // Module scope only: a top-level declaration starts at column 0.
-        // Calls nested inside a function/callback are indented and are fine.
-        if (!/^(const|let|var)\s/.test(line)) return;
+      const lines = src.split('\n');
+      lines.forEach((line, i) => {
+        const declares = /^\s*(const|let|var)\s/.test(line);
+        if (!declares) return;
         for (const fn of RUNTIME_ONLY) {
-          if (new RegExp(`=\\s*${fn}\\s*\\(`).test(line)) {
-            offenders.push(`${file}:${i + 1} — ${fn}() at module scope`);
+          if (!new RegExp(`=\\s*${fn}\\s*\\(`).test(line)) continue;
+          let enclosing = 'module scope';
+          for (let j = i - 1; j >= 0; j--) {
+            const m = OPENER.exec(lines[j]);
+            if (m) { enclosing = m[1]; break; }
+          }
+          if (enclosing === 'module scope' || enclosing === 'describe') {
+            offenders.push(
+              `${file}:${i + 1} — ${fn}() in ${enclosing}, which runs at collection time`,
+            );
           }
         }
       });
