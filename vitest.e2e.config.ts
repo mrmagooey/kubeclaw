@@ -204,16 +204,33 @@ const BOUNDED_PHASE = PHASE === 'bounded';
  * result you can trust. Raise it only with a measured comparison, not a guess.
  */
 /**
- * MEASURED 2026-08-29, do not re-litigate on intuition:
+ * MEASURED 2026-08-29 on a swept single-node minikube. Do not change on
+ * intuition; these are whole bounded-phase runs.
+ *
+ * BEFORE the deterministic bugs were fixed:
  *   4 workers                     -> 13 failures, 283 passed, 1564s
  *   1 worker, fileParallelism off ->  9 failures, 282 passed, 3906s
  *   1 worker + mock-LLM reset     ->  8 failures, 287 passed, 4104s
- * Removing concurrency ENTIRELY eliminated only ~4 of 13 failures at 2.5x the
- * wall time -- and the two 1-worker runs disagreed with each other about WHICH
- * files failed. The suite is non-deterministic even at zero concurrency, so
- * lowering this is not the lever it looks like. 4 is the better trade.
+ * Removing concurrency entirely eliminated only ~4 of 13 at 2.5x the wall
+ * time, and the two 1-worker runs disagreed about WHICH files failed. So at
+ * that point concurrency was NOT the dominant cause, and 4 was the right
+ * trade.
+ *
+ * AFTER ~16 deterministic bugs were fixed, the remaining population changed
+ * character -- what is left is load-induced (port-forwards exceeding a 90s
+ * budget, rollout restarts losing rows, 90s test timeouts):
+ *   4 workers -> 9 failures, 287 passed, 296 executed, 1649s
+ *   2 workers -> 5 failures, 291 passed, 296 executed, 2531s
+ * Identical executed (296) and skipped (66) counts, so that is a real 44%
+ * failure reduction, not tests quietly ceasing to run. Port-forward "not
+ * ready" errors fell 7 -> 5 and every UND_ERR_SOCKET stayed at 0.
+ *
+ * 2 costs +53% wall time and is worth it while the suite is still being
+ * stabilised. Revisit 4 once the remaining load-sensitive files
+ * (compact-summary, readyz AC5) no longer depend on a pod restart or a 30s
+ * endpoint-propagation window.
  */
-const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 4);
+const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 2);
 
 import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
