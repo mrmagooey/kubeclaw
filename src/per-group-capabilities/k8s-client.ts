@@ -77,19 +77,41 @@ export class RealPerGroupK8sClient implements PerGroupK8sClient {
   async applyDeployment(d: V1Deployment): Promise<void> {
     const ns = d.metadata!.namespace!;
     const name = d.metadata!.name!;
-    const existing = await this.readDeployment(ns, name);
-    if (existing) {
-      d.metadata = {
-        ...d.metadata,
-        resourceVersion: existing.metadata?.resourceVersion,
-      };
-      await this.apps.replaceNamespacedDeployment({
-        name,
-        namespace: ns,
-        body: d,
-      });
-    } else {
-      await this.apps.createNamespacedDeployment({ namespace: ns, body: d });
+    // Read-then-replace is optimistic concurrency: if ANOTHER writer modifies
+    // the Deployment between our read and our replace, the API server rejects
+    // the stale resourceVersion with 409 "the object has been modified".
+    // Previously unretried, so a single lost race failed the whole operation.
+    //
+    // Observed in per-group-capability-wake-from-zero across two bounded runs:
+    // the same mcp-echo-* Deployment, the same stack through applyDeployment,
+    // failing at a different assertion each time — the signature of a race, not
+    // a logic error. Re-read and reapply instead of surfacing the conflict.
+    for (let attempt = 0; ; attempt++) {
+      const existing = await this.readDeployment(ns, name);
+      try {
+        if (existing) {
+          d.metadata = {
+            ...d.metadata,
+            resourceVersion: existing.metadata?.resourceVersion,
+          };
+          await this.apps.replaceNamespacedDeployment({
+            name,
+            namespace: ns,
+            body: d,
+          });
+        } else {
+          await this.apps.createNamespacedDeployment({ namespace: ns, body: d });
+        }
+        return;
+      } catch (err) {
+        const code = (err as { code?: number; statusCode?: number })?.code ??
+          (err as { statusCode?: number })?.statusCode;
+        // 409 on create means it appeared between our read and our create;
+        // 409 on replace means resourceVersion went stale. Both are retryable
+        // by re-reading. Anything else, or a fourth failure, propagates.
+        if (code !== 409 || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+      }
     }
   }
 

@@ -49,7 +49,20 @@ const HTTP_USERS = `${ALICE_USER}:${ALICE_PASS},${BOB_USER}:${BOB_PASS}`;
 
 // Helm install timeout (ms) — waiting for orchestrator + Redis + channel
 const INSTALL_TIMEOUT = 300_000;
-const TEST_TIMEOUT = 90_000;
+// 90s had ZERO slack: e2e/lib/port-forward.ts defaults probeTimeoutMs to
+// 90_000, so a test budget of 90s cannot survive even one full probe timeout,
+// let alone the rollout restart AC4 performs around it. Measured in a run where
+// AC4 PASSED: 45557 ms, i.e. half the budget already consumed on a good day.
+// Under the bounded phase it exceeded 90s and AC5's "TypeError: fetch failed"
+// followed as a pure cascade (AC4 was killed mid-await, leaving portForwardProc
+// null and nothing listening on LOCAL_PORT).
+//
+// Siblings that do the same rollout restart carry far more margin and record
+// why: compact-summary 180s (~42s restart cost) and state-persistence 180s
+// (137011/137762/137593 ms measured). Match them.
+//
+// A budget must not equal the budget of the thing it wraps.
+const TEST_TIMEOUT = 180_000;
 
 let portForwardProc: PortForwardHandle | null = null;
 
