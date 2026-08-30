@@ -34,6 +34,10 @@ import { tmpdir } from 'os';
 import path from 'path';
 import type { ChildProcess } from 'child_process';
 import { kubeContext } from './lib/kube-context.js';
+import {
+  startPortForward as sharedPortForward,
+  type PortForwardHandle,
+} from './lib/port-forward.js';
 
 const NS = 'kubeclaw-e2e-search';
 const RELEASE = 'ke2e-search';
@@ -63,7 +67,7 @@ const INSTALL_TIMEOUT = 300_000;
 const TEST_TIMEOUT = 60_000;
 const SSE_REPLY_TIMEOUT_MS = 20_000;
 
-let portForwardProc: ChildProcess | null = null;
+let portForwardProc: PortForwardHandle | null = null;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -159,51 +163,36 @@ async function sendAndCollect(
   return { status, replyLines: sseLines };
 }
 
-/**
- * Wait until the port-forward is accepting connections.
- */
-async function waitForPortForward(timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://localhost:${LOCAL_PORT}/`, {
-        signal: AbortSignal.timeout(2000),
-        headers: { Authorization: basicAuth('probe', 'x') },
-      });
-      if (res.status > 0) return;
-    } catch {
-      // Not ready yet
-    }
-    await sleep(1000);
-  }
-  throw new Error(`Port-forward to localhost:${LOCAL_PORT} not ready after ${timeoutMs}ms`);
-}
 
 /**
  * Kill any stale process on LOCAL_PORT, then start a fresh port-forward to the channel pod.
  */
-async function startPortForward(): Promise<ChildProcess> {
-  execSync(`fuser -k ${LOCAL_PORT}/tcp 2>/dev/null || true`, { shell: true });
-  await sleep(1000);
-
+async function startPortForward(): Promise<PortForwardHandle> {
+  // Was a bare `spawn('kubectl', ..., { detached: false })` plus `fuser -k`
+  // and a 30s readiness probe. It failed in a bounded run with
+  //   Error: Port-forward to localhost:14096 not ready after 30000ms
+  // which threw in beforeAll and reported all 5 tests as SKIPPED -- a green
+  // file that tested nothing. Three problems, all already solved by the
+  // shared helper: detached:false orphans the kubectl child on kill, the
+  // 30s budget is short under 4 concurrent helm installs, and `fuser -k`
+  // is a weaker reclaim than the helper's (which kills wrappers first, then
+  // evicts every socket owner, then re-checks).
+  //
+  // Target stays `pod/<name>` rather than the Service: this file does a
+  // `rollout restart` mid-test and re-invokes this function afterwards, so
+  // it deliberately re-resolves the pod name each time.
   const channelPodName = kube(
     `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
   );
 
-  const pf = spawn(
-    'kubectl',
-    [
-      '--context', CONTEXT,
-      '--namespace', NS,
-      'port-forward',
-      `pod/${channelPodName}`,
-      `${LOCAL_PORT}:${HTTP_PORT}`,
-    ],
-    { stdio: 'ignore', detached: false },
-  );
-
-  await waitForPortForward(30_000);
-  return pf;
+  return sharedPortForward({
+    namespace: NS,
+    target: `pod/${channelPodName}`,
+    localPort: LOCAL_PORT,
+    remotePort: HTTP_PORT,
+    context: CONTEXT,
+    freePortFirst: true,
+  });
 }
 
 /**
@@ -284,7 +273,7 @@ async function seedConversationHistory(
 
   // Restart the channel pod so its in-memory sql.js instance reloads from disk
   if (portForwardProc) {
-    portForwardProc.kill();
+    portForwardProc.stop();
     portForwardProc = null;
   }
 
@@ -425,7 +414,7 @@ describe.skipIf(!clusterReachable)(
 
     afterAll(() => {
       if (portForwardProc) {
-        portForwardProc.kill();
+        portForwardProc.stop();
         portForwardProc = null;
       }
       if (installed) {
