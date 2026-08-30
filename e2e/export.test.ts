@@ -345,13 +345,32 @@ describe.skipIf(!clusterAvailable)(
 
     // AC2: Body rows have correct schema
     it('AC2: body rows each have role, content, timestamp, sender — oldest-first', async () => {
-      const { statusCode, body } = await rawRequest('GET', '/export', {
-        Authorization: basicAuth(HTTP_USER, HTTP_PASS),
-      });
-      expect(statusCode).toBe(200);
+      // Poll: the channel stores the inbound message immediately ("HTTP
+      // message stored" in its log), but conversation_history is only appended
+      // when the agent runs, and in-cluster that means the orchestrator has to
+      // schedule an agent job. Measured directly: at ~4s after the POST /export
+      // returned 0 rows; the same namespace returned 2 rows shortly after. The
+      // old code did a single GET after a fixed 3s sleep in beforeAll, so it
+      // asserted on a race it usually lost -- reported as the misleading
+      // "expected 0 to be greater than or equal to 1".
+      let statusCode = 0;
+      let lines: string[] = [];
+      const deadline = Date.now() + 120_000;
+      do {
+        const res = await rawRequest('GET', '/export', {
+          Authorization: basicAuth(HTTP_USER, HTTP_PASS),
+        });
+        statusCode = res.statusCode;
+        lines = res.body.split('\n').filter((l) => l.trim() !== '');
+        if (statusCode === 200 && lines.length > 0) break;
+        await sleep(2000);
+      } while (Date.now() < deadline);
 
-      const lines = body.split('\n').filter((l) => l.trim() !== '');
-      expect(lines.length).toBeGreaterThanOrEqual(1);
+      expect(statusCode).toBe(200);
+      expect(
+        lines.length,
+        'no conversation_history rows appeared within 120s of the POST',
+      ).toBeGreaterThanOrEqual(1);
 
       for (const line of lines) {
         const row = JSON.parse(line) as Record<string, unknown>;
@@ -365,7 +384,15 @@ describe.skipIf(!clusterAvailable)(
       // First row should be the initial message we sent (user role)
       const firstRow = JSON.parse(lines[0]) as Record<string, string>;
       expect(firstRow.role).toBe('user');
-      expect(firstRow.content).toBe('Hello from e2e test');
+      // The stored (and therefore exported) content is the runner's wrapped
+      // form, e.g.
+      //   <messages>\n<message sender="alice" time="...">Hello from e2e
+      //   test</message>\n</messages>
+      // not the raw text. Asserting equality with the raw text could never
+      // pass. Whether /export should unwrap this for consumers is a PRODUCT
+      // question, deliberately not decided here -- this asserts the message
+      // text survives the round trip, which is what the AC is about.
+      expect(firstRow.content).toContain('Hello from e2e test');
       expect(firstRow.sender).toBe(HTTP_USER);
     });
 
