@@ -56,6 +56,36 @@ beforeAll(async () => {
   mockLlmPort = await startMockLLMServer({});
   console.log(`   Mock LLM running on port ${mockLlmPort}\n`);
 
+  // Reset the mock LLM's queued tool-call responses and response templates for
+  // THIS file. There is one OS-level mock server on port 11434, shared by every
+  // e2e file via a refcount, and its pendingToolCalls queue is global. Only 3
+  // of 52 files ever cleared it, so a file that queued responses and did not
+  // consume them all left them for whichever file ran next.
+  //
+  // That is order-dependence, not concurrency: a zero-concurrency control run
+  // (1 worker, fileParallelism off) still produced 9 failures, and
+  // image-attachment.test.ts passed 5/5 when run ALONE but failed inside that
+  // serial full-phase run -- same commit, nothing running alongside it, only a
+  // different set of files before it.
+  //
+  // Per FILE, not per test: several files queue responses in their own
+  // beforeAll and consume them across multiple it() blocks, so clearing in
+  // beforeEach would break them. This setup file's beforeAll is registered
+  // before the test file's own (sequence.hooks = 'list'), so it runs first.
+  try {
+    const res = await fetch(`http://127.0.0.1:${mockLlmPort}/control/clear`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      console.warn(`   mock LLM /control/clear returned ${res.status}`);
+    }
+  } catch (err) {
+    // Never fail a file because the reset blipped; a stale queue degrades to
+    // the pre-existing behaviour rather than an immediate hard failure.
+    console.warn('   mock LLM /control/clear skipped:', err);
+  }
+
   // Always initialize the test database — it uses an in-memory SQLite DB
   // and does not depend on Redis.
   console.log('🗄️ Initializing test database...');

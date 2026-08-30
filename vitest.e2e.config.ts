@@ -188,8 +188,22 @@ const SERIAL_ONLY = DESTRUCTIVE.filter((f) => !BOUNDED.includes(f));
 const PHASE = process.env.KC_E2E_PHASE;
 const PARALLEL_PHASE = PHASE === 'parallel';
 const BOUNDED_PHASE = PHASE === 'bounded';
-/** Concurrency for the bounded phase. 4 fits the node; tune with evidence. */
-const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 4);
+/**
+ * Concurrency for the bounded phase.
+ *
+ * Measured at 4 on a single 12-core minikube node: 283 passed / 13 failed in
+ * 1564s, and the failure SET reshuffled between runs rather than shrinking --
+ * files that pass alone (image-attachment, redis-acl-isolation,
+ * search-slash-command all verified 5/5 solo) failed under load, and
+ * readyz AC5 "removed from Endpoints" passed while its twin "re-joins
+ * Endpoints" failed. A failure set that moves between runs at the same commit
+ * is resource contention, not defects.
+ *
+ * Each of these 52 files stands up a full Helm release (~8 PVCs), so 4 at once
+ * is roughly 4 concurrent installs on one node. 2 trades wall time for a
+ * result you can trust. Raise it only with a measured comparison, not a guess.
+ */
+const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 2);
 
 import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
@@ -272,8 +286,16 @@ export default defineConfig({
     // result depends on scheduling order cannot be used to judge a change.
     // Serial is slower; a reproducible result is worth more than the minutes.
     // Override with KC_E2E_PARALLEL=1 only to deliberately hunt races.
+    // KC_E2E_BOUNDED_WORKERS=1 means TRUE serial. maxWorkers:1 alone still lets
+    // vitest interleave multiple files' async beforeAll/test bodies inside the
+    // single fork (see the singleFork note above), which is enough to race
+    // shared state -- so a "1 worker" run would not actually be a
+    // zero-concurrency control. Disabling fileParallelism as well is what makes
+    // it one.
     fileParallelism:
-      PARALLEL_PHASE || BOUNDED_PHASE || process.env.KC_E2E_PARALLEL === '1',
+      PARALLEL_PHASE ||
+      (BOUNDED_PHASE && BOUNDED_WORKERS > 1) ||
+      process.env.KC_E2E_PARALLEL === '1',
     // Bounded phase only: cap concurrent workers so N helm installs run at a
     // time instead of all of them. Elsewhere this is left to vitest --
     // `fileParallelism: false` already forces maxWorkers to 1, which is what
