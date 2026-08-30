@@ -174,6 +174,28 @@ function helmInstall(): void {
     throw new Error(`Failed to apply mock-llm.yaml:\n${mockApply.stderr}`);
   }
 
+  // Wait for it to actually be Ready. `kubectl apply` only creates the object.
+  // Without this the channel's DirectLLMRunner makes its first call before the
+  // mock is serving, runAgent fails, and the conversation_history row is never
+  // appended -- leaving /export empty and AC2 failing with the misleading
+  // "expected 0 to be greater than or equal to 1". The base URL was already
+  // pointed at the mock; what was missing was waiting for it to come up.
+  const mockReady = spawnSync(
+    'kubectl',
+    [
+      '--context', KUBE_CONTEXT,
+      '-n', NAMESPACE,
+      'rollout', 'status', 'deployment/kubeclaw-mock-llm',
+      '--timeout=120s',
+    ],
+    { encoding: 'utf8', stdio: 'pipe', timeout: 130_000 },
+  );
+  if (mockReady.status !== 0) {
+    throw new Error(
+      `mock-llm did not become ready:\n${mockReady.stderr}\n${mockReady.stdout}`,
+    );
+  }
+
   const result = spawnSync(
     'helm',
     [
