@@ -203,7 +203,17 @@ const BOUNDED_PHASE = PHASE === 'bounded';
  * is roughly 4 concurrent installs on one node. 2 trades wall time for a
  * result you can trust. Raise it only with a measured comparison, not a guess.
  */
-const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 2);
+/**
+ * MEASURED 2026-08-29, do not re-litigate on intuition:
+ *   4 workers                     -> 13 failures, 283 passed, 1564s
+ *   1 worker, fileParallelism off ->  9 failures, 282 passed, 3906s
+ *   1 worker + mock-LLM reset     ->  8 failures, 287 passed, 4104s
+ * Removing concurrency ENTIRELY eliminated only ~4 of 13 failures at 2.5x the
+ * wall time -- and the two 1-worker runs disagreed with each other about WHICH
+ * files failed. The suite is non-deterministic even at zero concurrency, so
+ * lowering this is not the lever it looks like. 4 is the better trade.
+ */
+const BOUNDED_WORKERS = Number(process.env.KC_E2E_BOUNDED_WORKERS ?? 4);
 
 import { SkipReporter } from './e2e/lib/skip-reporter.js';
 
