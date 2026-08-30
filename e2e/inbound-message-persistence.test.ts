@@ -24,6 +24,10 @@ import { tmpdir } from 'os';
 import path from 'path';
 import type { ChildProcess } from 'child_process';
 import { kubeContext } from './lib/kube-context.js';
+import {
+  startPortForward as sharedPortForward,
+  type PortForwardHandle,
+} from './lib/port-forward.js';
 
 const NS = 'kubeclaw-e2e-persist';
 const RELEASE = 'ke2e-persist';
@@ -47,7 +51,7 @@ const HTTP_USERS = `${ALICE_USER}:${ALICE_PASS},${BOB_USER}:${BOB_PASS}`;
 const INSTALL_TIMEOUT = 300_000;
 const TEST_TIMEOUT = 90_000;
 
-let portForwardProc: ChildProcess | null = null;
+let portForwardProc: PortForwardHandle | null = null;
 
 function kube(args: string, opts?: { allowFail?: boolean }): string {
   try {
@@ -126,56 +130,33 @@ async function waitForDbRow(
   return false;
 }
 
-/**
- * Wait until the port-forward is accepting connections.
- */
-async function waitForPortForward(timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://localhost:${LOCAL_PORT}/`, {
-        signal: AbortSignal.timeout(2000),
-        headers: { Authorization: basicAuth('probe', 'x') },
-      });
-      // Any response (including 401) means the port-forward is alive
-      if (res.status > 0) return;
-    } catch {
-      // Not ready yet
-    }
-    await sleep(1000);
-  }
-  throw new Error(
-    `Port-forward to localhost:${LOCAL_PORT} not ready after ${timeoutMs}ms`,
-  );
-}
 
 /**
  * Start a port-forward to the channel pod. Returns the spawned process.
  * Kills any existing process bound to the port first.
  */
-async function startPortForward(): Promise<ChildProcess> {
-  // Kill any stale process bound to the local port
-  execSync(`fuser -k ${LOCAL_PORT}/tcp 2>/dev/null || true`, { shell: true });
-  await sleep(1000);
-
+async function startPortForward(): Promise<PortForwardHandle> {
+  // Was a bare spawn with detached:false, `fuser -k` reclaim and a 30s probe.
+  // AC4 does a channel pod rollout restart and then re-establishes the forward,
+  // which failed with
+  //   Error: Port-forward to localhost:14094 not ready after 30000ms
+  // taking AC5 down with it. Identical shape to the bug already fixed in
+  // e2e/search-slash-command.test.ts. The shared helper spawns detached and
+  // kills the whole process group (so the kubectl child is never orphaned),
+  // reclaims the port properly rather than via `fuser -k`, and probes on a
+  // budget that survives a pod that has just been replaced.
   const channelPodName = kube(
     `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
   );
 
-  const pf = spawn(
-    'kubectl',
-    [
-      '--context', CONTEXT,
-      '--namespace', NS,
-      'port-forward',
-      `pod/${channelPodName}`,
-      `${LOCAL_PORT}:${HTTP_PORT}`,
-    ],
-    { stdio: 'ignore', detached: false },
-  );
-
-  await waitForPortForward(30_000);
-  return pf;
+  return sharedPortForward({
+    namespace: NS,
+    target: `pod/${channelPodName}`,
+    localPort: LOCAL_PORT,
+    remotePort: HTTP_PORT,
+    context: CONTEXT,
+    freePortFirst: true,
+  });
 }
 
 // ── Skip guard: only run on the istio kind cluster ──────────────────────────
@@ -289,7 +270,7 @@ describe.skipIf(!clusterReachable)(
 
     afterAll(() => {
       if (portForwardProc) {
-        portForwardProc.kill();
+        portForwardProc.stop();
         portForwardProc = null;
       }
       if (installed) {
@@ -407,7 +388,7 @@ describe.skipIf(!clusterReachable)(
 
         // Kill port-forward — it will become stale after the pod is replaced
         if (portForwardProc) {
-          portForwardProc.kill();
+          portForwardProc.stop();
           portForwardProc = null;
         }
 
