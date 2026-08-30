@@ -50,6 +50,9 @@ const skipHelmInstall = process.env.KUBECLAW_SKIP_HELM_INSTALL === '1';
 const shouldSkip = !clusterAvailable;
 const skipReason = shouldSkip ? 'no Kubernetes cluster available' : '';
 
+// A skip with no stated reason is indistinguishable from a broken setup path.
+if (shouldSkip) console.warn(`[skip] ${skipReason}`);
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function sleep(ms: number): Promise<void> {

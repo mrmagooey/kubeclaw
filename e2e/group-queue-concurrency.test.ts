@@ -101,6 +101,9 @@ const skipReason = shouldSkip
     }`
   : '';
 
+// A skip with no stated reason is indistinguishable from a broken setup path.
+if (shouldSkip) console.warn(`[skip] ${skipReason}`);
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function sleep(ms: number): Promise<void> {

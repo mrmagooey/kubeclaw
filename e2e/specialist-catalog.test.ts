@@ -83,6 +83,9 @@ const skipReason = shouldSkip
   ? `specialist-catalog tests skipped: ${providerSkipReason || (clusterAvailable ? 'LLM provider not available' : 'no Kubernetes cluster')}`
   : '';
 
+// A skip with no stated reason is indistinguishable from a broken setup path.
+if (shouldSkip) console.warn(`[skip] ${skipReason}`);
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function sleep(ms: number): Promise<void> {
