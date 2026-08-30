@@ -367,6 +367,35 @@ for (name, kind, spec_json) in [
         (name, kind, spec_json, ${JSON.stringify(nowStr)}, ${JSON.stringify(nowStr)})
     )
 
+# Pre-cache tool schemas for both e2e capabilities.
+#
+# WHY: the schema scraper skips any (capability, image) whose schemas are
+# already cached (schema-scraper.ts:39). Without this it scales each capability
+# UP to scrape, fails (busybox:latest serves no MCP), and scales it back DOWN --
+# on every 60s tick, forever, because a failed scrape never caches.
+#
+# That churn is what made this test look like it had a stable "inversion".
+# Measured with a 2s-interval replica poll across the sweep window:
+#     t+  0s  short=1 long=1
+#     t+ 36s  short=0 long=0     <- both scaled down BEFORE the sweeper's tick
+#     t+ 96s  short=1 long=0
+#     t+103s  short=0 long=1
+#     t+110s  short=0 long=0
+# The deployments oscillate; the assertions were sampling a random phase. Nine
+# static hypotheses (swapped specs, crossed deployment_names, sweeper logic,
+# the reconciler, the GC, ...) were disproven because none of them were true --
+# there was no fixed inversion to explain.
+#
+# This test is about the IDLE SWEEPER, so silence the scraper rather than let
+# it fight over the same Deployments.
+for cap in [${JSON.stringify(CAP_SHORT)}, ${JSON.stringify(CAP_LONG)}]:
+    db.execute(
+        """INSERT OR REPLACE INTO capability_tool_schemas
+           (capability_name, image, schemas_json, scraped_at)
+           VALUES (?, 'busybox:latest', '[]', ?)""",
+        (cap, ${seedEpoch})
+    )
+
 # Insert per-group instances.
 for (grp, cap, dep, grphash, reps, luat) in [
     (
