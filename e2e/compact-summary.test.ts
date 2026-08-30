@@ -57,7 +57,25 @@ const DB_PATH = '/app/store/messages-http.db';
 
 // Timeouts
 const INSTALL_TIMEOUT = 300_000;
-const TEST_TIMEOUT = 60_000;
+// 60s did not account for what these tests actually do. Several call
+// clearConversationHistoryInPod(), which performs a full
+// `kubectl rollout restart deployment/kubeclaw-channel-http` plus a rollout
+// wait plus a 2s settle -- the channel holds its DB in memory via sql.js and
+// only reloads from disk on start, so the restart is architecturally required,
+// not incidental.
+//
+// Measured in isolation on an idle cluster: AC5 took 46913 ms, i.e. 78% of the
+// old 60s budget, of which ~42s is the pod restart and only ~5s is the actual
+// SSE reply wait (FAST_REPLY_TIMEOUT_MS). Under the bounded phase's 4
+// concurrent helm installs the restart stretches and the test exceeded 60s --
+// which is why AC3/AC5 failed under load while passing solo.
+//
+// Better fix, deliberately not taken here: clear history over HTTP
+// (DELETE /history) so no restart is needed at all, which would cut ~42s. That
+// depends on DELETE /history clearing the same conversation_history rows
+// /summary reads, which is a semantic question worth verifying on its own
+// rather than bundling into a timeout change.
+const TEST_TIMEOUT = 180_000;
 const SSE_REPLY_TIMEOUT_MS = 20_000;
 const FAST_REPLY_TIMEOUT_MS = 5_000; // no-LLM paths must reply quickly
 const LLM_REPLY_TIMEOUT_MS = 90_000; // LLM summarisation can be slow
