@@ -29,6 +29,20 @@
  * e2e coverage in e2e/dynamic-tool-selection-discovery.test.ts (owned by
  * another agent — not touched here). This file is scoped to the provenance
  * *store*, not tool discovery itself.
+ *
+ * Seeding rule (same fix as e2e/tool-selection-sweep.test.ts, see that
+ * file's module doc for the full repro): src/db.ts is sql.js, fully
+ * in-memory, saved via a whole-file `db.export()` + `writeFileSync` on
+ * every capability health-probe tick (src/capabilities/health.ts,
+ * PROBE_INTERVAL_MS=30s). Seeding into an already-running orchestrator pod
+ * gets clobbered by that pod's own next save — worse during a
+ * `rollout restart`, where the outgoing pod keeps ticking through the
+ * whole surge overlap. So we scale the orchestrator to 0, seed via a
+ * short-lived helper pod mounting the same `kubeclaw-store` PVC, then
+ * scale back to 1 — that scale-up *is* the fresh process boot we want to
+ * assert "before restart" state against. The actual pod restart later in
+ * this beforeAll is the one under test (provenance survives it), not a
+ * vehicle for seeding.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
@@ -41,6 +55,11 @@ import { isKubernetesAvailable, waitFor } from './setup.js';
 const NAMESPACE = 'kubeclaw-e2e-tsa-provenance';
 const DISCOVERED_TOOL = 'e2e_discovered_tool';
 const MANUAL_TOOL = 'e2e_manual_tool';
+const ORCHESTRATOR_DEPLOYMENT = 'deployment/kubeclaw-orchestrator';
+const SEED_HELPER_POD = 'e2e-seed-helper';
+// Same image the orchestrator Deployment runs (helm/kubeclaw/values.yaml
+// image.tag=latest) — already loaded into minikube by e2e/global-setup.ts.
+const ORCHESTRATOR_IMAGE = 'kubeclaw-orchestrator:latest';
 
 const shouldSkip = !isKubernetesAvailable();
 
@@ -65,25 +84,20 @@ function kubectl(
   };
 }
 
-/** Run a Node one-liner inside the orchestrator pod. Retries on transient
+/** Run a Node one-liner inside a pod/deployment. Defaults to the
+ * orchestrator Deployment (post-boot DB reads); seeding instead targets the
+ * standalone helper pod (see module doc comment for why: the orchestrator
+ * process must not be alive while we seed). Retries on transient
  * "pod not found"/connection errors (e.g. mid-rollout). */
-function sqliteInOrchestrator(script: string): string {
+function sqliteInOrchestrator(
+  script: string,
+  target: string = ORCHESTRATOR_DEPLOYMENT,
+): string {
   let lastErr = '';
   for (let attempt = 0; attempt < 5; attempt++) {
     const r = spawnSync(
       'kubectl',
-      [
-        '-n',
-        NAMESPACE,
-        'exec',
-        'deployment/kubeclaw-orchestrator',
-        '-c',
-        'orchestrator',
-        '--',
-        'node',
-        '-e',
-        script,
-      ],
+      ['-n', NAMESPACE, 'exec', target, '-c', 'orchestrator', '--', 'node', '-e', script],
       { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
     );
     if (r.status === 0) return (r.stdout ?? '').trim();
@@ -144,10 +158,127 @@ function seedFixtures(now: number): void {
       console.log('ok');
     }).catch(e => { console.error(e.message); process.exit(1); });
   `;
-  const result = sqliteInOrchestrator(script);
+  const result = sqliteInOrchestrator(script, SEED_HELPER_POD);
   if (!result.includes('ok')) {
     throw new Error(`seedFixtures failed: ${result}`);
   }
+}
+
+// ─── Orchestrator stop/seed/start (avoids the sql.js single-writer race) ────
+
+function scaleOrchestrator(replicas: number): void {
+  const r = kubectl([
+    'scale',
+    ORCHESTRATOR_DEPLOYMENT,
+    '-n',
+    NAMESPACE,
+    `--replicas=${replicas}`,
+  ]);
+  if (!r.ok) throw new Error(`scale to ${replicas} failed: ${r.stderr}`);
+}
+
+async function waitForOrchestratorPodCount(
+  count: number,
+  timeoutMs = 60_000,
+): Promise<void> {
+  await waitFor(
+    () => {
+      const r = kubectl([
+        '-n',
+        NAMESPACE,
+        'get',
+        'pods',
+        '-l',
+        'app=kubeclaw-orchestrator',
+        '--no-headers',
+      ]);
+      const lines = r.stdout.trim() ? r.stdout.trim().split('\n') : [];
+      return lines.length === count;
+    },
+    timeoutMs,
+    2_000,
+  );
+}
+
+/** Bring up a standalone pod mounting the same `kubeclaw-store` PVC the
+ * orchestrator uses, so fixture seeding has exclusive access to the file. */
+function applySeedHelperPod(): void {
+  const manifest = `apiVersion: v1
+kind: Pod
+metadata:
+  name: ${SEED_HELPER_POD}
+  namespace: ${NAMESPACE}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: orchestrator
+      image: ${ORCHESTRATOR_IMAGE}
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "600"]
+      volumeMounts:
+        - name: store
+          mountPath: /app/store
+  volumes:
+    - name: store
+      persistentVolumeClaim:
+        claimName: kubeclaw-store
+`;
+  const r = spawnSync('kubectl', ['apply', '-f', '-'], {
+    input: manifest,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 30_000,
+  });
+  if (r.status !== 0)
+    throw new Error(`apply seed helper pod failed: ${r.stderr}`);
+}
+
+async function waitForSeedHelperPodReady(timeoutMs = 60_000): Promise<void> {
+  const r = kubectl(
+    [
+      '-n',
+      NAMESPACE,
+      'wait',
+      '--for=condition=Ready',
+      `pod/${SEED_HELPER_POD}`,
+      `--timeout=${Math.floor(timeoutMs / 1000)}s`,
+    ],
+    { timeout: timeoutMs + 10_000 },
+  );
+  if (!r.ok) throw new Error(`seed helper pod never Ready: ${r.stderr}`);
+}
+
+function deleteSeedHelperPod(): void {
+  kubectl(
+    [
+      '-n',
+      NAMESPACE,
+      'delete',
+      'pod',
+      SEED_HELPER_POD,
+      '--ignore-not-found',
+      '--grace-period=0',
+      '--force',
+    ],
+    { timeout: 30_000 },
+  );
+}
+
+async function waitForOrchestratorRolloutReady(
+  timeoutMs = 150_000,
+): Promise<void> {
+  const status = kubectl(
+    [
+      'rollout',
+      'status',
+      ORCHESTRATOR_DEPLOYMENT,
+      '-n',
+      NAMESPACE,
+      `--timeout=${Math.floor(timeoutMs / 1000)}s`,
+    ],
+    { timeout: timeoutMs + 10_000 },
+  );
+  if (!status.ok) throw new Error(`rollout status failed: ${status.stderr}`);
 }
 
 interface AutoToolRow {
@@ -260,8 +391,29 @@ describe('tool-selection provenance store (e2e)', () => {
       quiet: true,
     });
 
+    // Stop the orchestrator entirely before touching its SQLite file — a
+    // live process would clobber our seed within ~30s via its own
+    // capability-health-probe save loop (see module doc comment).
+    scaleOrchestrator(0);
+    await waitForOrchestratorPodCount(0);
+
+    // Seed via a standalone helper pod, not the (now-stopped) orchestrator —
+    // there is no live sql.js process to race against.
+    applySeedHelperPod();
+    await waitForSeedHelperPodReady();
     const now = Date.now();
-    seedFixtures(now);
+    try {
+      seedFixtures(now);
+    } finally {
+      deleteSeedHelperPod();
+    }
+
+    // Scale back up. This IS the fresh process boot whose "before restart"
+    // state we assert below — the real rollout restart later is the one
+    // actually under test.
+    scaleOrchestrator(1);
+    await waitForOrchestratorRolloutReady();
+    await waitFor(() => toolOverrideExists(DISCOVERED_TOOL), 30_000, 2000);
 
     // ── Recorded vs. not-recorded: distinguish a 'discovered' auto-tool from
     //    a manually-registered one purely by auto_tool_meta presence.
