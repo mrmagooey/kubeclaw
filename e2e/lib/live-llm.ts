@@ -53,8 +53,19 @@ export async function probeLiveLlm(
     // Skipping deterministically beats running against the wrong server.
     try {
       const root = LIVE_BASE_URL.replace(/\/v1\/?$/, '');
+      // 10s, NOT 2s. This probe guards the /models probe below, which gets
+      // 5s -- so a mock that is merely slow under load could time out here,
+      // fall through as "not our mock", then answer /models perfectly well and
+      // be mistaken for a real provider. The provider-dependent tests then run
+      // against canned replies and fail on content.
+      //
+      // Measured 2026-08-29: at 4 bounded workers group-queue-concurrency ran
+      // and 2 of its tests failed this way; at 2 workers the same probe
+      // answered in time, the mock was detected, and those tests correctly
+      // SKIPPED. Two of that run's nine failures were therefore spurious.
+      // A guard must never have a tighter budget than the thing it guards.
       const idRes = await fetch(`${root}/control/identity`, {
-        signal: AbortSignal.timeout(2_000),
+        signal: AbortSignal.timeout(10_000),
       });
       if (idRes.ok) {
         const body = (await idRes.json()) as { mockLlmServer?: boolean };
