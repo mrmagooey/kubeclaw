@@ -235,6 +235,15 @@ function helmInstall(): void {
 }
 
 /** Wait until the channel pod becomes Ready. */
+/**
+ * The selector here was `kubeclaw.io/pod-type=channel`, a label that exists
+ * nowhere in this repo -- not in the chart, not in any other test. The chart
+ * labels channel pods `app: kubeclaw-channel-http` and `kubeclaw.io/role:
+ * channel`. A selector matching no pods makes the jsonpath return an empty
+ * string, which never equals 'True', so this burned the full 300s timeout and
+ * then threw -- skipping all 6 tests in the main describe and reporting the
+ * file as a suite-level failure. That is most of this file's 732s runtime.
+ */
 async function waitForChannelReady(timeoutMs = 300_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -244,7 +253,7 @@ async function waitForChannelReady(timeoutMs = 300_000): Promise<void> {
         '--context', KUBE_CONTEXT,
         '-n', NAMESPACE,
         'get', 'pods',
-        '-l', 'kubeclaw.io/pod-type=channel',
+        '-l', 'kubeclaw.io/role=channel',
         '-o', 'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
       ],
       { encoding: 'utf8', stdio: 'pipe', timeout: 10_000 },
@@ -451,7 +460,7 @@ describe(
             '--context', KUBE_CONTEXT,
             '-n', NAMESPACE_UNLIMITED,
             'get', 'pods',
-            '-l', 'kubeclaw.io/pod-type=channel',
+            '-l', 'kubeclaw.io/role=channel',
             '-o', 'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}',
           ],
           { encoding: 'utf8', stdio: 'pipe', timeout: 10_000 },

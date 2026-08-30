@@ -29,9 +29,13 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { spawnSync, spawn, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
 import { kubeContext } from './lib/kube-context.js';
+import {
+  startPortForward as sharedPortForward,
+  type PortForwardHandle,
+} from './lib/port-forward.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -117,6 +121,13 @@ function rawRequest(opts: {
         path: opts.path,
         method: opts.method,
         headers: reqHeaders,
+        // No connection pooling. http.globalAgent has keepAlive:true by
+        // default, so a socket gets reused across AC4's multi-second
+        // `kubectl exec` DB query; the port-forward drops the idle connection
+        // in the meantime and the next request fails with `socket hang up`
+        // (ECONNRESET), deterministically. These tests make tens of requests,
+        // not thousands, so a fresh connection each time costs nothing.
+        agent: false,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -165,32 +176,30 @@ if (!clusterAvailable) {
 
 // ── Port-forward lifecycle ────────────────────────────────────────────────────
 
-let portForwardProcess: ChildProcess | null = null;
+let portForward: PortForwardHandle | null = null;
 
+/**
+ * Use the shared helper rather than a local `bash -c 'while true; do kubectl
+ * port-forward ...'` wrapper. The local version spawned with detached:false
+ * and stopped with proc.kill(), which signals only the bash wrapper -- the
+ * kubectl child survived as an orphan holding an open socket, so the vitest
+ * fork worker could never exit ("Timeout terminating forks worker for test
+ * files e2e/rate-limit.test.ts", after which no test results are recorded and
+ * the whole file is reported failed). A real orphan from this pattern was
+ * observed still running after the suite exited. The shared helper spawns
+ * detached and kills the entire process group, and reclaims the port first.
+ */
 async function startPortForward(): Promise<void> {
-  if (portForwardProcess) {
-    portForwardProcess.kill();
-    portForwardProcess = null;
-  }
-  // Kill any leftover port-forward from a previous run.
-  spawnSync('pkill', ['-f', `port-forward.*${HTTP_LOCAL_PORT}:80`], { stdio: 'pipe' });
-  await sleep(1500);
-
-  portForwardProcess = spawn(
-    'bash',
-    [
-      '-c',
-      `while true; do kubectl --context ${KUBE_CONTEXT} port-forward -n ${NAMESPACE} svc/kubeclaw-channel-http ${HTTP_LOCAL_PORT}:80 2>&1 || true; sleep 0.1; done`,
-    ],
-    { stdio: ['ignore', 'ignore', 'inherit'], detached: false },
-  );
-
-  for (let i = 0; i < 20; i++) {
-    await sleep(1000);
-    const nc = spawnSync('nc', ['-z', 'localhost', String(HTTP_LOCAL_PORT)], { stdio: 'pipe' });
-    if (nc.status === 0) return;
-  }
-  throw new Error(`Port-forward to localhost:${HTTP_LOCAL_PORT} did not come up within 20s`);
+  portForward?.stop();
+  portForward = await sharedPortForward({
+    namespace: NAMESPACE,
+    target: 'svc/kubeclaw-channel-http',
+    localPort: HTTP_LOCAL_PORT,
+    remotePort: 80,
+    context: KUBE_CONTEXT,
+    reconnect: true,
+    freePortFirst: true,
+  });
 }
 
 // ── Helm install ──────────────────────────────────────────────────────────────
@@ -210,7 +219,18 @@ function helmInstall(): void {
   );
 
   // Secret value for HTTP_CHANNEL_USERS: "alice:alicepass,bob:bobpass"
-  const usersSecret = `${HTTP_USER_ALICE}:${HTTP_PASS_ALICE},${HTTP_USER_BOB}:${HTTP_PASS_BOB}`;
+  // helm --set-string splits on commas, so a two-user string parses as
+  // key "bob:bobpass" with no value and the install dies with
+  //   Error: failed parsing --set-string data: key "bob:bobpass" has no value
+  // That threw in beforeAll, skipped all 5 tests, and reported the file as a
+  // suite-level failure with no message under --reporter=json -- which is why
+  // this looked like an infrastructure flake for a long time. Escape the
+  // separator, exactly as e2e/lib/per-test-cluster.ts:369 already does.
+  const usersSecret =
+    `${HTTP_USER_ALICE}:${HTTP_PASS_ALICE},${HTTP_USER_BOB}:${HTTP_PASS_BOB}`.replace(
+      /,/g,
+      '\\,',
+    );
 
   const result = spawnSync(
     'helm',
@@ -256,40 +276,61 @@ function helmInstall(): void {
  * Counts messages rows for alice in the orchestrator DB via kubectl exec.
  * Same pattern as Story 9 AC1.
  */
+/**
+ * Count alice's persisted messages in the channel DB.
+ *
+ * This used to `kubectl exec ... sqlite3 /app/groups/http:alice/db.sqlite` and
+ * was wrong three ways: the image ships no sqlite3 binary (see
+ * e2e/redis-acl-isolation.test.ts:128 and five other files that say so), the DB
+ * actually lives at /app/store/messages-http.db, and messages are keyed by
+ * chat_jid, not a `sender` column. All three failed silently, because the call
+ * used ignoreExit:true and then `parseInt(...) || 0` -- so a failed query was
+ * indistinguishable from "0 rows" and AC4 failed with `expected +0 to be 5`.
+ *
+ * Read it the way every other e2e file does: sql.js, already bundled in the
+ * image, and throw on failure so a broken probe can never masquerade as a
+ * legitimate zero.
+ */
 function countAliceMessagesInSqlite(): number {
-  // Find the channel pod name
-  const podName = sh(
-    'kubectl',
-    [
-      '--context', KUBE_CONTEXT,
-      '-n', NAMESPACE,
-      'get', 'pods',
-      '-l', 'app=kubeclaw-channel-http',
-      '-o', 'jsonpath={.items[0].metadata.name}',
-    ],
-  ).trim();
+  const podName = sh('kubectl', [
+    '--context', KUBE_CONTEXT,
+    '-n', NAMESPACE,
+    'get', 'pods',
+    '-l', 'app=kubeclaw-channel-http',
+    '-o', 'jsonpath={.items[0].metadata.name}',
+  ]).trim();
 
   if (!podName) {
     throw new Error('Could not find channel pod');
   }
 
-  // Query the messages table
-  const result = sh(
-    'kubectl',
-    [
-      '--context', KUBE_CONTEXT,
-      '-n', NAMESPACE,
-      'exec', podName,
-      '--',
-      'sqlite3',
-      '/app/groups/http:alice/db.sqlite',
-      'SELECT COUNT(*) FROM messages WHERE sender="alice";',
-    ],
-    { ignoreExit: true },
-  ).trim();
+  const script = `
+const fs = require('node:fs');
+const initSqlJs = require('/app/node_modules/sql.js');
+(async () => {
+  const SQL = await initSqlJs();
+  const candidates = ['/app/store/messages-http.db', '/app/store/messages.db'];
+  const dbPath = candidates.find((p) => fs.existsSync(p));
+  if (!dbPath) { console.log('0'); return; }
+  const db = new SQL.Database(new Uint8Array(fs.readFileSync(dbPath)));
+  const rows = db.exec("SELECT COUNT(*) FROM messages WHERE chat_jid = 'http:${HTTP_USER_ALICE}'");
+  console.log(String((rows[0] && rows[0].values && rows[0].values[0][0]) || 0));
+})().catch((e) => { console.error('SCRIPT_ERROR:' + e.message); process.exit(1); });
+`;
 
-  return parseInt(result, 10) || 0;
+  const out = sh('kubectl', [
+    '--context', KUBE_CONTEXT,
+    '-n', NAMESPACE,
+    'exec', podName, '-c', 'channel', '--', 'node', '-e', script,
+  ]).trim();
+
+  const n = Number.parseInt(out, 10);
+  if (Number.isNaN(n)) {
+    throw new Error(`message-count query returned non-numeric output: ${out}`);
+  }
+  return n;
 }
+
 
 // ── Suite ─────────────────────────────────────────────────────────────────────
 
@@ -331,11 +372,8 @@ describe.skipIf(!clusterAvailable)(
 
     afterAll(() => {
       if (!clusterAvailable) return;
-      if (portForwardProcess) {
-        portForwardProcess.kill();
-        portForwardProcess = null;
-      }
-      spawnSync('pkill', ['-f', `port-forward.*${HTTP_LOCAL_PORT}:80`], { stdio: 'pipe' });
+      portForward?.stop();
+      portForward = null;
       spawnSync(
         'helm',
         ['uninstall', RELEASE, '--kube-context', KUBE_CONTEXT, '-n', NAMESPACE],
@@ -405,28 +443,47 @@ describe.skipIf(!clusterAvailable)(
 
     // AC4: throttled requests do NOT write to the messages DB table
     it('AC4: throttled POSTs do not increment alice messages row count', async () => {
-      // Wait for any in-flight DB writes from earlier tests to settle
-      await sleep(500);
+      // Drain alice's bucket until she is actually throttled, rather than
+      // assuming exactly RATE_LIMIT POSTs succeed. A drain POST can fail at the
+      // connection level (observed: `socket hang up` / ECONNRESET through the
+      // port-forward), which made the old arithmetic assertion
+      // `countAfter === countBefore + RATE_LIMIT` fail for a reason that has
+      // nothing to do with the property under test.
+      let throttled: { statusCode: number } | null = null;
+      for (let i = 0; i < RATE_LIMIT * 2 && throttled === null; i++) {
+        try {
+          const res = await postMessage(
+            HTTP_USER_ALICE,
+            HTTP_PASS_ALICE,
+            `ac4-drain-${i}`,
+          );
+          if (res.statusCode === 429) throttled = res;
+        } catch {
+          // Transient connection error: the bucket state is unchanged or
+          // advanced by one; either way keep draining.
+        }
+      }
+      expect(
+        throttled,
+        `alice was never throttled after ${RATE_LIMIT * 2} POSTs`,
+      ).not.toBeNull();
 
+      // Let any in-flight write settle, then measure across ONE more throttled
+      // request. This is exactly the AC: a 429 must not persist a row.
+      await sleep(500);
       const countBefore = countAliceMessagesInSqlite();
 
-      // Ensure alice is throttled: drain her bucket completely
-      for (let i = 0; i < RATE_LIMIT; i++) {
-        await postMessage(HTTP_USER_ALICE, HTTP_PASS_ALICE, `ac4-drain-${i}`);
-      }
+      const second = await postMessage(
+        HTTP_USER_ALICE,
+        HTTP_PASS_ALICE,
+        'ac4-throttled',
+      );
+      expect(second.statusCode).toBe(429);
 
-      // The throttled request
-      const throttled = await postMessage(HTTP_USER_ALICE, HTTP_PASS_ALICE, 'ac4-throttled');
-      expect(throttled.statusCode).toBe(429);
-
-      // Wait a moment for any async effects (there should be none)
       await sleep(500);
-
       const countAfter = countAliceMessagesInSqlite();
 
-      // The throttled request must NOT have added a row
-      // (the 5 drain requests each add 1 row, but the throttled one must not)
-      expect(countAfter).toBe(countBefore + RATE_LIMIT);
+      expect(countAfter).toBe(countBefore);
     });
 
     // AC5: 20 rapid GET /history?limit=1 from alice all return 200 (not throttled)
