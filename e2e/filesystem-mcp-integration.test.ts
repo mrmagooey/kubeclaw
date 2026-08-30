@@ -19,6 +19,19 @@ import { isKubernetesAvailable } from './setup.js';
 
 const K8S_AVAILABLE = isKubernetesAvailable();
 const NAMESPACE = process.env.PGC_TEST_NAMESPACE || 'kubeclaw-test-pgc';
+// Tagged from the image e2e/global-setup.ts already builds INSIDE minikube's
+// docker daemon (see beforeAll). This file used to build a second copy of the
+// same container/Dockerfile on the HOST daemon and then `minikube image load`
+// it across -- duplicate work whose cost overran the 300s beforeAll hook
+// budget, collapsing the suite so all 3 tests reported as skipped.
+//
+// The tag must NOT be ':latest'. Kubernetes defaults imagePullPolicy to Always
+// for ':latest' and to IfNotPresent for any other tag, and the per-group
+// capability Deployment (src/per-group-capabilities/k8s-objects.ts) never sets
+// the policy explicitly. Pointing this at kubeclaw-agent:latest made the
+// kubelet try to pull from a registry and fail with
+// 'pull access denied for kubeclaw-agent' even though the image was present
+// locally.
 const AGENT_IMAGE = 'kubeclaw-agent:test';
 
 const fsSpec = {
@@ -137,25 +150,17 @@ EOF`,
     } catch (err) {
       console.warn('PVC setup failed:', err);
     }
+    // Re-tag (not rebuild) the image global-setup already placed in minikube.
+    // This is a metadata operation: no build, no cross-daemon transfer.
     try {
-      sh(`docker build --network=host -f container/Dockerfile -t ${AGENT_IMAGE} .`);
-    } catch {
-      console.warn('agent image build failed.');
-    }
-    // Load image into the active local cluster. Try minikube first, then kind.
-    try {
-      sh(`minikube image load ${AGENT_IMAGE} 2>&1 || true`);
-    } catch {
-      /* not minikube */
-    }
-    try {
-      const ctx = sh('kubectl config current-context').trim();
-      if (ctx.startsWith('kind-')) {
-        const clusterName = ctx.replace(/^kind-/, '');
-        sh(`kind load docker-image ${AGENT_IMAGE} --name ${clusterName} 2>&1 || true`);
-      }
-    } catch {
-      /* not kind */
+      sh(
+        `eval $(minikube docker-env) && docker tag kubeclaw-agent:latest ${AGENT_IMAGE}`,
+      );
+    } catch (err) {
+      throw new Error(
+        `could not tag ${AGENT_IMAGE} from kubeclaw-agent:latest in minikube -- ` +
+          `global-setup should have built it: ${String(err)}`,
+      );
     }
     await _initTestDatabase();
   }, 300_000);
