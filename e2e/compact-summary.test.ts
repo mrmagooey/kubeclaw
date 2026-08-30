@@ -231,26 +231,56 @@ async function waitForPortForward(timeoutMs = 30_000): Promise<void> {
 }
 
 async function startPortForward(): Promise<ChildProcess> {
-  execSync(`fuser -k ${LOCAL_PORT}/tcp 2>/dev/null || true`, { shell: true });
+  // NO port reclaim here, deliberately.
+  //
+  // This was `fuser -k <port>/tcp 2>/dev/null || true`. `fuser` is NOT
+  // INSTALLED on this host, so it has always been a silent no-op -- and the
+  // file passed anyway, which means nothing here actually needs a reclaim.
+  //
+  // Replacing it with `pkill -f "port-forward.*<port>:"` is WORSE: pkill -f
+  // matches full command lines, and the `bash -c` process running it contains
+  // that pattern in its own command line, so it kills its own shell. `|| true`
+  // cannot save it -- the shell dies by signal before evaluating. Measured:
+  //   Error: Command failed: pkill -f "port-forward.*14101:" 2>/dev/null || true
+  // If a reclaim is ever genuinely needed, use reclaimPort() from
+  // e2e/lib/port-forward.ts, which handles this correctly.
   await sleep(1000);
 
-  const channelPodName = kube(
-    `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
-  );
-
+  // Target the SERVICE, not `pod/.items[0]`. This file does a rollout restart
+  // in clearConversationHistoryInPod(), and during a rollout `.items[0]` can be
+  // the TERMINATING pod -- kubectl then exits immediately and nothing ever
+  // listens on the local port. The service follows endpoints across restarts.
+  //
+  // Diagnosed from a clean-cluster run that failed with
+  //   connect ECONNREFUSED ::1:14101 / 127.0.0.1:14101
+  // i.e. the port was free and unbound: kubectl had died, not been blocked.
   const pf = spawn(
     'kubectl',
     [
       '--context', CONTEXT,
       '--namespace', NS,
       'port-forward',
-      `pod/${channelPodName}`,
-      `${LOCAL_PORT}:${HTTP_PORT}`,
+      'svc/kubeclaw-channel-http',
+      `${LOCAL_PORT}:80`,
     ],
-    { stdio: 'ignore', detached: false },
+    // stdio was 'ignore', which DISCARDED kubectl's error and left the probe
+    // polling a port that could never open. Surface stderr.
+    { stdio: ['ignore', 'ignore', 'inherit'], detached: false },
   );
 
-  await waitForPortForward(30_000);
+  // 90s, not 30s. This is the budget that actually expired in the bounded
+  // phase ("Port-forward to localhost:14101 not ready after 30000ms"), and no
+  // test-level timeout can rescue a probe that gives up on its own.
+  //
+  // This file is deliberately NOT migrated to e2e/lib/port-forward.ts, unlike
+  // search-slash-command and inbound-message-persistence. Two attempts to do so
+  // REGRESSED it: it passes solo with the probe below and fails solo at the
+  // helper's 90s TCP probe. Two explanations were tried and both disproven --
+  // an IPv4-only probe (the helper now tries ::1 too, and it still failed) and
+  // unfiltered `.items[0]` pod selection (inbound-message-persistence uses the
+  // same and passes). Why the helper cannot open this particular forward is
+  // UNDETERMINED; do not re-attempt the migration without first explaining it.
+  await waitForPortForward(90_000);
   return pf;
 }
 

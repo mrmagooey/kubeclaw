@@ -110,7 +110,11 @@ describe('scrapeMissingSchemas', () => {
     client.markReady('kubeclaw', 'mcp-echo-h9');
 
     const callToolsList = vi.fn().mockResolvedValue([
-      { name: 'echo', description: 'echoes', inputSchema: { type: 'object' } },
+      {
+        name: 'echo',
+        description: 'echoes',
+        inputSchema: { type: 'object' },
+      },
     ]);
 
     await scrapeMissingSchemas({
