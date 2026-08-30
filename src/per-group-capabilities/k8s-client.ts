@@ -100,11 +100,15 @@ export class RealPerGroupK8sClient implements PerGroupK8sClient {
             body: d,
           });
         } else {
-          await this.apps.createNamespacedDeployment({ namespace: ns, body: d });
+          await this.apps.createNamespacedDeployment({
+            namespace: ns,
+            body: d,
+          });
         }
         return;
       } catch (err) {
-        const code = (err as { code?: number; statusCode?: number })?.code ??
+        const code =
+          (err as { code?: number; statusCode?: number })?.code ??
           (err as { statusCode?: number })?.statusCode;
         // 409 on create means it appeared between our read and our create;
         // 409 on replace means resourceVersion went stale. Both are retryable

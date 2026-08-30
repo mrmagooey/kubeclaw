@@ -173,7 +173,8 @@ describe('RealPerGroupK8sClient.applyDeployment 409 retry', () => {
         .mockResolvedValue({ metadata: { resourceVersion: '1' } }),
       replaceNamespacedDeployment: vi.fn().mockImplementation(async () => {
         replaceCalls++;
-        if (replaceCalls === 1) throw Object.assign(new Error('conflict'), { code: 409 });
+        if (replaceCalls === 1)
+          throw Object.assign(new Error('conflict'), { code: 409 });
         return {};
       }),
       createNamespacedDeployment: vi.fn(),
@@ -189,7 +190,9 @@ describe('RealPerGroupK8sClient.applyDeployment 409 retry', () => {
         .mockResolvedValue({ metadata: { resourceVersion: '1' } }),
       replaceNamespacedDeployment: vi
         .fn()
-        .mockRejectedValue(Object.assign(new Error('forbidden'), { code: 403 })),
+        .mockRejectedValue(
+          Object.assign(new Error('forbidden'), { code: 403 }),
+        ),
       createNamespacedDeployment: vi.fn(),
     };
     await expect(clientWithApps(apps).applyDeployment(dep)).rejects.toThrow(

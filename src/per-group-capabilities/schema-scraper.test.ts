@@ -111,7 +111,11 @@ describe('scrapeMissingSchemas', () => {
     const callToolsList = vi.fn().mockImplementation(async () => {
       replicasDuringScrape = getInstance('Family', 'echo')?.currentReplicas;
       return [
-        { name: 'echo', description: 'echoes', inputSchema: { type: 'object' } },
+        {
+          name: 'echo',
+          description: 'echoes',
+          inputSchema: { type: 'object' },
+        },
       ];
     });
 
