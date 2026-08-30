@@ -1,4 +1,33 @@
 import { beforeAll, afterAll, beforeEach, afterEach, test } from 'vitest';
+import { Agent, setGlobalDispatcher } from 'undici';
+
+// ── HTTP connection policy: do NOT pool ──────────────────────────────────────
+//
+// Every e2e request to a cluster workload goes through `kubectl port-forward`,
+// which closes idle connections. A pooled keep-alive socket therefore goes
+// stale across any gap -- a slow test, a `kubectl exec`, a rollout wait -- and
+// the NEXT request fails on the dead socket:
+//
+//   rate-limit AC4       ECONNRESET after a ~3s kubectl exec
+//   attachment-list AC2  SocketError: other side closed (UND_ERR_SOCKET),
+//                        remotePort 14108 -- that file's own forwarded port
+//
+// It also makes the FAILING ASSERTION DRIFT between runs, because the failure
+// lands on whichever request happens to follow a long one: attachment-list
+// failed AC4 in one run and AC2 in the next; image-attachment failed AC3 in
+// one serial run and AC4 in another. That drift is what made these look like
+// flakiness rather than one deterministic bug.
+//
+// Node's fetch is undici-backed, so one global dispatcher covers every fetch
+// call site in the suite. Raw http.request() call sites need `agent: false`
+// separately (rate-limit.test.ts already has it).
+//
+// This does NOT address orphaned kubectl children or host-port collisions --
+// those are process-lifecycle and allocation bugs, fixed separately by
+// migrating the remaining files onto e2e/lib/port-forward.ts.
+setGlobalDispatcher(
+  new Agent({ pipelining: 0, keepAliveTimeout: 1, keepAliveMaxTimeout: 1 }),
+);
 import { execSync, spawnSync } from 'child_process';
 import {
   startMockLLMServer,
