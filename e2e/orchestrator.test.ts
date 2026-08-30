@@ -11,9 +11,17 @@
  *
  * The orchestrator boots without any channel configured (channels run in
  * dedicated pods and are optional at orchestrator startup), so no channel
- * credentials are required — the IRC integration sub-suite below drives the
- * orchestrator directly over Redis rather than through an in-cluster channel
- * pod.
+ * credentials are required — these tests drive the orchestrator directly over
+ * Redis rather than through an in-cluster channel pod.
+ *
+ * An 'IRC Channel Integration with Orchestrator' sub-suite lived here until
+ * 2026-08-30. It imported src/channels/irc.ts, which bcfce77 (2026-06-20)
+ * deleted in the runtime-adapter cutover — IRC is now an SDK adapter under
+ * helm/kubeclaw/files/channel-src/irc, not a compiled-in channel class. That
+ * commit removed the compiled-in module and its unit test but missed this
+ * file, so those 2 tests failed with 'Cannot find module' in every run for
+ * two months. Unit coverage lives in src/channel-src/irc-adapter.test.ts;
+ * there is currently NO e2e coverage of the IRC adapter path.
  *
  * Prerequisites:
  * - Kubernetes cluster accessible (minikube or real)
@@ -176,7 +184,7 @@ async function getOrchestratorStartupLogs(namespace: string): Promise<string> {
   try {
     // Pipe through head to capture only the first 200 lines (startup messages).
     // This avoids buffer overflow from long-running pods that emit high-volume
-    // periodic logs (e.g. IRC PONG frames) after startup.
+    // periodic logs after startup.
     return execSync(
       `kubectl logs -n ${namespace} -l app=${ORCHESTRATOR_APP} 2>/dev/null | head -200`,
       { encoding: 'utf8', shell: true, maxBuffer: 5 * 1024 * 1024 },
@@ -190,7 +198,7 @@ describe.skipIf(!clusterAvailable)('Real Orchestrator E2E', () => {
   beforeAll(async () => {
     // Deploy a fresh, isolated orchestrator + Redis via Helm — no shared
     // 'kubeclaw' namespace, no dependency on channel credentials (this test's
-    // own IRC sub-suite talks to Redis directly, not through a channel pod).
+    // these tests talk to Redis directly, not through a channel pod).
     const skipInstall = process.env.KUBECLAW_SKIP_HELM_INSTALL === 'true';
     if (!skipInstall) {
       spawnSync(
@@ -352,7 +360,7 @@ describe.skipIf(!clusterAvailable)('Real Orchestrator E2E', () => {
 
   it('should connect to Redis and log startup', async () => {
     // Get the first 200 lines of the pod log (startup messages before high-volume
-    // periodic traffic like IRC PONG frames pushes them out of tail windows).
+    // periodic traffic pushes them out of tail windows).
     const logs = await getOrchestratorStartupLogs(NAMESPACE);
 
     if (!logs) {
@@ -366,7 +374,7 @@ describe.skipIf(!clusterAvailable)('Real Orchestrator E2E', () => {
     if (!startupPattern.test(logs)) {
       // Kubernetes container log rotation may have overwritten the startup
       // messages (e.g. a long-running pod that produces high-volume periodic
-      // logs like IRC keepalive PONGs). The orchestrator being Running/Ready
+      // logs). The orchestrator being Running/Ready
       // is already verified by beforeAll — skip the pattern check here.
       console.log(
         '⚠️  Startup log messages not found in current logs (likely rotated) — skipping pattern check',
@@ -610,302 +618,4 @@ describe.skipIf(!clusterAvailable)('Real Orchestrator E2E', () => {
     }, 180000);
   });
 
-  describe('IRC Channel Integration with Orchestrator', () => {
-    const IRC_PORT = 16670; // Dedicated port for this test suite
-    const IRC_SERVER = 'localhost';
-    const IRC_NICK = 'KubeClawOrchestrator';
-    const IRC_CHANNEL = '#orchestrator-test';
-
-    let ircServer: ReturnType<
-      typeof import('./lib/irc-server.js').getIRCServer
-    >;
-    let ircChannel: import('../src/channels/irc.js').IRCChannel | null = null;
-    let receivedMessages: { chatJid: string; message: any }[] = [];
-
-    function createIRCOpts(): import('../src/channels/irc.js').IRCChannelOpts {
-      return {
-        onMessage: (chatJid: string, message: any) => {
-          receivedMessages.push({ chatJid, message });
-        },
-        onChatMetadata: () => {
-          // Metadata handler
-        },
-        registeredGroups: () => ({
-          [`irc:${IRC_CHANNEL.toLowerCase()}@${IRC_SERVER}:${IRC_PORT}`]: {
-            name: 'Orchestrator Test IRC Channel',
-            folder: 'orchestrator-irc',
-            trigger: '@Andy',
-            added_at: new Date().toISOString(),
-          },
-        }),
-      };
-    }
-
-    beforeAll(async () => {
-      console.log('\n🚀 [IRC Orchestrator] Starting Mock IRC Server...');
-      const { startIRCServer, getIRCServer } =
-        await import('./lib/irc-server.js');
-      ircServer = await startIRCServer(IRC_PORT);
-      console.log(
-        `✅ [IRC Orchestrator] Mock IRC Server running on ${IRC_SERVER}:${IRC_PORT}\n`,
-      );
-    }, 30000);
-
-    afterAll(async () => {
-      if (ircChannel) {
-        await ircChannel.disconnect();
-        ircChannel = null;
-      }
-      console.log('\n🧹 [IRC Orchestrator] Stopping Mock IRC Server...');
-      const { stopIRCServer } = await import('./lib/irc-server.js');
-      await stopIRCServer();
-      console.log('✅ [IRC Orchestrator] Mock IRC Server stopped\n');
-    }, 30000);
-
-    it('should flow IRC message through orchestrator to Kubernetes job', async (ctx) => {
-      if (!orchestratorAvailable) {
-        ctx.skip();
-      }
-
-      console.log(
-        '\n🚀 [IRC Orchestrator] Starting IRC channel integration test...',
-      );
-
-      // Step 1: Create and connect IRC channel
-      console.log(
-        '\n📡 [IRC Orchestrator] Step 1: Creating and connecting IRC channel...',
-      );
-      const { IRCChannel } = await import('../src/channels/irc.js');
-      const config = {
-        server: IRC_SERVER,
-        port: IRC_PORT,
-        nick: IRC_NICK,
-        channels: [IRC_CHANNEL],
-      };
-
-      ircChannel = new IRCChannel(config, createIRCOpts());
-      await ircChannel.connect();
-
-      // Wait for registration and channel join
-      await new Promise((r) => setTimeout(r, 1000));
-
-      expect(ircChannel.isConnected()).toBe(true);
-      expect(ircServer?.getConnectedClients()).toContain(IRC_NICK);
-      console.log('✅ [IRC Orchestrator] IRC channel connected');
-
-      // Step 2: Verify channel joined
-      console.log('\n📡 [IRC Orchestrator] Step 2: Verifying channel join...');
-      const channels = ircServer?.getChannels() || [];
-      expect(channels.map((c: string) => c.toLowerCase())).toContain(
-        IRC_CHANNEL.toLowerCase(),
-      );
-      console.log('✅ [IRC Orchestrator] Joined channel:', IRC_CHANNEL);
-
-      // Step 3: Simulate IRC message with @mention
-      console.log(
-        '\n💬 [IRC Orchestrator] Step 3: Simulating IRC message with @mention...',
-      );
-      receivedMessages = [];
-      const testMessage = `@${IRC_NICK} Hello orchestrator, please help me!`;
-      const senderNick = 'TestUser';
-
-      ircServer?.simulateMessage(senderNick, IRC_CHANNEL, testMessage);
-
-      // Wait for message processing
-      await new Promise((r) => setTimeout(r, 500));
-
-      // Step 4: Verify message callback was triggered
-      console.log(
-        '\n✅ [IRC Orchestrator] Step 4: Verifying message callback...',
-      );
-      expect(receivedMessages.length).toBeGreaterThan(0);
-      const receivedMessage = receivedMessages[0];
-      expect(receivedMessage.message.sender).toBe(senderNick);
-      expect(receivedMessage.message.content).toContain('@Andy'); // Should be translated from @nick
-      expect(receivedMessage.message.content).toContain(testMessage);
-      console.log('✅ [IRC Orchestrator] Message callback triggered correctly');
-      console.log('   Sender:', receivedMessage.message.sender);
-      console.log('   Content:', receivedMessage.message.content);
-
-      // Step 5: Publish spawn-tool-job to Redis stream (orchestrator API)
-      console.log(
-        '\n📤 [IRC Orchestrator] Step 5: Publishing spawn-tool-job to Redis stream...',
-      );
-      // Trim stream first so '$' resolves to empty -- avoids the race where
-      // an existing entry causes the watcher to skip our new message.
-      await redis.del('kubeclaw:spawn-agent-job');
-      await new Promise((r) => setTimeout(r, 6000));
-
-      const chatJid = `irc:${IRC_CHANNEL.toLowerCase()}@${IRC_SERVER}:${IRC_PORT}`;
-      const agentJobId = `e2e-irc-${Date.now()}`;
-      const ircGroupFolder = `irc-${IRC_CHANNEL.replace('#', '').toLowerCase()}`;
-
-      await redis.xadd(
-        'kubeclaw:spawn-agent-job', '*',
-        'agentJobId', agentJobId,
-        'groupFolder', ircGroupFolder,
-        'chatJid', chatJid,
-        'prompt', receivedMessage.message.content,
-        'channel', '',
-      );
-      console.log('✅ [IRC Orchestrator] Spawn-tool-job published to stream');
-      console.log('   Stream: kubeclaw:spawn-agent-job');
-      console.log('   Tool Job ID:', agentJobId);
-
-      // Step 6: Wait for orchestrator to process
-      console.log(
-        '\n⏳ [IRC Orchestrator] Step 6: Waiting for orchestrator to process...',
-      );
-      await new Promise((r) => setTimeout(r, 15000));
-
-      const logs = await getOrchestratorPodLogs(NAMESPACE, 100);
-      console.log('📝 [IRC Orchestrator] Orchestrator logs:');
-      console.log(logs.slice(-1000));
-
-      // Verify orchestrator picked up the job spawn request
-      expect(logs).toMatch(/Creating Kubernetes job|Tool job spawn|spawn-agent-job|agentJobId/i);
-      console.log(
-        '✅ [IRC Orchestrator] Orchestrator received and processed message',
-      );
-
-      // Step 7: Verify Kubernetes job creation
-      console.log(
-        '\n🔍 [IRC Orchestrator] Step 7: Verifying Kubernetes job creation...',
-      );
-      await new Promise((r) => setTimeout(r, 30000));
-
-      try {
-        const jobOutput = execSync(`kubectl get jobs -n ${NAMESPACE} -o json`, {
-          encoding: 'utf8',
-        });
-        const jobList: { items: KubernetesJob[] } = JSON.parse(jobOutput);
-
-        if (jobList.items.length > 0) {
-          const recentJobs = jobList.items
-            .sort(
-              (a, b) =>
-                new Date(b.metadata.creationTimestamp).getTime() -
-                new Date(a.metadata.creationTimestamp).getTime(),
-            )
-            .slice(0, 5);
-
-          console.log(
-            `✅ [IRC Orchestrator] Found ${jobList.items.length} total jobs`,
-          );
-          console.log(
-            '📦 [IRC Orchestrator] Recent jobs:',
-            recentJobs.map((j) => j.metadata.name),
-          );
-
-          expect(recentJobs.length).toBeGreaterThan(0);
-          console.log('✅ [IRC Orchestrator] Kubernetes job was created');
-        } else {
-          console.log(
-            '⚠️  [IRC Orchestrator] No jobs found - orchestrator may need group registration',
-          );
-        }
-      } catch (error) {
-        console.error('❌ [IRC Orchestrator] Error checking jobs:', error);
-        throw error;
-      }
-
-      console.log(
-        '\n✅ [IRC Orchestrator] IRC Channel Integration test completed successfully!',
-      );
-      console.log(
-        '   Flow: IRC Message → IRCChannel → Redis → Orchestrator → Kubernetes Job',
-      );
-    }, 180000);
-
-    it('should handle multiple IRC messages in sequence', async (ctx) => {
-      if (!orchestratorAvailable) {
-        ctx.skip();
-      }
-
-      if (!ircChannel || !ircChannel.isConnected()) {
-        console.log(
-          '⚠️  [IRC Orchestrator] IRC channel not connected, reconnecting...',
-        );
-        const { IRCChannel } = await import('../src/channels/irc.js');
-        const config = {
-          server: IRC_SERVER,
-          port: IRC_PORT,
-          nick: IRC_NICK,
-          channels: [IRC_CHANNEL],
-        };
-        ircChannel = new IRCChannel(config, createIRCOpts());
-        await ircChannel.connect();
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-
-      console.log(
-        '\n🚀 [IRC Orchestrator] Starting multiple message sequence test...',
-      );
-
-      const messages = [
-        { sender: 'User1', content: `@${IRC_NICK} First message` },
-        { sender: 'User2', content: `@${IRC_NICK} Second message` },
-        { sender: 'User3', content: `@${IRC_NICK} Third message` },
-      ];
-
-      for (let i = 0; i < messages.length; i++) {
-        const msg = messages[i];
-        receivedMessages = [];
-
-        console.log(
-          `\n💬 [IRC Orchestrator] Processing message ${i + 1}/${messages.length}...`,
-        );
-        ircServer?.simulateMessage(msg.sender, IRC_CHANNEL, msg.content);
-
-        await new Promise((r) => setTimeout(r, 500));
-
-        expect(receivedMessages.length).toBeGreaterThan(0);
-        expect(receivedMessages[0].message.sender).toBe(msg.sender);
-        expect(receivedMessages[0].message.content).toContain('@Andy');
-
-        // Publish to Redis
-        const chatJid = `irc:${IRC_CHANNEL.toLowerCase()}@${IRC_SERVER}:${IRC_PORT}`;
-        const orchestratorMessage = {
-          type: 'message',
-          payload: {
-            id: `e2e-irc-seq-${Date.now()}-${i}`,
-            chat_jid: chatJid,
-            sender: msg.sender,
-            sender_name: msg.sender,
-            content: receivedMessages[0].message.content,
-            timestamp: new Date().toISOString(),
-          },
-        };
-
-        await redis.lpush(
-          'kubeclaw:messages',
-          JSON.stringify(orchestratorMessage),
-        );
-        console.log(
-          `✅ [IRC Orchestrator] Message ${i + 1} published to Redis`,
-        );
-
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-
-      console.log(
-        '\n⏳ [IRC Orchestrator] Waiting for orchestrator to process all messages...',
-      );
-      await new Promise((r) => setTimeout(r, 20000));
-
-      const logs = await getOrchestratorPodLogs(NAMESPACE, 100);
-      console.log('📝 [IRC Orchestrator] Orchestrator logs:');
-      console.log(logs.slice(-1500));
-
-      // Count message occurrences in logs
-      const messageMatches = (logs.match(/message/gi) || []).length;
-      console.log(
-        `✅ [IRC Orchestrator] Found ${messageMatches} message references in logs`,
-      );
-
-      console.log(
-        '\n✅ [IRC Orchestrator] Multiple message sequence test completed!',
-      );
-    }, 120000);
-  });
 });
