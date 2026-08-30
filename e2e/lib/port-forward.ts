@@ -145,30 +145,49 @@ function killGroup(proc: ChildProcess): void {
   }
 }
 
-/** Poll a raw TCP connect to `port` until it succeeds or `timeoutMs` elapses. */
+function tryConnect(host: string, port: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = createConnection({ host, port }, () => {
+      socket.end();
+      resolve(true);
+    });
+    socket.on('error', () => resolve(false));
+    socket.setTimeout(2000, () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+/**
+ * Poll a raw TCP connect to `port` until it succeeds or `timeoutMs` elapses.
+ *
+ * Tries BOTH 127.0.0.1 and ::1 unless an explicit host is given. This host is
+ * dual-stack and `localhost` resolves to ::1: an IPv4-only probe can therefore
+ * poll a working forward forever and then fail with the misleading
+ * "Port-forward to 127.0.0.1:<port> not ready after 90000ms" -- which is
+ * exactly what e2e/search-slash-command.test.ts hit at 90s in a bounded run,
+ * and what made e2e/compact-summary.test.ts FAIL SOLO after being migrated
+ * onto this helper, when its own probe (an HTTP fetch against `localhost`,
+ * i.e. resolver-driven) had been passing.
+ *
+ * A readiness probe must not be narrower than the thing it is probing.
+ */
 export async function waitForPortOpen(
   port: number,
   timeoutMs = 30_000,
-  host = '127.0.0.1',
+  host?: string,
 ): Promise<void> {
+  const hosts = host ? [host] : ['127.0.0.1', '::1'];
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const ok = await new Promise<boolean>((resolve) => {
-      const socket = createConnection({ host, port }, () => {
-        socket.end();
-        resolve(true);
-      });
-      socket.on('error', () => resolve(false));
-      socket.setTimeout(2000, () => {
-        socket.destroy();
-        resolve(false);
-      });
-    });
-    if (ok) return;
+    for (const h of hosts) {
+      if (await tryConnect(h, port)) return;
+    }
     await sleep(500);
   }
   throw new Error(
-    `Port-forward to ${host}:${port} not ready after ${timeoutMs}ms`,
+    `Port-forward to ${hosts.join('/')}:${port} not ready after ${timeoutMs}ms`,
   );
 }
 

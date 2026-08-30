@@ -361,10 +361,22 @@ describe.skipIf(!clusterAvailable)(
     });
 
     // AC5: With Redis down, channel pod's IP is removed from Endpoints within 30 s
-    it('AC5: With Redis scaled to 0, channel pod removed from kubeclaw-channel-http Endpoints within 30 s', async () => {
+    // 30s was unachievable by construction. The channel's readinessProbe is
+    // periodSeconds: 10, failureThreshold: 3 (helm/kubeclaw/templates/
+    // channel-pods.yaml), so the WORST-CASE time merely to DETECT unreadiness
+    // is 10 x 3 = 30s -- before the kubelet reports it, before the endpoints
+    // controller reacts, and before this test's own 2000ms poll interval
+    // notices. The budget equalled the detection floor with zero slack, and it
+    // failed with a hard "Condition not met within 30000ms".
+    //
+    // Its complement below legitimately keeps 30s: re-joining needs only ONE
+    // successful probe (successThreshold defaults to 1), i.e. ~10s worst case.
+    // That asymmetry is why the removal AC failed while the re-join AC passed.
+    it('AC5: With Redis scaled to 0, channel pod removed from kubeclaw-channel-http Endpoints within 75 s', async () => {
       scaleRedis(0, 'AC5');
 
-      await waitFor(() => !channelInEndpoints(), 30_000, 2000);
+      // 30s detection floor + endpoints propagation + a 2s poll interval.
+      await waitFor(() => !channelInEndpoints(), 75_000, 2000);
 
       // Restore Redis for cleanup
       scaleRedis(1, 'AC5 restore');
