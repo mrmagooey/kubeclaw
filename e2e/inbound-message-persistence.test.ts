@@ -113,18 +113,29 @@ async function postMessage(
  * that will not appear in SQLite metadata.
  */
 function countDbRows(textFragment: string): number {
-  const podName = kube(
-    `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
-  );
-  if (!podName) return -1;
+  // Ready pod, not `.items[0]`: AC4 restarts the channel Deployment, so the
+  // first item can be the TERMINATING pod.
+  const podName = readyChannelPod();
 
-  // grep -c exits 1 when there are 0 matches — use '|| echo 0' to normalize
+  // grep -c exits 1 when there are 0 matches — '|| echo 0' normalises that.
+  // NOT allowFail, and NOT `isNaN(n) ? 0 : n`. Both were here, and together
+  // they made a FAILED EXEC indistinguishable from "0 rows": exec into the
+  // terminating pod returned nothing, parseInt gave NaN, NaN was mapped to 0,
+  // and AC4 reported
+  //   "Row must still be present after pod rollout restart (PVC durability):
+  //    expected 0 to be greater than 0"
+  // — a data-durability accusation produced by a broken measurement. Same
+  // class as the parseInt(...) || 0 bug fixed in rate-limit.test.ts earlier.
   const result = kube(
     `exec ${podName} -- sh -c "test -f ${DB_PATH} && grep -c '${textFragment}' ${DB_PATH} || echo 0"`,
-    { allowFail: true },
   );
   const n = parseInt(result.trim(), 10);
-  return isNaN(n) ? 0 : n;
+  if (Number.isNaN(n)) {
+    throw new Error(
+      `countDbRows: non-numeric output from ${podName}: ${JSON.stringify(result)}`,
+    );
+  }
+  return n;
 }
 
 /**
@@ -148,6 +159,30 @@ async function waitForDbRow(
  * Start a port-forward to the channel pod. Returns the spawned process.
  * Kills any existing process bound to the port first.
  */
+/**
+ * Name of a channel pod that is actually Ready. Never use `.items[0]`: after a
+ * rollout restart the first item can be the terminating pod, and every use of
+ * it (exec, port-forward) then fails in a way that is easy to misread.
+ *
+ * The jsonpath deliberately avoids a `?()` filter expression: kube() passes the
+ * command through a shell, and the parentheses in
+ * `.status.conditions[?(@.type=="Ready")].status` break it with
+ * `/bin/sh: Syntax error: "(" unexpected`. `containerStatuses[*].ready` gives
+ * the same information with no filter and no parentheses.
+ */
+function readyChannelPod(): string {
+  const out = kube(
+    `get pods -l app=kubeclaw-channel-http ` +
+      `-o jsonpath='{range .items[*]}{.metadata.name}{","}{.status.containerStatuses[*].ready}{"\\n"}{end}'`,
+  );
+  for (const line of out.split('\n')) {
+    const [name, readyFlags] = line.trim().split(',');
+    // Every container must report ready; a terminating pod reports false.
+    if (name && readyFlags && !readyFlags.includes('false')) return name;
+  }
+  throw new Error(`no Ready channel pod found; kubectl said:\n${out}`);
+}
+
 async function startPortForward(): Promise<PortForwardHandle> {
   // Was a bare spawn with detached:false, `fuser -k` reclaim and a 30s probe.
   // AC4 does a channel pod rollout restart and then re-establishes the forward,
@@ -164,9 +199,16 @@ async function startPortForward(): Promise<PortForwardHandle> {
 
   return sharedPortForward({
     namespace: NS,
-    target: `pod/${channelPodName}`,
+    // svc, not pod/.items[0] — the fourth and last file to need this.
+    // AC4 does a channel pod rollout restart; AC5 then fetches 44 ms later and
+    // hit the TERMINATING pod through a forward that still pointed at it:
+    //   UND_ERR_SOCKET "other side closed", remotePort 14094, bytesRead 0
+    // (connection opened, server closed without responding). The service
+    // follows endpoints across the restart. Same fix already proven on
+    // compact-summary (1a2766c) and search-/clear-slash-command (8ed1e1e).
+    target: 'svc/kubeclaw-channel-http',
     localPort: LOCAL_PORT,
-    remotePort: HTTP_PORT,
+    remotePort: 80,
     context: CONTEXT,
     freePortFirst: true,
   });
@@ -440,17 +482,23 @@ describe.skipIf(!clusterReachable)(
         const appeared = await waitForDbRow(uniqueText, 5_000);
         expect(appeared, 'Row must appear in DB').toBe(true);
 
-        const podName = kube(
-          `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
-        );
+        // READY pod, not `.items[0]`. AC4 above does a rollout restart, so the
+        // first item can be the TERMINATING pod -- `kubectl exec` into it
+        // fails, `allowFail: true` swallows the error, the empty result parses
+        // to NaN, and the assertion reports the useless
+        //   "is_from_me must be 0 ...: expected NaN to be +0".
+        // Unfiltered selection + a swallowed error + an unchecked parse, all
+        // stacked; the same combination cost several iterations elsewhere in
+        // this suite today.
+        const podName = readyChannelPod();
 
-        // Query the actual column values for this row
+        // Query the actual column values for this row. NOT allowFail: a failed
+        // exec must surface as a failed exec, not as NaN.
         const result = kube(
           `exec ${podName} -- python3 -c ` +
             `"import sqlite3; c=sqlite3.connect('${DB_PATH}'); ` +
             `r=c.execute(\\"SELECT is_from_me, is_bot_message FROM messages WHERE content='${uniqueText}' LIMIT 1\\"` +
             `).fetchone(); print(r[0], r[1]) if r else print('NOT FOUND')"`,
-          { allowFail: true },
         );
 
         expect(result.trim(), 'Row must exist in DB for AC5 query').not.toBe(
