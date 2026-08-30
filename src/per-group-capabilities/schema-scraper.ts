@@ -54,14 +54,34 @@ export async function scrapeMissingSchemas(args: ScrapeArgs): Promise<void> {
       'schema_scrape_started',
     );
 
+    // Only scale for instances that are currently at zero. A capability that
+    // is already running is IN USE: scraping it must not disturb its replica
+    // count.
+    //
+    // This block previously scaled unconditionally to 1 and then, in the
+    // finally, unconditionally back to 0. For an instance already at 1 the
+    // scale-up was a no-op, `scaleUpDone` still became true, and the finally
+    // scaled a live capability to ZERO -- on every 60s scraper tick, ignoring
+    // the instance's idle TTL entirely, and without writing the change to
+    // SQLite.
+    //
+    // That is the second actor behind a long-standing e2e failure
+    // (per-group-capability-scale-down "deployment with large TTL (86400 s) is
+    // NOT scaled down"): the cluster and DB disagreed, and the orchestrator
+    // logged only ONE idle scale-down while TWO deployments had changed. The
+    // sweeper was innocent; this was the other writer.
+    const wasRunning = instance.currentReplicas > 0;
+
     let scaleUpDone = false;
     try {
-      await args.client.patchDeploymentReplicas(
-        args.namespace,
-        instance.deploymentName,
-        1,
-      );
-      scaleUpDone = true;
+      if (!wasRunning) {
+        await args.client.patchDeploymentReplicas(
+          args.namespace,
+          instance.deploymentName,
+          1,
+        );
+        scaleUpDone = true;
+      }
       await args.client.waitForReady(
         args.namespace,
         instance.deploymentName,
@@ -94,6 +114,8 @@ export async function scrapeMissingSchemas(args: ScrapeArgs): Promise<void> {
         'schema_scrape_failed',
       );
     } finally {
+      // Only undo a scale-up WE performed. Never scale down an instance that
+      // was already running when we found it.
       if (scaleUpDone) {
         try {
           await args.client.patchDeploymentReplicas(
