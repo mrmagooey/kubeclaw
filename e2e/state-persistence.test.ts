@@ -239,9 +239,22 @@ describe.skipIf(!clusterReachable)('State Persistence Integration', () => {
 
     await startPortForward();
 
+    // maxRetriesPerRequest was 3. This file deliberately deletes the Redis pod
+    // and waits up to 120s for its replacement, so a command issued during that
+    // window exhausts 3 reconnect attempts long before Redis is back and the
+    // client stops servicing it -- "AOF persistence: state survives Redis pod
+    // restart" then failed with "ioredis did not reconnect within 60 s" after
+    // 137s.
+    //
+    // The adjacent test in this same file ("ioredis retryStrategy: client
+    // reconnects automatically after Redis pod restart") does the same restart
+    // and PASSES, and the only difference is that it builds its own client with
+    // maxRetriesPerRequest: null. Match it: let retryStrategy, which already
+    // retries forever with a 3s cap, drive recovery instead of a per-request
+    // cap that cannot span a deliberate 2-minute outage.
     const client = new Redis(getRedisUrlForTests(), {
       connectTimeout: 10_000,
-      maxRetriesPerRequest: 3,
+      maxRetriesPerRequest: null,
       retryStrategy: (times: number) => Math.min(times * 200, 3_000),
       lazyConnect: true,
     });
