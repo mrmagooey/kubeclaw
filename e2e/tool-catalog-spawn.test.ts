@@ -199,6 +199,9 @@ async function pollUntil<T>(
 // When false, describe.skipIf reports all tests as SKIPPED, not passed.
 const redisIsUp = redisConfigured();
 
+/** Isolates these tests from the deployed orchestrator, which watches db 0. */
+const SPAWN_TEST_REDIS_DB = 3;
+
 describe.skipIf(!redisIsUp)('tool-catalog-spawn (real Redis integration)', () => {
   // Own Redis connections (not the shared setup.ts one — we need to control
   // their lifecycle independently from the global setup).
@@ -211,7 +214,22 @@ describe.skipIf(!redisIsUp)('tool-catalog-spawn (real Redis integration)', () =>
   beforeAll(async () => {
     // Redis is guaranteed available (describe.skipIf ensures this).
     const { default: Redis } = await import('ioredis');
-    const url = getRedisUrlForTests();
+    // Dedicated Redis DB index, NOT db 0.
+    //
+    // getSpawnToolPodStream() is the hardcoded global constant
+    // 'kubeclaw:spawn-tool-pod' (src/k8s/redis-client.ts) -- there is no
+    // prefix or namespacing. The DEPLOYED orchestrator pod watches that exact
+    // stream on this exact Redis, and plain XREAD is a broadcast rather than a
+    // consumer group, so it consumed the spawn messages these tests publish and
+    // wrote its own answer into kubeclaw:toolresults:<agentJobId>:<tool> -- the
+    // stream these tests poll. Its catalog has no 'slack_notifier', so it
+    // replied 'Unknown tool: slack_notifier' and the ACL test read that instead
+    // of its own watcher's 'Tool ... is not available on this channel'.
+    // Verified: db 3 writes are invisible from db 0 on this deployment.
+    //
+    // Asserting `.some(e => ...)` instead of `[0]` would hide this while the
+    // live orchestrator kept acting on test traffic. Isolate instead.
+    const url = `${getRedisUrlForTests()}/${SPAWN_TEST_REDIS_DB}`;
 
     redis = new Redis(url, {
       connectTimeout: 10000,
