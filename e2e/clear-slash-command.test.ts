@@ -222,26 +222,34 @@ async function waitForPortForward(timeoutMs = 30_000): Promise<void> {
  * Kill any stale process on LOCAL_PORT, then start a fresh port-forward to the channel pod.
  */
 async function startPortForward(): Promise<ChildProcess> {
-  execSync(`fuser -k ${LOCAL_PORT}/tcp 2>/dev/null || true`, { shell: true });
+  // No `fuser` reclaim: fuser is NOT INSTALLED on this host, so that line was
+  // always a silent no-op (`2>/dev/null || true`) and this file passed anyway.
+  // Do not replace it with `pkill -f "port-forward.*<port>:"` -- pkill -f
+  // matches full command lines and kills the very shell running it.
   await sleep(1000);
 
-  const channelPodName = kube(
-    `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
-  );
-
+  // svc, not pod/.items[0]. This file restarts the channel pod, and during a
+  // rollout `.items[0]` can be the TERMINATING pod; kubectl then exits and
+  // nothing listens locally. That failed the whole SUITE with
+  //   Error: Port-forward to localhost:14097 not ready after 30000ms
+  // after which all 5 tests reported as benign "skipped" -- invisible in the
+  // pass/fail scorecard. Same fix already proven on compact-summary (1a2766c).
   const pf = spawn(
     'kubectl',
     [
       '--context', CONTEXT,
       '--namespace', NS,
       'port-forward',
-      `pod/${channelPodName}`,
-      `${LOCAL_PORT}:${HTTP_PORT}`,
+      'svc/kubeclaw-channel-http',
+      `${LOCAL_PORT}:80`,
     ],
-    { stdio: 'ignore', detached: false },
+    // stdio was 'ignore', which DISCARDED kubectl's error and left the probe
+    // polling a port that could never open.
+    { stdio: ['ignore', 'ignore', 'inherit'], detached: false },
   );
 
-  await waitForPortForward(30_000);
+  // 30s was the budget that actually expired under the bounded phase.
+  await waitForPortForward(90_000);
   return pf;
 }
 

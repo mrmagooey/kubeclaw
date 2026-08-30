@@ -181,15 +181,19 @@ async function startPortForward(): Promise<PortForwardHandle> {
   // Target stays `pod/<name>` rather than the Service: this file does a
   // `rollout restart` mid-test and re-invokes this function afterwards, so
   // it deliberately re-resolves the pod name each time.
-  const channelPodName = kube(
-    `get pod -l app=kubeclaw-channel-http -o jsonpath={.items[0].metadata.name}`,
-  );
 
   return sharedPortForward({
     namespace: NS,
-    target: `pod/${channelPodName}`,
+    // svc, not pod/<name>. This file does a `rollout restart` mid-test, and
+    // during a rollout the pod name resolved from `.items[0]` can be the
+    // TERMINATING pod -- kubectl then exits and nothing ever listens locally,
+    // surfacing as "not ready after 90000ms" and failing the whole SUITE (all
+    // 5 tests then report as benign "skipped", hiding the failure entirely).
+    // Same fix already proven on compact-summary (1a2766c). The service
+    // follows endpoints across restarts.
+    target: 'svc/kubeclaw-channel-http',
     localPort: LOCAL_PORT,
-    remotePort: HTTP_PORT,
+    remotePort: 80,
     context: CONTEXT,
     freePortFirst: true,
   });
