@@ -983,21 +983,24 @@ export async function sendCloseSignal(jobId: string): Promise<void> {
 /**
  * Write a diagnostic error entry to the tool-results stream for a spawn that
  * was rejected before any pod was created (unknown tool name, channel-ACL
- * mismatch). NOTE: the channel-side reader matches results by requestId, which
- * the spawn stream does not currently carry — so this entry surfaces the reason
- * in orchestrator logs/diagnostics, but the waiting channel call still ends via
- * its own TOOL_TIMEOUT rather than seeing this message. Threading requestId
- * through the spawn stream for exact matching is a documented future enhancement
- * (see docs/superpowers/plans/2026-06-13-tool-catalog.md, Task 8 / Out of scope).
+ * mismatch). The spawn stream now carries the caller's requestId (see
+ * executeToolViaK8s in direct-llm-runner.ts), so when present it is echoed
+ * back here and the channel's blocking results-stream reader (which matches
+ * on requestId) sees the rejection immediately instead of falling through to
+ * its own TOOL_TIMEOUT.
  */
 async function writeToolError(
   agentJobId: string,
   category: string,
   message: string,
+  requestId?: string,
 ): Promise<void> {
   const client = getRedisClient();
   const stream = `kubeclaw:toolresults:${agentJobId}:${category}`;
-  await client.xadd(stream, '*', 'error', message);
+  const fields = requestId
+    ? ['error', message, 'requestId', requestId]
+    : ['error', message];
+  await client.xadd(stream, '*', ...fields);
 }
 
 /**
@@ -1054,6 +1057,7 @@ export async function startToolPodSpawnWatcher(
             obj[fields[i]] = fields[i + 1];
 
           const { agentJobId, groupFolder, category, timeout, channel } = obj;
+          const requestId = obj.requestId;
           if (!agentJobId || !groupFolder || !category) continue;
 
           const { groupsPvc, sessionsPvc } = channelPvcNames(channel ?? '');
@@ -1071,6 +1075,7 @@ export async function startToolPodSpawnWatcher(
                 agentJobId,
                 category,
                 `Unknown tool: ${category}`,
+                requestId,
               );
               logger.warn(
                 { agentJobId, category },
@@ -1086,6 +1091,7 @@ export async function startToolPodSpawnWatcher(
                 agentJobId,
                 category,
                 `Tool ${category} is not available on this channel`,
+                requestId,
               );
               logger.warn(
                 { agentJobId, category, channel },

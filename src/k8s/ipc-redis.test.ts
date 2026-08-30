@@ -1753,6 +1753,55 @@ describe('startToolPodSpawnWatcher', () => {
     );
   });
 
+  it('echoes the caller-supplied requestId into the error result, so the blocking reader (which matches by requestId) sees the rejection instead of expiring after TOOL_TIMEOUT_MS', async () => {
+    startIpcWatcher(createMockDeps());
+
+    const resolveTool = vi.fn().mockReturnValue(undefined);
+
+    let callCount = 0;
+    mockXread.mockImplementation(async () => {
+      if (callCount++ === 0) {
+        return [
+          [
+            'kubeclaw:spawn-tool-pod',
+            [
+              [
+                '1-0',
+                [
+                  'agentJobId',
+                  'j-req',
+                  'groupFolder',
+                  'g',
+                  'category',
+                  'search_web',
+                  'timeout',
+                  '60000',
+                  'channel',
+                  'http',
+                  'requestId',
+                  'req-abc-123',
+                ],
+              ],
+            ],
+          ],
+        ];
+      }
+      await stopIpcWatcher();
+      return null;
+    });
+
+    await startToolPodSpawnWatcher(resolveTool);
+
+    expect(mockXadd).toHaveBeenCalledWith(
+      'kubeclaw:toolresults:j-req:search_web',
+      '*',
+      'error',
+      'Unknown tool: search_web',
+      'requestId',
+      'req-abc-123',
+    );
+  });
+
   it('execution category is no longer builtin and is routed as unknown catalog tool', async () => {
     const { jobRunner } = await import('./job-runner.js');
     startIpcWatcher(createMockDeps());

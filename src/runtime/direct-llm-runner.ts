@@ -491,6 +491,12 @@ async function executeToolViaK8s(
         String(TOOL_TIMEOUT_MS),
         'channel',
         KUBECLAW_CHANNEL,
+        // Threaded through so a fast pre-spawn rejection (unknown tool,
+        // channel-ACL mismatch — see writeToolError in ipc-redis.ts) can be
+        // matched by the blocking results-stream reader below instead of
+        // silently expiring after the full TOOL_TIMEOUT_MS.
+        'requestId',
+        requestId,
       ];
       if (maxToolOutputBytes !== undefined) {
         spawnFields.push('maxToolOutputBytes', String(maxToolOutputBytes));
