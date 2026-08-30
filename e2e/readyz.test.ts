@@ -165,10 +165,15 @@ function helmInstall(): void {
 // ── Redis scale helpers ───────────────────────────────────────────────────────
 
 function scaleRedis(replicas: number, label: string): void {
+  // Redis is a StatefulSet (helm/kubeclaw/templates/redis.yaml:3), not a
+  // Deployment -- hence the pod being named kubeclaw-redis-0. Scaling the
+  // wrong kind makes kubectl exit non-zero ("deployments.apps
+  // \"kubeclaw-redis\" not found"), sh() throws, and AC2/AC3/AC5 all fail
+  // because Redis was never actually scaled.
   sh('kubectl', [
     '--context', KUBE_CONTEXT,
     '-n', NAMESPACE,
-    'scale', 'deployment', 'kubeclaw-redis',
+    'scale', 'statefulset', 'kubeclaw-redis',
     `--replicas=${replicas}`,
   ]);
   console.log(`[readyz] Redis scaled to ${replicas} replica(s) (${label})`);
