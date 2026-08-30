@@ -5,7 +5,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { cleanup, createTempDir } from './test-helpers.js';
 
-describe('run-migrations', () => {
+// Every test here spawns `tsx` as a child process (~0.8-1s cold boot each),
+// and the ascending-order case runs three migrations in one invocation --
+// ~4.1s idle, against vitest's 5s default. Under the full suite's 12-way fork
+// parallelism it crossed that line and failed as a timeout, reproducibly in
+// both of two full runs. The subprocess budget below was already set to 30s
+// deliberately; the test budget around it was simply never set. Match them.
+const SUBPROCESS_TIMEOUT_MS = 30_000;
+
+describe('run-migrations', { timeout: SUBPROCESS_TIMEOUT_MS }, () => {
   let tmpDir: string;
   let newCoreDir: string;
   const scriptPath = path.resolve('scripts/run-migrations.ts');
@@ -36,7 +44,7 @@ describe('run-migrations', () => {
         cwd: tmpDir,
         encoding: 'utf-8',
         stdio: 'pipe',
-        timeout: 30_000,
+        timeout: SUBPROCESS_TIMEOUT_MS,
       });
       return { stdout, exitCode: 0 };
     } catch (err: any) {

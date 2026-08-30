@@ -386,18 +386,20 @@ export async function startBroker(): Promise<http.Server> {
   return authzServer;
 }
 
-// Direct-run guard: only invoke startBroker() when this module is the
-// process entrypoint (e.g. `tsx src/credential-broker/index.ts` or
-// `node dist/credential-broker/index.js`). When dispatched via
-// `src/index.ts`, the dispatcher calls startBroker() explicitly.
-const isDirectRun =
-  process.argv[1] &&
-  new URL(import.meta.url).pathname ===
-    new URL(`file://${process.argv[1]}`).pathname;
-
-if (isDirectRun) {
-  startBroker().catch((err) => {
-    logger.error({ err }, 'broker failed to start');
-    process.exit(1);
-  });
-}
+// NO direct-run self-start guard here, deliberately.
+//
+// This module is never a bundle root: esbuild inlines it into dist/index.js
+// (see scripts/bundle-entrypoints.mjs), which made `import.meta.url` equal to
+// process.argv[1] and fired the old guard inside the orchestrator bundle. That
+// started the broker twice in one process -- the second startBroker() died on
+// `EADDRINUSE :::8080` and the pod crash-looped, so every credential-* e2e file
+// timed out waiting for a rollout that could never succeed.
+//
+// A filename-based guard (the fix used in src/admin-shell.ts) cannot work here:
+// this file is also named index.ts, so it is indistinguishable from the
+// orchestrator entrypoint by basename alone.
+//
+// startBroker() therefore has exactly ONE caller: the KUBECLAW_MODE dispatch in
+// src/index.ts. `npm run broker:dev` goes through that same entrypoint, so the
+// dev path matches production. Adding a self-start here would reintroduce the
+// double-start. Guarded by src/credential-broker/no-self-start.test.ts.

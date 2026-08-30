@@ -28,6 +28,11 @@ export default defineConfig({
       'skills-engine/**/*.test.ts',
       'container/agent-runner/**/*.test.ts',
       'container/workflow-engine/**/*.test.ts',
+      // Static guards that analyse the e2e suite as TEXT. They need no cluster
+      // and run in milliseconds, so they belong in the fast suite rather than
+      // only inside a ~77-minute e2e run -- the whole point is to catch a bad
+      // port claim before it costs someone a full run to discover.
+      'e2e/port-allocation.test.ts',
     ],
     // live-llm.test.ts fires an outbound LLM probe at module load. It is a
     // live integration test (skips when no provider is reachable) and does

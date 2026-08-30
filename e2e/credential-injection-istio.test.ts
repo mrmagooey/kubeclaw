@@ -322,6 +322,20 @@ describe.skipIf(!hasIstio || hasExistingRelease)(
           { stdio: 'pipe' },
         );
 
+        // Tag e2e-test from the image global-setup just built. This file used
+        // to only CONSUME kubeclaw-orchestrator:e2e-test, while the only
+        // producer of that tag is credential-broker-authz.test.ts -- an
+        // undeclared dependency on another file having run first. When this
+        // file ran before it (measured: istio at 0s, authz at 879s), the tag
+        // still pointed at a stale image from an earlier session, and the
+        // broker rollout timed out on a bug that was already fixed in :latest.
+        // Every sibling credential-* test tags its own image; do the same.
+        execSync(
+          'eval $(minikube docker-env) && ' +
+            'docker tag kubeclaw-orchestrator:latest kubeclaw-orchestrator:e2e-test',
+          { shell: '/bin/bash', stdio: 'pipe' },
+        );
+
         helm(
           [
             `upgrade --install ${RELEASE} helm/kubeclaw`,

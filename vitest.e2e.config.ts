@@ -9,15 +9,16 @@ import { defineConfig } from 'vitest/config';
 //       A parallel run measured 522 ioredis ECONNRESET and 101 test FILES
 //       failing in setup while only 3 individual tests failed.
 //
-//   (2) It calls setupTestCluster(), which acquires the GLOBAL cluster lock
-//       (/tmp/kubeclaw-e2e-cluster.lock). Lock holders are serialised against
-//       each other no matter which phase they run in, so putting them in the
-//       parallel phase buys nothing and actively breaks them: the queue wait
-//       happens INSIDE vitest's beforeAll, whose hook timeout is not aware of
-//       the lock. Measured across two 93-file parallel runs, a different
-//       arbitrary subset of lock-takers died with "Hook timed out in 600000ms"
-//       each time (run 1: tool-job-oomkill; run 2: gif-webp-attachment,
-//       tool-job-timeout) — the single largest source of run-to-run churn.
+//   (2) It calls setupTestCluster(), i.e. it stands up a full Helm release.
+//       Such files must never run in the UNBOUNDED parallel phase, where
+//       ~93 files start at once and saturate the single minikube node.
+//       Historically this was about the global cluster lock
+//       (/tmp/kubeclaw-e2e-cluster.lock), which serialised every caller: two
+//       93-file parallel runs each killed a different arbitrary subset with
+//       "Hook timed out in 600000ms" (run 1: tool-job-oomkill; run 2:
+//       gif-webp-attachment, tool-job-timeout). The lock is opt-in now
+//       (KC_E2E_CLUSTER_LOCK=1), so the remaining constraint is node
+//       capacity, not lock queueing — bounded concurrency satisfies it.
 //
 //   (3) It asserts on mutable state of the ONE shared mock-LLM server
 //       (port 11434), whose tool-call queue is global. Any neighbour issuing
@@ -113,11 +114,18 @@ const DESTRUCTIVE = [
  * is NODE CAPACITY, not isolation. Running them at a bounded concurrency gets
  * most of the speedup without overwhelming the single minikube node.
  *
- * Invariant: BOUNDED must be a subset of DESTRUCTIVE (so the guard test's
- * lock-taker rule still covers them) and must contain no `setupTestCluster`
- * caller — lock-takers serialise on the global lock regardless of worker count,
- * and their queue wait would blow vitest's beforeAll timeout. Both enforced by
- * e2e/serial-phase-membership.test.ts.
+ * Invariant: BOUNDED must be a subset of DESTRUCTIVE, so the guard test's
+ * rules still cover them, and no BOUNDED file may share a namespace with
+ * another BOUNDED file. Both enforced by e2e/serial-phase-membership.test.ts.
+ *
+ * BOUNDED files MAY call setupTestCluster(). An earlier version of this
+ * comment said they may not, because the global cluster lock was mandatory
+ * and serialised every caller. The lock is now opt-in (KC_E2E_CLUSTER_LOCK=1),
+ * so 8 BOUNDED files call it today and that is deliberate: measured over the
+ * 10 callers, serial managed 3/10 files in 540s while 5 concurrent workers
+ * finished all 10 in 456s. serial-phase-membership.test.ts enforces the
+ * surviving rule — a lock-taker must be in BOUNDED or SERIAL_ONLY, never in
+ * the unbounded parallel phase.
  */
 const BOUNDED = [
   'e2e/attachment-download.test.ts',

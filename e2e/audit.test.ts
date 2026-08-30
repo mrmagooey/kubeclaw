@@ -10,13 +10,23 @@
  * No Kubernetes or live Redis required — in-process only.
  *
  * Namespace: kubeclaw-e2e-audit
- * Port: 14164
+ * Port: 14164 (alice), 14126 (bob, AC8 only)
+ *
+ * AC8 needs a SECOND channel for a different user. It must have its own
+ * declared port: the old code derived one by adding 1 to HTTP_PORT, giving
+ * 14165 -- which is e2e/history-edit.test.ts's declared port. Both files run
+ * in the unbounded parallel phase, so the two raced for it and AC8 failed with
+ * EADDRINUSE whenever they overlapped, passing or failing purely on scheduling
+ * order. Any further channel added here needs its own entry above, never a
+ * port derived by arithmetic from another one.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { makeHttpChannel, type HttpChannelOpts } from './lib/http-test-channel.js';
 import { _initTestDatabase, __resetDbForTest } from '../src/db.js';
 
 const HTTP_PORT = 14164;
+/** Second channel for the AC8 caller-scoping test; own declared port. */
+const BOB_HTTP_PORT = 14126;
 const TEST_USER = 'alice';
 const TEST_PASS = 'alicepass';
 const TEST_GROUP_FOLDER = 'alice-group';
@@ -265,7 +275,7 @@ describe('GET /audit (Story 81)', () => {
     // Create a second channel for bob
     const bobChannel = makeHttpChannel(
       {
-        port: HTTP_PORT + 1,
+        port: BOB_HTTP_PORT,
         users: { bob: 'bobpass' },
         perUserMessagesPerMinute: 0,
         corsOrigin: '*',
@@ -293,7 +303,7 @@ describe('GET /audit (Story 81)', () => {
 
     try {
       // Bob clears his history
-      await fetch(`http://localhost:${HTTP_PORT + 1}/history`, {
+      await fetch(`http://localhost:${BOB_HTTP_PORT}/history`, {
         method: 'DELETE',
         headers: { Authorization: basicAuth('bob', 'bobpass') },
       });
