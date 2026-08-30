@@ -8,7 +8,7 @@ import {
   beforeEach,
 } from 'vitest';
 import {
-  redisAvailable,
+  redisConfigured,
   getSharedRedis,
   getNamespace,
   createTestNamespace,
@@ -21,7 +21,7 @@ const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 
 // Evaluated at module-load time (after global setup.ts beforeAll has run).
 // When false, describe.skipIf reports all tests as SKIPPED, not passed.
-const redisIsUp = redisAvailable();
+const redisIsUp = redisConfigured();
 
 interface TestMessage {
   id: string;

@@ -65,13 +65,20 @@ and a repeatability proof needs two runs. So:
 
 | Script | What |
 |---|---|
-| `npm run test:e2e:parallel-phase` | the 96 non-destructive files, in parallel |
-| `npm run test:e2e:serial-phase` | the 15 destructive files, one at a time |
-| `npm run test:e2e:2phase` | both, in order |
+| `npm run test:e2e:parallel-phase` | the 79 non-destructive files, in parallel |
+| `npm run test:e2e:bounded-phase` | the 52 bounded files, at `KC_E2E_BOUNDED_WORKERS` (default 2) |
+| `npm run test:e2e:serial-phase` | the 16 destructive files, one at a time |
+| `npm run test:e2e:3phase` | all three, in order |
 | `npm run test:e2e` | unchanged — everything serially (always safe, slow) |
 
 Selected by `KC_E2E_PHASE`. Verified no destructive file leaks into the parallel
 phase. Commits `0366ea6` (serial default), two-phase split added later.
+
+**2026-08-30:** the combined entry point was `test:e2e:2phase` and ran parallel +
+serial ONLY -- the bounded phase was carved out of DESTRUCTIVE afterwards and the
+combined script was never updated, so all 52 bounded files had silent, permanent
+zero coverage for anyone running the committed command. Renamed to `3phase` and
+guarded by `e2e/phase-coverage.test.ts` (runs in the fast unit suite).
 
 ### 2.6 The quarantine had to grow from 15 files to 50 — and it still may not be enough
 

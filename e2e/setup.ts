@@ -64,6 +64,20 @@ export function redisAvailable(): boolean {
   return sharedRedis !== null;
 }
 
+/**
+ * Collection-time safe Redis gate — use this for `describe.skipIf(...)`.
+ *
+ * `redisAvailable()` reflects a connection made in this file's `beforeAll`,
+ * which vitest runs AFTER it collects every test file. A module-scope
+ * `const up = redisAvailable()` is therefore always false, and any suite gated
+ * on it is structurally incapable of running no matter what Redis is doing.
+ * global-setup sets KUBECLAW_REDIS_URL before collection, so this is valid
+ * at module scope. Verified: globalSetup env IS visible at collection time.
+ */
+export function redisConfigured(): boolean {
+  return Boolean(process.env.KUBECLAW_REDIS_URL || process.env.REDIS_URL);
+}
+
 export function getTestNamespace(): string {
   return testNamespace;
 }

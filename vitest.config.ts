@@ -34,6 +34,8 @@ export default defineConfig({
       // port claim before it costs someone a full run to discover.
       'e2e/port-allocation.test.ts',
       'e2e/label-selectors.test.ts',
+      'e2e/phase-coverage.test.ts',
+      'e2e/collection-time-gates.test.ts',
     ],
     // live-llm.test.ts fires an outbound LLM probe at module load. It is a
     // live integration test (skips when no provider is reachable) and does

@@ -21,7 +21,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import type { Redis } from 'ioredis';
-import { getSharedRedis, getRedisUrlForTests, redisAvailable } from './setup.js';
+import { getSharedRedis, getRedisUrlForTests, redisConfigured } from './setup.js';
 
 // ── Hoisted refs: real Redis connections injected before module load ──────────
 // vi.hoisted runs before vi.mock factories, so the refs are populated by the
@@ -197,7 +197,7 @@ async function pollUntil<T>(
 
 // Evaluated at module-load time (after global setup.ts beforeAll has run).
 // When false, describe.skipIf reports all tests as SKIPPED, not passed.
-const redisIsUp = redisAvailable();
+const redisIsUp = redisConfigured();
 
 describe.skipIf(!redisIsUp)('tool-catalog-spawn (real Redis integration)', () => {
   // Own Redis connections (not the shared setup.ts one — we need to control
