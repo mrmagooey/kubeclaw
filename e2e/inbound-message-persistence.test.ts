@@ -115,6 +115,31 @@ async function postMessage(
 function countDbRows(textFragment: string): number {
   // Ready pod, not `.items[0]`: AC4 restarts the channel Deployment, so the
   // first item can be the TERMINATING pod.
+  //
+  // Re-select on EVERY attempt. Selecting once and then exec'ing leaves a
+  // time-of-check/time-of-use gap: AC4 restarts the Deployment, so a pod that
+  // is Ready at selection can lose its container before `kubectl exec` lands,
+  // giving
+  //   'unable to upgrade connection: container not found ("channel")'
+  // Observed in a full three-phase run AFTER the identical race was fixed at
+  // AC5's own call site -- fixing one call site simply moved the failure to
+  // the next caller, so the retry belongs in this shared helper.
+  //
+  // Still no allowFail: after the last attempt the real error is rethrown, so
+  // a genuine exec failure never decays into a legitimate-looking row count.
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return countDbRowsOnce(textFragment);
+    } catch (err) {
+      lastErr = err;
+      execSync('sleep 2');
+    }
+  }
+  throw lastErr;
+}
+
+function countDbRowsOnce(textFragment: string): number {
   const podName = readyChannelPod();
 
   // grep -c exits 1 when there are 0 matches — '|| echo 0' normalises that.
