@@ -371,3 +371,49 @@ moment of timeout, capture the agent-job pod's own logs, `kubectl describe pod`,
 and `redis-cli XRANGE` on the stream to establish whether anything was ever
 written. Re-run `agent-catalog` alone AFTER fixing causes 1-3, since it is the
 cleanest instance (not confounded by the name bug).
+| 35 | `minikube-live-execute-agent` | FAIL | 1/1/0 | 582s |  |
+| 36 | `minikube-live-failures` | SETUP-FAIL | 7/0/0 | 341s |  |
+| 37 | `minikube-live-http-misc` | FAIL | 1/1/0 | 209s |  |
+| 38 | `minikube-live-llm-broker` | PASS | 5/0/0 | 339s |  |
+| 39 | `minikube-live-multi-user` | PASS | 0/0/5 | 223s |  |
+| 40 | `minikube-live-network-policy` | FAIL | 3/2/0 | 255s |  |
+
+## CORRECTION to the wrong-channel-name count (13 -> 11)
+
+`llm-broker` uses `kubeclaw-channel-http` 3 times and **PASSED** 5/0/0. That is a
+genuine counterexample to the earlier claim that all 13 files were affected.
+
+Reason: its usages assert against **`helm template` rendered output**
+(`llm-broker.test.ts:591-600`), where `kubeclaw-channel-http` is the *chart
+default* name and therefore CORRECT. Only usages that target a live cluster
+object are wrong:
+
+```
+deployment/kubeclaw-channel-http     <- WRONG (no such object; instance is e2e-http)
+app=kubeclaw-channel-http            <- WRONG
+'kind: Deployment' + 'kubeclaw-channel-http' in helm template output  <- CORRECT
+```
+
+**Corrected: 11 files use it as a live kubectl target**; `execute-agent` and
+`llm-broker` use it benignly.
+
+### Scoreboard for the 11 (live-target) files
+
+| file | live uses | result |
+|---|---|---|
+| `capabilities` | 8 | FAIL |
+| `capability-lifecycle` | 6 | FAIL |
+| `combined-journey` | 2 | FAIL |
+| `http-misc` | 1 | FAIL |
+| `network-policy` | 1 | FAIL |
+| `multi-user` | 1 | PASS **but all 5 tests skipped** -- does not test the claim |
+| `orchestrator-restart`, `phase-3-pipeline`, `rag`, `transcription`, `minikube-live` | 3/1/5/7/6 | pending |
+
+5 of 5 files that actually exercised a live-target usage FAILED. `multi-user`
+skipped everything so it neither confirms nor refutes.
+
+Note: `capability-lifecycle`, `http-misc` and `network-policy` fail WITHOUT
+printing "not found" -- consistent with the `if (r.ok)` guard swallowing the
+NotFound and degrading it into an empty log scrape that then fails as
+`expected false to be true`. That is the dangerous variant: it looks like a
+product defect.
