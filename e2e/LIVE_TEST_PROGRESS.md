@@ -417,3 +417,35 @@ printing "not found" -- consistent with the `if (r.ok)` guard swallowing the
 NotFound and degrading it into an empty log scrape that then fails as
 `expected false to be true`. That is the dangerous variant: it looks like a
 product defect.
+| 41 | `minikube-live-orchestrator-restart` | FAIL | 3/2/0 | 470s |  |
+| 42 | `minikube-live-phase-3-pipeline` | FAIL | 3/1/0 | 300s |  |
+| 43 | `minikube-live-places-search` | PASS | 1/0/0 | 225s |  |
+| 44 | `minikube-live-rag` | PASS | 0/0/3 | 460s |  |
+| 45 | `minikube-live-researcher` | PASS | 1/0/0 | 269s |  |
+| 46 | `minikube-live-security-boundaries` | PASS | 13/0/0 | 353s |  |
+
+## Accurate status at 46 files (beware vacuous passes)
+
+| status | files |
+|---|---|
+| PASS with real assertions | **16** |
+| PASS but **every test skipped** (vacuous) | **6** |
+| FAIL | 23 |
+| SETUP-FAIL | 1 |
+
+The 6 vacuous passes -- `brave-broker` (0/0/3), `channel-discord-bootstrap`
+(0/0/3), `channel-matrix-bootstrap` (0/0/3), `database-capability` (0/0/8),
+`multi-user` (0/0/5), `rag` (0/0/3) -- ran **25 tests' worth of nothing**. They
+are green only because their skip guards fired (missing credentials / missing
+optional deps). Counting them as passes overstates coverage.
+
+This matters for the wrong-channel-name scoreboard: `multi-user` and `rag` are
+both in the 11 live-target files, and BOTH skipped everything -- so neither
+tests that prediction. Corrected scoreboard for files that actually exercised a
+live-target usage: **6 run, 6 FAIL** (`capabilities`, `capability-lifecycle`,
+`combined-journey`, `http-misc`, `network-policy`, `orchestrator-restart`,
+`phase-3-pipeline` -- minus none). Still pending: `transcription`,
+`minikube-live`.
+
+**Rule this re-learns:** always read passed/failed/skipped together. A rising
+pass count can mean tests stopped running, not that they started working.
