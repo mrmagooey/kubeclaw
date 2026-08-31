@@ -682,3 +682,38 @@ while never firing at all.
 `channel pod did not log a sync containing 'temp-mcp-remove' within 60 s` --
 the capability-REMOVE notification path, distinct from install/update, both of
 which now pass. Next thread.
+
+## SIGKILL cause fixed and verified — but faults remain underneath
+
+E2E-only orchestrator memory limit 512Mi -> 1536Mi.
+
+| file | before | after | exit 137 |
+|---|---|---|---|
+| `bootstrap-status` | 0/6/0 | 2/4/0 | 4 -> **0** |
+| `bootstrap-audit` | 2/9/0 | 8/3/0 | 2 -> **0** |
+
+The SIGKILL diagnosis is confirmed: the specific symptom is gone in both files
+and 8 more tests pass. But neither file is green, so the SIGKILL was sitting on
+top of other faults -- sequential unmasking again.
+
+Newly visible failures (were unreachable while the orchestrator kept dying):
+
+`bootstrap-status`
+```
+expected 'awaiting-dialogue' to match /^(running|starting|pending)$/
+no assistant reply received on /events
+Timed out waiting for kubectl condition: job ... conditions[?(@.type=="Failed")]
+```
+The first is interesting: `awaiting-dialogue` is a *plausible* bootstrap state
+the regex does not allow -- likely a stale test expectation rather than a bug,
+but must be checked against the state machine rather than assumed.
+
+`bootstrap-audit`
+```
+executeTool(bootstrap_channel_from_skill) failed:
+Test timed out in 30000ms.
+expected 0 to be greater than or equal to 1
+```
+
+Running total of distinct causes found: **5** (4 harness, 1 product), plus
+these newly-exposed ones still to classify.
