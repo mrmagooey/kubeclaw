@@ -1047,11 +1047,18 @@ async function startOauthWebchatPortForward(): Promise<void> {
   console.log(
     `🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:${KUBECLAW_LIVE_OAUTH_WEBCHAT_LOCAL_PORT} (fire-and-forget; Service created post-bootstrap)`,
   );
+  // ponytail: sleep 2, not 0.1, and no restart banner. This forward is
+  // fire-and-forget against a Service that only exists in the ONE file that
+  // bootstraps oauth-webchat; in every other live file kubectl exits
+  // immediately with NotFound, so at sleep 0.1 the loop free-spun at ~2-10
+  // kubectl spawns/sec for the file's whole duration -- measured at 2,419
+  // failed attempts in 19 minutes, all of it load on the single-node API
+  // server. 2s still reconnects fast enough for the file that needs it.
   oauthWebchatPortForwardProcess = spawn(
     'bash',
     [
       '-c',
-      `while true; do >&2 echo "[port-forward restart $(date +%T)] oauth-webchat"; kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-channel-e2e-oauth ${KUBECLAW_LIVE_OAUTH_WEBCHAT_LOCAL_PORT}:80 || true; sleep 0.1; done`,
+      `while true; do kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-channel-e2e-oauth ${KUBECLAW_LIVE_OAUTH_WEBCHAT_LOCAL_PORT}:80 2>/dev/null || true; sleep 2; done`,
     ],
     { stdio: ['ignore', 'ignore', 'inherit'], detached: true },
   );

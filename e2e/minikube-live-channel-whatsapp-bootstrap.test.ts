@@ -55,7 +55,16 @@ function kubectlJson<T = unknown>(args: string[]): T | null {
 
 // ── Suite ─────────────────────────────────────────────────────────────────────
 
-describe(`minikube-live: whatsapp channel bootstrap (${INSTANCE_NAME})`, () => {
+// globalSetup bootstraps ONLY http, oauth and irc -- it has zero mentions of
+// whatsapp. Nothing ever creates the Deployment/Service/Secret this file asserts
+// on, and this file makes no bootstrap call of its own, so every assertion
+// failed with 'expected null not to be null' -- indistinguishable from a real
+// product defect. Guarded the same way discord/matrix already are, so the
+// suite reports SKIPPED (honest) instead of FAILED (misleading).
+// Set KUBECLAW_E2E_WHATSAPP=1 once a real bootstrap flow exists for this channel.
+const WHATSAPP_BOOTSTRAP_ENABLED = process.env.KUBECLAW_E2E_WHATSAPP === '1';
+
+describe.skipIf(!WHATSAPP_BOOTSTRAP_ENABLED)(`minikube-live: whatsapp channel bootstrap (${INSTANCE_NAME})`, () => {
   beforeAll(() => {
     // Verify cluster is accessible
     const r = kubectl(['cluster-info', '--context=minikube']);

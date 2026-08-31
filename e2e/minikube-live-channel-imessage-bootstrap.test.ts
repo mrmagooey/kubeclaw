@@ -57,7 +57,16 @@ function kubectlJson<T = unknown>(args: string[]): T | null {
 
 // ── Suite ─────────────────────────────────────────────────────────────────────
 
-describe(`minikube-live: imessage channel bootstrap (${INSTANCE_NAME})`, () => {
+// globalSetup bootstraps ONLY http, oauth and irc -- it has zero mentions of
+// imessage. Nothing ever creates the Deployment/Service/Secret this file asserts
+// on, and this file makes no bootstrap call of its own, so every assertion
+// failed with 'expected null not to be null' -- indistinguishable from a real
+// product defect. Guarded the same way discord/matrix already are, so the
+// suite reports SKIPPED (honest) instead of FAILED (misleading).
+// Set KUBECLAW_E2E_IMESSAGE=1 once a real bootstrap flow exists for this channel.
+const IMESSAGE_BOOTSTRAP_ENABLED = process.env.KUBECLAW_E2E_IMESSAGE === '1';
+
+describe.skipIf(!IMESSAGE_BOOTSTRAP_ENABLED)(`minikube-live: imessage channel bootstrap (${INSTANCE_NAME})`, () => {
   beforeAll(() => {
     // Verify cluster is accessible
     const r = kubectl(['cluster-info', '--context=minikube']);
