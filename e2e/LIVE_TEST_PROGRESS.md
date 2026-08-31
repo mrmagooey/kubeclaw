@@ -134,3 +134,85 @@ immediately on failure (for `Last State: Terminated / Reason`).
 
 `e2e/minikube-live-setup.ts` has no env hook for extra `helm --set` args, so
 testing a raised memory limit requires editing that file.
+| 15 | `minikube-live-capabilities` | FAIL | 5/6/0 | 456s |  |
+| 16 | `minikube-live-capability-lifecycle` | FAIL | 1/3/0 | 383s |  |
+| 17 | `minikube-live-channel-declarative-install-remove` | FAIL | 1/2/0 | 395s |  |
+| 18 | `minikube-live-channel-discord-bootstrap` | PASS | 0/0/3 | 209s |  |
+| 19 | `minikube-live-channel-http-bootstrap` | PASS | 5/0/0 | 235s |  |
+
+## ROOT CAUSE (prospectively validated): exec-into-orchestrator tool calls
+
+Six test files drive admin-shell tools by spawning a **brand-new Node process
+inside the orchestrator's own container**:
+
+```
+kubectl exec deployment/kubeclaw-orchestrator -c orchestrator -- \
+  node --input-type=module -e "import('/app/dist/admin-shell.js').then(m => m.executeTool(...))"
+```
+
+`kubectl exec` runs in the target container's cgroup, so that ephemeral process
+is charged against the **same 512Mi limit** as the live orchestrator. Each call:
+
+1. imports the whole `admin-shell.js` graph (incl. `src/k8s/job-runner.ts:2374`,
+   which constructs 4 K8s API clients at module load, plus openai/express/
+   ioredis/sql.js WASM);
+2. hits `src/admin-shell.ts:2311-2325` -- `db.db` is always undefined in a fresh
+   process, so **every call re-runs `initDatabase()`**;
+3. `src/db.ts:652-684` reads the entire `messages.db` into a Buffer, loads it into
+   an in-memory sql.js DB (fully resident -- no mmap/paging), then calls
+   `saveDatabase()` **unconditionally, even for pure reads** (`src/db.ts:679-682`)
+   -- `db.export()` + `Buffer.from()` + `writeFileSync`, i.e. two more full copies.
+
+So a read-only `bootstrap_audit_log` does a full read-copy-reparse-export-rewrite
+of the DB, in a new process carrying the full dependency graph, inside the
+orchestrator's memory ceiling -- once per tool call (audit ~13 call sites,
+skill-registry ~7).
+
+### The evidence: an exact, prospectively-validated correlation
+
+The reviewer predicted, BEFORE those files ran, that
+`channel-declarative-install-remove` / `channel-manifest-registry` /
+`channel-sidecar` would fail the same way. `channel-declarative-install-remove`
+then ran and produced 2x exit 137.
+
+| uses exec-into-orchestrator | files | with SIGKILL |
+|---|---|---|
+| YES | 4 run so far | **4** |
+| no | 15 run so far | **0** |
+
+No exceptions in 19 files. `channel-manifest-registry` and `channel-sidecar`
+have not run yet and are predicted to SIGKILL too -- a further live test of the
+hypothesis.
+
+### Classification
+
+**Test-harness artifact**, not a product defect: no production path imports
+`admin-shell.js` as a subprocess; the orchestrator calls `initDatabase()` once
+at startup. But it exposes a real latent product inefficiency --
+`saveDatabase()` on a no-op re-init -- and a separate integrity concern:
+`saveDatabase()` is a full-file read-modify-write with **no locking**
+(`src/db.ts:623-627`), so an ephemeral process's stale snapshot could clobber
+newer orchestrator writes. Flagged, not chased.
+
+### Ruled out, with evidence
+- `read-bootstrap-pvc-files.ts` -- only cats small package.json/lock files, and
+  none of the three failing tools call it.
+- DB growing across the sweep -- teardown deletes the namespace + PVC per file,
+  so `messages.db` starts fresh each time.
+- Liveness probe -- `orchestrator.yaml:331-338` is 30s period / 3 failures / 5s
+  timeout, needing ~90s of unresponsiveness; also wouldn't make the `kubectl
+  exec` itself return 137.
+- The oauth port-forward busy-loop -- runs on the test-runner HOST, not in the
+  orchestrator cgroup, and runs in all 19 files while only 4 SIGKILL.
+
+### Fixes, smallest first
+1. **Product, small:** guard `saveDatabase()` in `initDatabase()` so it only
+   writes when a migration actually mutated something. Needs a unit test
+   asserting no write on a no-op re-init and a write on a real migration.
+2. **Harness:** batch each test's sequential `callTool()` calls into ONE spawned
+   process instead of one process per call (N full reloads -> ~1).
+3. **Stopgap:** raise the orchestrator memory limit for e2e only.
+
+Confidence: the correlation is exact and was validated prospectively. What is
+NOT proven is that this alone crosses 512Mi -- that needs `kubectl top`/events
+captured live (metrics API is currently disabled on this cluster).
