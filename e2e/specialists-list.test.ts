@@ -391,19 +391,39 @@ describe('/specialists list e2e (Story 38)', () => {
       ]);
       expect(patch.ok, `ConfigMap patch failed: ${patch.stderr}`).toBe(true);
 
-      // Allow kubelet to propagate the ConfigMap update to the volume mount.
-      await sleep(65_000);
+      // POLL for propagation; do NOT sleep a guessed interval. kubelet's
+      // ConfigMap-to-volume sync is its sync period (~60s) PLUS cache TTL, so
+      // the old fixed `await sleep(65_000)` sat right on the boundary: under
+      // load the mount had not updated, the channel still listed the previous
+      // specialists, and the assertion failed with the stale catalog
+      //   ["@Echo — ...", "@Summariser — ..."]
+      // Polling also returns as soon as it lands, so the common case is faster
+      // than the old unconditional 65s wait.
+      let combined = '';
+      const deadline = Date.now() + 180_000;
+      for (;;) {
+        const { lines } = await sendAndCollect(
+          '/specialists list',
+          (ls) => ls.some((l) => /no specialists/i.test(l)),
+          10_000,
+        ).catch(() => ({ lines: [] as string[] }));
+        combined = lines.join('\n');
+        if (/no specialists configured/i.test(combined)) break;
+        if (Date.now() > deadline) {
+          throw new Error(
+            'ConfigMap emptying never propagated to the channel within 180s. ' +
+              `Last /specialists list output:\n${combined || '(no lines)'}`,
+          );
+        }
+        await sleep(5_000);
+      }
 
-      const { lines } = await sendAndCollect(
-        '/specialists list',
-        (ls) => ls.some((l) => /no specialists/i.test(l)),
-        10_000,
-      );
-
-      const combined = lines.join('\n');
       expect(combined.toLowerCase()).toContain('no specialists configured');
     },
-    90_000,
+    // 240s: the poll alone may legitimately take 180s, and the test must be
+    // able to reach its own failure message rather than dying on the vitest
+    // timeout first. The old 90s budget left only 15s over its 75s of waiting.
+    240_000,
   );
 
   /**
