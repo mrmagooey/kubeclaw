@@ -35,3 +35,27 @@ the channel — and the Job still exits 0 / reports `Complete`.
 | # | file | status | p/f/s | duration | note |
 |---|---|---|---|---|---|
 | 4 | `minikube-live-bash-echo` | PASS | 1/0/0 | 185s | validated glm-5.3 |
+| 1 | `minikube-live-admin-shell` | PASS | 5/0/0 | 230s |  |
+| 2 | `minikube-live-agent-catalog` | FAIL | 1/3/0 | 665s |  |
+| 3 | `minikube-live-bash-data-pvc` | PASS | 2/0/0 | 228s |  |
+| 5 | `minikube-live-bootstrap-air-gapped` | PASS | 9/0/0 | 210s |  |
+| 6 | `minikube-live-bootstrap-audit` | FAIL | 2/9/0 | 231s |  |
+
+## Open failures
+
+### `minikube-live-agent-catalog` (1/3/0)
+All three are Redis-stream read timeouts:
+- Stage 1 `Timed out waiting for job result on kubeclaw:agent-job-result:...` (301s)
+- Stage 3/4 `Timed out waiting for tool result on kubeclaw:toolresults:...:bash_persist` (60s each)
+
+Stage 4 reads back Stage 3's side effect, so it may be a cascade of one fault.
+Suspect the same shape as the fixed `writeToolError` bug: a stream write missing
+`requestId`, so the reader's `if (obj.requestId !== requestId) continue;` drops
+it and the caller waits the full timeout instead of seeing the real error.
+
+### `minikube-live-bootstrap-audit` (2/9/0)
+Every failure is `executeTool(bootstrap_audit_log) failed:` **with an empty
+message after the colon** -- the helper swallows the underlying error. Durations
+(24692ms, then 188-853ms) say one precondition collapsed and the rest cascaded,
+i.e. likely ONE fault, not nine. Fixing the helper to surface the real error is
+a prerequisite for diagnosing it.
