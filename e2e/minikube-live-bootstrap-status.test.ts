@@ -340,7 +340,14 @@ describe(
         );
         expect(entry, `expected ${INSTANCE_NAME} in active[]: ${reply}`).toBeDefined();
         expect(entry!.channelType).toBe(CHANNEL_TYPE);
-        expect(entry!.state).toMatch(/^(running|starting|pending)$/);
+        // 'awaiting-dialogue' is a legitimate bootstrap state -- it is the MOST
+        // common one in src/ (13 occurrences vs running 5, pending 4,
+        // starting 2) and is exactly what a skill that asks the admin a
+        // question sits in. The original regex omitted it, so this assertion
+        // failed against correct product behaviour.
+        expect(entry!.state).toMatch(
+          /^(running|starting|pending|awaiting-dialogue)$/,
+        );
       },
       90_000,
     );
