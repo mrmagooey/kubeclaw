@@ -3405,6 +3405,29 @@ export function _setSpecialistCatalogForTesting(
   specialistCatalog = catalog;
 }
 
+/**
+ * Compute the set of Redis control-channel names this channel pod must
+ * subscribe to.
+ *
+ * A channel pod has two identities: `instanceName` (KUBECLAW_CHANNEL, unique
+ * per bootstrap, e.g. 'irc-work') and `channelType` (KUBECLAW_CHANNEL_TYPE,
+ * the bare adapter type, e.g. 'irc'). Per-instance commands (configure) are
+ * addressed by instance name (src/k8s/channel-lifecycle.ts). But
+ * notifyAllChannels() in src/capabilities/registry.ts broadcasts
+ * capabilities_update to bare TYPE names (KNOWN_CHANNELS + each spec's
+ * `channels` ACL — documented as type names, e.g. `channels: [telegram]`) and
+ * has no notion of instance names. Subscribing to both means type-addressed
+ * broadcasts and instance-addressed commands both reach the pod; deduped so
+ * the common case (instance name == type, the default single-instance
+ * install) only subscribes once.
+ */
+export function getControlChannelSubscriptions(
+  instanceName: string,
+  channelType: string,
+): string[] {
+  return [...new Set([instanceName, channelType])];
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -3765,39 +3788,47 @@ async function main(): Promise<void> {
     ) => getDirectLLMRunner().writeGroupsSnapshot(gf, im, ag, rj),
   });
 
-  // Subscribe to orchestrator control commands (e.g. reload, configure).
-  startControlChannelWatcher(KUBECLAW_CHANNEL, async (msg) => {
-    if (msg.command === 'reload') {
-      logger.info('Reload command received, reconnecting channel...');
-      channelConnected = false;
-      channelReconnecting = true;
-      for (const ch of channels) {
-        try {
-          await ch.disconnect();
-        } catch (err) {
-          logger.warn({ err }, 'Error disconnecting channel during reload');
+  // Subscribe to orchestrator control commands (e.g. reload, configure,
+  // capabilities_update) on both the instance and type identities — see
+  // getControlChannelSubscriptions() for why both are needed.
+  const controlChannelNames = getControlChannelSubscriptions(
+    KUBECLAW_CHANNEL,
+    KUBECLAW_CHANNEL_TYPE,
+  );
+  for (const name of controlChannelNames) {
+    startControlChannelWatcher(name, async (msg) => {
+      if (msg.command === 'reload') {
+        logger.info('Reload command received, reconnecting channel...');
+        channelConnected = false;
+        channelReconnecting = true;
+        for (const ch of channels) {
+          try {
+            await ch.disconnect();
+          } catch (err) {
+            logger.warn({ err }, 'Error disconnecting channel during reload');
+          }
         }
+        channels.length = 0;
+        const newChannel = factory!(channelOpts);
+        if (!newChannel) {
+          logger.error(
+            { channel: KUBECLAW_CHANNEL },
+            'Channel factory returned null during reload',
+          );
+          return;
+        }
+        await connectWithRetry(newChannel);
+        channels.push(newChannel);
+        logger.info('Channel reloaded successfully');
+      } else if (msg.command === 'capabilities_update') {
+        await handleCapabilitiesUpdate(msg);
+      } else if (msg.command === 'configure') {
+        await handleConfigure(msg, channelOpts, channels);
+      } else {
+        logger.warn({ command: msg.command }, 'Unknown control command');
       }
-      channels.length = 0;
-      const newChannel = factory!(channelOpts);
-      if (!newChannel) {
-        logger.error(
-          { channel: KUBECLAW_CHANNEL },
-          'Channel factory returned null during reload',
-        );
-        return;
-      }
-      await connectWithRetry(newChannel);
-      channels.push(newChannel);
-      logger.info('Channel reloaded successfully');
-    } else if (msg.command === 'capabilities_update') {
-      await handleCapabilitiesUpdate(msg);
-    } else if (msg.command === 'configure') {
-      await handleConfigure(msg, channelOpts, channels);
-    } else {
-      logger.warn({ command: msg.command }, 'Unknown control command');
-    }
-  });
+    });
+  }
 
   queue.setProcessMessagesFn(processGroupMessages);
   recoverPendingMessages();

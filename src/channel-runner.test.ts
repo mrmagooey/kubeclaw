@@ -147,6 +147,7 @@ vi.mock('./router.js', async (importOriginal) => {
 
 import {
   folderPrefixForChannel,
+  getControlChannelSubscriptions,
   _buildShutdown,
   dispatchSkillsCommandIfApplicable,
   handleSecretCommand,
@@ -197,6 +198,28 @@ describe('folderPrefixForChannel', () => {
     expect(folderPrefixForChannel('whatsapp')).toBe('wa');
     expect(folderPrefixForChannel('matrix')).toBe('mat');
     expect(folderPrefixForChannel('imessage')).toBe('imsg');
+  });
+});
+
+describe('getControlChannelSubscriptions', () => {
+  // Regression test for the capabilities_update delivery bug: a bootstrap
+  // instance (KUBECLAW_CHANNEL) named differently from its adapter type
+  // (KUBECLAW_CHANNEL_TYPE) must still receive type-addressed broadcasts
+  // (notifyAllChannels in src/capabilities/registry.ts targets bare types),
+  // while per-instance commands still reach it via the instance name.
+  it('subscribes to both instance and type when they differ (multi-instance / custom instance name)', () => {
+    expect(getControlChannelSubscriptions('e2e-http', 'http')).toEqual([
+      'e2e-http',
+      'http',
+    ]);
+    expect(getControlChannelSubscriptions('irc-work', 'irc')).toEqual([
+      'irc-work',
+      'irc',
+    ]);
+  });
+
+  it('dedupes to a single subscription when instance name equals type (default single-instance case)', () => {
+    expect(getControlChannelSubscriptions('http', 'http')).toEqual(['http']);
   });
 });
 
