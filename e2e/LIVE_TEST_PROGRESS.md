@@ -449,3 +449,62 @@ live-target usage: **6 run, 6 FAIL** (`capabilities`, `capability-lifecycle`,
 
 **Rule this re-learns:** always read passed/failed/skipped together. A rising
 pass count can mean tests stopped running, not that they started working.
+| 47 | `minikube-live-tasks` | PASS | 4/0/0 | 367s |  |
+| 48 | `minikube-live` | FAIL | 3/4/0 | 244s |  |
+| 49 | `minikube-live-tool-pods` | FAIL | 1/1/0 | 530s |  |
+| 50 | `minikube-live-transcription` | PASS | 0/0/4 | 632s |  |
+| 51 | `minikube-live-web-fetch` | PASS | 1/0/0 | 254s |  |
+| 52 | `minikube-live-web-search` | PASS | 1/0/0 | 251s |  |
+
+---
+
+# SWEEP COMPLETE — all 52 files
+
+| status | files |
+|---|---|
+| PASS with real assertions | **19** |
+| PASS but every test skipped (vacuous) | **7** |
+| FAIL | 25 |
+| SETUP-FAIL | 1 |
+
+Test totals: **141 passed / 88 failed / 29 skipped** (258).
+
+Cluster stayed healthy for the entire sweep -- no etcd wedge, no API-server
+crash loop, load never above ~4. Running one file at a time was the thing that
+made a completable run possible at all.
+
+## The 26 failing files by cause
+
+| cause | files | kind |
+|---|---|---|
+| **exec-into-orchestrator SIGKILL** | 6 | harness |
+| **wrong channel deployment name** | 7 | harness |
+| not yet attributed | 12 | mixed / unknown |
+
+**13 of 26 failures (50%) are two harness bugs.** Neither is a product defect.
+
+Attributed:
+- SIGKILL (6): `bootstrap-audit`, `bootstrap-skill-registry`, `bootstrap-status`,
+  `channel-declarative-install-remove`, `channel-manifest-registry`,
+  `channel-sidecar`
+- Wrong name (7): `capabilities`, `capability-lifecycle`, `combined-journey`,
+  `http-misc`, `network-policy`, `orchestrator-restart`, `phase-3-pipeline`
+
+Unattributed (12): `agent-catalog`, `bootstrap-hash-mismatch`,
+`bootstrap-timeout`, `browser`, `channel-imessage-bootstrap`,
+`channel-irc-bootstrap`, `channel-telegram-bootstrap`, `channel-upgrade`,
+`channel-whatsapp-bootstrap`, `execute-agent`, `failures`, `tool-pods`.
+Of these, 6 already have proposed fixes from review (irc container name,
+bootstrap-timeout 429 retry, hash-mismatch PVC finalizer, browser assertion,
+imessage/whatsapp missing skip guard); `telegram` is a suspected model-
+sensitivity issue; `agent-catalog` remains BLOCKED pending live capture.
+
+## Next phase
+
+1. Apply the staged fixes (they were deliberately held back so this baseline
+   stayed attributable).
+2. Re-run ONLY the affected files, one at a time, and confirm each cause
+   actually resolves. A diagnosis is not confirmed until the fix moves the
+   result.
+3. Re-run `agent-catalog` last, with live capture, since it is the one
+   candidate for a genuine product defect.
