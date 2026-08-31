@@ -23,6 +23,7 @@ import { readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { installCertManager } from '../setup/cert-manager.js';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY } from './lib/live-llm.js';
+import { reclaimPort } from './lib/port-forward.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const RELEASE = 'kubeclaw-live';
@@ -55,6 +56,34 @@ export let KUBECLAW_LIVE_ADMIN_PASS = '';
 // Port 18090 — local port-forward for the in-cluster test OIDC provider.
 // Tests use this to follow the authorize redirect from the host.
 export const KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT = 18090;
+
+/**
+ * Every local port this suite forwards. Reclaimed before globalSetup spawns
+ * any forward.
+ *
+ * Why this is needed: these forwards are detached `bash -c 'while true; do
+ * kubectl ...; done'` wrappers, so they SURVIVE a killed run by design -- that
+ * is what makes them outlive vitest's fork transitions. A run that dies before
+ * teardown therefore always leaks one, and the next run cannot bind the port.
+ * Observed exactly that: `channel-manifest-registry` executed 0/0 tests because
+ * an orphaned kubectl still held :14083
+ * ("bind: address already in use" x6, globalSetup never completed).
+ *
+ * `reclaimPort` (e2e/lib/port-forward.ts) kills the WRAPPERS first -- killing
+ * only the kubectl lets the wrapper respawn it within its sleep interval, so
+ * eviction never converges -- then evicts whoever still owns the socket by PID.
+ */
+const KUBECLAW_LIVE_ALL_LOCAL_PORTS = [
+  KUBECLAW_LIVE_HTTP_LOCAL_PORT,
+  KUBECLAW_LIVE_REDIS_LOCAL_PORT,
+  KUBECLAW_LIVE_OAUTH_WEBCHAT_LOCAL_PORT,
+  KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
+  KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT,
+];
+
+function reclaimAllLivePorts(): void {
+  for (const port of KUBECLAW_LIVE_ALL_LOCAL_PORTS) reclaimPort(port);
+}
 export const KUBECLAW_LIVE_OAUTH_WEBCHAT_USER = 'alice@test.local';
 // Cookie secret must be ≥32 chars (enforced by parseConfig).
 export const KUBECLAW_LIVE_OAUTH_WEBCHAT_COOKIE_SECRET =
@@ -921,6 +950,8 @@ async function bootstrapHttpChannel(): Promise<void> {
 }
 
 async function startPortForward(): Promise<void> {
+  // Evict orphans from any previously-killed run before binding anything.
+  reclaimAllLivePorts();
   // The bootstrapped channel Service is named after the bootstrap instance
   // (kubeclaw-channel-<instance>), NOT the old helm channel name. The http
   // bootstrap in global setup uses instance "e2e-http", so the Service is
