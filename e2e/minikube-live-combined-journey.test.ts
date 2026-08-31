@@ -33,7 +33,7 @@ const JOURNEY_CAP_NAME = 'journey-test-mcp';
 const JOURNEY_CAP_IMAGE = 'kubeclaw-test-mcp:latest';
 const CAP_SERVICE = `kubeclaw-cap-${JOURNEY_CAP_NAME}`;
 const CAP_LABEL = `app=${CAP_SERVICE}`;
-const CHANNEL_LABEL = 'app=kubeclaw-channel-http';
+const CHANNEL_LABEL = 'app=kubeclaw-channel-e2e-http';
 const AGENT_LABEL = `app=kubeclaw-agent,kubeclaw/group=${GROUP_FOLDER}`;
 const HTTP_URL = `http://127.0.0.1:${KUBECLAW_LIVE_HTTP_LOCAL_PORT}`;
 
@@ -237,7 +237,7 @@ describe('Minikube-live: combined journey across one agent channel', () => {
     let logsMatched = false;
     let lastLogs = '';
     while (Date.now() < logDeadline) {
-      const logs = kubectl(['logs', '-n', NAMESPACE, 'deployment/kubeclaw-channel-http', '--tail=2000']);
+      const logs = kubectl(['logs', '-n', NAMESPACE, 'deployment/kubeclaw-channel-e2e-http', '--tail=2000']);
       if (logs.ok) {
         lastLogs = logs.stdout;
         if (logPattern.test(logs.stdout)) { logsMatched = true; break; }

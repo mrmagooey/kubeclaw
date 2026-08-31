@@ -345,7 +345,7 @@ describe('Minikube-live: capability lifecycle (install → update → reapply)',
         while (Date.now() < channelNotifyDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             const reconfLines = logs.stdout
@@ -455,7 +455,7 @@ describe('Minikube-live: capability lifecycle (install → update → reapply)',
         while (Date.now() < reconfDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             const reconfLines = logs.stdout
@@ -488,7 +488,7 @@ describe('Minikube-live: capability lifecycle (install → update → reapply)',
         // We accept either outcome — pod may or may not be Ready yet.
         const logsNow = kubectl([
           'logs', '-n', NAMESPACE,
-          'deployment/kubeclaw-channel-http', '--tail=5000',
+          'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
         ]);
         const connectionAttempted = logsNow.stdout.includes(CAP_TOOLS_UPDATE) &&
           (logsNow.stdout.includes('Connected to MCP server') ||
@@ -587,7 +587,7 @@ describe('Minikube-live: capability lifecycle (install → update → reapply)',
         while (Date.now() < httpCountDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             // Any reconfiguration line with count=1 that is post-install.
@@ -640,7 +640,7 @@ describe('Minikube-live: capability lifecycle (install → update → reapply)',
         while (Date.now() < count0Deadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             const reconfLines = logs.stdout
@@ -687,7 +687,7 @@ describe('Minikube-live: capability lifecycle (install → update → reapply)',
         while (Date.now() < ircAclDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             const reconfLines = logs.stdout

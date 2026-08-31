@@ -590,7 +590,7 @@ describe('Minikube-live: orchestrator restart resilience', () => {
       // Capture the channel pod restart count before the rollout.
       const restartsBefore = kubectl([
         'get', 'pods', '-n', NAMESPACE,
-        '-l', 'app=kubeclaw-channel-http',
+        '-l', 'app=kubeclaw-channel-e2e-http',
         '-o', 'jsonpath={.items[0].status.containerStatuses[0].restartCount}',
       ]);
       expect(restartsBefore.ok, `kubectl get pods failed: ${restartsBefore.stderr}`).toBe(true);
@@ -606,7 +606,7 @@ describe('Minikube-live: orchestrator restart resilience', () => {
       // Channel pod restart count must be unchanged.
       const restartsAfter = kubectl([
         'get', 'pods', '-n', NAMESPACE,
-        '-l', 'app=kubeclaw-channel-http',
+        '-l', 'app=kubeclaw-channel-e2e-http',
         '-o', 'jsonpath={.items[0].status.containerStatuses[0].restartCount}',
       ]);
       expect(restartsAfter.ok, `kubectl get pods failed after restart: ${restartsAfter.stderr}`).toBe(true);
@@ -666,7 +666,7 @@ describe('Minikube-live: orchestrator restart resilience', () => {
       let capUpdateSeen = false;
       while (Date.now() < capUpdateDeadline) {
         const logs = kubectl([
-          'logs', 'deployment/kubeclaw-channel-http',
+          'logs', 'deployment/kubeclaw-channel-e2e-http',
           '-n', NAMESPACE, '--tail=3000',
         ]);
         if (logs.ok) {

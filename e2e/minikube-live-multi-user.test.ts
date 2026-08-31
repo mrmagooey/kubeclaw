@@ -126,7 +126,7 @@ async function readResultStream(
 function getChannelPodName(): string {
   const r = kubectl([
     'get', 'pods', '-n', NAMESPACE,
-    '-l', 'app=kubeclaw-channel-http',
+    '-l', 'app=kubeclaw-channel-e2e-http',
     '-o', 'jsonpath={.items[0].metadata.name}',
   ]);
   const name = r.stdout.trim();

@@ -301,7 +301,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
     while (Date.now() < syncDeadline) {
       const logs = kubectl([
         'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
+        'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
       ]);
       if (
         logs.ok &&
@@ -338,7 +338,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
     //    substituted → [Voice: ...]) is what matters; the exact transcript text
     //    is informational only.
     const channelPods = kubectl([
-      'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+      'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
       '-o', 'jsonpath={.items[0].metadata.name}',
     ]);
     const channelPod = channelPods.ok ? channelPods.stdout.trim() : '';
@@ -458,7 +458,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
 
       const logs = kubectl([
         'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
+        'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
       ]);
       expect(logs.ok, `kubectl logs failed: ${logs.stderr}`).toBe(true);
 
@@ -487,7 +487,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
 
       // Locate the channel pod for exec-based assertions.
       const channelPods = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
         '-o', 'jsonpath={.items[0].metadata.name}',
       ]);
       expect(channelPods.ok, `failed to get channel pod: ${channelPods.stderr}`).toBe(true);
@@ -527,7 +527,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
         // related log line, OR we check the persisted conversation row directly.
         const logs = kubectl([
           'logs', '-n', NAMESPACE,
-          'deployment/kubeclaw-channel-http', '--tail=5000',
+          'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
         ]);
 
         if (logs.ok) {
@@ -686,7 +686,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
       // preprocessor was invoked for this turn (any log from the chain).
       const finalLogs = kubectl([
         'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
+        'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
       ]);
       if (finalLogs.ok) {
         const postTurnLines = finalLogs.stdout.split('\n').filter((l) => {
@@ -737,7 +737,7 @@ describe('Minikube-live: transcription capability install → voice marker → t
       // So no logger call is made for marker-free turns.
       const logs = kubectl([
         'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
+        'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
       ]);
       expect(logs.ok, `kubectl logs failed: ${logs.stderr}`).toBe(true);
 

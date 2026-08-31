@@ -155,7 +155,7 @@ describe('Minikube-live: real-user flow through helm-deployed kubeclaw', () => {
     for (const sel of [
       'app=kubeclaw-orchestrator',
       'app=kubeclaw-redis',
-      'app=kubeclaw-channel-http',
+      'app=kubeclaw-channel-e2e-http',
     ]) {
       const r = kubectl([
         'get', 'pods', '-n', NAMESPACE, '-l', sel,
@@ -211,7 +211,7 @@ describe('Minikube-live: real-user flow through helm-deployed kubeclaw', () => {
       s.on('error', (e) => { console.error('connect-error:', e.message); process.exit(3); });
     `;
     const pods = kubectl([
-      'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+      'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
       '-o', 'jsonpath={.items[0].metadata.name}',
     ]);
     expect(pods.ok).toBe(true);
@@ -252,7 +252,7 @@ describe('Minikube-live: real-user flow through helm-deployed kubeclaw', () => {
   it("first message auto-registers the user's group in the channel pod's SQLite", () => {
     expect(provisioned).toBe(true);
     const pods = kubectl([
-      'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+      'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
       '-o', 'jsonpath={.items[0].metadata.name}',
     ]);
     expect(pods.ok).toBe(true);
@@ -325,7 +325,7 @@ describe('Minikube-live: real-user flow through helm-deployed kubeclaw', () => {
       // Capture the current pod's name before deleting, so we can wait for
       // a different (new) pod to come up afterwards.
       const oldPod = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
         '-o', 'jsonpath={.items[0].metadata.name}',
       ]);
       expect(oldPod.ok, `get old pod failed: ${oldPod.stderr}`).toBe(true);
@@ -337,7 +337,7 @@ describe('Minikube-live: real-user flow through helm-deployed kubeclaw', () => {
       // spawnSync timeout; --wait=false returns immediately and we poll for
       // the new pod's readiness ourselves.
       const restart = kubectl([
-        'delete', 'pod', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+        'delete', 'pod', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
         '--wait=false',
       ]);
       expect(restart.ok, `delete pod failed: ${restart.stderr}`).toBe(true);
@@ -347,7 +347,7 @@ describe('Minikube-live: real-user flow through helm-deployed kubeclaw', () => {
       let newPodReady = false;
       while (Date.now() < deadline) {
         const r = kubectl([
-          'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+          'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
           '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.conditions[?(@.type=="Ready")].status}{"\\n"}{end}',
         ]);
         if (r.ok) {

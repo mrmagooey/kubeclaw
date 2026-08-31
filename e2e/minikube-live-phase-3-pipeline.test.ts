@@ -490,7 +490,7 @@ describe.skipIf(!providerAvailable)(
         const pods = spawnSync(
           'kubectl',
           [
-            'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+            'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
             '-o', 'jsonpath={.items[0].metadata.name}',
           ],
           { encoding: 'utf8', stdio: 'pipe', timeout: 10_000 },

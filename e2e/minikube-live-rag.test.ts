@@ -364,7 +364,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
         'logs',
         '-n',
         NAMESPACE,
-        'deployment/kubeclaw-channel-http',
+        'deployment/kubeclaw-channel-e2e-http',
         '--tail=5000',
       ]);
       if (
@@ -507,7 +507,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
       'logs',
       '-n',
       NAMESPACE,
-      'deployment/kubeclaw-channel-http',
+      'deployment/kubeclaw-channel-e2e-http',
       '--tail=5000',
     ]);
     const ragLogAlreadySeen =
@@ -529,7 +529,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
       '-n',
       NAMESPACE,
       '-l',
-      'app=kubeclaw-channel-http',
+      'app=kubeclaw-channel-e2e-http',
       '-o',
       'jsonpath={.items[0].metadata.name}',
     ]);
@@ -689,7 +689,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
       '-n',
       NAMESPACE,
       '-l',
-      'app=kubeclaw-channel-http',
+      'app=kubeclaw-channel-e2e-http',
       '-o',
       'jsonpath={.items[0].metadata.name}',
     ]);
@@ -871,7 +871,7 @@ describe('Minikube-live: RAG capability installed at runtime + indexing verified
       'logs',
       '-n',
       NAMESPACE,
-      'deployment/kubeclaw-channel-http',
+      'deployment/kubeclaw-channel-e2e-http',
       '--tail=5000',
     ]);
     expect(

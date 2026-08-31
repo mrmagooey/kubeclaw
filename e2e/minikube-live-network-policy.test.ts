@@ -139,7 +139,7 @@ describe('Minikube-live: NetworkPolicy enforcement', () => {
   let enforcingCni: boolean = false;
 
   beforeAll(() => {
-    channelPod = getRunningPod('app=kubeclaw-channel-http');
+    channelPod = getRunningPod('app=kubeclaw-channel-e2e-http');
     orchestratorPod = getRunningPod('app=kubeclaw-orchestrator');
     capabilityPod = getRunningPod('app=kubeclaw-cap-test-embed');
     enforcingCni = detectEnforcingCni();

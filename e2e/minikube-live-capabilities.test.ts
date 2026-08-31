@@ -360,7 +360,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         'logs',
         '-n',
         NAMESPACE,
-        'deployment/kubeclaw-channel-http',
+        'deployment/kubeclaw-channel-e2e-http',
         '--tail=2000',
       ]);
       expect(r.ok, `kubectl logs failed: ${r.stderr}`).toBe(true);
@@ -392,7 +392,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         'logs',
         '-n',
         NAMESPACE,
-        'deployment/kubeclaw-channel-http',
+        'deployment/kubeclaw-channel-e2e-http',
         '--tail=2000',
       ]);
       expect(r.ok, `kubectl logs failed: ${r.stderr}`).toBe(true);
@@ -424,7 +424,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         '-n',
         NAMESPACE,
         '-l',
-        'app=kubeclaw-channel-http',
+        'app=kubeclaw-channel-e2e-http',
         '-o',
         'jsonpath={.items[0].metadata.name}',
       ]);
@@ -669,7 +669,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
       // Channel pod log must NOT mention the scoped capability name.
       const logs = kubectl([
         'logs', '-n', NAMESPACE,
-        'deployment/kubeclaw-channel-http', '--tail=5000',
+        'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
       ]);
       expect(logs.ok).toBe(true);
       // It is OK if the McpManager log mentions ALL servers it considered, but
@@ -756,7 +756,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         while (Date.now() < syncDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=3000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=3000',
           ]);
           if (
             logs.ok &&
@@ -821,7 +821,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         while (Date.now() < postSyncDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             // Accept any sync line whose JSON "time" field (ms epoch) is after
@@ -957,7 +957,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         // and POST a tools/list to confirm record_test_message is served.
         const channelPods = kubectl([
           'get', 'pods', '-n', NAMESPACE,
-          '-l', 'app=kubeclaw-channel-http',
+          '-l', 'app=kubeclaw-channel-e2e-http',
           '-o', 'jsonpath={.items[0].metadata.name}',
         ]);
         expect(channelPods.ok).toBe(true);
@@ -1030,7 +1030,7 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         while (Date.now() < toolCountDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-http', '--tail=5000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (logs.ok) {
             lastLogTail = logs.stdout;

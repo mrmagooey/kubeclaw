@@ -338,7 +338,7 @@ describe('Minikube-live: HTTP-misc (http capability deploy + image attachment)',
 
       // Locate the channel pod.
       const podsR = kubectl([
-        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-http',
+        'get', 'pods', '-n', NAMESPACE, '-l', 'app=kubeclaw-channel-e2e-http',
         '-o', 'jsonpath={.items[0].metadata.name}',
       ]);
       expect(podsR.ok, `get channel pod failed: ${podsR.stderr}`).toBe(true);
