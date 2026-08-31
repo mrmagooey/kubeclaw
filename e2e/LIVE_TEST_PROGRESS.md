@@ -781,3 +781,48 @@ diagnosis.
 
 6 of 7 are test-harness bugs. The single product defect would have silently
 broken capability notifications for every multi-instance channel in production.
+
+---
+
+# Scorecard (composite: 16 files re-run, 36 at sweep baseline)
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| full-sweep baseline | 141 | 88 | 29 |
+| current | **179** | **46** | 33 |
+| delta | **+38** | **-42** | +4 |
+
+**Caveats, because the headline overstates it:**
+- This is a COMPOSITE. 16 files were re-run individually; 36 still carry
+  baseline numbers. A real full sweep may differ.
+- `skipped` rose by 4: `whatsapp` is now honestly skip-guarded, i.e. 4 tests
+  stopped running rather than started passing.
+- `Executed 0/0` runs are EXCLUDED from the tally -- they ran nothing and would
+  otherwise read as zero-failure passes.
+- The two newest product fixes (registry persistence, frontmatter quote
+  stripping) are NOT in these numbers; they need an image rebuild, and
+  `bootstrap-skill-registry` (7/7) and `channel-manifest-registry` (4/4) are
+  exactly the files they target.
+
+Seven files are now fully green that were not before.
+
+## Nine causes: 6 harness, 3 product
+
+| # | cause | kind |
+|---|---|---|
+| 1 | exec-into-orchestrator OOM (512Mi cgroup) | harness |
+| 2 | wrong channel Deployment name (41 uses, 11 files) | harness |
+| 3 | imessage/whatsapp assert on never-created resources | harness |
+| 4 | oauth port-forward hot loop | harness |
+| 5 | **`capabilities_update` published to wrong channel name** | **PRODUCT** |
+| 6 | stale `awaiting-dialogue` state regex | harness |
+| 7 | leaked port-forwards block globalSetup (`0/0` runs) | harness |
+| 8 | **admin registry writes never persisted (`saveDatabase`)** | **PRODUCT** |
+| 9 | **frontmatter quotes not stripped for channelType/manifestVersion** | **PRODUCT** |
+
+Cause 8 is the most serious operationally: `src/db.ts` is in-memory sql.js, so a
+`db.run()` without `saveDatabase()` survives only in the live process. Any
+orchestrator restart silently reverted admin channel-manifest overrides to the
+Helm baseline. It surfaced only because the e2e harness spawns a fresh process
+per tool call, making the missing write visible immediately -- in production it
+would hide until a restart.
