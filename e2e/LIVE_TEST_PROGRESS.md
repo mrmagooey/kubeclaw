@@ -747,3 +747,37 @@ DID work (that assertion no longer appears). Re-running all three.
 
 **Standing rule reinforced: `Executed 0/0` is not a pass.** Always read the
 executed count, not just passed/failed.
+
+## SIGKILL cluster: final state (all 6 files, fixes applied)
+
+`bindfail=0` and `exit137=0` on every re-run -- both the memory fix and the port
+reclaim hold.
+
+| file | before | after |
+|---|---|---|
+| `channel-declarative-install-remove` | 1/2/0 | **PASS 3/0/0** |
+| `channel-sidecar` | 1/2/0 | **PASS 3/0/0** |
+| `bootstrap-audit` | 2/9/0 | 8/3/0 |
+| `bootstrap-skill-registry` | 0/14/0 | 7/7/0 |
+| `channel-manifest-registry` | 0/8/0 | 4/4/0 |
+| `bootstrap-status` | 0/6/0 | 2/4/0 |
+| **cluster total** | **4 passed / 41 failed** | **27 passed / 18 failed** |
+
+23 more tests pass; 2 files fully green. `bootstrap-status`'s 2/4 is now
+uncontaminated (bindfail=0), so those 4 failures are real and need their own
+diagnosis.
+
+## Causes found so far (7)
+
+| # | cause | kind | status |
+|---|---|---|---|
+| 1 | exec-into-orchestrator OOM (512Mi cgroup) | harness | fixed, exit137 6/6 -> 0 |
+| 2 | wrong channel Deployment name (41 uses, 11 files) | harness | fixed, 3 files green |
+| 3 | imessage/whatsapp assert on never-created resources | harness | guarded |
+| 4 | oauth port-forward hot loop (2419 spawns/19min) | harness | throttled |
+| 5 | **`capabilities_update` published to wrong channel name** | **PRODUCT** | fixed + mechanism verified |
+| 6 | stale `awaiting-dialogue` state regex | harness | fixed |
+| 7 | leaked port-forwards block globalSetup (0/0 runs) | harness | fixed via shared `reclaimPort` |
+
+6 of 7 are test-harness bugs. The single product defect would have silently
+broken capability notifications for every multi-instance channel in production.
