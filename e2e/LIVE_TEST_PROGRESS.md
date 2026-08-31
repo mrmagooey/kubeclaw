@@ -334,3 +334,40 @@ LLM-behaviour-dependent assertion, not a missing resource. This is the first
 candidate for **model sensitivity** after the switch to `z-ai/glm-5.3`
 (the suite previously assumed a different model). Needs its own investigation;
 do not lump it in with imessage/whatsapp.
+| 31 | `minikube-live-combined-journey` | FAIL | 2/4/0 | 771s |  |
+| 32 | `minikube-live-concurrent-installs` | PASS | 4/0/0 | 305s |  |
+| 33 | `minikube-live-database-capability` | PASS | 0/0/8 | 582s |  |
+| 34 | `minikube-live-data-facade` | PASS | 13/0/0 | 229s |  |
+
+## Wrong-channel-name prediction: CONFIRMED on combined-journey
+
+`combined-journey` had not run when the prediction was made. It then failed with
+exactly the predicted signature, and no SIGKILL:
+
+```
+channel pod (app=kubeclaw-channel-http) not Ready within 120 s
+Error from server (NotFound): deployments.apps "kubeclaw-channel-http" not found   (x2)
+```
+
+That is 3 of 13 wrong-name files run, all 3 FAIL. 10 still pending.
+
+## POSSIBLE FOURTH CAUSE: agent jobs never post to their result stream
+
+Two files time out reading `kubeclaw:agent-job-result:<id>`:
+
+| file | uses wrong channel name? |
+|---|---|
+| `agent-catalog` | **no** (0 occurrences) |
+| `combined-journey` | yes (3) |
+
+Because `agent-catalog` does NOT use the wrong name, its
+`agent-job-result` timeout **cannot** be explained by cause #2 -- so this is
+likely a genuine fourth cause rather than a symptom of the name bug. For
+`combined-journey` the two are confounded and it may simply be downstream of the
+channel never coming up.
+
+This remains **BLOCKED** pending live capture (per the earlier review): at the
+moment of timeout, capture the agent-job pod's own logs, `kubectl describe pod`,
+and `redis-cli XRANGE` on the stream to establish whether anything was ever
+written. Re-run `agent-catalog` alone AFTER fixing causes 1-3, since it is the
+cleanest instance (not confounded by the name bug).
