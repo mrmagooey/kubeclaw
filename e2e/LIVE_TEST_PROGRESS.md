@@ -180,9 +180,12 @@ then ran and produced 2x exit 137.
 | YES | 4 run so far | **4** |
 | no | 15 run so far | **0** |
 
-No exceptions in 19 files. `channel-manifest-registry` and `channel-sidecar`
-have not run yet and are predicted to SIGKILL too -- a further live test of the
-hypothesis.
+No exceptions in 19 files. `channel-manifest-registry` then ran and produced
+**4x exit 137 (0/8/0)** -- prediction confirmed a second time, now 5 for 5.
+`channel-sidecar` is the last untested file with the pattern.
+
+**Running tally at 25 files: 12 PASS / 13 FAIL, and 5 of those 13 failures are
+this single cause.**
 
 ### Classification
 
@@ -216,3 +219,18 @@ newer orchestrator writes. Flagged, not chased.
 Confidence: the correlation is exact and was validated prospectively. What is
 NOT proven is that this alone crosses 512Mi -- that needs `kubectl top`/events
 captured live (metrics API is currently disabled on this cluster).
+| 20 | `minikube-live-channel-imessage-bootstrap` | FAIL | 1/2/0 | 208s |  |
+| 21 | `minikube-live-channel-irc-bootstrap` | FAIL | 4/2/0 | 386s |  |
+| 22 | `minikube-live-channel-manifest-registry` | FAIL | 0/8/0 | 278s |  |
+| 23 | `minikube-live-channel-matrix-bootstrap` | PASS | 0/0/3 | 209s |  |
+| 24 | `minikube-live-channel-multi-replica` | PASS | 6/0/0 | 246s |  |
+| 25 | `minikube-live-channel-oauth-bootstrap` | PASS | 5/0/0 | 358s |  |
+
+## Failure attribution at 25 files
+
+| cause | files |
+|---|---|
+| exec-into-orchestrator SIGKILL (one harness bug) | `bootstrap-audit`, `bootstrap-skill-registry`, `bootstrap-status`, `channel-declarative-install-remove`, `channel-manifest-registry` |
+| not yet diagnosed | `agent-catalog`, `bootstrap-hash-mismatch`, `bootstrap-timeout`, `browser`, `capabilities`, `capability-lifecycle`, `channel-imessage-bootstrap`, `channel-irc-bootstrap` |
+
+The raw FAIL count (13) overstates how much is wrong: 5 of those are one fix.
