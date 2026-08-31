@@ -234,3 +234,58 @@ captured live (metrics API is currently disabled on this cluster).
 | not yet diagnosed | `agent-catalog`, `bootstrap-hash-mismatch`, `bootstrap-timeout`, `browser`, `capabilities`, `capability-lifecycle`, `channel-imessage-bootstrap`, `channel-irc-bootstrap` |
 
 The raw FAIL count (13) overstates how much is wrong: 5 of those are one fix.
+| 26 | `minikube-live-channel-sidecar` | FAIL | 1/2/0 | 385s |  |
+| 27 | `minikube-live-channel-src-push` | PASS | 4/0/0 | 311s |  |
+
+## SIGKILL prediction closed out: 6/6
+
+`channel-sidecar` was the last untested file with the exec-into-orchestrator
+pattern. It produced **2x exit 137 (FAIL 1/2/0)**. Final tally:
+
+| uses exec-into-orchestrator | files | with SIGKILL |
+|---|---|---|
+| YES | 6 | **6** |
+| no | 20 | **0** |
+
+No exceptions across 26 files, and three of the six were predicted before they
+ran. This is as close to a controlled experiment as this suite allows.
+
+## SECOND ROOT CAUSE: tests target a channel Deployment that does not exist
+
+globalSetup bootstraps the shared HTTP channel as instance `e2e-http`
+(`e2e/minikube-live-setup.ts:658`), producing `kubeclaw-channel-e2e-http`.
+The passing `channel-http-bootstrap` test uses that name correctly.
+
+**13 files hardcode `kubeclaw-channel-http`** -- no `e2e-` prefix, an object that
+never exists:
+
+```
+'deployment/kubeclaw-channel-http'
+'app=kubeclaw-channel-http'
+```
+
+Tests that go via the port-forward or Redis IPC pass; any test doing `kubectl
+get/logs deployment/... -l app=kubeclaw-channel-http` gets NotFound. Where that
+result is swallowed by an `if (r.ok)` guard it degrades to an empty log scrape,
+which then fails as `expected false to be true` -- indistinguishable from a real
+product defect. (Same shape as a past incident: selector `kubeclaw.io/pod-type`
+matched 0 pods and burned a 300s timeout.)
+
+### Status of the 13
+
+| ran | result |
+|---|---|
+| `capabilities` | FAIL 5/6/0 |
+| `capability-lifecycle` | FAIL 1/3/0 |
+
+**11 pending and predicted to fail on this**: `combined-journey`,
+`execute-agent`, `http-misc`, `llm-broker`, `multi-user`, `network-policy`,
+`orchestrator-restart`, `phase-3-pipeline`, `rag`, `transcription`, and
+`minikube-live` itself.
+
+The reviewer that found this reported it as affecting "4 more files"; the actual
+count is 13. Verified by grepping for the literal not followed by `-` or an
+alphanumeric, so `kubeclaw-channel-http-echo` is correctly excluded.
+
+Fix: one string, `kubeclaw-channel-http` -> `kubeclaw-channel-e2e-http`, in 13
+files. Better: hoist the name into a shared constant so it cannot drift again.
