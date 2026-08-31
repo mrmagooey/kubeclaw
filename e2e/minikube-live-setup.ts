@@ -643,6 +643,21 @@ async function helmInstall(): Promise<void> {
     'bootstrap.skills.bootstrap-oauth-webchat=helm/kubeclaw/files/bootstrap-skills/bootstrap-oauth-webchat.md',
     '--set-file',
     'bootstrap.skills.bootstrap-http=helm/kubeclaw/files/bootstrap-skills/bootstrap-http.md',
+    '--set',
+    // 6 live files drive admin-shell tools via `kubectl exec ... node -e
+    // "import(admin-shell.js)"`, which runs a FRESH Node process inside the
+    // orchestrator's own container -- and therefore inside its memory cgroup.
+    // Each such call re-imports the full admin-shell graph and re-runs
+    // initDatabase() (src/db.ts:652), loading the whole sql.js DB into memory
+    // and writing it back out. At the 512Mi chart default that repeatedly
+    // OOM-killed the orchestrator: exit 137 in 6/6 files using the pattern,
+    // 0/20 in files without it. Two of those files scored 0 passes.
+    //
+    // Raised for E2E ONLY. This is a test-harness artifact -- no production
+    // path execs a second Node process into the orchestrator -- so the chart
+    // default stays 512Mi. The real fix is to stop spawning a process per
+    // tool call; this unblocks the suite meanwhile.
+    'orchestrator.resources.limits.memory=1536Mi',
   ];
   const install = run('helm', setArgs, { timeout: 240_000, allowFail: true });
   if (!install.ok) {
