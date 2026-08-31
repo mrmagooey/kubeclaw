@@ -645,3 +645,40 @@ Dedupes so the single-instance case (instance == type) subscribes exactly once.
 
 **Not yet verified against the live cluster** -- that is the next step, and the
 only thing that will actually confirm it.
+
+## FIX VERIFIED — outcome AND mechanism
+
+| file | before fix | after fix |
+|---|---|---|
+| `capability-lifecycle` | FAIL 1/3/0 | **PASS 4/0/0** (reproduced twice) |
+| `capabilities` | FAIL 7/4/0 | FAIL **10/1/0** |
+
+Outcome alone is not proof. The first verification run passed but contained
+**no** `kubeclaw:control:` subscribe lines and no `MCP servers reconfigured` --
+the runner log only carries pod output when a test happens to scrape it, and
+teardown had already removed the namespace. So the fix was *unconfirmed* even
+though it was green.
+
+A second run with a concurrent poller captured the pod while it was alive:
+
+```
+POD=kubeclaw-channel-e2e-http-676b686bc8-lmg8r
+"channel":"kubeclaw:control:e2e-http"    <- instance identity
+"channel":"kubeclaw:control:http"        <- type identity (0 hits before the fix)
+```
+
+Complete chain:
+1. **Before**: pod subscribed only to `e2e-http`; `kubeclaw:control:http` had 0
+   hits; the 3 `capabilities_update` tests failed.
+2. **After**: pod subscribes to both; the same 3 tests pass.
+3. **Reproduced**: two consecutive 4/4 runs.
+
+This is why "did it pass?" and "did it pass for the reason I claimed?" are
+separate questions. A guard added earlier in this project's history went green
+while never firing at all.
+
+## Remaining in `capabilities`: 1 failure
+
+`channel pod did not log a sync containing 'temp-mcp-remove' within 60 s` --
+the capability-REMOVE notification path, distinct from install/update, both of
+which now pass. Next thread.
