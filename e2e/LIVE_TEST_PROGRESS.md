@@ -508,3 +508,34 @@ sensitivity issue; `agent-catalog` remains BLOCKED pending live capture.
    result.
 3. Re-run `agent-catalog` last, with live capture, since it is the one
    candidate for a genuine product defect.
+
+---
+
+# Fix phase
+
+## Fix 1 applied: wrong channel Deployment name (commit `eff9f53`)
+
+41 live-target occurrences across 11 files: `kubeclaw-channel-http` ->
+`kubeclaw-channel-e2e-http`, in `deployment/`, `app=` and `pod/` selectors only.
+`helm template` assertions, comments and error strings left alone.
+
+### Verification (a diagnosis is not confirmed until the fix moves the result)
+
+| file | before | after | verdict |
+|---|---|---|---|
+| `http-misc` | FAIL 1/1/0 | **PASS 2/2/0** | fully fixed |
+| `capabilities` | FAIL 5/6/0 | FAIL 7/4/0 | **partially** fixed |
+
+`capabilities` improved by 2 tests and now shows zero `kubeclaw-channel-http not
+found`, zero NotFound for the corrected name, and zero SIGKILL. The important
+signal: its log scrapes now return **real channel-pod output**
+(`{"level":30,...}`) where they previously returned `''`. The deployment now
+resolves, so the remaining 4 assertions are finally being evaluated against real
+data instead of an empty string.
+
+The 4 remaining failures are a genuinely different problem -- the channel logs
+do not contain the expected `capabilities_update` / MCP-connect evidence. That
+is either a real product signal or a changed log format, and it was **masked**
+by the name bug until now. This is the sequential-unmasking pattern: each fix
+reveals the next fault, and a file failing with a DIFFERENT error after a fix is
+progress, not a regression.
