@@ -490,16 +490,35 @@ describe.skipIf(!clusterReachable)(
         // Unfiltered selection + a swallowed error + an unchecked parse, all
         // stacked; the same combination cost several iterations elsewhere in
         // this suite today.
-        const podName = readyChannelPod();
-
-        // Query the actual column values for this row. NOT allowFail: a failed
-        // exec must surface as a failed exec, not as NaN.
-        const result = kube(
-          `exec ${podName} -- python3 -c ` +
-            `"import sqlite3; c=sqlite3.connect('${DB_PATH}'); ` +
-            `r=c.execute(\\"SELECT is_from_me, is_bot_message FROM messages WHERE content='${uniqueText}' LIMIT 1\\"` +
-            `).fetchone(); print(r[0], r[1]) if r else print('NOT FOUND')"`,
-        );
+        // Re-select a Ready pod on EVERY attempt, not once up front. AC4 above
+        // does a rollout restart, and a pod that is Ready when selected can be
+        // terminating by the time `kubectl exec` reaches it -- a time-of-check /
+        // time-of-use gap that surfaced as
+        //   "Command failed: kubectl ... exec kubeclaw-channel-http-... python3"
+        // once the phase ran under enough load to widen the window.
+        //
+        // Still NOT allowFail: after the last attempt the real error is
+        // rethrown, so a genuine exec failure stays a failed exec rather than
+        // decaying into NaN.
+        let result = '';
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            const podName = readyChannelPod();
+            result = kube(
+              `exec ${podName} -- python3 -c ` +
+                `"import sqlite3; c=sqlite3.connect('${DB_PATH}'); ` +
+                `r=c.execute(\\"SELECT is_from_me, is_bot_message FROM messages WHERE content='${uniqueText}' LIMIT 1\\"` +
+                `).fetchone(); print(r[0], r[1]) if r else print('NOT FOUND')"`,
+            );
+            lastErr = undefined;
+            break;
+          } catch (err) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+        if (lastErr) throw lastErr;
 
         expect(result.trim(), 'Row must exist in DB for AC5 query').not.toBe(
           'NOT FOUND',

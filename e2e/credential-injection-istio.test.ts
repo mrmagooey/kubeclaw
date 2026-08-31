@@ -489,7 +489,15 @@ spec:
         `kubectl -n ${NS} wait --for=condition=Ready pod/${BROKER_PROBE_POD} --timeout=120s`,
         { stdio: 'inherit' },
       );
-    });
+      // Explicit 600s budget. This hook does a full mode=istio helm install and
+      // then waits on FIVE separate operations that each carry their own
+      // --timeout=120s (orchestrator, egressgateway, credential-broker and
+      // mock-upstream rollouts, plus the probe pod readiness) -- up to 600s of
+      // inner waiting inside what was the 120s vitest default. The hook budget
+      // was smaller than the operations it contains, so under load it could not
+      // pass even in principle: 'Hook timed out in 120000ms' during a full
+      // three-phase run, while the same file passed on an idle cluster.
+    }, 600_000);
 
     afterAll(() => {
       // Best-effort cleanup of the probe pod.

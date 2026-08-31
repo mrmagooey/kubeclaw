@@ -220,7 +220,13 @@ afterAll(async () => {
     ['delete', 'namespace', NAMESPACE, '--ignore-not-found', '--timeout=60s'],
     { encoding: 'utf8', stdio: 'pipe' },
   );
-}, 60_000);
+  // 180s, NOT 60s. This hook runs an unbounded `helm uninstall` AND a
+  // `kubectl delete namespace --timeout=60s`, so a 60s hook budget was equal to
+  // just ONE of the operations it contains -- it could not pass under load even
+  // in principle. Observed: 'Hook timed out in 60000ms' during a full
+  // three-phase run, while the same file passed when the cluster was idle.
+  // A guard must never have a tighter budget than the thing it guards.
+}, 180_000);
 // ─── 2. Namespace ─────────────────────────────────────────────────────────────
 
 describe('namespace', () => {
