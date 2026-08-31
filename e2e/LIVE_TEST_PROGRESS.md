@@ -717,3 +717,33 @@ expected 0 to be greater than or equal to 1
 
 Running total of distinct causes found: **5** (4 harness, 1 product), plus
 these newly-exposed ones still to classify.
+
+## Round 3: memory fix generalises; a port leak produced two FALSE clean results
+
+With the e2e memory limit raised, `exit 137` is **0 in all six** files that used
+the exec-into-orchestrator pattern. That cause is closed.
+
+| file | before | after | exit137 |
+|---|---|---|---|
+| `channel-declarative-install-remove` | FAIL 1/2/0 | **PASS 3/0/0** | 2 -> 0 |
+| `bootstrap-skill-registry` | FAIL 0/14/0 | FAIL 7/7/0 | 4 -> 0 |
+| `channel-manifest-registry` | FAIL 0/8/0 | **0/0/0 -- ran nothing** | 4 -> 0 |
+| `channel-sidecar` | FAIL 1/2/0 | **0/0/0 -- ran nothing** | 2 -> 0 |
+
+**Two files reported 0 failures while executing 0 tests.** Cause: an orphaned
+`kubectl` from a previously-killed run still held :14083, so globalSetup died
+with `bind: address already in use` and no test ever ran. Read as a failure
+count alone, both look fixed.
+
+Fixed by wiring the shared `reclaimPort()` into globalSetup for all five local
+ports (commit `a27e8ca`). globalSetup previously had ZERO startup reclaim --
+only a teardown `pkill` for the HTTP port. The helper kills the detached
+wrappers FIRST; killing only the kubectl child lets the wrapper respawn it
+within its sleep interval so eviction never converges.
+
+`bootstrap-status` in the same batch is also contaminated -- its 2 new failures
+are `fetch failed`, i.e. the port-forward was down. Its `awaiting-dialogue` fix
+DID work (that assertion no longer appears). Re-running all three.
+
+**Standing rule reinforced: `Executed 0/0` is not a pass.** Always read the
+executed count, not just passed/failed.
