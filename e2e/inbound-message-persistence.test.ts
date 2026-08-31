@@ -525,9 +525,19 @@ describe.skipIf(!clusterReachable)(
         // Still NOT allowFail: after the last attempt the real error is
         // rethrown, so a genuine exec failure stays a failed exec rather than
         // decaying into NaN.
+        // Also retry on 'NOT FOUND', not just on a failed exec. The two probes
+        // in this file have DIFFERENT visibility:
+        //   waitForDbRow -> `grep -c` on the RAW BINARY db file, which matches
+        //                   the text anywhere, including pages SQLite has
+        //                   written but not yet committed as a queryable row;
+        //   this query   -> a real SELECT, which sees only committed rows.
+        // So waitForDbRow can legitimately report "present" a moment before the
+        // row is SELECT-able, and a single query then reads 'NOT FOUND'. Poll
+        // the probe this assertion actually depends on.
         let result = '';
         let lastErr: unknown;
-        for (let attempt = 0; attempt < 4; attempt++) {
+        const deadline = Date.now() + 30_000;
+        for (;;) {
           try {
             const podName = readyChannelPod();
             result = kube(
@@ -537,12 +547,15 @@ describe.skipIf(!clusterReachable)(
                 `).fetchone(); print(r[0], r[1]) if r else print('NOT FOUND')"`,
             );
             lastErr = undefined;
-            break;
+            if (result.trim() !== 'NOT FOUND') break;
           } catch (err) {
             lastErr = err;
-            await new Promise((r) => setTimeout(r, 2000));
           }
+          if (Date.now() > deadline) break;
+          await new Promise((r) => setTimeout(r, 2000));
         }
+        // A genuine exec failure still surfaces as a failed exec rather than
+        // decaying into NaN or a bogus row count.
         if (lastErr) throw lastErr;
 
         expect(result.trim(), 'Row must exist in DB for AC5 query').not.toBe(
