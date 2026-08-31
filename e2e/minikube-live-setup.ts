@@ -950,8 +950,6 @@ async function bootstrapHttpChannel(): Promise<void> {
 }
 
 async function startPortForward(): Promise<void> {
-  // Evict orphans from any previously-killed run before binding anything.
-  reclaimAllLivePorts();
   // The bootstrapped channel Service is named after the bootstrap instance
   // (kubeclaw-channel-<instance>), NOT the old helm channel name. The http
   // bootstrap in global setup uses instance "e2e-http", so the Service is
@@ -1360,6 +1358,18 @@ export default async function setup() {
 
   // Port-forwards for redis, oauth-webchat (fire-and-forget), test-oauth, and
   // admin must come up before we can bootstrap http (bootstrap uses admin /chat).
+  // Evict port-forward orphans left by any previously-killed run, ONCE,
+  // before the first forward is started. These forwards are detached
+  // `while true; do kubectl ...; done` wrappers that survive a killed run by
+  // design, so a run that dies before teardown always leaks one and the next
+  // run cannot bind the port (observed: channel-manifest-registry and
+  // channel-sidecar each executed 0/0 tests because :14083 was still held).
+  //
+  // MUST NOT live inside startPortForward(): that function is called twice,
+  // and the second call would reclaim -- i.e. KILL -- the redis/oauth/admin
+  // forwards started in between. That exact regression took Redis down and
+  // skipped all 11 capabilities tests with ECONNREFUSED on :16381.
+  reclaimAllLivePorts();
   await startRedisPortForward();
   await startOauthWebchatPortForward();
   await startTestOauthPortForward();
