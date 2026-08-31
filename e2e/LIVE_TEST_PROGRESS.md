@@ -289,3 +289,48 @@ alphanumeric, so `kubeclaw-channel-http-echo` is correctly excluded.
 
 Fix: one string, `kubeclaw-channel-http` -> `kubeclaw-channel-e2e-http`, in 13
 files. Better: hoist the name into a shared constant so it cannot drift again.
+| 28 | `minikube-live-channel-telegram-bootstrap` | FAIL | 2/3/0 | 564s |  |
+| 29 | `minikube-live-channel-upgrade` | FAIL | 1/5/0 | 1170s |  |
+| 30 | `minikube-live-channel-whatsapp-bootstrap` | FAIL | 0/4/0 | 215s |  |
+
+## THIRD ROOT CAUSE: channel tests asserting on resources nothing creates
+
+globalSetup bootstraps only **http, oauth and irc**. It contains zero mentions of
+imessage, telegram, whatsapp or discord (grepped). The difference between a pass
+and a failure in the `channel-*-bootstrap` family is purely whether the file
+guards itself:
+
+| channel | bootstrapped by globalSetup | self-bootstraps | skip guard | result |
+|---|---|---|---|---|
+| http | yes | - | - | PASS 5/0/0 |
+| oauth | yes | - | - | PASS 5/0/0 |
+| discord | no | no | `describe.skipIf(!DISCORD_BOT_TOKEN)` | PASS 0/0/3 |
+| matrix | no | no | yes | PASS 0/0/3 |
+| **imessage** | no | **no** | **none** | FAIL 1/2/0 |
+| **whatsapp** | no | **no** | **none** | FAIL 0/4/0 |
+
+`imessage` and `whatsapp` make zero bootstrap calls (grep for
+`bootstrap_channel_from_skill|postChatAndCollectReply|/chat` returns 0 in both)
+yet assert the Deployment/Service/Secret exist. Failures are `expected null not
+to be null` -- asserting on something nothing ever created. `imessage`'s own
+docstring claims globalSetup bootstraps it as `e2e-imessage`; that claim is
+false.
+
+**Fix**: give them the same `skipIf` guard discord/matrix already have, or write
+the missing bootstrap. The guard is the honest small fix; writing the bootstrap
+is a feature.
+
+## SEPARATE: `channel-telegram-bootstrap` is not the same bug
+
+Telegram DOES self-bootstrap (7 bootstrap/chat call sites) with a deliberately
+fake token. It failed at:
+
+```
+bootstrap pod did not ask for the Telegram bot token within 120s
+```
+
+i.e. the bootstrap **agent never asked the expected question** -- an
+LLM-behaviour-dependent assertion, not a missing resource. This is the first
+candidate for **model sensitivity** after the switch to `z-ai/glm-5.3`
+(the suite previously assumed a different model). Needs its own investigation;
+do not lump it in with imessage/whatsapp.
