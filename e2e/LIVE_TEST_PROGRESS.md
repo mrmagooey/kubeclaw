@@ -587,3 +587,61 @@ plausibly a product defect rather than a harness bug** -- and it was invisible
 until the harness bugs were cleared.
 
 Not yet confirmed: it must be traced in `src/` before being called a defect.
+
+---
+
+# PRODUCT DEFECT CONFIRMED: `capabilities_update` is published to a channel nobody subscribes to
+
+**This is the one genuine product bug found in the whole 52-file sweep**, and it
+was invisible until three harness bugs were cleared out of the way.
+
+## The mismatch
+
+| side | uses | value in the e2e install |
+|---|---|---|
+| publisher `notifyAllChannels` (`src/capabilities/registry.ts:305-346`) | bare channel **type**, from hardcoded `KNOWN_CHANNELS` (`registry.ts:21-30`) | `kubeclaw:control:http` |
+| subscriber channel pod (`src/channel-runner.ts`) | `KUBECLAW_CHANNEL`, set to the **instance name** (`src/k8s/ipc-redis-bootstrap.ts:695`) | `kubeclaw:control:e2e-http` |
+
+Verified independently against `e2e/results/verify-capabilities.log`:
+
+```
+"channel":"kubeclaw:control:e2e-http"   "msg":"Subscribed to control channel"
+grep kubeclaw:control:http      -> 0 hits
+grep kubeclaw:control:e2e-http  -> 4 hits
+```
+
+Every `capabilities_update` publish lands on a channel with no subscriber.
+
+## Why it matters beyond the tests
+
+`KUBECLAW_CHANNEL_TYPE` exists (`ipc-redis-bootstrap.ts:696`) but was never used
+for this subscription. Multi-instance channels are a **documented, supported
+feature** (`docs/INSTALLING_A_CHANNEL.md`, e.g. `instance_name="irc-work"`), and
+`src/k8s/channel-lifecycle.ts:132` already addresses control commands by
+instance name. `notifyAllChannels` is the lone holdout still assuming
+"one channel per type, named after its type" -- the pre-multi-instance model.
+
+**Real-world impact: any channel installed under a custom instance name never
+receives capability install/update/remove notifications.** The e2e suite only
+caught it because the harness happens to bootstrap as `e2e-http`.
+
+## Why unit tests missed it
+
+`src/capabilities/e2e.test.ts:103-112` mocks `getRedisClient`/`getControlChannel`
+and hand-pipes the payload straight into `handleCapabilitiesUpdate`, bypassing
+real subscribe/publish and the channel-name matching entirely. The test proves
+the handler works; it cannot see that the message is addressed wrongly.
+
+`notifyAllChannels` IS called on every path (install `registry.ts:282`, remove
+`registry.ts:298`) -- the test's own hypothesis ("notifyAllChannels must be
+called after applySpec") was WRONG. The call happens; the address is wrong.
+
+## Fix (in worktree, not yet merged)
+
+`getControlChannelSubscriptions(instanceName, channelType)` returning
+`[...new Set([instanceName, channelType])]`, with the pod subscribing to both.
+Dedupes so the single-instance case (instance == type) subscribes exactly once.
+425 targeted unit tests pass including 2 new regression tests; `tsc` clean.
+
+**Not yet verified against the live cluster** -- that is the next step, and the
+only thing that will actually confirm it.
