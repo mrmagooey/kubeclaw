@@ -266,9 +266,26 @@ to **poll their own runs to completion inside the turn**.
     printf 'LIVE_LLM_API_KEY=%s\n' "$OPENROUTER_API_KEY"; } > .env.test.local
   ```
 
-  `npm run test:live-llm` passes 7/7 in ~18s (no cluster needed). The 52-file
-  `npm run test:minikube-live` suite is unblocked but has not been run yet.
-  Cost is negligible -- a single-turn call metered at $0.0000024.
+  `npm run test:live-llm` passes 7/7 in ~18s (no cluster needed).
+
+- **The live suite needs a model that can drive an agentic bootstrap.**
+  `openai/gpt-4o-mini` CANNOT: globalSetup's http-channel bootstrap burns all
+  20 tool rounds (`MAX_TOOL_ROUNDS`, container/agent-runner/src/index.ts:1006)
+  producing no channel, and every dependent test then fails for unrelated-looking
+  reasons. Measured on e2e/minikube-live-bash-echo.test.ts, clean namespace each time:
+
+  | model | bootstrap | result |
+  |---|---|---|
+  | `openai/gpt-4o-mini` | exhausts 20 tool rounds | globalSetup fails, 0/0 tests |
+  | `anthropic/claude-sonnet-4` | ok | 1/1 passed, 190.8s |
+  | `z-ai/glm-5.3` | ok | 1/1 passed, 184.9s |
+
+  **Use `z-ai/glm-5.3`** -- same result as sonnet-4 at ~3.4x lower output cost.
+
+- **The bootstrap Job reports `Complete` (exit 0) when the agent aborts on
+  MAX_TOOL_ROUNDS.** A failed bootstrap is indistinguishable from a successful
+  one by Job status; you must grep the pod log for "reached in bootstrap,
+  aborting". Unfixed -- see the failed-measurement rule in WRITING_E2E_TESTS.md.
 - **The cluster degrades over long sessions.** After ~21h of churn:
   `storage-provisioner` and `cilium-operator` in CrashLoopBackOff, 41 pods across
   18 namespaces, API server intermittently refusing connections, `etcdserver:
