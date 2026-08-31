@@ -251,8 +251,24 @@ to **poll their own runs to completion inside the turn**.
   and sometimes lose — and a clobbered seed makes absence-assertions pass
   **vacuously**. Working pattern in `e2e/tool-selection-sweep.test.ts`: scale the
   Deployment to 0, seed via a helper pod on the same PVC, scale back to 1.
-- **No LLM provider credentials on this host.** `npm run test:minikube-live` (52
-  files) cannot run. Needs `LIVE_LLM_API_KEY` in `.env.test.local`.
+- **LLM provider credentials are wired up (2026-08-30).** `.env.test.local`
+  (gitignored via `.env*.local`, mode 0600) holds `LIVE_LLM_BASE_URL`,
+  `LIVE_LLM_MODEL` and `LIVE_LLM_API_KEY`, pointing at OpenRouter
+  (`openai/gpt-4o-mini`). Both `vitest.live-llm.config.ts` and
+  `vitest.minikube-live.config.ts` load that file themselves -- no manual
+  `source` needed. Recreate it from the key at `~/openrouter-api-key`:
+
+  ```sh
+  set -a; . ~/openrouter-api-key; set +a
+  umask 077
+  { echo "LIVE_LLM_BASE_URL=https://openrouter.ai/api/v1"
+    echo "LIVE_LLM_MODEL=openai/gpt-4o-mini"
+    printf 'LIVE_LLM_API_KEY=%s\n' "$OPENROUTER_API_KEY"; } > .env.test.local
+  ```
+
+  `npm run test:live-llm` passes 7/7 in ~18s (no cluster needed). The 52-file
+  `npm run test:minikube-live` suite is unblocked but has not been run yet.
+  Cost is negligible -- a single-turn call metered at $0.0000024.
 - **The cluster degrades over long sessions.** After ~21h of churn:
   `storage-provisioner` and `cilium-operator` in CrashLoopBackOff, 41 pods across
   18 namespaces, API server intermittently refusing connections, `etcdserver:
