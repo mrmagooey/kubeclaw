@@ -98,3 +98,39 @@ It is a genuine bug and worth fixing regardless. It is NOT yet proven to be the
 cause of the orchestrator SIGKILL -- that needs a live re-run capturing
 `kubectl describe pod` (for `Last State: Terminated / Reason`) and `kubectl top
 pod` at the moment of failure, before the pod recycles.
+| 10 | `minikube-live-bootstrap-skill-registry` | FAIL | 0/14/0 | 287s |  |
+| 11 | `minikube-live-bootstrap-status` | FAIL | 0/6/0 | 565s |  |
+| 12 | `minikube-live-bootstrap-timeout` | FAIL | 0/1/0 | 284s |  |
+| 13 | `minikube-live-brave-broker` | PASS | 0/0/3 | 207s |  |
+| 14 | `minikube-live-browser` | FAIL | 3/1/0 | 375s |  |
+
+## Reproducible signal: the orchestrator is being SIGKILLed
+
+Across the first 14 files, `exit code 137` (SIGKILL) appears in exactly three,
+and all three are `bootstrap-*` tests. No API-server connection refusals in any
+of them, so unlike the earlier bulk run the control plane was healthy
+throughout -- it is specifically the orchestrator container dying.
+
+| file | SIGKILLs | `container not found` | result |
+|---|---|---|---|
+| `bootstrap-audit` | 2 | 14 | 2/9/0 |
+| `bootstrap-skill-registry` | 4 | 20 | 0/14/0 |
+| `bootstrap-status` | 4 | 0 | 0/6/0 |
+
+Two of these are total wipeouts, which is consistent with ONE fault per file
+(orchestrator dies -> every subsequent `kubectl exec` fails) rather than 20
+independent defects.
+
+**Not yet proven to be OOM.** The orchestrator's limit is 512Mi/500m
+(helm/kubeclaw/values.yaml:43-49), which fits, but:
+- the pods recycle before they can be inspected, so `lastState.terminated.reason`
+  is gone by the time the run ends;
+- the metrics API is not enabled on this cluster, so `kubectl top pod` cannot
+  confirm memory pressure.
+
+To prove or kill it, a re-run of one failing file must capture, DURING the run:
+`kubectl get events -n kubeclaw-live -w`, and `kubectl describe pod <orch>`
+immediately on failure (for `Last State: Terminated / Reason`).
+
+`e2e/minikube-live-setup.ts` has no env hook for extra `helm --set` args, so
+testing a raised memory limit requires editing that file.
