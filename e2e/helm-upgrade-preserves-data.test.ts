@@ -799,15 +799,23 @@ afterAll(async () => {
     portForwardProcess = null;
   }
 
-  // Uninstall — PVCs with keep annotation survive; delete them explicitly.
+  // Uninstall — PVCs with keep annotation survive `helm uninstall`; the
+  // namespace delete below removes them anyway (a namespace delete cascades
+  // regardless of helm.sh/resource-policy: keep, which only protects against
+  // helm itself).
+  // Previously: 60s (helm) + 90s (kubectl) = 150s could exceed the old 120s
+  // hook budget outright -- the exact "hook budget smaller than the sum of
+  // its operations" collapse called out in WRITING_E2E_TESTS.md. Now: 100s +
+  // 70s = 170s worst case, under the 180s budget below.
   spawnSync(
     'helm',
     [
       'uninstall', RELEASE,
       '--kube-context', KUBE_CONTEXT,
       '--namespace', NAMESPACE,
+      '--timeout', '90s',
     ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: 60_000 },
+    { encoding: 'utf8', stdio: 'pipe', timeout: 100_000 },
   );
   // Delete the namespace (and any orphaned PVCs within it).
   spawnSync(
@@ -817,9 +825,9 @@ afterAll(async () => {
       'delete', 'namespace', NAMESPACE,
       '--ignore-not-found', '--timeout=60s',
     ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: 90_000 },
+    { encoding: 'utf8', stdio: 'pipe', timeout: 70_000 },
   );
-}, 120_000);
+}, 180_000);
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
@@ -985,4 +993,15 @@ describe('helm upgrade preserves data (Story 35)', () => {
     },
     30_000,
   );
+
+  /**
+   * Cleanup guard: Vitest does not run a suite's `afterAll` when every test
+   * in it is skipped (verified empirically -- an all-skipIf suite silently
+   * drops its hooks). This unconditional test guarantees the file-level
+   * afterAll above always fires, even when setup fails and every AC above is
+   * skipped, so the helm release + namespace never leak.
+   */
+  it('cleanup guard: keeps teardown hooks alive even if the tests above are skipped', () => {
+    expect(true).toBe(true);
+  });
 });

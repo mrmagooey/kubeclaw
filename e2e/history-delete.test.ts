@@ -508,6 +508,11 @@ afterAll(async () => {
     portForwardProcess.kill();
     portForwardProcess = null;
   }
+  // `--timeout` on the helm command itself + a slightly larger spawnSync
+  // `timeout` (belt-and-braces: if helm ignores its own flag under load, Node
+  // still reaps the child). Previously this call had NO timeout at all, so a
+  // hung helm process could block forever with no way for the outer 120s hook
+  // budget to preempt it (spawnSync is synchronous -- JS timers can't fire).
   spawnSync(
     'helm',
     [
@@ -517,8 +522,10 @@ afterAll(async () => {
       KUBE_CONTEXT,
       '--namespace',
       NAMESPACE,
+      '--timeout',
+      '90s',
     ],
-    { encoding: 'utf8', stdio: 'pipe' },
+    { encoding: 'utf8', stdio: 'pipe', timeout: 100_000 },
   );
   spawnSync(
     'kubectl',
@@ -531,9 +538,10 @@ afterAll(async () => {
       '--ignore-not-found',
       '--timeout=60s',
     ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: 90_000 },
+    { encoding: 'utf8', stdio: 'pipe', timeout: 70_000 },
   );
-}, 120_000);
+  // 100s + 70s worst case = 170s, under the 180s hook budget below.
+}, 180_000);
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
@@ -736,4 +744,15 @@ describe('DELETE /history (Story 26)', () => {
     },
     60_000,
   );
+
+  /**
+   * Cleanup guard: Vitest does not run a suite's `afterAll` when every test
+   * in it is skipped (verified empirically -- an all-skipIf suite silently
+   * drops its hooks). This unconditional test guarantees the file-level
+   * afterAll above always fires, even when setup fails and every AC above is
+   * skipped, so the helm release + namespace never leak.
+   */
+  it('cleanup guard: keeps teardown hooks alive even if the tests above are skipped', () => {
+    expect(true).toBe(true);
+  });
 });
