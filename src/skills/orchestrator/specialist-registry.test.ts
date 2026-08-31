@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   registerSpecialist,
   editSpecialist,
@@ -6,6 +6,7 @@ import {
   listSpecialistOverrides,
 } from './specialist-registry.js';
 import { _initTestDatabase, __resetDbForTest } from '../../db.js';
+import * as dbModule from '../../db.js';
 
 describe('specialist-registry', () => {
   beforeEach(async () => {
@@ -28,6 +29,28 @@ describe('specialist-registry', () => {
     registerSpecialist({ name: 'A', prompt: 'p' });
     const r = registerSpecialist({ name: 'A', prompt: 'q' });
     expect(r.ok).toBe(false);
+  });
+
+  it('register/edit/remove all persist to disk (regression)', () => {
+    // Same missing-saveDatabase() pattern as channel-manifest-registry.ts and
+    // bootstrap-skill-registry.ts: a write that only lives in the in-memory
+    // sql.js db is invisible to any other process reading messages.db, and
+    // lost outright if the orchestrator restarts before another code path
+    // happens to call saveDatabase().
+    const saveSpy = vi.spyOn(dbModule, 'saveDatabase');
+    expect(registerSpecialist({ name: 'A', prompt: 'p' }).ok).toBe(true);
+    expect(saveSpy).toHaveBeenCalled();
+    saveSpy.mockClear();
+
+    expect(editSpecialist({ name: 'A', patch: { prompt: 'new' } }).ok).toBe(
+      true,
+    );
+    expect(saveSpy).toHaveBeenCalled();
+    saveSpy.mockClear();
+
+    expect(removeSpecialist({ name: 'A' }).ok).toBe(true);
+    expect(saveSpy).toHaveBeenCalled();
+    saveSpy.mockRestore();
   });
 
   it('edit updates fields, fails if name missing', () => {

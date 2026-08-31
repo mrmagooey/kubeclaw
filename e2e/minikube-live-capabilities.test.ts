@@ -751,12 +751,18 @@ describe('Minikube-live: capability installed at runtime + used by channel', () 
         // Wait for the channel pod's first sync log that references temp-mcp-remove.
         // "Synced capabilities to local DB" is logged by syncCapabilitiesToLocalDb
         // in src/channel-runner.ts:225-228 — the `written` array contains {name,kind}.
+        // --tail=5000 (not 3000) — by test #7 the channel pod has accumulated
+        // several minutes of log volume from earlier tests (#4/#5/#6 do LLM
+        // tool-call round trips), and this is a rolling window: a smaller tail
+        // can roll the matching line out from under a polling loop. Every other
+        // log-polling loop in this file already uses >=3000, with the post-removal
+        // wait ~100 lines below this one using 5000 for the exact same log stream.
         const syncDeadline = Date.now() + 60_000;
         let firstSyncSeen = false;
         while (Date.now() < syncDeadline) {
           const logs = kubectl([
             'logs', '-n', NAMESPACE,
-            'deployment/kubeclaw-channel-e2e-http', '--tail=3000',
+            'deployment/kubeclaw-channel-e2e-http', '--tail=5000',
           ]);
           if (
             logs.ok &&

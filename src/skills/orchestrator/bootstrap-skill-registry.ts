@@ -18,7 +18,7 @@
  */
 
 import crypto from 'crypto';
-import { db } from '../../db.js';
+import { db, saveDatabase } from '../../db.js';
 import { logger } from '../../logger.js';
 import {
   parseBootstrapSkillFrontmatter,
@@ -110,6 +110,7 @@ export function registerBootstrapSkill(
      VALUES (?, ?, ?, ?, ?)`,
     [args.name, args.markdown, content_hash, now, 'admin'],
   );
+  saveDatabase();
 
   reconcile?.().catch((err) => {
     logger.warn({ err }, 'reconcile after bootstrap skill mutation failed');
@@ -170,6 +171,7 @@ export function removeBootstrapSkill(
 
   // Delete from overrides table
   db.run(`DELETE FROM bootstrap_skill_overrides WHERE name = ?`, [name]);
+  saveDatabase();
 
   reconcile?.().catch((err) => {
     logger.warn(

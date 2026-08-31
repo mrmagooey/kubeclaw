@@ -154,13 +154,39 @@ function callToolJson<T = unknown>(
  * the only way to read or write the orchestrator's in-process bootstrap-tracking
  * state (see file header).
  */
+/**
+ * fetch() with a short retry for the ECONNREFUSED window that opens whenever
+ * the `kubectl port-forward` wrapper loop (minikube-live-setup.ts) is between
+ * a dropped connection and its respawn. The loop restarts on a 0.1s sleep, so
+ * a handful of short retries rides out the gap instead of failing the whole
+ * test outright (see e2e/results/sig3-bootstrap-status.log: ECONNREFUSED
+ * 127.0.0.1:14083 on the very first fetch of an otherwise-passing test file).
+ */
+async function fetchWithRetry(
+  url: string,
+  options: RequestInit,
+  maxRetries = 5,
+  delayMs = 300,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      return await fetch(url, options);
+    } catch (err) {
+      lastErr = err;
+      if (i < maxRetries - 1) await sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
 async function postChatAndCollectReply(
   authHeader: string,
   text: string,
   timeoutMs: number,
 ): Promise<string | null> {
   const eventsController = new AbortController();
-  const eventsRes = await fetch(`${ADMIN_URL}/events`, {
+  const eventsRes = await fetchWithRetry(`${ADMIN_URL}/events`, {
     headers: { Authorization: authHeader, Accept: 'text/event-stream' },
     signal: eventsController.signal,
   });
@@ -168,7 +194,7 @@ async function postChatAndCollectReply(
     throw new Error(`SSE /events returned ${eventsRes.status}`);
   }
 
-  const chatRes = await fetch(`${ADMIN_URL}/chat`, {
+  const chatRes = await fetchWithRetry(`${ADMIN_URL}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: authHeader },
     body: JSON.stringify({ text }),

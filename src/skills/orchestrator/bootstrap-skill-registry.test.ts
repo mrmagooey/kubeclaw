@@ -6,6 +6,7 @@ import {
   computeSkillHash,
 } from './bootstrap-skill-registry.js';
 import { _initTestDatabase, __resetDbForTest, db } from '../../db.js';
+import * as dbModule from '../../db.js';
 import type { KnownManifest } from '../../runtime/skill-format.js';
 import type { BaselineEntry } from './bootstrap-skill-registry.js';
 
@@ -93,6 +94,20 @@ describe('registerBootstrapSkill', () => {
     expect(r.content_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(r.source).toBe('admin-registered');
     expect(listBootstrapSkillOverrides()).toHaveLength(1);
+  });
+
+  it('persists to disk so the write survives a process restart (regression)', () => {
+    // registerBootstrapSkill previously mutated the in-memory sql.js db but
+    // never called saveDatabase() — see e2e/results/sig2-bootstrap-skill-registry.log,
+    // same missing-persistence pattern as channel-manifest-registry.ts.
+    const saveSpy = vi.spyOn(dbModule, 'saveDatabase');
+    const r = registerBootstrapSkill(
+      { name: 'bootstrap-telegram', markdown: makeMarkdown() },
+      KNOWN_MANIFESTS,
+    );
+    expect(r.ok).toBe(true);
+    expect(saveSpy).toHaveBeenCalled();
+    saveSpy.mockRestore();
   });
 
   it('persists correct fields to SQLite (AC2)', () => {
@@ -352,6 +367,18 @@ describe('removeBootstrapSkill', () => {
     if (!r.ok) return;
     expect(r.status).toBe('removed');
     expect(listBootstrapSkillOverrides()).toHaveLength(0);
+  });
+
+  it('persists the deletion to disk (regression)', () => {
+    registerBootstrapSkill(
+      { name: 'bootstrap-telegram', markdown: makeMarkdown() },
+      KNOWN_MANIFESTS,
+    );
+    const saveSpy = vi.spyOn(dbModule, 'saveDatabase');
+    const r = removeBootstrapSkill('bootstrap-telegram', emptyBaseline);
+    expect(r.ok).toBe(true);
+    expect(saveSpy).toHaveBeenCalled();
+    saveSpy.mockRestore();
   });
 
   it('returns already absent on second removal (AC5)', async () => {

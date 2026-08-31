@@ -179,6 +179,26 @@ describe('parseBootstrapSkillFrontmatter', () => {
     ]);
   });
 
+  it('parses bootstrap skill frontmatter with a quoted manifestVersion (regression)', () => {
+    // YAML frontmatter commonly quotes version-like scalars (e.g. `"1.0.0"`)
+    // so they aren't misread as a number. The line-scanner must strip the
+    // surrounding quotes the same way it already does for expectedQuestions
+    // items — otherwise the value never matches an unquoted knownManifests
+    // entry and registration always fails with a false "does not match any
+    // registered manifest" error. Caught via e2e/results/sig2-bootstrap-skill-registry.log.
+    const raw = makeBootstrapMarkdown({
+      channelType: '"telegram"',
+      manifestVersion: '"1.0.0"',
+    });
+    const result = parseBootstrapSkillFrontmatter(
+      raw,
+      KNOWN_MANIFESTS,
+      'bootstrap-telegram',
+    );
+    expect(result.bootstrap.channelType).toBe('telegram');
+    expect(result.bootstrap.manifestVersion).toBe('1.0.0');
+  });
+
   it('rejects when name in frontmatter does not match expectedName arg (AC3a)', () => {
     const raw = makeBootstrapMarkdown({ name: 'bootstrap-telegram' });
     expect(() =>

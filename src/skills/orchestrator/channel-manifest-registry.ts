@@ -16,7 +16,7 @@
  * for Story 178.
  */
 
-import { db } from '../../db.js';
+import { db, saveDatabase } from '../../db.js';
 import { logger } from '../../logger.js';
 import {
   computeManifestHash,
@@ -287,6 +287,7 @@ export function registerChannelManifest(
       args.sidecar !== undefined ? JSON.stringify(args.sidecar) : null,
     ],
   );
+  saveDatabase();
 
   reconcile?.().catch((err) => {
     logger.warn({ err }, 'reconcile after channel manifest mutation failed');

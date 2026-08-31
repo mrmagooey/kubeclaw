@@ -1,5 +1,5 @@
 import { logger } from '../../logger.js';
-import { db } from '../../db.js';
+import { db, saveDatabase } from '../../db.js';
 import {
   GlobalSpecialist,
   validateSpecialist,
@@ -28,6 +28,7 @@ export function registerSpecialist(
     `INSERT INTO specialist_overrides (name, spec_json, created_at, updated_at) VALUES (?, ?, ?, ?)`,
     [s.name, JSON.stringify(s), now, now],
   );
+  saveDatabase();
   reconcile?.().catch((err) => {
     // Log but do not surface — mutation already succeeded
     logger.warn({ err }, 'reconcile after specialist mutation failed');
@@ -61,6 +62,7 @@ export function editSpecialist(
     `UPDATE specialist_overrides SET spec_json = ?, updated_at = ? WHERE name = ?`,
     [JSON.stringify(merged), Date.now(), args.name],
   );
+  saveDatabase();
   reconcile?.().catch((err) => {
     logger.warn({ err }, 'reconcile after specialist mutation failed');
   });
@@ -80,6 +82,7 @@ export function removeSpecialist(
   }
 
   db.run(`DELETE FROM specialist_overrides WHERE name = ?`, [args.name]);
+  saveDatabase();
   reconcile?.().catch((err) => {
     logger.warn({ err }, 'reconcile after specialist mutation failed');
   });

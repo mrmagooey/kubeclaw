@@ -4,6 +4,7 @@ import {
   listChannelManifestOverrides,
 } from './channel-manifest-registry.js';
 import { _initTestDatabase, __resetDbForTest, db } from '../../db.js';
+import * as dbModule from '../../db.js';
 
 const VALID_PKG = JSON.stringify({
   name: 'runtime',
@@ -48,6 +49,24 @@ describe('registerChannelManifest', () => {
     expect(r.manifest_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(r.source).toBe('admin-registered');
     expect(listChannelManifestOverrides()).toHaveLength(1);
+  });
+
+  it('persists to disk so the write survives a process restart (regression)', () => {
+    // registerChannelManifest previously mutated the in-memory sql.js db but
+    // never called saveDatabase(), so the row never reached messages.db.
+    // Invisible in the single long-lived orchestrator process, but every
+    // e2e assertion that reads back state from a *separate* `kubectl exec`
+    // process (a fresh initDatabase() load from disk) saw nothing —
+    // see e2e/results/sig3-channel-manifest-registry.log (AC2/AC4/AC5).
+    const saveSpy = vi.spyOn(dbModule, 'saveDatabase');
+    const r = registerChannelManifest({
+      channel_type: 'telegram',
+      package_json: VALID_PKG,
+      package_lock_json: VALID_LOCK,
+    });
+    expect(r.ok).toBe(true);
+    expect(saveSpy).toHaveBeenCalled();
+    saveSpy.mockRestore();
   });
 
   it('rejects package_json that is not valid JSON', () => {
