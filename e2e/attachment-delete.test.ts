@@ -38,7 +38,12 @@ const BOB_PASS = 'bobpw';
 const HTTP_USERS = `${ALICE_USER}:${ALICE_PASS},${BOB_USER}:${BOB_PASS}`;
 
 // Timeouts
-const INSTALL_TIMEOUT = 300_000;
+// 600s, not 300s. The install hook's inner operations can total ~540s in the
+// worst case: a `delete namespace --timeout=60s`, a 120s helm install, and TWO
+// `rollout status --timeout=180s` waits. A hook budget must exceed the
+// operations it contains -- the same shape fixed in helm-chart.test.ts and
+// credential-injection-istio.test.ts.
+const INSTALL_TIMEOUT = 600_000;
 const TEST_TIMEOUT = 60_000;
 
 // Minimal valid JPEG bytes (SOI + JFIF APP0 + EOI)
@@ -326,14 +331,40 @@ describe.skipIf(!clusterReachable)(
       );
 
       try {
-        execSync(
-          [
-            `helm --kube-context ${CONTEXT} upgrade --install ${RELEASE} ./helm/kubeclaw`,
-            `--namespace ${NS} --create-namespace`,
-            `-f ${valuesFile}`,
-          ].join(' '),
-          { stdio: 'inherit', timeout: 120_000 },
-        );
+        // Retry transient CONTROL-PLANE failures. A single-node minikube's etcd
+        // can time out when many files drive helm concurrently -- observed in a
+        // full three-phase run as
+        //   'Error: 1 error occurred: * etcdserver: request timed out'
+        // which failed this install and collapsed the suite. Infrastructure
+        // hiccup, not a chart defect, and `upgrade --install` is idempotent.
+        // Only known-transient signatures retry; a real chart error fails fast.
+        const helmCmd = [
+          `helm --kube-context ${CONTEXT} upgrade --install ${RELEASE} ./helm/kubeclaw`,
+          `--namespace ${NS} --create-namespace`,
+          `-f ${valuesFile}`,
+        ].join(' ');
+        const TRANSIENT =
+          /etcdserver:|request timed out|connection refused|i\/o timeout|too many requests|the server is currently unable|TLS handshake timeout/i;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            // 'pipe', not 'inherit': the output must be inspectable to decide
+            // whether the failure is transient. Echoed on failure so nothing
+            // is lost.
+            execSync(helmCmd, { stdio: 'pipe', timeout: 120_000 });
+            break;
+          } catch (err) {
+            const e = err as { stdout?: Buffer; stderr?: Buffer };
+            const out = `${e.stdout?.toString() ?? ''}${e.stderr?.toString() ?? ''}`;
+            if (attempt >= 2 || !TRANSIENT.test(out)) {
+              console.error(out);
+              throw err;
+            }
+            console.warn(
+              `helm install hit a transient control-plane error, retrying (attempt ${attempt + 2}/3)`,
+            );
+            execSync(`sleep ${5 * (attempt + 1)}`);
+          }
+        }
       } finally {
         rmSync(valuesDir, { recursive: true, force: true });
       }

@@ -384,7 +384,33 @@ export async function setupTestCluster(
     for (const s of setArgs) helmArgs.push('--set', s);
     for (const s of setStringArgs) helmArgs.push('--set-string', s);
 
-    run('helm', helmArgs, { timeout: 5 * 60 * 1000 });
+    // Retry transient CONTROL-PLANE failures. A single-node minikube's etcd
+    // can time out when many files drive helm concurrently -- observed during a
+    // full three-phase run as
+    //   'Error: 1 error occurred: * etcdserver: request timed out'
+    // which failed the install and collapsed the whole suite. That is an
+    // infrastructure hiccup, not a chart or test defect, and `helm upgrade
+    // --install` is idempotent, so retrying is safe.
+    //
+    // Only retry on known-transient signatures: a genuine chart error must
+    // still fail fast rather than burn three attempts.
+    const TRANSIENT =
+      /etcdserver:|request timed out|connection refused|i\/o timeout|too many requests|the server is currently unable|TLS handshake timeout/i;
+    for (let attempt = 0; ; attempt++) {
+      const res = run('helm', helmArgs, {
+        timeout: 5 * 60 * 1000,
+        allowFailure: true,
+      });
+      if (res.status === 0) break;
+      const output = `${res.stdout ?? ''}${res.stderr ?? ''}`;
+      if (attempt >= 2 || !TRANSIENT.test(output)) {
+        // Re-run without allowFailure so the original error surfaces exactly
+        // as it did before, with its full message.
+        run('helm', helmArgs, { timeout: 5 * 60 * 1000 });
+        break;
+      }
+      spawnSync('sleep', [String(5 * (attempt + 1))]);
+    }
 
     // ── Wait for readiness ────────────────────────────────────────────────
     const waitTargets = new Set<string>(
