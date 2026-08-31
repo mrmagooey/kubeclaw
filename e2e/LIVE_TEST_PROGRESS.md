@@ -54,8 +54,47 @@ Suspect the same shape as the fixed `writeToolError` bug: a stream write missing
 it and the caller waits the full timeout instead of seeing the real error.
 
 ### `minikube-live-bootstrap-audit` (2/9/0)
-Every failure is `executeTool(bootstrap_audit_log) failed:` **with an empty
-message after the colon** -- the helper swallows the underlying error. Durations
-(24692ms, then 188-853ms) say one precondition collapsed and the rest cascaded,
-i.e. likely ONE fault, not nine. Fixing the helper to surface the real error is
-a prerequisite for diagnosing it.
+**ONE fault, cascading to 9 failures.** The orchestrator container was SIGKILLed:
+
+```
+executeTool(bootstrap_audit_log) failed:
+stdout:
+stderr: command terminated with exit code 137        <- SIGKILL
+```
+
+then 14x `container not found ("orchestrator")` as the pod recycled. The
+orchestrator's limit is 512Mi / 500m CPU (helm/kubeclaw/values.yaml:43-49),
+so an OOMKill under load fits.
+
+(Correction: an earlier note here claimed the error message was empty after the
+colon. It was not -- the grep that produced that claim matched only the `->`
+line and dropped the stdout/stderr continuation lines. The helper was reporting
+correctly.)
+| 7 | `minikube-live-bootstrap-channel-http-echo` | PASS | 4/0/0 | 306s |  |
+| 8 | `minikube-live-bootstrap-channel` | PASS | 7/0/0 | 233s |  |
+| 9 | `minikube-live-bootstrap-hash-mismatch` | FAIL | 4/1/0 | 471s |  |
+
+## Systemic harness bug found (fix pending)
+
+`startOauthWebchatPortForward()` (e2e/minikube-live-setup.ts:1054) runs
+
+```
+while true; do kubectl port-forward svc/kubeclaw-channel-e2e-oauth ...; sleep 0.1; done
+```
+
+in **every** live file's globalSetup, but that Service only exists in the one
+file that bootstraps oauth-webchat. Everywhere else `kubectl port-forward` fails
+instantly with NotFound, so the loop free-spins at ~2-10 kubectl spawns/sec for
+the entire duration of the file -- measured at **2,419 failed attempts in 19
+minutes** during the earlier bulk run. That is gratuitous API-server and CPU
+load on the same single node running the 512Mi orchestrator.
+
+Fix (`sleep 0.1` -> `sleep 2`) is prepared but **deliberately NOT applied
+mid-sweep**: changing globalSetup while the sweep is running would mean earlier
+and later files ran under different harness behaviour, making results
+unattributable. Apply after the sweep completes, then re-run the failures.
+
+It is a genuine bug and worth fixing regardless. It is NOT yet proven to be the
+cause of the orchestrator SIGKILL -- that needs a live re-run capturing
+`kubectl describe pod` (for `Last State: Terminated / Reason`) and `kubectl top
+pod` at the moment of failure, before the pod recycles.
