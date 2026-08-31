@@ -539,3 +539,51 @@ is either a real product signal or a changed log format, and it was **masked**
 by the name bug until now. This is the sequential-unmasking pattern: each fix
 reveals the next fault, and a file failing with a DIFFERENT error after a fix is
 progress, not a regression.
+
+## Fix verification round 2
+
+| file | before | after | verdict |
+|---|---|---|---|
+| `network-policy` | FAIL 3/2/0 | **PASS 5/0/0** | fully fixed |
+| `phase-3-pipeline` | FAIL 3/1/0 | **PASS 4/0/0** | fully fixed |
+| `http-misc` | FAIL 1/1/0 | **PASS 2/2/0** | fully fixed |
+| `channel-whatsapp-bootstrap` | FAIL 0/4/0 | SKIP 0/0/4 | honestly skipped (not fixed) |
+| `capabilities` | FAIL 5/6/0 | FAIL 7/4/0 | partial |
+| `capability-lifecycle` | FAIL 1/3/0 | FAIL 1/3/0 | **no change** |
+
+`capability-lifecycle` did not move at all -- verified by comparing per-test
+durations, not just counts: 37165/62470/66627 ms before vs 38310/65045/60731 ms
+after. It was already exercising real waits, so its 6 wrong-name usages were not
+on the failing path.
+
+## FIRST SERIOUS PRODUCT-DEFECT CANDIDATE
+
+Two independent files now fail with the SAME symptom, and only after the name
+bug stopped masking it:
+
+`capability-lifecycle`:
+```
+BUG-1 regression: http channel did not receive capabilities_update after second
+install of lifecycle-mcp-port. notifyAllChannels must be called after successful
+applySpec.
+channel pod did not log 'MCP servers reconfigured' with count=1 within 60 s
+```
+
+`capabilities` (its 4 remaining failures):
+```
+expected capabilities_update reference or 'test-mcp' in channel logs
+expected MCP connect evidence in channel logs
+channel pod did not log a sync containing 'temp-mcp-remove' within 60 s
+```
+
+Both say the channel never receives `capabilities_update`. On `capabilities`
+this is newly meaningful: its log scrapes now return REAL channel-pod output
+instead of `''`, so the assertion is finally evaluating real data.
+
+Unlike every other cause found in this sweep, this one names a specific
+production code path (`notifyAllChannels` after `applySpec`) and is reproducible
+across two files with different setups. **This is the first candidate that is
+plausibly a product defect rather than a harness bug** -- and it was invisible
+until the harness bugs were cleared.
+
+Not yet confirmed: it must be traced in `src/` before being called a defect.
