@@ -8,6 +8,7 @@
  * bootstrap skill path or declarative Helm.
  */
 
+import { PatchStrategy, setHeaderOptions } from '@kubernetes/client-node';
 import * as k8s from '@kubernetes/client-node';
 
 import { logger } from '../../logger.js';
@@ -32,24 +33,37 @@ export async function patchRuntimePvc(
   deps: PatchRuntimePvcDeps,
 ): Promise<void> {
   const deploymentName = `kubeclaw-channel-${instanceName}`;
-  await deps.appsV1.patchNamespacedDeployment({
-    name: deploymentName,
-    namespace: deps.namespace,
-    body: {
-      spec: {
-        template: {
-          spec: {
-            volumes: [
-              {
-                name: 'runtime',
-                persistentVolumeClaim: { claimName: newPvcName },
-              },
-            ],
+  await deps.appsV1.patchNamespacedDeployment(
+    {
+      name: deploymentName,
+      namespace: deps.namespace,
+      body: {
+        spec: {
+          template: {
+            spec: {
+              volumes: [
+                {
+                  name: 'runtime',
+                  persistentVolumeClaim: { claimName: newPvcName },
+                },
+              ],
+            },
           },
         },
       },
     },
-  });
+    // MUST specify the patch strategy. @kubernetes/client-node's patch* methods
+    // default to application/json-patch+json, which expects a JSON Patch ARRAY;
+    // this body is a strategic-merge object, so the API server rejected it with
+    //   HTTP 400 error decoding patch: json: cannot unmarshal object into Go
+    //   value of type []handlers.jsonPatch
+    // and the upgrade's Deployment volume swap silently never happened.
+    //
+    // src/per-group-capabilities/k8s-client.ts:243 documents the same trap and
+    // sidesteps it by using replace on the scale subresource; here the merge
+    // semantics are wanted, so declare the content type instead.
+    setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
+  );
   logger.info(
     { deploymentName, newPvcName },
     'patchRuntimePvc: Deployment volume patched to new PVC',
