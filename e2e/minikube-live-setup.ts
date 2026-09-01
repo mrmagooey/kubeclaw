@@ -550,6 +550,31 @@ function clearStuckPvcs(): void {
 }
 
 async function helmInstall(): Promise<void> {
+  // Wait for any in-flight deletion of our namespace to COMPLETE before
+  // installing. Back-to-back runs race here: the previous file's teardown
+  // issues `kubectl delete namespace` and returns, but termination is
+  // asynchronous, and helm then fails with
+  //   secrets "sh.helm.release.v1.kubeclaw-live.v1" is forbidden: unable to
+  //   create new content in namespace kubeclaw-live because it is being terminated
+  // which surfaces as `Executed 0/0 tests` -- a run that looks clean because
+  // it never ran anything.
+  const nsDeadline = Date.now() + 180_000;
+  for (;;) {
+    const phase = run(
+      'kubectl',
+      ['get', 'namespace', NAMESPACE, '-o', 'jsonpath={.status.phase}'],
+      { allowFail: true },
+    );
+    if (!phase.ok || phase.stdout.trim() !== 'Terminating') break;
+    if (Date.now() > nsDeadline) {
+      throw new Error(
+        `namespace ${NAMESPACE} stuck Terminating for 180s -- refusing to install over it`,
+      );
+    }
+    console.log(`⏳ namespace ${NAMESPACE} still Terminating, waiting...`);
+    await sleep(3000);
+  }
+
   // Guard: remove any Terminating PVCs from a prior run before helm creates pods
   // that would try to bind them (which would leave those pods Pending forever).
   clearStuckPvcs();
