@@ -882,6 +882,23 @@ export class JobRunner {
           },
         },
       },
+      // The chart's Secret template (helm/kubeclaw/templates/secrets.yaml)
+      // never defines an `openai-model` key — only `direct-llm-model` — so
+      // OPENAI_MODEL above is always empty for a chart-generated secret.
+      // container/agent-runner/src/model.ts falls back to
+      // `OPENAI_MODEL || DIRECT_LLM_MODEL || 'gpt-4o'`; without this, every
+      // default-provider tool job silently ignores the operator's configured
+      // model and calls the backend with the hardcoded 'gpt-4o'.
+      {
+        name: 'DIRECT_LLM_MODEL',
+        valueFrom: {
+          secretKeyRef: {
+            name: 'kubeclaw-secrets',
+            key: 'direct-llm-model',
+            optional: true,
+          },
+        },
+      },
       {
         name: 'OPENROUTER_API_KEY',
         valueFrom: {

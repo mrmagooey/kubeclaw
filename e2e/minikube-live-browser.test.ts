@@ -449,18 +449,25 @@ describe('Minikube-live: browser/web tool pod spawned via LLM directive', () => 
             'Small model may not have responded yet — this is informational only.',
           );
         }
-        // Structural assertion: if the SSE stream did deliver data, at least one
-        // line must contain a `snippet` field from the Brave Search response.
-        // This assertion is skipped (soft-fail with warn) when the LLM produces
-        // no SSE output within the budget, because the tool result may not have
-        // been relayed yet.
-        if (sseDelivered) {
-          expect(
-            structuredSnippetFound,
-            'SSE stream delivered data but no line contained a Brave Search structured result ' +
-            'with a non-empty `snippet` field. The old DuckDuckGo plain-text path would also ' +
-            'fail here — verify the Brave API key is injected and the broker mapping is active.',
-          ).toBe(true);
+        // Informational only — NOT a structural assertion. `sendMessage`/SSE
+        // carries only the LLM's final natural-language reply text (see
+        // src/router.ts routeOutbound -> channel.sendMessage(jid, text), and
+        // helm/kubeclaw/files/channel-src/http/channel-entry.js sendMessage(),
+        // which persists/streams `text` verbatim and nothing else). The raw
+        // tool-call result array (with its `snippet` field — see
+        // container/agent-runner/src/tool-server.ts:163,208) is consumed by
+        // the LLM inside the agent loop and is never relayed to the channel.
+        // A structured `snippet` line in the SSE stream is therefore not
+        // something this architecture can produce, regardless of whether the
+        // Brave API key/broker mapping is correct — asserting on it would be
+        // asserting on a value that cannot exist. The pod + log assertions
+        // above (tool pod appeared, "Executing tool=web_search" logged) are
+        // the real structural checks for this test.
+        if (!structuredSnippetFound) {
+          console.warn(
+            'web_search: no structured `snippet` line seen in SSE (expected — ' +
+            'SSE only ever carries the LLM\'s final text reply, never raw tool results).',
+          );
         }
         sse.dispose();
       }

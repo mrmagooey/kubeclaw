@@ -261,6 +261,38 @@ describe('JobRunner', () => {
       ).toBe(true);
     });
 
+    // Regression test: helm/kubeclaw/templates/secrets.yaml never defines an
+    // `openai-model` key (only `direct-llm-model`), so OPENAI_MODEL is always
+    // empty for a chart-generated secret. container/agent-runner/src/model.ts
+    // falls back to `OPENAI_MODEL || DIRECT_LLM_MODEL || 'gpt-4o'` — without a
+    // DIRECT_LLM_MODEL env var, every default-provider tool job silently used
+    // the hardcoded 'gpt-4o' instead of the operator's configured model.
+    it('sources DIRECT_LLM_MODEL from the direct-llm-model secret key so the ' +
+      'agent-runner model fallback resolves the operator-configured model', () => {
+      const spec = {
+        name: 'test-job',
+        groupFolder: 'test-group',
+        chatJid: 'test@g.us',
+        isMain: false,
+        prompt: 'Test prompt',
+        sessionId: 'session-123',
+        assistantName: 'Andy',
+        timeout: 1800000,
+        provider: 'openai' as const,
+      };
+
+      const manifest = jobRunner.generateJobManifest(spec);
+      const envVars = manifest.spec?.template?.spec?.containers?.[0]?.env || [];
+      const directLlmModel = envVars.find((e) => e.name === 'DIRECT_LLM_MODEL');
+
+      expect(directLlmModel).toBeDefined();
+      expect(directLlmModel?.valueFrom?.secretKeyRef).toMatchObject({
+        name: 'kubeclaw-secrets',
+        key: 'direct-llm-model',
+        optional: true,
+      });
+    });
+
     it('should add main project mount when isMain is true', () => {
       const spec = {
         name: 'test-job',
