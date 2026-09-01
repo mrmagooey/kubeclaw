@@ -876,3 +876,31 @@ metadata, or give mock mode its own instance name.
 
 For comparison when it does run, live-LLM baselines are `network-policy`
 5/0 in 255s and `security-boundaries` 13/0 in 353s.
+
+---
+
+# Cause 11: async log noise corrupts tool-result JSON
+
+`callTool` execs a fresh Node process inside the orchestrator container. It
+writes the tool result to stdout, then the orchestrator's fire-and-forget
+`reconcile()` keeps logging to the SAME stdout:
+
+```
+{"name":"...","source":"admin-registered"}   <- the result
+{"level":30,"time":...,"msg":"..."}          <- async log, appended
+```
+
+`JSON.parse` of the whole buffer dies at `position 153 (line 2 column 1)`.
+
+Fixed by parsing the FIRST complete JSON value and ignoring the rest; throws
+with the raw output if nothing parses.
+
+**Verified:** `bootstrap-skill-registry` 7/7 -> **10/4**, JSON-parse errors
+6 -> 0.
+
+**Scope:** 8 live files share this naive parse; 1 fixed. Each has its own local
+`callTool`, so extracting a shared helper is a real refactor -- now worth doing,
+since the approach is proven.
+
+Remaining 4 failures in that file are unrelated: `expectedQuestions` matching, a
+timestamp equality, a `removed` status, and a count -- to be triaged separately.
