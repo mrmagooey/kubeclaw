@@ -1106,3 +1106,51 @@ regressions earlier this session came from exactly that blind spot.
 Mostly 1-3 failures per file now, with siblings passing -- so the remaining
 faults are narrow and specific rather than infrastructural. `channel-upgrade`
 (1/5) and `minikube-live` (3/4) are the two worth attacking next.
+
+---
+
+# Scorecard: 199 / 26 / 33
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| baseline | 141 | 88 | 29 |
+| current | **199** | **26** | 33 |
+| delta | **+58** | **-62** | +4 |
+
+**33 of 52 files fully green** (was 19). **70% of the original failures gone.**
+
+## Causes 14 and 15
+
+**14 (harness): live Redis URL never reached the shared gate.** `e2e/setup.ts`'s
+`getRedisUrl` falls back to `redis://localhost:6379`; the live suite forwards
+Redis to 16381 with credentials. `channel-upgrade` therefore skipped all 6 tests
+and reported **0 failed** -- the fifth distinct way this suite yields a zero-work
+result that reads as a pass. globalSetup now publishes
+`process.env.KUBECLAW_REDIS_URL`. Audited every sweep log afterwards: only this
+one file was ever affected, so the baseline was NOT understated.
+
+**15 (harness): irc test exec'd a container that does not exist.** `kind=http`
+capability pods name their container after the component -- `capability-http`
+(`src/capabilities/builders/http.ts:11`). The test used `'capability'`, so every
+exec failed silently: the ircd log scrape returned `[]` and `POST /irc/inject`
+reported an EMPTY error. Diagnosed hours earlier by a reviewer; verified against
+the builder source and live failure text before applying rather than trusting
+the stale recommendation. `channel-irc-bootstrap` 4/2 -> **6/0 PASS**.
+
+## Remaining: 11 files, 26 failures
+
+| file | p/f/s |
+|---|---|
+| `channel-upgrade` | 1/5/0 |
+| `bootstrap-skill-registry` | 10/4/0 |
+| `bootstrap-audit` | 8/3/0 |
+| `channel-manifest-registry` | 5/3/0 |
+| `channel-telegram-bootstrap` | 2/3/0 |
+| `bootstrap-status` | 4/2/0 |
+| `channel-imessage-bootstrap` | 1/2/0 |
+| `bootstrap-hash-mismatch` | 4/1/0 |
+| `bootstrap-timeout` | 0/1/0 |
+| `capabilities` | 10/1/0 |
+| `orchestrator-restart` | 4/1/0 |
+
+`channel-upgrade` is the only file still failing more than it passes.
