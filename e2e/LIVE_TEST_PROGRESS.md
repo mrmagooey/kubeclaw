@@ -1505,3 +1505,37 @@ confirmed `capabilities_update` addressing defect (cause 5): install and update
 are fixed, but REMOVE and POST-RESTART are separate paths. That is a hypothesis
 -- on this codebase, mechanism-reasoning is 0/2 and live capture 4/4, so it
 needs capture before anyone edits code.
+
+---
+
+# capabilities `temp-mcp-remove`: NOT a product bug (capture-established)
+
+Hypothesis was that capability REMOVE shared the `capabilities_update`
+addressing defect (cause 5). **Live dual-sided capture refutes that.**
+
+Channel pod logs contain:
+```
+"channel":"kubeclaw:control:e2e-http"      <- both subscriptions present
+"channel":"kubeclaw:control:http"             (cause 5 fix working)
+MCP servers reconfigured from capabilities_update
+temp-mcp-remove                            <- the marker DOES appear
+```
+
+Orchestrator logs contain:
+```
+"msg":"Capability removed"
+"msg":"Capability removed via stream"
+```
+
+So the remove path works end to end and the string the test greps for is
+present. Also verified: `'Synced capabilities to local DB'` exists at
+`src/channel-runner.ts:388` (the test's comment cites line 225 -- stale, but
+the target string is real), and the poll already uses `--tail=5000`.
+
+The remaining failure is therefore in the **narrow post-removal condition**:
+the test wants a sync line whose pino `time` is after the removal XADD AND
+which omits `removeName`. That is a test-logic question, not a missing
+notification.
+
+**Recorded so the next person does not re-run the cause-5 hypothesis.** It is
+disproven: capture 5/5, mechanism-reasoning still 0/2.
