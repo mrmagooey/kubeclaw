@@ -338,6 +338,13 @@ export async function processCommitChannelConfig(
 
         // (f) Release instance name so a retry can reuse it (Story 176 AC5)
         deps.releaseBootstrap(instance_name);
+        // Release the upgrade lock too. runUpgrade sets
+        // `<instance>:upgrade` (bootstrap-runner.ts:907) and only the bare
+        // instance key was released here, so a divergence-REJECTED upgrade
+        // left the lock held and every later attempt returned
+        // ALREADY_IN_PROGRESS. Third branch with this same omission --
+        // success path and timeout path were fixed earlier.
+        deps.releaseBootstrap(`${instance_name}:upgrade`);
 
         // (f.5) Story 180: record terminal outcome in bootstrap_history
         deps.recordTerminal?.({
