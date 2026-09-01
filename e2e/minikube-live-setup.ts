@@ -1135,6 +1135,16 @@ async function startRedisPortForward(): Promise<void> {
   }
   const password = Buffer.from(pwdLookup.stdout, 'base64').toString('utf8');
   KUBECLAW_LIVE_REDIS_URL = `redis://orchestrator:${password}@localhost:${KUBECLAW_LIVE_REDIS_LOCAL_PORT}`;
+  // Publish it for the SHARED Redis gate in e2e/setup.ts, which otherwise
+  // falls back to redis://localhost:6379 (getRedisUrl, e2e/setup.ts:51) --
+  // the regular suite's default, not this suite's port-forward on
+  // KUBECLAW_LIVE_REDIS_LOCAL_PORT with credentials.
+  //
+  // Without this, any live file using that gate silently SKIPS every test:
+  //   "Redis not available at redis://localhost:6379 after 24 attempts"
+  // minikube-live-channel-upgrade reported 0 failed / 6 skipped, which reads
+  // as a clean run but executed nothing.
+  process.env.KUBECLAW_REDIS_URL = KUBECLAW_LIVE_REDIS_URL;
 
   console.log(
     `🔌 Port-forward svc/kubeclaw-redis → localhost:${KUBECLAW_LIVE_REDIS_LOCAL_PORT}`,
