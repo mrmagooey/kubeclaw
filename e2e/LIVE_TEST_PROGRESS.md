@@ -1313,3 +1313,55 @@ The six product defects, all silent failures:
 4. tool jobs pinned to `gpt-4o` by a secret key that does not exist
 5. `upgrade_channel` patched the Deployment to the PVC it already had
 6. that same patch rejected with HTTP 400 (wrong patch strategy)
+
+---
+
+# Cause 19 (PRODUCT, real) — but again NOT the cause of the remaining failures
+
+`runUpgrade` sets `activeBootstraps[`${instanceName}:upgrade`]`
+(`src/k8s/bootstrap-runner.ts:907`) and nothing ever deletes it.
+`cleanupBootstrapResources` removes only the bare `instanceName` key (line 1091).
+Verified by grepping every mutation of that map: **two sets, one delete**, and
+the delete does not cover the upgrade key.
+
+Impact: after one successful upgrade, every later upgrade of that channel hits
+the concurrent-rejection guard and returns `alreadyInProgress: 'upgrade'` for
+the rest of the orchestrator's lifetime. `upgrade_channel` worked exactly ONCE
+per channel per process, silently.
+
+Fixed and committed (`e2c25dc`); 785/785 `src/k8s` tests pass.
+
+**It did not change the live result.** `channel-upgrade` remains 3/3 with
+byte-identical failures after an orchestrator rebuild.
+
+## Naming the pattern honestly
+
+Two consecutive hypotheses on this file were **real, verified defects that were
+not the cause**:
+
+| cause | real? | fixed the tests? |
+|---|---|---|
+| 16 PVC name | yes | no — patch was rejected before the name was read |
+| 19 leaked upgrade lock | yes | no — result unchanged |
+
+Both were found by reasoning from plausible mechanism. The two that DID move the
+needle (17 patch strategy, 18 Terminating-vs-gone) were both found by **capturing
+live evidence** — the orchestrator's own error text, and the PVC's phase sampled
+over time.
+
+The lesson is not "stop finding adjacent bugs" — cause 19 would have bitten any
+user upgrading a channel twice. It is that on this file, mechanism-reasoning has
+a 0/2 record and live capture has a 2/2 record, so the next step should be
+capture, not another theory.
+
+## Remaining 3 (all in the v2->v3 cycle)
+
+```
+new versioned PVC ...-runtime-v3 did not appear
+Test timed out in 120000ms
+expected exactly one upgrade Job, found 0
+```
+
+Next step: capture, during a live run, what the SECOND upgrade attempt does —
+orchestrator logs filtered to the v2->v3 window, plus `kubectl get jobs -w`.
+Do not theorise further before that evidence exists.
