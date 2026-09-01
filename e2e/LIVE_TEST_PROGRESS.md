@@ -1410,3 +1410,51 @@ working fix here.
 
 Remaining: the MANIFEST_DIVERGENCE cleanup path (v3 PVC not deleted, rejected
 Job not cleaned up). Same discipline applies -- capture before theorising.
+
+---
+
+# STOPPING work on channel-upgrade — results are oscillating, not converging
+
+After seven fixes to this one file the pass count is going **backwards and
+sideways**, with a different failure set each run:
+
+| run | result | failures |
+|---|---|---|
+| after cause 18 | 3/3 | v3 PVC absent, timeout, Job count |
+| after 19b (success-path release) | 3/3 | divergence cleanup x2, Job count |
+| after divergence assertions | **4/2** | ALREADY_IN_PROGRESS, Job count |
+| after divergence-path release | **3/3** | inspector exec on completed pod, ALREADY_IN_PROGRESS, **two PVCs (v2 + v4)** |
+
+The last run is the tell: releasing the lock on the divergence path let MORE
+upgrades proceed, producing a v4 PVC and breaking a different assertion that
+expects exactly one. Meanwhile the test at line 770 legitimately **expects**
+`ALREADY_IN_PROGRESS` for genuine concurrency, so the lock is load-bearing --
+release it too eagerly and that test breaks instead.
+
+**Diagnosis: this file's tests share mutable cluster state** (accumulating
+versioned PVCs, a single long-lived instance, an orchestrator-process-scoped
+lock). Each fix shifts *which* test fails rather than reducing the count. That
+is not a stack being worked through -- it is coupling.
+
+## What is solid regardless
+
+Five genuine product defects were found via this file and are fixed, unit-tested
+and independently verified:
+
+| cause | defect |
+|---|---|
+| 16 | upgrade patched the Deployment to the PVC it already had |
+| 17 | that patch rejected with HTTP 400 (wrong patch strategy) |
+| 19a/b | upgrade lock released only on the timeout path (inert), then on success |
+| 19c | ...and not on the MANIFEST_DIVERGENCE path either |
+
+Causes 17 and 18 are confirmed by disappearance of their specific symptoms.
+
+## Recommendation (needs human judgement, not another patch)
+
+The file needs **test isolation**, not more production fixes: either a fresh
+instance name per test, or an explicit ordering contract with cleanup between
+cases. Deciding that is a design call about what the suite intends to guarantee.
+
+Continuing to patch a file whose tests are coupled is how a confidently-wrong
+"fix" gets shipped. Recording state and stopping.
