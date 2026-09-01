@@ -1089,6 +1089,12 @@ export async function cleanupBootstrapResources(
 
   // (e) Free the instance name — always runs
   deps.activeBootstraps.delete(instanceName);
+  // ...and the upgrade lock. runUpgrade sets `${instanceName}:upgrade`
+  // (line ~907) but nothing ever removed it, so after one successful upgrade
+  // every later upgrade of that channel was rejected with
+  // `alreadyInProgress: 'upgrade'` for the rest of the orchestrator's
+  // lifetime — upgrade_channel worked exactly once per channel per process.
+  deps.activeBootstraps.delete(`${instanceName}:upgrade`);
   deps.pendingBootstrapQuestions?.delete(bootstrapJobId);
   logger.info(
     { instanceName, bootstrapJobId },
