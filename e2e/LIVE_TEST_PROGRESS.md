@@ -898,9 +898,12 @@ with the raw output if nothing parses.
 **Verified:** `bootstrap-skill-registry` 7/7 -> **10/4**, JSON-parse errors
 6 -> 0.
 
-**Scope:** 8 live files share this naive parse; 1 fixed. Each has its own local
-`callTool`, so extracting a shared helper is a real refactor -- now worth doing,
-since the approach is proven.
+**Scope (CORRECTED):** an earlier note here said 8 files share this naive parse.
+That conflated two different things. Most of those 8 parse `kubectl -o json`
+output, which is clean and NOT at risk -- only output from a process exec'd
+INSIDE the orchestrator container gets async log noise appended. Exactly one
+other file (`bootstrap-status`) does that, and it is now fixed too. Real scope
+was 2 files, not 8; no shared helper needed.
 
 Remaining 4 failures in that file are unrelated: `expectedQuestions` matching, a
 timestamp equality, a `removed` status, and a count -- to be triaged separately.
