@@ -1603,3 +1603,45 @@ The test's Step 5 fires a second `/chat` for the same user without confirming
 Step 1's turn finished. The guard is correct production behaviour; the test
 assumed a wait was "surely enough". Now retries on 429 (3s poll, 30s cap),
 additive only.
+
+---
+
+# Cause 21 (harness): bootstrap-timeout 429 — FIXED, 0/1 -> **1/0 PASS**
+
+Admin `/chat` is single-flight per user (`src/admin-shell.ts:2745`) and
+`inProgress.delete` (:2787) only runs after the ENTIRE agentic turn resolves,
+including the LLM's reply — not just the tool call. The test fired a second
+`/chat` for the same user without confirming the first had finished. The guard
+is correct production behaviour; the test assumed a fixed wait sufficed. Now
+retries on 429.
+
+# `capabilities`: narrowed to a specific missing log line (still 10/1)
+
+Correctly-aimed capture (greping the string the test ACTUALLY waits for):
+
+```
+Synced capabilities to local DB   -> 0 occurrences in the channel pod
+temp-mcp-remove                   -> present
+```
+
+So the assertion waits for a line that is **never emitted** during the run.
+The call site is `src/channel-runner.ts:207`, wrapped in try/catch; on failure
+it logs a WARN `'Failed to mirror capabilities to local DB'` instead of the INFO
+line at :386.
+
+**What is established:** the success line is absent from the channel pod.
+
+**What is NOT established:** whether the warn fires. My capture greped only for
+the success string, so I cannot distinguish:
+  (a) `syncCapabilitiesToLocalDb` throws  -> warn present, info absent
+  (b) it is never called at all           -> neither present
+
+**This is the second time my own capture was too narrow.** First it omitted the
+success string entirely; now it omits the failure string. The rule that keeps
+being re-learned: **a capture must grep for the failure path as well as the
+success path**, or its silence is ambiguous.
+
+**Exact next capture:** tail the channel pod for
+`Synced capabilities to local DB|Failed to mirror capabilities` during a run of
+this file alone. One of those two decides it. If neither appears, the whole
+`capabilities_update` handler is not running and the question moves upstream.
