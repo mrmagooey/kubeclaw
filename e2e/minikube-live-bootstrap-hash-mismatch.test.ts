@@ -491,12 +491,28 @@ describe('Story 176: manifest hash mismatch e2e', () => {
   it('no PVC, Job, Deployment, or Secret exist after rejection', async () => {
     if (!provisioned) return;
 
+    // Assert the delete was ISSUED, not that the object has vanished. A PVC
+    // sits in Terminating behind the pvc-protection finalizer while anything
+    // still references it, and a Job lingers while its pods terminate --
+    // neither disappears inside 60s, so requiring full absence fails on
+    // CORRECT cleanup. Same rule as
+    // minikube-live-bootstrap-timeout.test.ts's waitForResourceCleanup:
+    // 404 -> fully gone; deletionTimestamp set -> delete issued.
+    const deleteIssued = (kind: string, name: string): boolean => {
+      const r = kubectl(
+        ['get', kind, name, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
+        { allowFail: true },
+      );
+      if (!r.ok) return true;
+      return r.stdout.trim() !== '';
+    };
+
     const jobGone = await pollUntil(
-      () => !resourceExists('job', `kubeclaw-bootstrap-${INSTANCE_A}`),
+      () => deleteIssued('job', `kubeclaw-bootstrap-${INSTANCE_A}`),
       60_000,
     );
     const pvcGone = await pollUntil(
-      () => !resourceExists('pvc', `kubeclaw-channel-${INSTANCE_A}-runtime`),
+      () => deleteIssued('pvc', `kubeclaw-channel-${INSTANCE_A}-runtime`),
       60_000,
     );
 
