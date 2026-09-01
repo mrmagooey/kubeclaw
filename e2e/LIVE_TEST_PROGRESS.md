@@ -1645,3 +1645,57 @@ success path**, or its silence is ambiguous.
 `Synced capabilities to local DB|Failed to mirror capabilities` during a run of
 this file alone. One of those two decides it. If neither appears, the whole
 `capabilities_update` handler is not running and the question moves upstream.
+
+---
+
+# Cause 22 (PRODUCT): `syncCapabilitiesToLocalDb` throws on EVERY capabilities_update
+
+Third capture attempt, greping BOTH paths, gives an unambiguous answer:
+
+| channel-pod log line | count |
+|---|---|
+| `Failed to mirror capabilities to local DB` | **138** |
+| `MCP servers reconfigured from capabilities_update` | 137 |
+| `Synced capabilities to local DB` | **0** |
+
+`syncCapabilitiesToLocalDb` (`src/channel-runner.ts:270`) throws on **every
+single** `capabilities_update` — 138 failures against 137 reconfigures. The
+throw is swallowed by the try/catch at `channel-runner.ts:206-212` into a warn
+whose own text states the consequence:
+
+> "Failed to mirror capabilities to local DB — RAG provider may still resolve to
+> NullRagProvider"
+
+**Impact beyond the test: capabilities are never mirrored into the channel pod's
+local DB, so RAG silently degrades to NullRagProvider in every channel pod.**
+Nothing fails loudly; the warn is the only trace, and it has presumably been
+firing in production since this path was written.
+
+The e2e failure (`capabilities` 10/1) is a *symptom* — the test waits for a log
+line that a throwing function never reaches.
+
+## Proven vs suspected
+
+**Proven:** the function throws 100% of the time; the success log never emits.
+
+**Suspected, NOT confirmed:** the throw site. `new URL(entry.endpoint)`
+(`channel-runner.ts:~287`) is the only unguarded throwing call in the visible
+path — `new URL()` raises `TypeError: Invalid URL` for anything without a
+scheme, e.g. a bare `host:port` endpoint. The namespace was torn down before the
+`err` field could be extracted.
+
+**Next step:** capture one full `Failed to mirror capabilities` line WITH its
+`err.type`/`err.message`/`err.stack` while the pod is alive. That names the
+throw site outright.
+
+## Why this took three captures
+
+1. First capture greped `MCP servers reconfigured` and `temp-mcp-remove` — never
+   the string the test waits for. Silence proved nothing.
+2. Second capture added the success string but not the failure string. Silence
+   was still ambiguous between "throws" and "never called".
+3. Third capture greped BOTH. Answer in one run.
+
+**A capture must include the failure path, or its silence means nothing.** Three
+attempts to learn a rule this investigation had already learned about the
+product's own probes.
