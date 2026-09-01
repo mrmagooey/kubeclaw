@@ -1,0 +1,79 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+✅ kubeclaw-agent:latest already present
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788202262880,"pid":1619139,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 07:52:04] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 07:52:05] test-oauth
+✅ Port-forward live on :18090
+
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 07:52:06] admin
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+⏳ Waiting for bootstrapped http channel pod Ready...
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 07:53:29] http
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capability-lifecycle.test.ts[2m > [22mMinikube-live: capability lifecycle (install → update → reapply)[2m > [22mreapply with new port: Deployment updated; no 403 logged; channel notified; DB reflects new spec[33m 6720[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capability-lifecycle.test.ts[2m > [22mMinikube-live: capability lifecycle (install → update → reapply)[2m > [22minstall with allowedTools: channel receives capabilities_update and DB stores spec[33m 4872[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capability-lifecycle.test.ts[2m > [22mMinikube-live: capability lifecycle (install → update → reapply)[2m > [22mACL change via remove+reinstall: http channel count drops from 1 to 0; Deployment survives[33m 11474[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capability-lifecycle.test.ts[2m > [22mMinikube-live: capability lifecycle (install → update → reapply)[2m > [22mDB upsert: re-installing the same capability name does not create duplicate entries in list_capabilities[33m 3765[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m1 passed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[32m4 passed[39m[22m[90m (4)[39m
+[2m   Start at [22m 07:50:49
+[2m   Duration [22m 192.38s[2m (transform 321ms, setup 0ms, import 618ms, tests 29.50s, environment 1ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 4/4 tests (4 passed, 0 failed, 0 skipped).
+[vitest-pool]: Failed to terminate forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-capability-lifecycle.test.ts. Error: [vitest-pool-runner]: Timeout waiting for worker to respond
+    at Timeout.<anonymous> (file://~/projects/kubeclaw/node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:7626:58)
+    at listOnTimeout (node:internal/timers:605:17)
+    at processTimers (node:internal/timers:541:7)
+[vitest-pool]: Timeout terminating forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-capability-lifecycle.test.ts.

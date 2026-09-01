@@ -146,9 +146,7 @@ export function parseBootstrapSkillFrontmatter(
         const subKey = subMatch[1];
         const subVal = subMatch[2].trim();
         if (subKey === 'channelType') {
-          channelType = subVal
-            ? subVal.replace(/^["']|["']$/g, '')
-            : undefined;
+          channelType = subVal ? subVal.replace(/^["']|["']$/g, '') : undefined;
           inExpectedQuestions = false;
         } else if (subKey === 'manifestVersion') {
           manifestVersion = subVal

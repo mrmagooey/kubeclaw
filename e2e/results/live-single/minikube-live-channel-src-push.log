@@ -1,0 +1,1280 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+✅ kubeclaw-agent:latest already present
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788181611212,"pid":965531,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 02:07:50] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 02:07:51] oauth-webchat
+[port-forward restart 02:07:51] test-oauth
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:51] oauth-webchat
+✅ Port-forward live on :18090
+
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:52] oauth-webchat
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 02:07:52] admin
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:53] oauth-webchat
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:07:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:05] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:05] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:08:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:05] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:05] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+⏳ Waiting for bootstrapped http channel pod Ready...
+[port-forward restart 02:09:18] oauth-webchat
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 02:09:19] http
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:19] oauth-webchat
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-channel-src-push.test.ts[2m > [22mMinikube-live: bootstrap nanoid-echo channel end-to-end[2m > [22mbootstrap_channel_from_skill creates a bootstrap Job with KUBECLAW_BOOTSTRAP_SKILL set (AC1)[33m 2423[2mms[22m[39m
+[port-forward restart 02:09:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:52] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:54] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:55] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:56] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:57] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:58] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:09:59] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:00] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:01] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:02] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:03] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:04] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:05] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:05] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:06] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:07] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:08] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:09] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:10] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:11] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:12] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:13] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:14] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:15] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:16] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:17] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:18] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:19] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:20] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:21] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:22] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:23] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:24] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:25] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:26] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:27] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:28] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:29] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:30] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:31] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:32] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:33] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:34] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:35] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:36] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:37] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:38] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:39] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:40] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-channel-src-push.test.ts[2m > [22mMinikube-live: bootstrap nanoid-echo channel end-to-end[2m > [22mbootstrap dialogue completes when admin answers the port question (AC2)[33m 77184[2mms[22m[39m
+[port-forward restart 02:10:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:41] oauth-webchat
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-channel-src-push.test.ts[2m > [22mMinikube-live: bootstrap nanoid-echo channel end-to-end[2m > [22mcommit_channel_config produces a steady-state Deployment with the agent image (AC3+AC4)[32m 268[2mms[22m[39m
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:41] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:42] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-channel-src-push.test.ts[2m > [22mMinikube-live: bootstrap nanoid-echo channel end-to-end[2m > [22mchannel pod responds to HTTP GET / with 200 and a nanoid body (AC5)[33m 1683[2mms[22m[39m
+[port-forward restart 02:10:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:43] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:44] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:45] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:46] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:47] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:48] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:49] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:50] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:51] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+[port-forward restart 02:10:53] oauth-webchat
+Error from server (NotFound): services "kubeclaw-channel-e2e-oauth" not found
+
+[2m Test Files [22m [1m[32m1 passed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[32m4 passed[39m[22m[90m (4)[39m
+[2m   Start at [22m 02:06:40
+[2m   Duration [22m 253.13s[2m (transform 312ms, setup 0ms, import 446ms, tests 93.02s, environment 1ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 4/4 tests (4 passed, 0 failed, 0 skipped).

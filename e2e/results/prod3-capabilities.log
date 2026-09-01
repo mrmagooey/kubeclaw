@@ -1,0 +1,131 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+⚠️  kubeclaw-agent:latest is older than source files in src, container, package.json, tsconfig.json — rebuilding...
+🔨 Building kubeclaw-agent:latest inside minikube docker daemon...
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 4.53kB done
+#1 DONE 0.1s
+
+#2 [internal] load metadata for docker.io/library/node:22-slim
+#2 DONE 2.2s
+
+#3 [internal] load .dockerignore
+#3 transferring context:
+#3 transferring context: 566B 0.0s done
+#3 DONE 0.5s
+
+#4 [ 1/13] FROM docker.io/library/node:22-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5
+#4 DONE 0.0s
+
+#5 [internal] load build context
+#5 transferring context: 1.95MB 3.3s done
+#5 DONE 3.8s
+
+#6 [12/13] RUN chown -R node:node /workspace /runtime && chmod 777 /home/node
+#6 CACHED
+
+#7 [ 9/13] RUN mkdir -p /workspace/group /workspace/global /workspace/extra     /workspace/ipc/messages /workspace/ipc/tasks /workspace/ipc/input     /workspace/skills /workspace/manifests /runtime
+#7 CACHED
+
+#8 [ 2/13] RUN apt-get update && apt-get install -y     chromium     fonts-liberation     fonts-noto-cjk     fonts-noto-color-emoji     libgbm1     libnss3     libatk-bridge2.0-0     libgtk-3-0     libx11-xcb1     libxcomposite1     libxdamage1     libxrandr2     libasound2     libpangocairo-1.0-0     libcups2     libdrm2     libxshmfence1     curl     git     && rm -rf /var/lib/apt/lists/*
+#8 CACHED
+
+#9 [ 3/13] RUN npm install -g agent-browser
+#9 CACHED
+
+#10 [ 6/13] RUN npm install
+#10 CACHED
+
+#11 [11/13] RUN chmod +x /app/entrypoint.sh
+#11 CACHED
+
+#12 [ 4/13] WORKDIR /app
+#12 CACHED
+
+#13 [ 5/13] COPY container/agent-runner/package*.json ./
+#13 CACHED
+
+#14 [ 7/13] COPY container/agent-runner/ ./
+#14 CACHED
+
+#15 [ 8/13] RUN npm run build
+#15 CACHED
+
+#16 [10/13] RUN cat > /app/entrypoint.sh <<'ENTRYPOINT'
+#16 CACHED
+
+#17 [13/13] WORKDIR /workspace/group
+#17 CACHED
+
+#18 exporting to image
+#18 exporting layers done
+#18 writing image sha256:de4e3665866389d38bfb0f25ad558f7b25f587850dc84ed3f9d60f6d1a3c9af3 0.1s done
+#18 naming to docker.io/library/kubeclaw-agent:latest
+#18 naming to docker.io/library/kubeclaw-agent:latest 0.1s done
+#18 DONE 0.3s
+✅ kubeclaw-agent:latest built
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788220026205,"pid":1883141,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+[31mNo test files found, exiting with code 1
+[39m
+[2mfilter: [22m[33me2e/minikube-live-capabilities.test.ts[39m
+[2minclude: [22m[33me2e/minikube-live*.test.ts[39m
+[2mexclude:  [22m[33m**/node_modules/**[2m, [22m**/.git/**[39m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 0/0 tests (0 passed, 0 failed, 0 skipped).
+
+[31m⎯⎯⎯⎯⎯⎯[39m[1m[41m Unhandled Error [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+[31m[1mError[22m: helm install failed:
+stderr: Error: create: failed to create: secrets "sh.helm.release.v1.kubeclaw-live.v1" is forbidden: unable to create new content in namespace kubeclaw-live because it is being terminated
+
+stdout: Release "kubeclaw-live" does not exist. Installing it now.
+[39m
+[36m [2m❯[22m helmInstall e2e/minikube-live-setup.ts:[2m693:11[22m[39m
+    [90m691| [39m  const install = run('helm', setArgs, { timeout: 240_000, allowFail: …
+    [90m692| [39m  [35mif[39m ([33m![39minstall[33m.[39mok) {
+    [90m693| [39m    [35mthrow[39m [35mnew[39m [33mError[39m(
+    [90m   | [39m          [31m^[39m
+    [90m694| [39m      `helm install failed:\nstderr: ${install.stderr}\nstdout: ${inst…
+    [90m695| [39m    )[33m;[39m
+[90m [2m❯[22m Object.setup e2e/minikube-live-setup.ts:[2m1323:9[22m[39m
+[90m [2m❯[22m TestProject._initializeGlobalSetup node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:[2m10030:21[22m[39m
+[90m [2m❯[22m Vitest.initializeGlobalSetup node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:[2m12730:35[22m[39m
+[90m [2m❯[22m node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:[2m12593:6[22m[39m
+[90m [2m❯[22m node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:[2m12622:11[22m[39m
+[90m [2m❯[22m node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:[2m12506:19[22m[39m
+[90m [2m❯[22m startVitest node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:[2m13516:8[22m[39m
+[90m [2m❯[22m start node_modules/vitest/dist/chunks/cac.DVeoLl0M.js:[2m1360:15[22m[39m
+[90m [2m❯[22m CAC.run node_modules/vitest/dist/chunks/cac.DVeoLl0M.js:[2m1338:2[22m[39m
+
+
+
+

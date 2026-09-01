@@ -1,0 +1,113 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+✅ kubeclaw-agent:latest already present
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788201769431,"pid":1608004,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 07:43:54] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 07:43:55] test-oauth
+✅ Port-forward live on :18090
+
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 07:43:57] admin
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+⏳ Waiting for bootstrapped http channel pod Ready...
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 07:45:19] http
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mcapability pod is Running/Ready and its Service exists[33m 387[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mchannel pod logs show capability was discovered (capabilities_update)[32m 260[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mchannel pod logs show successful MCP client connection + tool discovery[32m 212[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mchannel pod can reach the capability pod over the cluster network[33m 986[2mms[22m[39m
+[90mstdout[2m | e2e/minikube-live-capabilities.test.ts[2m > [22m[2mMinikube-live: capability installed at runtime + used by channel[2m > [22m[2mPOST /message with tool-call directive — capability pod reachable + channel pod alive
+[22m[39m📊 Live-LLM tool-call observability: SSE delivered=true, marker recorded=true
+✅ LLM successfully called record_test_message with the marker phrase.
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mPOST /message with tool-call directive — capability pod reachable + channel pod alive[33m 13637[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mACL: a capability scoped to a different channel is not exposed to http[33m 23737[2mms[22m[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mremove_capability tears down the Deployment and the channel pod sees an updated capabilities_update[33m 64045[2mms[22m[39m
+[31m   → channel pod did not log a sync containing 'temp-mcp-remove' within 60 s: expected false to be true // Object.is equality[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mMCP allowedTools filter restricts which tools the channel pod connects/registers[33m 27995[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mMCP LLM tools (deploy/remove/list) route through Redis IPC correctly via fake LLM tool-call bypass[33m 4846[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22massertNoConflictingRag rejects a second unscoped RAG install[33m 34674[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mdeploys a TCP-probed capability and it becomes Ready[33m 10633[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 1 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-capabilities.test.ts[2m > [22mMinikube-live: capability installed at runtime + used by channel[2m > [22mremove_capability tears down the Deployment and the channel pod sees an updated capabilities_update
+[31m[1mAssertionError[22m: channel pod did not log a sync containing 'temp-mcp-remove' within 60 s: expected false to be true // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- true[39m
+[31m+ false[39m
+
+[36m [2m❯[22m e2e/minikube-live-capabilities.test.ts:[2m774:11[22m[39m
+    [90m772| [39m          firstSyncSeen[33m,[39m
+    [90m773| [39m          `channel pod did not log a sync containing '${removeName}' w…
+    [90m774| [39m        )[33m.[39m[34mtoBe[39m([35mtrue[39m)[33m;[39m
+    [90m   | [39m          [31m^[39m
+    [90m775| [39m
+    [90m776| [39m        // Record a unique marker so we can distinguish log lines emit…
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m10 passed[39m[22m[90m (11)[39m
+[2m   Start at [22m 07:42:35
+[2m   Duration [22m 371.86s[2m (transform 389ms, setup 0ms, import 678ms, tests 205.53s, environment 1ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 11/11 tests (10 passed, 1 failed, 0 skipped).
+[vitest-pool]: Failed to terminate forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-capabilities.test.ts. Error: [vitest-pool-runner]: Timeout waiting for worker to respond
+    at Timeout.<anonymous> (file://~/projects/kubeclaw/node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:7626:58)
+    at listOnTimeout (node:internal/timers:605:17)
+    at processTimers (node:internal/timers:541:7)
+[vitest-pool]: Timeout terminating forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-capabilities.test.ts.

@@ -24,10 +24,61 @@ import { join } from 'path';
 import { installCertManager } from '../setup/cert-manager.js';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY } from './lib/live-llm.js';
 import { reclaimPort } from './lib/port-forward.js';
+import {
+  startMockLLMServer,
+  stopMockLLMServer,
+} from './lib/mock-llm-server.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const RELEASE = 'kubeclaw-live';
 const CHART_DIR = './helm/kubeclaw';
+
+// ── KUBECLAW_LIVE_MOCK=1 ────────────────────────────────────────────────────
+// Opt-in, default OFF. When set, globalSetup:
+//   1. installs the http channel DECLARATIVELY (helm `channels.*` values)
+//      instead of running the LLM-driven bootstrap dialogue, and
+//   2. points the deployed release at the e2e mock LLM server (already used
+//      by the whole regular e2e suite — e2e/lib/mock-llm-server.ts) instead
+//      of a real provider.
+// This removes the ~100s+ LLM bootstrap dialogue and the real-provider
+// dependency for every live file that makes only K8s/DB assertions.
+const MOCK_MODE = process.env.KUBECLAW_LIVE_MOCK === '1';
+// Dedicated port, distinct from the regular e2e suite's shared mock server
+// (11434) and every other port this file reserves — no reason to contend
+// for the same OS-level lock/refcount file as an unrelated suite.
+const MOCK_LLM_PORT = 18985;
+let mockLlmStarted = false;
+
+/**
+ * The mock LLM runs as a plain Node http.Server on the TEST HOST, not
+ * in-cluster — so a channel pod can't reach it via localhost or a
+ * kubectl port-forward (those only forward host→cluster, not the reverse).
+ *
+ * minikube (docker driver) already solves exactly this: every node has a
+ * `host.minikube.internal` entry in its own /etc/hosts resolving to the
+ * docker network's gateway IP — the address at which node-namespace (and,
+ * verified empirically against this cluster's Cilium CNI, POD-namespace)
+ * traffic reaches the host. Cluster DNS (CoreDNS) does NOT know this name
+ * (only the node's own /etc/hosts does), so pods must be given the raw IP.
+ *
+ * Reads it once via `minikube ssh` rather than hardcoding the docker
+ * driver's usual 192.168.49.1 — the docker network's subnet is not
+ * guaranteed stable across hosts/minikube versions, but this hostname
+ * always resolves correctly on the node itself.
+ */
+function getMinikubeHostGatewayIp(): string {
+  const r = run('minikube', ['ssh', '--', 'getent hosts host.minikube.internal'], {
+    allowFail: true,
+  });
+  const ip = r.stdout.trim().split(/\s+/)[0];
+  if (!r.ok || !ip) {
+    throw new Error(
+      `failed to resolve host.minikube.internal from inside the minikube node ` +
+        `(needed to reach the mock LLM server running on the test host):\n${r.stderr}`,
+    );
+  }
+  return ip;
+}
 
 export const KUBECLAW_LIVE_HTTP_LOCAL_PORT = 14081;
 export const KUBECLAW_LIVE_REDIS_LOCAL_PORT = 16381;
@@ -549,7 +600,11 @@ function clearStuckPvcs(): void {
   }
 }
 
-async function helmInstall(): Promise<void> {
+async function helmInstall(llm: {
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+}): Promise<void> {
   // Wait for any in-flight deletion of our namespace to COMPLETE before
   // installing. Back-to-back runs race here: the previous file's teardown
   // issues `kubectl delete namespace` and returns, but termination is
@@ -597,8 +652,28 @@ async function helmInstall(): Promise<void> {
     '--overwrite',
   ]);
 
+  // MOCK_MODE: pre-create the http channel's credentials Secret before helm
+  // creates the Deployment — the declarative channel-pods.yaml template
+  // references it via a required (non-optional) secretKeyRef, so a missing
+  // Secret would leave the pod stuck in CreateContainerConfigError.
+  if (MOCK_MODE) {
+    run(
+      'kubectl',
+      [
+        'create',
+        'secret',
+        'generic',
+        `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`,
+        '-n',
+        NAMESPACE,
+        `--from-literal=users=${HTTP_BOOTSTRAP_USERS}`,
+      ],
+      { allowFail: true },
+    );
+  }
+
   console.log(
-    `📦 helm install ${RELEASE} → ${NAMESPACE} (LLM=${LIVE_BASE_URL}, model=${LIVE_MODEL})...`,
+    `📦 helm install ${RELEASE} → ${NAMESPACE} (LLM=${llm.baseUrl}, model=${llm.model}, mock=${MOCK_MODE})...`,
   );
   const setArgs = [
     'upgrade',
@@ -616,17 +691,42 @@ async function helmInstall(): Promise<void> {
     '--set',
     `secrets.anthropicApiKey=test-key`,
     '--set',
-    `secrets.openaiApiKey=${LIVE_API_KEY}`,
+    `secrets.openaiApiKey=${llm.apiKey}`,
     '--set-string',
-    `secrets.openaiBaseUrl=${LIVE_BASE_URL}`,
+    `secrets.openaiBaseUrl=${llm.baseUrl}`,
     '--set-string',
-    `secrets.directLlmModel=${LIVE_MODEL}`,
+    `secrets.directLlmModel=${llm.model}`,
     '--set',
     `credentialInjection.mode=off`,
     // 8080 = local LLM endpoint, 6333 = Qdrant (RAG), 6667 = test IRC daemon,
     // 3000 = MCP capability pods (channel→capability for tools tests).
+    // MOCK_LLM_PORT is appended in MOCK_MODE so channel/agent pods can reach
+    // the host-side mock LLM server at host.minikube.internal:MOCK_LLM_PORT.
     '--set',
-    `networkPolicy.extraEgressPorts={8080,6333,6667,3000}`,
+    `networkPolicy.extraEgressPorts={8080,6333,6667,3000${MOCK_MODE ? `,${MOCK_LLM_PORT}` : ''}}`,
+    ...(MOCK_MODE
+      ? [
+          // Declarative install (docs/INSTALLING_A_CHANNEL.md "(b) Declarative
+          // Helm") in place of the LLM-driven bootstrap dialogue. Same
+          // instance name as the bootstrap path (HTTP_BOOTSTRAP_INSTANCE) so
+          // the resulting Deployment/Service (kubeclaw-channel-e2e-http) and
+          // its label (app=kubeclaw-channel-e2e-http) are unchanged — every
+          // test file that references them keeps working unmodified. The
+          // `http` channelManifest is already declared above (bootstrap.
+          // channelManifests), so stage-runtime finds /workspace/manifests/
+          // http.json exactly as it would for the bootstrap path.
+          '--set',
+          `channels.${HTTP_BOOTSTRAP_INSTANCE}.enabled=true`,
+          '--set',
+          `channels.${HTTP_BOOTSTRAP_INSTANCE}.type=http`,
+          '--set',
+          `channels.${HTTP_BOOTSTRAP_INSTANCE}.httpPort=4080`,
+          '--set',
+          `channels.${HTTP_BOOTSTRAP_INSTANCE}.envVars[0].name=HTTP_CHANNEL_USERS`,
+          '--set',
+          `channels.${HTTP_BOOTSTRAP_INSTANCE}.envVars[0].key=users`,
+        ]
+      : []),
     // Note: the test MCP capability is installed at RUNTIME from the test
     // file (via Redis IPC), not at helm time — this avoids a startup-time race
     // where the orchestrator publishes capabilities_update before the channel
@@ -1266,6 +1366,11 @@ async function teardownImpl() {
     `pkill -f 'kubectl port-forward.*${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}:9090' || true`,
   ]);
 
+  if (mockLlmStarted) {
+    await stopMockLLMServer();
+    mockLlmStarted = false;
+  }
+
   // Diagnostic escape hatch: KUBECLAW_LIVE_KEEP=1 leaves the namespace and all
   // resources in place so pod logs can be inspected post-run. Remember to
   // `helm uninstall` / `kubectl delete ns kubeclaw-live` manually afterward.
@@ -1345,7 +1450,25 @@ export default async function setup() {
     );
   }
 
-  await helmInstall();
+  // Resolve which LLM the release should point at. MOCK_MODE swaps the real
+  // provider for the e2e mock LLM server (e2e/lib/mock-llm-server.ts),
+  // reachable from in-cluster pods via host.minikube.internal (see
+  // getMinikubeHostGatewayIp() above for why the raw IP is required).
+  let llm = { baseUrl: LIVE_BASE_URL, model: LIVE_MODEL, apiKey: LIVE_API_KEY };
+  if (MOCK_MODE) {
+    console.log(`🤖 KUBECLAW_LIVE_MOCK=1 — starting mock LLM server...`);
+    await startMockLLMServer({ port: MOCK_LLM_PORT });
+    mockLlmStarted = true;
+    const hostIp = getMinikubeHostGatewayIp();
+    llm = {
+      baseUrl: `http://${hostIp}:${MOCK_LLM_PORT}/v1`,
+      model: 'test/model',
+      apiKey: 'mock-key',
+    };
+    console.log(`✅ mock LLM reachable in-cluster at ${llm.baseUrl}\n`);
+  }
+
+  await helmInstall(llm);
 
   // `helm upgrade` with the :latest tag does NOT roll the orchestrator
   // Deployment when only its baseline ConfigMaps changed (e.g. a newly-added
@@ -1400,11 +1523,21 @@ export default async function setup() {
   await startTestOauthPortForward();
   await startAdminPortForward();
 
-  // Bootstrap the http channel via the admin shell. This runs the full dialogue
-  // flow (trigger → question → answer → Job Complete → pod Ready) so the
-  // channel is live at svc/kubeclaw-channel-e2e-http before the REST e2e suite
-  // starts. The port-forward is started after the channel is ready.
-  await bootstrapHttpChannel();
+  if (MOCK_MODE) {
+    // Declarative install already created the Deployment inside helmInstall()
+    // above — no LLM dialogue to run, just wait for the pod.
+    console.log('⏳ Waiting for declaratively-installed http channel pod Ready...');
+    await waitForPod(`app=kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`, 240_000);
+    console.log(
+      `✅ http channel installed declaratively and pod Ready (svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE})\n`,
+    );
+  } else {
+    // Bootstrap the http channel via the admin shell. This runs the full dialogue
+    // flow (trigger → question → answer → Job Complete → pod Ready) so the
+    // channel is live at svc/kubeclaw-channel-e2e-http before the REST e2e suite
+    // starts. The port-forward is started after the channel is ready.
+    await bootstrapHttpChannel();
+  }
 
   // Start the http port-forward AFTER the channel pod is Ready — the Service
   // exists now, so the forward will connect on the first attempt.

@@ -1,0 +1,104 @@
+[1/52] RUN minikube-live-admin-shell  23:52:31
+    -> PASS  p=5 f=0 s=0  230s
+[2/52] RUN minikube-live-agent-catalog  23:56:21
+    -> FAIL  p=1 f=3 s=0  665s
+[3/52] RUN minikube-live-bash-data-pvc  00:07:27
+    -> PASS  p=2 f=0 s=0  228s
+[4/52] SKIP (already recorded) minikube-live-bash-echo
+[5/52] RUN minikube-live-bootstrap-air-gapped  00:11:15
+    -> PASS  p=9 f=0 s=0  210s
+[6/52] RUN minikube-live-bootstrap-audit  00:14:45
+    -> FAIL  p=2 f=9 s=0  231s
+[7/52] RUN minikube-live-bootstrap-channel-http-echo  00:18:37
+    -> PASS  p=4 f=0 s=0  306s
+[8/52] RUN minikube-live-bootstrap-channel  00:23:43
+    -> PASS  p=7 f=0 s=0  233s
+[9/52] RUN minikube-live-bootstrap-hash-mismatch  00:27:37
+    -> FAIL  p=4 f=1 s=0  471s
+[10/52] RUN minikube-live-bootstrap-skill-registry  00:35:29
+    -> FAIL  p=0 f=14 s=0  287s
+[11/52] RUN minikube-live-bootstrap-status  00:40:16
+    -> FAIL  p=0 f=6 s=0  565s
+[12/52] RUN minikube-live-bootstrap-timeout  00:49:42
+    -> FAIL  p=0 f=1 s=0  284s
+[13/52] RUN minikube-live-brave-broker  00:54:26
+    -> PASS  p=0 f=0 s=3  207s
+[14/52] RUN minikube-live-browser  00:57:53
+    -> FAIL  p=3 f=1 s=0  375s
+[15/52] RUN minikube-live-capabilities  01:04:08
+    -> FAIL  p=5 f=6 s=0  456s
+[16/52] RUN minikube-live-capability-lifecycle  01:11:44
+    -> FAIL  p=1 f=3 s=0  383s
+[17/52] RUN minikube-live-channel-declarative-install-remove  01:18:07
+    -> FAIL  p=1 f=2 s=0  395s
+[18/52] RUN minikube-live-channel-discord-bootstrap  01:24:43
+    -> PASS  p=0 f=0 s=3  209s
+[19/52] RUN minikube-live-channel-http-bootstrap  01:28:12
+    -> PASS  p=5 f=0 s=0  235s
+[20/52] RUN minikube-live-channel-imessage-bootstrap  01:32:07
+    -> FAIL  p=1 f=2 s=0  208s
+[21/52] RUN minikube-live-channel-irc-bootstrap  01:35:35
+    -> FAIL  p=4 f=2 s=0  386s
+[22/52] RUN minikube-live-channel-manifest-registry  01:42:02
+    -> FAIL  p=0 f=8 s=0  278s
+[23/52] RUN minikube-live-channel-matrix-bootstrap  01:46:41
+    -> PASS  p=0 f=0 s=3  209s
+[24/52] RUN minikube-live-channel-multi-replica  01:50:10
+    -> PASS  p=6 f=0 s=0  246s
+[25/52] RUN minikube-live-channel-oauth-bootstrap  01:54:16
+    -> PASS  p=5 f=0 s=0  358s
+[26/52] RUN minikube-live-channel-sidecar  02:00:14
+    -> FAIL  p=1 f=2 s=0  385s
+[27/52] RUN minikube-live-channel-src-push  02:06:39
+    -> PASS  p=4 f=0 s=0  311s
+[28/52] RUN minikube-live-channel-telegram-bootstrap  02:11:51
+    -> FAIL  p=2 f=3 s=0  564s
+[29/52] RUN minikube-live-channel-upgrade  02:21:15
+    -> FAIL  p=1 f=5 s=0  1170s
+[30/52] RUN minikube-live-channel-whatsapp-bootstrap  02:40:45
+    -> FAIL  p=0 f=4 s=0  215s
+[31/52] RUN minikube-live-combined-journey  02:44:20
+    -> FAIL  p=2 f=4 s=0  771s
+[32/52] RUN minikube-live-concurrent-installs  02:57:11
+    -> PASS  p=4 f=0 s=0  305s
+[33/52] RUN minikube-live-database-capability  03:02:16
+    -> PASS  p=0 f=0 s=8  582s
+[34/52] RUN minikube-live-data-facade  03:11:58
+    -> PASS  p=13 f=0 s=0  229s
+[35/52] RUN minikube-live-execute-agent  03:15:48
+    -> FAIL  p=1 f=1 s=0  582s
+[36/52] RUN minikube-live-failures  03:25:30
+    -> SETUP-FAIL  p=7 f=0 s=0  341s
+[37/52] RUN minikube-live-http-misc  03:31:12
+    -> FAIL  p=1 f=1 s=0  209s
+[38/52] RUN minikube-live-llm-broker  03:34:41
+    -> PASS  p=5 f=0 s=0  339s
+[39/52] RUN minikube-live-multi-user  03:40:21
+    -> PASS  p=0 f=0 s=5  223s
+[40/52] RUN minikube-live-network-policy  03:44:05
+    -> FAIL  p=3 f=2 s=0  255s
+[41/52] RUN minikube-live-orchestrator-restart  03:48:20
+    -> FAIL  p=3 f=2 s=0  470s
+[42/52] RUN minikube-live-phase-3-pipeline  03:56:10
+    -> FAIL  p=3 f=1 s=0  300s
+[43/52] RUN minikube-live-places-search  04:01:10
+    -> PASS  p=1 f=0 s=0  225s
+[44/52] RUN minikube-live-rag  04:04:56
+    -> PASS  p=0 f=0 s=3  460s
+[45/52] RUN minikube-live-researcher  04:12:36
+    -> PASS  p=1 f=0 s=0  269s
+[46/52] RUN minikube-live-security-boundaries  04:17:05
+    -> PASS  p=13 f=0 s=0  353s
+[47/52] RUN minikube-live-tasks  04:22:58
+    -> PASS  p=4 f=0 s=0  367s
+[48/52] RUN minikube-live  04:29:06
+    -> FAIL  p=3 f=4 s=0  244s
+[49/52] RUN minikube-live-tool-pods  04:33:10
+    -> FAIL  p=1 f=1 s=0  530s
+[50/52] RUN minikube-live-transcription  04:42:00
+    -> PASS  p=0 f=0 s=4  632s
+[51/52] RUN minikube-live-web-fetch  04:52:33
+    -> PASS  p=1 f=0 s=0  254s
+[52/52] RUN minikube-live-web-search  04:56:47
+    -> PASS  p=1 f=0 s=0  251s
+SWEEP COMPLETE

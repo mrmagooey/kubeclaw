@@ -1,0 +1,257 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+⚠️  kubeclaw-agent:latest is older than source files in src, container, package.json, tsconfig.json — rebuilding...
+🔨 Building kubeclaw-agent:latest inside minikube docker daemon...
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 4.53kB done
+#1 DONE 0.2s
+
+#2 [internal] load metadata for docker.io/library/node:22-slim
+#2 DONE 1.6s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 566B done
+#3 DONE 0.2s
+
+#4 [ 1/13] FROM docker.io/library/node:22-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5
+#4 DONE 0.0s
+
+#5 [internal] load build context
+#5 transferring context: 1.95MB 3.1s done
+#5 DONE 3.4s
+
+#6 [ 3/13] RUN npm install -g agent-browser
+#6 CACHED
+
+#7 [ 4/13] WORKDIR /app
+#7 CACHED
+
+#8 [ 5/13] COPY container/agent-runner/package*.json ./
+#8 CACHED
+
+#9 [10/13] RUN cat > /app/entrypoint.sh <<'ENTRYPOINT'
+#9 CACHED
+
+#10 [11/13] RUN chmod +x /app/entrypoint.sh
+#10 CACHED
+
+#11 [12/13] RUN chown -R node:node /workspace /runtime && chmod 777 /home/node
+#11 CACHED
+
+#12 [ 6/13] RUN npm install
+#12 CACHED
+
+#13 [ 8/13] RUN npm run build
+#13 CACHED
+
+#14 [ 9/13] RUN mkdir -p /workspace/group /workspace/global /workspace/extra     /workspace/ipc/messages /workspace/ipc/tasks /workspace/ipc/input     /workspace/skills /workspace/manifests /runtime
+#14 CACHED
+
+#15 [ 2/13] RUN apt-get update && apt-get install -y     chromium     fonts-liberation     fonts-noto-cjk     fonts-noto-color-emoji     libgbm1     libnss3     libatk-bridge2.0-0     libgtk-3-0     libx11-xcb1     libxcomposite1     libxdamage1     libxrandr2     libasound2     libpangocairo-1.0-0     libcups2     libdrm2     libxshmfence1     curl     git     && rm -rf /var/lib/apt/lists/*
+#15 CACHED
+
+#16 [ 7/13] COPY container/agent-runner/ ./
+#16 CACHED
+
+#17 [13/13] WORKDIR /workspace/group
+#17 CACHED
+
+#18 exporting to image
+#18 exporting layers done
+#18 writing image sha256:de4e3665866389d38bfb0f25ad558f7b25f587850dc84ed3f9d60f6d1a3c9af3 0.1s done
+#18 naming to docker.io/library/kubeclaw-agent:latest
+#18 naming to docker.io/library/kubeclaw-agent:latest 0.1s done
+#18 DONE 0.2s
+✅ kubeclaw-agent:latest built
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788218640729,"pid":1862134,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 12:24:55] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 12:24:56] test-oauth
+✅ Port-forward live on :18090
+
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 12:24:57] admin
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+⏳ Waiting for bootstrapped http channel pod Ready...
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 12:26:15] http
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC1: list_bootstrap_skills returns an array with source-labelled entries[33m 22053[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC1: Helm baseline bootstrap-http-echo skill is present with source: helm-baseline[33m 26889[2mms[22m[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC2: register_bootstrap_skill accepts valid frontmatter, returns {name, content_hash, source}[33m 25499[2mms[22m[39m
+[31m   → Unexpected non-whitespace character after JSON at position 153 (line 2 column 1)[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC2: registered skill appears in list_bootstrap_skills with source: admin-registered[33m 24112[2mms[22m[39m
+[31m   → expected undefined to be defined[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC3(a): register_bootstrap_skill rejects when frontmatter name does not match argument[33m 27084[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC3(b): register_bootstrap_skill rejects when description is missing[33m 23802[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC3(c): register_bootstrap_skill rejects when bootstrap.channelType is missing[33m 26608[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC3(d): register_bootstrap_skill rejects when bootstrap.manifestVersion does not match any registered manifest[33m 24176[2mms[22m[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC3(e): register_bootstrap_skill rejects when bootstrap.expectedQuestions is missing or empty[33m 27234[2mms[22m[39m
+[31m   → expected '{"name":"e2e-test-bootstrap-http-echo…' to match /expectedQuestions/i[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC4: second register_bootstrap_skill with identical content does not bump ConfigMap resourceVersion[33m 23088[2mms[22m[39m
+[31m   → Unexpected non-whitespace character after JSON at position 153 (line 2 column 1)[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC4: second register_bootstrap_skill with different content bumps ConfigMap resourceVersion[33m 26992[2mms[22m[39m
+[31m   → Unexpected non-whitespace character after JSON at position 153 (line 2 column 1)[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC5: remove_bootstrap_skill returns status: removed for an admin-registered skill[33m 27598[2mms[22m[39m
+[31m   → expected { …(2) } to have property "status" with value 'removed'[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC5: remove_bootstrap_skill returns status: already absent on second removal[33m 19705[2mms[22m[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC5: remove_bootstrap_skill returns PROTECTED_BASELINE for a Helm baseline skill[33m 24808[2mms[22m[39m
+[31m   → expected 0 to be greater than 0[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 7 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC2: register_bootstrap_skill accepts valid frontmatter, returns {name, content_hash, source}
+[31m[1mSyntaxError[22m: Unexpected non-whitespace character after JSON at position 153 (line 2 column 1)[39m
+[36m [2m❯[22m callToolJson e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m127:15[22m[39m
+    [90m125| [39m  input[33m:[39m [33mRecord[39m[33m<[39mstring[33m,[39m unknown[33m>[39m[33m,[39m
+    [90m126| [39m)[33m:[39m [33mT[39m {
+    [90m127| [39m  [35mreturn[39m [33mJSON[39m[33m.[39m[34mparse[39m([34mcallTool[39m(toolName[33m,[39m input)) [35mas[39m [33mT[39m[33m;[39m
+    [90m   | [39m              [31m^[39m
+    [90m128| [39m}
+    [90m129| [39m
+[90m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m196:24[22m[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/7]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC2: registered skill appears in list_bootstrap_skills with source: admin-registered
+[31m[1mAssertionError[22m: expected undefined to be defined[39m
+[36m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m217:23[22m[39m
+    [90m215| [39m        )[33m;[39m
+    [90m216| [39m        [35mconst[39m entry [33m=[39m result[33m.[39m[34mfind[39m((e) [33m=>[39m e[33m.[39mname [33m===[39m [33mVALID_SKILL_NAME[39m)[33m;[39m
+    [90m217| [39m        [34mexpect[39m(entry)[33m.[39m[34mtoBeDefined[39m()[33m;[39m
+    [90m   | [39m                      [31m^[39m
+    [90m218| [39m        [34mexpect[39m(entry[33m![39m[33m.[39msource)[33m.[39m[34mtoBe[39m([32m'admin-registered'[39m)[33m;[39m
+    [90m219| [39m        [34mexpect[39m(entry[33m![39m[33m.[39mchannel_type)[33m.[39m[34mtoBe[39m([32m'http-echo'[39m)[33m;[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/7]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC3(e): register_bootstrap_skill rejects when bootstrap.expectedQuestions is missing or empty
+[31m[1mAssertionError[22m: expected '{"name":"e2e-test-bootstrap-http-echo…' to match /expectedQuestions/i[39m
+
+[32m- Expected:[39m 
+/expectedQuestions/i
+
+[31m+ Received:[39m 
+"{\"name\":\"e2e-test-bootstrap-http-echo-v2\",\"content_hash\":\"4fa0fe7c8a10b50905d1dced920e4616842e0b1f5fa2fe826f3ec4e9275bef02\",\"source\":\"admin-registered\"}
+{\"level\":30,\"time\":1788219003990,\"pid\":146,\"hostname\":\"kubeclaw-orchestrator-5b98d96d87-zgxk6\",\"generation\":1,\"count\":6,\"msg\":\"bootstrap-skills ConfigMap applied\"}"
+
+[36m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m350:24[22m[39m
+    [90m348| [39m          markdown[33m:[39m badMarkdown[33m,[39m
+    [90m349| [39m        })[33m;[39m
+    [90m350| [39m        [34mexpect[39m(result)[33m.[39m[34mtoMatch[39m([36m/expectedQuestions/i[39m)[33m;[39m
+    [90m   | [39m                       [31m^[39m
+    [90m351| [39m      }[33m,[39m
+    [90m352| [39m      [34m30_000[39m[33m,[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/7]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC4: second register_bootstrap_skill with identical content does not bump ConfigMap resourceVersion
+[31m[1mSyntaxError[22m: Unexpected non-whitespace character after JSON at position 153 (line 2 column 1)[39m
+[36m [2m❯[22m callToolJson e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m127:15[22m[39m
+    [90m125| [39m  input[33m:[39m [33mRecord[39m[33m<[39mstring[33m,[39m unknown[33m>[39m[33m,[39m
+    [90m126| [39m)[33m:[39m [33mT[39m {
+    [90m127| [39m  [35mreturn[39m [33mJSON[39m[33m.[39m[34mparse[39m([34mcallTool[39m(toolName[33m,[39m input)) [35mas[39m [33mT[39m[33m;[39m
+    [90m   | [39m              [31m^[39m
+    [90m128| [39m}
+    [90m129| [39m
+[90m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m368:24[22m[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/7]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC4: second register_bootstrap_skill with different content bumps ConfigMap resourceVersion
+[31m[1mSyntaxError[22m: Unexpected non-whitespace character after JSON at position 153 (line 2 column 1)[39m
+[36m [2m❯[22m callToolJson e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m127:15[22m[39m
+    [90m125| [39m  input[33m:[39m [33mRecord[39m[33m<[39mstring[33m,[39m unknown[33m>[39m[33m,[39m
+    [90m126| [39m)[33m:[39m [33mT[39m {
+    [90m127| [39m  [35mreturn[39m [33mJSON[39m[33m.[39m[34mparse[39m([34mcallTool[39m(toolName[33m,[39m input)) [35mas[39m [33mT[39m[33m;[39m
+    [90m   | [39m              [31m^[39m
+    [90m128| [39m}
+    [90m129| [39m
+[90m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m398:24[22m[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/7]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC5: remove_bootstrap_skill returns status: removed for an admin-registered skill
+[31m[1mAssertionError[22m: expected { …(2) } to have property "status" with value 'removed'[39m
+
+Expected: [32m"removed"[39m
+Received: [31m"already absent"[39m
+
+[36m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m424:24[22m[39m
+    [90m422| [39m        )[33m;[39m
+    [90m423| [39m        [34mexpect[39m(result)[33m.[39m[34mtoHaveProperty[39m([32m'name'[39m[33m,[39m [33mVALID_SKILL_NAME[39m)[33m;[39m
+    [90m424| [39m        [34mexpect[39m(result)[33m.[39m[34mtoHaveProperty[39m([32m'status'[39m[33m,[39m [32m'removed'[39m)[33m;[39m
+    [90m   | [39m                       [31m^[39m
+    [90m425| [39m
+    [90m426| [39m        // Skill must no longer appear in list_bootstrap_skills as adm…
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[6/7]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-skill-registry.test.ts[2m > [22mbootstrap skill registry e2e[2m > [22mAC5: remove_bootstrap_skill returns PROTECTED_BASELINE for a Helm baseline skill
+[31m[1mAssertionError[22m: expected 0 to be greater than 0[39m
+[36m [2m❯[22m e2e/minikube-live-bootstrap-skill-registry.test.ts:[2m469:41[22m[39m
+    [90m467| [39m          [32m'-o'[39m[33m,[39m [32m'jsonpath={.data.bootstrap-http-echo}'[39m[33m,[39m
+    [90m468| [39m        ][33m,[39m { allowFail[33m:[39m [35mtrue[39m })[33m;[39m
+    [90m469| [39m        [34mexpect[39m(cm[33m.[39mstdout[33m.[39m[34mtrim[39m()[33m.[39mlength)[33m.[39m[34mtoBeGreaterThan[39m([34m0[39m)[33m;[39m
+    [90m   | [39m                                        [31m^[39m
+    [90m470| [39m      }[33m,[39m
+    [90m471| [39m      [34m30_000[39m[33m,[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[7/7]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m7 failed[39m[22m[2m | [22m[1m[32m7 passed[39m[22m[90m (14)[39m
+[2m   Start at [22m 12:23:43
+[2m   Duration [22m 503.26s[2m (transform 79ms, setup 0ms, import 125ms, tests 349.66s, environment 1ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 14/14 tests (7 passed, 7 failed, 0 skipped).

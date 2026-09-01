@@ -1,0 +1,5 @@
+POD=kubeclaw-channel-e2e-http-676b686bc8-lmg8r
+"channel":"kubeclaw:control:e2e-http"
+"channel":"kubeclaw:control:http"
+CAPTURED
+DONE

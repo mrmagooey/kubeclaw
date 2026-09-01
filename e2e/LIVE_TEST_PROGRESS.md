@@ -826,3 +826,53 @@ orchestrator restart silently reverted admin channel-manifest overrides to the
 Helm baseline. It surfaced only because the e2e harness spawns a fresh process
 per tool call, making the missing write visible immediately -- in production it
 would hide until a restart.
+
+---
+
+# Mock-LLM mode prototype: PARTIAL — one blocker left
+
+`KUBECLAW_LIVE_MOCK=1` is wired into `e2e/minikube-live-setup.ts` (+145 lines).
+
+## What works (verified from inside the cluster)
+
+The hard part -- a channel POD dialling OUT to a mock running on the test host --
+is solved. `kubectl port-forward` cannot do this (wrong direction); the minikube
+gateway IP can:
+
+```
+[Mock LLM] Server running on port 18985
+✅ mock LLM reachable in-cluster at http://192.168.49.1:18985/v1
+📦 helm install ... (LLM=http://192.168.49.1:18985/v1, model=test/model, mock=true)
+```
+
+## The blocker
+
+Declarative install fails on Helm ownership, even with a freshly-created
+namespace (`Release "kubeclaw-live" does not exist. Installing it now.`):
+
+```
+Secret "kubeclaw-channel-e2e-http" exists and cannot be imported into the
+current release: missing "app.kubernetes.io/managed-by": must be set to "Helm"
+```
+
+`helm/kubeclaw/templates/channel-pods.yaml:148` only REFERENCES that Secret via
+`secretKeyRef`, and its own comment says it is "the operator's own
+kubeclaw-channel-<name> Secret" -- i.e. the ORCHESTRATOR creates it, not Helm.
+So the declarative path and the operator both want to own the same object.
+No chart template under `helm/kubeclaw/templates/` appears to create a Secret of
+that name, so the conflict source is not yet pinned down.
+
+Result: both prototype files ran **0/0 tests in ~140s**. Not a pass -- a
+globalSetup failure. (Fourth distinct way this suite yields a zero-test run that
+reads as clean; the others were port collision, namespace-still-terminating, and
+skip gates.)
+
+## Assessment
+
+Feasible, and the uncertain piece (pod->host reachability) is proven. Remaining
+work is one focused fix on channel-Secret ownership: either have the declarative
+path not claim the operator's Secret, or pre-create it with Helm ownership
+metadata, or give mock mode its own instance name.
+
+For comparison when it does run, live-LLM baselines are `network-policy`
+5/0 in 255s and `security-boundaries` 13/0 in 353s.

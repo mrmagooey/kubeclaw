@@ -1,0 +1,4 @@
+channel-manifest-registry :: Executed 8/8 tests (4 passed, 4 failed, 0 skipped) :: exit137=0 bindfail=0
+channel-sidecar :: Executed 3/3 tests (3 passed, 0 failed, 0 skipped) :: exit137=0 bindfail=0
+bootstrap-status :: Executed 6/6 tests (2 passed, 4 failed, 0 skipped) :: exit137=0 bindfail=0
+DONE3

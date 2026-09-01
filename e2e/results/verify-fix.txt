@@ -1,0 +1,3 @@
+capabilities :: Executed 11/11 tests (10 passed, 1 failed, 0 skipped) :: subs=
+capability-lifecycle :: Executed 4/4 tests (4 passed, 0 failed, 0 skipped) :: subs=
+FIXVERIFY DONE

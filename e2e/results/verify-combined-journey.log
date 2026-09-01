@@ -1,0 +1,138 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+✅ kubeclaw-agent:latest already present
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788198038981,"pid":1568651,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 06:41:41] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 06:41:42] test-oauth
+✅ Port-forward live on :18090
+
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 06:41:43] admin
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+⏳ Waiting for bootstrapped http channel pod Ready...
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 06:42:54] http
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+[90mstdout[2m | e2e/minikube-live-combined-journey.test.ts[2m > [22m[2mMinikube-live: combined journey across one agent channel[2m > [22m[2mStage 0: channel pod is Ready and runs the orchestrator image
+[22m[39mchannel container image: kubeclaw-orchestrator:latest
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 0: channel pod is Ready and runs the orchestrator image[33m 431[2mms[22m[39m
+[90mstdout[2m | e2e/minikube-live-combined-journey.test.ts[2m > [22m[2mMinikube-live: combined journey across one agent channel[2m > [22m[2mStage 2: execute_agent bypass spawns a kubeclaw-agent Job and returns a result
+[22m[39mStage 2: kubeclaw-agent Job appeared: nc-http-http-alice-hj2jx5
+Stage 2: agent container image: kubeclaw-agent:latest
+
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 1: capability installs and the channel connects to it[33m 77705[2mms[22m[39m
+[31m   → channel logs never mentioned the capability within 60 s:
+"msg":"Redis IPC watcher started"}
+{"level":30,"time":1788198139142,"pid":1,"hostname":"kubeclaw-channel-e2e-http-676b686bc8-7894n","msg":"Channel pod running (channel: e2e-http, trigger: @Andy)"}
+{"level":30,"time":1788198139161,"pid":1,"hostname":"kubeclaw-channel-e2e-http-676b686bc8-7894n","msg":"Redis client connected"}
+{"level":30,"time":1788198139166,"pid":1,"hostname":"kubeclaw-channel-e2e-http-676b686bc8-7894n","channel":"kubeclaw:control:e2e-http","msg":"Subscribed to control channel"}
+: expected false to be true // Object.is equality[39m
+[90mstdout[2m | e2e/minikube-live-combined-journey.test.ts[2m > [22m[2mMinikube-live: combined journey across one agent channel[2m > [22m[2mStage 3: spawn-tool-pod bypass spawns a bash sidecar tool Job
+[22m[39mStage 3: bash sidecar tool Job appeared: kubeclaw-stool-244hg67-bash
+
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 2: execute_agent bypass spawns a kubeclaw-agent Job and returns a result[33m 301897[2mms[22m[39m
+[31m   → Timed out waiting on kubeclaw:agent-job-result:journey-agent-1788198254664-sop5lq[39m
+[90mstdout[2m | e2e/minikube-live-combined-journey.test.ts[2m > [22m[2mMinikube-live: combined journey across one agent channel[2m > [22m[2mStage 3: spawn-tool-pod bypass spawns a bash sidecar tool Job
+[22m[39mStage 3: toolresults stream length=0
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 3: spawn-tool-pod bypass spawns a bash sidecar tool Job[32m 296[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 4: capability MCP tool is registered and reachable from the channel pod[33m 985[2mms[22m[39m
+[90mstdout[2m | e2e/minikube-live-combined-journey.test.ts[2m > [22m[2mMinikube-live: combined journey across one agent channel[2m > [22m[2mStage 5: LLM-driven request returns HTTP 200
+[22m[39mStage 5 (informational): SSE delivered=false, lines=0
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 5: LLM-driven request returns HTTP 200[33m 60183[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 2 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 1: capability installs and the channel connects to it
+[31m[1mAssertionError[22m: channel logs never mentioned the capability within 60 s:
+"msg":"Redis IPC watcher started"}
+{"level":30,"time":1788198139142,"pid":1,"hostname":"kubeclaw-channel-e2e-http-676b686bc8-7894n","msg":"Channel pod running (channel: e2e-http, trigger: @Andy)"}
+{"level":30,"time":1788198139161,"pid":1,"hostname":"kubeclaw-channel-e2e-http-676b686bc8-7894n","msg":"Redis client connected"}
+{"level":30,"time":1788198139166,"pid":1,"hostname":"kubeclaw-channel-e2e-http-676b686bc8-7894n","channel":"kubeclaw:control:e2e-http","msg":"Subscribed to control channel"}
+: expected false to be true // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[32m- true[39m
+[31m+ false[39m
+
+[36m [2m❯[22m e2e/minikube-live-combined-journey.test.ts:[2m249:110[22m[39m
+    [90m247| [39m      [35mawait[39m [35mnew[39m [33mPromise[39m((r) [33m=>[39m [34msetTimeout[39m(r[33m,[39m [34m3000[39m))[33m;[39m
+    [90m248| [39m    }
+    [90m249| [39m    expect(logsMatched, `channel logs never mentioned the capability w…
+    [90m   | [39m                                                                                                             [31m^[39m
+    [90m250| [39m  }[33m,[39m [34m300_000[39m)[33m;[39m
+    [90m251| [39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-combined-journey.test.ts[2m > [22mMinikube-live: combined journey across one agent channel[2m > [22mStage 2: execute_agent bypass spawns a kubeclaw-agent Job and returns a result
+[31m[1mError[22m: Timed out waiting on kubeclaw:agent-job-result:journey-agent-1788198254664-sop5lq[39m
+[36m [2m❯[22m Timeout.check [as _onTimeout] e2e/minikube-live-combined-journey.test.ts:[2m115:23[22m[39m
+    [90m113| [39m      } [35mcatch[39m { [90m/* stream may not exist yet */[39m }
+    [90m114| [39m      [35mif[39m ([33mDate[39m[33m.[39m[34mnow[39m() [33m>=[39m deadline) {
+    [90m115| [39m        [35mreturn[39m [34mreject[39m([35mnew[39m [33mError[39m([32m`Timed out waiting on [39m[36m${[39mstream[36m}[39m[32m`[39m))[33m;[39m
+    [90m   | [39m                      [31m^[39m
+    [90m116| [39m      }
+    [90m117| [39m      [34msetTimeout[39m(check[33m,[39m [34m4000[39m)[33m;[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m2 failed[39m[22m[2m | [22m[1m[32m4 passed[39m[22m[90m (6)[39m
+[2m   Start at [22m 06:40:26
+[2m   Duration [22m 591.18s[2m (transform 215ms, setup 0ms, import 420ms, tests 441.89s, environment 0ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 6/6 tests (4 passed, 2 failed, 0 skipped).

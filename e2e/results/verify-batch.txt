@@ -1,0 +1,7 @@
+capability-lifecycle :: Executed 4/4 tests (1 passed, 3 failed, 0 skipped)
+network-policy :: Executed 5/5 tests (5 passed, 0 failed, 0 skipped)
+phase-3-pipeline :: Executed 4/4 tests (4 passed, 0 failed, 0 skipped)
+channel-whatsapp-bootstrap :: Executed 0/4 tests (0 passed, 0 failed, 4 skipped)
+combined-journey :: Executed 6/6 tests (4 passed, 2 failed, 0 skipped)
+orchestrator-restart :: Executed 5/5 tests (4 passed, 1 failed, 0 skipped)
+BATCH DONE

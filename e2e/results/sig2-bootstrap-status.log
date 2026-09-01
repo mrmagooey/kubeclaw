@@ -1,0 +1,912 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+✅ kubeclaw-agent:latest already present
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788211894966,"pid":1782098,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 10:32:26] redis
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:27] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 10:32:27] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:27] redis
+[port-forward restart 10:32:28] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:28] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+✅ Port-forward live on :18090
+
+[port-forward restart 10:32:28] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 10:32:28] admin
+[port-forward restart 10:32:28] test-oauth
+Unable to listen on port 14083: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:14083: bind: address already in use unable to create listener: Error listen tcp6 [::1]:14083: bind: address already in use]
+error: unable to listen on any of the requested ports: [{14083 9090}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:29] admin
+[port-forward restart 10:32:29] redis
+[port-forward restart 10:32:29] test-oauth
+Unable to listen on port 14083: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:14083: bind: address already in use unable to create listener: Error listen tcp6 [::1]:14083: bind: address already in use]
+error: unable to listen on any of the requested ports: [{14083 9090}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+[port-forward restart 10:32:29] admin
+[port-forward restart 10:32:29] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:30] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:30] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:30] test-oauth
+[port-forward restart 10:32:30] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:31] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:31] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:31] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:32] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:32] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:33] test-oauth
+[port-forward restart 10:32:33] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:33] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:33] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:33] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:34] test-oauth
+[port-forward restart 10:32:34] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:34] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:35] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:35] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:36] redis
+[port-forward restart 10:32:36] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:36] test-oauth
+[port-forward restart 10:32:36] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:37] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:37] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:37] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:38] redis
+[port-forward restart 10:32:38] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:38] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:39] redis
+[port-forward restart 10:32:39] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:39] test-oauth
+[port-forward restart 10:32:39] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:40] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:40] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:40] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:41] redis
+[port-forward restart 10:32:41] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:41] test-oauth
+[port-forward restart 10:32:42] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:42] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:42] test-oauth
+[port-forward restart 10:32:42] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:43] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:43] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:43] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:44] redis
+[port-forward restart 10:32:44] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:46] test-oauth
+[port-forward restart 10:32:46] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:46] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:46] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:47] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:47] redis
+[port-forward restart 10:32:47] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:48] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:48] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:48] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:49] redis
+[port-forward restart 10:32:49] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:50] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:50] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:50] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:51] test-oauth
+[port-forward restart 10:32:51] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:51] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:51] redis
+[port-forward restart 10:32:52] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:52] test-oauth
+[port-forward restart 10:32:52] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:53] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:53] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:53] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:54] redis
+[port-forward restart 10:32:54] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:54] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:54] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:55] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:55] redis
+[port-forward restart 10:32:55] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:56] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:56] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:56] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:56] test-oauth
+[port-forward restart 10:32:57] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:57] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:57] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:57] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:58] test-oauth
+[port-forward restart 10:32:58] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:58] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:32:59] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:59] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:32:59] redis
+[port-forward restart 10:32:59] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:00] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:00] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:00] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:01] redis
+[port-forward restart 10:33:01] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:02] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:02] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:03] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:03] redis
+[port-forward restart 10:33:03] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:04] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:04] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:04] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:05] redis
+[port-forward restart 10:33:05] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:05] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:05] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:06] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:06] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:07] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:07] redis
+[port-forward restart 10:33:07] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:08] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:08] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:08] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:08] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:09] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:09] test-oauth
+[port-forward restart 10:33:09] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:10] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:10] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:10] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:11] test-oauth
+[port-forward restart 10:33:11] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:11] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:11] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:12] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:12] test-oauth
+[port-forward restart 10:33:12] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:13] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:13] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:13] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:14] test-oauth
+[port-forward restart 10:33:14] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:14] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:14] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:15] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:15] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:15] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:16] redis
+[port-forward restart 10:33:16] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:16] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:16] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:17] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:17] test-oauth
+[port-forward restart 10:33:17] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:17] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:18] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:18] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:18] redis
+[port-forward restart 10:33:18] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:18] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:19] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:19] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:19] test-oauth
+[port-forward restart 10:33:19] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:20] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:20] redis
+[port-forward restart 10:33:20] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:21] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:21] redis
+[port-forward restart 10:33:21] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:22] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:22] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:22] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:22] redis
+[port-forward restart 10:33:22] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:23] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:23] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:23] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:23] redis
+[port-forward restart 10:33:23] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:24] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:24] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:24] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:25] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:25] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:25] test-oauth
+[port-forward restart 10:33:25] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:26] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:26] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:26] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:27] test-oauth
+[port-forward restart 10:33:27] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:27] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:28] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:28] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:28] test-oauth
+[port-forward restart 10:33:28] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:29] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:29] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:29] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:30] test-oauth
+[port-forward restart 10:33:30] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:30] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:31] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:31] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:31] redis
+[port-forward restart 10:33:31] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:32] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:32] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:32] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:33] redis
+[port-forward restart 10:33:33] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:33] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:33] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:34] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:34] redis
+[port-forward restart 10:33:34] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:35] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:35] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:35] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+[port-forward restart 10:33:36] redis
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:36] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:36] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:36] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:37] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:37] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:38] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:38] redis
+[port-forward restart 10:33:38] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:39] test-oauth
+[port-forward restart 10:33:39] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:39] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:39] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:40] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:40] test-oauth
+[port-forward restart 10:33:40] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:42] test-oauth
+[port-forward restart 10:33:42] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:42] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:42] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:42] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:43] redis
+[port-forward restart 10:33:43] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:43] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:44] redis
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:44] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:44] redis
+[port-forward restart 10:33:44] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:45] test-oauth
+⏳ Waiting for bootstrapped http channel pod Ready...
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+[port-forward restart 10:33:45] redis
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:45] test-oauth
+Unable to listen on port 16381: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:16381: bind: address already in use unable to create listener: Error listen tcp6 [::1]:16381: bind: address already in use]
+error: unable to listen on any of the requested ports: [{16381 6379}]
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:46] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:46] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:47] test-oauth
+Unable to listen on port 18090: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:18090: bind: address already in use unable to create listener: Error listen tcp6 [::1]:18090: bind: address already in use]
+error: unable to listen on any of the requested ports: [{18090 8080}]
+[port-forward restart 10:33:47] test-oauth
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 10:33:48] http
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC1: bootstrap_status returns { active, recent } shape[33m 25854[2mms[22m[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC1: active[] includes a live bootstrap after bootstrap_channel_from_skill[32m 76[2mms[22m[39m
+[31m   → fetch failed[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC3: channel_type_filter filters active entries[32m 15[2mms[22m[39m
+[31m   → fetch failed[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC3: limit caps the recent[] array[33m 24625[2mms[22m[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC2: recent[] entry persists after orchestrator pod restart[33m 303421[2mms[22m[39m
+[31m   → Timed out waiting for kubectl condition: kubectl get job kubeclaw-bootstrap-e2e-bs-status-test -n kubeclaw-live -o jsonpath={.status.conditions[?(@.type=="Failed")].status}[39m
+ [31m×[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC5: BOOTSTRAP_HISTORY_RETENTION_HOURS=0 disables GC (no rows deleted)[33m 26185[2mms[22m[39m
+[31m   → expected undefined to be defined[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 4 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC1: active[] includes a live bootstrap after bootstrap_channel_from_skill
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC3: channel_type_filter filters active entries
+[31m[1mTypeError[22m: fetch failed[39m
+[31m[1mCaused by: Error[22m: connect ECONNREFUSED 127.0.0.1:14083[39m
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[22m[39m
+[31m[1mSerialized Error:[22m[39m [90m{ errno: -111, code: 'ECONNREFUSED', syscall: 'connect', address: '127.0.0.1', port: 14083 }[39m
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC2: recent[] entry persists after orchestrator pod restart
+[31m[1mError[22m: Timed out waiting for kubectl condition: kubectl get job kubeclaw-bootstrap-e2e-bs-status-test -n kubeclaw-live -o jsonpath={.status.conditions[?(@.type=="Failed")].status}[39m
+[36m [2m❯[22m waitForKubectl e2e/minikube-live-bootstrap-status.test.ts:[2m246:9[22m[39m
+    [90m244| [39m    [35mawait[39m [34msleep[39m(pollMs)[33m;[39m
+    [90m245| [39m  }
+    [90m246| [39m  throw new Error(`Timed out waiting for kubectl condition: kubectl ${…
+    [90m   | [39m        [31m^[39m
+    [90m247| [39m}
+    [90m248| [39m
+[90m [2m❯[22m e2e/minikube-live-bootstrap-status.test.ts:[2m422:9[22m[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m [30m[45m minikube-live [49m[39m e2e/minikube-live-bootstrap-status.test.ts[2m > [22mbootstrap_status e2e[2m > [22mAC5: BOOTSTRAP_HISTORY_RETENTION_HOURS=0 disables GC (no rows deleted)
+[31m[1mAssertionError[22m: expected undefined to be defined[39m
+[36m [2m❯[22m e2e/minikube-live-bootstrap-status.test.ts:[2m488:29[22m[39m
+    [90m486| [39m          (e) [33m=>[39m e[33m.[39minstanceName [33m===[39m [33mINSTANCE_NAME[39m[33m,[39m
+    [90m487| [39m        )[33m;[39m
+    [90m488| [39m        [34mexpect[39m(recentEntry)[33m.[39m[34mtoBeDefined[39m()[33m;[39m
+    [90m   | [39m                            [31m^[39m
+    [90m489| [39m      }[33m,[39m
+    [90m490| [39m      [34m30_000[39m[33m,[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[31m4 failed[39m[22m[2m | [22m[1m[32m2 passed[39m[22m[90m (6)[39m
+[2m   Start at [22m 10:31:23
+[2m   Duration [22m 527.58s[2m (transform 342ms, setup 0ms, import 488ms, tests 380.77s, environment 1ms)[22m
+
+
+=== e2e skip summary ===
+  (no skipped tests)
+
+Executed 6/6 tests (2 passed, 4 failed, 0 skipped).
+[vitest-pool]: Failed to terminate forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-bootstrap-status.test.ts. Error: [vitest-pool-runner]: Timeout waiting for worker to respond
+    at Timeout.<anonymous> (file://~/projects/kubeclaw/node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:7626:58)
+    at listOnTimeout (node:internal/timers:605:17)
+    at processTimers (node:internal/timers:541:7)
+[vitest-pool]: Timeout terminating forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-bootstrap-status.test.ts.

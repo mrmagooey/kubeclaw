@@ -1,0 +1,6 @@
+bootstrap-skill-registry :: Executed 14/14 tests (7 passed, 7 failed, 0 skipped) :: exit137=0
+channel-declarative-install-remove :: Executed 3/3 tests (3 passed, 0 failed, 0 skipped) :: exit137=0
+channel-manifest-registry :: Executed 0/0 tests (0 passed, 0 failed, 0 skipped) :: exit137=0
+channel-sidecar :: Executed 0/0 tests (0 passed, 0 failed, 0 skipped) :: exit137=0
+bootstrap-status :: Executed 6/6 tests (2 passed, 4 failed, 0 skipped) :: exit137=0
+DONE2
