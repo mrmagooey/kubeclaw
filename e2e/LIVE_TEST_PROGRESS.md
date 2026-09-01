@@ -372,7 +372,7 @@ and `redis-cli XRANGE` on the stream to establish whether anything was ever
 written. Re-run `agent-catalog` alone AFTER fixing causes 1-3, since it is the
 cleanest instance (not confounded by the name bug).
 | 35 | `minikube-live-execute-agent` | FAIL | 1/1/0 | 582s |  |
-| 36 | `minikube-live-failures` | SETUP-FAIL | 7/0/0 | 341s |  |
+| 36 | `minikube-live-failures` | PASS | 7/0/0 | 341s |  |
 | 37 | `minikube-live-http-misc` | FAIL | 1/1/0 | 209s |  |
 | 38 | `minikube-live-llm-broker` | PASS | 5/0/0 | 339s |  |
 | 39 | `minikube-live-multi-user` | PASS | 0/0/5 | 223s |  |
@@ -907,3 +907,25 @@ was 2 files, not 8; no shared helper needed.
 
 Remaining 4 failures in that file are unrelated: `expectedQuestions` matching, a
 timestamp equality, a `removed` status, and a count -- to be triaged separately.
+
+---
+
+# Correction: `minikube-live-failures` was a PASS, not SETUP-FAIL
+
+It executed **7/7 tests, 7 passed, 0 failed**. My sweep script
+(`scripts/run-live-sequential.sh`) classified any log containing the string
+`Unhandled Error` as SETUP-FAIL. The only match was kubectl's OWN port-forward
+logger on teardown:
+
+```
+E0831 portforward.go:522] "Unhandled Error" err=... broken pipe
+error: lost connection to pod
+```
+
+That is normal teardown noise, not a test failure. The classifier now treats
+"tests ran, zero failed, at least one passed" as PASS before considering the
+`Unhandled Error` heuristic.
+
+**A measurement bug in my own harness misreported a passing file as failed** --
+the same class of error I have been finding in the suite itself all session.
+Corrected tally: 26 PASS (19 real + 7 vacuous), 25 FAIL, 0 SETUP-FAIL.

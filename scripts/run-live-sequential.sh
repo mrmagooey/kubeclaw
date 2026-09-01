@@ -44,6 +44,12 @@ for f in "${FILES[@]}"; do
   note=""
   if [ $rc -eq 124 ]; then
     status="TIMEOUT"; note="exceeded 1500s wall budget"
+  elif [ -n "$line" ] && [ "${fail:-0}" -eq 0 ] && [ "${pass:-0}" -gt 0 ]; then
+    # Tests ran and all passed. Do NOT let a stray 'Unhandled Error' downgrade
+    # this: kubectl's own port-forward logger emits 'Unhandled Error ... broken
+    # pipe' on teardown, which mislabelled minikube-live-failures (a clean 7/7)
+    # as SETUP-FAIL.
+    status="PASS"
   elif echo "$clean" | grep -q 'Unhandled Error'; then
     status="SETUP-FAIL"
     note=$(echo "$clean" | grep -A1 'Unhandled Error' | grep -oE 'Error: .*' | head -1 | cut -c1-90)
