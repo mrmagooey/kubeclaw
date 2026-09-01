@@ -372,9 +372,9 @@ export async function processCommitChannelConfig(
         );
       }
 
-      await deps.patchDeployment(instance_name, pvcName);
+      await deps.patchDeployment(instance_name, jobPvcName);
       logger.info(
-        { deploymentName, newPvcName: pvcName },
+        { deploymentName, newPvcName: jobPvcName },
         'Upgrade: Deployment patched to new PVC',
       );
 
@@ -397,7 +397,7 @@ export async function processCommitChannelConfig(
       await deps.publishSse(
         sseTopic,
         sseResultPayload(
-          `Channel ${channel_type}/${instance_name} upgraded and ready. Deployment patched to ${pvcName}. Old PVC ${oldPvcName} will be deleted after grace period.`,
+          `Channel ${channel_type}/${instance_name} upgraded and ready. Deployment patched to ${jobPvcName}. Old PVC ${oldPvcName} will be deleted after grace period.`,
         ),
       );
 

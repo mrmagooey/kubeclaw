@@ -762,7 +762,13 @@ describe('processCommitChannelConfig — upgrade path', () => {
     upgradeFromPvc: 'kubeclaw-channel-my-telegram-runtime-v1',
   };
 
-  it('calls patchDeployment with instanceName and the new PVC name (from pvcName)', async () => {
+  it('calls patchDeployment with instanceName and the NEW VERSIONED pvc (jobPvcName), not the base name', async () => {
+    // Regression test: processCommitChannelConfig's upgrade branch previously
+    // patched the Deployment to `pvcName` (the unversioned base name, which is
+    // identical to the OLD pvc) instead of `jobPvcName` (nextRuntimePvcName of
+    // upgradeFromPvc). That made the blue-green swap a no-op: the Deployment
+    // never actually moved onto the new PVC, cascading into every downstream
+    // e2e assertion in minikube-live-channel-upgrade.test.ts.
     const deps = makeUpgradeDeps();
     await processCommitChannelConfig(
       upgradePayload,
@@ -773,7 +779,7 @@ describe('processCommitChannelConfig — upgrade path', () => {
     expect(deps.patchedDeployments).toEqual([
       {
         instanceName: 'my-telegram',
-        newPvcName: 'kubeclaw-channel-my-telegram-runtime',
+        newPvcName: 'kubeclaw-channel-my-telegram-runtime-v2',
       },
     ]);
   });

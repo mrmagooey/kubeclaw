@@ -790,11 +790,13 @@ describe('Story 181: runUpgrade + processCommitChannelConfig upgrade (integratio
       'kubeclaw-agent:test',
     );
 
-    // Deployment patched to new PVC name
+    // Deployment patched to new PVC name (the versioned -v2 PVC, not the old
+    // base-name one — regression coverage for the blue-green swap being a
+    // no-op when patchDeployment received the wrong argument).
     expect(commitDeps.patchedDeployments).toHaveLength(1);
     expect(commitDeps.patchedDeployments[0]).toEqual({
       instanceName: 'tg-upgrade',
-      newPvcName: 'kubeclaw-channel-tg-upgrade-runtime',
+      newPvcName,
     });
     // Rollout waited
     expect(commitDeps.rolledOutDeployments).toContain(
