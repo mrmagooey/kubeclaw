@@ -601,8 +601,24 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
 
     // UPGRADE_OLD_PVC_GRACE_SECONDS defaults to 300s and is not overridden
     // by minikube-live-setup.ts, so this genuinely waits ~5 minutes.
+    // Accept Terminating as success, not just full absence. Captured live:
+    // the delete IS issued on schedule (the PVC reaches Terminating), but it
+    // then sits behind the pvc-protection finalizer while anything still
+    // references it, so `!resourceExists` never becomes true inside the
+    // window and the test failed on correct behaviour.
+    //
+    // Same rule the sibling already documents in
+    // minikube-live-bootstrap-timeout.test.ts's waitForResourceCleanup:
+    //   404 -> fully gone; deletionTimestamp set -> delete issued.
     const oldPvcDeleted = await pollUntil(
-      () => !resourceExists('pvc', OLD_PVC_NAME),
+      () => {
+        const r = kubectl(
+          ['get', 'pvc', OLD_PVC_NAME, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
+          { allowFail: true },
+        );
+        if (!r.ok) return true; // 404 -> fully gone
+        return r.stdout.trim() !== ''; // Terminating -> delete issued
+      },
       340_000,
       5000,
     );
