@@ -929,3 +929,53 @@ That is normal teardown noise, not a test failure. The classifier now treats
 **A measurement bug in my own harness misreported a passing file as failed** --
 the same class of error I have been finding in the suite itself all session.
 Corrected tally: 26 PASS (19 real + 7 vacuous), 25 FAIL, 0 SETUP-FAIL.
+
+---
+
+# Scorecard (20 files re-run, 32 at sweep baseline)
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| full-sweep baseline | 141 | 88 | 29 |
+| current | **181** | **44** | 33 |
+| delta | **+40** | **-44** | +4 |
+
+**24 files now fully green** with real assertions (0 failed, >0 passed).
+
+Half the original failures are gone. Caveats unchanged: composite figure, the
++4 skipped is `whatsapp` honestly guarded rather than fixed, and `Executed 0/0`
+runs are excluded from the tally.
+
+## Classifier false-negative audit
+
+After finding that `minikube-live-failures` was mislabelled SETUP-FAIL by my own
+sweep script, I re-checked **every** log for the same pattern (tests ran, zero
+failed, at least one passed, but log contains `Unhandled Error`). Exactly **one**
+file matched -- `failures` itself. Blast radius was 1, not systemic.
+
+## Eleven causes: 8 harness, 3 product
+
+| # | cause | kind |
+|---|---|---|
+| 1 | exec-into-orchestrator OOM (512Mi cgroup) | harness |
+| 2 | wrong channel Deployment name (41 uses, 11 files) | harness |
+| 3 | imessage/whatsapp assert on never-created resources | harness |
+| 4 | oauth port-forward hot loop | harness |
+| 5 | **`capabilities_update` published to wrong channel name** | **PRODUCT** |
+| 6 | stale `awaiting-dialogue` state regex | harness |
+| 7 | leaked port-forwards block globalSetup | harness |
+| 8 | **admin registry writes never persisted (`saveDatabase`)** | **PRODUCT** |
+| 9 | **frontmatter quotes not stripped** | **PRODUCT** |
+| 10 | namespace-still-terminating races helm install | harness |
+| 11 | async log noise corrupts tool-result JSON | harness |
+
+Plus a twelfth found in my OWN harness: the sweep classifier that misreported a
+passing file as failed.
+
+## Remaining unattributed
+
+`agent-catalog` (BLOCKED -- needs live Redis-stream capture),
+`channel-telegram-bootstrap` (suspected model sensitivity),
+`channel-upgrade`, `tool-pods`, `browser`, `execute-agent`, and residual
+failures in `bootstrap-status` (4/2), `bootstrap-skill-registry` (10/4),
+`channel-manifest-registry` (5/3), `capabilities` (10/1).
