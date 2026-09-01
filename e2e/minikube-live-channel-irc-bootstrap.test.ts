@@ -160,7 +160,18 @@ function httpPostInIrcdPod(
     req.write(payload);
     req.end();
   `;
-  const r = nodeExecInPod(ircdPodName, 'capability', script, timeoutMs);
+  const r = nodeExecInPod(
+    ircdPodName,
+    // Container is 'capability-http', not 'capability': kind=http capability
+    // pods are named after component (src/capabilities/builders/http.ts:11
+    // -> 'capability-http', used as the container name in
+    // src/capabilities/builders/common.ts). Exec'ing into 'capability'
+    // failed silently, so the ircd log scrape returned [] and
+    // POST /irc/inject reported an empty error.
+    'capability-http',
+    script,
+    timeoutMs,
+  );
   return { ok: r.ok, body: r.stdout };
 }
 
@@ -186,7 +197,18 @@ function httpGetIrcdLog(
       res.on('end', () => { process.stdout.write(data); process.exit(0); });
     }).on('error', (e) => { process.stderr.write(e.message); process.exit(1); });
   `;
-  const r = nodeExecInPod(ircdPodName, 'capability', script, timeoutMs);
+  const r = nodeExecInPod(
+    ircdPodName,
+    // Container is 'capability-http', not 'capability': kind=http capability
+    // pods are named after component (src/capabilities/builders/http.ts:11
+    // -> 'capability-http', used as the container name in
+    // src/capabilities/builders/common.ts). Exec'ing into 'capability'
+    // failed silently, so the ircd log scrape returned [] and
+    // POST /irc/inject reported an empty error.
+    'capability-http',
+    script,
+    timeoutMs,
+  );
   if (!r.ok) return { ok: false, events: [] };
   try {
     const parsed = JSON.parse(r.stdout) as {
