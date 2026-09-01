@@ -1195,3 +1195,63 @@ with these failures. Next step is to find why `upgrade_channel` creates no Job.
 
 **Rule this re-earns:** a fix passing its unit tests, and even being a verified
 real bug, is not evidence that it explains the failure you were chasing.
+
+---
+
+# Cause 17 (PRODUCT): the upgrade PVC patch was rejected with HTTP 400
+
+Found by capturing orchestrator logs DURING a live run (the failure leaves no
+artefact afterwards):
+
+```
+runUpgrade: upgrade Job created          <- Jobs ARE created
+commit_channel_config failed
+  ApiException HTTP 400
+  error decoding patch: json: cannot unmarshal object into Go value of
+  type []handlers.jsonPatch
+```
+
+`patchRuntimePvc` (`src/skills/orchestrator/channel-setup.ts`) sent a
+strategic-merge-patch OBJECT, but `@kubernetes/client-node`'s `patch*` methods
+default to `application/json-patch+json`, which expects a JSON Patch ARRAY.
+Every patch was rejected, so the Deployment's runtime volume was NEVER
+repatched -- the blue-green upgrade silently did nothing.
+
+`src/per-group-capabilities/k8s-client.ts:243` already documents this exact
+trap and sidesteps it via replace-on-scale. `patchRuntimePvc` never got the
+same treatment.
+
+**This corrects two of my own earlier readings:**
+- "Zero upgrade Jobs are created" -- WRONG. The log shows `upgrade Job created`.
+  The Job-count assertion fails late, against corrupted state.
+- Cause 16 (PVC name) was a genuine defect but could never have fixed anything,
+  because the patch it corrected was rejected outright before the name mattered.
+  **Two real bugs stacked on the same call**, and only shipping the first and
+  watching it NOT work exposed the second.
+
+## Verified
+
+`channel-upgrade` 1/5 -> **2/4**, and the `Deployment runtime volume did not
+switch` assertion is **gone** (0 occurrences, was 3). Mechanism confirmed, not
+just the count.
+
+Also: I committed the fix while a unit test was red (the test mocks
+`@kubernetes/client-node` wholesale, so the new `PatchStrategy` /
+`setHeaderOptions` imports were undefined). Caught on the follow-up run and
+fixed; 917/917 pass.
+
+## Remaining in channel-upgrade (4)
+
+```
+old PVC ... was not deleted within the grace period
+new versioned PVC ...-v3 did not appear
+Test timed out in 120000ms
+expected exactly one upgrade Job, found 0
+```
+
+The grace-period test genuinely waits 340s against the production 300s default,
+so it is not a test-timing bug. Next step is a live capture of whether the old
+PVC is stuck `Terminating` behind the `pvc-protection` finalizer (still mounted)
+or was never issued a delete at all -- those have different fixes. Note also
+that `scheduleOldPvcDeletion` uses an in-process `setTimeout`, so an
+orchestrator restart during the grace window silently drops the deletion.
