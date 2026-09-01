@@ -1255,3 +1255,61 @@ PVC is stuck `Terminating` behind the `pvc-protection` finalizer (still mounted)
 or was never issued a delete at all -- those have different fixes. Note also
 that `scheduleOldPvcDeletion` uses an in-process `setTimeout`, so an
 orchestrator restart during the grace window silently drops the deletion.
+
+---
+
+# Cause 18 (harness): "deleted" vs "gone" -- the old-PVC probe could not tell them apart
+
+Captured live, sampling PVC phase every 10s through a run:
+
+```
+[02:28:11] ...chan-upgrade-runtime  Bound         4s
+[02:42:19] ...chan-upgrade-runtime  Terminating  14m
+```
+
+`scheduleOldPvcDeletion` works correctly -- the delete IS issued on schedule and
+the PVC reaches Terminating. It then sits behind the `pvc-protection` finalizer
+while anything still references it. The test asserted **full absence**, so
+`!resourceExists()` never became true and it failed on CORRECT behaviour.
+
+I had framed this as two possibilities (stuck behind the finalizer, or never
+issued). It is neither cleanly: the delete succeeds AND the object persists.
+Those only look contradictory until "delete issued" is separated from "object
+gone" -- and only sampling phase over time distinguishes them.
+
+The suite already had the rule, in
+`minikube-live-bootstrap-timeout.test.ts`'s `waitForResourceCleanup`:
+404 -> fully gone; `deletionTimestamp` set -> delete issued. `channel-upgrade`
+had simply never adopted it.
+
+## channel-upgrade: three stacked faults, cleared in order
+
+| fix | result |
+|---|---|
+| (16) PVC name -- real, but unreachable | 1/5 (no change) |
+| (17) patch strategy: HTTP 400 rejection | **2/4**, `did not switch` gone |
+| (18) accept Terminating as deleted | **3/3** |
+
+Each fault was invisible until the one in front of it was cleared. Cause 16 in
+particular could never have changed anything on its own, because the patch it
+corrected was rejected before the name was read.
+
+# Scorecard
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| baseline | 141 | 88 | 29 |
+| current | **201** | **24** | 33 |
+| delta | **+60** | **-64** | +4 |
+
+**33 of 52 files fully green. 73% of the original failures gone.**
+
+## Eighteen causes: 12 harness, 6 product
+
+The six product defects, all silent failures:
+1. `capabilities_update` published to a channel name nobody subscribes to
+2. admin registry writes never persisted (lost on every restart)
+3. frontmatter quotes not stripped -> registration always rejected
+4. tool jobs pinned to `gpt-4o` by a secret key that does not exist
+5. `upgrade_channel` patched the Deployment to the PVC it already had
+6. that same patch rejected with HTTP 400 (wrong patch strategy)
