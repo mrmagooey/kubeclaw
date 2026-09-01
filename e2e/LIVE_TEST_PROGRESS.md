@@ -979,3 +979,80 @@ passing file as failed.
 `channel-upgrade`, `tool-pods`, `browser`, `execute-agent`, and residual
 failures in `bootstrap-status` (4/2), `bootstrap-skill-registry` (10/4),
 `channel-manifest-registry` (5/3), `capabilities` (10/1).
+
+---
+
+# BLOCKED item CLOSED — agent-job pods were never scheduled
+
+The `agent-job-result` timeouts that had been BLOCKED since early in this
+investigation are solved. Two reviewers correctly refused to guess and both
+named the same missing evidence: a `kubectl describe` of the agent pod captured
+**while it was alive** (the Job's TTL deletes it before the run ends). That
+capture gave the answer immediately:
+
+```
+PodScheduled=False reason=Unschedulable
+0/1 nodes are available: persistentvolumeclaim
+  "kubeclaw-channel-http-groups" not found
+```
+
+The pod was created -- so tests logged "Job appeared" -- but **never scheduled**.
+No container started, nothing could write to `kubeclaw:agent-job-result:<id>`,
+and the tests burned their full 240-300s. No LLM-side theory could ever have
+fitted this.
+
+## Cause 13 (harness): bypass tests sent the channel TYPE, not the INSTANCE
+
+7 files XADD to `kubeclaw:spawn-agent-job` with a hardcoded `'channel','http'`.
+The orchestrator derives the agent job's PVC mounts from that field
+(`channelPvcNames`, `src/k8s/ipc-redis.ts:337` -> `kubeclaw-channel-<v>-groups`),
+but the PVC is created under the bootstrap INSTANCE name
+(`src/k8s/ipc-redis-bootstrap.ts:472` -> `kubeclaw-channel-e2e-http-groups`).
+
+**Nearly filed as a fifth PRODUCT defect.** Two sites build this name and the
+type-vs-instance split is exactly the `capabilities_update` bug's shape. But
+production is CORRECT -- `direct-llm-runner.ts:493` sends `KUBECLAW_CHANNEL`,
+the instance name. Only the tests hardcoded the type. Checking what actually
+populates the field before blaming the product is what kept this honest.
+
+Same family as cause 2, in a form that fix missed: it rewrote `deployment/`,
+`app=` and `pod/` selectors, not a Redis message field. 12 occurrences fixed.
+
+### Verified
+
+| file | before | after |
+|---|---|---|
+| `execute-agent` | 1/1/0 | **PASS 2/0/0** |
+| `tool-pods` | 1/1/0 | **PASS 2/0/0** |
+| `agent-catalog` | 1/3/0 | **PASS 4/0/0** |
+
+# Scorecard
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| full-sweep baseline | 141 | 88 | 29 |
+| current | **191** | **34** | 33 |
+| delta | **+50** | **-54** | +4 |
+
+**30 of 52 files fully green** with real assertions (up from 19).
+**61% of the original failures are gone.**
+
+## Thirteen causes: 9 harness, 4 product
+
+| # | cause | kind |
+|---|---|---|
+| 1 | exec-into-orchestrator OOM | harness |
+| 2 | wrong channel Deployment name (selectors) | harness |
+| 3 | imessage/whatsapp assert on never-created resources | harness |
+| 4 | oauth port-forward hot loop | harness |
+| 5 | **`capabilities_update` sent to wrong channel name** | **PRODUCT** |
+| 6 | stale `awaiting-dialogue` regex | harness |
+| 7 | leaked port-forwards block globalSetup | harness |
+| 8 | **admin registry writes never persisted** | **PRODUCT** |
+| 9 | **frontmatter quotes not stripped** | **PRODUCT** |
+| 10 | namespace-still-terminating races helm install | harness |
+| 11 | async log noise corrupts tool-result JSON | harness |
+| 12 | **tool jobs pinned to `gpt-4o` via a dead secret key** | **PRODUCT** |
+| 13 | bypass tests send channel TYPE not INSTANCE | harness |
+
+Plus one in my own sweep tooling (classifier misreporting a pass as a failure).
