@@ -255,7 +255,19 @@ describe('Minikube-live: agent-runner catalog unification — bash/bash_persist 
           `Do not respond with text until after you have called bash and received its output. ` +
           `When you have the output, reply with it verbatim.`,
         'timeout', '300000',
-        'channel', 'http',
+        // The channel FIELD must carry the bootstrap INSTANCE name, not the
+        // bare type: the orchestrator derives the agent job's PVC mounts from
+        // it (channelPvcNames, src/k8s/ipc-redis.ts:337 ->
+        // kubeclaw-channel-<v>-groups), and the PVC is created under the
+        // instance name (src/k8s/ipc-redis-bootstrap.ts:472). Passing 'http'
+        // yielded kubeclaw-channel-http-groups, which does not exist, so the
+        // pod stayed Unschedulable forever:
+        //   0/1 nodes are available: persistentvolumeclaim
+        //   "kubeclaw-channel-http-groups" not found
+        // The test then waited its full 300s on an empty result stream.
+        // Production is correct -- direct-llm-runner.ts:493 sends
+        // KUBECLAW_CHANNEL, which is the instance name.
+        'channel', 'e2e-http',
       );
 
       console.log(`Stage 1: waiting for kubeclaw-agent Job (agentJobId=${agentJobId})...`);
@@ -357,7 +369,19 @@ describe('Minikube-live: agent-runner catalog unification — bash/bash_persist 
         'groupFolder', GROUP_FOLDER,
         'category', category,
         'timeout', '120000',
-        'channel', 'http',
+        // The channel FIELD must carry the bootstrap INSTANCE name, not the
+        // bare type: the orchestrator derives the agent job's PVC mounts from
+        // it (channelPvcNames, src/k8s/ipc-redis.ts:337 ->
+        // kubeclaw-channel-<v>-groups), and the PVC is created under the
+        // instance name (src/k8s/ipc-redis-bootstrap.ts:472). Passing 'http'
+        // yielded kubeclaw-channel-http-groups, which does not exist, so the
+        // pod stayed Unschedulable forever:
+        //   0/1 nodes are available: persistentvolumeclaim
+        //   "kubeclaw-channel-http-groups" not found
+        // The test then waited its full 300s on an empty result stream.
+        // Production is correct -- direct-llm-runner.ts:493 sends
+        // KUBECLAW_CHANNEL, which is the instance name.
+        'channel', 'e2e-http',
       );
 
       console.log(`Stage 2: waiting for bash tool pod (agentJobId=${agentJobId})...`);
@@ -449,7 +473,19 @@ describe('Minikube-live: agent-runner catalog unification — bash/bash_persist 
         'groupFolder', GROUP_FOLDER,
         'category', category,
         'timeout', '180000',
-        'channel', 'http',
+        // The channel FIELD must carry the bootstrap INSTANCE name, not the
+        // bare type: the orchestrator derives the agent job's PVC mounts from
+        // it (channelPvcNames, src/k8s/ipc-redis.ts:337 ->
+        // kubeclaw-channel-<v>-groups), and the PVC is created under the
+        // instance name (src/k8s/ipc-redis-bootstrap.ts:472). Passing 'http'
+        // yielded kubeclaw-channel-http-groups, which does not exist, so the
+        // pod stayed Unschedulable forever:
+        //   0/1 nodes are available: persistentvolumeclaim
+        //   "kubeclaw-channel-http-groups" not found
+        // The test then waited its full 300s on an empty result stream.
+        // Production is correct -- direct-llm-runner.ts:493 sends
+        // KUBECLAW_CHANNEL, which is the instance name.
+        'channel', 'e2e-http',
       );
 
       console.log(`Stage 3: waiting for bash_persist tool pod (agentJobId=${persistAgentJobId})...`);

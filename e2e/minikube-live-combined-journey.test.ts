@@ -265,7 +265,10 @@ describe('Minikube-live: combined journey across one agent channel', () => {
       'chatJid', CHAT_JID,
       'prompt', 'Echo the word: done',
       'timeout', '300000',
-      'channel', 'http',
+      // Instance name, not bare type -- the orchestrator derives the agent
+      // job's PVC mounts from this field and 'http' yields a PVC that does
+      // not exist, leaving the pod Unschedulable. See execute-agent.
+      'channel', 'e2e-http',
     );
 
     const jobName = await waitForJob(AGENT_LABEL, 240_000, startMs);
@@ -316,7 +319,10 @@ describe('Minikube-live: combined journey across one agent channel', () => {
       'groupFolder', GROUP_FOLDER,
       'category', 'bash',
       'timeout', '120000',
-      'channel', 'http',
+      // Instance name, not bare type -- the orchestrator derives the agent
+      // job's PVC mounts from this field and 'http' yields a PVC that does
+      // not exist, leaving the pod Unschedulable. See execute-agent.
+      'channel', 'e2e-http',
     );
 
     // Tool pod Jobs carry: app=kubeclaw-sidecar-tool, kubeclaw/agent-job=<toolJobId>

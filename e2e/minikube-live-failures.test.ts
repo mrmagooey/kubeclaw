@@ -331,7 +331,19 @@ describe('Minikube-live: failure modes for tools, capabilities, and HTTP channel
         'groupFolder', GROUP_FOLDER,
         'category', category,
         'timeout', '60000',
-        'channel', 'http',
+        // The channel FIELD must carry the bootstrap INSTANCE name, not the
+        // bare type: the orchestrator derives the agent job's PVC mounts from
+        // it (channelPvcNames, src/k8s/ipc-redis.ts:337 ->
+        // kubeclaw-channel-<v>-groups), and the PVC is created under the
+        // instance name (src/k8s/ipc-redis-bootstrap.ts:472). Passing 'http'
+        // yielded kubeclaw-channel-http-groups, which does not exist, so the
+        // pod stayed Unschedulable forever:
+        //   0/1 nodes are available: persistentvolumeclaim
+        //   "kubeclaw-channel-http-groups" not found
+        // The test then waited its full 300s on an empty result stream.
+        // Production is correct -- direct-llm-runner.ts:493 sends
+        // KUBECLAW_CHANNEL, which is the instance name.
+        'channel', 'e2e-http',
       );
 
       console.log(`[fail-bash] Waiting for result on ${toolResultsStream}...`);
@@ -398,7 +410,19 @@ describe('Minikube-live: failure modes for tools, capabilities, and HTTP channel
         'groupFolder', GROUP_FOLDER,
         'category', category,
         'timeout', '60000',
-        'channel', 'http',
+        // The channel FIELD must carry the bootstrap INSTANCE name, not the
+        // bare type: the orchestrator derives the agent job's PVC mounts from
+        // it (channelPvcNames, src/k8s/ipc-redis.ts:337 ->
+        // kubeclaw-channel-<v>-groups), and the PVC is created under the
+        // instance name (src/k8s/ipc-redis-bootstrap.ts:472). Passing 'http'
+        // yielded kubeclaw-channel-http-groups, which does not exist, so the
+        // pod stayed Unschedulable forever:
+        //   0/1 nodes are available: persistentvolumeclaim
+        //   "kubeclaw-channel-http-groups" not found
+        // The test then waited its full 300s on an empty result stream.
+        // Production is correct -- direct-llm-runner.ts:493 sends
+        // KUBECLAW_CHANNEL, which is the instance name.
+        'channel', 'e2e-http',
       );
 
       console.log(`[fail-fetch] Waiting for result on ${toolResultsStream}...`);
