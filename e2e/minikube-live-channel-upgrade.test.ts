@@ -380,6 +380,27 @@ function deleteAllInstanceResources(): void {
   }
 }
 
+
+/**
+ * True once a delete has been ISSUED for a resource: either it is fully gone
+ * (404) or it carries a deletionTimestamp (Terminating).
+ *
+ * Requiring full absence is wrong here. A PVC sits in Terminating behind the
+ * pvc-protection finalizer while anything still references it, and a Job
+ * lingers while its pods terminate -- neither disappears inside a 60s window,
+ * so `!resourceExists()` fails on CORRECT cleanup. Same rule the sibling
+ * documents in minikube-live-bootstrap-timeout.test.ts's waitForResourceCleanup,
+ * and the same one already applied to the grace-period test above.
+ */
+function deleteIssued(kind: string, name: string): boolean {
+  const r = kubectl(
+    ['get', kind, name, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
+    { allowFail: true },
+  );
+  if (!r.ok) return true; // 404 -> fully gone
+  return r.stdout.trim() !== ''; // Terminating -> delete issued
+}
+
 describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
   let provisioned = false;
   let authHeader = '';
@@ -697,7 +718,7 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     );
 
     const newPvcDeleted = await pollUntil(
-      () => !resourceExists('pvc', V3_PVC_NAME),
+      () => deleteIssued('pvc', V3_PVC_NAME),
       60_000,
     );
     expect(
@@ -719,7 +740,7 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     // deletes `kubeclaw-bootstrap-<instance>-upgrade` on MANIFEST_DIVERGENCE)
     // — confirm that settled before retrying.
     const jobGone = await pollUntil(
-      () => !resourceExists('job', UPGRADE_JOB_NAME),
+      () => deleteIssued('job', UPGRADE_JOB_NAME),
       60_000,
     );
     expect(jobGone, 'rejected upgrade Job was not cleaned up').toBe(true);
