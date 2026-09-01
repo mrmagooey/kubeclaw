@@ -1056,3 +1056,53 @@ Same family as cause 2, in a form that fix missed: it rewrote `deployment/`,
 | 13 | bypass tests send channel TYPE not INSTANCE | harness |
 
 Plus one in my own sweep tooling (classifier misreporting a pass as a failure).
+
+---
+
+# Cause 13 closed out: 4 files fixed, 0 regressions
+
+| file | before | after |
+|---|---|---|
+| `execute-agent` | 1/1/0 | **PASS 2/0/0** |
+| `tool-pods` | 1/1/0 | **PASS 2/0/0** |
+| `agent-catalog` | 1/3/0 | **PASS 4/0/0** |
+| `combined-journey` | 4/2/0 | **PASS 6/0/0** |
+| `failures` | 7/0/0 | 7/0/0 (no regression) |
+| `places-search` | 1/0/0 | 1/0/0 (no regression) |
+| `bash-echo` | 1/0/0 | 1/0/0 (no regression) |
+
+The three already-green files were re-run deliberately: the fix edited them, and
+a change that touches a passing file has to be shown not to break it. Two
+regressions earlier this session came from exactly that blind spot.
+
+# Scorecard
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| full-sweep baseline | 141 | 88 | 29 |
+| current | **193** | **32** | 33 |
+| delta | **+52** | **-56** | +4 |
+
+**31 of 52 files fully green** (was 19). **64% of the original failures gone.**
+
+## Remaining: 13 files, 32 failures
+
+| file | p/f/s |
+|---|---|
+| `bootstrap-skill-registry` | 10/4/0 |
+| `channel-upgrade` | 1/5/0 |
+| `minikube-live` | 3/4/0 |
+| `bootstrap-audit` | 8/3/0 |
+| `channel-manifest-registry` | 5/3/0 |
+| `channel-telegram-bootstrap` | 2/3/0 |
+| `bootstrap-status` | 4/2/0 |
+| `channel-imessage-bootstrap` | 1/2/0 |
+| `channel-irc-bootstrap` | 4/2/0 |
+| `bootstrap-hash-mismatch` | 4/1/0 |
+| `capabilities` | 10/1/0 |
+| `orchestrator-restart` | 4/1/0 |
+| `bootstrap-timeout` | 0/1/0 |
+
+Mostly 1-3 failures per file now, with siblings passing -- so the remaining
+faults are narrow and specific rather than infrastructural. `channel-upgrade`
+(1/5) and `minikube-live` (3/4) are the two worth attacking next.
