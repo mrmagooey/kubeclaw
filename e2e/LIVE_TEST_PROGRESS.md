@@ -1154,3 +1154,44 @@ the stale recommendation. `channel-irc-bootstrap` 4/2 -> **6/0 PASS**.
 | `orchestrator-restart` | 4/1/0 |
 
 `channel-upgrade` is the only file still failing more than it passes.
+
+---
+
+# Cause 16 (PRODUCT, real) — but NOT the cause of channel-upgrade's failures
+
+`src/k8s/ipc-redis-bootstrap.ts:375` patched the Deployment with `pvcName`
+(the unversioned base name, identical to the PVC it already had) instead of
+`jobPvcName` (the new versioned PVC), which was already in scope and used
+correctly at line 307. `upgrade_channel`'s blue-green swap was therefore a
+**no-op that reported success** and then scheduled the still-mounted old PVC
+for deletion.
+
+Two existing unit tests had **enshrined the bug as correct** -- one titled
+`'calls patchDeployment ... (from pvcName)'`, another hardcoding the same wrong
+string while the correct value sat in a variable in the same test. Both were
+green for the wrong reason, which is why no unit test ever caught this.
+
+Fix applied and committed (`32ecbd1`); 785/785 `src/k8s` tests pass.
+
+## The fix did NOT change the live result
+
+`channel-upgrade` is still **1 passed / 5 failed** with the orchestrator image
+rebuilt and the failures byte-identical. So the reviewer's cascade story --
+plausible, and built on a genuine defect -- is **not** what these tests hit.
+
+The evidence that reframes it:
+
+```
+expected exactly one upgrade Job, found : expected +0 to be 1
+```
+
+**Zero upgrade Jobs are created.** That is upstream of everything: with no Job,
+the swap is never attempted and the PVC name at line 375 is never reached. The
+real cascade begins at Job creation, not at the patch.
+
+Cause 16 is retained as a genuine latent defect -- it would have bitten the
+moment the upgrade path started working -- but it is explicitly NOT credited
+with these failures. Next step is to find why `upgrade_channel` creates no Job.
+
+**Rule this re-earns:** a fix passing its unit tests, and even being a verified
+real bug, is not evidence that it explains the failure you were chasing.
