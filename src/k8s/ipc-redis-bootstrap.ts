@@ -385,6 +385,16 @@ export async function processCommitChannelConfig(
       logger.info({ oldPvcName }, 'Upgrade: old PVC deletion scheduled');
 
       deps.releaseBootstrap(instance_name);
+      // ...and the upgrade lock. runUpgrade sets `${instanceName}:upgrade`
+      // (src/k8s/bootstrap-runner.ts:907) as its concurrent-rejection guard,
+      // but only the bare instance key was ever released here -- so after ONE
+      // successful upgrade every later attempt returned
+      // `alreadyInProgress: 'upgrade'` for the orchestrator's lifetime.
+      //
+      // Releasing it in cleanupBootstrapResources is NOT sufficient: that
+      // function is the TIMEOUT path ("cleanup for timed-out bootstrap"), so
+      // on the success path it never runs. This is the success path.
+      deps.releaseBootstrap(`${instance_name}:upgrade`);
 
       deps.recordTerminal?.({
         instanceName: instance_name,
