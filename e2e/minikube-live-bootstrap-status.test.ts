@@ -144,7 +144,29 @@ function callToolJson<T = unknown>(
   toolName: string,
   input: Record<string, unknown>,
 ): T {
-  return JSON.parse(callTool(toolName, input)) as T;
+  // Parse the FIRST complete JSON value: callTool execs a fresh Node process
+  // inside the orchestrator container, and the orchestrator's fire-and-forget
+  // reconcile() keeps logging to the SAME stdout after the result is written.
+  // A naive JSON.parse of the whole buffer dies with "Unexpected non-whitespace
+  // character after JSON". Throws with the raw output if nothing parses -- a
+  // failed parse must never return something the caller could mistake for data.
+  const raw = callTool(toolName, input);
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    // Fall through to first-value extraction.
+  }
+  const start = raw.search(/[{[]/);
+  if (start !== -1) {
+    for (let i = raw.length; i > start; i--) {
+      try {
+        return JSON.parse(raw.slice(start, i)) as T;
+      } catch {
+        // Keep shrinking.
+      }
+    }
+  }
+  throw new Error(`callToolJson(${toolName}): no parseable JSON in:\n${raw}`);
 }
 
 /**
