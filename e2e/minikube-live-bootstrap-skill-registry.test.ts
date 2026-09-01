@@ -119,12 +119,50 @@ function callTool(toolName: string, input: Record<string, unknown>): string {
   return r.stdout.trim();
 }
 
-/** Run a tool call and JSON-parse the result. */
+/**
+ * Run a tool call and JSON-parse the result.
+ *
+ * `callTool` execs a fresh Node process inside the orchestrator container. That
+ * process writes the tool result to stdout and then the orchestrator's
+ * fire-and-forget `reconcile()` keeps logging to the SAME stdout afterwards, so
+ * what comes back is frequently:
+ *
+ *     {"name":"...","source":"admin-registered"}      <- the result
+ *     {"level":30,"time":...,"msg":"..."}             <- async log, appended
+ *
+ * A naive JSON.parse of the whole buffer then dies with
+ * `Unexpected non-whitespace character after JSON at position 153 (line 2
+ * column 1)` -- observed on 6 of this file's 7 failures. The result itself is
+ * intact; only the trailing noise is the problem.
+ *
+ * Parse the FIRST complete JSON value and ignore anything after it. Throws with
+ * the raw output on failure -- a failed parse must never return something the
+ * caller could mistake for data.
+ */
 function callToolJson<T = unknown>(
   toolName: string,
   input: Record<string, unknown>,
 ): T {
-  return JSON.parse(callTool(toolName, input)) as T;
+  const raw = callTool(toolName, input);
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    // Fall through to first-value extraction.
+  }
+  const start = raw.search(/[{[]/);
+  if (start !== -1) {
+    for (let i = raw.length; i > start; i--) {
+      const slice = raw.slice(start, i);
+      try {
+        return JSON.parse(slice) as T;
+      } catch {
+        // Keep shrinking.
+      }
+    }
+  }
+  throw new Error(
+    `callToolJson(${toolName}): no parseable JSON in output:\n${raw}`,
+  );
 }
 
 // ── Test state ─────────────────────────────────────────────────────────────────
