@@ -181,21 +181,35 @@ async function openAdminSseStream(
  *
  * We do NOT wait for the LLM assistant reply — LLM latency can exceed the
  * test budget. The real outcome (Job created) is verified via kubectl.
+ *
+ * The admin shell's /chat handler is single-flight per user
+ * (src/admin-shell.ts `inProgress` set): it returns 429 until the PREVIOUS
+ * turn's promise resolves, which includes the final LLM reply, not just the
+ * tool call. This function is called twice in the same test (initial call,
+ * then a retry after the timeout+cleanup wait) — the first turn's LLM reply
+ * can still be in flight when the retry fires, so retry through a 429
+ * rather than treating it as fatal.
  */
 async function callBootstrapChannelFromSkill(
   adminUrl: string,
   authHeader: string,
   instanceName: string,
 ): Promise<string> {
-  // Fire the chat POST.
-  const res = await fetch(`${adminUrl}/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-    body: JSON.stringify({
-      text: `Call bootstrap_channel_from_skill with skill_name="bootstrap-telegram", channel_type="telegram", instance_name="${instanceName}", timeout_seconds=25`,
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
+  // Fire the chat POST, retrying while the previous turn is still in progress.
+  const postDeadline = Date.now() + 30_000;
+  let res: Response;
+  for (;;) {
+    res = await fetch(`${adminUrl}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+      body: JSON.stringify({
+        text: `Call bootstrap_channel_from_skill with skill_name="bootstrap-telegram", channel_type="telegram", instance_name="${instanceName}", timeout_seconds=25`,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status !== 429 || Date.now() >= postDeadline) break;
+    await sleep(3000);
+  }
   if (res.status !== 202) {
     throw new Error(`POST /chat returned ${res.status}`);
   }

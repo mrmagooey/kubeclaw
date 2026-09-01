@@ -1539,3 +1539,67 @@ notification.
 
 **Recorded so the next person does not re-run the cause-5 hypothesis.** It is
 disproven: capture 5/5, mechanism-reasoning still 0/2.
+
+---
+
+# CORRECTION: my capabilities analysis was wrong on two counts
+
+The entry above claiming "capture refutes the remove-path hypothesis" is
+**unsound**, and the framing that led to it was wrong.
+
+**1. Wrong assertion identified.** The sole failure is `firstSyncSeen`
+(`e2e/minikube-live-capabilities.test.ts` ~772), which waits for the sync log
+after **INSTALLING** a capability that happens to be *named* `temp-mcp-remove`.
+It throws before the removal XADD is ever sent. I matched on the word "remove"
+in the capability's NAME and concluded the removal path was implicated. **The
+test never reaches removal.**
+
+**2. The capture could not have tested the claim.** `/tmp/cap-remove.sh` grepped
+for `"channel":"kubeclaw:control:..."`, `MCP servers reconfigured`,
+`capabilities_update` and `temp-mcp-remove` -- but **never for
+`Synced capabilities to local DB`**, which is the string the test actually waits
+for (`src/channel-runner.ts:388`). Its absence from that capture proves nothing.
+No saved artifact has ever captured that line.
+
+So the earlier "5/5 for capture" claim is really 4/5 plus one capture that was
+mis-aimed. **A capture is only evidence for what it actually greps for** -- the
+same failed-measurement trap this investigation has hit repeatedly, this time in
+my own instrumentation.
+
+Additional static findings (do not re-derive):
+- `syncCapabilitiesToLocalDb`'s `'mcp'` case (`channel-runner.ts:322-330`) has no
+  skip path; the log at :388 fires unconditionally once per call.
+- `installCapability` -> `notifyAllChannels()` (`registry.ts:265-282`) broadcasts
+  immediately after `applySpec`, with no readiness wait.
+- `registry.ts:333` logs `'Published capabilities_update'` at **debug** level, so
+  the default `info` level suppresses it -- no existing capture could ever have
+  shown whether the orchestrator published.
+
+**Correct next capture:** run this file alone while tailing the channel pod for
+`Synced capabilities to local DB|temp-mcp-remove`, with orchestrator
+`LOG_LEVEL=debug` to surface `Published capabilities_update`.
+
+# `orchestrator-restart`: BLOCKED, with the mechanism narrowed
+
+Not a repeat of cause 5 -- the restart path (`src/index.ts:1324` ->
+`startCapabilitySubsystem()` -> `registry.ts:348-351`) uses the same fixed
+dual-channel addressing. `reconcileAllOnStartup` is try/caught per spec and
+cannot block the notify.
+
+What is different: tests #1-4 verify via request/response contracts; **test #5 is
+the only one depending on bare Redis PUB/SUB**, which has no durability or
+replay -- any gap between publish and subscribe leaves no trace. Test #1 also
+leaks a capability (`rst-cap-*`) that is never cleaned up, so every later restart
+reconciles more state before publishing.
+
+Needs the same debug-level capture. No speculative fix applied.
+
+# `bootstrap-timeout`: FIXED (harness)
+
+`POST /chat returned 429`. `src/admin-shell.ts:2745-2747` is single-flight per
+user and `inProgress.delete` (:2787) only runs after the ENTIRE agentic turn
+resolves -- including the LLM's post-tool-call reply, not just the tool call.
+The test's Step 5 fires a second `/chat` for the same user without confirming
+Step 1's turn finished. The guard is correct production behaviour; the test
+assumed a wait was "surely enough". Now retries on 429 (3s poll, 30s cap),
+additive only.
