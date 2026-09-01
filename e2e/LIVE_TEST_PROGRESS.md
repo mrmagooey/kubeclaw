@@ -1365,3 +1365,48 @@ expected exactly one upgrade Job, found 0
 Next step: capture, during a live run, what the SECOND upgrade attempt does —
 orchestrator logs filtered to the v2->v3 window, plus `kubectl get jobs -w`.
 Do not theorise further before that evidence exists.
+
+---
+
+# Cause 19 corrected: the fix was in the wrong function, and it DID work once moved
+
+My first lock fix (`e2c25dc`) put the delete in `cleanupBootstrapResources`.
+That function's own log line says "cleanup for timed-out bootstrap" -- it is the
+TIMEOUT path. On a successful upgrade it never runs, so the fix was **inert**.
+
+The live capture is what proved it: `runUpgrade: upgrade already in progress`
+still appeared 3x *after* that fix was deployed. Without the capture I would have
+concluded the lock leak was not the cause, when in fact the fix had simply never
+executed. **"Fix didn't work" and "fix never ran" are indistinguishable from the
+outside.**
+
+Moved to the success path (`22f51e6`): `processCommitChannelConfig`'s upgrade
+branch, which released only the bare instance key.
+
+## The pass count did not move -- but the failures did
+
+| before | after |
+|---|---|
+| `v3 PVC did not appear` | `v3 PVC should have been deleted on MANIFEST_DIVERGENCE` |
+| `Test timed out in 120000ms` | `rejected upgrade Job was not cleaned up` |
+| `exactly one upgrade Job, found 0` | unchanged |
+
+The v3 PVC now **appears**, so the second upgrade genuinely runs. Both files
+stayed at 3/3, which read as "no progress" until the failure TEXT was compared.
+
+**Rule: a file that fails with a DIFFERENT error after a fix is not stuck -- it
+is a stack being worked through.** Comparing counts alone would have discarded a
+working fix here.
+
+## channel-upgrade: five stacked faults so far
+
+| # | fault | effect |
+|---|---|---|
+| 16 | PVC name (base instead of versioned) | real, but unreachable |
+| 17 | patch strategy -> HTTP 400 | swap never applied |
+| 18 | probe could not tell deleted from gone | failed on correct behaviour |
+| 19a | lock released only on timeout path | fix inert |
+| 19b | lock released on success path | v2->v3 now runs |
+
+Remaining: the MANIFEST_DIVERGENCE cleanup path (v3 PVC not deleted, rejected
+Job not cleaned up). Same discipline applies -- capture before theorising.
