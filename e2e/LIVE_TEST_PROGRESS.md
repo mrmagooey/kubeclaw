@@ -1458,3 +1458,50 @@ cases. Deciding that is a design call about what the suite intends to guarantee.
 
 Continuing to patch a file whose tests are coupled is how a confidently-wrong
 "fix" gets shipped. Recording state and stopping.
+
+---
+
+# Scorecard: 202 / 23 / 33
+
+| | passed | failed | skipped |
+|---|---|---|---|
+| baseline | 141 | 88 | 29 |
+| current | **202** | **23** | 33 |
+| delta | **+61** | **-65** | +4 |
+
+**34 of 52 files fully green** (was 19). **74% of the original failures gone.**
+
+## Cause 20: "delete issued" vs "object gone" -- found in FOUR places
+
+`bootstrap-hash-mismatch` 4/1 -> **5/0 PASS** after applying the same rule used
+three times already. Sites fixed:
+
+1. `channel-upgrade` grace-period test
+2. `channel-upgrade` MANIFEST_DIVERGENCE PVC
+3. `channel-upgrade` MANIFEST_DIVERGENCE Job
+4. `bootstrap-hash-mismatch` Job + PVC
+
+A reviewer proposed this fix for site 4 hours before I applied it, while I fixed
+the same fault three times elsewhere. **Recommendations in reports I had already
+read went unactioned** -- worth a checklist next time rather than re-deriving.
+
+## Remaining 10 files, 23 failures
+
+| file | p/f/s | note |
+|---|---|---|
+| `bootstrap-skill-registry` | 10/4/0 | |
+| `bootstrap-audit` | 8/3/0 | |
+| `channel-manifest-registry` | 5/3/0 | |
+| `channel-telegram-bootstrap` | 2/3/0 | LLM-behaviour assertions |
+| `channel-upgrade` | 3/3/0 | **STOPPED -- tests are coupled, needs isolation** |
+| `bootstrap-status` | 4/2/0 | |
+| `channel-imessage-bootstrap` | 1/2/0 | no bootstrap exists for this channel |
+| `bootstrap-timeout` | 0/1/0 | |
+| `capabilities` | 10/1/0 | capability REMOVE notification |
+| `orchestrator-restart` | 4/1/0 | capabilities_update after restart |
+
+`capabilities` and `orchestrator-restart` share a symptom family with the
+confirmed `capabilities_update` addressing defect (cause 5): install and update
+are fixed, but REMOVE and POST-RESTART are separate paths. That is a hypothesis
+-- on this codebase, mechanism-reasoning is 0/2 and live capture 4/4, so it
+needs capture before anyone edits code.
