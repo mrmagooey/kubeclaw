@@ -2348,3 +2348,9 @@ write's `saveDatabase()` is synchronous and the store snapshot shows
 `messages.db` rewritten in the same 10 s window as the cleanup, ~40 s before
 the old pod got SIGTERM; the post-restart read was answered by the new pod.
 AC5 is, as its own comment says, "AC2's row is still there 65 ms later".
+
+## Batch run 6: **39 / 39 PASS** (EXIT 0). Unit 3875/3875.
+
+`bootstrap-skill-registry`, `bootstrap-status`, `bootstrap-audit`,
+`channel-manifest-registry`: 26/13 -> 39/39 across six runs, eleven causes
+(29-39). Run 7 is the repeat.
