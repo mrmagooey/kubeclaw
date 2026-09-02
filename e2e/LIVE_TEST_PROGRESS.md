@@ -2513,3 +2513,11 @@ verification-batch reviewer had flagged exactly this ambiguity. Fix: the
 TOCTOU answer goes through `/tools` `reply_to_bootstrap` with
 `instance_name` = B. Also fixed this file's own namespace-less `deleteIssued`
 (H1 again).
+
+## Full run 3 (06:38-07:48): **226 passed / 4 failed / 28 skipped / 13 todo**
+
+Same tally as run 2, different four: hash-mismatch TOCTOU (cause 46, fixed
+mid-run) and `channel-src-push` AC2 "bootstrap dialogue completes when admin
+answers the port question" timing out at 300 s, with AC3/AC5 cascading. That
+file passed in runs 1 and 2. Everything fixed in run 2 held: bootstrap-timeout,
+telegram AC1/AC1b, web-fetch all green.
