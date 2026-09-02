@@ -2567,3 +2567,14 @@ and, if the Job finishes first, deletes it and restarts the bootstrap once via
 to http-echo and src-push AC2. Sidecar tool Jobs showing `Failed:
 DeadlineExceeded` after their result is delivered is by design (self-cleaning
 via TTL), not a defect -- every tool test in run 4 passed.
+
+## Full run 4 (07:52-09:03): **226 passed / 4 failed / 28 skipped / 13 todo**
+
+The four: hash-mismatch TOCTOU (cause 46 + the concurrent-pod delay, fixed
+before the run ended) and http-echo AC2 + two cascades (cause 50). Everything
+fixed in runs 2-3 held: `channel-src-push`, `bootstrap-timeout`, telegram,
+web-fetch, web-search all green. Run 5 launched on causes 48-50.
+
+Three full runs in a row at 226 / 4, each time a different four -- the suite
+is now failing only on the two live LLMs (admin relay, bootstrap agent) and
+the harness gaps they expose, one per run.
