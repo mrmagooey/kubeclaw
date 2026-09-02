@@ -2588,3 +2588,16 @@ token posted to `/chat` was never relayed -- zero `reply_to_bootstrap`
 refusals logged, no second question, and the Job completed 2.4 min later --
 so the token answer now goes through `answerBootstrapQuestion` (relay, then
 direct delivery to the instance).
+
+**Run 4 reviewer (corrections + confirmations):** in the TOCTOU failure
+NEITHER A's retry nor B ever recorded a question in the ~100 s before the
+test's cleanup deleted them; the question I attributed to B belonged to
+`e2e-chan-upgrade`. So "two pods staging slowed B" is plausible, not shown.
+The fix (delete A's retry once asserted; 150 s wait) stands, its
+justification is weaker than written. Cause 50 confirmed cleanly (fresh PVC,
+96 s, no question, no commit). The two orchestrator pod changes mid-run are
+`orchestrator-restart` and `bootstrap-status` AC2 doing their jobs. Cause 49's
+403s still present in run 4 (image predates the chart fix). New observation,
+not acted on: `ioredis MaxRetriesPerRequestError` -> "Per-job ACL minting
+failed; falling back to shared tool-server Redis user" (4x) -- a silent
+isolation downgrade worth its own look.
