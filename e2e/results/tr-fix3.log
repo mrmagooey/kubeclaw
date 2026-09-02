@@ -143,3 +143,8 @@ Transcription preprocessor invoked (post-turn log evidence): true
 [2m   Start at [22m 15:55:51
 [2m   Duration [22m 500.75s[2m (transform 399ms, setup 0ms, import 771ms, tests 334.93s, environment 1ms)[22m
 
+[vitest-pool]: Failed to terminate forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-transcription.test.ts. Error: [vitest-pool-runner]: Timeout waiting for worker to respond
+    at Timeout.<anonymous> (file://~/projects/kubeclaw/node_modules/vitest/dist/chunks/cli-api.B7PN_QUv.js:7626:58)
+    at listOnTimeout (node:internal/timers:605:17)
+    at processTimers (node:internal/timers:541:7)
+[vitest-pool]: Timeout terminating forks worker for test files ~/projects/kubeclaw/e2e/minikube-live-transcription.test.ts.

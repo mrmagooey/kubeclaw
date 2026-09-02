@@ -1897,3 +1897,81 @@ considering a validator that rejects unknown keys on an install spec.
 | `capability-lifecycle` | 4/0/0 | 4/0/0 (was already green) |
 
 Product defects fixed: 22 (endpoint guard), 23 (Qdrant snapshots), 24 (STT HOME).
+
+## `orchestrator-restart` 4/1 -> 5/5 PASS — cause UNATTRIBUTED
+
+All 5 pass, including the previously-blocked "capabilities_update arrives at
+channel pod within 30 s of orchestrator restart".
+
+**I am not claiming cause 22 fixed this.** That test matches
+`/capabilities_update|MCP servers reconfigured from capabilities_update/i` --
+NOT `Synced capabilities to local DB`. The four-way capture showed
+"MCP servers reconfigured from capabilities_update" firing **137** times while
+sync failed 138 times, so this assertion was satisfiable throughout the bug.
+
+Candidates: the image rebuild shipping accumulated fixes, or it was timing
+sensitive all along. Recorded as green, cause unknown. It no longer needs the
+`LOG_LEVEL=debug` capture it was blocked on.
+
+## `channel-telegram-bootstrap` — 2/3 FAIL -> PASS (2 passed, 3 skipped)
+
+Two stacked causes, and the standing "model sensitivity under glm-5.3"
+hypothesis was **wrong**.
+
+### Cause 25 (PRODUCT, `9cbed71`) — bootstrap silently reported success
+
+Live capture from the Job:
+```
+[bootstrap] ask_admin: Please provide your Telegram bot token ...
+[bootstrap] admin replied: test-token:FAKE_KUBECLAW_E2E
+Max tool rounds (20) reached in bootstrap, aborting
+```
+`MAX_TOOL_ROUNDS` was hardcoded at 20 and the telegram skill (npm ci, write
+channel-entry.js, validate it, ask, validate token, hash, commit) needs more
+than http/irc — which is why only telegram failed.
+
+Worse, `main()` called `process.exit(0)` unconditionally, so the Job reported
+**Complete** after aborting. `INFRA_LOG.md` had already recorded this as
+known-unfixed. It is the failed-measurement rule again: a failure reporting
+success. Now exits 1, and the cap is overridable
+(`KUBECLAW_MAX_TOOL_ROUNDS` env / `maxToolRounds` chart value, default 20).
+
+### Cause 26 (TEST PREMISE) — a fake token can never complete this bootstrap
+
+With 40 rounds the agent got past the cap and reached validation, which
+correctly rejected the fake token:
+```
+ask_admin: The token ... appears invalid — getMe returned
+           {"ok":false,"error_code":404,"description":"Not Found"}
+```
+`bootstrap-telegram.md` Step 3 says "do not proceed until validation succeeds",
+so `commit_channel_config` is unreachable without a real BotFather token. **The
+product is correct; the test's premise was wrong.**
+
+AC1b now asserts the dialogue machinery that IS verifiable with a fake token —
+question asked, reply delivered, live validation performed, invalid token
+refused — plus a negative assertion that a fake token must NOT commit (which
+would mean the validation gate was bypassed). AC3/AC4 are `skipIf(!REAL_BOT_TOKEN)`,
+matching the existing whatsapp/imessage precedent. AC1b went 295s-timeout ->
+56s-pass.
+
+### Note on the reviewer subagent
+
+Its root cause (an `ask_admin` deadlock) was **wrong for the failure that was
+firing** — the capture showed exactly ONE `ask_admin` and ONE `admin replied`,
+and zero Telegram API calls. But it was right about the *next* bug in the
+stack: once the round cap was lifted, the second `ask_admin` appeared exactly
+as it predicted. It also flagged that part of its own reasoning was inferred
+rather than observed, which is why I captured instead of acting on it.
+
+## Scorecard (cumulative this session)
+
+| file | before | after |
+|---|---|---|
+| `capabilities` | 10/1/0 | **11/0/0** (twice) |
+| `rag` | 0/0/3 beforeAll fail | **3/3/0** |
+| `transcription` | 0/0/4 beforeAll fail | **4/4/0** |
+| `orchestrator-restart` | 4/1/0 | **5/5/0** (cause unattributed) |
+| `channel-telegram-bootstrap` | 2/3/0 | **PASS 2 passed / 3 skipped** |
+
+Product defects fixed: 22, 23, 24, 25.

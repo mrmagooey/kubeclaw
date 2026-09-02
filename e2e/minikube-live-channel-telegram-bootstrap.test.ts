@@ -53,12 +53,22 @@ const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
 const INSTANCE_NAME = 'e2e-telegram';
 
-// Use a fake token from the environment if provided; fall back to a clearly
-// fake placeholder. The bootstrap skill validates the token via the real
-// Telegram API so validation will fail — the test covers AC1/AC3 structural
-// proof regardless.
-const BOT_TOKEN =
-  process.env.TEST_TELEGRAM_BOT_TOKEN ?? 'test-token:FAKE_KUBECLAW_E2E';
+// bootstrap-telegram.md Step 3 validates the token against the real Telegram
+// API and is instructed not to proceed until validation succeeds, so a fake
+// token can NEVER reach commit_channel_config. That is correct product
+// behaviour, not a bug — captured live:
+//   ask_admin: Please provide your Telegram bot token ...
+//   admin replied: test-token:FAKE_KUBECLAW_E2E
+//   ask_admin: The token you provided ... appears invalid — getMe returned
+//              {"ok":false,"error_code":404,"description":"Not Found"}
+// So the commit-dependent assertions (AC3, AC4-credentials) require a REAL
+// disposable BotFather token in TEST_TELEGRAM_BOT_TOKEN and are skipped
+// without one, the same way whatsapp/imessage gate their bootstrap suites.
+// What IS verifiable with a fake token — and is what AC1b now asserts — is the
+// whole dialogue machinery: the question is asked, the admin reply is
+// delivered, live validation runs, and an invalid token is correctly refused.
+const REAL_BOT_TOKEN = process.env.TEST_TELEGRAM_BOT_TOKEN;
+const BOT_TOKEN = REAL_BOT_TOKEN ?? 'test-token:FAKE_KUBECLAW_E2E';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -360,7 +370,13 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
     // Wait for the bootstrap Job to either Complete or reach the commit step.
     // With a fake token the Job may fail at the validation step, but the
     // dialogue round-trip (AC1b) is proven above.
-    let complete = false;
+    // Terminal states that all prove the dialogue machinery works:
+    //   - commit_channel_config  -> full success (real token)
+    //   - Job Complete           -> full success
+    //   - a SECOND ask_admin     -> the reply was delivered, the skill called
+    //                               the live Telegram API and correctly refused
+    //                               an invalid token (fake-token path)
+    let outcome: 'committed' | 'rejected-invalid-token' | null = null;
     for (let i = 0; i < 60; i++) {
       const r = kubectl([
         'get',
@@ -372,10 +388,9 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
         'jsonpath={.status.conditions[?(@.type=="Complete")].status}',
       ]);
       if (r.ok && r.stdout.trim() === 'True') {
-        complete = true;
+        outcome = 'committed';
         break;
       }
-      // Also accept if the bootstrap pod logs show it reached commit_channel_config.
       const logs = kubectl([
         'logs',
         '-n',
@@ -384,15 +399,36 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
         '--tail=400',
       ]);
       if (logs.ok && /commit_channel_config/i.test(logs.stdout)) {
-        complete = true;
+        outcome = 'committed';
+        break;
+      }
+      // Two ask_admin lines means the first reply was delivered and the skill
+      // re-asked after live validation rejected it.
+      if (
+        logs.ok &&
+        (logs.stdout.match(/\[bootstrap\] ask_admin:/g) ?? []).length >= 2 &&
+        /invalid|"ok":\s*false/i.test(logs.stdout)
+      ) {
+        outcome = 'rejected-invalid-token';
         break;
       }
       await sleep(3000);
     }
     expect(
-      complete,
-      'bootstrap Job did not Complete or reach commit_channel_config within 180s',
-    ).toBe(true);
+      outcome,
+      'bootstrap dialogue neither committed nor produced a validation refusal ' +
+        'within 180s — the admin reply was never delivered to the agent',
+    ).not.toBeNull();
+
+    // A fake token must NOT commit: that would mean the skill skipped the
+    // validation gate and would provision a channel that can never connect.
+    if (!REAL_BOT_TOKEN) {
+      expect(
+        outcome,
+        'a fake token reached commit_channel_config — the Step 3 validation ' +
+          'gate in bootstrap-telegram.md was bypassed',
+      ).toBe('rejected-invalid-token');
+    }
   }, 360_000);
 
   // ── AC3: steady-state Deployment uses channel-runner command + PVC mounts ────
@@ -403,7 +439,11 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
   //   containers[0].command: ["node", "dist/channel-runner.js"]
   // and mount groups/store/sessions PVCs.
 
-  it('commit_channel_config produces a Deployment with node dist/channel-runner.js and groups/store/sessions mounts (AC3) [HARD]', async () => {
+  // Requires a REAL BotFather token: bootstrap-telegram.md Step 3 will not
+  // proceed to commit_channel_config until live validation succeeds, so with a
+  // fake token no Deployment/Secret is ever created. Set
+  // TEST_TELEGRAM_BOT_TOKEN to exercise this.
+  it.skipIf(!REAL_BOT_TOKEN)('commit_channel_config produces a Deployment with node dist/channel-runner.js and groups/store/sessions mounts (AC3) [HARD]', async () => {
     if (!provisioned) {
       console.warn('Skipping — admin not reachable');
       return;
@@ -499,7 +539,11 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
 
   // ── AC4 (credentials): Secret contains TELEGRAM_BOT_TOKEN [HARD] ────────────
 
-  it('credentials Secret contains TELEGRAM_BOT_TOKEN (AC4 credentials) [HARD]', async () => {
+  // Requires a REAL BotFather token: bootstrap-telegram.md Step 3 will not
+  // proceed to commit_channel_config until live validation succeeds, so with a
+  // fake token no Deployment/Secret is ever created. Set
+  // TEST_TELEGRAM_BOT_TOKEN to exercise this.
+  it.skipIf(!REAL_BOT_TOKEN)('credentials Secret contains TELEGRAM_BOT_TOKEN (AC4 credentials) [HARD]', async () => {
     if (!provisioned) {
       console.warn('Skipping — admin not reachable');
       return;
@@ -540,7 +584,11 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
   // channel-runner command + volumes + credentials Secret) is the load-bearing
   // structural assertion.
 
-  it('channel pod reaches Ready state (AC4 pod readiness) [INFORMATIONAL]', async () => {
+  // Requires a REAL BotFather token: bootstrap-telegram.md Step 3 will not
+  // proceed to commit_channel_config until live validation succeeds, so with a
+  // fake token no Deployment/Secret is ever created. Set
+  // TEST_TELEGRAM_BOT_TOKEN to exercise this.
+  it.skipIf(!REAL_BOT_TOKEN)('channel pod reaches Ready state (AC4 pod readiness) [INFORMATIONAL]', async () => {
     if (!provisioned) {
       console.warn('Skipping — admin not reachable');
       return;

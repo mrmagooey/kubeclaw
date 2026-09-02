@@ -1,0 +1,134 @@
+[1m[43m DEPRECATED [49m[22m [33m`test.poolOptions` was removed in Vitest 4. All previous `poolOptions` are now top-level options. Please, refer to the migration guide: https://vitest.dev/guide/migration#pool-rework[39m
+
+[1m[46m RUN [49m[22m [36mv4.0.18 [39m[90m~/projects/kubeclaw[39m
+
+🚀 minikube-live global setup starting...
+
+✅ minikube running with cilium CNI
+✅ Istio already installed (virtualservices CRD present) — skipping
+🐳 Checking for kubeclaw-agent:latest in minikube docker daemon...
+⚠️  kubeclaw-agent:latest is older than source files in src, container, package.json, tsconfig.json — rebuilding...
+🔨 Building kubeclaw-agent:latest inside minikube docker daemon...
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 4.53kB done
+#1 DONE 0.2s
+
+#2 [internal] load metadata for docker.io/library/node:22-slim
+#2 DONE 1.8s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 566B done
+#3 DONE 0.1s
+
+#4 [ 1/13] FROM docker.io/library/node:22-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5
+#4 DONE 0.0s
+
+#5 [internal] load build context
+#5 transferring context: 1.95MB 3.2s done
+#5 DONE 3.4s
+
+#6 [10/13] RUN cat > /app/entrypoint.sh <<'ENTRYPOINT'
+#6 CACHED
+
+#7 [12/13] RUN chown -R node:node /workspace /runtime && chmod 777 /home/node
+#7 CACHED
+
+#8 [ 4/13] WORKDIR /app
+#8 CACHED
+
+#9 [ 5/13] COPY container/agent-runner/package*.json ./
+#9 CACHED
+
+#10 [ 7/13] COPY container/agent-runner/ ./
+#10 CACHED
+
+#11 [ 8/13] RUN npm run build
+#11 CACHED
+
+#12 [ 9/13] RUN mkdir -p /workspace/group /workspace/global /workspace/extra     /workspace/ipc/messages /workspace/ipc/tasks /workspace/ipc/input     /workspace/skills /workspace/manifests /runtime
+#12 CACHED
+
+#13 [11/13] RUN chmod +x /app/entrypoint.sh
+#13 CACHED
+
+#14 [ 2/13] RUN apt-get update && apt-get install -y     chromium     fonts-liberation     fonts-noto-cjk     fonts-noto-color-emoji     libgbm1     libnss3     libatk-bridge2.0-0     libgtk-3-0     libx11-xcb1     libxcomposite1     libxdamage1     libxrandr2     libasound2     libpangocairo-1.0-0     libcups2     libdrm2     libxshmfence1     curl     git     && rm -rf /var/lib/apt/lists/*
+#14 CACHED
+
+#15 [ 3/13] RUN npm install -g agent-browser
+#15 CACHED
+
+#16 [ 6/13] RUN npm install
+#16 CACHED
+
+#17 [13/13] WORKDIR /workspace/group
+#17 CACHED
+
+#18 exporting to image
+#18 exporting layers
+#18 exporting layers done
+#18 writing image sha256:de4e3665866389d38bfb0f25ad558f7b25f587850dc84ed3f9d60f6d1a3c9af3 0.0s done
+#18 naming to docker.io/library/kubeclaw-agent:latest 0.0s done
+#18 DONE 0.2s
+✅ kubeclaw-agent:latest built
+
+🐳 Checking for kubeclaw-orchestrator:latest in minikube docker daemon...
+✅ kubeclaw-orchestrator:latest already present
+
+🐳 Checking for kubeclaw-test-mcp:latest in minikube docker daemon...
+✅ kubeclaw-test-mcp:latest already present
+
+🐳 Checking for kubeclaw-test-embedding:latest in minikube docker daemon...
+✅ kubeclaw-test-embedding:latest already present
+
+🐳 Checking for kubeclaw-test-ircd:latest in minikube docker daemon...
+✅ kubeclaw-test-ircd:latest already present
+
+🐳 Checking for kubeclaw-test-oauth:latest in minikube docker daemon...
+✅ kubeclaw-test-oauth:latest already present
+
+{"level":30,"time":1788319613254,"pid":2752038,"hostname":"devhost","msg":"cert-manager already installed — skipping"}
+📦 helm install kubeclaw-live → kubeclaw-live (LLM=https://openrouter.ai/api/v1, model=z-ai/glm-5.3, mock=false)...
+✅ helm install complete
+
+♻️  Restarting orchestrator to re-reconcile baseline manifests...
+⏳ Waiting for orchestrator pod Ready...
+⏳ Waiting for redis pod Ready...
+⏳ Waiting for test embedding pod Ready...
+⏳ Waiting for test ircd pod Ready...
+⏳ Waiting for test oauth provider pod Ready...
+🔌 Port-forward svc/kubeclaw-redis → localhost:16381
+[port-forward restart 16:27:54] redis
+✅ Redis port-forward live on :16381
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-oauth → localhost:14082 (fire-and-forget; Service created post-bootstrap)
+🔌 Port-forward svc/kubeclaw-cap-test-oauth → localhost:18090
+[port-forward restart 16:27:55] test-oauth
+✅ Port-forward live on :18090
+
+🔌 Port-forward svc/kubeclaw-admin → localhost:14083
+[port-forward restart 16:27:56] admin
+✅ Admin port-forward live on :14083
+
+🤖 Bootstrapping http channel (instance=e2e-http)...
+⏳ Waiting for bootstrapped http channel pod Ready...
+✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-e2e-http)
+
+🔌 Port-forward svc/kubeclaw-channel-e2e-http → localhost:14081
+[port-forward restart 16:29:25] http
+✅ Port-forward live on :14081
+
+✅ minikube-live global setup complete
+
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-orchestrator-restart.test.ts[2m > [22mMinikube-live: orchestrator restart resilience[2m > [22mcapability install survives orchestrator restart[33m 49779[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-orchestrator-restart.test.ts[2m > [22mMinikube-live: orchestrator restart resilience[2m > [22mscheduled task survives orchestrator restart[33m 52874[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-orchestrator-restart.test.ts[2m > [22mMinikube-live: orchestrator restart resilience[2m > [22mregistered group survives orchestrator restart[33m 51889[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-orchestrator-restart.test.ts[2m > [22mMinikube-live: orchestrator restart resilience[2m > [22mchannel pod survives orchestrator restart without restarting itself[33m 45335[2mms[22m[39m
+ [32m✓[39m [30m[45m minikube-live [49m[39m e2e/minikube-live-orchestrator-restart.test.ts[2m > [22mMinikube-live: orchestrator restart resilience[2m > [22mcapabilities_update arrives at channel pod within 30 s of orchestrator restart[33m 45203[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m1 passed[39m[22m[90m (1)[39m
+[2m      Tests [22m [1m[32m5 passed[39m[22m[90m (5)[39m
+[2m   Start at [22m 16:26:36
+[2m   Duration [22m 420.91s[2m (transform 352ms, setup 0ms, import 646ms, tests 250.42s, environment 0ms)[22m
+
