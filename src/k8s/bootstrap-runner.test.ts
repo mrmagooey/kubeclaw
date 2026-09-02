@@ -230,7 +230,11 @@ describe('bootstrapChannelFromSkill', () => {
         activeBootstraps: new Map(),
       });
       const body = fakeK8s.createdJobs[0].body as {
-        spec: { template: { spec: { containers: { env: { name: string; value: string }[] }[] } } };
+        spec: {
+          template: {
+            spec: { containers: { env: { name: string; value: string }[] }[] };
+          };
+        };
       };
       expect(body.spec.template.spec.containers[0].env).toContainEqual({
         name: 'KUBECLAW_MAX_TOOL_ROUNDS',
@@ -256,7 +260,9 @@ describe('bootstrapChannelFromSkill', () => {
         activeBootstraps: new Map(),
       });
       const body = fakeK8s.createdJobs[0].body as {
-        spec: { template: { spec: { containers: { env: { name: string }[] }[] } } };
+        spec: {
+          template: { spec: { containers: { env: { name: string }[] }[] } };
+        };
       };
       expect(
         body.spec.template.spec.containers[0].env.find(
