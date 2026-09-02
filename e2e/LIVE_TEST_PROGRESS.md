@@ -2172,3 +2172,24 @@ Same transitions in the same order. `waiting for Terminating PVC to clear`
 logged 18 times at 2 s = ~36 s, exactly the margin the reviewer flagged; the
 bound is now 120 s. Run 9 is the third repeat and the first with that bound
 and the port-only `driveUpgrade` answer.
+
+## Run 9: `channel-upgrade` **6 / 6 PASS** (EXIT 0) — three in a row
+
+Runs 7, 8, 9 all green with the same orchestrator transitions (divergence
+hard-reject, retry commit, reap before the race). Run 9 was the first with the
+120 s Terminating-PVC bound and the port-only `driveUpgrade` answer.
+
+| test | run 7 | run 8 | run 9 |
+|---|---|---|---|
+| creates PVC + Job + env | 3.6 s | 3.9 s | 3.8 s |
+| Deployment patched | 26 s | 29 s | 24 s |
+| old PVC deleted after grace | 33 s | 29 s | 29 s |
+| MANIFEST_DIVERGENCE rollback | 46 s | 38 s | 42 s |
+| retry allowed | 38 s | 39 s | 36 s |
+| concurrent | 70 s | 71 s | 71 s |
+
+`channel-upgrade`: 3/3 "coupled, stopped" -> **6/6 x3**. Closing it.
+
+Next: `bootstrap-skill-registry`, `bootstrap-status`, `bootstrap-audit`,
+`channel-manifest-registry` -- all have fix commits on this branch (08-27,
+08-31) but no verified result in this record. Running as one batch.
