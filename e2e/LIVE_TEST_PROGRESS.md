@@ -2393,3 +2393,10 @@ save + in-process tool route), 30 (audit hashes), 31 (`expectedQuestions: []`),
 39 (reconcile awaited). Unit/integration: 3875 / 3875.
 
 Next: the whole minikube-live suite in one invocation (51 files).
+
+**Reviewer (declarative + sidecar):** all six genuine; every probe is
+namespace-scoped and absence is read from `--ignore-not-found` + empty stdout.
+Confirmed the exec transport endangered even K8s-only tools: `executeTool`
+always runs `initDatabase()`, which ends in `saveDatabase()` -- so a second
+process saved ITS image over the orchestrator's on every call, whatever the
+tool touched. The `/tools` rewrite is a real fix for these two files too.
