@@ -2369,3 +2369,27 @@ tests only show a fresh row was not pruned within seconds.
 Next: `channel-declarative-install-remove` and `channel-sidecar` -- both
 rewritten onto `/tools` today, both last "passed" through the exec transport
 by timing (they were 3/0 when the clobber race happened to fall their way).
+
+## `channel-declarative-install-remove` + `channel-sidecar` on `/tools`: **6 / 6 PASS**
+
+Both files verified on the in-process transport (their earlier 3/0 results
+had been through the exec race).
+
+## Session scorecard (2026-09-01/02)
+
+| file | before | now |
+|---|---|---|
+| `multi-user` | 0/0/5 | 4 passed / 1 intentional skip |
+| `channel-upgrade` | 3/3, "coupled, stopped" | 6/6 x3 |
+| `bootstrap-skill-registry` | 10/4 | 15/15 x2 |
+| `bootstrap-status` | 4/2 | 6/6 x3 |
+| `bootstrap-audit` | 8/3 | 11/11 x2 |
+| `channel-manifest-registry` | 5/3 | 7/7 x2 |
+| `channel-declarative-install-remove`, `channel-sidecar` | 3/0 by luck | 3/3 each on /tools |
+
+Product defects fixed this session: 25 (bootstrap abort exit 0), P1-P4
+(upgrade lock / Terminating PVC / Job reap / orphaned pods), 29 (atomic DB
+save + in-process tool route), 30 (audit hashes), 31 (`expectedQuestions: []`),
+39 (reconcile awaited). Unit/integration: 3875 / 3875.
+
+Next: the whole minikube-live suite in one invocation (51 files).
