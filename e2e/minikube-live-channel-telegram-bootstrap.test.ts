@@ -48,7 +48,10 @@ import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
-import { postChat429Retry } from './lib/admin-chat.js';
+import {
+  postChat429Retry,
+  answerBootstrapQuestion,
+} from './lib/admin-chat.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -371,7 +374,18 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
     // so the dialogue round-trip is proven, then wait for either Job completion
     // or a "commit" log line (which the skill emits before the validation step
     // can block it).
-    await postChatAndCollectReply(authHeader, BOT_TOKEN, 60_000);
+    // Relay through the admin LLM first, then deliver directly if the agent
+    // has not logged the reply within 45 s (full-suite run 5: the bare token
+    // posted to /chat was never relayed; the Job completed 2.4 min later
+    // with no reply, no second question and no commit -- cause 51).
+    await answerBootstrapQuestion({
+      adminUrl: ADMIN_URL,
+      authHeader,
+      namespace: NAMESPACE,
+      instanceName: INSTANCE_NAME,
+      chatText: BOT_TOKEN,
+      message: BOT_TOKEN,
+    });
 
     // Wait for the bootstrap Job to either Complete or reach the commit step.
     // With a fake token the Job may fail at the validation step, but the

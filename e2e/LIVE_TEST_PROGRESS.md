@@ -2578,3 +2578,13 @@ web-fetch, web-search all green. Run 5 launched on causes 48-50.
 Three full runs in a row at 226 / 4, each time a different four -- the suite
 is now failing only on the two live LLMs (admin relay, bootstrap agent) and
 the harness gaps they expose, one per run.
+
+## Full run 5 (in progress): two more LLM-choice misses, both now covered
+
+`browser` web_fetch directive: no tool pod (the browser file's three directive
+tests had no retry loop; they now get the same three turns as web-fetch and
+web-search). `channel-telegram-bootstrap` AC1b (**cause 51**): the bare fake
+token posted to `/chat` was never relayed -- zero `reply_to_bootstrap`
+refusals logged, no second question, and the Job completed 2.4 min later --
+so the token answer now goes through `answerBootstrapQuestion` (relay, then
+direct delivery to the instance).

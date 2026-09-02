@@ -279,24 +279,25 @@ describe('Minikube-live: browser/web tool pod spawned via LLM directive', () => 
       // Fire the POST and the tool-pod polling in parallel.
       // The POST is fire-and-forget — we don't await its completion before
       // starting the kubectl poll.
-      const postPromise = postMessage(
+      const directive =
         'You MUST call the web_fetch tool with url=https://example.com. ' +
         'Do not call any other tool. Do not respond with any text — only ' +
-        'call web_fetch with url=https://example.com right now.',
-      );
+        'call web_fetch with url=https://example.com right now.';
 
-      const testStartMs = Date.now();
+      let testStartMs = Date.now();
       let podName: string | null = null;
       try {
-        // Wait up to 90 s for the POST to return 200.
-        const res = await postPromise;
-        expect(res.status, 'POST /message returned unexpected status').toBe(200);
-
-        // Poll for a sidecar tool pod — try primary label first, fall back to category label.
-        // Only consider pods created after this test started.
-        podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 90_000, testStartMs);
-        if (podName === null) {
-          podName = await waitForToolPod('kubeclaw/category=browser', 30_000, testStartMs);
+        // The live LLM sometimes answers in prose without calling the tool
+        // (full-suite run 5); give the directive up to three turns.
+        for (let attempt = 1; attempt <= 3 && !podName; attempt++) {
+          testStartMs = Date.now();
+          const res = await postMessage(directive);
+          expect(res.status, 'POST /message returned unexpected status').toBe(200);
+          podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 75_000, testStartMs);
+          if (podName === null) {
+            podName = await waitForToolPod('kubeclaw/category=browser', 15_000, testStartMs);
+          }
+          if (!podName) console.warn(`web_fetch directive attempt ${attempt}: no tool pod`);
         }
         expect(
           podName,
@@ -356,24 +357,23 @@ describe('Minikube-live: browser/web tool pod spawned via LLM directive', () => 
       const sse = await openSseStream(KUBECLAW_LIVE_USER, KUBECLAW_LIVE_PASS);
 
       // Fire the POST and the tool-pod polling in parallel.
-      const postPromise = postMessage(
+      const directive =
         'You MUST call the web_search tool with query="kubernetes networking". ' +
         'Do not call any other tool. Do not respond with any text — only ' +
-        'call web_search with query="kubernetes networking" right now.',
-      );
+        'call web_search with query="kubernetes networking" right now.';
 
-      const testStartMs = Date.now();
+      let testStartMs = Date.now();
       let podName: string | null = null;
       try {
-        // Wait for the POST to return 200.
-        const res = await postPromise;
-        expect(res.status, 'POST /message returned unexpected status').toBe(200);
-
-        // Poll for a sidecar tool pod — try primary label first, fall back to category label.
-        // Only consider pods created after this test started.
-        podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 90_000, testStartMs);
-        if (podName === null) {
-          podName = await waitForToolPod('kubeclaw/category=browser', 30_000, testStartMs);
+        for (let attempt = 1; attempt <= 3 && !podName; attempt++) {
+          testStartMs = Date.now();
+          const res = await postMessage(directive);
+          expect(res.status, 'POST /message returned unexpected status').toBe(200);
+          podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 75_000, testStartMs);
+          if (podName === null) {
+            podName = await waitForToolPod('kubeclaw/category=browser', 15_000, testStartMs);
+          }
+          if (!podName) console.warn(`web_search directive attempt ${attempt}: no tool pod`);
         }
         expect(
           podName,
@@ -505,24 +505,25 @@ describe('Minikube-live: browser/web tool pod spawned via LLM directive', () => 
       // over `web_fetch`. If the model still chooses `web_fetch`, the pod-spawn
       // assertion still passes (both map to category=browser); only the
       // `Executing tool=agentBrowser` log check is informational in that case.
-      const postPromise = postMessage(
+      const directive =
         'You have one tool called browser(command). ' +
         "You MUST call browser with command='Navigate to https://example.com and report the page title'. " +
         'Do not respond with any text — only call the browser tool right now. ' +
-        'Do not use any other tool.',
-      );
+        'Do not use any other tool.';
 
-      const testStartMs = Date.now();
+      let testStartMs = Date.now();
       let podName: string | null = null;
       let agentBrowserLogFound = false;
       try {
-        const res = await postPromise;
-        expect(res.status, 'POST /message returned unexpected status').toBe(200);
-
-        // Poll for a sidecar tool pod created after this test started.
-        podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 120_000, testStartMs);
-        if (podName === null) {
-          podName = await waitForToolPod('kubeclaw/category=browser', 30_000, testStartMs);
+        for (let attempt = 1; attempt <= 3 && !podName; attempt++) {
+          testStartMs = Date.now();
+          const res = await postMessage(directive);
+          expect(res.status, 'POST /message returned unexpected status').toBe(200);
+          podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 100_000, testStartMs);
+          if (podName === null) {
+            podName = await waitForToolPod('kubeclaw/category=browser', 15_000, testStartMs);
+          }
+          if (!podName) console.warn(`browser directive attempt ${attempt}: no tool pod`);
         }
         expect(
           podName,
