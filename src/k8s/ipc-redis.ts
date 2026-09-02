@@ -1665,8 +1665,12 @@ export async function startTaskRequestWatcher(
             if (obj.name) {
               try {
                 await removeCapability(obj.name);
+                // groupFolder names the requester: an e2e afterAll, an admin
+                // tool, or a channel pod's LLM calling remove_mcp_server. A
+                // capability vanished 5.7 s after install in a full-suite run
+                // and only the name was logged, so nothing could say which.
                 logger.info(
-                  { name: obj.name },
+                  { name: obj.name, groupFolder },
                   'Capability removed via stream',
                 );
               } catch (err) {

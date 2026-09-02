@@ -2663,3 +2663,13 @@ task-requests stream 6.6 s after install by something other than this file
 channel pod's LLM has a `remove_capability` tool (direct-llm-runner.ts) --
 a candidate source; the stream handler's log now needs the requesting group
 to tell. Watching run 7.
+
+**Run 6 reviewer:** cause 52 confirmed (same file, same image passed in run 5;
+no Job/pod-level failure signal). http-misc: this file's own afterAll is
+ruled out by arithmetic (the second test alone takes 5.4 s; the removal came
+5.7 s after install), the per-group reconciler is apply-only, so the ranked
+source is a still-running channel-pod LLM turn from an earlier file calling
+`remove_mcp_server` on a capability it had just listed. The stream handler's
+log now carries `groupFolder`, which settles it on the next occurrence. Run 6
+was slower because two live-LLM tests (hash-mismatch TOCTOU 35 s -> 184 s,
+web-search 33 s -> 120 s) waited on the provider, not because of the cluster.
