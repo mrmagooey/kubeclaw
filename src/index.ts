@@ -585,6 +585,10 @@ async function main(): Promise<void> {
             name,
             namespace: KUBECLAW_NAMESPACE,
             gracePeriodSeconds: 0,
+            // Without this the API default ORPHANS the pod (kubectl's default is
+            // Background). Captured live: rejected upgrade Job's pod lingered as
+            // Succeeded, still referencing the PVC being deleted.
+            propagationPolicy: 'Background',
           });
         } catch (err: any) {
           if (
@@ -1106,6 +1110,10 @@ async function main(): Promise<void> {
             name,
             namespace: KUBECLAW_NAMESPACE,
             gracePeriodSeconds: 0,
+            // Without this the API default ORPHANS the pod (kubectl's default is
+            // Background). Captured live: rejected upgrade Job's pod lingered as
+            // Succeeded, still referencing the PVC being deleted.
+            propagationPolicy: 'Background',
           });
           logger.debug({ name }, 'reconcileBootstraps: Job deleted');
         } catch (err: unknown) {

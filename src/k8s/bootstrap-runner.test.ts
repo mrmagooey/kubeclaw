@@ -186,6 +186,8 @@ function makeFakeK8s() {
           return Promise.resolve({ body });
         },
       ),
+    readNamespacedJob: vi.fn().mockRejectedValue({ statusCode: 404 }),
+    deleteNamespacedJob: vi.fn().mockResolvedValue({}),
   } as unknown as BatchV1Api;
   return { coreV1, batchV1, createdPvcs, createdJobs };
 }
@@ -808,10 +810,51 @@ describe('waitForBootstrapJobCompletion', () => {
       },
     );
 
-    // non-deadline errors do NOT trigger cleanup
+    // non-deadline errors do NOT trigger resource cleanup...
     expect(cleanupDeps.deletedJobs).toHaveLength(0);
-    // instance is NOT freed by waitForBootstrapJobCompletion on non-deadline error
-    expect(cleanupDeps.activeBootstraps.has('my-tg')).toBe(true);
+    // ...but the instance IS freed: a failed Job can never commit, so holding
+    // the lock only guarantees every retry gets ALREADY_IN_PROGRESS.
+    expect(cleanupDeps.activeBootstraps.has('my-tg')).toBe(false);
+  });
+
+  it('frees both lock keys when the Job vanishes (waitForJob resolves on NotFound)', async () => {
+    const cleanupDeps = makeCleanupDeps();
+    cleanupDeps.activeBootstraps.set('my-tg', 'job-gone');
+    cleanupDeps.activeBootstraps.set('my-tg:upgrade', 'job-gone');
+    // jobRunner.waitForJobCompletion returns normally on NotFound.
+    const waitForJob = vi.fn().mockResolvedValue(undefined);
+
+    await waitForBootstrapJobCompletion(
+      'kubeclaw-bootstrap-my-tg-upgrade',
+      'job-gone',
+      'my-tg',
+      { waitForJob, cleanupDeps, bootstrapTimeoutSeconds: 60 },
+    );
+
+    expect(cleanupDeps.deletedJobs).toHaveLength(0);
+    expect(cleanupDeps.activeBootstraps.has('my-tg')).toBe(false);
+    expect(cleanupDeps.activeBootstraps.has('my-tg:upgrade')).toBe(false);
+  });
+
+  it('records a terminal "error" outcome on non-deadline failure', async () => {
+    const cleanupDeps = makeCleanupDeps();
+    const recordTerminal = vi.fn();
+    const waitForJob = vi
+      .fn()
+      .mockRejectedValue(new Error('Job failed: BackoffLimitExceeded'));
+
+    await waitForBootstrapJobCompletion(
+      'kubeclaw-bootstrap-my-tg',
+      'job-err',
+      'my-tg',
+      {
+        waitForJob,
+        cleanupDeps: { ...cleanupDeps, recordTerminal },
+        bootstrapTimeoutSeconds: 60,
+      },
+    );
+
+    expect(recordTerminal).toHaveBeenCalledWith('my-tg', 'job-err', 'error');
   });
 
   it('passes timeoutMs = (bootstrapTimeoutSeconds + 60) * 1000 to waitForJob', async () => {
@@ -1455,6 +1498,10 @@ function makeUpgradeK8sDeps(currentPvcName: string) {
     } as any,
     batchV1: {
       createNamespacedJob: vi.fn().mockResolvedValue({}),
+      readNamespacedJob: vi
+        .fn()
+        .mockRejectedValue({ response: { statusCode: 404 } }),
+      deleteNamespacedJob: vi.fn().mockResolvedValue({}),
     } as any,
     appsV1: {
       readNamespacedDeployment: vi.fn().mockResolvedValue({
@@ -1757,6 +1804,8 @@ function makeUpgradeK8sDepsForAC4() {
             return Promise.resolve({});
           },
         ),
+      readNamespacedJob: vi.fn().mockRejectedValue({ statusCode: 404 }),
+      deleteNamespacedJob: vi.fn().mockResolvedValue({}),
     } as unknown as BatchV1Api,
     appsV1: {
       readNamespacedDeployment: vi.fn().mockResolvedValue({
@@ -2280,5 +2329,83 @@ describe('runUpgrade — env vars required for agent-runner bootstrap mode', () 
       k8sDeps.coreV1.createNamespacedPersistentVolumeClaim,
     ).not.toHaveBeenCalled();
     expect(k8sDeps.batchV1.createNamespacedJob).not.toHaveBeenCalled();
+  });
+});
+
+// ─── runUpgrade: stale-state handling (captured live 2026-09-01) ─────────────
+
+describe('runUpgrade — Terminating PVC and finished prior Job', () => {
+  const baseOpts = (k8sDeps: any): RunUpgradeOpts => ({
+    instanceName: 'chan',
+    targetManifestHash: 'h',
+    k8sDeps,
+    namespace: 'ns',
+    channelBaseImage: 'img',
+    activeBootstraps: new Map(),
+    skillName: 'bootstrap-http-echo',
+  });
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('does not reuse a Terminating PVC: waits for it to vanish, then creates', async () => {
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-chan-runtime-v2');
+    k8sDeps.coreV1.readNamespacedPersistentVolumeClaim
+      .mockResolvedValueOnce({
+        metadata: { deletionTimestamp: '2026-09-01T00:00:00Z' },
+      })
+      .mockRejectedValueOnce({ response: { statusCode: 404 } });
+
+    const p = runUpgrade(baseOpts(k8sDeps));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await p;
+
+    expect(
+      k8sDeps.coreV1.createNamespacedPersistentVolumeClaim,
+    ).toHaveBeenCalledOnce();
+    expect(k8sDeps.batchV1.createNamespacedJob).toHaveBeenCalledOnce();
+  });
+
+  it('reuses a live (non-Terminating) existing PVC without creating', async () => {
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-chan-runtime-v2');
+    k8sDeps.coreV1.readNamespacedPersistentVolumeClaim.mockResolvedValue({
+      metadata: {},
+    });
+    await runUpgrade(baseOpts(k8sDeps));
+    expect(
+      k8sDeps.coreV1.createNamespacedPersistentVolumeClaim,
+    ).not.toHaveBeenCalled();
+    expect(k8sDeps.batchV1.createNamespacedJob).toHaveBeenCalledOnce();
+  });
+
+  it('reaps a finished prior upgrade Job (Background propagation) before creating', async () => {
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-chan-runtime');
+    k8sDeps.batchV1.readNamespacedJob
+      .mockResolvedValueOnce({ status: { succeeded: 1 } })
+      .mockRejectedValueOnce({ response: { statusCode: 404 } });
+
+    await runUpgrade(baseOpts(k8sDeps));
+
+    expect(k8sDeps.batchV1.deleteNamespacedJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'kubeclaw-bootstrap-chan-upgrade',
+        propagationPolicy: 'Background',
+      }),
+    );
+    expect(k8sDeps.batchV1.createNamespacedJob).toHaveBeenCalledOnce();
+  });
+
+  it('fails closed when a prior upgrade Job with the same name is still active', async () => {
+    const k8sDeps = makeUpgradeK8sDeps('kubeclaw-channel-chan-runtime');
+    k8sDeps.batchV1.readNamespacedJob.mockResolvedValue({
+      status: { active: 1 },
+    });
+    await expect(runUpgrade(baseOpts(k8sDeps))).rejects.toThrow(
+      /still active/,
+    );
+    expect(k8sDeps.batchV1.deleteNamespacedJob).not.toHaveBeenCalled();
+    expect(
+      k8sDeps.coreV1.createNamespacedPersistentVolumeClaim,
+    ).not.toHaveBeenCalled();
   });
 });

@@ -1398,6 +1398,7 @@ async function handleBootstrapChannelFromSkill(
             name,
             namespace: NAMESPACE,
             gracePeriodSeconds: 0,
+            propagationPolicy: 'Background',
           });
         } catch (err: unknown) {
           const status = (err as { response?: { statusCode?: number } })
@@ -1596,6 +1597,7 @@ async function handleUpgradeChannel(input: ToolInput): Promise<string> {
             name,
             namespace: NAMESPACE,
             gracePeriodSeconds: 0,
+            propagationPolicy: 'Background',
           });
         } catch (err: unknown) {
           const status = (err as { response?: { statusCode?: number } })

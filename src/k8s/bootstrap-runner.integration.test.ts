@@ -72,6 +72,10 @@ function makeFakeK8sDeps(): BootstrapK8sDeps & {
         createdJobs.push(body);
         return body as any;
       },
+      readNamespacedJob: async () => {
+        throw { statusCode: 404 };
+      },
+      deleteNamespacedJob: async () => ({}),
     } as any,
   };
 }

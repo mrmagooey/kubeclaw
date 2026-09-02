@@ -895,3 +895,7 @@ toolLibrary:
 # Override the agent-runner's MAX_TOOL_ROUNDS (default 20) for bootstrap Jobs.
 # Empty = use the agent-runner default.
 maxToolRounds: ""
+
+# Grace period (seconds) before the pre-upgrade runtime PVC is deleted after
+# a successful upgrade_channel. Empty = orchestrator default (300).
+upgradeOldPvcGraceSeconds: ""

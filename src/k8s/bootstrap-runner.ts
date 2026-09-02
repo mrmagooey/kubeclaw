@@ -716,17 +716,33 @@ export async function runUpgrade(
   const upgradeJobId = randomUUID();
   const jobName = `kubeclaw-bootstrap-${instanceName}-upgrade`;
 
+  // ── Reap a finished prior upgrade Job ──────────────────────────────────────
+  // The upgrade Job name is fixed per instance, so the SECOND upgrade of a
+  // channel collides (409) with the first one's completed Job until its TTL
+  // reaps it. A finished Job is inert: delete it (Background propagation so
+  // its pod goes too) and wait for the name to free up. An ACTIVE Job with
+  // this name means an upgrade is genuinely in flight that this process does
+  // not know about (orchestrator restarted mid-upgrade) -- fail closed.
+  await reapFinishedJob(k8sDeps.batchV1, namespace, jobName);
+
   // ── Create new PVC ──────────────────────────────────────────────────────────
-  try {
-    await k8sDeps.coreV1.readNamespacedPersistentVolumeClaim({
-      name: newPvcName,
-      namespace,
-    });
+  // A PVC that exists but carries a deletionTimestamp must NOT be reused: the
+  // scheduler will place the Job pod, the kubelet refuses to mount a
+  // Terminating claim, and the pod then holds the pvc-protection finalizer --
+  // a deadlock captured live 2026-09-01 (retry after MANIFEST_DIVERGENCE:
+  // `new runtime PVC already exists, reusing` -> pod Pending for 10 min).
+  // Wait for the delete to finish, then create fresh.
+  const existingPvc = await waitForPvcNotTerminating(
+    k8sDeps.coreV1,
+    namespace,
+    newPvcName,
+  );
+  if (existingPvc) {
     logger.info(
       { newPvcName },
       'runUpgrade: new runtime PVC already exists, reusing',
     );
-  } catch {
+  } else {
     await k8sDeps.coreV1.createNamespacedPersistentVolumeClaim({
       namespace,
       body: {
@@ -928,6 +944,106 @@ export async function runUpgrade(
 
   activeBootstraps.set(upgradeKey, upgradeJobId);
   return { upgradeJobId, newPvcName, oldPvcName: currentPvcName };
+}
+
+/** Poll interval / bound for waiting on K8s deletes inside runUpgrade. */
+const UPGRADE_DELETE_WAIT_MS = 60_000;
+const UPGRADE_DELETE_POLL_MS = 2_000;
+
+function isNotFound(err: unknown): boolean {
+  const e = err as {
+    code?: number;
+    statusCode?: number;
+    response?: { statusCode?: number };
+    body?: { code?: number };
+  };
+  return (
+    e?.code === 404 ||
+    e?.statusCode === 404 ||
+    e?.response?.statusCode === 404 ||
+    e?.body?.code === 404 ||
+    // Same message test jobRunner.waitForJobCompletion relies on.
+    /not ?found/i.test((err as { message?: string })?.message ?? '')
+  );
+}
+
+/**
+ * Returns true if a live (non-Terminating) PVC with this name exists, false if
+ * none exists. If one exists but is Terminating, waits for it to disappear
+ * (bounded) and returns false; throws if it is still there at the bound.
+ */
+async function waitForPvcNotTerminating(
+  coreV1: RunUpgradeOpts['k8sDeps']['coreV1'],
+  namespace: string,
+  name: string,
+): Promise<boolean> {
+  const deadline = Date.now() + UPGRADE_DELETE_WAIT_MS;
+  for (;;) {
+    let pvc: { metadata?: { deletionTimestamp?: unknown } };
+    try {
+      pvc = await coreV1.readNamespacedPersistentVolumeClaim({ name, namespace });
+    } catch (err) {
+      if (isNotFound(err)) return false;
+      throw err;
+    }
+    if (!pvc.metadata?.deletionTimestamp) return true;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `runUpgrade: PVC ${name} is still Terminating after ${UPGRADE_DELETE_WAIT_MS}ms; retry once it is gone`,
+      );
+    }
+    logger.info({ name }, 'runUpgrade: waiting for Terminating PVC to clear');
+    await new Promise((r) => setTimeout(r, UPGRADE_DELETE_POLL_MS));
+  }
+}
+
+/** Delete a finished Job with this name and wait for it to be gone; throw if it is active. */
+async function reapFinishedJob(
+  batchV1: RunUpgradeOpts['k8sDeps']['batchV1'],
+  namespace: string,
+  name: string,
+): Promise<void> {
+  let job: {
+    status?: { succeeded?: number; failed?: number; active?: number };
+  };
+  try {
+    job = await batchV1.readNamespacedJob({ name, namespace });
+  } catch (err) {
+    if (isNotFound(err)) return;
+    throw err;
+  }
+  const finished =
+    (job.status?.succeeded ?? 0) > 0 || (job.status?.failed ?? 0) > 0;
+  if (!finished) {
+    throw new Error(
+      `runUpgrade: upgrade Job ${name} is still active; an upgrade is already in flight`,
+    );
+  }
+  logger.info({ name }, 'runUpgrade: reaping finished prior upgrade Job');
+  try {
+    await batchV1.deleteNamespacedJob({
+      name,
+      namespace,
+      propagationPolicy: 'Background',
+    });
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+  }
+  const deadline = Date.now() + UPGRADE_DELETE_WAIT_MS;
+  for (;;) {
+    try {
+      await batchV1.readNamespacedJob({ name, namespace });
+    } catch (err) {
+      if (isNotFound(err)) return;
+      throw err;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `runUpgrade: prior upgrade Job ${name} still present after ${UPGRADE_DELETE_WAIT_MS}ms`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, UPGRADE_DELETE_POLL_MS));
+  }
 }
 
 // ─── Story 175: Timeout cleanup ───────────────────────────────────────────────
@@ -1190,13 +1306,44 @@ export async function waitForBootstrapJobCompletion(
         instanceName,
         opts.cleanupDeps,
       );
-    } else {
+      return;
+    }
+    logger.warn(
+      { jobName, bootstrapJobId, err },
+      'waitForBootstrapJobCompletion: Job wait failed with non-deadline error',
+    );
+    try {
+      opts.cleanupDeps.recordTerminal?.(instanceName, bootstrapJobId, 'error');
+    } catch (recordErr) {
       logger.warn(
-        { jobName, bootstrapJobId, err },
-        'waitForBootstrapJobCompletion: Job wait failed with non-deadline error',
+        { recordErr },
+        'waitForBootstrapJobCompletion: failed to record terminal; continuing',
       );
     }
   }
+
+  // Whatever way the Job went -- succeeded, failed for a non-deadline reason,
+  // or vanished (`waitForJob` resolves on NotFound) -- nothing can commit for
+  // this instance any more, so the instance must be free. On the success path
+  // the commit handler already released it and this is a no-op. Without this,
+  // a Job that failed (agent exit 1) or was deleted out from under the
+  // orchestrator (kubectl, MANIFEST_DIVERGENCE cleanup racing this watcher)
+  // left `<instance>` / `<instance>:upgrade` held for the process lifetime and
+  // every later upgrade_channel returned ALREADY_IN_PROGRESS. Captured live
+  // 2026-09-01: `Job not found, may have been cleaned up` followed by
+  // `runUpgrade: upgrade already in progress`.
+  releaseInstanceLocks(instanceName, bootstrapJobId, opts.cleanupDeps);
+}
+
+/** Free both lock keys an instance can hold, plus its pending question. */
+function releaseInstanceLocks(
+  instanceName: string,
+  bootstrapJobId: string,
+  deps: Pick<CleanupBootstrapDeps, 'activeBootstraps' | 'pendingBootstrapQuestions'>,
+): void {
+  deps.activeBootstraps.delete(instanceName);
+  deps.activeBootstraps.delete(`${instanceName}:upgrade`);
+  deps.pendingBootstrapQuestions?.delete(bootstrapJobId);
 }
 
 // ─── Story 175: Orphan bootstrap reconciliation on startup ───────────────────

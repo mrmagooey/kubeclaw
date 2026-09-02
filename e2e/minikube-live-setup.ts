@@ -705,6 +705,11 @@ async function helmInstall(llm: {
     // "Max tool rounds (20) reached in bootstrap, aborting".
     '--set',
     'maxToolRounds=40',
+    // Production default is 300 s. The channel-upgrade file has to watch the
+    // old PVC actually get deleted; 30 s keeps that a real measurement without
+    // a five-minute wait per run.
+    '--set',
+    'upgradeOldPvcGraceSeconds=30',
     // 8080 = local LLM endpoint, 6333 = Qdrant (RAG), 6667 = test IRC daemon,
     // 3000 = MCP capability pods (channel→capability for tools tests).
     // MOCK_LLM_PORT is appended in MOCK_MODE so channel/agent pods can reach

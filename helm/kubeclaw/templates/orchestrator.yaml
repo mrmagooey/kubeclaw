@@ -161,6 +161,12 @@ spec:
             - name: KUBECLAW_MAX_TOOL_ROUNDS
               value: {{ .Values.maxToolRounds | quote }}
             {{- end }}
+            {{- if .Values.upgradeOldPvcGraceSeconds }}
+            # Seconds to keep the pre-upgrade runtime PVC after a successful
+            # upgrade_channel rollout (admin-shell.ts, default 300).
+            - name: UPGRADE_OLD_PVC_GRACE_SECONDS
+              value: {{ .Values.upgradeOldPvcGraceSeconds | quote }}
+            {{- end }}
             - name: REDIS_USERNAME
               value: orchestrator
             - name: REDIS_ADMIN_PASSWORD
