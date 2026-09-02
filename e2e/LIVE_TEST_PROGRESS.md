@@ -2489,3 +2489,15 @@ run and pass), failures 4 -> 4 but a different four: `bootstrap-timeout`
 (cause 42's twin -- now also gets three directive turns). Run 1's
 `agent-catalog` (cause 40) and `web-search` passed. Run 3 launched with all
 of the above plus the deterministic setup trigger (cause 43).
+
+**Run 2 reviewer:** F1-F3 attributions confirmed (Job created 159 ms after the
+tool call, so all of the 60 s went to the LLM turn; the abort-signal reuse
+verified from the helper's history; zero orchestrator activity during the
+web-fetch window). Per-file diff run 1 -> run 2: 3 PASS->FAIL (the three
+above), agent-catalog + web-search FAIL->PASS, hash-mismatch + researcher
+SKIP->PASS, nothing else moved. Two harness notes acted on / recorded: the
+`Promise.race([chatReply, jobAppeared])` pattern in the bootstrap files
+rejected as soon as the chat promise rejected, denying the Job wait its
+window (now both branches resolve); the SkipReporter summary printed in
+neither full run, and the `Failed to terminate forks worker` warning always
+names whichever file ran last (generic pool shutdown, not file-specific).
