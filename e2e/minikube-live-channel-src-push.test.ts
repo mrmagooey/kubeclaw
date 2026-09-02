@@ -346,7 +346,12 @@ describe('Minikube-live: bootstrap nanoid-echo channel end-to-end', () => {
     let jobYaml = '';
     try {
       const raceResult = await Promise.race([
-        chatReplyPromise.then((reply) => ({ kind: 'reply' as const, reply })),
+        // A rejected chat promise must not short-circuit the race: the Job can
+      // still appear (the tool ran) even when the reply transport failed.
+      chatReplyPromise.then(
+        (reply) => ({ kind: 'reply' as const, reply }),
+        () => ({ kind: 'reply' as const, reply: null }),
+      ),
         jobAppearedPromise.then((yaml) => ({ kind: 'job' as const, yaml })),
       ]);
 
