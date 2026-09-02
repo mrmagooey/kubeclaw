@@ -7,52 +7,22 @@
  *   - channel_type_filter and limit parameters work correctly.
  *   - Bootstrap history is pruned after BOOTSTRAP_HISTORY_RETENTION_HOURS expires.
  *
- * Transport — two different mechanisms, chosen per assertion:
- *
- *   1. `kubectl exec` + `executeTool()` (see `runAdminTool` below): spawns a brand-new
- *      Node process per call, disconnected from the long-running orchestrator server.
- *      Fine for assertions backed by SQLite (`recent[]`, from `bootstrap_history` — see
- *      `getRecentBootstrapHistory` in src/k8s/bootstrap-runner.ts) or by the response
- *      *shape*, since those don't depend on which process answers. Matches the sibling
- *      pattern in minikube-live-channel-declarative-install-remove.test.ts,
- *      minikube-live-channel-sidecar.test.ts, specialist-catalog.test.ts.
- *
- *   2. Real HTTP (`POST /chat` + `/events` SSE, see `postChatAndCollectReply`): required
- *      for anything that reads or writes `active[]`. `bootstrap_status`'s active[] is
- *      joined from THREE plain module-level in-memory maps —
- *      `activeBootstraps` (src/admin-shell.ts:1186), `bootstrapMetaMap`
- *      (src/k8s/bootstrap-runner.ts:1330), and `currentStepByJob`
- *      (src/k8s/ipc-redis.ts:159) — none persisted to Redis/SQLite/K8s. Those maps only
- *      exist inside the ONE long-running orchestrator process; a `kubectl exec`'d script
- *      gets its own fresh, empty copies and can neither populate nor observe the real
- *      ones. The only door into that process's memory is the HTTP server it runs, so
- *      `bootstrap_channel_from_skill` (writes the maps) and every `bootstrap_status` call
- *      that inspects `active[]` (reads them) go through `/chat`, copying the proven
- *      pattern from minikube-live-channel-upgrade.test.ts's `postChatAndCollectReply`.
- *      Caveat: this makes those specific assertions depend on the live e2e LLM correctly
- *      relaying the tool's raw JSON result in its final chat reply. Sibling `/chat` tests
- *      depend on the LLM following instructions too, but asking it to echo a tool's raw
- *      JSON for parsing is specific to this file — no other e2e test does it, so treat it
- *      as a novel dependency rather than a proven one. It is accepted here only because
- *      `active[]` lives solely in the live process's memory and there is no `/tools` HTTP
- *      endpoint (see below), so no side-channel exists. `extractJson` fails loud with the
- *      raw reply embedded rather than mis-parsing quietly.
- *
- * Sequencing: `bootstrap_channel_from_skill` (chat) starts the instance in the live
- * orchestrator, which is also what makes AC2 possible — the orchestrator's own
- * fire-and-forget `waitForBootstrapJobCompletion` watcher (started inside the same
- * `/chat`-driven call) is what eventually writes the terminal `bootstrap_history` row
- * once the Job times out; that write happens whether or not the orchestrator is later
- * restarted, and only requires the *start* call to have hit the live process, not the
- * AC2 read.
- *
- * Tool calls go through `POST /tools` (e2e/lib/admin-tool-http.ts), which runs
- * executeTool INSIDE the live orchestrator process -- so activeBootstraps and
- * the fire-and-forget Job watcher live where every later call can see them.
+ * Transport: every tool call goes through `POST /tools` on the admin HTTP
+ * server (e2e/lib/admin-tool-http.ts), which runs `executeTool()` INSIDE the
+ * one long-running orchestrator process. That matters here more than in most
+ * files: `bootstrap_status`'s active[] is joined from three plain module-level
+ * in-memory maps (`activeBootstraps`, `bootstrapMetaMap`, `currentStepByJob`),
+ * none persisted anywhere, so only a call answered by that process can write
+ * or observe them. (The previous transport -- kubectl-exec'ing a fresh node
+ * process that imported admin-shell.js -- got its own empty copies of those
+ * maps AND its own copy of the in-memory sql.js database, which the
+ * orchestrator's next save overwrote. See LIVE_TEST_PROGRESS.md cause 29.)
+ * `/chat` + SSE (`postChatAndCollectReply`) remains only for the register
+ * step in beforeAll.
  *
  * Prerequisites:
  *   - minikube-live global setup (e2e/minikube-live-setup.ts) — the orchestrator must be
- *     deployed, reachable via `kubectl exec deployment/kubeclaw-orchestrator`, and
+ *     deployed, reachable through the admin HTTP server, and
  *     port-forwarded to KUBECLAW_LIVE_ADMIN_LOCAL_PORT.
  *   - A bootstrap skill "bootstrap-telegram" must be registered in the
  *     kubeclaw-bootstrap-skills ConfigMap (injected by the e2e setup helm values).
@@ -106,9 +76,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Call an admin-shell tool by `kubectl exec`-ing into the running orchestrator
- * pod and invoking `executeTool()` directly from the built module. No HTTP, no
- * LLM. Only safe for SQLite-backed or shape-only assertions — see file header.
+ * Call an admin-shell tool in the orchestrator process via `POST /tools`. No
+ * LLM. Safe for every assertion in this file — see file header.
  */
 function runAdminTool(
   toolName: string,
@@ -121,7 +90,7 @@ function runAdminTool(
   return runAdminToolHttp(toolName, input, { timeout: opts.timeout });
 }
 
-/** Run a tool call via kubectl exec, return the raw string result. Throws if the exec itself failed. */
+/** Run a tool call via POST /tools, return the raw string result. Throws if the route itself failed. */
 function callTool(toolName: string, input: Record<string, unknown>): string {
   const r = runAdminTool(toolName, input);
   if (!r.ok) {
@@ -130,7 +99,7 @@ function callTool(toolName: string, input: Record<string, unknown>): string {
   return r.stdout.trim();
 }
 
-/** Run a tool call via kubectl exec and JSON-parse the result. */
+/** Run a tool call via POST /tools and JSON-parse the result. */
 function callToolJson<T = unknown>(
   toolName: string,
   input: Record<string, unknown>,
@@ -326,7 +295,7 @@ describe(
       'AC1: bootstrap_status returns { active, recent } shape',
       () => {
         // Shape-only — doesn't depend on the live process's in-memory state, so
-        // the deterministic kubectl-exec transport is fine here.
+        // any transport is fine here.
         const result = callToolJson<{ active: unknown[]; recent: unknown[] }>(
           'bootstrap_status',
           {},
@@ -415,7 +384,7 @@ describe(
       'AC3: limit caps the recent[] array',
       () => {
         // recent[] is SQLite-backed (getRecentBootstrapHistory) — shared across
-        // processes, so the deterministic kubectl-exec transport is fine here.
+        // processes, so any transport is fine here.
         // limit=0 is invalid — should be treated as no limit or return an error, not crash.
         // Use limit=1 which is always valid.
         const statusResult = callToolJson<{ active: unknown[]; recent: unknown[] }>(
@@ -460,9 +429,9 @@ describe(
           '-n', NAMESPACE,
         ]);
 
-        // Wait for the orchestrator to be ready again. `kubectl exec` (used by
-        // runAdminTool/callTool below) talks straight to the API server — no
-        // port-forward involved — so once the rollout reports ready it's usable.
+        // Wait for the orchestrator to be ready again. The admin port-forward
+        // dies with the old pod; runAdminToolHttp retries until the setup's
+        // supervisor re-establishes it against the new one.
         await waitForKubectl(
           [
             'rollout', 'status', 'deployment/kubeclaw-orchestrator',
@@ -474,7 +443,7 @@ describe(
         );
 
         // recent[] is SQLite-backed and therefore shared across processes — safe to
-        // read via the deterministic kubectl-exec transport even post-restart.
+        // read via /tools (the port-forward reconnects) even post-restart.
         const statusResult = callToolJson<{
           active: unknown[];
           recent: Array<Record<string, unknown>>;
@@ -497,7 +466,7 @@ describe(
         // At e2e level we verify that the recent[] entry from the previous test
         // still exists (i.e. GC did not remove it in the time window we care about).
         // The cluster is deployed with BOOTSTRAP_HISTORY_RETENTION_HOURS=24 by default
-        // so the row should still be present. recent[] is SQLite-backed, so kubectl-exec
+        // so the row should still be present. recent[] is SQLite-backed, so /tools
         // is fine here too.
         const statusResult = callToolJson<{
           active: unknown[];
