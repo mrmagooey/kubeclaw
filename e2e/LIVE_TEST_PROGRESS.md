@@ -2556,3 +2556,14 @@ Run 4 TOCTOU: A's retry Job and B's Job were created 3 s apart; B's port
 question arrived 2 min later, past the 90 s wait. The "instance freed" test
 now deletes A's retry Job once its assertion holds (the orchestrator frees
 the instance on NotFound since P1), and B's wait is 150 s.
+
+**Cause 50 (LLM inside the bootstrap agent):** run 4's
+`bootstrap-channel-http-echo` Job was created 08:36:58 and the orchestrator
+logged `Job completed successfully` 96 s later with no admin question and no
+commit -- the agent's own model ended its loop without following Step 1.
+AC2/AC3/AC5 cascaded. New `awaitBootstrapQuestion()` polls for the question
+and, if the Job finishes first, deletes it and restarts the bootstrap once via
+`/tools` (the orchestrator frees the instance on NotFound since P1). Applied
+to http-echo and src-push AC2. Sidecar tool Jobs showing `Failed:
+DeadlineExceeded` after their result is delivered is by design (self-cleaning
+via TTL), not a defect -- every tool test in run 4 passed.

@@ -85,3 +85,71 @@ function repliedCount(namespace: string, instanceName: string): number {
   if (r.status !== 0) return 0;
   return (r.stdout.match(/\[bootstrap\] admin replied:/g) ?? []).length;
 }
+
+/**
+ * Wait for a bootstrap Job's agent to ask its first question (a log line
+ * matching `pattern`). If the Job instead FINISHES without asking -- the
+ * bootstrap agent's own LLM ended its loop early (full-suite run 4,
+ * 2026-09-02: `bootstrap-channel-http-echo`'s Job completed in 96 s with no
+ * question and no commit) -- delete it and start the bootstrap again through
+ * POST /tools, once. Returns true once the question is visible.
+ */
+export async function awaitBootstrapQuestion(opts: {
+  namespace: string;
+  instanceName: string;
+  pattern: RegExp;
+  timeoutMs?: number;
+  restart?: { skill_name: string; channel_type: string };
+}): Promise<boolean> {
+  const timeoutMs = opts.timeoutMs ?? 150_000;
+  const jobName = `kubeclaw-bootstrap-${opts.instanceName}`;
+  let restarted = false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const logs = spawnSync(
+      'kubectl',
+      ['logs', '-n', opts.namespace, `job/${jobName}`, '--tail=300'],
+      { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
+    );
+    if (logs.status === 0 && opts.pattern.test(logs.stdout)) return true;
+    const st = spawnSync(
+      'kubectl',
+      ['get', 'job', jobName, '-n', opts.namespace, '--ignore-not-found',
+       '-o', 'jsonpath={.status.succeeded}{"|"}{.status.failed}'],
+      { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
+    );
+    const [succ, fail] = (st.stdout ?? '').trim().split('|');
+    const finished = Number(succ) > 0 || Number(fail) > 0;
+    if (finished && opts.restart && !restarted) {
+      restarted = true;
+      console.warn(
+        `bootstrap ${opts.instanceName}: Job finished without asking (succeeded=${succ || 0}, failed=${fail || 0}); restarting once via /tools`,
+      );
+      spawnSync(
+        'kubectl',
+        ['delete', 'job', jobName, '-n', opts.namespace, '--ignore-not-found', '--wait=false'],
+        { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 },
+      );
+      const goneBy = Date.now() + 30_000;
+      while (Date.now() < goneBy) {
+        const g = spawnSync('kubectl', ['get', 'job', jobName, '-n', opts.namespace, '--ignore-not-found', '-o', 'name'], { encoding: 'utf8', stdio: 'pipe', timeout: 30_000 });
+        if (!(g.stdout ?? '').trim()) break;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      // The orchestrator frees the instance when its watcher sees the Job gone
+      // (a 5 s poll); the tool answers ALREADY_IN_PROGRESS until then.
+      const startBy = Date.now() + 30_000;
+      for (;;) {
+        const r = runAdminToolHttp('bootstrap_channel_from_skill', {
+          ...opts.restart,
+          instance_name: opts.instanceName,
+        });
+        if (r.ok && !/already in progress/i.test(r.stdout)) break;
+        if (Date.now() >= startBy) throw new Error(`restart of bootstrap ${opts.instanceName} failed: ${r.stdout.slice(0, 200)} ${r.stderr}`);
+        await new Promise((r2) => setTimeout(r2, 3000));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  return false;
+}

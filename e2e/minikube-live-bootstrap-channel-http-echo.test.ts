@@ -36,7 +36,11 @@ import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
-import { postChat429Retry, answerBootstrapQuestion } from './lib/admin-chat.js';
+import {
+  postChat429Retry,
+  answerBootstrapQuestion,
+  awaitBootstrapQuestion,
+} from './lib/admin-chat.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -384,22 +388,17 @@ describe('Minikube-live: bootstrap HTTP-echo channel end-to-end', () => {
 
     // Wait for the bootstrap pod to reach a state where it has asked its
     // first question. The skill instructs it to ask about the port.
-    let asked = false;
-    for (let i = 0; i < 30; i++) {
-      const logs = kubectl([
-        'logs',
-        '-n',
-        NAMESPACE,
-        `job/kubeclaw-bootstrap-${INSTANCE_NAME}`,
-        '--tail=200',
-      ]);
-      if (logs.ok && /port/i.test(logs.stdout)) {
-        asked = true;
-        break;
-      }
-      await sleep(3000);
-    }
-    expect(asked, 'bootstrap pod did not ask the port question within 90s')
+    // The bootstrap agent's own LLM occasionally ends its loop without asking
+    // (cause 50); the helper restarts the bootstrap once via /tools if the
+    // Job finishes before the question appears.
+    const asked = await awaitBootstrapQuestion({
+      namespace: NAMESPACE,
+      instanceName: INSTANCE_NAME,
+      pattern: /port/i,
+      timeoutMs: 150_000,
+      restart: { skill_name: 'bootstrap-http-echo', channel_type: 'http-echo' },
+    });
+    expect(asked, 'bootstrap pod did not ask the port question within 150s (after one restart if the Job finished without asking)')
       .toBe(true);
 
     // Answer the port question via admin chat. The admin LLM forwards to the
