@@ -128,7 +128,11 @@ export function registerBootstrapSkill(
 // ─── Remove ───────────────────────────────────────────────────────────────────
 
 export type RemoveResult =
-  | { ok: true; status: 'removed' | 'already absent'; reconciled?: Promise<void> }
+  | {
+      ok: true;
+      status: 'removed' | 'already absent';
+      reconciled?: Promise<void>;
+    }
   | {
       ok: false;
       code: 'PROTECTED_BASELINE';

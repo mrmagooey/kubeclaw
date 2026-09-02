@@ -2158,9 +2158,7 @@ async function handleRegisterBootstrapSkill(input: ToolInput): Promise<string> {
   });
 }
 
-async function handleRemoveBootstrapSkill(
-  input: ToolInput,
-): Promise<string> {
+async function handleRemoveBootstrapSkill(input: ToolInput): Promise<string> {
   const name = input.name as string;
   if (!name) return 'Error: name is required.';
   const result = removeBootstrapSkill(

@@ -686,7 +686,11 @@ describe('registerChannelManifest — reconcile is awaitable', () => {
         ),
     );
     const r = registerChannelManifest(
-      { channel_type: 'slack', package_json: VALID_PKG, package_lock_json: VALID_LOCK },
+      {
+        channel_type: 'slack',
+        package_json: VALID_PKG,
+        package_lock_json: VALID_LOCK,
+      },
       [],
       reconcile,
     );
