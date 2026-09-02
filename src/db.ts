@@ -623,7 +623,14 @@ export function runSessionKeyBackfill(): void {
 export function saveDatabase(): void {
   const data = db.export();
   const buffer = Buffer.from(data);
-  fs.writeFileSync(dbPath, buffer);
+  // Write-then-rename so a reader (or a crash) never sees a half-written
+  // image. Captured live: a second process reading during an in-place
+  // overwrite got "database disk image is malformed".
+  // Per-process temp name: parallel test workers share one dbPath, and two
+  // processes racing on the same temp file turn the rename into ENOENT.
+  const tmp = `${dbPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, buffer);
+  fs.renameSync(tmp, dbPath);
 }
 
 /**

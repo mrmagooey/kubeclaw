@@ -231,6 +231,7 @@ const {
   activeBootstraps,
   buildPendingBootstrapNote,
   broadcastBootstrapSse,
+  toolsRoute,
 } = await import('./admin-shell.js');
 const { getRedisClient } = await import('./k8s/redis-client.js');
 const { pendingBootstrapQuestionByJob } = await import('./k8s/ipc-redis.js');
@@ -1767,5 +1768,43 @@ describe('bootstrap_channel_from_skill — alreadyInProgress and instance_name v
     });
     expect(result).toContain('Error');
     expect(result).toContain('my-telegram-channel');
+  });
+});
+
+// ─── POST /tools: in-process direct tool invocation ──────────────────────────
+
+describe('toolsRoute (POST /tools)', () => {
+  it('rejects a non-JSON body with 400', async () => {
+    const r = await toolsRoute('admin', 'not json');
+    expect(r.status).toBe(400);
+    expect(r.text).toMatch(/JSON/);
+  });
+
+  it('rejects a body without a tool name with 400', async () => {
+    const r = await toolsRoute('admin', JSON.stringify({ input: {} }));
+    expect(r.status).toBe(400);
+    expect(r.text).toMatch(/"name"/);
+  });
+
+  it('rejects a non-object input with 400', async () => {
+    const r = await toolsRoute('admin', JSON.stringify({ name: 'list_groups', input: 'x' }));
+    expect(r.status).toBe(400);
+    expect(r.text).toMatch(/"input"/);
+    const arr = await toolsRoute('admin', JSON.stringify({ name: 'list_groups', input: [] }));
+    expect(arr.status).toBe(400);
+  });
+
+  it('dispatches to executeTool and returns its string with 200', async () => {
+    // An unknown tool is the cheapest path through the real switch: no K8s,
+    // no DB, and executeTool reports it as a STRING, not a throw -- which is
+    // exactly the contract callers of /tools rely on.
+    const r = await toolsRoute('admin', JSON.stringify({ name: 'no_such_tool' }));
+    expect(r.status).toBe(200);
+    expect(r.text).toBe('Unknown tool: no_such_tool');
+  });
+
+  it('defaults input to {} when omitted', async () => {
+    const r = await toolsRoute('admin', JSON.stringify({ name: 'list_groups' }));
+    expect(r.status).toBe(200);
   });
 });

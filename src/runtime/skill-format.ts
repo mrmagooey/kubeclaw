@@ -157,9 +157,21 @@ export function parseBootstrapSkillFrontmatter(
           inExpectedQuestions = true;
           // value may be empty (array follows on next lines) or inline (rare)
           if (subVal) {
-            // Inline value (not typical YAML array) — treat as single item
-            expectedQuestions.push(subVal.replace(/^["']|["']$/g, ''));
             inExpectedQuestions = false;
+            const inline = subVal.trim();
+            if (/^\[\s*\]$/.test(inline)) {
+              // `expectedQuestions: []` -- explicitly empty. Used to be pushed
+              // as the literal question "[]", which made the required-non-empty
+              // check below unreachable for exactly the input it exists for.
+            } else if (/^\[.*\]$/.test(inline)) {
+              for (const q of inline.slice(1, -1).split(',')) {
+                const v = q.trim().replace(/^["']|["']$/g, '');
+                if (v) expectedQuestions.push(v);
+              }
+            } else {
+              // Inline scalar (not typical YAML) — treat as single item
+              expectedQuestions.push(inline.replace(/^["']|["']$/g, ''));
+            }
           }
         } else {
           inExpectedQuestions = false;

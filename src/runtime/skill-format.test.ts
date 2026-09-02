@@ -349,3 +349,32 @@ describe('parseBootstrapSkillFrontmatter', () => {
     expect(result.name).toBe('bootstrap-discord');
   });
 });
+
+describe('parseBootstrapSkillFrontmatter — inline expectedQuestions', () => {
+  const known = [{ channelType: 'http-echo', manifestVersion: '1' }];
+  const md = (inline: string) =>
+    [
+      '---',
+      'name: x',
+      'description: y',
+      'created: 2026-06-06',
+      'source: manual',
+      'bootstrap:',
+      '  channelType: http-echo',
+      '  manifestVersion: "1"',
+      `  expectedQuestions: ${inline}`,
+      '---',
+      '# body',
+    ].join('\n');
+
+  it('rejects an explicitly empty inline array', () => {
+    expect(() => parseBootstrapSkillFrontmatter(md('[]'), known)).toThrow(
+      /expectedQuestions/,
+    );
+  });
+
+  it('parses an inline array with items', () => {
+    const r = parseBootstrapSkillFrontmatter(md('["Port?", "Token?"]'), known);
+    expect(r.bootstrap.expectedQuestions).toEqual(['Port?', 'Token?']);
+  });
+});

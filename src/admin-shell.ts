@@ -2645,6 +2645,39 @@ export function broadcastBootstrapSse(
   for (const c of dead) clients.splice(clients.indexOf(c), 1);
 }
 
+/**
+ * Body of `POST /tools`: validate `{name, input}` and run the tool as `user`.
+ * Exported so the validation and dispatch can be unit-tested without a
+ * listening server.
+ */
+export async function toolsRoute(
+  user: string,
+  body: string,
+): Promise<{ status: number; text: string }> {
+  let name: unknown;
+  let input: unknown;
+  try {
+    ({ name, input } = JSON.parse(body) as { name?: unknown; input?: unknown });
+  } catch {
+    return { status: 400, text: 'Bad request: body must be JSON' };
+  }
+  if (typeof name !== 'string' || !name.trim()) {
+    return { status: 400, text: 'Bad request: "name" is required' };
+  }
+  if (
+    input !== undefined &&
+    (typeof input !== 'object' || input === null || Array.isArray(input))
+  ) {
+    return { status: 400, text: 'Bad request: "input" must be an object' };
+  }
+  try {
+    const text = await executeTool(name, (input ?? {}) as ToolInput, user, null);
+    return { status: 200, text };
+  } catch (err) {
+    return { status: 500, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 export function startHttpAdminServer(client?: OpenAI): void {
   if (!client) client = createLLMClient();
   const port = parseInt(process.env.ADMIN_HTTP_PORT!, 10);
@@ -2739,6 +2772,26 @@ export function startHttpAdminServer(client?: OpenAI): void {
       req.on('close', () => {
         clearInterval(ping);
         sseClients.splice(sseClients.indexOf(c), 1);
+      });
+      return;
+    }
+
+    // Direct tool invocation, no LLM in the loop: POST /tools {name, input}.
+    // Same auth as /chat; the authenticated username is the audit identity.
+    // Runs INSIDE this process -- the only way a caller can act on the live
+    // in-memory database (src/db.ts is sql.js; a second process exec'd into
+    // the pod holds its own copy and the two clobber each other's saves).
+    if (req.method === 'POST' && url.pathname === '/tools') {
+      let body = '';
+      req.on('data', (chunk: Buffer) => {
+        body += chunk.toString();
+        if (body.length > 65_536) req.destroy();
+      });
+      req.on('end', () => {
+        void toolsRoute(user, body).then(({ status, text }) => {
+          res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(text);
+        });
       });
       return;
     }

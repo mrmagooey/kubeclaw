@@ -3488,3 +3488,19 @@ describe('pruneOldBootstrapHistory', () => {
     expect(remaining[0].bootstrap_job_id).toBe('job-new');
   });
 });
+
+// ─── saveDatabase writes atomically ──────────────────────────────────────────
+
+import * as nodeFs from 'node:fs';
+import { saveDatabase as _saveDatabase } from './db.js';
+
+describe('saveDatabase', () => {
+  it('leaves a complete image and no temp file behind', async () => {
+    await _initTestDatabase();
+    _saveDatabase();
+    // _initTestDatabase points dbPath at /tmp/kubeclaw-test.db
+    expect(nodeFs.existsSync(`/tmp/kubeclaw-test.db.${process.pid}.tmp`)).toBe(false);
+    const head = nodeFs.readFileSync('/tmp/kubeclaw-test.db').subarray(0, 16).toString('latin1');
+    expect(head).toBe('SQLite format 3\u0000');
+  });
+});
