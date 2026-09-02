@@ -947,7 +947,10 @@ export async function runUpgrade(
 }
 
 /** Poll interval / bound for waiting on K8s deletes inside runUpgrade. */
-const UPGRADE_DELETE_WAIT_MS = 60_000;
+// A rejected upgrade's PVC sits behind the pvc-protection finalizer until its
+// Job pod is fully gone -- observed 34-37 s on an idle minikube, so 60 s left
+// too little margin for a loaded cluster.
+const UPGRADE_DELETE_WAIT_MS = 120_000;
 const UPGRADE_DELETE_POLL_MS = 2_000;
 
 function isNotFound(err: unknown): boolean {

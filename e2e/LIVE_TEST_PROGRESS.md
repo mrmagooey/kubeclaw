@@ -2154,3 +2154,21 @@ is advisory (the commit check reads the registry), so the env assertion now
 checks shape, not the LLM's transcription.
 
 Reliability: re-running (rule: 3x after a fix). Unit suite 3863/3863.
+
+**Run 7 reviewer (independent, from the capture):** all six GENUINE, each
+transition cross-confirmed in orchestrator.log and state.log (divergence:
+expected `ffff…` vs actual `0032fa74…` at 19:20:02.469, v3 deletionTimestamp
+the same second; restore confirmed by the retry's matching hashes). Two
+fragilities flagged and closed: the Terminating-PVC wait had ~25 s margin
+against a 60 s bound (now 120 s), and `driveUpgrade` answered a post-rejection
+"what next?" question with a port (now only answers questions mentioning
+"port"). Coverage note, unchanged: under real LLM latency the second racer is
+rejected by the admin HTTP single-flight guard, not by runUpgrade's own
+ALREADY_IN_PROGRESS branch -- which the file header already says.
+
+## Run 8: `channel-upgrade` **6 / 6 PASS** again (EXIT 0)
+
+Same transitions in the same order. `waiting for Terminating PVC to clear`
+logged 18 times at 2 s = ~36 s, exactly the margin the reviewer flagged; the
+bound is now 120 s. Run 9 is the third repeat and the first with that bound
+and the port-only `driveUpgrade` answer.

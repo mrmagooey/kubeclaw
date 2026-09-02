@@ -349,7 +349,11 @@ async function driveUpgrade(
       const logs = kubectl([
         'logs', '-n', NAMESPACE, `job/${UPGRADE_JOB_NAME}`, '--tail=200',
       ]);
-      if (logs.ok && /\[bootstrap\] ask_admin:/.test(logs.stdout)) {
+      // Only the port question gets the canned answer. After a rejected
+      // commit the agent may ask what to do next; answering THAT with a port
+      // number is noise (captured run 7), and the Job is already being
+      // deleted by the divergence handler at that point.
+      if (logs.ok && /\[bootstrap\] ask_admin:[^\n]*\bport\b/i.test(logs.stdout)) {
         answered = true;
         await postChatAndCollectReply(
           authHeader,
