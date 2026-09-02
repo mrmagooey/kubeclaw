@@ -929,7 +929,7 @@ async function postChatAndCollectReply(
 /**
  * Bootstrap the http channel via the admin shell. This mirrors the flow used
  * in minikube-live-channel-oauth-bootstrap.test.ts:
- *   1. POST /chat to trigger bootstrap_channel_from_skill('bootstrap-http')
+ *   1. POST /tools to run bootstrap_channel_from_skill('bootstrap-http') in-process
  *   2. Wait for the bootstrap Job to appear + the skill's single combined question
  *   3. Answer with users + port
  *   4. Wait for the bootstrap Job to Complete
@@ -971,18 +971,33 @@ async function bootstrapHttpChannel(): Promise<void> {
     );
   }
 
-  const prompt =
-    `Please bootstrap a new channel using the bootstrap-http skill. ` +
-    `The channel type is http and the instance name is ${HTTP_BOOTSTRAP_INSTANCE}.`;
-
-  // Trigger bootstrap + wait for Job to appear (race: reply vs Job appearing).
+  // Trigger the bootstrap through POST /tools, which runs the tool in the
+  // orchestrator process with no LLM in the loop. The previous form asked the
+  // admin LLM to call it and raced the Job against a 90 s budget; on
+  // 2026-09-02 a batch launch died right here ("bootstrap Job ... did not
+  // appear within 90000ms") before a single test ran. The dialogue that
+  // follows (answering the settings question) still goes through /chat --
+  // that IS the admin conversation path under test.
   const RACE_TIMEOUT_MS = 90_000;
-  const chatReplyPromise = postChatAndCollectReply(
-    adminUrl,
-    authHeader,
-    prompt,
-    RACE_TIMEOUT_MS,
-  );
+  const toolRes = await fetch(`${adminUrl}/tools`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+    body: JSON.stringify({
+      name: 'bootstrap_channel_from_skill',
+      input: {
+        skill_name: 'bootstrap-http',
+        channel_type: 'http',
+        instance_name: HTTP_BOOTSTRAP_INSTANCE,
+      },
+    }),
+    signal: AbortSignal.timeout(RACE_TIMEOUT_MS),
+  });
+  const toolText = await toolRes.text();
+  if (toolRes.status !== 200 || /^Error:/.test(toolText)) {
+    throw new Error(
+      `bootstrap_channel_from_skill via /tools failed (${toolRes.status}): ${toolText.slice(0, 300)}`,
+    );
+  }
 
   // Poll for the bootstrap Job to appear.
   const jobAppearedPromise = (async () => {
@@ -1009,12 +1024,7 @@ async function bootstrapHttpChannel(): Promise<void> {
     );
   })();
 
-  // Wait for the Job (chat reply may or may not arrive first).
-  await Promise.race([
-    chatReplyPromise.then(() => undefined),
-    jobAppearedPromise.then(() => undefined),
-  ]);
-  // Ensure the job actually appeared.
+  // The tool returned, so the Job is being created; wait for it to exist.
   await jobAppearedPromise;
 
   // Wait for the bootstrap skill to ask its combined question (polls Job logs).

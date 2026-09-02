@@ -2457,3 +2457,15 @@ relaunch went straight through. Left as an observation: the harness's own
 setup has an LLM in its critical path.
 
 Next: full suite, second run.
+
+**Verification-batch reviewer:** all eight genuine, each tied to an
+orchestrator-log event (hash-mismatch: divergence line, distinct retry
+bootstrapJobId, TOCTOU advisory-vs-actual; telegram: two `bootstrap admin
+question recorded` lines, no commit for the instance; web-search: exactly one
+`web_search` sidecar spawn, attempt 1). Two notes: `waitForToolPod` in
+web-search can be satisfied by another file's concurrent web_search pod in a
+full-suite run (label + timestamp window only), and in hash-mismatch an
+orphaned retry Job later received a legitimate commit through the shared admin
+conversation -- latent, scoped-out of the assertions. Acted on its setup
+finding (**cause 43**): globalSetup now triggers the http bootstrap via
+`POST /tools` instead of asking the admin LLM and racing a 90 s Job wait.
