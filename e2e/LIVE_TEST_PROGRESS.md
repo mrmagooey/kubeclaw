@@ -2262,3 +2262,15 @@ remained, with the batch reviewer's attribution (all confirmed in code):
 | 35 | `bootstrap-audit`/`bootstrap-status` afterAll `Hook timed out in 30000ms` | HARNESS: two sequential `kubectl delete` calls, each allowed 30 s, inside a 30 s hook | `--wait=false`, 120 s hook |
 
 Batch run 3 follows with all of the above.
+
+## Batch run 3: **37 passed / 2 failed** (from 26/13 two runs ago). Unit 3874/3874.
+
+Causes 30-32 and 34-35 confirmed cleared. Remaining: `bootstrap-status` AC2
+(+ AC5 which reads AC2's row). With the 60 s deadline now honoured, AC2 still
+waited 303 s for the Job's `Failed` condition. Reading the product path: the
+orchestrator's `waitForBootstrapJobCompletion` reacts to DeadlineExceeded by
+calling `cleanupBootstrapResources`, which writes the history row AND deletes
+the Job -- so the test's 5 s poll on the Job condition was racing a window of a
+few seconds and losing (**cause 36**, harness). AC2 now polls the thing it is
+actually about -- `bootstrap_status` recent[] through `/tools` -- until the
+terminal row appears, then restarts the orchestrator. Batch run 4 running.
