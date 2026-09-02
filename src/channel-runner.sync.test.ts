@@ -421,4 +421,26 @@ describe('syncCapabilitiesToLocalDb — hook sync', () => {
     // The endpointless kind has no case in the switch, so it is not persisted.
     expect(names).not.toContain('group-echo');
   });
+  it('drops a stale row when a capability is re-installed without an endpoint', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'scope-flip',
+        kind: 'mcp',
+        endpoint: 'http://scope-flip:8080',
+        kindMetadata: { path: '/mcp' },
+      },
+    ]);
+    expect(getAllCapabilities().map((c) => c.name)).toContain('scope-flip');
+
+    // Same name returns as an endpointless (group-scoped) entry. It is still in
+    // `incoming`, so the delete-stale pass spares it -- the guard must remove it.
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'scope-flip',
+        kind: 'mcp-group',
+        kindMetadata: {},
+      } as unknown as Parameters<typeof syncCapabilitiesToLocalDb>[0][number],
+    ]);
+    expect(getAllCapabilities().map((c) => c.name)).not.toContain('scope-flip');
+  });
 });

@@ -292,7 +292,15 @@ export function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
     // parse throws out of the whole loop, so ONE such entry discarded every
     // other capability in the batch and left the channel with no RAG, no
     // transcription and no hooks.
-    if (typeof entry.endpoint !== 'string') continue;
+    if (typeof entry.endpoint !== 'string') {
+      // Same hazard the 'hook' branch below documents: this name IS in
+      // `incoming`, so the delete-stale pass above spared any previous row.
+      // A capability re-installed under the same name but a different scope
+      // (cluster mcp -> group mcp) would otherwise leave its old, now-wrong
+      // row alive in the mirror forever. No-op when no such row exists.
+      deleteCapability(entry.name);
+      continue;
+    }
     const portMatch = entry.endpoint.match(/:(\d+)(?:\/|$)/);
     const port = portMatch ? parseInt(portMatch[1], 10) : undefined;
     const endpointScheme = new URL(entry.endpoint).protocol.replace(':', '');

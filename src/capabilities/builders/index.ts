@@ -18,19 +18,31 @@ const TRANSCRIPTION_DEFAULT_PORT = 9000;
 const TRANSCRIPTION_DEFAULT_HEALTH_PATH = '/health';
 
 function buildRagYaml(spec: RagCapabilitySpec): string {
+  const storage = spec.storage ?? RAG_DEFAULT_STORAGE;
   return renderDeploymentAndService({
     name: deploymentName(spec.name),
     namespace: KUBECLAW_NAMESPACE,
     component: 'capability-rag',
     image: spec.image,
     port: spec.port ?? RAG_DEFAULT_PORT,
-    env: spec.env,
+    env: {
+      // Qdrant's default snapshots_path is ./snapshots, i.e. /qdrant/snapshots
+      // — OUTSIDE the mounted PVC. The published image is built with USER_ID=0,
+      // so that directory is not pre-created and /qdrant is root-owned, while
+      // renderContainerSecurity defaults the container to runAsUser 1000.
+      // Qdrant therefore panics on startup with PermissionDenied creating
+      // ./snapshots/tmp and the pod never becomes Ready. Point it at the PVC
+      // mount, which is already writable. Verified against qdrant:latest:
+      // non-root without this env panics; with it, HTTP listens on 6333.
+      QDRANT__STORAGE__SNAPSHOTS_PATH: `${storage.mountPath}/snapshots`,
+      ...spec.env,
+    },
     envFromSecrets: spec.envFromSecrets,
     command: spec.command,
     args: spec.args,
     resources: spec.resources,
     healthPath: spec.healthPath ?? RAG_DEFAULT_HEALTH_PATH,
-    storage: spec.storage ?? RAG_DEFAULT_STORAGE,
+    storage,
     probe: spec.probe,
     scheduling: spec.scheduling,
     podSecurity: spec.podSecurity,

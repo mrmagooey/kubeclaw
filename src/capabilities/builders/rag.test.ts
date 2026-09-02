@@ -52,4 +52,28 @@ describe('generic rag builder', () => {
     expect(yaml).toContain('tcpSocket:');
     expect(yaml).toContain('fsGroup: 1000');
   });
+  // Regression: qdrant:latest is published with USER_ID=0, so /qdrant is
+  // root-owned and ./snapshots is not pre-created. The builder defaults the
+  // container to runAsUser 1000, so Qdrant panicked with PermissionDenied on
+  // ./snapshots/tmp and the pod never became Ready. Verified directly against
+  // the image: non-root without this env panics, with it HTTP listens on 6333.
+  it('points Qdrant snapshots inside the PVC mount so a non-root pod can start', () => {
+    const yaml = buildYaml(base);
+    expect(yaml).toContain('QDRANT__STORAGE__SNAPSHOTS_PATH');
+    expect(yaml).toContain('/qdrant/storage/snapshots');
+  });
+
+  it('tracks a custom storage mountPath and lets spec.env override the default', () => {
+    const yaml = buildYaml({
+      ...base,
+      storage: { sizeGi: 5, mountPath: '/data' },
+    });
+    expect(yaml).toContain('/data/snapshots');
+
+    const overridden = buildYaml({
+      ...base,
+      env: { QDRANT__STORAGE__SNAPSHOTS_PATH: '/custom/snaps' },
+    });
+    expect(overridden).toContain('/custom/snaps');
+  });
 });
