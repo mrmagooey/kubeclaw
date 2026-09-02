@@ -2521,3 +2521,13 @@ mid-run) and `channel-src-push` AC2 "bootstrap dialogue completes when admin
 answers the port question" timing out at 300 s, with AC3/AC5 cascading. That
 file passed in runs 1 and 2. Everything fixed in run 2 held: bootstrap-timeout,
 telegram AC1/AC1b, web-fetch all green.
+
+**Cause 47 (LLM relay):** `channel-src-push` AC2 -- the orchestrator recorded
+two admin questions for the instance 24 s apart and never a commit; the
+"Use port" answer relayed through the admin LLM did not reach the agent (no
+second bootstrap pending this time). New shared
+`answerBootstrapQuestion()`: posts the chat answer, watches the Job log for
+`[bootstrap] admin replied:` for 45 s, and otherwise delivers it directly via
+`/tools reply_to_bootstrap` to the named instance. Applied to the two
+port-answer sites (`bootstrap-channel-http-echo`, `channel-src-push`). Run 4
+launched.

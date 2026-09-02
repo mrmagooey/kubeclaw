@@ -36,7 +36,7 @@ import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
-import { postChat429Retry } from './lib/admin-chat.js';
+import { postChat429Retry, answerBootstrapQuestion } from './lib/admin-chat.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -406,7 +406,14 @@ describe('Minikube-live: bootstrap HTTP-echo channel end-to-end', () => {
     // bootstrap pod over Redis IPC. We do NOT require the admin LLM to emit a
     // visible text reply — some models route the answer silently. The
     // load-bearing assertion is the Job completing (checked below).
-    await postChatAndCollectReply(authHeader, `Use port ${CHANNEL_PORT}.`, 60_000);
+    await answerBootstrapQuestion({
+      adminUrl: ADMIN_URL,
+      authHeader,
+      namespace: NAMESPACE,
+      instanceName: INSTANCE_NAME,
+      chatText: `Use port ${CHANNEL_PORT}.`,
+      message: String(CHANNEL_PORT),
+    });
 
     // Wait for the Job to complete. The commit itself is near-instant (AC3
     // observes the Deployment within seconds), but the bootstrap agent then
