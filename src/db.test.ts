@@ -3499,8 +3499,13 @@ describe('saveDatabase', () => {
     await _initTestDatabase();
     _saveDatabase();
     // _initTestDatabase points dbPath at /tmp/kubeclaw-test.db
-    expect(nodeFs.existsSync(`/tmp/kubeclaw-test.db.${process.pid}.tmp`)).toBe(false);
-    const head = nodeFs.readFileSync('/tmp/kubeclaw-test.db').subarray(0, 16).toString('latin1');
+    expect(nodeFs.existsSync(`/tmp/kubeclaw-test.db.${process.pid}.tmp`)).toBe(
+      false,
+    );
+    const head = nodeFs
+      .readFileSync('/tmp/kubeclaw-test.db')
+      .subarray(0, 16)
+      .toString('latin1');
     expect(head).toBe('SQLite format 3\u0000');
   });
 });

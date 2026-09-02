@@ -2671,10 +2671,18 @@ export async function toolsRoute(
     return { status: 400, text: 'Bad request: "input" must be an object' };
   }
   try {
-    const text = await executeTool(name, (input ?? {}) as ToolInput, user, null);
+    const text = await executeTool(
+      name,
+      (input ?? {}) as ToolInput,
+      user,
+      null,
+    );
     return { status: 200, text };
   } catch (err) {
-    return { status: 500, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      status: 500,
+      text: `Error: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
 
@@ -2789,7 +2797,9 @@ export function startHttpAdminServer(client?: OpenAI): void {
       });
       req.on('end', () => {
         void toolsRoute(user, body).then(({ status, text }) => {
-          res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.writeHead(status, {
+            'Content-Type': 'text/plain; charset=utf-8',
+          });
           res.end(text);
         });
       });

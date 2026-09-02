@@ -1787,10 +1787,16 @@ describe('toolsRoute (POST /tools)', () => {
   });
 
   it('rejects a non-object input with 400', async () => {
-    const r = await toolsRoute('admin', JSON.stringify({ name: 'list_groups', input: 'x' }));
+    const r = await toolsRoute(
+      'admin',
+      JSON.stringify({ name: 'list_groups', input: 'x' }),
+    );
     expect(r.status).toBe(400);
     expect(r.text).toMatch(/"input"/);
-    const arr = await toolsRoute('admin', JSON.stringify({ name: 'list_groups', input: [] }));
+    const arr = await toolsRoute(
+      'admin',
+      JSON.stringify({ name: 'list_groups', input: [] }),
+    );
     expect(arr.status).toBe(400);
   });
 
@@ -1798,13 +1804,19 @@ describe('toolsRoute (POST /tools)', () => {
     // An unknown tool is the cheapest path through the real switch: no K8s,
     // no DB, and executeTool reports it as a STRING, not a throw -- which is
     // exactly the contract callers of /tools rely on.
-    const r = await toolsRoute('admin', JSON.stringify({ name: 'no_such_tool' }));
+    const r = await toolsRoute(
+      'admin',
+      JSON.stringify({ name: 'no_such_tool' }),
+    );
     expect(r.status).toBe(200);
     expect(r.text).toBe('Unknown tool: no_such_tool');
   });
 
   it('defaults input to {} when omitted', async () => {
-    const r = await toolsRoute('admin', JSON.stringify({ name: 'list_groups' }));
+    const r = await toolsRoute(
+      'admin',
+      JSON.stringify({ name: 'list_groups' }),
+    );
     expect(r.status).toBe(200);
   });
 });
