@@ -2274,3 +2274,14 @@ the Job -- so the test's 5 s poll on the Job condition was racing a window of a
 few seconds and losing (**cause 36**, harness). AC2 now polls the thing it is
 actually about -- `bootstrap_status` recent[] through `/tools` -- until the
 terminal row appears, then restarts the orchestrator. Batch run 4 running.
+
+**Run 3 reviewer:** all 37 passes genuine (cited assertions + log lines);
+cause-36 diagnosis confirmed by tracing `cleanupBootstrapResources` (Job
+delete is step (a), history row is step (d.5)); the row IS written on the
+`/tools` path (`registerBootstrapMeta` is unconditional, and the watcher shares
+the process). Expected time-to-terminal for a 60 s deadline: 65-75 s against
+the new 4-min wait. Two notes, not acted on: `channel-manifest-registry` AC5
+permanently converts the namespace's `telegram` manifest to admin-registered
+(no remove tool exists; harmless because every run is a fresh namespace), and
+`bootstrap-status` "limit caps recent[]" would pass vacuously on a near-empty
+table.
