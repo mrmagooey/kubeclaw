@@ -15,7 +15,9 @@ vi.mock('@kubernetes/client-node', () => ({
   // patchRuntimePvc must declare a patch strategy: the client's patch*
   // methods default to application/json-patch+json, which expects a JSON
   // Patch ARRAY and rejected the merge object with HTTP 400.
-  PatchStrategy: { StrategicMergePatch: 'application/strategic-merge-patch+json' },
+  PatchStrategy: {
+    StrategicMergePatch: 'application/strategic-merge-patch+json',
+  },
   setHeaderOptions: (k: string, v: string) => ({ headers: { [k]: v } }),
 }));
 

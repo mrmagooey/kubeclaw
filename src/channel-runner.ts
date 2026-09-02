@@ -249,7 +249,12 @@ export async function handleCapabilitiesUpdate(
 interface DiscoveryEntryLite {
   name: string;
   kind: string;
-  endpoint: string;
+  /**
+   * Absent on `kind: 'mcp-group'` — see the GroupMcpEntry doc comment in
+   * capabilities/types.ts: group-scoped capabilities resolve their endpoint
+   * per-call via the discovery RPC, so the publisher intentionally omits it.
+   */
+  endpoint?: string;
   kindMetadata: {
     path?: string;
     allowedTools?: string[];
@@ -282,6 +287,12 @@ export function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
 
   const written: { name: string; kind: string }[] = [];
   for (const entry of entries) {
+    // Endpointless kinds ('mcp-group') reach the `default: continue` arm below
+    // and are never persisted here anyway. Skip before parsing: an unguarded
+    // parse throws out of the whole loop, so ONE such entry discarded every
+    // other capability in the batch and left the channel with no RAG, no
+    // transcription and no hooks.
+    if (typeof entry.endpoint !== 'string') continue;
     const portMatch = entry.endpoint.match(/:(\d+)(?:\/|$)/);
     const port = portMatch ? parseInt(portMatch[1], 10) : undefined;
     const endpointScheme = new URL(entry.endpoint).protocol.replace(':', '');

@@ -396,4 +396,29 @@ describe('syncCapabilitiesToLocalDb — hook sync', () => {
       getAllCapabilities().filter((c) => c.name === 'flaky-hook'),
     ).toHaveLength(0);
   });
+  // Regression: an endpointless entry (kind 'mcp-group' — see GroupMcpEntry in
+  // capabilities/types.ts, where endpoint is intentionally absent) used to
+  // throw `Cannot read properties of undefined (reading 'match')` out of the
+  // whole loop. In production that meant EVERY capabilities_update was
+  // discarded and the channel silently ran with no RAG at all.
+  it('persists the remaining entries when one carries no endpoint', () => {
+    syncCapabilitiesToLocalDb([
+      {
+        name: 'group-echo',
+        kind: 'mcp-group',
+        kindMetadata: {},
+      } as unknown as Parameters<typeof syncCapabilitiesToLocalDb>[0][number],
+      {
+        name: 'my-hook',
+        kind: 'hook',
+        endpoint: 'http://hook:8080',
+        kindMetadata: { hookPoints: ['tool.pre'] },
+      },
+    ]);
+
+    const names = getAllCapabilities().map((c) => c.name);
+    expect(names).toContain('my-hook');
+    // The endpointless kind has no case in the switch, so it is not persisted.
+    expect(names).not.toContain('group-echo');
+  });
 });
