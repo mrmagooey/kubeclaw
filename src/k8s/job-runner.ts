@@ -1936,11 +1936,7 @@ export class JobRunner {
             name: 'group-dir-init',
             image: GROUP_DIR_INIT_IMAGE,
             imagePullPolicy: 'IfNotPresent',
-            command: [
-              'sh',
-              '-c',
-              'chown 65534:2000 /work && chmod 2775 /work',
-            ],
+            command: ['sh', '-c', 'chown 65534:2000 /work && chmod 2775 /work'],
             volumeMounts: [
               { name: 'work', mountPath: '/work', subPath: spec.groupFolder },
             ],
@@ -1949,7 +1945,10 @@ export class JobRunner {
               runAsNonRoot: false,
               allowPrivilegeEscalation: false,
               readOnlyRootFilesystem: true,
-              capabilities: { drop: ['ALL'], add: ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'] },
+              capabilities: {
+                drop: ['ALL'],
+                add: ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'],
+              },
             },
           };
         }
