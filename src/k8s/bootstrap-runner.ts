@@ -353,6 +353,17 @@ export async function bootstrapChannelFromSkill(
     },
   ];
 
+  // A complex bootstrap skill (telegram: npm ci, write channel-entry.js,
+  // validate it, ask for a token, validate the token, hash, commit) can need
+  // more than the agent-runner's default 20 tool rounds. Propagate the operator
+  // override when set so the Job is not aborted mid-dialogue.
+  if (process.env.KUBECLAW_MAX_TOOL_ROUNDS) {
+    envVars.push({
+      name: 'KUBECLAW_MAX_TOOL_ROUNDS',
+      value: process.env.KUBECLAW_MAX_TOOL_ROUNDS,
+    });
+  }
+
   if (opts.redisUsername)
     envVars.push({ name: 'REDIS_USERNAME', value: opts.redisUsername });
   if (opts.redisAdminPassword)
@@ -761,6 +772,17 @@ export async function runUpgrade(
         opts.redisUrl || process.env.REDIS_URL || 'redis://kubeclaw-redis:6379',
     },
   ];
+
+  // A complex bootstrap skill (telegram: npm ci, write channel-entry.js,
+  // validate it, ask for a token, validate the token, hash, commit) can need
+  // more than the agent-runner's default 20 tool rounds. Propagate the operator
+  // override when set so the Job is not aborted mid-dialogue.
+  if (process.env.KUBECLAW_MAX_TOOL_ROUNDS) {
+    envVars.push({
+      name: 'KUBECLAW_MAX_TOOL_ROUNDS',
+      value: process.env.KUBECLAW_MAX_TOOL_ROUNDS,
+    });
+  }
   if (opts.redisUsername)
     envVars.push({ name: 'REDIS_USERNAME', value: opts.redisUsername });
   if (opts.redisAdminPassword)

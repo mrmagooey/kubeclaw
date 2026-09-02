@@ -1003,7 +1003,14 @@ export function buildToolDefinitions(
 
 // ---- Agentic loop ----
 
-const MAX_TOOL_ROUNDS = 20;
+// Overridable because a legitimately longer bootstrap skill (e.g. telegram:
+// npm ci, write channel-entry.js, validate it, ask for a token, validate the
+// token, hash, commit) can need more rounds than a simple one. 20 remains the
+// default for every non-bootstrap path.
+const MAX_TOOL_ROUNDS =
+  Number(process.env.KUBECLAW_MAX_TOOL_ROUNDS) > 0
+    ? Number(process.env.KUBECLAW_MAX_TOOL_ROUNDS)
+    : 20;
 
 async function runAgentLoop(
   input: ContainerInput,
@@ -1368,7 +1375,7 @@ export function buildCommitChannelConfigMessage(
   };
 }
 
-async function runBootstrapMode(redis: RedisClientType): Promise<void> {
+async function runBootstrapMode(redis: RedisClientType): Promise<boolean> {
   const skillName = process.env.KUBECLAW_BOOTSTRAP_SKILL!;
   const jobId = process.env.KUBECLAW_BOOTSTRAP_JOB_ID || '';
   const instanceName = process.env.KUBECLAW_BOOTSTRAP_INSTANCE || '';
@@ -1589,6 +1596,7 @@ async function runBootstrapMode(redis: RedisClientType): Promise<void> {
   });
 
   let toolRounds = 0;
+  let abortedOnRounds = false;
   let lastPublishedIndex = -1;
 
   agent.subscribe(async (event: AgentEvent) => {
@@ -1598,6 +1606,10 @@ async function runBootstrapMode(redis: RedisClientType): Promise<void> {
         log(
           `Max tool rounds (${MAX_TOOL_ROUNDS}) reached in bootstrap, aborting`,
         );
+        // Record the abort so main() can exit non-zero. Without this the Job
+        // reports Complete/exit 0 on a bootstrap that produced no channel,
+        // making a failed bootstrap indistinguishable from a successful one.
+        abortedOnRounds = true;
         agent.abort();
         return;
       }
@@ -1632,7 +1644,9 @@ async function runBootstrapMode(redis: RedisClientType): Promise<void> {
   } catch (err: any) {
     log(`Bootstrap error: ${err.message}`);
     await publishToAdmin(`Bootstrap error: ${err.message}`);
+    return false;
   }
+  return !abortedOnRounds;
 }
 
 async function main(): Promise<void> {
@@ -1646,8 +1660,9 @@ async function main(): Promise<void> {
     redis.on('error', (err) => log(`Redis error: ${err.message}`));
     await redis.connect();
     log('Redis connected (bootstrap mode)');
+    let bootstrapOk = false;
     try {
-      await runBootstrapMode(redis);
+      bootstrapOk = await runBootstrapMode(redis);
     } finally {
       try {
         await redis.quit();
@@ -1658,7 +1673,9 @@ async function main(): Promise<void> {
     // Explicit exit required: lingering Redis subscriber handles from ask_admin
     // keep the Node event loop alive after main() returns, preventing the
     // bootstrap container from terminating and thus blocking the Job from Completing.
-    process.exit(0);
+    // Exit code reflects whether the bootstrap actually succeeded -- exiting 0
+    // after aborting on MAX_TOOL_ROUNDS reported a failed bootstrap as Complete.
+    process.exit(bootstrapOk ? 0 : 1);
   }
 
   let containerInput: ContainerInput;

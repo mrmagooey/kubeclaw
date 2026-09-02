@@ -213,6 +213,61 @@ describe('bootstrapChannelFromSkill', () => {
     );
   });
 
+  // The agent-runner aborts a bootstrap at MAX_TOOL_ROUNDS (default 20). A
+  // complex skill can legitimately need more, so the operator override must
+  // reach the Job -- otherwise the dialogue is cut off mid-flight.
+  it('propagates KUBECLAW_MAX_TOOL_ROUNDS into the bootstrap container', async () => {
+    const prev = process.env.KUBECLAW_MAX_TOOL_ROUNDS;
+    process.env.KUBECLAW_MAX_TOOL_ROUNDS = '40';
+    try {
+      await bootstrapChannelFromSkill({
+        skillName: 'bootstrap-telegram',
+        channelType: 'telegram',
+        instanceName: 'my-telegram',
+        k8sDeps: { coreV1: fakeK8s.coreV1, batchV1: fakeK8s.batchV1 },
+        namespace: 'test-ns',
+        channelBaseImage: 'kubeclaw-agent:latest',
+        activeBootstraps: new Map(),
+      });
+      const body = fakeK8s.createdJobs[0].body as {
+        spec: { template: { spec: { containers: { env: { name: string; value: string }[] }[] } } };
+      };
+      expect(body.spec.template.spec.containers[0].env).toContainEqual({
+        name: 'KUBECLAW_MAX_TOOL_ROUNDS',
+        value: '40',
+      });
+    } finally {
+      if (prev === undefined) delete process.env.KUBECLAW_MAX_TOOL_ROUNDS;
+      else process.env.KUBECLAW_MAX_TOOL_ROUNDS = prev;
+    }
+  });
+
+  it('omits KUBECLAW_MAX_TOOL_ROUNDS when the operator has not set one', async () => {
+    const prev = process.env.KUBECLAW_MAX_TOOL_ROUNDS;
+    delete process.env.KUBECLAW_MAX_TOOL_ROUNDS;
+    try {
+      await bootstrapChannelFromSkill({
+        skillName: 'bootstrap-telegram',
+        channelType: 'telegram',
+        instanceName: 'my-telegram',
+        k8sDeps: { coreV1: fakeK8s.coreV1, batchV1: fakeK8s.batchV1 },
+        namespace: 'test-ns',
+        channelBaseImage: 'kubeclaw-agent:latest',
+        activeBootstraps: new Map(),
+      });
+      const body = fakeK8s.createdJobs[0].body as {
+        spec: { template: { spec: { containers: { env: { name: string }[] }[] } } };
+      };
+      expect(
+        body.spec.template.spec.containers[0].env.find(
+          (e) => e.name === 'KUBECLAW_MAX_TOOL_ROUNDS',
+        ),
+      ).toBeUndefined();
+    } finally {
+      if (prev !== undefined) process.env.KUBECLAW_MAX_TOOL_ROUNDS = prev;
+    }
+  });
+
   it('creates a Job named kubeclaw-bootstrap-<instance>', async () => {
     await bootstrapChannelFromSkill({
       skillName: 'bootstrap-telegram',

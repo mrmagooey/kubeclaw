@@ -155,6 +155,12 @@ spec:
           env:
             - name: REDIS_URL
               value: redis://kubeclaw-redis:6379
+            {{- if .Values.maxToolRounds }}
+            # Propagated onto bootstrap Jobs by bootstrap-runner.ts. A complex
+            # bootstrap skill can need more than the agent-runner default (20).
+            - name: KUBECLAW_MAX_TOOL_ROUNDS
+              value: {{ .Values.maxToolRounds | quote }}
+            {{- end }}
             - name: REDIS_USERNAME
               value: orchestrator
             - name: REDIS_ADMIN_PASSWORD

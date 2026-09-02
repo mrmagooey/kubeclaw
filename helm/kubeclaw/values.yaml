@@ -891,3 +891,7 @@ toolLibrary:
       allowedEgress:
         - host: api.search.brave.com
           ports: [443]
+
+# Override the agent-runner's MAX_TOOL_ROUNDS (default 20) for bootstrap Jobs.
+# Empty = use the agent-runner default.
+maxToolRounds: ""

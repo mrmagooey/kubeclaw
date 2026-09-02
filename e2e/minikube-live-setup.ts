@@ -698,6 +698,13 @@ async function helmInstall(llm: {
     `secrets.directLlmModel=${llm.model}`,
     '--set',
     `credentialInjection.mode=off`,
+    // The agent-runner aborts a bootstrap at 20 tool rounds by default. The
+    // telegram skill (npm ci, write channel-entry.js, validate it, ask for a
+    // token, validate the token, hash, commit) exhausts that before reaching
+    // commit_channel_config -- captured live:
+    // "Max tool rounds (20) reached in bootstrap, aborting".
+    '--set',
+    'maxToolRounds=40',
     // 8080 = local LLM endpoint, 6333 = Qdrant (RAG), 6667 = test IRC daemon,
     // 3000 = MCP capability pods (channel→capability for tools tests).
     // MOCK_LLM_PORT is appended in MOCK_MODE so channel/agent pods can reach
