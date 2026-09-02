@@ -101,6 +101,7 @@ import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
+import { postChat429Retry } from './lib/admin-chat.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -202,7 +203,7 @@ async function postChatAndCollectReply(
     throw new Error(`SSE /events returned ${eventsRes.status}`);
   }
 
-  const chatRes = await fetch(`${ADMIN_URL}/chat`, {
+  const chatRes = await postChat429Retry(`${ADMIN_URL}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: authHeader },
     body: JSON.stringify({ text }),
@@ -256,7 +257,7 @@ async function postChatFireAndForget(
   authHeader: string,
   text: string,
 ): Promise<{ status: number }> {
-  const res = await fetch(`${ADMIN_URL}/chat`, {
+  const res = await postChat429Retry(`${ADMIN_URL}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: authHeader },
     body: JSON.stringify({ text }),

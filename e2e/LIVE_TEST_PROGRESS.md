@@ -2434,3 +2434,14 @@ New find: `bootstrap-hash-mismatch` threw `POST /chat returned 429` in
 beforeAll (admin single-flight guard, previous file's turn still running) and
 vitest filed its five tests as *skipped* -- cause 41. The SkipReporter summary
 also never printed (the whatsapp-bootstrap worker failed to terminate).
+
+**Cause 41 (HARNESS):** the admin server's single-flight guard answers 429
+while a previous chat turn is still running; nine files' copied
+`postChatAndCollectReply` threw on it, and in `bootstrap-hash-mismatch` that
+happened in beforeAll -- five tests filed as *skipped*. Shared
+`e2e/lib/admin-chat.ts` (`postChat429Retry`, waits up to 120 s) now backs all
+of them (`bootstrap-timeout` and `bootstrap-status` already retried).
+
+**Cause 42 (LLM choice):** `web-search` depends on the live model calling the
+tool on the first ask. Up to three directive turns; the product path is
+exercised the moment it does.

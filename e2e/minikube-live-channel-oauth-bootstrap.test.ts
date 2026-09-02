@@ -38,6 +38,7 @@ import {
   KUBECLAW_LIVE_TEST_OAUTH_LOCAL_PORT,
   KUBECLAW_LIVE_OAUTH_WEBCHAT_USER,
 } from './minikube-live-setup.js';
+import { postChat429Retry } from './lib/admin-chat.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -123,7 +124,7 @@ async function postChatAndCollectReply(
   // bootstrap-trigger turn can still be settling when the next post arrives).
   let chatRes: Response | undefined;
   for (let attempt = 0; attempt < 10; attempt++) {
-    chatRes = await fetch(`${ADMIN_URL}/chat`, {
+    chatRes = await postChat429Retry(`${ADMIN_URL}/chat`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

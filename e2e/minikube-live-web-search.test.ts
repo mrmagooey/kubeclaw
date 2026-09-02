@@ -207,23 +207,32 @@ describe('Minikube-live: Story 167 — web_search tool job dispatched via LLM di
 
       // "latest" framing plus explicit tool name to steer the LLM reliably.
       // The query topic is stable enough not to be time-sensitive.
-      const postPromise = postMessage(
+      const directive =
         'You MUST call the web_search tool with query="kubernetes ingress-nginx CVE latest". ' +
         'Do not call any other tool. Do not respond with any text — only ' +
-        'call web_search with query="kubernetes ingress-nginx CVE latest" right now.',
-      );
+        'call web_search with query="kubernetes ingress-nginx CVE latest" right now.';
 
-      const testStartMs = Date.now();
+      let testStartMs = Date.now();
       let podName: string | null = null;
       try {
-        // AC1 proxy: POST /message returns 200.
-        const res = await postPromise;
-        expect(res.status, 'POST /message returned unexpected status').toBe(200);
+        // The live LLM sometimes answers in prose without calling the tool
+        // (full-suite run 2026-09-02: the browser file's web_search spawned in
+        // the same run, this one's did not). The product path is exercised the
+        // moment it does call it, so give the directive up to three turns.
+        for (let attempt = 1; attempt <= 3 && !podName; attempt++) {
+          testStartMs = Date.now();
+          // AC1 proxy: POST /message returns 200.
+          const res = await postMessage(directive);
+          expect(res.status, 'POST /message returned unexpected status').toBe(200);
 
-        // AC2 proxy: a browser-category sidecar tool pod appears within 90 s.
-        // Both web_fetch and web_search map to category=browser; the pod label
-        // app=kubeclaw-sidecar-tool is the reliable selector for sidecar pods.
-        podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 90_000, testStartMs);
+          // AC2 proxy: a browser-category sidecar tool pod appears. Both
+          // web_fetch and web_search map to category=browser; the pod label
+          // app=kubeclaw-sidecar-tool is the reliable selector for sidecar pods.
+          podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 75_000, testStartMs);
+          if (!podName) {
+            console.warn(`web_search directive attempt ${attempt}: no tool pod — LLM did not call the tool`);
+          }
+        }
         expect(
           podName,
           'No kubeclaw-sidecar-tool pod appeared within 90 s after web_search directive (Story 167 AC2)',
