@@ -1,0 +1,10 @@
+POD=nc-http-http-alice-i9tyfd-vpwff
+phase=Pending containers=
+--- logs -c agent-runner ---
+error: container agent-runner is not valid for pod nc-http-http-alice-i9tyfd-vpwff out of: agent
+--- logs -c kubeclaw-tool-bridge ---
+error: container kubeclaw-tool-bridge is not valid for pod nc-http-http-alice-i9tyfd-vpwff out of: agent
+--- logs -c user-tool ---
+error: container user-tool is not valid for pod nc-http-http-alice-i9tyfd-vpwff out of: agent
+CAPTURED
+RUN_DONE

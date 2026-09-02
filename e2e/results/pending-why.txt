@@ -1,0 +1,12 @@
+POD=nc-http-http-alice-iar0gt-rdkcj
+phase=Pending
+--- conditions ---
+PodScheduled=False reason=Unschedulable msg=0/1 nodes are available: persistentvolumeclaim "kubeclaw-channel-http-groups" not found. not found
+--- events ---
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  23s   default-scheduler  0/1 nodes are available: persistentvolumeclaim "kubeclaw-channel-http-groups" not found. not found
+--- logs -c agent ---
+CAPTURED
+RUN_DONE

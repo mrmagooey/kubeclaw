@@ -1,0 +1,6 @@
+POD=kubeclaw-orchestrator-59c5b944f8-nvt9x
+{"level":30,"time":1788262216247,"pid":1,"hostname":"kubeclaw-orchestrator-59c5b944f8-nvt9x","bootstrapJobId":"a2af06cc-caad-4ce3-beaa-95afca848212","channel_type":"http","instance_name":"e2e-http","advisory_hash":"0562b85165edd209b7e451a3010b7a89f1df36f432a651fafd8ae3aaabbe56fb","msg":"commit_channel_config received — runtime_pvc_lock_hash is advisory only; orchestrator reads PVC independently"}
+{"level":30,"time":1788262216566,"pid":1,"hostname":"kubeclaw-orchestrator-59c5b944f8-nvt9x","channel_type":"http","instance_name":"e2e-http","expectedHash":"0562b85165edd209b7e451a3010b7a89f1df36f432a651fafd8ae3aaabbe56fb","actualHash":"0562b85165edd209b7e451a3010b7a89f1df36f432a651fafd8ae3aaabbe56fb","msg":"commit_channel_config: independently computed PVC hash"}
+{"level":30,"time":1788262217667,"pid":1,"hostname":"kubeclaw-orchestrator-59c5b944f8-nvt9x","deploymentName":"kubeclaw-channel-e2e-http","bootstrapJobId":"a2af06cc-caad-4ce3-beaa-95afca848212","channel_type":"http","instance_name":"e2e-http","msg":"commit_channel_config: channel deployed successfully"}
+CAPTURED
+RUN_DONE

@@ -1849,3 +1849,51 @@ been sending investigators at the wrong subsystem from inside the failure text.
 | `capabilities` | 10/1/0 | **11/0/0** (reproduced twice) |
 | `rag` | 0/0/3, beforeAll fail | **3/3/0** |
 | `capability-lifecycle` | 4/0/0 | 4/0/0 (unchanged, already green) |
+
+## Cause 24 + transcription — THREE stacked bugs (0/4 skipped -> 4/4 PASS)
+
+`minikube-live-transcription` was documented in its own source as
+environmentally impossible: *"On a GPU-less node Whisper requires too much CPU
+time to load - this is expected. Provide a GPU node or use a stub STT image."*
+**Every clause of that was wrong.** No GPU is needed and the test now passes on
+this CPU-only minikube. Three independent bugs were stacked behind it, each
+invisible until the one in front was removed:
+
+1. **`HOME` unset -> PermissionError (PRODUCT, `783a162`).** Whisper caches to
+   `~/.cache/whisper`; with HOME unset `~` is `/`, so under the builder's
+   default `runAsUser 1000` the download died on `/.cache`. Proven in docker:
+   root downloads fine, UID 1000 raises `PermissionError: '/.cache'`,
+   UID 1000 + `HOME=/tmp` serves traffic.
+2. **Probes pointed at `/health`, which this image 404s (HARNESS).** Verified
+   against the running image: `/health` and `/healthz` -> **404**, `/docs` ->
+   **200**. The builder's default healthPath is `/health`, so readiness AND
+   startup could never succeed no matter how long anything waited. This alone
+   made the test unpassable and fully explains the original "never Ready".
+3. **512Mi memory limit -> OOMKilled (HARNESS).** Only visible AFTER fixing #2:
+   with a probe path that works the container gets far enough to load torch,
+   then dies `exitCode 137 / OOMKilled`. The first run showed 0 restarts and no
+   OOM precisely because it never got that far.
+
+### Two process lessons
+
+**A wrong diagnosis in a comment is worse than no comment.** This one asserted
+GPU, CPU-time and OOM. The OOM claim was accidentally half-right but for the
+wrong reason, which is the most misleading outcome of all -- it would have
+"confirmed" the GPU theory to anyone who checked only the exit code.
+
+**Silently-ignored config cost a full run.** `CapabilityResources` is FLAT
+(`cpuLimit`, `memoryLimit`, ...). I first passed the nested K8s shape
+(`{requests:{},limits:{}}`); it was accepted, persisted and **silently
+dropped**, and the pod kept its 500m/512Mi defaults. Nothing warned. Worth
+considering a validator that rejects unknown keys on an install spec.
+
+## Scorecard (cumulative this session)
+
+| file | before | after |
+|---|---|---|
+| `capabilities` | 10/1/0 | **11/0/0** (twice) |
+| `rag` | 0/0/3 beforeAll fail | **3/3/0** |
+| `transcription` | 0/0/4 beforeAll fail | **4/4/0** |
+| `capability-lifecycle` | 4/0/0 | 4/0/0 (was already green) |
+
+Product defects fixed: 22 (endpoint guard), 23 (Qdrant snapshots), 24 (STT HOME).

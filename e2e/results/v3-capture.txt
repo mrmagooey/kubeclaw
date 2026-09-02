@@ -1,0 +1,93 @@
+[job 05:00:20] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   4s    5s
+[job 05:00:29] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   13s   14s
+[job 05:00:37] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   21s   22s
+[job 05:00:46] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   30s   31s
+[job 05:00:54] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   38s   39s
+[job 05:01:03] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   47s   48s
+[job 05:01:11] kubeclaw-bootstrap-e2e-chan-upgrade   Running    0/1   55s   56s
+[job 05:01:20] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   65s
+[job 05:01:29] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   74s
+[job 05:01:38] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   83s
+[job 05:01:47] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   92s
+[job 05:01:55] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   100s
+[job 05:02:04] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   109s
+[job 05:02:12] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   117s
+[job 05:02:21] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m6s
+[job 05:02:30] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m15s
+[job 05:02:38] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m23s
+[job 05:02:47] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m32s
+[job 05:02:56] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m41s
+[job 05:03:04] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m49s
+[job 05:03:13] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   2m58s
+[job 05:03:22] kubeclaw-bootstrap-e2e-chan-upgrade           Complete   1/1   60s   3m7s
+[job 05:03:30] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   3m15s
+[job 05:03:39] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   3m24s
+[job 05:03:47] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   3m32s
+[job 05:03:56] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   3m41s
+[job 05:04:05] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   3m50s
+[job 05:04:13] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   3m58s
+[job 05:04:22] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   4m7s
+[job 05:04:31] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   4m16s
+[job 05:04:40] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   4m25s
+[job 05:04:49] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   4m33s
+[job 05:04:57] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   4m42s
+[job 05:05:06] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   4m51s
+[job 05:05:15] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m
+[job 05:05:23] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m8s
+[job 05:05:32] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m17s
+[job 05:05:40] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m25s
+[job 05:05:49] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m34s
+[job 05:05:58] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m43s
+[job 05:06:06] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   5m51s
+[job 05:06:15] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m
+[job 05:06:23] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m8s
+[job 05:06:32] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m17s
+[job 05:06:41] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m26s
+[job 05:06:49] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m34s
+[job 05:06:58] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m43s
+[job 05:07:07] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   6m52s
+[job 05:07:15] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   7m
+[job 05:07:24] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   7m9s
+[job 05:07:33] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   7m17s
+[job 05:07:41] kubeclaw-bootstrap-e2e-chan-upgrade   Complete   1/1   60s   7m26s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Complete   1/1   83s   100s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Complete   1/1   83s   109s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Complete   1/1   83s   118s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Complete   1/1   83s   92s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   14s   14s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   23s   23s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   31s   31s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   40s   40s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   48s   48s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   57s   57s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   5s    5s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   66s   66s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   74s   74s
+kubeclaw-bootstrap-e2e-chan-upgrade-upgrade   Running    0/1   83s   83s
+{"level":30,"time":1788278415909,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","pvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime","pvcSize":"1Gi","msg":"Created runtime PVC for bootstrap"}
+{"level":30,"time":1788278416088,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","jobName":"kubeclaw-bootstrap-e2e-chan-upgrade","bootstrapJobId":"f3c865d0-200d-4e03-8987-7f95f7231aba","instanceName":"e2e-chan-upgrade","channelType":"http-echo","msg":"Bootstrap Job created"}
+{"level":30,"time":1788278437004,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","bootstrapJobId":"f3c865d0-200d-4e03-8987-7f95f7231aba","channel_type":"http-echo","instance_name":"e2e-chan-upgrade","advisory_hash":"edbb5411113738f81dcb0b203fcf41fbc12197bff9a64d80bb0d7641a18a9961","msg":"commit_channel_config received — runtime_pvc_lock_hash is advisory only; orchestrator reads PVC independently"}
+{"level":30,"time":1788278437303,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","channel_type":"http-echo","instance_name":"e2e-chan-upgrade","expectedHash":"edbb5411113738f81dcb0b203fcf41fbc12197bff9a64d80bb0d7641a18a9961","actualHash":"edbb5411113738f81dcb0b203fcf41fbc12197bff9a64d80bb0d7641a18a9961","msg":"commit_channel_config: independently computed PVC hash"}
+{"level":30,"time":1788278437330,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","secretName":"kubeclaw-channel-e2e-chan-upgrade-credentials","instance_name":"e2e-chan-upgrade","msg":"Channel credentials Secret created"}
+{"level":30,"time":1788278437648,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","channelImage":"kubeclaw-agent:latest","instance_name":"e2e-chan-upgrade","msg":"Steady-state Deployment created"}
+{"level":30,"time":1788278437654,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","bootstrapJobId":"f3c865d0-200d-4e03-8987-7f95f7231aba","channel_type":"http-echo","instance_name":"e2e-chan-upgrade","msg":"commit_channel_config: channel deployed successfully"}
+{"level":30,"time":1788278477396,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","jobName":"kubeclaw-bootstrap-e2e-chan-upgrade","bootstrapJobId":"f3c865d0-200d-4e03-8987-7f95f7231aba","msg":"waitForBootstrapJobCompletion: bootstrap Job completed successfully"}
+{"level":30,"time":1788278477396,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","jobName":"kubeclaw-bootstrap-e2e-chan-upgrade","msg":"Job completed successfully"}
+{"level":30,"time":1788278484689,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","newPvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime-v2","pvcSize":"1Gi","msg":"runUpgrade: created new runtime PVC"}
+{"level":30,"time":1788278484823,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","jobName":"kubeclaw-bootstrap-e2e-chan-upgrade-upgrade","upgradeJobId":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","instanceName":"e2e-chan-upgrade","credentialSecretName":"kubeclaw-channel-e2e-chan-upgrade-credentials","injectCredentialSecret":true,"msg":"runUpgrade: upgrade Job created"}
+{"level":30,"time":1788278528201,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","bootstrapJobId":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","channel_type":"http-echo","instance_name":"e2e-chan-upgrade","advisory_hash":"0032fa746b2b9f0e1e590d459d121d0d236a216a62139ce62544fa6b8d3744be","msg":"commit_channel_config received — runtime_pvc_lock_hash is advisory only; orchestrator reads PVC independently"}
+{"level":30,"time":1788278528750,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","channel_type":"http-echo","instance_name":"e2e-chan-upgrade","expectedHash":"0032fa746b2b9f0e1e590d459d121d0d236a216a62139ce62544fa6b8d3744be","actualHash":"0032fa746b2b9f0e1e590d459d121d0d236a216a62139ce62544fa6b8d3744be","msg":"commit_channel_config: independently computed PVC hash"}
+{"level":30,"time":1788278528791,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","newPvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime-v2","msg":"patchRuntimePvc: Deployment volume patched to new PVC"}
+{"level":30,"time":1788278528791,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","newPvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime-v2","msg":"Upgrade: Deployment patched to new PVC"}
+{"level":30,"time":1788278528929,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","msg":"Upgrade: rollout complete"}
+{"level":30,"time":1788278528929,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","updated":1,"available":1,"desired":1,"msg":"waitForDeploymentRollout: rollout complete"}
+{"level":30,"time":1788278528930,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","oldPvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime","graceSec":300,"msg":"Old PVC deletion scheduled"}
+{"level":30,"time":1788278528930,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","oldPvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime","msg":"Upgrade: old PVC deletion scheduled"}
+{"level":30,"time":1788278528954,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","deploymentName":"kubeclaw-channel-e2e-chan-upgrade","bootstrapJobId":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","channel_type":"http-echo","instance_name":"e2e-chan-upgrade","msg":"commit_channel_config (upgrade): channel upgraded successfully"}
+{"level":30,"time":1788278570509,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","jobName":"kubeclaw-bootstrap-e2e-chan-upgrade-upgrade","bootstrapJobId":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","msg":"waitForBootstrapJobCompletion: bootstrap Job completed successfully"}
+{"level":30,"time":1788278570509,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","jobName":"kubeclaw-bootstrap-e2e-chan-upgrade-upgrade","msg":"Job completed successfully"}
+{"level":30,"time":1788278828970,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","oldPvcName":"kubeclaw-channel-e2e-chan-upgrade-runtime","msg":"Upgrade grace period: old PVC deleted"}
+{"level":40,"time":1788278606055,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","instanceName":"e2e-chan-upgrade","existing":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","msg":"runUpgrade: upgrade already in progress"}
+{"level":40,"time":1788278727856,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","instanceName":"e2e-chan-upgrade","existing":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","msg":"runUpgrade: upgrade already in progress"}
+{"level":40,"time":1788278849158,"pid":1,"hostname":"kubeclaw-orchestrator-5b55dd7456-r5vdh","instanceName":"e2e-chan-upgrade","existing":"354c10c2-dc66-47a9-9bb4-e66c84de80e0","msg":"runUpgrade: upgrade already in progress"}
+DONE

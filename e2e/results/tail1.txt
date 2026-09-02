@@ -1,0 +1,5 @@
+browser :: Executed 4/4 tests (3 passed, 1 failed, 0 skipped) :: traps=0
+execute-agent :: Executed 2/2 tests (1 passed, 1 failed, 0 skipped) :: traps=0
+tool-pods :: Executed 2/2 tests (1 passed, 1 failed, 0 skipped) :: traps=0
+channel-upgrade :: Executed 6/6 tests (1 passed, 5 failed, 0 skipped) :: traps=0
+TAIL1_DONE

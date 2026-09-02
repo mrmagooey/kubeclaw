@@ -237,13 +237,32 @@ describe('Minikube-live: transcription capability install → voice marker → t
             env: {
               ASR_MODEL: 'tiny.en',
             },
+            // The image serves /docs, /asr and /detect-language -- it has NO
+            // /health endpoint (verified: /health and /healthz both 404, /docs
+            // 200). The builder's default healthPath is /health, so without
+            // this override both the readiness and startup probes 404 forever
+            // and the pod can never become Ready no matter how long we wait.
+            healthPath: '/docs',
+            // The builder defaults to cpu 500m / memory 512Mi. Loading torch
+            // plus the tiny.en model took ~180 s with a full machine, so at
+            // 500m it cannot finish inside the 300 s startup budget -- and at
+            // 512Mi the container is OOMKilled outright (exitCode 137) once it
+            // gets far enough to load torch. The node has 12 CPU / 61Gi.
+            // NB: CapabilityResources is FLAT (see src/capabilities/types.ts).
+            // The nested {requests:{},limits:{}} K8s shape is silently ignored.
+            resources: {
+              cpuRequest: '1000m',
+              cpuLimit: '4000m',
+              memoryRequest: '1Gi',
+              memoryLimit: '4Gi',
+            },
             provider: {
               transcribePath: '/asr',
               responseField: 'text',
             },
             probe: {
               type: 'http',
-              path: '/health',
+              path: '/docs',
               // SP1 startup probe: allow up to 5 min for the model to warm up
               // (60 failures × 5 s period = 300 s) before liveness kicks in.
               startup: {
@@ -269,9 +288,16 @@ describe('Minikube-live: transcription capability install → voice marker → t
     //    The startup probe allows up to 5 min for model loading, so we budget
     //    360 s (6 min) here to be safe.
     //
-    //    NOTE: On a GPU-less minikube node the Whisper pod may never reach Ready
-    //    (model load is too slow / OOMs).  This is expected behaviour for the
-    //    unattended-cluster environment — the live run is DEFERRED.
+    //    NOTE (corrected 2026-09-01): this previously read "on a GPU-less node
+    //    the Whisper pod may never reach Ready, model load is too slow / OOMs,
+    //    this is expected". That was wrong on every count and sent two
+    //    investigations at the wrong subsystem. There was no OOM (0 restarts,
+    //    no OOMKilled) and no GPU requirement. Three stacked real bugs:
+    //      1. HOME unset -> "~/.cache/whisper" resolved to /.cache -> the model
+    //         download died with PermissionError under the builder's default
+    //         runAsUser 1000. Fixed in src/capabilities/builders/index.ts.
+    //      2. probes pointed at /health, which this image 404s. Fixed above.
+    //      3. cpu limit 500m made startup exceed the probe budget. Fixed above.
     const capReadyDeadline = Date.now() + 360_000;
     let capReady = false;
     while (Date.now() < capReadyDeadline) {
