@@ -43,6 +43,7 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { KUBECLAW_LIVE_ADMIN_USERNAME } from './minikube-live-setup.js';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const INSTANCE_NAME = 'e2e-audit-test';
@@ -73,40 +74,19 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Call executeTool inside the orchestrator pod (no admin-shell HTTP route for
- * tool calls exists — see src/admin-shell.ts's executeTool switch). Mirrors
- * e2e/minikube-live-channel-declarative-install-remove.test.ts. adminIdentity
- * is threaded through so AC4 (admin_identity captured on the audit row) can
- * be exercised deterministically without a real authenticated HTTP session.
+ * Call an admin tool in the orchestrator process via `POST /tools` (see
+ * e2e/lib/admin-tool-http.ts). The audit identity is the HTTP-authenticated
+ * admin username -- which is exactly what AC4 asserts lands on the row.
  */
 function runAdminTool(
   toolName: string,
   input: Record<string, unknown>,
-  opts: { adminIdentity?: string; timeout?: number } = {},
+  opts: { timeout?: number } = {},
 ): { ok: boolean; stdout: string; stderr: string } {
-  const adminIdentity = opts.adminIdentity ?? 'anonymous';
-  const script = `import('/app/dist/admin-shell.js').then(async m => {
-  const result = await m.executeTool(${JSON.stringify(toolName)}, ${JSON.stringify(input)}, ${JSON.stringify(adminIdentity)}, null);
-  process.stdout.write(result + '\\n');
-}).catch(e => { process.stderr.write(String(e) + '\\n'); process.exit(1); });`;
-  const r = spawnSync(
-    'kubectl',
-    [
-      '-n',
-      NAMESPACE,
-      'exec',
-      'deployment/kubeclaw-orchestrator',
-      '-c',
-      'orchestrator',
-      '--',
-      'node',
-      '--input-type=module',
-      '-e',
-      script,
-    ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: opts.timeout ?? 60_000 },
-  );
-  return { ok: r.status === 0, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  // In-process via POST /tools -- see e2e/lib/admin-tool-http.ts for why
+  // the previous kubectl-exec + import('/app/dist/admin-shell.js') form
+  // could not work against the orchestrator's in-memory database.
+  return runAdminToolHttp(toolName, input, { timeout: opts.timeout });
 }
 
 /**
@@ -119,7 +99,7 @@ function runAdminTool(
 function callTool(
   toolName: string,
   input: Record<string, unknown>,
-  opts: { adminIdentity?: string; timeout?: number } = {},
+  opts: { timeout?: number } = {},
 ): unknown {
   const r = runAdminTool(toolName, input, opts);
   if (!r.ok) {
@@ -151,6 +131,7 @@ afterAll(async () => {
       '-n',
       NAMESPACE,
       '--ignore-not-found',
+      '--wait=false',
     ],
     { allowFail: true },
   );
@@ -162,10 +143,11 @@ afterAll(async () => {
       '-n',
       NAMESPACE,
       '--ignore-not-found',
+      '--wait=false',
     ],
     { allowFail: true },
   );
-}, 30_000);
+}, 120_000);
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
@@ -199,9 +181,8 @@ describe(
       beforeBootstrapTs = new Date().toISOString();
 
       // Trigger a bootstrap — this writes the start row (outcome=in-progress).
-      // adminIdentity is passed explicitly (there is no authenticated HTTP
-      // session when calling executeTool directly via kubectl exec) so
-      // AC4 below can assert it was captured on the audit row.
+      // The audit identity is the HTTP-authenticated admin user (POST /tools),
+      // which AC4 below asserts was captured on the audit row.
       const startResult = callTool(
         'bootstrap_channel_from_skill',
         {
@@ -209,7 +190,6 @@ describe(
           channel_type: CHANNEL_TYPE,
           instance_name: INSTANCE_NAME,
         },
-        { adminIdentity: KUBECLAW_LIVE_ADMIN_USERNAME },
       );
       // bootstrap_channel_from_skill returns a human-readable text summary
       // on success (see handleBootstrapChannelFromSkill in src/admin-shell.ts),
@@ -267,7 +247,7 @@ describe(
       const rows = auditResult as Array<Record<string, unknown>>;
       const startRow = rows.find((r) => r.bootstrap_job_id === bootstrapJobId);
       expect(startRow).toBeDefined();
-      // Admin identity must match what we passed as adminIdentity above — not "anonymous".
+      // Admin identity must be the authenticated admin user — not "anonymous".
       expect(startRow!.admin_identity).toBe(KUBECLAW_LIVE_ADMIN_USERNAME);
     }, 30_000);
 

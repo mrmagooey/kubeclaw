@@ -1292,6 +1292,44 @@ async function handleRemoveChannel(input: ToolInput): Promise<string> {
   return result.summary;
 }
 
+/**
+ * Resolve the skill's content hash and the channel type's manifest hash from
+ * the registries (admin override wins, then Helm baseline) for the
+ * bootstrap_audit start row. Never throws.
+ */
+export function lookupBootstrapAuditHashes(
+  skillName: string,
+  channelType: string,
+): { skillContentHash: string; manifestHashRequested: string } {
+  let skillContentHash = '';
+  let manifestHashRequested = '';
+  try {
+    skillContentHash =
+      listBootstrapSkillOverrides().find((r) => r.name === skillName)
+        ?.content_hash ??
+      loadBootstrapSkillBaselineFromDisk().find((e) => e.name === skillName)
+        ?.content_hash ??
+      '';
+  } catch (err) {
+    logger.warn({ err, skillName }, 'bootstrap audit: skill hash lookup failed');
+  }
+  try {
+    manifestHashRequested =
+      listChannelManifestOverrides().find((r) => r.channel_type === channelType)
+        ?.manifest_hash ??
+      loadChannelManifestBaselineFromDisk().find(
+        (e) => e.channel_type === channelType,
+      )?.manifest_hash ??
+      '';
+  } catch (err) {
+    logger.warn(
+      { err, channelType },
+      'bootstrap audit: manifest hash lookup failed',
+    );
+  }
+  return { skillContentHash, manifestHashRequested };
+}
+
 async function handleBootstrapChannelFromSkill(
   input: ToolInput,
   adminIdentity: string = 'anonymous',
@@ -1367,11 +1405,10 @@ async function handleBootstrapChannelFromSkill(
       // Story 184: thread admin identity for bootstrap_audit start row.
       adminIdentity,
       adminSessionId,
-      // skillContentHash and manifestHashRequested would be computed from the
-      // loaded ConfigMaps at call time. Placeholder empty strings — follow-on
-      // story can inject real hashes once ConfigMap reads are wired here.
-      skillContentHash: '',
-      manifestHashRequested: '',
+      // Story 184: what the admin asked for, as the registries saw it at
+      // call time. Advisory on the audit row; a lookup failure must not
+      // block the bootstrap, so this degrades to '' with a warning.
+      ...lookupBootstrapAuditHashes(skillName, channelType),
     });
 
     if (result.alreadyInProgress) {

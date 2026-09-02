@@ -56,6 +56,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 
@@ -88,21 +89,10 @@ function runAdminTool(
   input: Record<string, unknown>,
   opts: { timeout?: number } = {},
 ): { ok: boolean; stdout: string; stderr: string } {
-  const script = `import('/app/dist/admin-shell.js').then(async m => {
-  const result = await m.executeTool(${JSON.stringify(toolName)}, ${JSON.stringify(input)});
-  process.stdout.write(result + '\\n');
-}).catch(e => { process.stderr.write(String(e) + '\\n'); process.exit(1); });`;
-  const r = spawnSync(
-    'kubectl',
-    [
-      '-n', NAMESPACE,
-      'exec', 'deployment/kubeclaw-orchestrator',
-      '-c', 'orchestrator',
-      '--', 'node', '--input-type=module', '-e', script,
-    ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: opts.timeout ?? 60_000 },
-  );
-  return { ok: r.status === 0, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  // In-process via POST /tools -- see e2e/lib/admin-tool-http.ts for why
+  // the previous kubectl-exec + import('/app/dist/admin-shell.js') form
+  // could not work against the orchestrator's in-memory database.
+  return runAdminToolHttp(toolName, input, { timeout: opts.timeout });
 }
 
 /**
@@ -502,7 +492,9 @@ Body.
         const cm = kubectl([
           'get', 'configmap', 'kubeclaw-bootstrap-skills',
           '-n', NAMESPACE,
-          '-o', 'jsonpath={.data.bootstrap-http-echo}',
+          // ConfigMap keys are `<skill>.md`; the dot must be escaped or
+          // jsonpath treats it as a path separator and returns nothing.
+          '-o', 'jsonpath={.data.bootstrap-http-echo\\.md}',
         ], { allowFail: true });
         expect(cm.stdout.trim().length).toBeGreaterThan(0);
       },

@@ -46,8 +46,9 @@
  * restarted, and only requires the *start* call to have hit the live process, not the
  * AC2 read.
  *
- * There is no `/tools` HTTP endpoint (admin-shell.ts wires exactly `/`, `/events`,
- * `POST /chat` — grep `url.pathname ===` in src/admin-shell.ts to confirm).
+ * Tool calls go through `POST /tools` (e2e/lib/admin-tool-http.ts), which runs
+ * executeTool INSIDE the live orchestrator process -- so activeBootstraps and
+ * the fire-and-forget Job watcher live where every later call can see them.
  *
  * Prerequisites:
  *   - minikube-live global setup (e2e/minikube-live-setup.ts) — the orchestrator must be
@@ -69,6 +70,7 @@ import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -113,21 +115,10 @@ function runAdminTool(
   input: Record<string, unknown>,
   opts: { timeout?: number } = {},
 ): { ok: boolean; stdout: string; stderr: string } {
-  const script = `import('/app/dist/admin-shell.js').then(async m => {
-  const result = await m.executeTool(${JSON.stringify(toolName)}, ${JSON.stringify(input)});
-  process.stdout.write(result + '\\n');
-}).catch(e => { process.stderr.write(String(e) + '\\n'); process.exit(1); });`;
-  const r = spawnSync(
-    'kubectl',
-    [
-      '-n', NAMESPACE,
-      'exec', 'deployment/kubeclaw-orchestrator',
-      '-c', 'orchestrator',
-      '--', 'node', '--input-type=module', '-e', script,
-    ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: opts.timeout ?? 60_000 },
-  );
-  return { ok: r.status === 0, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  // In-process via POST /tools -- see e2e/lib/admin-tool-http.ts for why
+  // the previous kubectl-exec + import('/app/dist/admin-shell.js') form
+  // could not work against the orchestrator's in-memory database.
+  return runAdminToolHttp(toolName, input, { timeout: opts.timeout });
 }
 
 /** Run a tool call via kubectl exec, return the raw string result. Throws if the exec itself failed. */
@@ -312,17 +303,19 @@ beforeAll(() => {
 
 afterAll(async () => {
   // Best-effort cleanup: delete the bootstrap Job and PVC if they still exist.
+  // --wait=false: each delete can otherwise block on a finalizer for its
+  // full 30 s, and two of them cannot fit a 30 s hook.
   kubectl([
     'delete', 'job',
     `kubeclaw-bootstrap-${INSTANCE_NAME}`,
-    '-n', NAMESPACE, '--ignore-not-found',
+    '-n', NAMESPACE, '--ignore-not-found', '--wait=false',
   ], { allowFail: true });
   kubectl([
     'delete', 'pvc',
     `kubeclaw-channel-${INSTANCE_NAME}-runtime`,
-    '-n', NAMESPACE, '--ignore-not-found',
+    '-n', NAMESPACE, '--ignore-not-found', '--wait=false',
   ], { allowFail: true });
-}, 30_000);
+}, 120_000);
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
@@ -349,20 +342,19 @@ describe(
     it(
       'AC1: active[] includes a live bootstrap after bootstrap_channel_from_skill',
       async () => {
-        // Must hit the live orchestrator via /chat: bootstrap_channel_from_skill
-        // writes activeBootstraps/bootstrapMetaMap, which only exist in that one
-        // process (see file header). A kubectl-exec'd call would populate a
-        // throwaway process's own empty maps instead — invisible to every later
-        // call, including the live orchestrator's own watcher that AC2 depends on.
-        await postChatAndCollectReply(
-          authHeader,
-          `Please call bootstrap_channel_from_skill with skill_name="${SKILL_NAME}", ` +
-            `channel_type="${CHANNEL_TYPE}", instance_name="${INSTANCE_NAME}".`,
-          30_000,
-        );
+        // In-process via POST /tools, so activeBootstraps/bootstrapMetaMap and
+        // the Job watcher AC2 depends on all live in the orchestrator itself.
+        // timeout_seconds=60: AC2 needs this Job to hit DeadlineExceeded inside
+        // its 5-minute wait; the deployed default is 900 s.
+        callTool('bootstrap_channel_from_skill', {
+          skill_name: SKILL_NAME,
+          channel_type: CHANNEL_TYPE,
+          instance_name: INSTANCE_NAME,
+          timeout_seconds: 60,
+        });
 
         // Confirm the bootstrap actually started via an independent, transport-agnostic
-        // side effect (the real K8s Job) rather than trusting the LLM's reply wording.
+        // side effect (the real K8s Job) rather than trusting the tool's reply wording.
         await waitForKubectl(
           ['get', 'job', `kubeclaw-bootstrap-${INSTANCE_NAME}`, '-n', NAMESPACE, '-o', 'name'],
           (r) => r.ok && r.stdout.trim() !== '',
@@ -370,18 +362,11 @@ describe(
           2_000,
         );
 
-        // Now read bootstrap_status from the SAME live process via /chat — this is
-        // the only assertion in this file that can observe activeBootstraps directly.
-        const reply = await postChatAndCollectReply(
-          authHeader,
-          'Call the bootstrap_status tool now with no parameters. ' +
-            'Reply with only the raw JSON tool result and no other text.',
-          30_000,
-        );
-        const statusResult = extractJson<{
+        const reply = '(bootstrap_status via /tools)';
+        const statusResult = callToolJson<{
           active: Array<Record<string, unknown>>;
           recent: unknown[];
-        }>(reply);
+        }>('bootstrap_status', {});
 
         const entry = statusResult.active.find(
           (e) => e.instanceName === INSTANCE_NAME,
@@ -404,37 +389,23 @@ describe(
       'AC3: channel_type_filter filters active entries',
       async () => {
         // Falsifiable only if there is a real active entry to filter away — reuses
-        // the instance started by the previous test (same live orchestrator process,
-        // shortly after; still within BOOTSTRAP_SKILL_TIMEOUT_SECONDS=60). Must go
-        // through /chat for the same in-process-state reason as above: asserting
-        // `active` is empty when queried via kubectl-exec would be tautologically
-        // true regardless of the filter logic, since exec never sees a populated map.
-        const wrongFilterReply = await postChatAndCollectReply(
-          authHeader,
-          'Call the bootstrap_status tool now with channel_type_filter set to the ' +
-            'string "nonexistent-type". Reply with only the raw JSON tool result and no other text.',
-          30_000,
-        );
-        const wrongFiltered = extractJson<{ active: unknown[]; recent: unknown[] }>(
-          wrongFilterReply,
+        // the instance started by the previous test (same live orchestrator
+        // process, via POST /tools, still inside its 60 s deadline).
+        const wrongFiltered = callToolJson<{ active: unknown[]; recent: unknown[] }>(
+          'bootstrap_status',
+          { channel_type_filter: 'nonexistent-type' },
         );
         expect(wrongFiltered.active).toHaveLength(0);
         expect(wrongFiltered.recent).toHaveLength(0);
 
         // Prove the filter is actually doing something (not just "always empty"):
         // filtering by the CORRECT channel type must still show the active instance.
-        const correctFilterReply = await postChatAndCollectReply(
-          authHeader,
-          `Call the bootstrap_status tool now with channel_type_filter set to the ` +
-            `string "${CHANNEL_TYPE}". Reply with only the raw JSON tool result and no other text.`,
-          30_000,
-        );
-        const correctFiltered = extractJson<{
+        const correctFiltered = callToolJson<{
           active: Array<Record<string, unknown>>;
-        }>(correctFilterReply);
+        }>('bootstrap_status', { channel_type_filter: CHANNEL_TYPE });
         expect(
           correctFiltered.active.find((e) => e.instanceName === INSTANCE_NAME),
-          `expected ${INSTANCE_NAME} in channel_type_filter="${CHANNEL_TYPE}" active[]: ${correctFilterReply}`,
+          `expected ${INSTANCE_NAME} in channel_type_filter="${CHANNEL_TYPE}" active[]: ${JSON.stringify(correctFiltered)}`,
         ).toBeDefined();
       },
       90_000,
@@ -461,7 +432,8 @@ describe(
       'AC2: recent[] entry persists after orchestrator pod restart',
       async () => {
         // Wait for the bootstrap job to time out so it becomes a terminal (recent) entry.
-        // The test helm setup sets BOOTSTRAP_SKILL_TIMEOUT_SECONDS=60. The live
+        // AC1 started this bootstrap with timeout_seconds=60 (the deployed
+        // default is 900 s, which this 5-minute wait could never see). The live
         // orchestrator's own waitForBootstrapJobCompletion watcher — started inside
         // the /chat-driven bootstrap_channel_from_skill call above, since that's the
         // process that owns activeBootstraps — writes the SQLite bootstrap_history

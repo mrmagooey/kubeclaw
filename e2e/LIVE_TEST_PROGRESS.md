@@ -2193,3 +2193,72 @@ hard-reject, retry commit, reap before the race). Run 9 was the first with the
 Next: `bootstrap-skill-registry`, `bootstrap-status`, `bootstrap-audit`,
 `channel-manifest-registry` -- all have fix commits on this branch (08-27,
 08-31) but no verified result in this record. Running as one batch.
+
+---
+
+# Batch: `bootstrap-skill-registry`, `bootstrap-status`, `bootstrap-audit`, `channel-manifest-registry` — 26 passed / 13 failed
+
+One cause under 11 of the 13.
+
+## Cause 29 (HARNESS design + PRODUCT durability): a second process cannot act on an in-memory database
+
+The decisive line, from `channel-manifest-registry` AC2:
+
+```
+executeTool(register_channel_manifest) failed:
+stderr: Error: database disk image is malformed
+```
+
+Seven live files call admin tools by `kubectl exec` into the orchestrator pod
+and running `node -e "import('/app/dist/admin-shell.js').then(m => m.executeTool(...))"`.
+But `src/db.ts` is **sql.js: the whole database lives in memory** and
+`saveDatabase()` persists it by exporting the entire image over the file.
+So the exec'd process loads its OWN copy from disk, registers the skill or
+manifest into that copy, saves -- and the orchestrator's next save (any
+mutation, or its periodic one) overwrites the file with an image that never
+had the row. Every "registered X is absent from list", "identical re-register
+bumped the ConfigMap", "remove returned already absent" is this. The 08-31
+commit `8a7039a` ("persist admin registry writes") added `saveDatabase()` to
+the register handlers, which made the exec'd process's write reach the file
+-- and made the race visible instead of fixing it. Whether these tests passed
+depended on which process saved last.
+
+`malformed` is the same race seen from the other side: `saveDatabase` was an
+in-place `writeFileSync` (truncate + write), and the exec'd process read the
+file mid-overwrite.
+
+Fixes:
+- PRODUCT: `saveDatabase` writes `<db>.tmp` then renames -- a reader or a
+  crash never sees a partial image. Unit test added.
+- PRODUCT: `POST /tools {name, input}` on the admin HTTP server -- same Basic
+  auth as `/chat`, runs `executeTool` in the orchestrator process with the
+  authenticated username as the audit identity, returns the tool's string.
+  The admin could already invoke any tool through the LLM; this is the same
+  capability without the LLM. `toolsRoute` unit-tested (400s, dispatch).
+- HARNESS: `e2e/lib/admin-tool-http.ts` (`runAdminToolHttp`, synchronous via
+  curl so the six files' synchronous call sites are untouched). Each file's
+  `runAdminTool` now delegates to it. `bootstrap-audit` AC4's
+  "admin_identity reflects the authenticated username" becomes a real
+  assertion instead of a value the test handed in.
+
+Not this cause (separate, still open): `bootstrap-status` AC2 "recent[] entry
+persists after orchestrator pod restart" (timed out waiting for the Job's
+Failed condition, 303 s) and AC5; two `Hook timed out in 30000ms` afterAlls in
+`bootstrap-audit` and `bootstrap-status`.
+
+## Batch run 2 (on `POST /tools` + atomic save): 13 failed -> **8 failed / 31 passed**
+
+Every cause-29 failure cleared, and the audit/registry tool calls went from
+~25 s each (kubectl exec + cold node import) to **~50 ms**. The 8 that
+remained, with the batch reviewer's attribution (all confirmed in code):
+
+| # | failure | cause | fix |
+|---|---|---|---|
+| 30 | `bootstrap-audit` AC2/AC4: `skill_content_hash` length 0 | PRODUCT: `handleBootstrapChannelFromSkill` passed `skillContentHash: ''` / `manifestHashRequested: ''` with a "follow-on story" placeholder comment (admin-shell.ts:1373) | `lookupBootstrapAuditHashes()` — override registry first, Helm baseline second, never throws; unit-tested |
+| 31 | `bootstrap-skill-registry` AC3(e): `expectedQuestions: []` accepted | PRODUCT parser (`skill-format.ts`): inline `[]` pushed as one question named `"[]"`, so the required-non-empty check was unreachable for exactly the input it exists for | parse inline arrays; `[]` is empty; unit-tested. AC4 cascaded from this (a mutated skill made the "identical" re-register a real change) |
+| 32 | `bootstrap-skill-registry` AC5 and `channel-manifest-registry` AC5: ConfigMap reads returned '' | HARNESS: `jsonpath={.data.bootstrap-http-echo}` / `{.data.telegram}` — the keys are `bootstrap-http-echo.md` / `telegram.json`; an unescaped dot is a path separator | `\\.md` / `\\.json` (same slip I made in channel-upgrade an hour earlier) |
+| 33 | `bootstrap-status` AC2: waited 5 min for the Job's Failed condition; AC5 cascaded | HARNESS: the test's comment claims "the helm setup sets BOOTSTRAP_SKILL_TIMEOUT_SECONDS=60"; nothing does — the deployed deadline is 900 s. Structurally could never pass | AC1 starts the bootstrap through `/tools` with `timeout_seconds: 60` |
+| 34 | `bootstrap-status` AC3: `no assistant reply received on /events` (30 s) | HARNESS: two LLM chat round-trips whose only purpose was to reach in-process state; the exec transport could not | both reads via `/tools` |
+| 35 | `bootstrap-audit`/`bootstrap-status` afterAll `Hook timed out in 30000ms` | HARNESS: two sequential `kubectl delete` calls, each allowed 30 s, inside a 30 s hook | `--wait=false`, 120 s hook |
+
+Batch run 3 follows with all of the above.
