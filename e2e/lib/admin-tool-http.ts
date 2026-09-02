@@ -34,11 +34,32 @@ function adminPassword(): string {
   return cachedPassword;
 }
 
+/** curl exit codes for "could not reach the server" (7) / "connection dropped" (52/56). */
+const CURL_CONN_FAILURES = new Set([7, 52, 56]);
+
 export function runAdminToolHttp(
   toolName: string,
   input: Record<string, unknown>,
   opts: { timeout?: number } = {},
 ): { ok: boolean; stdout: string; stderr: string } {
+  // The admin server is reached through a kubectl port-forward that dies
+  // whenever the orchestrator pod is replaced (tests that `rollout restart`
+  // it). The global setup's supervisor re-establishes it within seconds;
+  // retry connection-level failures for up to a minute so callers see the
+  // tool's answer, not the gap.
+  const retryDeadline = Date.now() + 60_000;
+  for (;;) {
+    const r = runOnce(toolName, input, opts);
+    if (!(r.connFailure && Date.now() < retryDeadline)) return r;
+    spawnSync('sleep', ['2']);
+  }
+}
+
+function runOnce(
+  toolName: string,
+  input: Record<string, unknown>,
+  opts: { timeout?: number },
+): { ok: boolean; stdout: string; stderr: string; connFailure?: boolean } {
   const r = spawnSync(
     'curl',
     [
@@ -57,7 +78,12 @@ export function runAdminToolHttp(
     },
   );
   if (r.status !== 0) {
-    return { ok: false, stdout: r.stdout ?? '', stderr: `curl exited ${r.status}: ${r.stderr ?? ''}` };
+    return {
+      ok: false,
+      stdout: r.stdout ?? '',
+      stderr: `curl exited ${r.status}: ${r.stderr ?? ''}`,
+      connFailure: r.status !== null && CURL_CONN_FAILURES.has(r.status),
+    };
   }
   const out = r.stdout ?? '';
   const nl = out.lastIndexOf('\n');
