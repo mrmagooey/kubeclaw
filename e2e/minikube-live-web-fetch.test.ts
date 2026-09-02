@@ -219,22 +219,30 @@ describe('Minikube-live: Story 166 — web_fetch tool job dispatched via LLM dir
       // the chance that even Gemma-4-E4B-it-Q4_0 picks web_fetch.
       // Target: https://en.wikipedia.org/wiki/Mottainai — a stable article
       // containing the distinctive phrase "Maathai" (AC4 proxy).
-      const postPromise = postMessage(
+      const directive =
         'You MUST call the web_fetch tool with url=https://en.wikipedia.org/wiki/Mottainai. ' +
         'Do not call any other tool. Do not respond with any text — only ' +
-        'call web_fetch with url=https://en.wikipedia.org/wiki/Mottainai right now.',
-      );
+        'call web_fetch with url=https://en.wikipedia.org/wiki/Mottainai right now.';
 
-      const testStartMs = Date.now();
+      let testStartMs = Date.now();
       let podName: string | null = null;
       try {
-        // AC1 proxy: POST returns 200 (the channel pod accepted the message).
-        const res = await postPromise;
-        expect(res.status, 'POST /message returned unexpected status').toBe(200);
+        // The live LLM sometimes answers in prose without calling the tool
+        // (full-suite run 2, 2026-09-02). The product path is exercised the
+        // moment it does call it, so give the directive up to three turns.
+        for (let attempt = 1; attempt <= 3 && !podName; attempt++) {
+          testStartMs = Date.now();
+          // AC1 proxy: POST returns 200 (the channel pod accepted the message).
+          const res = await postMessage(directive);
+          expect(res.status, 'POST /message returned unexpected status').toBe(200);
 
-        // AC2 proxy: a browser-category sidecar tool pod appears within 90 s.
-        // The primary label on pod template is app=kubeclaw-sidecar-tool.
-        podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 90_000, testStartMs);
+          // AC2 proxy: a browser-category sidecar tool pod appears. The
+          // primary label on the pod template is app=kubeclaw-sidecar-tool.
+          podName = await waitForToolPod('app=kubeclaw-sidecar-tool', 75_000, testStartMs);
+          if (!podName) {
+            console.warn(`web_fetch directive attempt ${attempt}: no tool pod — LLM did not call the tool`);
+          }
+        }
         expect(
           podName,
           'No kubeclaw-sidecar-tool pod appeared within 90 s after web_fetch directive (Story 166 AC2)',
