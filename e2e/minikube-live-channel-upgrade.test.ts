@@ -102,6 +102,7 @@ import {
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
 import { postChat429Retry } from './lib/admin-chat.js';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -344,8 +345,26 @@ async function driveUpgrade(
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   let answered = false;
+  let restarted = false;
   while (Date.now() < deadline) {
     if (done()) return true;
+    // The upgrade agent's own model occasionally ends its loop without
+    // committing (full-suite run 6: Job created, `Job completed successfully`
+    // 111 s later, no commit, no question -- cause 52). If the Job has
+    // finished and the outcome is not there, start the upgrade again once
+    // through /tools; runUpgrade reaps the finished prior Job itself.
+    if (!restarted && jobFinished(UPGRADE_JOB_NAME)) {
+      restarted = true;
+      answered = false;
+      console.warn('upgrade Job finished without the expected outcome; re-running upgrade_channel once');
+      const r = runAdminToolHttp('upgrade_channel', {
+        instance_name: INSTANCE_NAME,
+        target_manifest_hash: V2_MANIFEST_HASH,
+      });
+      if (!r.ok) throw new Error(`upgrade_channel restart failed: ${r.stderr}`);
+      await sleep(3000);
+      continue;
+    }
     if (!answered) {
       const logs = kubectl([
         'logs', '-n', NAMESPACE, `job/${UPGRADE_JOB_NAME}`, '--tail=200',

@@ -2609,3 +2609,12 @@ tool; that file now retries) and telegram AC1b (cause 51). Cause 49
 confirmed closed: zero networkpolicy 403s in the run-5 capture. Everything
 from runs 2-4 held, including hash-mismatch TOCTOU (5/5) and http-echo.
 Run 6 launched on the browser/telegram changes.
+
+## Full run 6 (in progress): `channel-upgrade` 5 failures on the same image that passed it in run 5
+
+Capture: upgrade Job created 10:33:48, `Job completed successfully` 111 s later,
+no commit, no question. **Cause 52** = cause 50 on the upgrade path: the
+upgrade agent's model ended its loop without acting. `driveUpgrade()` now
+re-runs `upgrade_channel` once via `/tools` when the upgrade Job finishes
+without the expected outcome (runUpgrade reaps the finished prior Job). Four
+of the five failures cascaded from the first.
