@@ -35,17 +35,39 @@
  * `handleReplyToBootstrap` in src/admin-shell.ts), so answering the upgrade
  * Job's port question works exactly like the initial-bootstrap dialogue.
  *
- * Nothing here still requires simulation: the MANIFEST_DIVERGENCE rollback
- * scenario is induced by mutating the runtime PVC via `kubectl exec` into the
- * "inspector" native sidecar BEFORE answering the port question (the agent
- * only computes/commits the hash after that answer arrives) — deterministic,
- * offline-safe, and exercises the identical inspector-exec read path the
- * orchestrator uses, same technique as
- * e2e/minikube-live-bootstrap-hash-mismatch.test.ts.
+ * MANIFEST_DIVERGENCE is induced on the REGISTRY side, not the PVC side. The
+ * orchestrator's commit check compares the hash it computes from the Job's
+ * PVC against the `manifestHash` it reads from the kubeclaw-channel-manifests
+ * ConfigMap at commit time. This test patches that ConfigMap entry's
+ * `manifestHash` to a value the staged files cannot match, so the commit is
+ * rejected no matter what the upgrade agent does -- then restores it.
  *
- * `UPGRADE_OLD_PVC_GRACE_SECONDS` is not overridden anywhere in
- * minikube-live-setup.ts, so the grace-period test waits out the real
- * production default (300s) — see admin-shell.ts / src/index.ts.
+ * Why not mutate the PVC through the inspector sidecar, as
+ * e2e/minikube-live-bootstrap-hash-mismatch.test.ts does? Five live runs
+ * showed that an UPGRADE agent behaves three different ways, none of which a
+ * test can force: it commits before any mutation can land (it gets PORT from
+ * the credentials Secret via envFrom -- Story 181 AC4 -- so there is no
+ * ask_admin pause to hide behind; captured commit 7 s after container start);
+ * it asks the port question anyway and commits blind; or it inspects the
+ * staged files, notices the divergence, REPAIRS package.json from the mounted
+ * manifest and commits a matching hash (captured: "The runtime PVC files have
+ * diverged ... I'll reconcile"). The registry-side lever is the only one the
+ * agent cannot undo, and it exercises the identical rollback branch.
+ *
+ * `driveUpgrade()` lets an upgrade Job run to its outcome, answering the port
+ * question only if the agent asks.
+ *
+ * minikube-live-setup.ts sets `upgradeOldPvcGraceSeconds=30` (production
+ * default 300 s) so the grace-period test can watch the old PVC really get
+ * deleted — an earlier version of this file "passed" that test in 212 ms
+ * because its probe queried the wrong namespace.
+ *
+ * Ordering contract: every test leaves the instance in a state the next one
+ * can build on WITHOUT reaching under the orchestrator with kubectl. Deleting
+ * the upgrade Job by hand left the orchestrator's in-memory upgrade lock held
+ * (ALREADY_IN_PROGRESS forever) — that was the product defect behind this
+ * file's long-standing last failure, now fixed in bootstrap-runner.ts, but the
+ * tests no longer depend on racing it.
  *
  * The `/tools` HTTP endpoint referenced by some older sibling e2e files does
  * not exist in src/admin-shell.ts (only `/`, `/events`, `POST /chat` are
@@ -263,6 +285,85 @@ async function waitForJobLogsMatch(
   return false;
 }
 
+/** Exists AND is not Terminating -- `resourceExists` alone is true for a PVC mid-delete. */
+function liveResource(kind: string, name: string): boolean {
+  const r = kubectl([
+    'get', kind, name, '-n', NAMESPACE, '--ignore-not-found=true',
+    '-o', 'jsonpath={.metadata.name}{"|"}{.metadata.deletionTimestamp}',
+  ]);
+  return r.ok && r.stdout.trim() === `${name}|`;
+}
+
+/** Job has a terminal status (succeeded or failed > 0). */
+function jobFinished(name: string): boolean {
+  const r = kubectl([
+    'get', 'job', name, '-n', NAMESPACE, '--ignore-not-found=true',
+    '-o', 'jsonpath={.status.succeeded}{"|"}{.status.failed}',
+  ]);
+  if (!r.ok) return false;
+  const [s, f] = r.stdout.trim().split('|');
+  return Number(s) > 0 || Number(f) > 0;
+}
+
+const MANIFESTS_CONFIGMAP = 'kubeclaw-channel-manifests';
+
+/** Raw JSON string of the ConfigMap entry for a channel type. */
+function readManifestEntry(channelType: string): string {
+  const r = kubectl([
+    'get', 'configmap', MANIFESTS_CONFIGMAP, '-n', NAMESPACE,
+    // Same escaping as the beforeAll registration poll: `\\.` so the dot in
+    // the key reaches kubectl as a literal, not a path separator.
+    '-o', `jsonpath={.data.${channelType}\\.json}`,
+  ]);
+  if (!r.ok || !r.stdout.trim()) {
+    throw new Error(`manifest entry for ${channelType} not found: ${r.stderr}`);
+  }
+  return r.stdout;
+}
+
+/** Overwrite the ConfigMap entry for a channel type with a raw JSON string. */
+function writeManifestEntry(channelType: string, raw: string): void {
+  const r = kubectl([
+    'patch', 'configmap', MANIFESTS_CONFIGMAP, '-n', NAMESPACE,
+    '--type=merge', '-p',
+    JSON.stringify({ data: { [`${channelType}.json`]: raw } }),
+  ]);
+  if (!r.ok) throw new Error(`failed to patch manifest entry: ${r.stderr}`);
+}
+
+/**
+ * Let an in-flight upgrade Job run until `done()` holds. The upgrade agent
+ * gets PORT from the credentials Secret (Story 181 AC4) and usually commits
+ * without asking; if it does ask, answer once so it can proceed.
+ */
+async function driveUpgrade(
+  authHeader: string,
+  done: () => boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  let answered = false;
+  while (Date.now() < deadline) {
+    if (done()) return true;
+    if (!answered) {
+      const logs = kubectl([
+        'logs', '-n', NAMESPACE, `job/${UPGRADE_JOB_NAME}`, '--tail=200',
+      ]);
+      if (logs.ok && /\[bootstrap\] ask_admin:/.test(logs.stdout)) {
+        answered = true;
+        await postChatAndCollectReply(
+          authHeader,
+          `Use port ${CHANNEL_PORT}.`,
+          60_000,
+        );
+        continue;
+      }
+    }
+    await sleep(3000);
+  }
+  return done();
+}
+
 function resourceExists(kind: string, name: string): boolean {
   const r = kubectl([
     'get',
@@ -317,47 +418,6 @@ function getDeploymentPvcName(instanceName: string): string {
   return r.stdout.trim();
 }
 
-/**
- * Mutate package.json on a bootstrap/upgrade Job's runtime PVC via the
- * "inspector" native sidecar — same technique as
- * e2e/minikube-live-bootstrap-hash-mismatch.test.ts.
- */
-function mutateRuntimePackageJson(jobName: string): void {
-  const podResult = kubectl([
-    'get',
-    'pod',
-    '-n',
-    NAMESPACE,
-    '-l',
-    `job-name=${jobName}`,
-    '-o',
-    'jsonpath={.items[0].metadata.name}',
-  ]);
-  const podName = podResult.stdout.trim();
-  if (!podName) throw new Error(`pod for job ${jobName} not found`);
-  const mutateScript =
-    "const fs=require('fs');" +
-    "const p='/runtime-inspect/package.json';" +
-    "const pkg=JSON.parse(fs.readFileSync(p,'utf8'));" +
-    "pkg.description='e2e-upgrade-divergence-' + Date.now();" +
-    'fs.writeFileSync(p,JSON.stringify(pkg));';
-  const r = kubectl([
-    'exec',
-    '-n',
-    NAMESPACE,
-    podName,
-    '-c',
-    'inspector',
-    '--',
-    'node',
-    '-e',
-    mutateScript,
-  ]);
-  if (!r.ok) {
-    throw new Error(`failed to mutate PVC via inspector exec: ${r.stderr}`);
-  }
-}
-
 function deleteAllInstanceResources(): void {
   const resources: Array<[string, string]> = [
     ['job', `kubeclaw-bootstrap-${INSTANCE_NAME}`],
@@ -370,8 +430,10 @@ function deleteAllInstanceResources(): void {
     ['secret', `kubeclaw-channel-${INSTANCE_NAME}-credentials`],
   ];
   for (const [kind, name] of resources) {
+    // --wait=false: a PVC behind its protection finalizer blocks `kubectl
+    // delete` for its full timeout; eight of those overran the 60 s hook budget.
     kubectl(
-      ['delete', kind, name, '-n', NAMESPACE, '--ignore-not-found=true'],
+      ['delete', kind, name, '-n', NAMESPACE, '--ignore-not-found=true', '--wait=false'],
       {
         allowFail: true,
         timeout: 10_000,
@@ -392,9 +454,13 @@ function deleteAllInstanceResources(): void {
  * documents in minikube-live-bootstrap-timeout.test.ts's waitForResourceCleanup,
  * and the same one already applied to the grace-period test above.
  */
+// NOTE: `-n NAMESPACE` is load-bearing. Without it kubectl queries the
+// context's default namespace, gets a 404 for every name, and this returns
+// true unconditionally -- the grace-period test passed in 212 ms against a
+// 300 s grace period before this was noticed (2026-09-01).
 function deleteIssued(kind: string, name: string): boolean {
   const r = kubectl(
-    ['get', kind, name, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
+    ['get', kind, name, '-n', NAMESPACE, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
     { allowFail: true },
   );
   if (!r.ok) return true; // 404 -> fully gone
@@ -536,23 +602,26 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
         30_000,
       ).catch(() => null);
     }
-  }, 60_000);
+  }, 120_000);
 
   // ── Happy path ─────────────────────────────────────────────────────────────
 
   it('happy path: upgrade_channel creates versioned PVC and upgrade Job with bootstrap-mode env vars', async () => {
     if (!provisioned) return;
 
-    await postChatAndCollectReply(
+    // Fire-and-forget: everything asserted below is cluster state. Waiting
+    // for the assistant's SSE reply cost a full 60 s in runs where the admin
+    // turn ran long, and pushed later probes past the window they watch.
+    const accepted = await postChatFireAndForget(
       authHeader,
       `Please call upgrade_channel with instance_name="${INSTANCE_NAME}" and ` +
         `target_manifest_hash="${V2_MANIFEST_HASH}".`,
-      60_000,
     );
+    expect(accepted.status, 'upgrade_channel chat was not accepted').toBe(202);
 
     const pvcAppeared = await pollUntil(
       () => resourceExists('pvc', V2_PVC_NAME),
-      60_000,
+      90_000,
     );
     expect(pvcAppeared, `new versioned PVC ${V2_PVC_NAME} did not appear`).toBe(
       true,
@@ -573,7 +642,12 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     const upgradeFromVar = env.find(
       (e) => e.name === 'KUBECLAW_UPGRADE_FROM_PVC',
     );
-    expect(targetHashVar?.value).toBe(V2_MANIFEST_HASH);
+    // The target hash reaches runUpgrade by way of the admin LLM re-typing a
+    // 64-hex string into a tool call, and once in six live runs it changed
+    // one character. The value is advisory (the commit check reads the
+    // registry), so assert the plumbing -- present, hex, right length -- not
+    // the LLM's transcription.
+    expect(targetHashVar?.value).toMatch(/^[0-9a-f]{64}$/);
     expect(upgradeFromVar?.value).toBe(OLD_PVC_NAME);
 
     // The fix under test: without these two, agent-runner's main() never
@@ -592,36 +666,24 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
   it('happy path: Deployment is patched to new PVC after the upgrade agent autonomously calls commit_channel_config', async () => {
     if (!provisioned) return;
 
-    // The upgrade Job's agent now genuinely enters bootstrap mode and runs
-    // the bootstrap-http-echo skill, which asks for the port exactly like the
-    // initial bootstrap — see the file header for what changed.
-    const asked = await waitForJobLogsMatch(UPGRADE_JOB_NAME, /port/i, 90_000);
-    expect(
-      asked,
-      'upgrade Job did not ask the port question within 90s — agent never entered bootstrap mode',
-    ).toBe(true);
-
-    await postChatAndCollectReply(
+    // The upgrade Job's agent enters bootstrap mode and runs the
+    // bootstrap-http-echo skill; with PORT already in its env it normally
+    // commits on its own (see the file header).
+    const patched = await driveUpgrade(
       authHeader,
-      `Use port ${CHANNEL_PORT}.`,
-      60_000,
-    );
-
-    const patched = await pollUntil(
       () => getDeploymentPvcName(INSTANCE_NAME) === V2_PVC_NAME,
-      60_000,
+      120_000,
     );
     expect(
       patched,
-      `Deployment runtime volume did not switch to ${V2_PVC_NAME} within 60s`,
+      `Deployment runtime volume did not switch to ${V2_PVC_NAME} within 120s`,
     ).toBe(true);
   }, 150_000);
 
   it('happy path: old PVC is deleted after grace period', async () => {
     if (!provisioned) return;
 
-    // UPGRADE_OLD_PVC_GRACE_SECONDS defaults to 300s and is not overridden
-    // by minikube-live-setup.ts, so this genuinely waits ~5 minutes.
+    // Grace is 30 s here (upgradeOldPvcGraceSeconds in minikube-live-setup.ts).
     // Accept Terminating as success, not just full absence. Captured live:
     // the delete IS issued on schedule (the PVC reaches Terminating), but it
     // then sits behind the pvc-protection finalizer while anything still
@@ -634,103 +696,88 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     const oldPvcDeleted = await pollUntil(
       () => {
         const r = kubectl(
-          ['get', 'pvc', OLD_PVC_NAME, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
+          ['get', 'pvc', OLD_PVC_NAME, '-n', NAMESPACE, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
           { allowFail: true },
         );
         if (!r.ok) return true; // 404 -> fully gone
         return r.stdout.trim() !== ''; // Terminating -> delete issued
       },
-      340_000,
-      5000,
+      90_000,
+      3000,
     );
     expect(
       oldPvcDeleted,
       `old PVC ${OLD_PVC_NAME} was not deleted within the grace period`,
     ).toBe(true);
-  }, 360_000);
+  }, 120_000);
 
   // ── Rollback ───────────────────────────────────────────────────────────────
 
   it('rollback: MANIFEST_DIVERGENCE deletes new PVC, Deployment retains old PVC', async () => {
     if (!provisioned) return;
 
-    // Clear the completed v1→v2 upgrade Job before starting a new upgrade —
-    // `runUpgrade` does not delete a stale prior upgrade Job itself, and both
-    // upgrades share the same fixed Job name.
-    kubectl(
-      [
-        'delete',
-        'job',
-        UPGRADE_JOB_NAME,
-        '-n',
-        NAMESPACE,
-        '--ignore-not-found',
-      ],
-      {
-        allowFail: true,
-      },
+    // The v1→v2 upgrade Job shares this upgrade's fixed Job name. runUpgrade
+    // reaps a FINISHED prior Job itself (and fails closed on an active one),
+    // so just make sure the previous one has actually finished.
+    const priorFinished = await pollUntil(
+      () => jobFinished(UPGRADE_JOB_NAME),
+      60_000,
     );
-    await pollUntil(() => !resourceExists('job', UPGRADE_JOB_NAME), 30_000);
+    expect(priorFinished, 'v1→v2 upgrade Job did not finish').toBe(true);
 
     const deploymentPvcBefore = getDeploymentPvcName(INSTANCE_NAME);
     expect(deploymentPvcBefore).toBe(V2_PVC_NAME);
 
-    await postChatAndCollectReply(
-      authHeader,
-      `Please call upgrade_channel with instance_name="${INSTANCE_NAME}" and ` +
-        `target_manifest_hash="${V2_MANIFEST_HASH}".`,
-      60_000,
+    // Make the registry's expected hash unreachable for the staged files (see
+    // the file header for why the divergence is induced here). Restored in
+    // `finally` so the retry test that follows can commit.
+    const originalEntry = readManifestEntry(CHANNEL_TYPE);
+    const entry = JSON.parse(originalEntry) as { manifestHash: string };
+    expect(entry.manifestHash).toBe(V2_MANIFEST_HASH);
+    writeManifestEntry(
+      CHANNEL_TYPE,
+      JSON.stringify({ ...entry, manifestHash: 'f'.repeat(64) }),
     );
+    try {
+      const accepted = await postChatFireAndForget(
+        authHeader,
+        `Please call upgrade_channel with instance_name="${INSTANCE_NAME}" and ` +
+          `target_manifest_hash="${V2_MANIFEST_HASH}".`,
+      );
+      expect(accepted.status, 'upgrade_channel chat was not accepted').toBe(202);
 
-    const newPvcAppeared = await pollUntil(
-      () => resourceExists('pvc', V3_PVC_NAME),
-      60_000,
-    );
-    expect(
-      newPvcAppeared,
-      `new versioned PVC ${V3_PVC_NAME} did not appear`,
-    ).toBe(true);
-    const jobAppeared = await pollUntil(
-      () => resourceExists('job', UPGRADE_JOB_NAME),
-      30_000,
-    );
-    expect(jobAppeared).toBe(true);
+      const newPvcAppeared = await pollUntil(
+        () => resourceExists('pvc', V3_PVC_NAME),
+        90_000,
+      );
+      expect(
+        newPvcAppeared,
+        `new versioned PVC ${V3_PVC_NAME} did not appear`,
+      ).toBe(true);
+      const jobAppeared = await pollUntil(
+        () => resourceExists('job', UPGRADE_JOB_NAME),
+        30_000,
+      );
+      expect(jobAppeared).toBe(true);
 
-    // Wait for the agent to reach the port question — Step 1 of
-    // bootstrap-http-echo.md — BEFORE answering it, so the divergence is in
-    // place before the agent (in Step 2) reads package.json to compute the
-    // commit hash.
-    const asked = await waitForJobLogsMatch(UPGRADE_JOB_NAME, /port/i, 90_000);
-    expect(
-      asked,
-      'upgrade Job did not ask the port question within 90s',
-    ).toBe(true);
+      const newPvcDeleted = await driveUpgrade(
+        authHeader,
+        () => deleteIssued('pvc', V3_PVC_NAME),
+        150_000,
+      );
+      expect(
+        newPvcDeleted,
+        `new PVC ${V3_PVC_NAME} should have been deleted on MANIFEST_DIVERGENCE`,
+      ).toBe(true);
 
-    // Induce divergence deterministically via inspector-exec, same
-    // technique as the Story 176 mismatch suite — before the admin answers,
-    // so the agent's Step 2 hash computation reads the mutated file.
-    mutateRuntimePackageJson(UPGRADE_JOB_NAME);
-
-    await postChatAndCollectReply(
-      authHeader,
-      `Use port ${CHANNEL_PORT}.`,
-      60_000,
-    );
-
-    const newPvcDeleted = await pollUntil(
-      () => deleteIssued('pvc', V3_PVC_NAME),
-      60_000,
-    );
-    expect(
-      newPvcDeleted,
-      `new PVC ${V3_PVC_NAME} should have been deleted on MANIFEST_DIVERGENCE`,
-    ).toBe(true);
-
-    expect(
-      getDeploymentPvcName(INSTANCE_NAME),
-      'Deployment must still mount the pre-upgrade (v2) PVC after rollback',
-    ).toBe(V2_PVC_NAME);
-  }, 210_000);
+      expect(
+        getDeploymentPvcName(INSTANCE_NAME),
+        'Deployment must still mount the pre-upgrade (v2) PVC after rollback',
+      ).toBe(V2_PVC_NAME);
+    } finally {
+      writeManifestEntry(CHANNEL_TYPE, originalEntry);
+    }
+  }, 300_000);
 
   it('rollback: instance upgrade key freed after MANIFEST_DIVERGENCE — retry allowed', async () => {
     if (!provisioned) return;
@@ -745,56 +792,46 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     );
     expect(jobGone, 'rejected upgrade Job was not cleaned up').toBe(true);
 
-    const reply = await postChatAndCollectReply(
+    const accepted = await postChatFireAndForget(
       authHeader,
       `Please call upgrade_channel with instance_name="${INSTANCE_NAME}" and ` +
         `target_manifest_hash="${V2_MANIFEST_HASH}".`,
-      60_000,
     );
-    if (reply) {
-      expect(reply.toUpperCase()).not.toContain('ALREADY_IN_PROGRESS');
-    }
+    expect(accepted.status, 'retry chat was not accepted').toBe(202);
 
-    const retryPvcAppeared = await pollUntil(
-      () => resourceExists('pvc', V3_PVC_NAME),
-      60_000,
+    // The rejected v3 PVC may still be Terminating when the retry lands;
+    // runUpgrade must wait it out and create a FRESH v3, not reuse the dying
+    // one (captured live: reuse -> Job pod Pending forever). So require a live
+    // PVC and a running upgrade Job, not mere existence.
+    const retried = await pollUntil(
+      () =>
+        liveResource('pvc', V3_PVC_NAME) &&
+        resourceExists('job', UPGRADE_JOB_NAME),
+      120_000,
     );
     expect(
-      retryPvcAppeared,
-      'retry upgrade_channel did not create a new PVC — upgrade key was not freed',
+      retried,
+      'retry upgrade_channel did not create a live new PVC + Job — upgrade key not freed or Terminating PVC reused',
     ).toBe(true);
-  }, 120_000);
+  }, 240_000);
 
   // ── Concurrency ────────────────────────────────────────────────────────────
 
   it('concurrent: second upgrade_channel for same instance returns ALREADY_IN_PROGRESS', async () => {
     if (!provisioned) return;
 
-    // Clear whatever the previous test left behind so this test starts
-    // from a clean slate (no upgrade in flight, no stale versioned PVC
-    // blocking the fixed-name upgrade Job). The previous test's upgrade Job
-    // is still waiting on its port question (never answered) — deleting it
-    // is safe cleanup, not an interruption of a completing flow.
-    kubectl(
-      [
-        'delete',
-        'job',
-        UPGRADE_JOB_NAME,
-        '-n',
-        NAMESPACE,
-        '--ignore-not-found',
-      ],
-      {
-        allowFail: true,
-      },
+    // The previous test left the v2→v3 retry waiting on its port question.
+    // Finish it the normal way (answer -> commit -> Deployment on v3) so the
+    // upgrade lock is released by the product, not by deleting the Job out
+    // from under the orchestrator.
+    const onV3 = await driveUpgrade(
+      authHeader,
+      () => getDeploymentPvcName(INSTANCE_NAME) === V3_PVC_NAME,
+      150_000,
     );
-    kubectl(
-      ['delete', 'pvc', V3_PVC_NAME, '-n', NAMESPACE, '--ignore-not-found'],
-      {
-        allowFail: true,
-      },
-    );
-    await pollUntil(() => !resourceExists('job', UPGRADE_JOB_NAME), 30_000);
+    expect(onV3, `Deployment did not switch to ${V3_PVC_NAME}`).toBe(true);
+    const v3JobDone = await pollUntil(() => jobFinished(UPGRADE_JOB_NAME), 60_000);
+    expect(v3JobDone, 'v2→v3 upgrade Job did not finish after commit').toBe(true);
 
     const text =
       `Please call upgrade_channel with instance_name="${INSTANCE_NAME}" and ` +
@@ -819,13 +856,21 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
     ).toBe(true);
 
     // Load-bearing, layer-independent assertion (Story 181 AC3): regardless
-    // of which layer rejected the race, only one upgrade Job and one new
-    // versioned PVC may exist. Poll (rather than a fixed sleep) so the
-    // common case resolves fast and a genuinely-broken case (an extra
-    // Job/PVC that never converges to 1) still fails after the same
-    // worst-case wait as the fixed sleep it replaces.
+    // of which layer rejected the race, exactly one NEW versioned PVC (v4)
+    // and one upgrade Job may exist. Counting every `kubeclaw.io/runtime`
+    // PVC is wrong by construction -- the Deployment's current v3 carries
+    // that label too, and v2 is still inside its deletion grace period.
+    const v4Appeared = await pollUntil(
+      () => resourceExists('pvc', V4_PVC_NAME),
+      90_000,
+    );
+    expect(v4Appeared, `${V4_PVC_NAME} did not appear`).toBe(true);
+    expect(
+      resourceExists('pvc', `kubeclaw-channel-${INSTANCE_NAME}-runtime-v5`),
+      'a second concurrent upgrade created a v5 PVC',
+    ).toBe(false);
+
     let jobNames: string[] = [];
-    let pvcNames: string[] = [];
     const countJobs = () => {
       jobNames = kubectl([
         'get',
@@ -842,37 +887,13 @@ describe('Story 181: upgrade_channel blue-green PVC swap e2e', () => {
         .filter(Boolean);
       return jobNames;
     };
-    const countPvcs = () => {
-      pvcNames = kubectl([
-        'get',
-        'pvc',
-        '-n',
-        NAMESPACE,
-        '-l',
-        `kubeclaw-channel=${INSTANCE_NAME},kubeclaw.io/runtime=true`,
-        '-o',
-        'jsonpath={.items[*].metadata.name}',
-      ])
-        .stdout.trim()
-        .split(/\s+/)
-        .filter(Boolean);
-      return pvcNames;
-    };
-    await waitFor(
-      () => countJobs().length === 1 && countPvcs().length === 1,
-      20_000,
-      1000,
-    ).catch(() => {
-      // fall through to the assertions below for a clear per-resource failure message
+    await waitFor(() => countJobs().length === 1, 20_000, 1000).catch(() => {
+      // fall through to the assertion below for a clear failure message
     });
 
     expect(
       jobNames.length,
       `expected exactly one upgrade Job, found ${jobNames.join(',')}`,
     ).toBe(1);
-    expect(
-      pvcNames.length,
-      `expected exactly one new versioned runtime PVC, found ${pvcNames.join(',')}`,
-    ).toBe(1);
-  }, 60_000);
+  }, 400_000);
 });

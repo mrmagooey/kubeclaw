@@ -420,10 +420,10 @@ describe('Minikube-live: task-scheduler subsystem via Redis IPC', () => {
         scheduleResultStream,
       );
 
-      // Wait for any rejection signal — scheduleTaskDirect only writes to
-      // resultStream on rejection, not on success
-      // (src/runtime/direct-llm-runner.ts:576-601).
-      // null = timeout = accepted (success path); non-null = check for rejection.
+      // The orchestrator writes to resultStream on BOTH outcomes: a
+      // "Scheduled task ..." line on success and a rejection reason otherwise
+      // (src/k8s/ipc-redis.ts, `schedule_task` branch). null = the watcher did
+      // not answer in the window; non-null = check for rejection.
       const scheduleResult = await readResultStream(
         redis!,
         scheduleResultStream,

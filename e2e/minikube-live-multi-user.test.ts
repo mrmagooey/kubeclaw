@@ -522,8 +522,10 @@ describe('Minikube-live: multi-user isolation', () => {
         'resultStream', scheduleResultStream,
       );
 
-      // On success, the orchestrator does NOT write to resultStream
-      // (src/runtime/direct-llm-runner.ts:576-601). A non-null result = rejection.
+      // The orchestrator writes to resultStream on BOTH outcomes: a
+      // "Scheduled task ..." line on success and a rejection reason otherwise
+      // (src/k8s/ipc-redis.ts, `schedule_task` branch). A null result here
+      // means the watcher did not answer within the window, not "accepted".
       const scheduleResult = await readResultStream(redis!, scheduleResultStream, 5_000);
       if (scheduleResult !== null) {
         expect(
@@ -531,7 +533,6 @@ describe('Minikube-live: multi-user isolation', () => {
           `orchestrator rejected alice's schedule_task: ${scheduleResult}`,
         ).not.toMatch(/task limit reached|already exists|rejected|error/i);
       }
-      // null = timeout = task was accepted.
 
       // Confirm alice's task was registered by polling orchestrator logs.
       // The orchestrator logs the taskId when it persists the task

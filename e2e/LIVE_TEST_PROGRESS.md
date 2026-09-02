@@ -1975,3 +1975,182 @@ rather than observed, which is why I captured instead of acting on it.
 | `channel-telegram-bootstrap` | 2/3/0 | **PASS 2 passed / 3 skipped** |
 
 Product defects fixed: 22, 23, 24, 25.
+
+---
+
+# 2026-09-01 — `multi-user` 0/0/5 -> **PASS 4 passed / 1 skipped**
+
+The one skip is the deliberate `it.skip` (capability ACL, covered by
+`capabilities` #6/#8). Run: 155s.
+
+**Prior all-skip cause (reviewer, evidence-based):** `getChannelPodName()`
+selected `app=kubeclaw-channel-http`, a Deployment that never exists, and threw
+out of `beforeAll` — fixed in `eff9f53` (2026-08-31). This run's log confirms the
+real name (`svc/kubeclaw-channel-e2e-http`).
+
+**Reviewer verdict on the task-isolation test was WRONG, and worth recording
+why.** It called the 416 ms pass vacuous, reasoning that the success path must
+block >= 5 s because "the orchestrator does NOT write to resultStream on
+success". That claim came from a comment *in the test file itself* — and the
+comment is false: the `schedule_task` branch in `src/k8s/ipc-redis.ts` writes a
+`Scheduled task ...` result on success. Reproduced the exact probe against the
+live cluster: `list_tasks` answered in **5 ms**. The early-return path would
+take ~1 ms, not 416 ms; 416 ms is one `kubectl logs` round-trip, i.e. the full
+path ran. Same trap as `export.test.ts`: an in-file comment stated as fact,
+believed by the next reader. Corrected the comment in both `multi-user` and
+`tasks` (which carried the identical wrong claim).
+
+Reviewer's second flag stands and is worth a look later: in-test
+`console.warn` output does not appear in the verbose log (globalSetup output
+does), so "no warning in the log" is not evidence of anything in this suite.
+
+---
+
+# `channel-upgrade` — re-opened with capture; the "coupling" was five specific faults
+
+Previous session stopped this file as "tests share mutable state, needs a
+design call". Ran it once more with a 10 s state snapshot loop + orchestrator
+log follow (`/tmp/kc-capture-upgrade.sh`). Result before any change:
+**5 passed / 1 failed + afterAll hook timeout**, and three of the five passes
+were vacuous. Every fault below is confirmed by the capture, not inferred.
+
+## Harness faults (test file)
+
+| # | fault | evidence |
+|---|---|---|
+| H1 | `deleteIssued()` and the grace-period probe ran `kubectl get` with **no `-n`**; kubectl context ns is `default` -> 404 -> "deleted" for every name | grace-period test passed in **212 ms** against a 300 s grace. Three assertions vacuous (grace, v3-deleted, Job-cleaned-up). The earlier "cause 20" fix passed for the wrong reason. |
+| H2 | concurrent test asserted exactly ONE PVC labelled `kubeclaw.io/runtime=true` | every runUpgrade-created PVC carries that label, including the one the Deployment mounts; the count is >= 2 after any successful upgrade, by construction |
+| H3 | `mutateRuntimePackageJson` picked `items[0]` by `job-name` label | orphaned Succeeded pod from the prior Job of the same fixed name was still listed (see P3) |
+| H4 | afterAll: eight `kubectl delete` calls each block on a finalizer up to 10 s | `Hook timed out in 60000ms` |
+| H5 | concurrent test `kubectl delete job` under the orchestrator, then expected a new upgrade | that is exactly what trips P1 |
+
+## Product faults (confirmed live)
+
+| # | fault | capture |
+|---|---|---|
+| P1 | `<instance>:upgrade` lock never released when the Job fails (non-deadline) or disappears. `waitForJobCompletion` RETURNS on NotFound, and `waitForBootstrapJobCompletion` only cleans up on DeadlineExceeded. | `Job not found, may have been cleaned up` -> `bootstrap Job completed successfully` -> next call: `runUpgrade: upgrade already in progress` -> 0 Jobs, test 6 fails. With cause 25 now making an aborted agent exit 1, this also bites a plain failed bootstrap. A unit test *asserted* this behaviour ("instance is NOT freed ... on non-deadline error") — inverted. |
+| P2 | `runUpgrade` reused an existing versioned PVC without checking `deletionTimestamp` | retry after MANIFEST_DIVERGENCE: `new runtime PVC already exists, reusing` on a Terminating v3 -> Job pod `xm69q` **Pending for the remaining 10 min** and, being scheduled, it held the pvc-protection finalizer: deadlock. |
+| P3 | API `deleteNamespacedJob` without `propagationPolicy` **orphans the pod** (API default is Orphan; kubectl's is Background) | divergence-rejected Job's pod `s7lwd` listed Succeeded for 11 snapshots after the Job was gone |
+| P4 | fixed upgrade Job name: a second upgrade of the same channel 409s against the first one's completed Job until TTL | the test worked around it with a manual `kubectl delete job` — a real admin has no such step |
+
+Fixes: P1 — release both lock keys whenever the watcher exits without a commit
+(no-op on the success path, where the commit handler already released), record
+terminal `error`. P2 — wait (bounded 60 s) for a Terminating PVC to clear, then
+create; throw if it does not. P3 — `propagationPolicy: 'Background'` on all four
+orchestrator-side Job deletes. P4 — `runUpgrade` reaps a FINISHED prior Job of
+the same name (Background) and fails closed on an active one. Unit: +7 tests,
+`bootstrap-runner.test.ts` 120/120, integration 28/28.
+
+Harness: `-n NAMESPACE` on both probes (H1); `liveResource()` (exists AND not
+Terminating) for the retry assertion; test 6 now COMPLETES the retry upgrade
+through the admin dialogue (v3 committed) and races v3 -> v4, asserting v4
+exists, v5 does not, one Job (H2, H5); Running-only pod selection (H3);
+`--wait=false` + 120 s afterAll (H4). Chart gains `upgradeOldPvcGraceSeconds`
+(env `UPGRADE_OLD_PVC_GRACE_SECONDS`), set to 30 in minikube-live-setup so the
+grace test measures a real deletion in ~30 s instead of 300.
+
+Note on the earlier stop decision: it was right to stop patching, but the
+diagnosis ("coupling, needs isolation") was wrong. With the probes actually
+measuring, the ordering contract holds; nothing needed a fresh instance per
+test. What it needed was one capture.
+
+The 300 s grace deletion itself works: the capture shows the base PVC go
+Terminating exactly at the 5-minute mark.
+
+## Runs 2-3 after the fixes: the probes now measure, and measured a new fault
+
+Run 2 (all fixes above): **4 passed / 2 failed**. The three vacuous passes
+became real; P1-P4 fixes verified live (`reaping finished prior upgrade Job`
+appears before the v3->v4 create; no `already in progress`; no orphaned pod).
+New failures: MANIFEST_DIVERGENCE test -- "v3 should have been deleted" -- and
+its downstream retry test. Orchestrator: `independently computed PVC hash`
+with **expectedHash === actualHash**, then `channel upgraded successfully`.
+The mutation never reached the hash.
+
+Run 3 (partial, with per-pod log follow + a 10 s `cat package.json` through
+the inspector): reproduced. Snapshots of the v3 pod's package.json show NO
+`description` field at any point through the commit. The pod log has the
+answer, verbatim from the agent:
+
+> Upgrade mode: existing credential `PORT=18785` was already set in the
+> environment, so no admin question was needed
+
+**Cause 27 (TEST PREMISE):** an upgrade Job gets the instance's credentials
+Secret via `envFrom` (Story 181 AC4). The agent sees PORT, skips `ask_admin`,
+hashes and commits within ~10 s of container start. The test waited on
+`/port/i` (which matched that very chatter) and mutated afterwards -- after
+the hash. Run 1 diverged only because that run's LLM chose to ask anyway.
+There is no admin-controlled pause on an upgrade to hide a mutation behind.
+
+Fix: mutate the instant the `bootstrap` container reports Running (staging is
+a regular init container, already complete; the agent needs several LLM
+turns before its hash step), and a `driveUpgrade()` helper that lets every
+upgrade run to its outcome, answering the port question only if the agent
+asks. Applied to the happy-path patch test, the divergence test and the
+concurrent test's completion step.
+
+**Reviewer note.** The reviewer (working from the diff, not the logs -- I had
+deleted the run-2 capture when relaunching) ranked "stale reaped pod still
+Running, `items[0]` picked the wrong one" first. The run-3 capture refutes it:
+the prior pod was Succeeded before the new one existed, and only one pod ever
+carried the label. Its answer on `kubectl logs job/<name>` defaulting was
+correct and useful. Same lesson as always: the reviewer flagged its ranking as
+inferred, and one direct observation (package.json through the inspector, on
+a timer) beat the whole ranked list. Keep capture dirs per run.
+
+## Runs 4-5: the upgrade agent can also REPAIR the divergence
+
+Run 4 (mutate on bootstrap-container-start): 4/2. The new container probe never
+fired -- not a probe bug (verified the jsonpath on a live pod) but a
+sequencing one: every `postChatAndCollectReply` in that run hit its full
+60 s without seeing an assistant SSE event, so the probe started after the
+pod's 45 s Running window had closed. The agent committed **7 s** after
+container start. Fix: those chats are fire-and-forget (everything asserted is
+cluster state), and the probe watches the inspector sidecar, which is up a
+beat before the agent container.
+
+Run 5 (mutate on inspector-start): 3/3, and the capture is conclusive. The
+inspector snapshots show the `description` field PRESENT at 18:53:00 and
+18:53:11, GONE at 18:53:23, commit at 18:53:35 over the pristine file. The
+agent's own log:
+
+> The runtime package files on the PVC have diverged from the channel
+> manifest -- there's an extraneous `description` ... I'll reconcile the
+> runtime ... The runtime PVC now matches the canonical manifest.
+
+**Cause 28 (TEST PREMISE, final form).** Across five runs the upgrade agent
+did three different things with a PVC mutation: committed before it landed
+(runs 2-4), asked the port question and committed blind (run 1 -- the only
+"pass"), and inspected, repaired and committed a matching hash (run 5). None
+of these is a defect; the orchestrator's independent recompute is *designed*
+to be agent-proof. But it means the PVC-side lever is not a test lever at all
+against a live LLM. The grace-period test, by contrast, now takes a real 29 s.
+
+Fix: induce the divergence on the REGISTRY side. The commit check reads
+`manifestHash` from the kubeclaw-channel-manifests ConfigMap at commit time
+(`getManifestHash`), and the reconciler rewrites that ConfigMap only at
+startup and on `register_channel_manifest` (verified). The test patches the
+entry's `manifestHash` to `f*64` before calling upgrade_channel and restores
+it in `finally`. Whatever the agent commits, the orchestrator must reject --
+same rollback branch, deterministic, no dependence on LLM behaviour.
+
+Harness note: chaining the run launch inside the background waiter meant the
+waiter's 10-min kill took the run with it. Launch in its own call.
+
+## Run 7: `channel-upgrade` **6 / 6 PASS** (EXIT 0) — for the right reasons
+
+Orchestrator capture, in order: v1->v2 commit; `reaping finished prior
+upgrade Job` (P4); `MANIFEST_DIVERGENCE — hard-rejecting commit` on the
+registry-tampered v2->v3 (cause 28 lever); retry v2->v3 `upgraded
+successfully` (P1/P2: lock free, fresh PVC); reap again before the concurrent
+v3->v4. Grace test 33 s (real). Divergence test 46 s. No `already in
+progress`, no orphaned pods.
+
+Run 6 (thrown away -- my `readManifestEntry` jsonpath lost a backslash
+through the Python heredoc; the reviewer caught it before the run finished)
+also produced a genuinely new one-off: the admin LLM **mistyped one hex
+character** relaying the 64-char target hash into `upgrade_channel`. The value
+is advisory (the commit check reads the registry), so the env assertion now
+checks shape, not the LLM's transcription.
+
+Reliability: re-running (rule: 3x after a fix). Unit suite 3863/3863.
