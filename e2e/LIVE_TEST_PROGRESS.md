@@ -2642,3 +2642,24 @@ right after installing a runtime http capability (581 ms into the test).
 The browser and telegram fixes from run 5 held. Run 6 was the slowest run
 (80 min); resizing minikube from 4 CPU / 8 GiB to 8 CPU / 16 GiB at this
 boundary before run 7.
+
+## Cluster incident (11:48-11:55) and sizing
+
+Attempted the resize with `minikube stop && minikube start --cpus 8 --memory
+16384`. Two things I should have known: the docker driver ignores new
+CPU/memory on an existing profile (delete + recreate is the only way), and a
+plain `minikube start` comes up WITHOUT the suite's required Cilium CNI, so
+the next globalSetup's `ensureMinikube` deleted and recreated the cluster on
+its own -- at its hardcoded 4 CPU / 8192 MiB. The `kubeclaw` namespace's
+long-running deployment (orchestrator, redis, broker; ~3d20h old) was lost
+with it. Stopped that recreate mid-start; `ensureMinikube` now reads
+`KUBECLAW_LIVE_MINIKUBE_CPUS` / `KUBECLAW_LIVE_MINIKUBE_MEMORY` (defaults
+unchanged), and run 7 recreates at 8 / 16384. Lesson recorded: only touch the
+cluster through the setup script.
+
+Open from run 6: `http-misc` -- the capability was removed via the
+task-requests stream 6.6 s after install by something other than this file
+(its afterAll runs later; no other file names `test-http-echo`). The
+channel pod's LLM has a `remove_capability` tool (direct-llm-runner.ts) --
+a candidate source; the stream handler's log now needs the requesting group
+to tell. Watching run 7.

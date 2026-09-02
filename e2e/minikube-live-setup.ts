@@ -246,8 +246,10 @@ async function ensureMinikube(): Promise<void> {
     [
       'start',
       '--driver=docker',
-      '--memory=8192',
-      '--cpus=4',
+      // Sizing is overridable: on a 12-core / 61 GiB host the 4/8192 default
+      // ran the suite at ~5.8 GiB used and 70-80 min per full run.
+      `--memory=${process.env.KUBECLAW_LIVE_MINIKUBE_MEMORY ?? '8192'}`,
+      `--cpus=${process.env.KUBECLAW_LIVE_MINIKUBE_CPUS ?? '4'}`,
       `--cni=${REQUIRED_CNI}`,
       '--wait=all',
     ],
