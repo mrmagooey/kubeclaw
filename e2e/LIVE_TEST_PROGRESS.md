@@ -2445,3 +2445,15 @@ of them (`bootstrap-timeout` and `bootstrap-status` already retried).
 **Cause 42 (LLM choice):** `web-search` depends on the live model calling the
 tool on the first ask. Up to three directive turns; the product path is
 exercised the moment it does.
+
+## Verification batch (hash-mismatch + telegram + web-search): **8 passed / 3 skipped**
+
+`bootstrap-hash-mismatch` 5/5 (was 0 run / 5 "skipped" via the beforeAll 429),
+`channel-telegram-bootstrap` 2 passed + 3 token-gated skips (new
+Deployment-based classifier), `web-search` 1/1. First launch of this batch
+died in globalSetup ("bootstrap Job kubeclaw-bootstrap-e2e-http did not appear
+within 90000ms" -- the setup drives that bootstrap through the admin LLM);
+relaunch went straight through. Left as an observation: the harness's own
+setup has an LLM in its critical path.
+
+Next: full suite, second run.
