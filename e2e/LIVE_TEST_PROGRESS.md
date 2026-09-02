@@ -2327,3 +2327,24 @@ plus cause 29 underneath all of them. Each one only became visible when the
 one in front of it was removed.
 
 Batch run 5 next: all four files in one invocation.
+
+## Batch run 5 (all four files): **38 / 39** — one new race, product-side
+
+`channel-manifest-registry` AC5 read the ConfigMap right after
+`register_channel_manifest` returned and found the *baseline* telegram
+manifest, while `list_channel_manifests` already showed the override. Passed
+in runs 3 and 4 by timing.
+
+**Cause 39 (PRODUCT):** both registries fired the ConfigMap reconcile as
+`reconcile?.().catch(log)` and returned immediately, so the tool reported
+success before the ConfigMap reflected the write. A bootstrap started right
+after a register would stage the OLD manifest (`stage-runtime` reads the
+ConfigMap). Fix: the registries return the reconcile promise (`reconciled`)
+and the register/remove handlers await it before answering. Regression test
+pins that the promise settles only after the reconcile runs. No e2e change.
+
+Reviewer of the passing `bootstrap-status` run: AC2 genuine -- the history
+write's `saveDatabase()` is synchronous and the store snapshot shows
+`messages.db` rewritten in the same 10 s window as the cleanup, ~40 s before
+the old pod got SIGTERM; the post-restart read was answered by the new pod.
+AC5 is, as its own comment says, "AC2's row is still there 65 ms later".

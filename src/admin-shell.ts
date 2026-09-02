@@ -2071,6 +2071,8 @@ async function handleRegisterChannelManifest(
     channelManifestReconciler.apply.bind(channelManifestReconciler),
   );
   if (!result.ok) return `Error: ${result.error}`;
+  // Report success only once the ConfigMap reflects the write.
+  await result.reconciled;
   return JSON.stringify({
     channel_type,
     manifest_hash: result.manifest_hash,
@@ -2147,6 +2149,8 @@ async function handleRegisterBootstrapSkill(input: ToolInput): Promise<string> {
     bootstrapSkillReconciler.apply.bind(bootstrapSkillReconciler),
   );
   if (!result.ok) return `Error: ${result.error}`;
+  // Report success only once the ConfigMap reflects the write.
+  await result.reconciled;
   return JSON.stringify({
     name,
     content_hash: result.content_hash,
@@ -2154,7 +2158,9 @@ async function handleRegisterBootstrapSkill(input: ToolInput): Promise<string> {
   });
 }
 
-function handleRemoveBootstrapSkill(input: ToolInput): string {
+async function handleRemoveBootstrapSkill(
+  input: ToolInput,
+): Promise<string> {
   const name = input.name as string;
   if (!name) return 'Error: name is required.';
   const result = removeBootstrapSkill(
@@ -2166,6 +2172,7 @@ function handleRemoveBootstrapSkill(input: ToolInput): string {
     // PROTECTED_BASELINE structured error
     return JSON.stringify(result);
   }
+  await result.reconciled;
   return JSON.stringify({ name, status: result.status });
 }
 

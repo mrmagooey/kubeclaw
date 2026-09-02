@@ -667,3 +667,36 @@ describe('listChannelManifestOverrides', () => {
     expect(list[1].channel_type).toBe('telegram');
   });
 });
+
+describe('registerChannelManifest — reconcile is awaitable', () => {
+  beforeEach(async () => {
+    await _initTestDatabase();
+    __resetDbForTest();
+  });
+
+  it('returns a `reconciled` promise that settles only after the reconcile runs', async () => {
+    let settled = false;
+    const reconcile = vi.fn(
+      () =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            settled = true;
+            resolve();
+          }, 20),
+        ),
+    );
+    const r = registerChannelManifest(
+      { channel_type: 'slack', package_json: VALID_PKG, package_lock_json: VALID_LOCK },
+      [],
+      reconcile,
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    // The tool handler awaits this before reporting success (LIVE_TEST_PROGRESS
+    // cause 39: a ConfigMap read right after the tool returned saw the old value).
+    expect(settled).toBe(false);
+    await r.reconciled;
+    expect(settled).toBe(true);
+    expect(reconcile).toHaveBeenCalledOnce();
+  });
+});

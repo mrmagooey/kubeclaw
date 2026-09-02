@@ -78,7 +78,11 @@ export function registerBootstrapSkill(
   args: RegisterArgs,
   knownManifests: KnownManifest[],
   reconcile?: ReconcileFn,
-): Result<{ content_hash: string; source: 'admin-registered' }> {
+): Result<{
+  content_hash: string;
+  source: 'admin-registered';
+  reconciled?: Promise<void>;
+}> {
   // Parse and validate frontmatter (throws on any validation failure)
   try {
     parseBootstrapSkillFrontmatter(args.markdown, knownManifests, args.name);
@@ -112,17 +116,19 @@ export function registerBootstrapSkill(
   );
   saveDatabase();
 
-  reconcile?.().catch((err) => {
+  // Returned so the caller can await the ConfigMap write before reporting
+  // success (see channel-manifest-registry.ts for the race this closes).
+  const reconciled = reconcile?.().catch((err) => {
     logger.warn({ err }, 'reconcile after bootstrap skill mutation failed');
   });
 
-  return { ok: true, content_hash, source: 'admin-registered' };
+  return { ok: true, content_hash, source: 'admin-registered', reconciled };
 }
 
 // ─── Remove ───────────────────────────────────────────────────────────────────
 
 export type RemoveResult =
-  | { ok: true; status: 'removed' | 'already absent' }
+  | { ok: true; status: 'removed' | 'already absent'; reconciled?: Promise<void> }
   | {
       ok: false;
       code: 'PROTECTED_BASELINE';
@@ -173,14 +179,14 @@ export function removeBootstrapSkill(
   db.run(`DELETE FROM bootstrap_skill_overrides WHERE name = ?`, [name]);
   saveDatabase();
 
-  reconcile?.().catch((err) => {
+  const reconciled = reconcile?.().catch((err) => {
     logger.warn(
       { err, name },
       'reconcile after bootstrap skill removal failed',
     );
   });
 
-  return { ok: true, status: 'removed' };
+  return { ok: true, status: 'removed', reconciled };
 }
 
 // ─── List ─────────────────────────────────────────────────────────────────────

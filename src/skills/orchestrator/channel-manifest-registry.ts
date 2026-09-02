@@ -93,7 +93,12 @@ export function registerChannelManifest(
   args: RegisterArgs,
   allowedLifecycleScripts: string[] = [],
   reconcile?: ReconcileFn,
-): Result<{ manifest_hash: string; source: 'admin-registered' }> {
+): Result<{
+  manifest_hash: string;
+  source: 'admin-registered';
+  /** Resolves once the ConfigMap reconcile triggered by this write has finished (or failed, logged). */
+  reconciled?: Promise<void>;
+}> {
   // 1. JSON parsability
   let pkg: Record<string, unknown>;
   let lock: Record<string, unknown>;
@@ -289,11 +294,14 @@ export function registerChannelManifest(
   );
   saveDatabase();
 
-  reconcile?.().catch((err) => {
+  // Returned so the caller can await the ConfigMap write before reporting
+  // success: a bootstrap started right after a register must stage the NEW
+  // manifest, and the e2e ConfigMap read raced this (LIVE_TEST_PROGRESS cause 39).
+  const reconciled = reconcile?.().catch((err) => {
     logger.warn({ err }, 'reconcile after channel manifest mutation failed');
   });
 
-  return { ok: true, manifest_hash, source: 'admin-registered' };
+  return { ok: true, manifest_hash, source: 'admin-registered', reconciled };
 }
 
 // ─── List ─────────────────────────────────────────────────────────────────────
