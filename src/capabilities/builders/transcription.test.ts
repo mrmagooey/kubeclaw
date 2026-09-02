@@ -70,4 +70,20 @@ describe('generic transcription builder', () => {
     ).toBe(true);
     expect(podSpec.runtimeClassName).toBe('nvidia');
   });
+  // Regression: as UID 1000 with HOME unset, "~/.cache/whisper" resolves to
+  // "/.cache" and the model download dies with PermissionError, so the pod
+  // never becomes Ready. minikube-live-transcription.test.ts blamed CPU load
+  // time for this; that was wrong.
+  it('sets HOME to a writable path so a non-root STT pod can cache its model', () => {
+    expect(buildYaml(base)).toContain('/tmp');
+
+    const withPvc = buildYaml({
+      ...base,
+      storage: { sizeGi: 5, mountPath: '/models' },
+    });
+    expect(withPvc).toContain('/models');
+
+    const overridden = buildYaml({ ...base, env: { HOME: '/custom' } });
+    expect(overridden).toContain('/custom');
+  });
 });

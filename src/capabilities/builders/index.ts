@@ -57,7 +57,19 @@ function buildTranscriptionYaml(spec: TranscriptionCapabilitySpec): string {
     component: 'capability-transcription',
     image: spec.image,
     port: spec.port ?? TRANSCRIPTION_DEFAULT_PORT,
-    env: spec.env,
+    env: {
+      // Whisper-class STT images download their model to ~/.cache/whisper on
+      // first start. renderContainerSecurity defaults the container to
+      // runAsUser 1000, and with HOME unset "~" resolves to "/", so the
+      // download dies with PermissionError on '/.cache' and the pod never
+      // reaches Ready. Point HOME at a writable path -- the PVC mount when one
+      // is configured (so the model survives restarts), otherwise /tmp.
+      // Verified against onerahmet/openai-whisper-asr-webservice: as UID 1000
+      // it fails on '/.cache'; with HOME set it serves HTTP 200 in ~90 s on a
+      // CPU-only node.
+      HOME: spec.storage?.mountPath ?? '/tmp',
+      ...spec.env,
+    },
     envFromSecrets: spec.envFromSecrets,
     command: spec.command,
     args: spec.args,
