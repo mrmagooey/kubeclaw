@@ -2601,3 +2601,11 @@ justification is weaker than written. Cause 50 confirmed cleanly (fresh PVC,
 not acted on: `ioredis MaxRetriesPerRequestError` -> "Per-job ACL minting
 failed; falling back to shared tool-server Redis user" (4x) -- a silent
 isolation downgrade worth its own look.
+
+## Full run 5 (09:05-10:19, 74 min): **228 passed / 2 failed / 28 skipped / 13 todo**
+
+Best tally yet. The two: `browser` web_fetch directive (LLM declined the
+tool; that file now retries) and telegram AC1b (cause 51). Cause 49
+confirmed closed: zero networkpolicy 403s in the run-5 capture. Everything
+from runs 2-4 held, including hash-mismatch TOCTOU (5/5) and http-echo.
+Run 6 launched on the browser/telegram changes.
