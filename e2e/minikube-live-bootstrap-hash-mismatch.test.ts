@@ -56,6 +56,7 @@ import {
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
 import { postChat429Retry } from './lib/admin-chat.js';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -501,7 +502,7 @@ describe('Story 176: manifest hash mismatch e2e', () => {
     // 404 -> fully gone; deletionTimestamp set -> delete issued.
     const deleteIssued = (kind: string, name: string): boolean => {
       const r = kubectl(
-        ['get', kind, name, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
+        ['get', kind, name, '-n', NAMESPACE, '-o', 'jsonpath={.metadata.deletionTimestamp}'],
         { allowFail: true },
       );
       if (!r.ok) return true;
@@ -606,7 +607,16 @@ describe('Story 176: manifest hash mismatch e2e', () => {
     // still occur.
     mutateRuntimePackageJson(INSTANCE_B);
 
-    await postChatAndCollectReply(authHeader, 'Use port 18782.', 60_000);
+    // Two bootstraps are pending on the shared admin conversation here (this
+    // one and instance A's retry from the previous test), so a chat answer
+    // leaves the admin LLM to guess which `reply_to_bootstrap` target is
+    // meant -- in full-suite run 3 the answer never reached B and no commit
+    // arrived at all. Target B explicitly through /tools.
+    const reply = runAdminToolHttp('reply_to_bootstrap', {
+      instance_name: INSTANCE_B,
+      message: '18782',
+    });
+    expect(reply.ok, `reply_to_bootstrap failed: ${reply.stderr}`).toBe(true);
 
     const jobGone = await pollUntil(
       () => !resourceExists('job', `kubeclaw-bootstrap-${INSTANCE_B}`),

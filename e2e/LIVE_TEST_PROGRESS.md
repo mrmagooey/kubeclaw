@@ -2501,3 +2501,15 @@ rejected as soon as the chat promise rejected, denying the Job wait its
 window (now both branches resolve); the SkipReporter summary printed in
 neither full run, and the `Failed to terminate forks worker` warning always
 names whichever file ran last (generic pool shutdown, not file-specific).
+
+## Full run 3 (in progress): `bootstrap-hash-mismatch` TOCTOU — cause 46
+
+Orchestrator capture: B's Job created 07:01:05, then NO commit of any kind
+until the test's cleanup at 07:03:56. Instance A's retry Job (left pending by
+the "instance freed" test) was created 60 s earlier and was also awaiting its
+port question, so the chat answer "Use port 18782." left the admin LLM two
+`reply_to_bootstrap` targets to choose from -- and B never got it. The
+verification-batch reviewer had flagged exactly this ambiguity. Fix: the
+TOCTOU answer goes through `/tools` `reply_to_bootstrap` with
+`instance_name` = B. Also fixed this file's own namespace-less `deleteIssued`
+(H1 again).
