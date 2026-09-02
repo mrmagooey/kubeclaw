@@ -2285,3 +2285,21 @@ permanently converts the namespace's `telegram` manifest to admin-registered
 (no remove tool exists; harmless because every run is a fresh namespace), and
 `bootstrap-status` "limit caps recent[]" would pass vacuously on a near-empty
 table.
+
+## Batch run 4: 37 / 2 again — and the last two could never have passed
+
+With the cause-36 wait in place, AC2 still saw no terminal row in 4 min. The
+capture shows the product doing its job: `elapsed-time fallback detected
+DeadlineExceeded` at +65 s, cleanup, `instance freed`. No "failed to record
+terminal" warning either. So the row was written -- and the test could not
+see it.
+
+**Cause 37 (HARNESS):** `bootstrap_status` returns `active[]` in camelCase
+(`instanceName`) but `recent[]` as raw `bootstrap_history` rows in snake_case
+(`instance_name`). AC2 and AC5 searched `recent` by `e.instanceName` --
+`undefined` on every run, before and after every other fix. Fixed the three
+finds. The camel/snake split in one tool's output is a product wart worth a
+follow-up, but not a defect the test was written against.
+
+Running `bootstrap-status` alone; the other three batch files have now passed
+identically in runs 3 and 4.

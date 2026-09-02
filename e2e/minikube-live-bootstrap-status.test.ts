@@ -445,7 +445,8 @@ describe(
             'bootstrap_status',
             { channel_type_filter: CHANNEL_TYPE, limit: 20 },
           );
-          terminal = st.recent.find((e) => e.instanceName === INSTANCE_NAME);
+          // recent[] rows are raw bootstrap_history rows: snake_case, unlike active[].
+          terminal = st.recent.find((e) => e.instance_name === INSTANCE_NAME);
           if (!terminal) await new Promise((r) => setTimeout(r, 5_000));
         }
         expect(
@@ -479,8 +480,9 @@ describe(
           recent: Array<Record<string, unknown>>;
         }>('bootstrap_status', { channel_type_filter: CHANNEL_TYPE });
 
+        // recent[] rows are raw bootstrap_history rows: snake_case, unlike active[].
         const recentEntry = statusResult.recent.find(
-          (e) => e.instanceName === INSTANCE_NAME,
+          (e) => e.instance_name === INSTANCE_NAME,
         );
         expect(recentEntry).toBeDefined();
         expect(recentEntry!.outcome).toMatch(/timed-out|error/);
@@ -504,8 +506,9 @@ describe(
 
         // We don't assert a specific count since other tests might have added rows,
         // but we assert the row is still there (not pruned within seconds).
+        // recent[] rows are raw bootstrap_history rows: snake_case, unlike active[].
         const recentEntry = statusResult.recent.find(
-          (e) => e.instanceName === INSTANCE_NAME,
+          (e) => e.instance_name === INSTANCE_NAME,
         );
         expect(recentEntry).toBeDefined();
       },
