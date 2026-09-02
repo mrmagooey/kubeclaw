@@ -1413,6 +1413,58 @@ describe('JobRunner', () => {
       timeout: 60000,
     };
 
+    it('adds a root init container that chowns the group directory for a writable group mount', async () => {
+      await jobRunner.createSidecarToolPodJob({
+        ...baseSpec,
+        toolName: 'bash_persist',
+        toolSpec: {
+          name: 'bash_persist',
+          description: 'persist',
+          parameters: {},
+          image: 'alpine:latest',
+          pattern: 'file' as const,
+          mount: 'group' as const,
+          run: 'sh -c true',
+        },
+      });
+      const podSpec =
+        mockBatchApi.createNamespacedJob.mock.calls[0][0].body.spec?.template
+          ?.spec;
+      const init = (podSpec.initContainers ?? []).find(
+        (c: { name: string }) => c.name === 'group-dir-init',
+      );
+      // The kubelet creates a missing subPath dir as root:root 0755 and the
+      // tool runs as 65534 -- without this step bash_persist gets EACCES.
+      expect(init).toBeDefined();
+      expect(init.securityContext.runAsUser).toBe(0);
+      expect(init.volumeMounts[0]).toEqual({
+        name: 'work',
+        mountPath: '/work',
+        subPath: 'my-group',
+      });
+      expect(init.command.join(' ')).toMatch(/chown 65534:2000 \/work/);
+    });
+
+    it('adds no group-dir init container for a scratch mount', async () => {
+      await jobRunner.createSidecarToolPodJob({
+        ...baseSpec,
+        toolSpec: {
+          ...baseSpec.toolSpec,
+          pattern: 'file' as const,
+          mount: 'scratch' as const,
+          run: 'sh -c true',
+        },
+      });
+      const podSpec =
+        mockBatchApi.createNamespacedJob.mock.calls[0][0].body.spec?.template
+          ?.spec;
+      expect(
+        (podSpec.initContainers ?? []).some(
+          (c: { name: string }) => c.name === 'group-dir-init',
+        ),
+      ).toBe(false);
+    });
+
     it('creates a two-container job for http pattern', async () => {
       await jobRunner.createSidecarToolPodJob(baseSpec);
 

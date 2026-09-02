@@ -220,6 +220,9 @@ function isEgressViolation(msg: string): boolean {
 }
 
 /** Markers written by the agent-runner to stdout to delimit the final JSON result block. */
+/** Image for the root init step that chowns a group-mounted tool's directory. */
+const GROUP_DIR_INIT_IMAGE =
+  process.env.KUBECLAW_GROUP_DIR_INIT_IMAGE || 'alpine:latest';
 const KUBECLAW_OUTPUT_START_MARKER = '---KUBECLAW_OUTPUT_START---';
 const KUBECLAW_OUTPUT_END_MARKER = '---KUBECLAW_OUTPUT_END---';
 
@@ -1873,6 +1876,11 @@ export class JobRunner {
     const volumes: Array<any> = [];
 
     let workEnv: { name: string; value: string }[] = [];
+    // Root init step that hands a group-mounted tool its own directory; see the
+    // mount === 'group' branch.
+    let groupDirInitContainer:
+      | import('@kubernetes/client-node').V1Container
+      | undefined;
     if (isFileBridge) {
       bridgeMounts.push({ name: 'shared', mountPath: '/shared' });
       userMounts.push({ name: 'shared', mountPath: '/shared' });
@@ -1918,6 +1926,33 @@ export class JobRunner {
           },
         });
         workEnv = [{ name: 'WORKDIR', value: '/work' }];
+        // The kubelet creates a missing subPath directory as root:root 0755,
+        // and hostPath-style volumes get no fsGroup chown. Under the hardened
+        // pod context (uid 65534) the tool then cannot write its own group
+        // directory -- captured live: `sh: can't create ...: Permission denied`
+        // from bash_persist. Hand the directory to the tool's uid/gid first.
+        if (!(toolSpec.mountReadOnly ?? false)) {
+          groupDirInitContainer = {
+            name: 'group-dir-init',
+            image: GROUP_DIR_INIT_IMAGE,
+            imagePullPolicy: 'IfNotPresent',
+            command: [
+              'sh',
+              '-c',
+              'chown 65534:2000 /work && chmod 2775 /work',
+            ],
+            volumeMounts: [
+              { name: 'work', mountPath: '/work', subPath: spec.groupFolder },
+            ],
+            securityContext: {
+              runAsUser: 0,
+              runAsNonRoot: false,
+              allowPrivilegeEscalation: false,
+              readOnlyRootFilesystem: true,
+              capabilities: { drop: ['ALL'], add: ['CHOWN', 'FOWNER', 'DAC_OVERRIDE'] },
+            },
+          };
+        }
       } else {
         workEnv = [{ name: 'WORKDIR', value: '/tmp' }];
       }
@@ -2059,7 +2094,12 @@ export class JobRunner {
             // OnRootMismatch (avoids recursive chown on every pod start, preventing
             // chowning the group PVC for bash_persist), and seccompProfile:RuntimeDefault.
             securityContext: hardenedPodSecurityContext(),
-            ...(cdpInitContainers && { initContainers: cdpInitContainers }),
+            ...((cdpInitContainers || groupDirInitContainer) && {
+              initContainers: [
+                ...(groupDirInitContainer ? [groupDirInitContainer] : []),
+                ...(cdpInitContainers ?? []),
+              ],
+            }),
             containers: [
               {
                 name: 'kubeclaw-tool-bridge',
