@@ -2633,3 +2633,12 @@ Cluster sizing (asked by the user): minikube runs on the docker driver with
 Resize to 8 CPUs / 16 GiB at the next run boundary; expect pod start-up
 (staging, Chromium, capability readiness) to improve, not the LLM turns or the
 designed waits.
+
+## Full run 6 (10:24-11:44, 80 min): **224 passed / 6 failed / 28 skipped / 13 todo**
+
+Five are `channel-upgrade` (cause 52, fixed mid-run). One new: `http-misc`
+"http-capability-deploy" -- `Service kubeclaw-cap-test-http-echo not found`
+right after installing a runtime http capability (581 ms into the test).
+The browser and telegram fixes from run 5 held. Run 6 was the slowest run
+(80 min); resizing minikube from 4 CPU / 8 GiB to 8 CPU / 16 GiB at this
+boundary before run 7.
