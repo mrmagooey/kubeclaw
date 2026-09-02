@@ -2480,3 +2480,12 @@ timeout": `postChat429Retry` reused the caller's `init`, whose
 `AbortSignal.timeout(10_000)` was created once -- after 10 s of 429 waiting
 every retry aborted instantly (**cause 44**, my own helper from cause 41). Each
 attempt now gets its own signal. AC1b cascaded from AC1.
+
+## Full run 2 (05:28-06:36, 68 min): **226 passed / 4 failed / 28 skipped / 13 todo**
+
+Run 1 -> run 2: passes 220 -> 226, skips 34 -> 28 (hash-mismatch's five now
+run and pass), failures 4 -> 4 but a different four: `bootstrap-timeout`
+(cause 45), telegram AC1 + AC1b (cause 44, my abort-signal reuse), `web-fetch`
+(cause 42's twin -- now also gets three directive turns). Run 1's
+`agent-catalog` (cause 40) and `web-search` passed. Run 3 launched with all
+of the above plus the deterministic setup trigger (cause 43).
