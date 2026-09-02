@@ -2531,3 +2531,28 @@ second bootstrap pending this time). New shared
 `/tools reply_to_bootstrap` to the named instance. Applied to the two
 port-answer sites (`bootstrap-channel-http-echo`, `channel-src-push`). Run 4
 launched.
+
+## Run 4 (in progress) + run 3 reviewer: two product defects under the "lost reply" failures
+
+**Cause 48 (PRODUCT, agent-runner + orchestrator):** `ask_admin` published its
+question and logged it BEFORE `waitForAdminReply` created and subscribed its
+Redis client. A reply arriving in that window -- likely when a test or admin
+answers the instant the question is visible -- was dropped on pub/sub, and
+`reply_to_bootstrap` still answered "Reply forwarded" because it never looked
+at the publish receiver count. Fix: the agent now subscribes first and
+publishes the question from the subscription callback; the orchestrator
+refuses (and keeps the question pending) when `publish` reports zero
+subscribers. Unit-tested on the orchestrator side. The run-3 reviewer traced
+both lost-reply failures to this shape (inferred: no agent pod log survived).
+
+**Cause 49 (PRODUCT, chart RBAC):** the orchestrator Role granted
+`patch`/`replace` but not `update` on networkpolicies, so every per-group
+capability reconcile 403'd on `replaceNamespacedNetworkPolicy` and the MCP
+pods' schema scrape timed out behind an un-updatable policy (18x
+`per-group capability reconcile failed`, 12x `schema_scrape_failed` per run).
+Added `update`.
+
+Run 4 TOCTOU: A's retry Job and B's Job were created 3 s apart; B's port
+question arrived 2 min later, past the 90 s wait. The "instance freed" test
+now deletes A's retry Job once its assertion holds (the orchestrator frees
+the instance on NotFound since P1), and B's wait is 150 s.

@@ -1096,6 +1096,21 @@ describe('executeTool', () => {
       expect(result).toMatch(/forwarded.*my-echo/i);
     });
 
+    it('refuses and keeps the question pending when no subscriber received the publish', async () => {
+      activeBootstraps.set('my-echo', 'job-uuid-123');
+      pendingBootstrapQuestionByJob.set('job-uuid-123', {
+        text: 'Which port?',
+        ts: '2026-01-01T00:00:00.000Z',
+      });
+      publishSpy.mockResolvedValue(0);
+      const result = await executeTool('reply_to_bootstrap', {
+        instance_name: 'my-echo',
+        message: 'Use port 8080.',
+      });
+      expect(result).toMatch(/not listening/i);
+      expect(pendingBootstrapQuestionByJob.has('job-uuid-123')).toBe(true);
+    });
+
     it('clears the pending question after forwarding the reply', async () => {
       activeBootstraps.set('my-echo', 'job-uuid-123');
       pendingBootstrapQuestionByJob.set('job-uuid-123', {

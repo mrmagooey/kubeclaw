@@ -2266,11 +2266,24 @@ async function handleReplyToBootstrap(input: ToolInput): Promise<string> {
   }
 
   try {
-    await getRedisClient().publish(
+    const receivers = await getRedisClient().publish(
       `kubeclaw:bootstrap-admin:${bjid}`,
       JSON.stringify({ text: message }),
     );
-    // Only clear after a successful publish: if the publish throws the pod never
+    // Pub/sub delivers to whoever is subscribed at that instant and to no
+    // one else. If the bootstrap pod is not listening the message is gone,
+    // and reporting "forwarded" here sent admins (and e2e tests) chasing
+    // replies that never arrived. Keep the question pending so it can be
+    // retried; the pod subscribes before it publishes a question, so a
+    // pending question means a listener is expected.
+    if (receivers === 0) {
+      logger.warn(
+        { instanceName, bjid },
+        'reply_to_bootstrap: no subscriber on the bootstrap-admin channel',
+      );
+      return `Error: the bootstrap pod for "${instanceName}" is not listening for a reply right now; retry in a moment.`;
+    }
+    // Only clear after a delivered publish: if the publish throws the pod never
     // received the reply and is still waiting, so the question must stay pending
     // (it keeps surfacing in the admin LLM's context so the reply can be retried).
     pendingBootstrapQuestionByJob.delete(bjid);

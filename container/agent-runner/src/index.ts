@@ -1310,6 +1310,13 @@ async function waitForAdminReply(
   redisUrl: string,
   channel: string,
   timeoutMs: number,
+  /**
+   * Runs once the subscription is confirmed. The question must be published
+   * from here, not before: a reply that arrives between the question becoming
+   * visible and this subscriber attaching is lost on pub/sub, and the admin
+   * side still reports it forwarded (captured live 2026-09-02, cause 48).
+   */
+  onSubscribed?: () => Promise<void>,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1324,20 +1331,29 @@ async function waitForAdminReply(
       cleanup();
       reject(err);
     });
-    sub.connect().then(() => {
-      sub.subscribe(channel, (msg: string) => {
+    sub
+      .connect()
+      .then(() =>
+        sub.subscribe(channel, (msg: string) => {
+          if (settled) return;
+          try {
+            const data = JSON.parse(msg) as { text?: string };
+            if (typeof data.text !== 'string') return;
+            settled = true;
+            cleanup();
+            resolve(data.text);
+          } catch {
+            // ignore malformed messages
+          }
+        }),
+      )
+      .then(() => onSubscribed?.())
+      .catch((err: Error) => {
         if (settled) return;
-        try {
-          const data = JSON.parse(msg) as { text?: string };
-          if (typeof data.text !== 'string') return;
-          settled = true;
-          cleanup();
-          resolve(data.text);
-        } catch {
-          // ignore malformed messages
-        }
+        settled = true;
+        cleanup();
+        reject(err);
       });
-    });
     setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -1513,16 +1529,19 @@ async function runBootstrapMode(redis: RedisClientType): Promise<boolean> {
       }),
       execute: async (_id, params) => {
         const question = (params as { question: string }).question;
-        await redis.publish(
-          bootstrapTopic,
-          JSON.stringify({ type: 'question', text: question }),
-        );
-        log(`[bootstrap] ask_admin: ${question}`);
         try {
           const reply = await waitForAdminReply(
             redisUrl,
             adminChannel,
             ADMIN_REPLY_TIMEOUT_MS,
+            async () => {
+              // Only now -- the reply subscriber is attached.
+              await redis.publish(
+                bootstrapTopic,
+                JSON.stringify({ type: 'question', text: question }),
+              );
+              log(`[bootstrap] ask_admin: ${question}`);
+            },
           );
           log(`[bootstrap] admin replied: ${reply}`);
           return textResult(reply);

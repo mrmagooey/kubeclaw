@@ -576,7 +576,22 @@ describe('Story 176: manifest hash mismatch e2e', () => {
       jobReappeared,
       'retry bootstrap_channel_from_skill did not create a new Job — instance name was not freed',
     ).toBe(true);
-  }, 90_000);
+
+    // The assertion is satisfied; do not leave this retry bootstrap running
+    // into the next test. Two bootstrap pods staging at once (full-suite run
+    // 4: A's retry and B created 3 s apart) pushed B's port question past its
+    // wait, and a second pending question on the admin conversation made the
+    // relay ambiguous (cause 46). The orchestrator frees the instance when it
+    // sees the Job gone.
+    kubectl(
+      ['delete', 'job', `kubeclaw-bootstrap-${INSTANCE_A}`, '-n', NAMESPACE, '--ignore-not-found', '--wait=false'],
+      { allowFail: true },
+    );
+    await pollUntil(
+      () => !resourceExists('job', `kubeclaw-bootstrap-${INSTANCE_A}`),
+      30_000,
+    );
+  }, 120_000);
 
   // ── TOCTOU ─────────────────────────────────────────────────────────────────
 
@@ -590,10 +605,10 @@ describe('Story 176: manifest hash mismatch e2e', () => {
       60_000,
     );
 
-    const asked = await waitForJobLogsMatch(INSTANCE_B, /port/i, 90_000);
+    const asked = await waitForJobLogsMatch(INSTANCE_B, /port/i, 150_000);
     expect(
       asked,
-      'bootstrap B pod did not ask the port question within 90s',
+      'bootstrap B pod did not ask the port question within 150s',
     ).toBe(true);
 
     // Mutate the runtime PVC BEFORE the agent computes its self-reported

@@ -66,7 +66,10 @@ rules:
   # per-channel ingress NetworkPolicy so its port is reachable.
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses", "networkpolicies"]
-    verbs: ["get", "list", "create", "patch", "replace", "delete"]
+    # "update" is what replaceNamespacedNetworkPolicy (PUT) needs; without it
+    # every per-group capability reconcile logged a 403 and the MCP pods'
+    # schema scrape timed out behind an un-updatable policy.
+    verbs: ["get", "list", "create", "patch", "update", "replace", "delete"]
   # ConfigMap access for: CatalogInformer (reads cred broker config),
   # SpecialistReconciler (writes kubeclaw-specialists).
   - apiGroups: [""]
