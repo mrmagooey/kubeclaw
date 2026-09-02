@@ -2354,3 +2354,12 @@ AC5 is, as its own comment says, "AC2's row is still there 65 ms later".
 `bootstrap-skill-registry`, `bootstrap-status`, `bootstrap-audit`,
 `channel-manifest-registry`: 26/13 -> 39/39 across six runs, eleven causes
 (29-39). Run 7 is the repeat.
+
+**Run 6 reviewer:** cause-39 mechanism confirmed from the diff; the awaited
+reconcile is visible as +120..+310 ms on the register/remove tests. No
+orchestrator capture existed for run 6 (my capture loop had died and I did not
+check) -- restarted for run 7. Two latent notes, recorded not acted on:
+`channel-manifest-registry` AC5 overrides the shared `telegram` manifest with no
+restore (fresh namespace per run, and the two later files that bootstrap
+telegram passed after it in run 6, so latent), and the two "GC disabled" e2e
+tests only show a fresh row was not pruned within seconds.
