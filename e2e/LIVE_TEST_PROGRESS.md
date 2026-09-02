@@ -2400,3 +2400,18 @@ Confirmed the exec transport endangered even K8s-only tools: `executeTool`
 always runs `initDatabase()`, which ends in `saveDatabase()` -- so a second
 process saved ITS image over the orchestrator's on every call, whatever the
 tool touched. The `/tools` rewrite is a real fix for these two files too.
+
+---
+
+# Full minikube-live suite, one invocation (2026-09-02 01:17-02:21, 64 min)
+
+**Test Files 42 passed / 4 failed / 6 skipped (52). Tests 220 passed / 4 failed /
+34 skipped / 13 todo (271).** Previous full-suite baseline (2026-08-30):
+835 pass / 34 fail / 267 skip -- different reporter and file set, but the
+failure count went 34 -> 4.
+
+| file | failure | first read |
+|---|---|---|
+| `agent-catalog` Stage 3 (+4 cascade) | `bash_persist` write: `sh: can't create kubeclaw-persist-x.txt: Permission denied` | host path shows the per-group subdir `http-http-alice` is `root:root 0755` (kubelet creates missing subPath dirs as root) while the tool pod runs as uid 65534 (hardened since 8d2ba00). PRODUCT: `bash_persist` cannot write the group PVC. |
+| `channel-telegram-bootstrap` AC1b | "a fake token reached commit_channel_config" | orchestrator capture has NO telegram commit; the test's "committed" branch also matched a finished Job or a log line mentioning the tool name. HARNESS: classifier now requires the channel Deployment. |
+| `web-search` | no sidecar pod in 90 s | orchestrator spawned web_fetch/bash/bash/places_search in that window and never a web_search: the request never reached it. LLM did not call the tool, or the channel did not forward -- needs the channel pod log (not captured). |

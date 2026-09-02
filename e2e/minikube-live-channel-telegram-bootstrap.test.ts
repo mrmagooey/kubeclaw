@@ -387,7 +387,17 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
         '-o',
         'jsonpath={.status.conditions[?(@.type=="Complete")].status}',
       ]);
-      if (r.ok && r.stdout.trim() === 'True') {
+      // "Committed" means the orchestrator accepted a commit_channel_config
+      // and created the channel Deployment -- the product-level signal. The
+      // previous form also counted a Job that merely finished (Complete=True)
+      // or a log line MENTIONING commit_channel_config, and in the full-suite
+      // run it reported "a fake token reached commit_channel_config" while the
+      // orchestrator log showed no telegram commit at all.
+      const dep = kubectl([
+        'get', 'deployment', `kubeclaw-channel-${INSTANCE_NAME}`,
+        '-n', NAMESPACE, '--ignore-not-found', '-o', 'name',
+      ]);
+      if (dep.ok && dep.stdout.trim()) {
         outcome = 'committed';
         break;
       }
@@ -398,8 +408,9 @@ describe('Minikube-live: bootstrap Telegram channel end-to-end (channel-runner h
         `job/kubeclaw-bootstrap-${INSTANCE_NAME}`,
         '--tail=400',
       ]);
-      if (logs.ok && /commit_channel_config/i.test(logs.stdout)) {
-        outcome = 'committed';
+      if (r.ok && r.stdout.trim() === 'True' && !(logs.ok && /\[bootstrap\] ask_admin:/.test(logs.stdout))) {
+        // Finished without ever asking and without a Deployment: leave
+        // outcome null so the assertion reports what actually happened.
         break;
       }
       // Two ask_admin lines means the first reply was delivered and the skill
