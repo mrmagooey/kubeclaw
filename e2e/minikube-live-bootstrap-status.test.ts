@@ -431,25 +431,27 @@ describe(
     it(
       'AC2: recent[] entry persists after orchestrator pod restart',
       async () => {
-        // Wait for the bootstrap job to time out so it becomes a terminal (recent) entry.
-        // AC1 started this bootstrap with timeout_seconds=60 (the deployed
-        // default is 900 s, which this 5-minute wait could never see). The live
-        // orchestrator's own waitForBootstrapJobCompletion watcher — started inside
-        // the /chat-driven bootstrap_channel_from_skill call above, since that's the
-        // process that owns activeBootstraps — writes the SQLite bootstrap_history
-        // row once it observes the Job's Failed condition, independent of whether we
-        // (or it) later restart the orchestrator.
-        await waitForKubectl(
-          [
-            'get', 'job',
-            `kubeclaw-bootstrap-${INSTANCE_NAME}`,
-            '-n', NAMESPACE,
-            '-o', 'jsonpath={.status.conditions[?(@.type=="Failed")].status}',
-          ],
-          (r) => r.stdout.trim() === 'True',
-          /* timeoutMs */ 5 * 60_000,
-          /* pollMs */ 5_000,
-        );
+        // Wait for the bootstrap to become a terminal (recent) entry. AC1
+        // started it with timeout_seconds=60; once the Job hits
+        // DeadlineExceeded the orchestrator's watcher writes the
+        // bootstrap_history row AND deletes the Job in the same cleanup, so
+        // polling the Job's Failed condition (the previous form of this wait)
+        // raced a window of a few seconds and usually lost. Poll the thing
+        // the test is actually about: recent[] via the live process.
+        const terminalDeadline = Date.now() + 4 * 60_000;
+        let terminal: Record<string, unknown> | undefined;
+        while (Date.now() < terminalDeadline && !terminal) {
+          const st = callToolJson<{ recent: Array<Record<string, unknown>> }>(
+            'bootstrap_status',
+            { channel_type_filter: CHANNEL_TYPE, limit: 20 },
+          );
+          terminal = st.recent.find((e) => e.instanceName === INSTANCE_NAME);
+          if (!terminal) await new Promise((r) => setTimeout(r, 5_000));
+        }
+        expect(
+          terminal,
+          `no terminal bootstrap_history entry for ${INSTANCE_NAME} within 4 min of a 60 s deadline`,
+        ).toBeDefined();
 
         // Now restart the orchestrator pod.
         kubectl([
