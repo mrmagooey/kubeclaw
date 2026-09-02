@@ -2618,3 +2618,18 @@ upgrade agent's model ended its loop without acting. `driveUpgrade()` now
 re-runs `upgrade_channel` once via `/tools` when the upgrade Job finishes
 without the expected outcome (runUpgrade reaps the finished prior Job). Four
 of the five failures cascaded from the first.
+
+**Run 5 reviewer:** reply path after cause 48 -- 11 questions recorded, 0
+"no subscriber" refusals, 10 of 11 answered and committed (9-53 s after the
+question); the eleventh is the telegram AC1b case (old test code: bare token
+to /chat, no relay, Job completed 141 s later -- cause 51). RBAC: zero
+networkpolicy 403s; `per-group capability reconcile failed` gone;
+`schema_scrape_failed` persists as `waitForReady: timeout after 30000ms` for
+the mcp-database/filesystem pods -- a readiness/resource matter now, not
+permissions. 21 sidecar tool Jobs, no OOM/timeouts.
+
+Cluster sizing (asked by the user): minikube runs on the docker driver with
+4 CPUs / 8 GiB on a 12-core / 61 GiB host, and sits at ~5.8 GiB used mid-run.
+Resize to 8 CPUs / 16 GiB at the next run boundary; expect pod start-up
+(staging, Chromium, capability readiness) to improve, not the LLM turns or the
+designed waits.
