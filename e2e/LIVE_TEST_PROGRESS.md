@@ -1699,3 +1699,44 @@ throw site outright.
 **A capture must include the failure path, or its silence means nothing.** Three
 attempts to learn a rule this investigation had already learned about the
 product's own probes.
+
+## Cause 22 root cause CONFIRMED — and my hypothesis was wrong
+
+Captured error object from the live channel pod:
+
+```
+TypeError: Cannot read properties of undefined (reading 'match')
+    at syncCapabilitiesToLocalDb (channel-runner.js)
+    at handleCapabilitiesUpdate
+```
+
+The throw is `entry.endpoint.match(...)` (`src/channel-runner.ts:285`) with
+**`entry.endpoint` undefined**.
+
+**My hypothesis was `new URL(entry.endpoint)` throwing `Invalid URL` on a
+scheme-less endpoint.** Wrong — it never reaches `new URL`; it dies one line
+earlier on a field that is not present at all. Reading the code made the wrong
+line look obvious; the captured stack named the right one immediately.
+
+**The contract mismatch:**
+- Channel side: `DiscoveryEntryLite` (`channel-runner.ts:249-253`) declares
+  `endpoint: string` as REQUIRED.
+- Publisher (`capabilities/registry.ts:326-337`) sends
+  `[...getEntriesForChannel(channelName).filter(kind!=='mcp'),
+    ...await getMcpEntriesAsync(channelName)]`.
+
+At least one of those two sources emits entries with no `endpoint`, so the
+channel's very first field access throws — on **every** update, 138/138.
+
+**Impact:** capabilities are never mirrored into the channel pod's local DB.
+RAG silently degrades to `NullRagProvider` in every channel pod, in production,
+with only a warn as evidence.
+
+**Fix belongs on whichever side owns the contract** — either the publisher
+always populates `endpoint`, or `DiscoveryEntryLite` marks it optional and the
+consumer guards. That is a design call about which side is authoritative, and it
+needs a decision rather than a guess. **Not applied.**
+
+Minimum defensive change regardless: `syncCapabilitiesToLocalDb` should skip and
+warn per-entry rather than letting one malformed entry abort the whole sync —
+one bad entry currently discards every good one.
