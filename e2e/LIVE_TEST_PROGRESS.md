@@ -2415,3 +2415,7 @@ failure count went 34 -> 4.
 | `agent-catalog` Stage 3 (+4 cascade) | `bash_persist` write: `sh: can't create kubeclaw-persist-x.txt: Permission denied` | host path shows the per-group subdir `http-http-alice` is `root:root 0755` (kubelet creates missing subPath dirs as root) while the tool pod runs as uid 65534 (hardened since 8d2ba00). PRODUCT: `bash_persist` cannot write the group PVC. |
 | `channel-telegram-bootstrap` AC1b | "a fake token reached commit_channel_config" | orchestrator capture has NO telegram commit; the test's "committed" branch also matched a finished Job or a log line mentioning the tool name. HARNESS: classifier now requires the channel Deployment. |
 | `web-search` | no sidecar pod in 90 s | orchestrator spawned web_fetch/bash/bash/places_search in that window and never a web_search: the request never reached it. LLM did not call the tool, or the channel did not forward -- needs the channel pod log (not captured). |
+
+**Cause 40 (PRODUCT, `c7e7f45`):** a writable `mount: group` tool pod gets a
+root `group-dir-init` container that chowns `/work` to the tool's uid/gid
+before the tool starts. Running `agent-catalog` alone on the new image.
