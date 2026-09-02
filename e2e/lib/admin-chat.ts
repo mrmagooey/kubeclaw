@@ -12,10 +12,19 @@ export async function postChat429Retry(
   url: string,
   init: RequestInit,
   waitMs = 120_000,
+  perAttemptMs = 10_000,
 ): Promise<Response> {
   const deadline = Date.now() + waitMs;
+  // A caller-supplied `AbortSignal.timeout(...)` is created ONCE and keeps
+  // firing for every retry after it elapses -- a 429 wait longer than 10 s
+  // then ended in "The operation was aborted due to timeout" (full-suite run
+  // 2, telegram AC1). Give each attempt its own signal instead.
+  const { signal: _ignored, ...rest } = init;
   for (;;) {
-    const res = await fetch(url, init);
+    const res = await fetch(url, {
+      ...rest,
+      signal: AbortSignal.timeout(perAttemptMs),
+    });
     if (res.status !== 429 || Date.now() >= deadline) return res;
     await new Promise((r) => setTimeout(r, 3000));
   }

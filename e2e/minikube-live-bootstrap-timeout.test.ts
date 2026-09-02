@@ -41,6 +41,7 @@ import {
   KUBECLAW_LIVE_ADMIN_LOCAL_PORT,
   KUBECLAW_LIVE_ADMIN_USERNAME,
 } from './minikube-live-setup.js';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const ADMIN_URL = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
@@ -186,32 +187,30 @@ async function openAdminSseStream(
  * (src/admin-shell.ts `inProgress` set): it returns 429 until the PREVIOUS
  * turn's promise resolves, which includes the final LLM reply, not just the
  * tool call. This function is called twice in the same test (initial call,
- * then a retry after the timeout+cleanup wait) — the first turn's LLM reply
- * can still be in flight when the retry fires, so retry through a 429
- * rather than treating it as fatal.
+ * then a retry after the timeout+cleanup wait); both go through POST /tools,
+ * so no LLM turn and no single-flight 429 is involved.
  */
 async function callBootstrapChannelFromSkill(
   adminUrl: string,
   authHeader: string,
   instanceName: string,
 ): Promise<string> {
-  // Fire the chat POST, retrying while the previous turn is still in progress.
-  const postDeadline = Date.now() + 30_000;
-  let res: Response;
-  for (;;) {
-    res = await fetch(`${adminUrl}/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-      body: JSON.stringify({
-        text: `Call bootstrap_channel_from_skill with skill_name="bootstrap-telegram", channel_type="telegram", instance_name="${instanceName}", timeout_seconds=25`,
-      }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (res.status !== 429 || Date.now() >= postDeadline) break;
-    await sleep(3000);
-  }
-  if (res.status !== 202) {
-    throw new Error(`POST /chat returned ${res.status}`);
+  // Run the tool in the orchestrator process via POST /tools. This test is
+  // about the TIMEOUT flow, not about the admin LLM choosing to call the
+  // tool; in full-suite run 2 (2026-09-02) the LLM turn took 62 s and the Job
+  // appeared just after this function's 60 s wait gave up.
+  void adminUrl;
+  void authHeader;
+  const tool = runAdminToolHttp('bootstrap_channel_from_skill', {
+    skill_name: 'bootstrap-telegram',
+    channel_type: 'telegram',
+    instance_name: instanceName,
+    timeout_seconds: 25,
+  });
+  if (!tool.ok || /^Error:/.test(tool.stdout.trim())) {
+    throw new Error(
+      `bootstrap_channel_from_skill via /tools failed: ${tool.stderr} ${tool.stdout.slice(0, 200)}`,
+    );
   }
 
   // Poll kubectl for the bootstrap Job to appear.

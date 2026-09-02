@@ -2469,3 +2469,14 @@ orphaned retry Job later received a legitimate commit through the shared admin
 conversation -- latent, scoped-out of the assertions. Acted on its setup
 finding (**cause 43**): globalSetup now triggers the http bootstrap via
 `POST /tools` instead of asking the admin LLM and racing a 90 s Job wait.
+
+## Full run 2 (in progress, 25/51 files at the hour): three failures, two causes, both mine to fix
+
+`bootstrap-timeout` "Job did not appear within 60s": the live orchestrator log
+shows the Job created 62 s after the post -- a slow admin LLM turn, and the
+test's trigger was the LLM (**cause 45**, harness: now `POST /tools`, like
+setup). `channel-telegram-bootstrap` AC1 "The operation was aborted due to
+timeout": `postChat429Retry` reused the caller's `init`, whose
+`AbortSignal.timeout(10_000)` was created once -- after 10 s of 429 waiting
+every retry aborted instantly (**cause 44**, my own helper from cause 41). Each
+attempt now gets its own signal. AC1b cascaded from AC1.
