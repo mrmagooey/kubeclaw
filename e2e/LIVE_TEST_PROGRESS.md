@@ -1737,6 +1737,115 @@ always populates `endpoint`, or `DiscoveryEntryLite` marks it optional and the
 consumer guards. That is a design call about which side is authoritative, and it
 needs a decision rather than a guess. **Not applied.**
 
+### RESOLVED 2026-09-01 — commit `88717f2`
+
+The ownership question answered itself from source; it was never a design
+call. `src/capabilities/types.ts:341-348` documents the publisher's intent
+verbatim:
+
+> Endpoint is intentionally absent -- group-scoped capabilities resolve their
+> endpoint per-call via the discovery RPC (orchestrator scales the per-group
+> Deployment up on demand).
+
+So `GroupMcpEntry` (`kind: 'mcp-group'`) omitting `endpoint` is correct by
+design. The consumer's `DiscoveryEntryLite` (`channel-runner.ts:249`) declared
+`endpoint: string` **required for every kind** -- that is the bug. Consumer
+owns it; the publisher needed no change.
+
+The switch in `syncCapabilitiesToLocalDb` already ends in `default: continue`,
+so endpointless kinds were never persisted by this function anyway. The only
+defect was ORDERING: the endpoint parse ran before the kind dispatch, so an
+entry the function was about to skip threw out of the entire loop and took
+every sibling capability with it.
+
+Fix: one guard (`if (typeof entry.endpoint !== 'string') continue;`) ahead of
+the parse, plus `endpoint?: string` on the lite type to match the publisher.
+
+Red-green verified in `src/channel-runner.sync.test.ts`: with the guard
+removed the new test fails with the exact production string
+`TypeError: Cannot read properties of undefined (reading 'match')`.
+Full suite 3851/3851, `tsc --noEmit` clean.
+
+Live re-run of `minikube-live-capabilities.test.ts` in progress to confirm
+`Synced capabilities to local DB` goes from 0 to non-zero in the channel pod.
+
+
 Minimum defensive change regardless: `syncCapabilitiesToLocalDb` should skip and
 warn per-entry rather than letting one malformed entry abort the whole sync —
 one bad entry currently discards every good one.
+
+---
+
+# Session 2026-09-01
+
+## Cause 22 — RESOLVED (`88717f2`), but my attribution was WRONG
+
+Fix is correct and independently re-verified (guard reverted -> exact
+production `TypeError` reproduces; tsc clean; 3854/3854 unit).
+
+**Two claims I made and had to retract**, both caught by the reviewer subagent:
+
+1. **"capabilities went 7/4 -> 11/0, so cause 22 fixed 4 tests."** False. The
+   *current* baseline was **10/1** (this file, lines 654/1102/1153/1500/1674);
+   7/4 was a stale figure from an earlier fix round. The real delta is **+1**.
+2. **"capability-lifecycle went 1/3 -> 4/4."** False. It was already
+   **PASS 4/0/0, reproduced twice** (line 653). I compared against a superseded
+   baseline and then cited the old run's 37-66s durations as "proof" the fix
+   collapsed them to 7s. Those durations belonged to a state fixed days ago.
+
+Both errors have the same shape: **I diffed against the first baseline I found
+by grepping, not the most recent one.** When a file has been re-run a dozen
+times this file contains a dozen scorecards for it. Always take the LAST.
+
+### Unresolved: what actually emitted the endpointless entry
+
+`endpointFor` (`registry.ts`) unconditionally returns a template literal, and
+every arm of `specToDiscoveryEntry` sets `endpoint`. So `GroupMcpEntry` is the
+*only* structurally possible source -- confirmed independently by the reviewer
+and by me. But no e2e test installs a group-scoped `kind:'mcp'` capability
+(`echo`, the only shipped per-group builder, is `kind:'http'`), and the live
+namespace is created fresh by `helm install`.
+
+So the mechanism that produced the captured live throw in a fresh e2e namespace
+is **still unexplained**. The throw itself is not in doubt -- it was captured
+from a running pod with a full stack. Possibilities not yet excluded: the
+capture came from the long-lived `kubeclaw` namespace rather than the e2e one.
+
+**Do not cite the e2e result as proof of cause 22.** The guard is justified on
+its own terms (a live stack trace + red-green), not by the suite going green.
+
+Follow-up applied: the guard now calls `deleteCapability(entry.name)` before
+`continue`, mirroring the `hook` branch, so a name-preserving scope flip
+(cluster mcp -> group mcp) cannot strand a stale row in the mirror.
+
+## Cause 23 — RAG/Qdrant can never start non-root (`36b5a40`) — PRODUCT DEFECT
+
+`renderContainerSecurity` (`builders/common.ts`) defaults every capability
+container to `runAsUser 1000`. Qdrant's default snapshots_path is `./snapshots`
+= `/qdrant/snapshots`, **outside** the PVC mount. The published image is built
+`USER_ID=0`, so that dir is not pre-created and `/qdrant` is root-owned.
+Qdrant panics on startup (`PermissionDenied` creating `./snapshots/tmp`) and
+never reaches Ready.
+
+Verified directly against `qdrant/qdrant:latest`:
+
+| invocation | result |
+|---|---|
+| `--user 1000:1000` | panic, PermissionDenied |
+| `--user 1000:1000`, storage mount chmod 0777 | **still panics** |
+| `--user 1000:1000` + `QDRANT__STORAGE__SNAPSHOTS_PATH=./storage/snapshots` | HTTP listening on 6333 |
+
+The middle row is the important one: it rules out PVC ownership, and therefore
+**refutes the fsGroup theory written into `minikube-live-rag.test.ts`'s own
+assertion message**. `renderPodLevel` does wire fsGroup correctly, and
+minikube's hostpath provisioner already creates PV dirs 0777. Another entry for
+the "in-file post-mortem comments are confidently wrong" ledger -- this one had
+been sending investigators at the wrong subsystem from inside the failure text.
+
+## Scorecard
+
+| file | before | after |
+|---|---|---|
+| `capabilities` | 10/1/0 | **11/0/0** (reproduced twice) |
+| `rag` | 0/0/3, beforeAll fail | **3/3/0** |
+| `capability-lifecycle` | 4/0/0 | 4/0/0 (unchanged, already green) |
