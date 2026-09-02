@@ -2303,3 +2303,27 @@ follow-up, but not a defect the test was written against.
 
 Running `bootstrap-status` alone; the other three batch files have now passed
 identically in runs 3 and 4.
+
+## `bootstrap-status` alone: 4/2 -> **6 / 6 PASS**
+
+Solo run 1 got past the terminal-row wait (105 s, i.e. the 60 s deadline plus
+the watcher) and failed one step later, with the real error finally visible:
+
+```
+curl: (7) Failed to connect to 127.0.0.1 port 14083
+curl: (52) Empty reply from server
+```
+
+**Cause 38 (HARNESS):** AC2 rollout-restarts the orchestrator; the admin
+port-forward dies with the old pod. The old kubectl-exec transport never
+touched the port-forward, so this only surfaced once tool calls went over
+HTTP. The setup's supervisor re-establishes the forward within seconds, so
+`runAdminToolHttp` now retries curl connection failures (7/52/56) for up to
+60 s. Solo run 2: 6/6, AC2 105 s.
+
+`bootstrap-status`: 4 causes on one file (33 deadline assumption, 34 chat
+round-trips, 36 Job-condition race, 37 snake_case rows, 38 port-forward) --
+plus cause 29 underneath all of them. Each one only became visible when the
+one in front of it was removed.
+
+Batch run 5 next: all four files in one invocation.
