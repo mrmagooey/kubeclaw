@@ -2419,3 +2419,18 @@ failure count went 34 -> 4.
 **Cause 40 (PRODUCT, `c7e7f45`):** a writable `mount: group` tool pod gets a
 root `group-dir-init` container that chowns `/work` to the tool's uid/gid
 before the tool starts. Running `agent-catalog` alone on the new image.
+
+`agent-catalog` alone on the cause-40 image: **4 / 4 PASS** (Stage 3 write 27 s,
+Stage 4 read-back 2 s).
+
+**Full-run reviewer:** cause 40 confirmed (uid 65534 since 8d2ba00; the two
+08-30/31 passes ran against an already-owned directory, most likely from
+before a minikube reset, not vacuously). web-search: the browser file spawned
+a real `web_search` sidecar in the SAME run and a solo retry of web-search
+passed -- the LLM simply did not call the tool that time. Its telegram
+theory (leaked Deployment) assumed the other suite's never-run teardown; this
+suite recreates the namespace every run, and the run used the OLD classifier.
+New find: `bootstrap-hash-mismatch` threw `POST /chat returned 429` in
+beforeAll (admin single-flight guard, previous file's turn still running) and
+vitest filed its five tests as *skipped* -- cause 41. The SkipReporter summary
+also never printed (the whatsapp-bootstrap worker failed to terminate).
