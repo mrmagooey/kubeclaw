@@ -2363,3 +2363,9 @@ check) -- restarted for run 7. Two latent notes, recorded not acted on:
 restore (fresh namespace per run, and the two later files that bootstrap
 telegram passed after it in run 6, so latent), and the two "GC disabled" e2e
 tests only show a fresh row was not pruned within seconds.
+
+## Batch run 7: **39 / 39 PASS** again (EXIT 0) — two in a row. Closing the batch.
+
+Next: `channel-declarative-install-remove` and `channel-sidecar` -- both
+rewritten onto `/tools` today, both last "passed" through the exec transport
+by timing (they were 3/0 when the clobber race happened to fall their way).
