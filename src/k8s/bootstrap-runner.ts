@@ -981,7 +981,10 @@ async function waitForPvcNotTerminating(
   for (;;) {
     let pvc: { metadata?: { deletionTimestamp?: unknown } };
     try {
-      pvc = await coreV1.readNamespacedPersistentVolumeClaim({ name, namespace });
+      pvc = await coreV1.readNamespacedPersistentVolumeClaim({
+        name,
+        namespace,
+      });
     } catch (err) {
       if (isNotFound(err)) return false;
       throw err;
@@ -1339,7 +1342,10 @@ export async function waitForBootstrapJobCompletion(
 function releaseInstanceLocks(
   instanceName: string,
   bootstrapJobId: string,
-  deps: Pick<CleanupBootstrapDeps, 'activeBootstraps' | 'pendingBootstrapQuestions'>,
+  deps: Pick<
+    CleanupBootstrapDeps,
+    'activeBootstraps' | 'pendingBootstrapQuestions'
+  >,
 ): void {
   deps.activeBootstraps.delete(instanceName);
   deps.activeBootstraps.delete(`${instanceName}:upgrade`);

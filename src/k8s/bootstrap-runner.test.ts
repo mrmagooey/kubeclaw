@@ -2400,9 +2400,7 @@ describe('runUpgrade — Terminating PVC and finished prior Job', () => {
     k8sDeps.batchV1.readNamespacedJob.mockResolvedValue({
       status: { active: 1 },
     });
-    await expect(runUpgrade(baseOpts(k8sDeps))).rejects.toThrow(
-      /still active/,
-    );
+    await expect(runUpgrade(baseOpts(k8sDeps))).rejects.toThrow(/still active/);
     expect(k8sDeps.batchV1.deleteNamespacedJob).not.toHaveBeenCalled();
     expect(
       k8sDeps.coreV1.createNamespacedPersistentVolumeClaim,
