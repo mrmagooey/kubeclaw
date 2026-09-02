@@ -1311,7 +1311,10 @@ export function lookupBootstrapAuditHashes(
         ?.content_hash ??
       '';
   } catch (err) {
-    logger.warn({ err, skillName }, 'bootstrap audit: skill hash lookup failed');
+    logger.warn(
+      { err, skillName },
+      'bootstrap audit: skill hash lookup failed',
+    );
   }
   try {
     manifestHashRequested =
