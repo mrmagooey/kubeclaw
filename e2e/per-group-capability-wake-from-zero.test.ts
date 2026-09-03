@@ -72,6 +72,24 @@ function sh(cmd: string): string {
   return execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
+// Discovery replies are written to a stream (kubeclaw:discovery:response:<id>),
+// not a string key — same xrange + flat-field-unpack idiom used throughout e2e/.
+async function readDiscoveryResponse(
+  redisClient: Redis,
+  requestId: string,
+): Promise<CapabilityDiscoveryEntry[] | null> {
+  const entries = await redisClient.xrange(
+    `kubeclaw:discovery:response:${requestId}`,
+    '-',
+    '+',
+  );
+  if (entries.length === 0) return null;
+  const fields = entries[entries.length - 1][1];
+  const obj: Record<string, string> = {};
+  for (let i = 0; i < fields.length; i += 2) obj[fields[i]] = fields[i + 1];
+  return JSON.parse(obj.result) as CapabilityDiscoveryEntry[];
+}
+
 // ── Test suite ──────────────────────────────────────────────────────────────
 
 describe.skipIf(!K8S_AVAILABLE)('Story 39 — per-group capability wake from zero (e2e)', () => {
@@ -178,10 +196,10 @@ describe.skipIf(!K8S_AVAILABLE)('Story 39 — per-group capability wake from zer
     });
 
     // Read the discovery response from Redis.
-    const raw = await redis.get(`kubeclaw:discovery:response:${requestId}`);
+    const raw = await readDiscoveryResponse(redis, requestId);
     expect(raw, 'discovery response must be written to Redis').not.toBeNull();
 
-    const result = JSON.parse(raw!) as CapabilityDiscoveryEntry[];
+    const result = raw!;
     expect(result).toHaveLength(1);
     expect(result[0].state).toBe('ready');
     expect(result[0].endpoint).toContain(aliceDep);
@@ -266,14 +284,14 @@ describe.skipIf(!K8S_AVAILABLE)('Story 39 — per-group capability wake from zer
 
     // Both responses must be present.
     const [rawA, rawB] = await Promise.all([
-      redis.get(`kubeclaw:discovery:response:${reqA}`),
-      redis.get(`kubeclaw:discovery:response:${reqB}`),
+      readDiscoveryResponse(redis, reqA),
+      readDiscoveryResponse(redis, reqB),
     ]);
     expect(rawA, 'first request must get a response').not.toBeNull();
     expect(rawB, 'second request must get a response').not.toBeNull();
 
-    const resA = JSON.parse(rawA!) as CapabilityDiscoveryEntry[];
-    const resB = JSON.parse(rawB!) as CapabilityDiscoveryEntry[];
+    const resA = rawA!;
+    const resB = rawB!;
     expect(resA[0].state).toBe('ready');
     expect(resB[0].state).toBe('ready');
   }, 120_000);

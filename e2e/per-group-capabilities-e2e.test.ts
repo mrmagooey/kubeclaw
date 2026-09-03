@@ -42,6 +42,24 @@ function sh(cmd: string): string {
   return execSync(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
+// Discovery replies are written to a stream (kubeclaw:discovery:response:<id>),
+// not a string key — same xrange + flat-field-unpack idiom used throughout e2e/.
+async function readDiscoveryResponse(
+  redisClient: Redis,
+  requestId: string,
+): Promise<unknown[] | null> {
+  const entries = await redisClient.xrange(
+    `kubeclaw:discovery:response:${requestId}`,
+    '-',
+    '+',
+  );
+  if (entries.length === 0) return null;
+  const fields = entries[entries.length - 1][1];
+  const obj: Record<string, string> = {};
+  for (let i = 0; i < fields.length; i += 2) obj[fields[i]] = fields[i + 1];
+  return JSON.parse(obj.result) as unknown[];
+}
+
 describe.skipIf(!K8S_AVAILABLE)('per-group capabilities — discovery e2e', () => {
   let k8sClient: RealPerGroupK8sClient;
   const groupFolder = 'e2e-pgc-disco';
@@ -138,10 +156,10 @@ describe.skipIf(!K8S_AVAILABLE)('per-group capabilities — discovery e2e', () =
         group: groupFolder,
       });
 
-      // Read the response key the handler wrote.
-      const raw = await redis.get(`kubeclaw:discovery:response:${requestId}`);
+      // Read the response stream the handler wrote.
+      const raw = await readDiscoveryResponse(redis, requestId);
       expect(raw, 'discovery response missing — handler did not write to Redis').not.toBeNull();
-      const result = JSON.parse(raw!) as Array<{
+      const result = raw as Array<{
         kind: string;
         endpoint?: string;
         state?: string;
