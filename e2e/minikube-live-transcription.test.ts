@@ -298,7 +298,10 @@ describe('Minikube-live: transcription capability install → voice marker → t
     //         runAsUser 1000. Fixed in src/capabilities/builders/index.ts.
     //      2. probes pointed at /health, which this image 404s. Fixed above.
     //      3. cpu limit 500m made startup exceed the probe budget. Fixed above.
-    const capReadyDeadline = Date.now() + 360_000;
+    //    2026-09-02, first run on a recreated cluster: the Whisper image and
+    //    model had to be pulled cold and Ready took longer than 360 s. This is
+    //    the ONE step in the suite that legitimately needs the long budget.
+    const capReadyDeadline = Date.now() + 540_000;
     let capReady = false;
     while (Date.now() < capReadyDeadline) {
       const r = kubectl([
@@ -313,9 +316,9 @@ describe('Minikube-live: transcription capability install → voice marker → t
     }
     expect(
       capReady,
-      `Transcription capability pod (${TRANSCRIPTION_CAP_LABEL}) was not Ready within 360 s. ` +
-      'On a GPU-less node Whisper requires too much CPU time to load — this is expected. ' +
-      'Provide a GPU node or use a stub STT image for a CPU-only cluster. ' +
+      `Transcription capability pod (${TRANSCRIPTION_CAP_LABEL}) was not Ready within 540 s. ` +
+      'Check the pod: image pull / model download on a cold cluster, the startup probe path, ' +
+      'HOME/cache permissions, or the CPU limit (see the note above). ' +
       'Failing here so downstream voice-marker tests are skipped rather than producing false results.',
     ).toBe(true);
 
