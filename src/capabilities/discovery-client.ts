@@ -7,7 +7,6 @@ import {
 import { logger } from '../logger.js';
 import type { CapabilityDiscoveryEntry } from './types.js';
 
-const POLL_INTERVAL_MS = 200;
 const DEFAULT_TIMEOUT_MS = 35_000;
 
 export type GroupCapabilityResolveResult =
@@ -22,7 +21,7 @@ export async function requestGroupCapability(
   const requestId = randomUUID();
   const client = getRedisClient();
   const stream = getDiscoveryRequestStream();
-  const responseKey = getDiscoveryResponseKey(requestId);
+  const responseStream = getDiscoveryResponseKey(requestId);
 
   logger.info(
     { capability, group: groupFolder, requestId },
@@ -40,10 +39,22 @@ export async function requestGroupCapability(
   );
 
   const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const raw = await client.get(responseKey);
-    if (raw) {
-      const entries = JSON.parse(raw) as CapabilityDiscoveryEntry[];
+  const deadline = start + timeoutMs;
+  while (Date.now() < deadline) {
+    const block = Math.max(100, Math.min(5000, deadline - Date.now()));
+    const res = (await client.xread(
+      'BLOCK',
+      block,
+      'STREAMS',
+      responseStream,
+      '0',
+    )) as [string, [string, string[]][]][] | null;
+    if (res && res.length > 0) {
+      const [, messages] = res[0];
+      const raw = messages[0][1];
+      const fields: Record<string, string> = {};
+      for (let i = 0; i < raw.length; i += 2) fields[raw[i]] = raw[i + 1];
+      const entries = JSON.parse(fields.result) as CapabilityDiscoveryEntry[];
       if (entries.length === 0) {
         return { error: 'empty discovery response' };
       }
@@ -63,11 +74,6 @@ export async function requestGroupCapability(
       }
       return { error: 'response missing endpoint' };
     }
-    await sleep(POLL_INTERVAL_MS);
   }
   return { error: `discovery timeout after ${timeoutMs}ms` };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }

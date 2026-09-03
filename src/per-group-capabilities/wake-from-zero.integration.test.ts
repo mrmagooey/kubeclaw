@@ -36,14 +36,21 @@ import { upsertInstance, getInstance, setReplicas } from './db.js';
 import { groupHash } from './hash.js';
 import type { CapabilityDiscoveryEntry } from '../capabilities/types.js';
 
+/** Extract the JSON `result` field payload from an `xadd` call's arg list. */
+function xaddResult(call: unknown[]): unknown {
+  return JSON.parse(call[call.length - 1] as string);
+}
+
 // ── Mocks ────────────────────────────────────────────────────────────────────
 
-const mockSet = vi.hoisted(() => vi.fn().mockResolvedValue('OK'));
+const mockXadd = vi.hoisted(() => vi.fn().mockResolvedValue('1-0'));
+const mockExpire = vi.hoisted(() => vi.fn().mockResolvedValue(1));
 const mockXrevrange = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 
 vi.mock('../k8s/redis-client.js', () => ({
   getRedisClient: vi.fn(() => ({
-    set: mockSet,
+    xadd: mockXadd,
+    expire: mockExpire,
     xrevrange: mockXrevrange,
   })),
   createStreamWatcherClient: vi.fn(() => ({
@@ -115,7 +122,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   __resetDbForTest();
-  mockSet.mockClear();
+  mockXadd.mockClear();
   vi.mocked(logger.info).mockClear();
   vi.mocked(logger.warn).mockClear();
 });
@@ -154,9 +161,9 @@ describe('wake-from-zero: per-group capability wakes on first use (Story 39)', (
       group: ALICE_GROUP,
     });
 
-    expect(mockSet).toHaveBeenCalledOnce();
-    const result = JSON.parse(
-      mockSet.mock.calls[0][1] as string,
+    expect(mockXadd).toHaveBeenCalledOnce();
+    const result = xaddResult(
+      mockXadd.mock.calls[0],
     ) as CapabilityDiscoveryEntry[];
     expect(result).toHaveLength(1);
     const entry = result[0];
@@ -247,18 +254,16 @@ describe('wake-from-zero: per-group capability wakes on first use (Story 39)', (
     ]);
 
     // Both requestIds should have had a response written.
-    const writtenKeys = mockSet.mock.calls.map((c) => c[0] as string);
+    const writtenKeys = mockXadd.mock.calls.map((c) => c[0] as string);
     expect(writtenKeys).toContain('kubeclaw:discovery:response:wake-ac3-a');
     expect(writtenKeys).toContain('kubeclaw:discovery:response:wake-ac3-b');
 
     // Both responses should report state=ready.
-    for (const call of mockSet.mock.calls) {
+    for (const call of mockXadd.mock.calls) {
       if (
         (call[0] as string).startsWith('kubeclaw:discovery:response:wake-ac3-')
       ) {
-        const entries = JSON.parse(
-          call[1] as string,
-        ) as CapabilityDiscoveryEntry[];
+        const entries = xaddResult(call) as CapabilityDiscoveryEntry[];
         expect(entries[0].state).toBe('ready');
       }
     }
@@ -380,8 +385,8 @@ describe('wake-from-zero: per-group capability wakes on first use (Story 39)', (
       group: ALICE_GROUP,
     });
 
-    const result = JSON.parse(
-      mockSet.mock.calls[0][1] as string,
+    const result = xaddResult(
+      mockXadd.mock.calls[0],
     ) as CapabilityDiscoveryEntry[];
     expect(result[0].state).toBe('ready');
     // No patch was issued since it was already at replicas=1.

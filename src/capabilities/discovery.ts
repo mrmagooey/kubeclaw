@@ -141,12 +141,17 @@ async function handleRequest(req: DiscoveryRequest): Promise<void> {
   }
 
   const client = getRedisClient();
-  await client.set(
-    getDiscoveryResponseKey(req.requestId),
+  const responseStream = getDiscoveryResponseKey(req.requestId);
+  await client.xadd(
+    responseStream,
+    'MAXLEN',
+    '~',
+    '1',
+    '*',
+    'result',
     JSON.stringify(result),
-    'EX',
-    RESPONSE_TTL_SECONDS,
   );
+  await client.expire(responseStream, RESPONSE_TTL_SECONDS);
   logger.debug(
     { requestId: req.requestId, count: result.length },
     'Discovery response written',

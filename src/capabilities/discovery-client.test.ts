@@ -2,19 +2,31 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { requestGroupCapability } from './discovery-client.js';
 
 const mockXadd = vi.fn();
+const mockXread = vi.fn();
 const mockGet = vi.fn();
 
 vi.mock('../k8s/redis-client.js', () => ({
   getRedisClient: () => ({
     xadd: (...args: unknown[]) => mockXadd(...args),
+    xread: (...args: unknown[]) => mockXread(...args),
     get: (...args: unknown[]) => mockGet(...args),
   }),
   getDiscoveryRequestStream: () => 'kubeclaw:discovery:request',
   getDiscoveryResponseKey: (id: string) => `kubeclaw:discovery:response:${id}`,
 }));
 
+function streamResponse(entries: unknown[]): unknown[] {
+  return [
+    [
+      'kubeclaw:discovery:response:x',
+      [['1-0', ['result', JSON.stringify(entries)]]],
+    ],
+  ];
+}
+
 beforeEach(() => {
   mockXadd.mockReset();
+  mockXread.mockReset();
   mockGet.mockReset();
 });
 
@@ -25,8 +37,8 @@ afterEach(() => {
 describe('requestGroupCapability', () => {
   it('publishes a discovery request and resolves to endpoint on success', async () => {
     mockXadd.mockResolvedValue('1-0');
-    mockGet.mockResolvedValueOnce(null).mockResolvedValueOnce(
-      JSON.stringify([
+    mockXread.mockResolvedValueOnce(
+      streamResponse([
         {
           kind: 'mcp',
           name: 'echo',
@@ -52,8 +64,8 @@ describe('requestGroupCapability', () => {
 
   it('passes through the token when present in the discovery response', async () => {
     mockXadd.mockResolvedValue('1-0');
-    mockGet.mockResolvedValueOnce(
-      JSON.stringify([
+    mockXread.mockResolvedValueOnce(
+      streamResponse([
         {
           kind: 'mcp',
           name: 'database',
@@ -73,8 +85,8 @@ describe('requestGroupCapability', () => {
 
   it('returns error when response carries state: failed', async () => {
     mockXadd.mockResolvedValue('1-0');
-    mockGet.mockResolvedValueOnce(
-      JSON.stringify([
+    mockXread.mockResolvedValueOnce(
+      streamResponse([
         {
           kind: 'mcp',
           name: 'echo',
@@ -91,7 +103,7 @@ describe('requestGroupCapability', () => {
 
   it('returns error when timeout exceeded with no response', async () => {
     mockXadd.mockResolvedValue('1-0');
-    mockGet.mockResolvedValue(null);
+    mockXread.mockResolvedValue(null);
     const res = await requestGroupCapability('echo', 'Family', 50);
     expect(res).toHaveProperty('error');
     if ('error' in res) expect(res.error).toMatch(/timeout/i);
@@ -99,8 +111,32 @@ describe('requestGroupCapability', () => {
 
   it('returns error when response array is empty', async () => {
     mockXadd.mockResolvedValue('1-0');
-    mockGet.mockResolvedValueOnce('[]');
+    mockXread.mockResolvedValueOnce(streamResponse([]));
     const res = await requestGroupCapability('echo', 'Family', 1000);
     expect(res).toHaveProperty('error');
+  });
+
+  it('reads the reply from the response stream, not a string key', async () => {
+    const entries = [
+      {
+        name: 'echo',
+        kind: 'mcp',
+        endpoint: 'http://x:3000',
+        kindMetadata: { path: '/mcp' },
+        state: 'ready',
+      },
+    ];
+    mockXadd.mockResolvedValue('1-0');
+    mockXread.mockResolvedValueOnce(streamResponse(entries));
+    const res = await requestGroupCapability('echo', 'g', 1000);
+    expect(res).toEqual({ endpoint: 'http://x:3000', token: undefined });
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mockXread).toHaveBeenCalledWith(
+      'BLOCK',
+      expect.any(Number),
+      'STREAMS',
+      expect.stringMatching(/^kubeclaw:discovery:response:/),
+      '0',
+    );
   });
 });

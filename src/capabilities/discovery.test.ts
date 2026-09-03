@@ -3,26 +3,28 @@ import { _initTestDatabase } from '../db.js';
 
 const mockXread = vi.hoisted(() => vi.fn());
 const mockXrevrange = vi.hoisted(() => vi.fn().mockResolvedValue([]));
-const mockSet = vi.hoisted(() => vi.fn().mockResolvedValue('OK'));
+const mockXadd = vi.hoisted(() => vi.fn().mockResolvedValue('1-0'));
+const mockExpire = vi.hoisted(() => vi.fn().mockResolvedValue(1));
 
 vi.mock('../k8s/redis-client.js', () => ({
   getRedisClient: vi.fn(() => ({
     xread: mockXread,
     xrevrange: mockXrevrange,
-    set: mockSet,
+    xadd: mockXadd,
+    expire: mockExpire,
     publish: vi.fn().mockResolvedValue(1),
   })),
   // Dedicated stream-watcher connection used by watchRequests().
   getRedisStreamWatcher: vi.fn(() => ({
     xread: mockXread,
     xrevrange: mockXrevrange,
-    set: mockSet,
+    xadd: mockXadd,
   })),
   // Each blocking-XREAD watcher gets its own fresh connection via this factory.
   createStreamWatcherClient: vi.fn(() => ({
     xread: mockXread,
     xrevrange: mockXrevrange,
-    set: mockSet,
+    xadd: mockXadd,
   })),
   getControlChannel: (n: string) => `kubeclaw:control:${n}`,
   getDiscoveryRequestStream: () => 'kubeclaw:discovery:request',
@@ -52,11 +54,17 @@ import { upsertInstance } from '../per-group-capabilities/db.js';
 import { groupHash } from '../per-group-capabilities/hash.js';
 import type { CapabilityDiscoveryEntry } from './types.js';
 
+/** Extract the JSON `result` field payload from an `xadd` call's arg list. */
+function xaddResult(call: unknown[]): unknown {
+  return JSON.parse(call[call.length - 1] as string);
+}
+
 beforeEach(async () => {
   // Initialize the in-memory DB once before each test
   await _initTestDatabase();
   __resetDbForTest();
-  mockSet.mockClear();
+  mockXadd.mockClear();
+  mockExpire.mockClear();
   mockXread.mockClear();
 });
 
@@ -68,14 +76,20 @@ describe('discovery', () => {
       image: 'mcp/weather:1.0',
     });
     await __handleRequestForTest({ requestId: 'r1', capability: 'weather' });
-    const setArgs = mockSet.mock.calls[0];
-    expect(setArgs[0]).toBe('kubeclaw:discovery:response:r1');
-    const response = JSON.parse(setArgs[1]) as Array<{
+    const call = mockXadd.mock.calls[0];
+    expect(call[0]).toBe('kubeclaw:discovery:response:r1');
+    expect(call.slice(1, -2)).toEqual(['MAXLEN', '~', '1', '*']);
+    expect(call.at(-2)).toBe('result');
+    const response = xaddResult(call) as Array<{
       name: string;
       kind: string;
     }>;
     expect(response).toHaveLength(1);
     expect(response[0].kind).toBe('mcp');
+    expect(mockExpire).toHaveBeenCalledWith(
+      'kubeclaw:discovery:response:r1',
+      30,
+    );
   });
 
   it('returns capabilities filtered by channel ACL', async () => {
@@ -91,7 +105,7 @@ describe('discovery', () => {
       image: 'mcp/public:1.0',
     });
     await __handleRequestForTest({ requestId: 'r2', channel: 'http' });
-    const response = JSON.parse(mockSet.mock.calls[0][1]) as Array<{
+    const response = xaddResult(mockXadd.mock.calls[0]) as Array<{
       name: string;
     }>;
     expect(response.map((r) => r.name).sort()).toEqual(['public']);
@@ -115,7 +129,7 @@ describe('discovery', () => {
       requestId: 'r3',
       capability: 'does-not-exist',
     });
-    const response = JSON.parse(mockSet.mock.calls[0][1]);
+    const response = xaddResult(mockXadd.mock.calls[0]);
     expect(response).toEqual([]);
   });
 
@@ -131,7 +145,7 @@ describe('discovery', () => {
       capability: 'slack-only',
       channel: 'http',
     });
-    const response = JSON.parse(mockSet.mock.calls[0][1]);
+    const response = xaddResult(mockXadd.mock.calls[0]);
     expect(response).toEqual([]);
   });
 
@@ -146,7 +160,7 @@ describe('discovery', () => {
       requestId: 'rNoChan',
       capability: 'restricted',
     });
-    const response = JSON.parse(mockSet.mock.calls[0][1]);
+    const response = xaddResult(mockXadd.mock.calls[0]);
     expect(response).toEqual([]);
   });
 
@@ -157,7 +171,7 @@ describe('discovery', () => {
       image: 'mcp/p:1.0',
     });
     await __handleRequestForTest({ requestId: 'rOpen', capability: 'public' });
-    const response = JSON.parse(mockSet.mock.calls[0][1]);
+    const response = xaddResult(mockXadd.mock.calls[0]);
     expect(response).toHaveLength(1);
     expect(response[0].name).toBe('public');
   });
@@ -205,16 +219,16 @@ describe('discovery for group-scoped capability', () => {
       discoveryTimeoutMs: 1000,
     });
 
-    mockSet.mockClear();
+    mockXadd.mockClear();
     await __handleRequestForTest({
       requestId: 'grp-ready',
       capability: 'echo',
       group: 'Family',
     });
 
-    expect(mockSet).toHaveBeenCalledOnce();
-    const response = JSON.parse(
-      mockSet.mock.calls[0][1],
+    expect(mockXadd).toHaveBeenCalledOnce();
+    const response = xaddResult(
+      mockXadd.mock.calls[0],
     ) as CapabilityDiscoveryEntry[];
     expect(response).toHaveLength(1);
     const entry = response[0];
@@ -259,16 +273,16 @@ describe('discovery for group-scoped capability', () => {
       discoveryTimeoutMs: 50,
     });
 
-    mockSet.mockClear();
+    mockXadd.mockClear();
     await __handleRequestForTest({
       requestId: 'grp-fail',
       capability: 'echo',
       group: 'Family',
     });
 
-    expect(mockSet).toHaveBeenCalledOnce();
-    const response = JSON.parse(
-      mockSet.mock.calls[0][1],
+    expect(mockXadd).toHaveBeenCalledOnce();
+    const response = xaddResult(
+      mockXadd.mock.calls[0],
     ) as CapabilityDiscoveryEntry[];
     expect(response).toHaveLength(1);
     const entry = response[0];
