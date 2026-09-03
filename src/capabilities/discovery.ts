@@ -16,6 +16,8 @@ import type { PerGroupK8sClient } from '../per-group-capabilities/k8s-client.js'
 import { getScope } from '../per-group-capabilities/types.js';
 import { scaleUpInstance } from '../per-group-capabilities/scale-up.js';
 import { ensureGroupMcpToken } from '../per-group-capabilities/credentials.js';
+import { parseFields, IpcValidationError } from '../ipc/validate.js';
+import { DiscoveryRequestSchema } from '../gen/kubeclaw/channel/v1/discovery_pb.js';
 
 const RESPONSE_TTL_SECONDS = 30;
 
@@ -164,6 +166,51 @@ export async function __handleRequestForTest(
   await handleRequest(req);
 }
 
+/**
+ * Per-message body of watchRequests, extracted for testability. Validates the
+ * flat field bag against kubeclaw.channel.v1.DiscoveryRequest before doing
+ * anything else; a malformed bag is logged and skipped — the discovery-request
+ * stream has no result-stream reply channel of its own (see the note below on
+ * handler failure), so there's nothing to write an {ok:false} reply onto.
+ */
+export async function handleDiscoveryRequestFields(
+  fields: Record<string, string>,
+): Promise<void> {
+  try {
+    parseFields(DiscoveryRequestSchema, getDiscoveryRequestStream(), fields);
+  } catch (err) {
+    const reason =
+      err instanceof IpcValidationError ? err.message : String(err);
+    logger.warn(
+      { fields: Object.keys(fields), reason },
+      'Rejected discovery request',
+    );
+    return;
+  }
+
+  if (!fields.requestId) {
+    logger.warn({ fields }, 'Discovery request missing requestId');
+    return;
+  }
+  // Note: on handler failure the response key is never written.
+  // Callers detect this as a poll timeout. We don't write an error
+  // sentinel because clients already treat absence as a transient
+  // failure (retried via the outer ipc loop).
+  try {
+    await handleRequest({
+      requestId: fields.requestId,
+      capability: fields.capability,
+      channel: fields.channel,
+      group: fields.group,
+    });
+  } catch (err) {
+    logger.error(
+      { err, requestId: fields.requestId },
+      'Discovery handler failed',
+    );
+  }
+}
+
 async function watchRequests(): Promise<void> {
   // Each blocking-XREAD watcher needs its own dedicated connection.
   // Multiple watchers sharing one connection serialize behind each other's
@@ -193,27 +240,7 @@ async function watchRequests(): Promise<void> {
           const obj: Record<string, string> = {};
           for (let i = 0; i < fields.length; i += 2)
             obj[fields[i]] = fields[i + 1];
-          if (!obj.requestId) {
-            logger.warn({ fields: obj }, 'Discovery request missing requestId');
-            continue;
-          }
-          // Note: on handler failure the response key is never written.
-          // Callers detect this as a poll timeout. We don't write an error
-          // sentinel because clients already treat absence as a transient
-          // failure (retried via the outer ipc loop).
-          try {
-            await handleRequest({
-              requestId: obj.requestId,
-              capability: obj.capability,
-              channel: obj.channel,
-              group: obj.group,
-            });
-          } catch (err) {
-            logger.error(
-              { err, requestId: obj.requestId },
-              'Discovery handler failed',
-            );
-          }
+          await handleDiscoveryRequestFields(obj);
         }
       }
     } catch (err) {

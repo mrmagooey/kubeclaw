@@ -37,6 +37,17 @@ import {
   createStreamWatcherClient,
 } from './redis-client.js';
 import { TaskRequest } from './types.js';
+import {
+  parseTaskRequest,
+  parseFields,
+  IpcValidationError,
+  type ParsedTaskRequest,
+} from '../ipc/validate.js';
+import {
+  SpawnToolPodRequestSchema,
+  SpawnAgentJobRequestSchema,
+} from '../gen/kubeclaw/channel/v1/jobs_pb.js';
+import { FindToolsRequestSchema } from '../gen/kubeclaw/channel/v1/discovery_pb.js';
 // Deferred, not static: ./job-runner.js imports @kubernetes/client-node, which
 // costs ~19s to parse and evaluate (measured in-pod; CPU-bound, unchanged by a
 // warm page cache). channel-runner.ts imports THIS module for startIpcWatcher /
@@ -1056,6 +1067,27 @@ export async function startToolPodSpawnWatcher(
           for (let i = 0; i < fields.length; i += 2)
             obj[fields[i]] = fields[i + 1];
 
+          try {
+            parseFields(SpawnToolPodRequestSchema, stream, obj);
+          } catch (err) {
+            const reason =
+              err instanceof IpcValidationError ? err.message : String(err);
+            logger.warn(
+              { fields: Object.keys(obj), reason },
+              'Rejected spawn-tool-pod request',
+            );
+            ipcMetrics?.recordIpcRejected({ stream });
+            if (obj.agentJobId && obj.category) {
+              await writeToolError(
+                obj.agentJobId,
+                obj.category,
+                reason,
+                obj.requestId,
+              );
+            }
+            continue;
+          }
+
           const { agentJobId, groupFolder, category, timeout, channel } = obj;
           const requestId = obj.requestId;
           if (!agentJobId || !groupFolder || !category) continue;
@@ -1198,6 +1230,29 @@ export async function startToolJobSpawnWatcher(): Promise<void> {
           const obj: Record<string, string> = {};
           for (let i = 0; i < fields.length; i += 2)
             obj[fields[i]] = fields[i + 1];
+
+          try {
+            parseFields(SpawnAgentJobRequestSchema, stream, obj);
+          } catch (err) {
+            const reason =
+              err instanceof IpcValidationError ? err.message : String(err);
+            logger.warn(
+              { fields: Object.keys(obj), reason },
+              'Rejected spawn-agent-job request',
+            );
+            ipcMetrics?.recordIpcRejected({ stream });
+            if (obj.agentJobId) {
+              await redis.xadd(
+                getToolJobResultStream(obj.agentJobId),
+                '*',
+                'result',
+                reason,
+                'status',
+                'error',
+              );
+            }
+            continue;
+          }
 
           const {
             agentJobId,
@@ -1376,6 +1431,646 @@ export interface TaskRequestWatcherDeps {
  * channels, this stream is always watched regardless of which groups the
  * orchestrator knows about.
  */
+export async function handleTaskRequestFields(
+  fields: Record<string, string>,
+  redis: Redis,
+  deps?: TaskRequestWatcherDeps,
+): Promise<void> {
+  let parsed: ParsedTaskRequest;
+  try {
+    parsed = parseTaskRequest(fields);
+  } catch (err) {
+    const reason =
+      err instanceof IpcValidationError ? err.message : String(err);
+    logger.warn(
+      { fields: Object.keys(fields), reason },
+      'Rejected task request',
+    );
+    ipcMetrics?.recordIpcRejected({ stream: 'kubeclaw:task-requests' });
+    const resultStream = fields.resultStream ?? fields.result_stream;
+    if (resultStream) {
+      await redis.xadd(
+        resultStream,
+        '*',
+        'result',
+        JSON.stringify({ ok: false, error: `invalid_request: ${reason}` }),
+      );
+    }
+    return;
+  }
+  void parsed; // validated; branch logic below still reads the raw field bag
+  const obj = fields;
+  const { type, groupFolder } = obj;
+  if (!type || !groupFolder) return;
+
+  if (type === 'schedule_task') {
+    const {
+      taskId,
+      chatJid,
+      prompt,
+      schedule_type,
+      schedule_value,
+      context_mode,
+      resultStream,
+    } = obj;
+    if (!prompt || !schedule_type || !schedule_value || !chatJid) return;
+
+    // Ensure the group is registered in the orchestrator's DB so the
+    // task scheduler can find it when the task fires.  Channel pods
+    // auto-register groups only in their own per-channel SQLite;
+    // the orchestrator's messages.db may not have the entry yet.
+    if (deps?.registerGroup) {
+      try {
+        const knownGroups = getAllRegisteredGroups();
+        const alreadyKnown = Object.values(knownGroups).some(
+          (g) => g.folder === groupFolder,
+        );
+        if (!alreadyKnown && isValidGroupFolder(groupFolder)) {
+          const syntheticGroup: RegisteredGroup = {
+            name: chatJid,
+            folder: groupFolder,
+            trigger: '',
+            added_at: new Date().toISOString(),
+            requiresTrigger: false,
+            containerConfig: { direct: true },
+          };
+          deps.registerGroup(chatJid, syntheticGroup);
+          logger.info(
+            { chatJid, groupFolder },
+            'Auto-registered group in orchestrator from task-request stream',
+          );
+        }
+      } catch (err) {
+        logger.warn(
+          { chatJid, groupFolder, err },
+          'Failed to auto-register group from task-request stream; task will still be created',
+        );
+      }
+    }
+
+    const existingTasks = getTasksForGroup(groupFolder);
+    const activeTasks = existingTasks.filter(
+      (t) => t.status === 'active' || t.status === 'paused',
+    );
+
+    // Per-group task limit (default 3, configurable via MAX_TASKS_PER_GROUP env var)
+    const maxTasks = parseInt(process.env.MAX_TASKS_PER_GROUP || '3', 10);
+    if (activeTasks.length >= maxTasks) {
+      logger.warn(
+        { groupFolder, count: activeTasks.length, maxTasks },
+        'Task limit reached',
+      );
+      if (resultStream)
+        await redis.xadd(
+          resultStream,
+          '*',
+          'result',
+          `Task limit reached (${maxTasks} active tasks). Cancel an existing task first.`,
+        );
+      return;
+    }
+
+    // Deduplication: reject if an active task with the same prompt and schedule already exists
+    const duplicate = activeTasks.find(
+      (t) =>
+        t.prompt.trim() === prompt.trim() &&
+        t.schedule_type === schedule_type &&
+        t.schedule_value === schedule_value,
+    );
+    if (duplicate) {
+      logger.info(
+        { groupFolder, duplicateId: duplicate.id },
+        'Duplicate task rejected',
+      );
+      if (resultStream)
+        await redis.xadd(
+          resultStream,
+          '*',
+          'result',
+          `A task with the same prompt and schedule already exists (ID: ${duplicate.id}).`,
+        );
+      return;
+    }
+
+    const scheduleType = schedule_type as 'cron' | 'interval' | 'once';
+    let nextRun: string | null = null;
+
+    try {
+      if (scheduleType === 'cron') {
+        const interval = CronExpressionParser.parse(schedule_value, {
+          tz: TIMEZONE,
+        });
+        nextRun = interval.next().toISOString();
+      } else if (scheduleType === 'interval') {
+        const ms = parseInt(schedule_value, 10);
+        if (isNaN(ms) || ms <= 0) {
+          logger.warn({ schedule_value }, 'Invalid interval in task request');
+          return;
+        }
+        nextRun = new Date(Date.now() + ms).toISOString();
+      } else if (scheduleType === 'once') {
+        const date = new Date(schedule_value);
+        if (isNaN(date.getTime())) {
+          logger.warn({ schedule_value }, 'Invalid timestamp in task request');
+          return;
+        }
+        nextRun = date.toISOString();
+      }
+    } catch (err) {
+      logger.warn(
+        { schedule_value, err },
+        'Failed to parse schedule in task request',
+      );
+      return;
+    }
+
+    const finalTaskId =
+      taskId || `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    createTask({
+      id: finalTaskId,
+      group_folder: groupFolder,
+      chat_jid: chatJid,
+      prompt,
+      schedule_type: scheduleType,
+      schedule_value,
+      context_mode: context_mode === 'group' ? 'group' : 'isolated',
+      next_run: nextRun,
+      status: 'active',
+      created_at: new Date().toISOString(),
+    });
+    logger.info(
+      { taskId: finalTaskId, groupFolder, scheduleType },
+      'Task created via task-request stream',
+    );
+    if (resultStream)
+      await redis.xadd(
+        resultStream,
+        '*',
+        'result',
+        `Scheduled task "${finalTaskId}" (${scheduleType}: ${schedule_value}). It will run automatically.`,
+      );
+  } else if (type === 'list_tasks') {
+    const tasks = getTasksForGroup(groupFolder);
+    const resultStream = obj.resultStream;
+    if (resultStream) {
+      const summary =
+        tasks.length === 0
+          ? 'No scheduled tasks.'
+          : tasks
+              .map(
+                (t) =>
+                  `ID: ${t.id} | ${t.schedule_type} ${t.schedule_value} | status: ${t.status} | next: ${t.next_run || 'N/A'} | prompt: ${t.prompt.slice(0, 80)}`,
+              )
+              .join('\n');
+      await redis.xadd(resultStream, '*', 'result', summary);
+    }
+  } else if (type === 'cancel_task') {
+    const taskId = obj.taskId;
+    const resultStream = obj.resultStream;
+    if (taskId) {
+      const task = getTaskById(taskId);
+      if (task && task.group_folder === groupFolder) {
+        deleteTask(taskId);
+        logger.info(
+          { taskId, groupFolder },
+          'Task cancelled via task-request stream',
+        );
+        if (resultStream)
+          await redis.xadd(
+            resultStream,
+            '*',
+            'result',
+            `Task "${taskId}" cancelled.`,
+          );
+      } else {
+        if (resultStream)
+          await redis.xadd(
+            resultStream,
+            '*',
+            'result',
+            `Task "${taskId}" not found or does not belong to this group.`,
+          );
+      }
+    }
+  } else if (type === 'pause_task') {
+    const taskId = obj.taskId;
+    const action = obj.action as 'pause' | 'resume';
+    const resultStream = obj.resultStream;
+    if (taskId && (action === 'pause' || action === 'resume')) {
+      const task = getTaskById(taskId);
+      if (task && task.group_folder === groupFolder) {
+        const newStatus = action === 'pause' ? 'paused' : 'active';
+        updateTask(taskId, { status: newStatus });
+        logger.info(
+          { taskId, groupFolder, action },
+          'Task status updated via task-request stream',
+        );
+        if (resultStream)
+          await redis.xadd(
+            resultStream,
+            '*',
+            'result',
+            `Task "${taskId}" ${action}d.`,
+          );
+      } else {
+        if (resultStream)
+          await redis.xadd(
+            resultStream,
+            '*',
+            'result',
+            `Task "${taskId}" not found or does not belong to this group.`,
+          );
+      }
+    }
+  } else if (type === 'install_capability') {
+    if (obj.isMain !== 'true') {
+      logger.warn({ groupFolder }, 'Unauthorized install_capability');
+      return;
+    }
+    try {
+      const spec = JSON.parse(obj.spec);
+      await installCapability(spec);
+      logger.info(
+        { name: spec.name, kind: spec.kind },
+        'Capability installed via stream',
+      );
+    } catch (err) {
+      logger.error({ err }, 'Failed to install capability');
+    }
+  } else if (type === 'remove_capability') {
+    if (obj.isMain !== 'true') {
+      logger.warn({ groupFolder }, 'Unauthorized remove_capability');
+      return;
+    }
+    if (obj.name) {
+      try {
+        await removeCapability(obj.name);
+        // groupFolder names the requester: an e2e afterAll, an admin
+        // tool, or a channel pod's LLM calling remove_mcp_server. A
+        // capability vanished 5.7 s after install in a full-suite run
+        // and only the name was logged, so nothing could say which.
+        logger.info(
+          { name: obj.name, groupFolder },
+          'Capability removed via stream',
+        );
+      } catch (err) {
+        logger.error({ err, name: obj.name }, 'Failed to remove capability');
+      }
+    }
+  } else if (type === 'list_capabilities') {
+    try {
+      const capabilities = listCapabilities();
+      if (obj.resultStream)
+        await redis.xadd(
+          obj.resultStream,
+          '*',
+          'result',
+          JSON.stringify(capabilities),
+          'status',
+          'success',
+        );
+    } catch (err) {
+      logger.error({ err }, 'Failed to list capabilities');
+    }
+  } else if (type === 'secret.add') {
+    const { group, catalogId, fields: fieldsJson, resultStream } = obj;
+    if (!group || !catalogId || !fieldsJson || !resultStream) return;
+    let response: string;
+    try {
+      const fields = JSON.parse(fieldsJson) as Record<string, string>;
+      if (!_secretManager) throw new Error('SecretManager not initialised');
+      await _secretManager.setGroupSecret(group, catalogId, fields);
+      logger.info(
+        { group, catalogId },
+        'secret.add: credential stored via IPC',
+      );
+      response = JSON.stringify({ ok: true });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn({ group, catalogId, error }, 'secret.add failed');
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'secret.remove') {
+    const { group, catalogId, resultStream } = obj;
+    if (!group || !catalogId || !resultStream) return;
+    let response: string;
+    try {
+      if (!_secretManager) throw new Error('SecretManager not initialised');
+      await _secretManager.deleteGroupSecret(group, catalogId);
+      logger.info(
+        { group, catalogId },
+        'secret.remove: credential deleted via IPC',
+      );
+      response = JSON.stringify({ ok: true });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn({ group, catalogId, error }, 'secret.remove failed');
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'secret.list') {
+    const { group, resultStream } = obj;
+    if (!group || !resultStream) return;
+    let response: string;
+    try {
+      if (!_secretManager) throw new Error('SecretManager not initialised');
+      const entries = await _secretManager.listGroupSecrets(group);
+      response = JSON.stringify({ ok: true, result: entries });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn({ group, error }, 'secret.list failed');
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'catalog.list') {
+    const { resultStream } = obj;
+    if (!resultStream) return;
+    let response: string;
+    try {
+      if (!_catalogInformer) throw new Error('CatalogInformer not initialised');
+      const catalog = _catalogInformer.getCatalog();
+      response = JSON.stringify({ ok: true, result: catalog });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn({ error }, 'catalog.list failed');
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'capability.add') {
+    // Provision a per-group capability for the requesting group.
+    const { capabilityType, resultStream } = obj;
+    if (!groupFolder || !capabilityType || !resultStream) return;
+    let response: string;
+    try {
+      if (!_capabilityDeps) throw new Error('CapabilityDeps not initialised');
+      const result = await provisionCapability(
+        groupFolder,
+        capabilityType,
+        _capabilityDeps,
+      );
+      if (result.ok) {
+        response = JSON.stringify({
+          ok: true,
+          result: {
+            deploymentName: result.deploymentName,
+            message: result.message,
+            alreadyProvisioned: result.alreadyProvisioned ?? false,
+          },
+        });
+      } else {
+        response = JSON.stringify({ ok: false, error: result.message });
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        { groupFolder, capabilityType, error },
+        'capability.add failed',
+      );
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'capability.list') {
+    // List per-group capability instances for the requesting group.
+    const { resultStream } = obj;
+    if (!groupFolder || !resultStream) return;
+    let response: string;
+    try {
+      if (!_capabilityDeps) throw new Error('CapabilityDeps not initialised');
+      const entries = listGroupCapabilities(groupFolder, _capabilityDeps);
+      response = JSON.stringify({ ok: true, result: entries });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn({ groupFolder, error }, 'capability.list failed');
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'capability.remove') {
+    // Remove a per-group capability instance for the requesting group.
+    const { capabilityType, resultStream } = obj;
+    if (!groupFolder || !capabilityType || !resultStream) return;
+    let response: string;
+    try {
+      if (!_capabilityDeps) throw new Error('CapabilityDeps not initialised');
+      const result = await removeCapabilityInstance(
+        groupFolder,
+        capabilityType,
+        _capabilityDeps,
+      );
+      if (result.ok) {
+        response = JSON.stringify({
+          ok: true,
+          result: { message: result.message },
+        });
+      } else {
+        response = JSON.stringify({ ok: false, error: result.message });
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        { groupFolder, capabilityType, error },
+        'capability.remove failed',
+      );
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'job.cancel') {
+    // Cancel the in-flight K8s tool job for a group.
+    // The channel pod sends groupFolder; we look up the K8s job name,
+    // delete the job, and publish a "Cancelled" notice back to the
+    // channel's output pub/sub so it appears in the SSE stream.
+    //
+    // Story 66: if jobId is present, perform targeted cancel with DB ownership check.
+    // Story 49: if no jobId, do group-level cancel (legacy path).
+    const { resultStream: cancelResultStream, jobId: cancelJobId } = obj;
+
+    if (cancelJobId) {
+      // Story 66: targeted cancel by jobId with DB ownership check.
+      const row = getToolJobByIdForGroup(cancelJobId, groupFolder);
+      if (!row) {
+        // Unknown id or belongs to a different group — same wording for both.
+        logger.info(
+          { groupFolder, cancelJobId },
+          'job.cancel (by id): not found or cross-group',
+        );
+        if (cancelResultStream)
+          await redis.xadd(
+            cancelResultStream,
+            '*',
+            'result',
+            JSON.stringify({ ok: true, status: 'not_found' }),
+          );
+      } else if (row.status !== 'active') {
+        // Job exists for this group but is already resolved.
+        logger.info(
+          { groupFolder, cancelJobId, currentStatus: row.status },
+          'job.cancel (by id): job is not active',
+        );
+        if (cancelResultStream)
+          await redis.xadd(
+            cancelResultStream,
+            '*',
+            'result',
+            JSON.stringify({
+              ok: true,
+              status: 'not_active',
+              currentStatus: row.status,
+            }),
+          );
+      } else {
+        // Active row found for this group — look up K8s job name and stop it.
+        const jobName = activeAgentJobsByGroup.get(groupFolder);
+        if (!jobName) {
+          // DB says active but the K8s job name is gone — treat as already stopped.
+          logger.info(
+            { groupFolder, cancelJobId },
+            'job.cancel (by id): active in DB but no K8s job tracked — treating as stopped',
+          );
+          if (cancelResultStream)
+            await redis.xadd(
+              cancelResultStream,
+              '*',
+              'result',
+              JSON.stringify({ ok: true, status: 'cancelled' }),
+            );
+        } else {
+          try {
+            await (await getJobRunner()).stopJob(jobName);
+            activeAgentJobsByGroup.delete(groupFolder);
+            logger.info(
+              { groupFolder, cancelJobId, jobName },
+              'job.cancel (by id): job stopped',
+            );
+            if (cancelResultStream)
+              await redis.xadd(
+                cancelResultStream,
+                '*',
+                'result',
+                JSON.stringify({
+                  ok: true,
+                  status: 'cancelled',
+                  jobName,
+                }),
+              );
+          } catch (err) {
+            activeAgentJobsByGroup.delete(groupFolder);
+            const error = err instanceof Error ? err.message : String(err);
+            logger.error(
+              { groupFolder, cancelJobId, jobName, error },
+              'job.cancel (by id): failed to stop job',
+            );
+            if (cancelResultStream)
+              await redis.xadd(
+                cancelResultStream,
+                '*',
+                'result',
+                JSON.stringify({ ok: false, error }),
+              );
+          }
+        }
+      }
+    } else {
+      // Story 49: legacy /cancel — find active K8s job for the group.
+      const jobName = activeAgentJobsByGroup.get(groupFolder);
+      if (!jobName) {
+        logger.info({ groupFolder }, 'job.cancel: no active job for group');
+        if (cancelResultStream)
+          await redis.xadd(
+            cancelResultStream,
+            '*',
+            'result',
+            JSON.stringify({ ok: true, status: 'no_active_job' }),
+          );
+      } else {
+        try {
+          await (await getJobRunner()).stopJob(jobName);
+          // Clear the map entry immediately on success so a subsequent
+          // /cancel returns "no active job" rather than failing on a
+          // stale entry. (stopJob already silently swallows NotFound.)
+          activeAgentJobsByGroup.delete(groupFolder);
+          logger.info({ groupFolder, jobName }, 'job.cancel: job stopped');
+
+          // Publish a "Cancelled" notice to the channel's output channel
+          // using the same envelope as regular bot messages so the channel
+          // pod's storeBotMessage callback persists it to conversation_history
+          // with is_bot_message=1 and streams it to the SSE client.
+          // Publish failure is non-fatal: the job IS stopped; SSE delivery
+          // is best-effort.
+          const noticeId = `cancel-${Date.now()}-${groupFolder}`;
+          const outputChannel = getOutputChannel(groupFolder);
+          try {
+            await getRedisClient().publish(
+              outputChannel,
+              JSON.stringify({
+                type: 'message',
+                chatJid: obj.chatJid ?? groupFolder,
+                text: 'Cancelled',
+                persist: true,
+                noticeId,
+              }),
+            );
+          } catch (pubErr) {
+            logger.warn(
+              { groupFolder, jobName, err: pubErr },
+              'job.cancel: notice publish failed (job was stopped successfully)',
+            );
+          }
+
+          if (cancelResultStream)
+            await redis.xadd(
+              cancelResultStream,
+              '*',
+              'result',
+              JSON.stringify({
+                ok: true,
+                status: 'cancelled',
+                jobName,
+              }),
+            );
+        } catch (err) {
+          // stopJob threw — clear the map entry anyway so a retried
+          // /cancel doesn't try to stop a job that might already be gone.
+          activeAgentJobsByGroup.delete(groupFolder);
+          const error = err instanceof Error ? err.message : String(err);
+          logger.error(
+            { groupFolder, jobName, error },
+            'job.cancel: failed to stop job',
+          );
+          if (cancelResultStream)
+            await redis.xadd(
+              cancelResultStream,
+              '*',
+              'result',
+              JSON.stringify({ ok: false, error }),
+            );
+        }
+      }
+    } // end else (Story 49 path)
+  } else if (type === 'job.logs') {
+    // Fetch K8s pod logs for a completed tool job.
+    // Group ownership is enforced via DB lookup BEFORE calling K8s.
+    const { jobId, resultStream } = obj;
+    if (!jobId || !groupFolder || !resultStream) return;
+    let response: string;
+    try {
+      // Ownership check: only reveal logs for jobs belonging to the
+      // requesting group. Returns null for cross-group or missing jobs.
+      const row = getToolJobByIdForGroup(jobId, groupFolder);
+      if (!row) {
+        response = JSON.stringify({ ok: false, error: 'not_found' });
+      } else {
+        const logs = await (await getJobRunner()).getJobLogs(jobId);
+        response = JSON.stringify({ ok: true, result: logs });
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn({ jobId, groupFolder, error }, 'job.logs failed');
+      response = JSON.stringify({ ok: false, error });
+    }
+    await redis.xadd(resultStream, '*', 'result', response);
+  }
+}
+
 export async function startTaskRequestWatcher(
   deps?: TaskRequestWatcherDeps,
 ): Promise<void> {
@@ -1409,648 +2104,7 @@ export async function startTaskRequestWatcher(
           for (let i = 0; i < fields.length; i += 2)
             obj[fields[i]] = fields[i + 1];
 
-          const { type, groupFolder } = obj;
-          if (!type || !groupFolder) continue;
-
-          if (type === 'schedule_task') {
-            const {
-              taskId,
-              chatJid,
-              prompt,
-              schedule_type,
-              schedule_value,
-              context_mode,
-              resultStream,
-            } = obj;
-            if (!prompt || !schedule_type || !schedule_value || !chatJid)
-              continue;
-
-            // Ensure the group is registered in the orchestrator's DB so the
-            // task scheduler can find it when the task fires.  Channel pods
-            // auto-register groups only in their own per-channel SQLite;
-            // the orchestrator's messages.db may not have the entry yet.
-            if (deps?.registerGroup) {
-              try {
-                const knownGroups = getAllRegisteredGroups();
-                const alreadyKnown = Object.values(knownGroups).some(
-                  (g) => g.folder === groupFolder,
-                );
-                if (!alreadyKnown && isValidGroupFolder(groupFolder)) {
-                  const syntheticGroup: RegisteredGroup = {
-                    name: chatJid,
-                    folder: groupFolder,
-                    trigger: '',
-                    added_at: new Date().toISOString(),
-                    requiresTrigger: false,
-                    containerConfig: { direct: true },
-                  };
-                  deps.registerGroup(chatJid, syntheticGroup);
-                  logger.info(
-                    { chatJid, groupFolder },
-                    'Auto-registered group in orchestrator from task-request stream',
-                  );
-                }
-              } catch (err) {
-                logger.warn(
-                  { chatJid, groupFolder, err },
-                  'Failed to auto-register group from task-request stream; task will still be created',
-                );
-              }
-            }
-
-            const existingTasks = getTasksForGroup(groupFolder);
-            const activeTasks = existingTasks.filter(
-              (t) => t.status === 'active' || t.status === 'paused',
-            );
-
-            // Per-group task limit (default 3, configurable via MAX_TASKS_PER_GROUP env var)
-            const maxTasks = parseInt(
-              process.env.MAX_TASKS_PER_GROUP || '3',
-              10,
-            );
-            if (activeTasks.length >= maxTasks) {
-              logger.warn(
-                { groupFolder, count: activeTasks.length, maxTasks },
-                'Task limit reached',
-              );
-              if (resultStream)
-                await redis.xadd(
-                  resultStream,
-                  '*',
-                  'result',
-                  `Task limit reached (${maxTasks} active tasks). Cancel an existing task first.`,
-                );
-              continue;
-            }
-
-            // Deduplication: reject if an active task with the same prompt and schedule already exists
-            const duplicate = activeTasks.find(
-              (t) =>
-                t.prompt.trim() === prompt.trim() &&
-                t.schedule_type === schedule_type &&
-                t.schedule_value === schedule_value,
-            );
-            if (duplicate) {
-              logger.info(
-                { groupFolder, duplicateId: duplicate.id },
-                'Duplicate task rejected',
-              );
-              if (resultStream)
-                await redis.xadd(
-                  resultStream,
-                  '*',
-                  'result',
-                  `A task with the same prompt and schedule already exists (ID: ${duplicate.id}).`,
-                );
-              continue;
-            }
-
-            const scheduleType = schedule_type as 'cron' | 'interval' | 'once';
-            let nextRun: string | null = null;
-
-            try {
-              if (scheduleType === 'cron') {
-                const interval = CronExpressionParser.parse(schedule_value, {
-                  tz: TIMEZONE,
-                });
-                nextRun = interval.next().toISOString();
-              } else if (scheduleType === 'interval') {
-                const ms = parseInt(schedule_value, 10);
-                if (isNaN(ms) || ms <= 0) {
-                  logger.warn(
-                    { schedule_value },
-                    'Invalid interval in task request',
-                  );
-                  continue;
-                }
-                nextRun = new Date(Date.now() + ms).toISOString();
-              } else if (scheduleType === 'once') {
-                const date = new Date(schedule_value);
-                if (isNaN(date.getTime())) {
-                  logger.warn(
-                    { schedule_value },
-                    'Invalid timestamp in task request',
-                  );
-                  continue;
-                }
-                nextRun = date.toISOString();
-              }
-            } catch (err) {
-              logger.warn(
-                { schedule_value, err },
-                'Failed to parse schedule in task request',
-              );
-              continue;
-            }
-
-            const finalTaskId =
-              taskId ||
-              `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-            createTask({
-              id: finalTaskId,
-              group_folder: groupFolder,
-              chat_jid: chatJid,
-              prompt,
-              schedule_type: scheduleType,
-              schedule_value,
-              context_mode: context_mode === 'group' ? 'group' : 'isolated',
-              next_run: nextRun,
-              status: 'active',
-              created_at: new Date().toISOString(),
-            });
-            logger.info(
-              { taskId: finalTaskId, groupFolder, scheduleType },
-              'Task created via task-request stream',
-            );
-            if (resultStream)
-              await redis.xadd(
-                resultStream,
-                '*',
-                'result',
-                `Scheduled task "${finalTaskId}" (${scheduleType}: ${schedule_value}). It will run automatically.`,
-              );
-          } else if (type === 'list_tasks') {
-            const tasks = getTasksForGroup(groupFolder);
-            const resultStream = obj.resultStream;
-            if (resultStream) {
-              const summary =
-                tasks.length === 0
-                  ? 'No scheduled tasks.'
-                  : tasks
-                      .map(
-                        (t) =>
-                          `ID: ${t.id} | ${t.schedule_type} ${t.schedule_value} | status: ${t.status} | next: ${t.next_run || 'N/A'} | prompt: ${t.prompt.slice(0, 80)}`,
-                      )
-                      .join('\n');
-              await redis.xadd(resultStream, '*', 'result', summary);
-            }
-          } else if (type === 'cancel_task') {
-            const taskId = obj.taskId;
-            const resultStream = obj.resultStream;
-            if (taskId) {
-              const task = getTaskById(taskId);
-              if (task && task.group_folder === groupFolder) {
-                deleteTask(taskId);
-                logger.info(
-                  { taskId, groupFolder },
-                  'Task cancelled via task-request stream',
-                );
-                if (resultStream)
-                  await redis.xadd(
-                    resultStream,
-                    '*',
-                    'result',
-                    `Task "${taskId}" cancelled.`,
-                  );
-              } else {
-                if (resultStream)
-                  await redis.xadd(
-                    resultStream,
-                    '*',
-                    'result',
-                    `Task "${taskId}" not found or does not belong to this group.`,
-                  );
-              }
-            }
-          } else if (type === 'pause_task') {
-            const taskId = obj.taskId;
-            const action = obj.action as 'pause' | 'resume';
-            const resultStream = obj.resultStream;
-            if (taskId && (action === 'pause' || action === 'resume')) {
-              const task = getTaskById(taskId);
-              if (task && task.group_folder === groupFolder) {
-                const newStatus = action === 'pause' ? 'paused' : 'active';
-                updateTask(taskId, { status: newStatus });
-                logger.info(
-                  { taskId, groupFolder, action },
-                  'Task status updated via task-request stream',
-                );
-                if (resultStream)
-                  await redis.xadd(
-                    resultStream,
-                    '*',
-                    'result',
-                    `Task "${taskId}" ${action}d.`,
-                  );
-              } else {
-                if (resultStream)
-                  await redis.xadd(
-                    resultStream,
-                    '*',
-                    'result',
-                    `Task "${taskId}" not found or does not belong to this group.`,
-                  );
-              }
-            }
-          } else if (type === 'install_capability') {
-            if (obj.isMain !== 'true') {
-              logger.warn({ groupFolder }, 'Unauthorized install_capability');
-              continue;
-            }
-            try {
-              const spec = JSON.parse(obj.spec);
-              await installCapability(spec);
-              logger.info(
-                { name: spec.name, kind: spec.kind },
-                'Capability installed via stream',
-              );
-            } catch (err) {
-              logger.error({ err }, 'Failed to install capability');
-            }
-          } else if (type === 'remove_capability') {
-            if (obj.isMain !== 'true') {
-              logger.warn({ groupFolder }, 'Unauthorized remove_capability');
-              continue;
-            }
-            if (obj.name) {
-              try {
-                await removeCapability(obj.name);
-                // groupFolder names the requester: an e2e afterAll, an admin
-                // tool, or a channel pod's LLM calling remove_mcp_server. A
-                // capability vanished 5.7 s after install in a full-suite run
-                // and only the name was logged, so nothing could say which.
-                logger.info(
-                  { name: obj.name, groupFolder },
-                  'Capability removed via stream',
-                );
-              } catch (err) {
-                logger.error(
-                  { err, name: obj.name },
-                  'Failed to remove capability',
-                );
-              }
-            }
-          } else if (type === 'list_capabilities') {
-            try {
-              const capabilities = listCapabilities();
-              if (obj.resultStream)
-                await redis.xadd(
-                  obj.resultStream,
-                  '*',
-                  'result',
-                  JSON.stringify(capabilities),
-                  'status',
-                  'success',
-                );
-            } catch (err) {
-              logger.error({ err }, 'Failed to list capabilities');
-            }
-          } else if (type === 'secret.add') {
-            const { group, catalogId, fields: fieldsJson, resultStream } = obj;
-            if (!group || !catalogId || !fieldsJson || !resultStream) continue;
-            let response: string;
-            try {
-              const fields = JSON.parse(fieldsJson) as Record<string, string>;
-              if (!_secretManager)
-                throw new Error('SecretManager not initialised');
-              await _secretManager.setGroupSecret(group, catalogId, fields);
-              logger.info(
-                { group, catalogId },
-                'secret.add: credential stored via IPC',
-              );
-              response = JSON.stringify({ ok: true });
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn({ group, catalogId, error }, 'secret.add failed');
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'secret.remove') {
-            const { group, catalogId, resultStream } = obj;
-            if (!group || !catalogId || !resultStream) continue;
-            let response: string;
-            try {
-              if (!_secretManager)
-                throw new Error('SecretManager not initialised');
-              await _secretManager.deleteGroupSecret(group, catalogId);
-              logger.info(
-                { group, catalogId },
-                'secret.remove: credential deleted via IPC',
-              );
-              response = JSON.stringify({ ok: true });
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn({ group, catalogId, error }, 'secret.remove failed');
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'secret.list') {
-            const { group, resultStream } = obj;
-            if (!group || !resultStream) continue;
-            let response: string;
-            try {
-              if (!_secretManager)
-                throw new Error('SecretManager not initialised');
-              const entries = await _secretManager.listGroupSecrets(group);
-              response = JSON.stringify({ ok: true, result: entries });
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn({ group, error }, 'secret.list failed');
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'catalog.list') {
-            const { resultStream } = obj;
-            if (!resultStream) continue;
-            let response: string;
-            try {
-              if (!_catalogInformer)
-                throw new Error('CatalogInformer not initialised');
-              const catalog = _catalogInformer.getCatalog();
-              response = JSON.stringify({ ok: true, result: catalog });
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn({ error }, 'catalog.list failed');
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'capability.add') {
-            // Provision a per-group capability for the requesting group.
-            const { capabilityType, resultStream } = obj;
-            if (!groupFolder || !capabilityType || !resultStream) continue;
-            let response: string;
-            try {
-              if (!_capabilityDeps)
-                throw new Error('CapabilityDeps not initialised');
-              const result = await provisionCapability(
-                groupFolder,
-                capabilityType,
-                _capabilityDeps,
-              );
-              if (result.ok) {
-                response = JSON.stringify({
-                  ok: true,
-                  result: {
-                    deploymentName: result.deploymentName,
-                    message: result.message,
-                    alreadyProvisioned: result.alreadyProvisioned ?? false,
-                  },
-                });
-              } else {
-                response = JSON.stringify({ ok: false, error: result.message });
-              }
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn(
-                { groupFolder, capabilityType, error },
-                'capability.add failed',
-              );
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'capability.list') {
-            // List per-group capability instances for the requesting group.
-            const { resultStream } = obj;
-            if (!groupFolder || !resultStream) continue;
-            let response: string;
-            try {
-              if (!_capabilityDeps)
-                throw new Error('CapabilityDeps not initialised');
-              const entries = listGroupCapabilities(
-                groupFolder,
-                _capabilityDeps,
-              );
-              response = JSON.stringify({ ok: true, result: entries });
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn({ groupFolder, error }, 'capability.list failed');
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'capability.remove') {
-            // Remove a per-group capability instance for the requesting group.
-            const { capabilityType, resultStream } = obj;
-            if (!groupFolder || !capabilityType || !resultStream) continue;
-            let response: string;
-            try {
-              if (!_capabilityDeps)
-                throw new Error('CapabilityDeps not initialised');
-              const result = await removeCapabilityInstance(
-                groupFolder,
-                capabilityType,
-                _capabilityDeps,
-              );
-              if (result.ok) {
-                response = JSON.stringify({
-                  ok: true,
-                  result: { message: result.message },
-                });
-              } else {
-                response = JSON.stringify({ ok: false, error: result.message });
-              }
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn(
-                { groupFolder, capabilityType, error },
-                'capability.remove failed',
-              );
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          } else if (type === 'job.cancel') {
-            // Cancel the in-flight K8s tool job for a group.
-            // The channel pod sends groupFolder; we look up the K8s job name,
-            // delete the job, and publish a "Cancelled" notice back to the
-            // channel's output pub/sub so it appears in the SSE stream.
-            //
-            // Story 66: if jobId is present, perform targeted cancel with DB ownership check.
-            // Story 49: if no jobId, do group-level cancel (legacy path).
-            const { resultStream: cancelResultStream, jobId: cancelJobId } =
-              obj;
-
-            if (cancelJobId) {
-              // Story 66: targeted cancel by jobId with DB ownership check.
-              const row = getToolJobByIdForGroup(cancelJobId, groupFolder);
-              if (!row) {
-                // Unknown id or belongs to a different group — same wording for both.
-                logger.info(
-                  { groupFolder, cancelJobId },
-                  'job.cancel (by id): not found or cross-group',
-                );
-                if (cancelResultStream)
-                  await redis.xadd(
-                    cancelResultStream,
-                    '*',
-                    'result',
-                    JSON.stringify({ ok: true, status: 'not_found' }),
-                  );
-              } else if (row.status !== 'active') {
-                // Job exists for this group but is already resolved.
-                logger.info(
-                  { groupFolder, cancelJobId, currentStatus: row.status },
-                  'job.cancel (by id): job is not active',
-                );
-                if (cancelResultStream)
-                  await redis.xadd(
-                    cancelResultStream,
-                    '*',
-                    'result',
-                    JSON.stringify({
-                      ok: true,
-                      status: 'not_active',
-                      currentStatus: row.status,
-                    }),
-                  );
-              } else {
-                // Active row found for this group — look up K8s job name and stop it.
-                const jobName = activeAgentJobsByGroup.get(groupFolder);
-                if (!jobName) {
-                  // DB says active but the K8s job name is gone — treat as already stopped.
-                  logger.info(
-                    { groupFolder, cancelJobId },
-                    'job.cancel (by id): active in DB but no K8s job tracked — treating as stopped',
-                  );
-                  if (cancelResultStream)
-                    await redis.xadd(
-                      cancelResultStream,
-                      '*',
-                      'result',
-                      JSON.stringify({ ok: true, status: 'cancelled' }),
-                    );
-                } else {
-                  try {
-                    await (await getJobRunner()).stopJob(jobName);
-                    activeAgentJobsByGroup.delete(groupFolder);
-                    logger.info(
-                      { groupFolder, cancelJobId, jobName },
-                      'job.cancel (by id): job stopped',
-                    );
-                    if (cancelResultStream)
-                      await redis.xadd(
-                        cancelResultStream,
-                        '*',
-                        'result',
-                        JSON.stringify({
-                          ok: true,
-                          status: 'cancelled',
-                          jobName,
-                        }),
-                      );
-                  } catch (err) {
-                    activeAgentJobsByGroup.delete(groupFolder);
-                    const error =
-                      err instanceof Error ? err.message : String(err);
-                    logger.error(
-                      { groupFolder, cancelJobId, jobName, error },
-                      'job.cancel (by id): failed to stop job',
-                    );
-                    if (cancelResultStream)
-                      await redis.xadd(
-                        cancelResultStream,
-                        '*',
-                        'result',
-                        JSON.stringify({ ok: false, error }),
-                      );
-                  }
-                }
-              }
-            } else {
-              // Story 49: legacy /cancel — find active K8s job for the group.
-              const jobName = activeAgentJobsByGroup.get(groupFolder);
-              if (!jobName) {
-                logger.info(
-                  { groupFolder },
-                  'job.cancel: no active job for group',
-                );
-                if (cancelResultStream)
-                  await redis.xadd(
-                    cancelResultStream,
-                    '*',
-                    'result',
-                    JSON.stringify({ ok: true, status: 'no_active_job' }),
-                  );
-              } else {
-                try {
-                  await (await getJobRunner()).stopJob(jobName);
-                  // Clear the map entry immediately on success so a subsequent
-                  // /cancel returns "no active job" rather than failing on a
-                  // stale entry. (stopJob already silently swallows NotFound.)
-                  activeAgentJobsByGroup.delete(groupFolder);
-                  logger.info(
-                    { groupFolder, jobName },
-                    'job.cancel: job stopped',
-                  );
-
-                  // Publish a "Cancelled" notice to the channel's output channel
-                  // using the same envelope as regular bot messages so the channel
-                  // pod's storeBotMessage callback persists it to conversation_history
-                  // with is_bot_message=1 and streams it to the SSE client.
-                  // Publish failure is non-fatal: the job IS stopped; SSE delivery
-                  // is best-effort.
-                  const noticeId = `cancel-${Date.now()}-${groupFolder}`;
-                  const outputChannel = getOutputChannel(groupFolder);
-                  try {
-                    await getRedisClient().publish(
-                      outputChannel,
-                      JSON.stringify({
-                        type: 'message',
-                        chatJid: obj.chatJid ?? groupFolder,
-                        text: 'Cancelled',
-                        persist: true,
-                        noticeId,
-                      }),
-                    );
-                  } catch (pubErr) {
-                    logger.warn(
-                      { groupFolder, jobName, err: pubErr },
-                      'job.cancel: notice publish failed (job was stopped successfully)',
-                    );
-                  }
-
-                  if (cancelResultStream)
-                    await redis.xadd(
-                      cancelResultStream,
-                      '*',
-                      'result',
-                      JSON.stringify({
-                        ok: true,
-                        status: 'cancelled',
-                        jobName,
-                      }),
-                    );
-                } catch (err) {
-                  // stopJob threw — clear the map entry anyway so a retried
-                  // /cancel doesn't try to stop a job that might already be gone.
-                  activeAgentJobsByGroup.delete(groupFolder);
-                  const error =
-                    err instanceof Error ? err.message : String(err);
-                  logger.error(
-                    { groupFolder, jobName, error },
-                    'job.cancel: failed to stop job',
-                  );
-                  if (cancelResultStream)
-                    await redis.xadd(
-                      cancelResultStream,
-                      '*',
-                      'result',
-                      JSON.stringify({ ok: false, error }),
-                    );
-                }
-              }
-            } // end else (Story 49 path)
-          } else if (type === 'job.logs') {
-            // Fetch K8s pod logs for a completed tool job.
-            // Group ownership is enforced via DB lookup BEFORE calling K8s.
-            const { jobId, resultStream } = obj;
-            if (!jobId || !groupFolder || !resultStream) continue;
-            let response: string;
-            try {
-              // Ownership check: only reveal logs for jobs belonging to the
-              // requesting group. Returns null for cross-group or missing jobs.
-              const row = getToolJobByIdForGroup(jobId, groupFolder);
-              if (!row) {
-                response = JSON.stringify({ ok: false, error: 'not_found' });
-              } else {
-                const logs = await (await getJobRunner()).getJobLogs(jobId);
-                response = JSON.stringify({ ok: true, result: logs });
-              }
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              logger.warn({ jobId, groupFolder, error }, 'job.logs failed');
-              response = JSON.stringify({ ok: false, error });
-            }
-            await redis.xadd(resultStream, '*', 'result', response);
-          }
+          await handleTaskRequestFields(obj, redis, deps);
         }
       }
     } catch (err) {
@@ -2164,6 +2218,25 @@ export async function handleFindToolsMessage(
   obj: Record<string, string> & { kind?: string },
   deps: FindToolsHandlerDeps,
 ): Promise<void> {
+  try {
+    parseFields(FindToolsRequestSchema, getFindToolsStream(), obj);
+  } catch (err) {
+    const reason =
+      err instanceof IpcValidationError ? err.message : String(err);
+    logger.warn(
+      { fields: Object.keys(obj), reason },
+      'Rejected find-tools request',
+    );
+    ipcMetrics?.recordIpcRejected({ stream: getFindToolsStream() });
+    if (obj.requestId) {
+      await deps.writeResult(
+        obj.requestId,
+        JSON.stringify({ status: 'unavailable', message: reason }),
+      );
+    }
+    return;
+  }
+
   const { requestId } = obj;
   if (!requestId) {
     logger.warn({ obj }, 'find-tools message missing requestId; skipped');

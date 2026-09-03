@@ -284,3 +284,34 @@ describe('handleFindToolsMessage — discovered cross-request credential approva
     expect(listToolOverrides().map((t) => t.name)).toContain('smart_search');
   });
 });
+
+describe('handleFindToolsMessage — validation', () => {
+  beforeEach(async () => {
+    await _initTestDatabase();
+    __resetDbForTest();
+  });
+
+  it('rejects a message with an unexpected field and writes an unavailable result', async () => {
+    let written: string | undefined;
+
+    await handleFindToolsMessage(
+      {
+        requestId: 'req-bad',
+        groupFolder: 'g',
+        channel: 'http',
+        taskDescription: 'do a thing',
+        bogus: 'x',
+      },
+      makeDeps({
+        writeResult: async (_requestId, json) => {
+          written = json;
+        },
+      }),
+    );
+
+    expect(written).toBeDefined();
+    const result = JSON.parse(written!);
+    expect(result.status).toBe('unavailable');
+    expect(result.message).toMatch(/bogus/);
+  });
+});

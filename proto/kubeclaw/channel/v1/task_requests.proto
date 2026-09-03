@@ -76,17 +76,22 @@ message SecretRemoveRequest {
   string group = 2;
   string catalog_id = 3;
   string result_stream = 4;
+  // channel-runner always sends this alongside `group` — without it the
+  // orchestrator's task watcher rejects the request (see createSecretIpcFn).
+  string group_folder = 5;
 }
 
 message SecretListRequest {
   string type = 1; // "secret.list"
   string group = 2;
   string result_stream = 3;
+  string group_folder = 4;
 }
 
 message CatalogListRequest {
   string type = 1; // "catalog.list"
   string result_stream = 2;
+  string group_folder = 3;
 }
 
 message GroupCapabilityAddRequest {

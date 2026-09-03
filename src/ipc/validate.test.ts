@@ -28,6 +28,11 @@ describe('parseTaskRequest', () => {
       IpcValidationError,
     );
   });
+  it('rejects the constructor prototype-pollution type cleanly', () => {
+    expect(() => parseTaskRequest({ type: 'constructor' })).toThrow(
+      /unknown type/,
+    );
+  });
   it('rejects an unknown field', () => {
     expect(() =>
       parseTaskRequest({ type: 'catalog.list', resultStream: 's', extra: '1' }),

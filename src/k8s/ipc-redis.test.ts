@@ -207,6 +207,7 @@ import {
   startToolPodSpawnWatcher,
   startToolJobSpawnWatcher,
   startTaskRequestWatcher,
+  handleTaskRequestFields,
   startBootstrapTaskWatcher,
   currentStepByJob,
   pendingBootstrapQuestionByJob,
@@ -1508,6 +1509,49 @@ describe('startToolPodSpawnWatcher', () => {
     expect(jobRunner.createSidecarToolPodJob).not.toHaveBeenCalled();
   });
 
+  it('rejects a spawn-tool-pod message with an unexpected field and writes a tool error', async () => {
+    const { jobRunner } = await import('./job-runner.js');
+    startIpcWatcher(createMockDeps());
+
+    let callCount = 0;
+    mockXread.mockImplementation(async () => {
+      if (callCount++ === 0) {
+        return [
+          [
+            'kubeclaw:spawn-tool-pod',
+            [
+              [
+                '1-0',
+                [
+                  'agentJobId',
+                  'j-bad',
+                  'groupFolder',
+                  'g',
+                  'category',
+                  'places',
+                  'bogus',
+                  'x',
+                ],
+              ],
+            ],
+          ],
+        ];
+      }
+      await stopIpcWatcher();
+      return null;
+    });
+
+    await startToolPodSpawnWatcher();
+
+    expect(jobRunner.createSidecarToolPodJob).not.toHaveBeenCalled();
+    expect(mockXadd).toHaveBeenCalledWith(
+      'kubeclaw:toolresults:j-bad:places',
+      '*',
+      'error',
+      expect.stringMatching(/bogus/),
+    );
+  });
+
   it('exits immediately when ipcWatcherRunning is false', async () => {
     // ipcWatcherRunning is false after stopIpcWatcher (called in beforeEach)
     await startToolPodSpawnWatcher();
@@ -1942,6 +1986,55 @@ describe('startToolJobSpawnWatcher', () => {
     expect(jobRunner.runToolJob).not.toHaveBeenCalled();
   });
 
+  it('rejects a spawn-agent-job message with an unexpected field and writes an error result', async () => {
+    const { jobRunner } = await import('./job-runner.js');
+    startIpcWatcher(createMockDeps());
+
+    let callCount = 0;
+    mockXread.mockImplementation(async () => {
+      if (callCount++ === 0) {
+        return [
+          [
+            'kubeclaw:spawn-agent-job',
+            [
+              [
+                '2-0',
+                [
+                  'agentJobId',
+                  'aj-bad',
+                  'groupFolder',
+                  'gf',
+                  'chatJid',
+                  'jid@g.us',
+                  'prompt',
+                  'do stuff',
+                  'channel',
+                  'discord',
+                  'bogus',
+                  'x',
+                ],
+              ],
+            ],
+          ],
+        ];
+      }
+      await stopIpcWatcher();
+      return null;
+    });
+
+    await startToolJobSpawnWatcher();
+
+    expect(jobRunner.runToolJob).not.toHaveBeenCalled();
+    expect(mockXadd).toHaveBeenCalledWith(
+      'kubeclaw:agent-job-result:aj-bad',
+      '*',
+      'result',
+      expect.stringMatching(/bogus/),
+      'status',
+      'error',
+    );
+  });
+
   it('exits immediately when ipcWatcherRunning is false', async () => {
     await startToolJobSpawnWatcher();
     expect(mockXread).not.toHaveBeenCalled();
@@ -2147,6 +2240,34 @@ describe('startTaskRequestWatcher: group auto-registration', () => {
     expect(createTask).toHaveBeenCalledWith(
       expect.objectContaining({ group_folder: 'http-http-alice' }),
     );
+  });
+});
+
+describe('handleTaskRequestFields: validation', () => {
+  it('rejects a task request with an unknown type and replies on resultStream when present', async () => {
+    const xadd = vi.fn();
+    await handleTaskRequestFields(
+      { type: 'drop_tables', resultStream: 'kubeclaw:secret-result:1-aa' },
+      { xadd } as never,
+    );
+    expect(xadd).toHaveBeenCalledWith(
+      'kubeclaw:secret-result:1-aa',
+      '*',
+      'result',
+      JSON.stringify({
+        ok: false,
+        error:
+          'invalid_request: invalid message on kubeclaw:task-requests: unknown type "drop_tables"',
+      }),
+    );
+  });
+  it('rejects a task request with an unexpected field', async () => {
+    const xadd = vi.fn();
+    await handleTaskRequestFields(
+      { type: 'catalog.list', resultStream: 's', extra: 'x' },
+      { xadd } as never,
+    );
+    expect(xadd.mock.calls[0][3]).toMatch(/"ok":false/);
   });
 });
 

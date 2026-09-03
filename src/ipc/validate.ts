@@ -79,7 +79,7 @@ export function parseTaskRequest(
   fields: Record<string, string>,
 ): ParsedTaskRequest {
   const type = fields.type as TaskRequestType | undefined;
-  if (!type || !(type in TASK_REQUEST_SCHEMAS)) {
+  if (!type || !Object.hasOwn(TASK_REQUEST_SCHEMAS, type)) {
     throw new IpcValidationError(
       TASK_REQUEST_STREAM,
       `unknown type ${JSON.stringify(fields.type)}`,

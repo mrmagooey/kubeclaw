@@ -43,9 +43,11 @@ import {
   startDiscoveryWatcher,
   stopDiscoveryWatcher,
   __handleRequestForTest,
+  handleDiscoveryRequestFields,
   setDiscoveryDeps,
   _resetDiscoveryDepsForTest,
 } from './discovery.js';
+import { logger } from '../logger.js';
 import { __resetDbForTest } from '../db.js';
 import { installCapability } from './registry.js';
 import { setCapability } from './db.js';
@@ -288,5 +290,24 @@ describe('discovery for group-scoped capability', () => {
     const entry = response[0];
     expect(entry.state).toBe('failed');
     expect(entry.error).toBeTruthy();
+  });
+});
+
+describe('handleDiscoveryRequestFields: validation', () => {
+  it('logs and skips a request with an unexpected field, without writing a response', async () => {
+    mockXadd.mockClear();
+    vi.mocked(logger.warn).mockClear();
+
+    await handleDiscoveryRequestFields({
+      requestId: 'r1',
+      capability: 'weather',
+      bogus: 'x',
+    });
+
+    expect(mockXadd).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: expect.stringMatching(/bogus/) }),
+      'Rejected discovery request',
+    );
   });
 });

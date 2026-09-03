@@ -56,6 +56,18 @@ describe('createOrchestratorMetrics', () => {
     expect(counter?.values[0]?.value).toBe(2);
   });
 
+  it('recordIpcRejected increments kubeclaw_ipc_rejected_total with stream label', async () => {
+    const registry = new Registry();
+    const m = createOrchestratorMetrics(registry);
+    m.recordIpcRejected({ stream: 'kubeclaw:task-requests' });
+    const metrics = await registry.getMetricsAsJSON();
+    const counter = metrics.find(
+      (m) => m.name === 'kubeclaw_ipc_rejected_total',
+    );
+    expect(counter?.values[0]?.value).toBe(1);
+    expect(counter?.values[0]?.labels?.stream).toBe('kubeclaw:task-requests');
+  });
+
   describe('recordBootstrapManifestMismatch (Story 176)', () => {
     it('increments kubeclaw_bootstrap_manifest_mismatch_total with channel_type label', async () => {
       const registry = new Registry();
