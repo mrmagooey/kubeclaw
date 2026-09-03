@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package kubeclaw.channel.v1;
+
+// Pub/sub kubeclaw:control:{channel_name} (orchestrator -> channel). JSON body.
+message ControlMessage {
+  string command = 1; // "reload" | "capabilities_update" | "configure"
+  optional string capabilities = 2;   // JSON-encoded CapabilityDiscoveryEntry[]
+  optional string channel_type = 3;
+  optional string skill_document = 4;
+  repeated string dependencies = 5;
+}
+
+// Pub/sub kubeclaw:channel-status:{channel_name} (channel -> orchestrator). JSON body.
+message ChannelStatus {
+  string status = 1; // "ready" | "configured" | "error"
+  optional string detail = 2;
+}
+
+// Pub/sub kubeclaw:messages:{group_folder} (orchestrator -> channel). JSON body.
+message GroupMessage {
+  string type = 1; // "message"
+  optional string job_id = 2;
+  optional string chat_jid = 3;
+  optional string text = 4;
+  optional bool persist = 5;
+  optional string notice_id = 6;
+}
