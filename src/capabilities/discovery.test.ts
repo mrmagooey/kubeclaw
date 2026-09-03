@@ -48,6 +48,7 @@ import {
   _resetDiscoveryDepsForTest,
 } from './discovery.js';
 import { logger } from '../logger.js';
+import type { OrchestratorMetrics } from '../metrics/orchestrator.js';
 import { __resetDbForTest } from '../db.js';
 import { installCapability } from './registry.js';
 import { setCapability } from './db.js';
@@ -309,5 +310,23 @@ describe('handleDiscoveryRequestFields: validation', () => {
       expect.objectContaining({ reason: expect.stringMatching(/bogus/) }),
       'Rejected discovery request',
     );
+  });
+
+  it('increments the rejection metric on a malformed request, and not on a well-formed one', async () => {
+    mockXadd.mockClear();
+    const recordIpcRejected = vi.fn();
+    const metrics = { recordIpcRejected } as unknown as OrchestratorMetrics;
+
+    await handleDiscoveryRequestFields(
+      { requestId: 'r-bad', capability: 'weather', bogus: 'x' },
+      metrics,
+    );
+    expect(recordIpcRejected).toHaveBeenCalledWith({
+      stream: 'kubeclaw:discovery:request',
+    });
+
+    recordIpcRejected.mockClear();
+    await handleDiscoveryRequestFields({ requestId: 'r-good' }, metrics);
+    expect(recordIpcRejected).not.toHaveBeenCalled();
   });
 });

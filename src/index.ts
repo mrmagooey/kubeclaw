@@ -1322,7 +1322,7 @@ async function main(): Promise<void> {
   startBootstrapTaskWatcher();
   startBootstrapHistoryGcInterval(); // Story 180: GC for bootstrap_history
   // Start the unified capabilities subsystem.
-  startDiscoveryWatcher();
+  startDiscoveryWatcher(orchMetrics);
   startHealthProbes();
   await startCapabilitySubsystem();
 

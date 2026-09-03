@@ -18,6 +18,7 @@ import { scaleUpInstance } from '../per-group-capabilities/scale-up.js';
 import { ensureGroupMcpToken } from '../per-group-capabilities/credentials.js';
 import { parseFields, IpcValidationError } from '../ipc/validate.js';
 import { DiscoveryRequestSchema } from '../gen/kubeclaw/channel/v1/discovery_pb.js';
+import type { OrchestratorMetrics } from '../metrics/orchestrator.js';
 
 const RESPONSE_TTL_SECONDS = 30;
 
@@ -175,6 +176,7 @@ export async function __handleRequestForTest(
  */
 export async function handleDiscoveryRequestFields(
   fields: Record<string, string>,
+  metrics?: OrchestratorMetrics,
 ): Promise<void> {
   try {
     parseFields(DiscoveryRequestSchema, getDiscoveryRequestStream(), fields);
@@ -185,6 +187,7 @@ export async function handleDiscoveryRequestFields(
       { fields: Object.keys(fields), reason },
       'Rejected discovery request',
     );
+    metrics?.recordIpcRejected({ stream: getDiscoveryRequestStream() });
     return;
   }
 
@@ -211,7 +214,7 @@ export async function handleDiscoveryRequestFields(
   }
 }
 
-async function watchRequests(): Promise<void> {
+async function watchRequests(metrics?: OrchestratorMetrics): Promise<void> {
   // Each blocking-XREAD watcher needs its own dedicated connection.
   // Multiple watchers sharing one connection serialize behind each other's
   // BLOCK timeout; a fresh connection per watcher lets them run concurrently.
@@ -240,7 +243,7 @@ async function watchRequests(): Promise<void> {
           const obj: Record<string, string> = {};
           for (let i = 0; i < fields.length; i += 2)
             obj[fields[i]] = fields[i + 1];
-          await handleDiscoveryRequestFields(obj);
+          await handleDiscoveryRequestFields(obj, metrics);
         }
       }
     } catch (err) {
@@ -252,10 +255,10 @@ async function watchRequests(): Promise<void> {
   }
 }
 
-export function startDiscoveryWatcher(): void {
+export function startDiscoveryWatcher(metrics?: OrchestratorMetrics): void {
   if (watcherRunning) return;
   watcherRunning = true;
-  watchRequests().catch((err) =>
+  watchRequests(metrics).catch((err) =>
     logger.error({ err }, 'Discovery watcher crashed'),
   );
   logger.info('Capability discovery watcher started');
