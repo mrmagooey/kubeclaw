@@ -1,0 +1,139 @@
+syntax = "proto3";
+
+package kubeclaw.manifest.v1;
+
+// What the orchestrator needs to deploy a channel from an image.
+message ChannelManifest {
+  string channel_type = 1;
+  string image = 2;
+  // JIDs owned by this channel start with this prefix, e.g. "irc:".
+  string jid_prefix = 3;
+  ChannelCapabilities capabilities = 4;
+  optional uint32 http_port = 5;
+  optional Sidecar sidecar = 6;
+}
+
+// Mirrors ChannelCapabilities in src/types.ts.
+message ChannelCapabilities {
+  bool typing = 1;
+  bool group_sync = 2;
+  bool inbound_images = 3;
+  bool inbound_pdfs = 4;
+  bool inbound_voice = 5;
+  bool markdown_output = 6;
+  bool outbound_media = 7;
+}
+
+// Mirrors SidecarSpec in src/skills/orchestrator/channel-manifest-registry.ts:34-54.
+message Sidecar {
+  string image = 1;
+  uint32 port = 2;
+  string session_mount_path = 3;
+  uint32 session_storage_gi = 4;
+  repeated EnvVar env = 5;
+  optional string health_path = 6;
+  repeated uint32 egress_ports = 7;
+  optional string api_url_env = 8;
+  optional int64 run_as_user = 9;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+// Mirrors CapabilityBase in src/capabilities/types.ts:77-123 plus kind.
+message CapabilitySpec {
+  string name = 1;
+  // "mcp" | "http" | "hook" | "workflow" | "service"
+  string kind = 2;
+  string image = 3;
+  optional uint32 port = 4;
+  map<string, string> env = 5;
+  repeated string env_from_secrets = 6;
+  repeated string channels = 7;
+  optional Resources resources = 8;
+  optional Storage storage = 9;
+  optional Probe probe = 10;
+  repeated string command = 11;
+  repeated string args = 12;
+  optional Scheduling scheduling = 13;
+  optional PodSecurity pod_security = 14;
+  optional string scope = 15; // "cluster" | "group"
+  optional uint32 scale_down_after_idle_seconds = 16;
+  optional bool volume_from_group_pvc = 17;
+  optional string credentials_from = 18; // "none" | "secret"
+  repeated CapabilitySidecar sidecars = 19;
+  optional bool pinned = 20;
+  optional string endpoint_scheme = 21;
+  // kind "mcp"
+  optional string path = 22;
+  repeated string allowed_tools = 23;
+  // kind "hook"
+  repeated string hook_points = 24;
+  optional int32 order = 25;
+  optional string failure_policy = 26;
+  optional uint32 timeout_ms = 27;
+  repeated string tools = 28;
+  // kind "service"
+  repeated string rpcs = 29;   // "preprocess" | "post_turn"
+  optional string effect = 30; // "transform" | "augment"
+  // chain order among service preprocessors, ascending. Named service_order
+  // (not order) because field 25 already uses "order" for kind "hook".
+  optional int32 service_order = 31;
+}
+
+message Resources {
+  optional string memory_request = 1;
+  optional string memory_limit = 2;
+  optional string cpu_request = 3;
+  optional string cpu_limit = 4;
+  optional uint32 gpu = 5;
+}
+
+message Storage {
+  uint32 size_gi = 1;
+  string mount_path = 2;
+  optional string container = 3;
+}
+
+message Probe {
+  optional string type = 1; // "http" | "tcp"
+  optional string path = 2;
+  optional uint32 port = 3;
+  optional uint32 initial_delay_seconds = 4;
+  optional uint32 period_seconds = 5;
+  optional uint32 failure_threshold = 6;
+  optional uint32 timeout_seconds = 7;
+  optional StartupProbe startup = 8;
+}
+
+message StartupProbe {
+  optional uint32 initial_delay_seconds = 1;
+  optional uint32 period_seconds = 2;
+  optional uint32 failure_threshold = 3;
+}
+
+message Scheduling {
+  map<string, string> node_selector = 1;
+  // Raw K8s toleration objects, JSON-encoded, rendered verbatim.
+  repeated string tolerations_json = 2;
+  optional string runtime_class_name = 3;
+}
+
+message PodSecurity {
+  optional int64 run_as_user = 1;
+  optional int64 run_as_group = 2;
+  optional int64 fs_group = 3;
+  optional bool run_as_non_root = 4;
+}
+
+message CapabilitySidecar {
+  string name = 1;
+  string image = 2;
+  optional uint32 port = 3;
+  map<string, string> env = 4;
+  repeated string command = 5;
+  repeated string args = 6;
+  optional string mount_path = 7;
+}

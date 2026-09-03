@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package kubeclaw.capability.v1;
+
+// Implemented by every capability image of kind "service". Called by the
+// channel pod over Connect (gRPC or HTTP/JSON) at the endpoint discovered
+// from the orchestrator.
+service CapabilityService {
+  rpc Preprocess(PreprocessRequest) returns (PreprocessResponse);
+  rpc PostTurn(PostTurnRequest) returns (PostTurnResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+enum Effect {
+  EFFECT_UNSPECIFIED = 0;
+  // Rewrites the canonical user content; sets both prompt and persisted_content.
+  EFFECT_TRANSFORM = 1;
+  // Only prefixes the LLM-facing prompt; persisted_content is ignored.
+  EFFECT_AUGMENT = 2;
+}
+
+// A file referenced by a marker in the prompt, e.g. [VoiceAttachment: attachments/raw/x.ogg].
+message Attachment {
+  // Path relative to the group folder, exactly as it appears in the marker.
+  string path = 1;
+  bytes content = 2;
+}
+
+message PreprocessRequest {
+  string group_folder = 1;
+  string prompt = 2;
+  string channel = 3;
+  repeated Attachment attachments = 4;
+}
+
+message PreprocessResponse {
+  string prompt = 1;
+  optional string persisted_content = 2;
+}
+
+// Mirrors RagProvider.indexConversationTurn(groupFolder, userMessage, agentResponse).
+message PostTurnRequest {
+  string group_folder = 1;
+  string user_message = 2;
+  string agent_response = 3;
+  string channel = 4;
+}
+
+message PostTurnResponse {}
+
+message HealthRequest {}
+
+message HealthResponse {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_SERVING = 1;
+    STATUS_NOT_SERVING = 2;
+  }
+  Status status = 1;
+}
