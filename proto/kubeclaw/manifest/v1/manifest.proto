@@ -71,6 +71,7 @@ message CapabilitySpec {
   repeated string allowed_tools = 23;
   // kind "hook"
   repeated string hook_points = 24;
+  // kinds "hook" and "service": chain order among preprocessors, ascending.
   optional int32 order = 25;
   optional string failure_policy = 26;
   optional uint32 timeout_ms = 27;
@@ -78,9 +79,7 @@ message CapabilitySpec {
   // kind "service"
   repeated string rpcs = 29;   // "preprocess" | "post_turn"
   optional string effect = 30; // "transform" | "augment"
-  // chain order among service preprocessors, ascending. Named service_order
-  // (not order) because field 25 already uses "order" for kind "hook".
-  optional int32 service_order = 31;
+  // field 31 intentionally unused (was a rejected service_order proposal)
 }
 
 message Resources {

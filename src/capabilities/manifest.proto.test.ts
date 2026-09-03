@@ -43,7 +43,7 @@ describe('kubeclaw.manifest.v1.CapabilitySpec', () => {
       ),
     ).toThrow();
   });
-  it('round-trips a service spec with serviceOrder', () => {
+  it('round-trips a service spec with order', () => {
     const spec = fromJson(
       CapabilitySpecSchema,
       {
@@ -52,10 +52,10 @@ describe('kubeclaw.manifest.v1.CapabilitySpec', () => {
         image: 'ghcr.io/x/kubeclaw-capability-rag:1',
         rpcs: ['preprocess'],
         effect: 'transform',
-        serviceOrder: 5,
+        order: 5,
       },
       { ignoreUnknownFields: false },
     );
-    expect(spec.serviceOrder).toBe(5);
+    expect(spec.order).toBe(5);
   });
 });
