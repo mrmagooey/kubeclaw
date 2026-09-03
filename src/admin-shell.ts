@@ -91,6 +91,7 @@ import {
   deregisterBootstrapMeta,
   getBootstrapMeta,
   runUpgrade,
+  isNotFound,
 } from './k8s/bootstrap-runner.js';
 import type {
   BootstrapK8sDeps,
@@ -1441,9 +1442,7 @@ async function handleBootstrapChannelFromSkill(
             propagationPolicy: 'Background',
           });
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) {
+          if (isNotFound(err)) {
             logger.debug({ name }, 'bootstrap cleanup: Job already absent');
             return;
           }
@@ -1458,9 +1457,7 @@ async function handleBootstrapChannelFromSkill(
             gracePeriodSeconds: 0,
           });
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) {
+          if (isNotFound(err)) {
             logger.debug({ name }, 'bootstrap cleanup: PVC already absent');
             return;
           }
@@ -1474,9 +1471,7 @@ async function handleBootstrapChannelFromSkill(
             namespace: NAMESPACE,
           });
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) {
+          if (isNotFound(err)) {
             logger.debug({ name }, 'bootstrap cleanup: Secret already absent');
             return;
           }
@@ -1640,9 +1635,7 @@ async function handleUpgradeChannel(input: ToolInput): Promise<string> {
             propagationPolicy: 'Background',
           });
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) return;
+          if (isNotFound(err)) return;
           throw err;
         }
       },
@@ -1654,9 +1647,7 @@ async function handleUpgradeChannel(input: ToolInput): Promise<string> {
             gracePeriodSeconds: 0,
           });
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) return;
+          if (isNotFound(err)) return;
           throw err;
         }
       },

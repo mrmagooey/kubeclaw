@@ -48,7 +48,11 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 
-const NAMESPACE = process.env.NAMESPACE || 'kubeclaw';
+// The suite's namespace. This defaulted to 'kubeclaw' -- the machine's
+// personal deployment -- so the beforeAll guard passed as long as that
+// happened to be running and silently skipped both tests once it was not
+// (full-suite run 7, 2026-09-02; cause 53).
+const NAMESPACE = process.env.NAMESPACE || 'kubeclaw-live';
 
 // jobRunner reads KUBECLAW_NAMESPACE from config.ts at module-load time.
 // Set it here (before any dynamic import) so jobs land in the right namespace.

@@ -2683,3 +2683,16 @@ faster, as predicted. Skips rose 28 -> 34 and the process exited 1: a suite
 threw in beforeAll and vitest filed its tests as skipped (cause 41's shape) --
 identifying it below. Run 8 launched on the same cluster with the
 groupFolder-on-removal log.
+
+**Run 7 reviewer:** skips +6 = transcription's 4 (cold Whisper pull) plus
+`bash-data-pvc`'s 2 -- **cause 53**: that file's namespace defaulted to
+`kubeclaw`, the machine's personal deployment, so its beforeAll guard passed
+only while that happened to exist and skipped silently (no "Failed Suites")
+once the cluster was recreated. Now `kubeclaw-live`. Passed delta 228 -> 224 is
+those 6 out and run 5's 2 failures back in. Retry helpers: only the two
+web_fetch directives needed a second turn; everything else passed on the
+primary path. Resize: no measurable effect on pod-start-bound tests (cold
+pulls and LLM turns dominate). **Cause 54** (logging): the bootstrap cleanup
+deps recognised only `response.statusCode === 404`, so the client's
+`code: 404` ApiException was logged as "failed to delete ... (non-NotFound)";
+all eight sites now use the shared `isNotFound`.

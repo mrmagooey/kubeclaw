@@ -953,7 +953,8 @@ export async function runUpgrade(
 const UPGRADE_DELETE_WAIT_MS = 120_000;
 const UPGRADE_DELETE_POLL_MS = 2_000;
 
-function isNotFound(err: unknown): boolean {
+/** True for any of the shapes a Kubernetes client 404 arrives in. */
+export function isNotFound(err: unknown): boolean {
   const e = err as {
     code?: number;
     statusCode?: number;

@@ -76,6 +76,7 @@ import {
   getBootstrapMeta,
   deregisterBootstrapMeta,
   reconcileOrphanedBootstrapsOnStartup,
+  isNotFound,
 } from './k8s/bootstrap-runner.js';
 import {
   patchRuntimePvc,
@@ -1117,9 +1118,7 @@ async function main(): Promise<void> {
           });
           logger.debug({ name }, 'reconcileBootstraps: Job deleted');
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) {
+          if (isNotFound(err)) {
             logger.debug({ name }, 'reconcileBootstraps: Job already absent');
             return;
           }
@@ -1135,9 +1134,7 @@ async function main(): Promise<void> {
           });
           logger.debug({ name }, 'reconcileBootstraps: PVC deleted');
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) {
+          if (isNotFound(err)) {
             logger.debug({ name }, 'reconcileBootstraps: PVC already absent');
             return;
           }
@@ -1152,9 +1149,7 @@ async function main(): Promise<void> {
           });
           logger.debug({ name }, 'reconcileBootstraps: Secret deleted');
         } catch (err: unknown) {
-          const status = (err as { response?: { statusCode?: number } })
-            ?.response?.statusCode;
-          if (status === 404) {
+          if (isNotFound(err)) {
             logger.debug(
               { name },
               'reconcileBootstraps: Secret already absent',
