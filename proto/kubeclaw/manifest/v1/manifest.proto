@@ -66,8 +66,9 @@ message CapabilitySpec {
   repeated CapabilitySidecar sidecars = 19;
   optional bool pinned = 20;
   optional string endpoint_scheme = 21;
-  // kind "mcp"
+  // kinds "mcp" (default "/mcp") and "hook" (default "/hook"): request path on the container.
   optional string path = 22;
+  // kind "mcp"
   repeated string allowed_tools = 23;
   // kind "hook"
   repeated string hook_points = 24;
@@ -79,7 +80,9 @@ message CapabilitySpec {
   // kind "service"
   repeated string rpcs = 29;   // "preprocess" | "post_turn"
   optional string effect = 30; // "transform" | "augment"
-  // field 31 intentionally unused (was a rejected service_order proposal)
+  reserved 31; // rejected service_order proposal; order = 25 covers hook and service
+  // deprecated in favour of probe.path; kept so legacy specs round-trip
+  optional string health_path = 32;
 }
 
 message Resources {

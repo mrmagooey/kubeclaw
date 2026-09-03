@@ -58,4 +58,19 @@ describe('kubeclaw.manifest.v1.CapabilitySpec', () => {
     );
     expect(spec.order).toBe(5);
   });
+  it('parses a hook spec with shared path and order fields', () => {
+    const spec = fromJson(
+      CapabilitySpecSchema,
+      {
+        name: 'guard',
+        kind: 'hook',
+        image: 'i',
+        hookPoints: ['tool.pre'],
+        path: '/hook',
+        order: 10,
+      },
+      { ignoreUnknownFields: false },
+    );
+    expect(spec.path).toBe('/hook');
+  });
 });
