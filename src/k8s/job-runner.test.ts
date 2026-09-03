@@ -2649,7 +2649,6 @@ describe('tool-wrapper.sh ConfigMap: umask 0000 before mkdir', () => {
       'umask 0000 must appear before the mkdir line',
     ).toBeLessThan(mkdirIdx);
   });
-
 });
 
 // ---------------------------------------------------------------------------
@@ -2693,7 +2692,6 @@ describe('tool-wrapper.sh ConfigMap: chmod 0777 resp dir after mktemp -d', () =>
       'chmod 0777 must appear before the tool-run write into $t',
     ).toBeLessThan(toolRunIdx);
   });
-
 });
 
 // ── parseContainerOutputFromLogs unit tests ─────────────────────────────────
