@@ -37,9 +37,15 @@
     "test:e2e:serial-phase": "KC_E2E_PHASE=serial vitest run --config vitest.e2e.config.ts",
     "test:e2e:bounded-phase": "KC_E2E_PHASE=bounded vitest run --config vitest.e2e.config.ts",
     "test:e2e:3phase": "npm run test:e2e:parallel-phase; p=$?; npm run test:e2e:bounded-phase; b=$?; npm run test:e2e:serial-phase; s=$?; exit $(( p || b || s ))",
-    "build:bundle": "node scripts/bundle-entrypoints.mjs"
+    "build:bundle": "node scripts/bundle-entrypoints.mjs",
+    "proto:gen": "buf generate",
+    "proto:lint": "buf lint",
+    "proto:check": "bash scripts/proto-check.sh"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "^2.14.1",
+    "@connectrpc/connect": "^2.1.2",
+    "@connectrpc/connect-node": "^2.1.2",
     "@kubernetes/client-node": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@types/better-sqlite3": "^7.6.13",
@@ -58,6 +64,8 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
+    "@bufbuild/buf": "^1.72.0",
+    "@bufbuild/protoc-gen-es": "^2.14.1",
     "@types/node": "^22.10.0",
     "@types/sql.js": "^1.4.9",
     "@vitest/coverage-v8": "^4.0.18",
