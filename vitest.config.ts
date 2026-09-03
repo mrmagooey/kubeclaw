@@ -25,7 +25,6 @@ export default defineConfig({
     include: [
       'src/**/*.test.ts',
       'setup/**/*.test.ts',
-      'skills-engine/**/*.test.ts',
       'container/agent-runner/**/*.test.ts',
       'container/workflow-engine/**/*.test.ts',
       // Static guards that analyse the e2e suite as TEXT. They need no cluster

@@ -332,7 +332,7 @@ No cluster-level permissions are required.
 
 ## Network Policy
 
-`k8s/01-network-policy.yaml` restricts tool Job pods to egress-only traffic on:
+The chart's `networkpolicies.yaml` template restricts tool Job pods to egress-only traffic on:
 
 - UDP/53 — DNS
 - TCP/6379 — Redis (within namespace)

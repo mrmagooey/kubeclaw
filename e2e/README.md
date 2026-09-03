@@ -40,11 +40,7 @@ minikube image load kubeclaw-orchestrator:latest
 ### 3. Deploy KubeClaw
 
 ```bash
-kubectl apply -f k8s/00-namespace.yaml
-kubectl apply -f k8s/10-redis.yaml
-kubectl apply -f k8s/20-storage.yaml
-kubectl apply -f k8s/30-orchestrator.yaml
-kubectl apply -f k8s/01-network-policy.yaml
+helm install kubeclaw helm/kubeclaw -n kubeclaw --create-namespace -f helm/kubeclaw/values-minikube.yaml
 ```
 
 ### 4. Run E2E Tests

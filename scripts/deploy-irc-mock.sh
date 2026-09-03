@@ -18,7 +18,7 @@ minikube image load "kubeclaw-irc-mock:latest"
 # Apply the Kubernetes manifests
 echo ""
 echo "Step 3: Applying Kubernetes manifests..."
-kubectl apply -f "${PROJECT_ROOT}/k8s/15-irc-mock.yaml"
+kubectl apply -f "${PROJECT_ROOT}/e2e/manifests/irc-mock.yaml"
 
 # Wait for the deployment to be ready
 echo ""

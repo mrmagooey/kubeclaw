@@ -195,3 +195,4 @@ kubeclaw-infra	vitest.config.ts	vitest.config.ts
 kubeclaw-infra	.prettierrc	.prettierrc
 kubeclaw-infra	.gitignore	.gitignore
 kubeclaw-infra	LICENSE	LICENSE
+kubeclaw-channel-irc	k8s/15-irc-mock.yaml	e2e/irc-mock.yaml

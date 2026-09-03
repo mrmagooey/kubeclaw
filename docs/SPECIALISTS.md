@@ -4,7 +4,7 @@ KubeClaw supports **specialist sub-agents** addressable by `@mention`. Unlike th
 
 Specialists run in-process inside the channel pod (Path A), not as separate tool jobs. Mentioned specialists execute in parallel via `Promise.allSettled`, so one specialist's failure does not abort the others. Each reply is prefixed with `[@Name]`.
 
-> **Migration note:** existing `groups/{group}/agents.json` files are silently ignored as of this release. See `docs/legacy-specialists-architecture.md` for the old model.
+> **Migration note:** existing `groups/{group}/agents.json` files are silently ignored as of this release. The old `agents.json` model is described in the git history before tag `split-baseline`.
 
 ---
 
@@ -216,7 +216,6 @@ kubectl rollout restart deployment/kubeclaw-orchestrator -n kubeclaw
 
 ## See Also
 
-- `docs/legacy-specialists-architecture.md` — old `agents.json`-based model (preserved for reference)
 - `docs/superpowers/specs/2026-05-16-global-specialist-catalog-design.md` — full design and field reference
 - `src/specialists/types.ts` — `GlobalSpecialist` interface
 - `src/specialists/catalog-loader.ts` — channel-side ConfigMap loader

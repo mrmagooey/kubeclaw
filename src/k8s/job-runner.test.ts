@@ -2650,24 +2650,6 @@ describe('tool-wrapper.sh ConfigMap: umask 0000 before mkdir', () => {
     ).toBeLessThan(mkdirIdx);
   });
 
-  it('k8s/35-configmaps.yaml: umask 0000 precedes mkdir -p "$S/req"', () => {
-    const staticCm = path.join(repoRoot, 'k8s/35-configmaps.yaml');
-    const content = fs.readFileSync(staticCm, 'utf-8');
-    const umaskIdx = content.indexOf('umask 0000');
-    const mkdirIdx = content.indexOf('mkdir -p "$S/req" "$S/resp"');
-    expect(
-      umaskIdx,
-      'umask 0000 not found in k8s/35-configmaps.yaml',
-    ).toBeGreaterThan(-1);
-    expect(
-      mkdirIdx,
-      'mkdir line not found in k8s/35-configmaps.yaml',
-    ).toBeGreaterThan(-1);
-    expect(
-      umaskIdx,
-      'umask 0000 must appear before the mkdir line',
-    ).toBeLessThan(mkdirIdx);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2712,28 +2694,6 @@ describe('tool-wrapper.sh ConfigMap: chmod 0777 resp dir after mktemp -d', () =>
     ).toBeLessThan(toolRunIdx);
   });
 
-  it('k8s/35-configmaps.yaml: chmod 0777 "$t" immediately after mktemp -d', () => {
-    const staticCm = path.join(repoRoot, 'k8s/35-configmaps.yaml');
-    const content = fs.readFileSync(staticCm, 'utf-8');
-    const mktempIdx = content.indexOf('mktemp -d "$S/.resp.$id.XXXXXX"');
-    expect(
-      mktempIdx,
-      'mktemp -d line not found in k8s/35-configmaps.yaml',
-    ).toBeGreaterThan(-1);
-    const chmodIdx = content.indexOf('chmod 0777 "$t"');
-    expect(
-      chmodIdx,
-      'chmod 0777 "$t" not found in k8s/35-configmaps.yaml',
-    ).toBeGreaterThan(-1);
-    expect(chmodIdx, 'chmod 0777 must appear after mktemp -d').toBeGreaterThan(
-      mktempIdx,
-    );
-    const toolRunIdx = content.indexOf('sh -c "$KUBECLAW_TOOL_RUN"');
-    expect(
-      chmodIdx,
-      'chmod 0777 must appear before the tool-run write into $t',
-    ).toBeLessThan(toolRunIdx);
-  });
 });
 
 // ── parseContainerOutputFromLogs unit tests ─────────────────────────────────

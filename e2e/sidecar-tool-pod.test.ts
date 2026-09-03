@@ -460,20 +460,20 @@ describe('Sidecar Tool Pod — file-bridge mode (jq-free per-field protocol)', (
   let wrapperProc: ChildProcess | null = null;
 
   /**
-   * Read the canonical wrapper script from k8s/35-configmaps.yaml and write
+   * Read the canonical wrapper script from helm/kubeclaw/templates/configmaps.yaml and write
    * a copy with the only modification being the shared-dir root rewritten from
    * S=/shared to S=<tempShared>. The protocol logic (INPUT_DIR, KUBECLAW_TOOL_RUN,
    * mktemp, mv "$t") is identical to what runs in production.
    */
   function prepareWrapperScript(tempShared: string): string {
-    const configmapsPath = path.resolve(process.cwd(), 'k8s/35-configmaps.yaml');
+    const configmapsPath = path.resolve(process.cwd(), 'helm/kubeclaw/templates/configmaps.yaml');
     const yaml = fs.readFileSync(configmapsPath, 'utf-8');
 
     // Extract the script body: everything after "tool-wrapper.sh: |" up to
     // the next top-level YAML key or end of file. Each line of the block
     // scalar is indented by 4 spaces.
     const blockStart = yaml.indexOf('  tool-wrapper.sh: |\n');
-    if (blockStart === -1) throw new Error('tool-wrapper.sh block not found in k8s/35-configmaps.yaml');
+    if (blockStart === -1) throw new Error('tool-wrapper.sh block not found in helm/kubeclaw/templates/configmaps.yaml');
     const afterMarker = yaml.slice(blockStart + '  tool-wrapper.sh: |\n'.length);
 
     // Collect indented lines (4-space indent for the ConfigMap block scalar)
@@ -1069,16 +1069,16 @@ describe('Sidecar Tool Pod — web tool run templates (file-bridge + real curl)'
   });
 
   /**
-   * Extract and patch tool-wrapper.sh from k8s/35-configmaps.yaml, rewriting
+   * Extract and patch tool-wrapper.sh from helm/kubeclaw/templates/configmaps.yaml, rewriting
    * only S=/shared → S=<tempShared>.  Identical to the helper in the file-bridge
    * describe block above but scoped locally so these tests are self-contained.
    */
   function makeWrapperScript(tempShared: string): string {
-    const configmapsPath = path.resolve(process.cwd(), 'k8s/35-configmaps.yaml');
+    const configmapsPath = path.resolve(process.cwd(), 'helm/kubeclaw/templates/configmaps.yaml');
     const yaml = fs.readFileSync(configmapsPath, 'utf-8');
 
     const blockStart = yaml.indexOf('  tool-wrapper.sh: |\n');
-    if (blockStart === -1) throw new Error('tool-wrapper.sh block not found in k8s/35-configmaps.yaml');
+    if (blockStart === -1) throw new Error('tool-wrapper.sh block not found in helm/kubeclaw/templates/configmaps.yaml');
     const afterMarker = yaml.slice(blockStart + '  tool-wrapper.sh: |\n'.length);
 
     const lines: string[] = [];

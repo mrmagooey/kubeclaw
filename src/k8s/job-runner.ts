@@ -854,7 +854,7 @@ export class JobRunner {
         ),
       },
       // Credentials from kubeclaw-secrets — key names use hyphens to match the
-      // secret template in k8s/05-secrets.yaml.
+      // secret template in helm/kubeclaw/templates/secrets.yaml.
       {
         name: 'OPENAI_API_KEY',
         valueFrom: {
