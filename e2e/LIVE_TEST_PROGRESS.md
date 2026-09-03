@@ -2673,3 +2673,13 @@ source is a still-running channel-pod LLM turn from an earlier file calling
 log now carries `groupFolder`, which settles it on the next occurrence. Run 6
 was slower because two live-LLM tests (hash-mismatch TOCTOU 35 s -> 184 s,
 web-search 33 s -> 120 s) waited on the provider, not because of the cluster.
+
+## Full run 7 (11:59-13:38, incl. cluster recreate + image builds): **224 passed / 0 failed / 34 skipped / 13 todo**
+
+First full run with no failing test, on the recreated 8 CPU / 16 GiB
+cluster with every fix through cause 52. Tests phase 4128 s (~69 min), in
+line with run 5's 74 min -- the resize did not make the LLM-bound suite
+faster, as predicted. Skips rose 28 -> 34 and the process exited 1: a suite
+threw in beforeAll and vitest filed its tests as skipped (cause 41's shape) --
+identifying it below. Run 8 launched on the same cluster with the
+groupFolder-on-removal log.
