@@ -608,7 +608,7 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
     function: {
       name: 'install_capability',
       description:
-        'Install or update a long-lived capability pod. Spec is a JSON object with kind ("mcp" | "rag" | "http" | "transcription" | "workflow" | "hook"), name, image, and kind-specific fields.',
+        'Install or update a long-lived capability pod. Spec is a JSON object with kind ("mcp" | "service" | "http" | "workflow" | "hook"), name, image, and kind-specific fields. "service" is a gRPC CapabilityService (kubeclaw.capability.v1) with optional rpcs/effect/order fields — replaces the old rag/transcription kinds.',
       parameters: {
         type: 'object',
         required: ['spec'],

@@ -211,12 +211,6 @@ The `egressPorts` list generates a per-channel `kubeclaw-channel-<instance>-side
 
 ---
 
-## Distributing a pre-built channel as a plugin `.js` (Path C)
-
-If you'd rather not build a whole image, `src/channels/plugin-loader.ts` scans `/workspace/plugins/` for `*.js` files at startup and dynamically imports each one. Each plugin file must default-export a function matching `(ctx: ChannelPluginContext) => void` where `ctx = { registerChannel }`. This is documented fully in [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md) and is unrelated to the image-based install path above — it is for dropping a pre-compiled channel into an existing pod without building a new image at all.
-
----
-
 ## Verifying your channel
 
 Before shipping an image:
@@ -232,6 +226,6 @@ Run the template repo's own unit tests and, once available, its conformance chec
 
 ## See also
 
-- [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md) — full `Channel` interface reference: JID conventions, `ChannelCapabilities`, attachment markers, plugin path
+- [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md) — full `Channel` interface reference: JID conventions, `ChannelCapabilities`, attachment markers
 - [INSTALLING_A_CHANNEL.md](INSTALLING_A_CHANNEL.md) — operator guide for installing a finished channel type
 - [PROTOCOLS.md](PROTOCOLS.md) — the wire contract your image must speak, and the channel pod contract in full
