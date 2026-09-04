@@ -135,19 +135,4 @@ spec:
               rate-limit breach, or invalid API key. Check the channel pod logs and
               the provider status page.
             runbook_url: "https://github.com/mrmagooey/kubeclaw/blob/main/docs/RUNBOOKS.md#kubeclawllmerrorrateelevated"
-
-        - alert: KubeclawRAGErrorRateElevated
-          expr: |
-            rate(kubeclaw_rag_backend_errors_total[5m]) > 0
-          for: 10m
-          labels:
-            severity: warning
-            app: kubeclaw
-          annotations:
-            summary: "Kubeclaw RAG backend is returning errors (backend={{ "{{" }} $labels.backend {{ "}}" }})"
-            description: >-
-              The RAG backend {{ "{{" }} $labels.backend {{ "}}" }} has been returning
-              errors for 10 minutes. Context injection will silently degrade.
-              Check the RAG capability pod logs and Qdrant health.
-            runbook_url: "https://github.com/mrmagooey/kubeclaw/blob/main/docs/RUNBOOKS.md#kubeclawragerrorrateelevated"
 {{- end }}

@@ -118,25 +118,10 @@ secrets:
   openaiApiKey: ""
   # Optional: override the API base URL (e.g. https://openrouter.ai/api/v1)
   openaiBaseUrl: ""
-  # Optional: separate base URL for OpenAI-compatible embeddings. Use this
-  # when the chat LLM (openaiBaseUrl) does not implement /v1/embeddings
-  # (e.g. a self-hosted llama.cpp server started without --embeddings).
-  # Defaults to openaiBaseUrl when empty.
-  embeddingBaseUrl: ""
-  # Optional: override the default embedding vector dimensionality. Only set
-  # when the embedding endpoint returns vectors of a non-default size (e.g.
-  # a self-hosted small embedding model with 384 dims). Defaults: 1536 for
-  # openai provider, 1024 for voyage.
-  embeddingDim: ""
-  # Optional: override the embedding model name. Defaults to provider's
-  # default (text-embedding-3-small for openai, voyage-3 for voyage).
-  embeddingModel: ""
   # Optional: default model for DirectLLMRunner / AdminShell (e.g. gpt-4o, openai/gpt-4o)
   directLlmModel: ""
   # Optional: OpenRouter API key (https://openrouter.ai/) — for agent jobs using openrouter provider.
   openrouterApiKey: ""
-  # Optional: Voyage AI API key (https://www.voyageai.com/) — for Voyage embeddings.
-  voyageApiKey: ""
   # Optional: Brave Search API key (https://brave.com/search/api/) — operator fallback for the
   # brave-search catalog entry; feeds kubeclaw-secrets[brave-search] used by the credential broker
   # when resolving web_search egress in sidecar/istio mode.
@@ -145,7 +130,7 @@ secrets:
   adminHttpPassword: ""
   # Set to use an existing Secret instead of creating one from the values above.
   # The Secret must contain keys: anthropic-api-key,
-  # openai-api-key (optional), openai-base-url (optional), voyage-api-key (optional)
+  # openai-api-key (optional), openai-base-url (optional)
   existingSecret: ""
 
 agent:

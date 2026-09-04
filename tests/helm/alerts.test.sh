@@ -49,8 +49,8 @@ fi
 
 ALERT_COUNT=$(grep 'alert:' /tmp/kubeclaw-rendered.yaml | wc -l | tr -d ' ')
 echo "Alert count: $ALERT_COUNT"
-if [ "$ALERT_COUNT" -ne 7 ]; then
-  echo "ERROR: expected 7 alerts, found $ALERT_COUNT"
+if [ "$ALERT_COUNT" -ne 6 ]; then
+  echo "ERROR: expected 6 alerts, found $ALERT_COUNT"
   exit 1
 fi
 

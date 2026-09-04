@@ -57,7 +57,7 @@ rules:
   - apiGroups: [""]
     resources: ["serviceaccounts"]
     verbs: ["create", "get", "list", "delete"]
-  # Admin shell: create per-channel PVCs; RAG capability removal deletes them
+  # Admin shell: create per-channel PVCs; capability removal deletes them
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]

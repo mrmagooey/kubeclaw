@@ -42,8 +42,7 @@ data:
           "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "orientation": "horizontal", "textMode": "auto", "colorMode": "background"},
           "targets": [
             {"expr": "up{job=\"kubeclaw-orchestrator\"}", "legendFormat": "Orchestrator", "refId": "A"},
-            {"expr": "up{job=~\"kubeclaw-channel.*\"}", "legendFormat": "Channel {{`{{job}}`}}", "refId": "B"},
-            {"expr": "up{job=\"kubeclaw-rag\"}", "legendFormat": "RAG", "refId": "C"}
+            {"expr": "up{job=~\"kubeclaw-channel.*\"}", "legendFormat": "Channel {{`{{job}}`}}", "refId": "B"}
           ]
         },
         {
@@ -120,8 +119,7 @@ data:
           "options": {"tooltip": {"mode": "multi"}, "legend": {"displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"]}},
           "targets": [
             {"expr": "sum by (provider) (rate(kubeclaw_channel_llm_call_duration_seconds_count{success=\"false\"}[5m]))", "legendFormat": "LLM error {{`{{provider}}`}}", "refId": "A"},
-            {"expr": "sum(rate(kubeclaw_tool_job_failures_total[5m]))", "legendFormat": "Tool-job failure", "refId": "B"},
-            {"expr": "rate(kubeclaw_rag_backend_errors_total[5m])", "legendFormat": "RAG error {{`{{backend}}`}}", "refId": "C"}
+            {"expr": "sum(rate(kubeclaw_tool_job_failures_total[5m]))", "legendFormat": "Tool-job failure", "refId": "B"}
           ]
         }
       ],

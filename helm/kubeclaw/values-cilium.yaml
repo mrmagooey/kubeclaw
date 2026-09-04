@@ -39,9 +39,9 @@ ciliumNetworkPolicy:
     allowedFQDNs:
       - api.anthropic.com      # Anthropic API
       - statsig.anthropic.com  # Anthropic SDK feature flags
-      # RAG embedding providers (add whichever you use):
-      # - api.openai.com         # openai embeddings
-      # - api.voyageai.com       # voyage embeddings
+      # Capability-service egress (e.g. an embedding provider a service talks to):
+      # - api.openai.com
+      # - api.voyageai.com
       # Channel and LLM provider FQDNs:
       # - openrouter.ai
       # - api.telegram.org
