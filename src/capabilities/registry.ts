@@ -13,9 +13,7 @@ import type {
   CapabilityKind,
   CapabilityDiscoveryEntry,
 } from './types.js';
-import { HOOK_POINTS } from './types.js';
-import { normalizeRagSpec } from './rag-config.js';
-import { normalizeTranscriptionSpec } from './transcription-config.js';
+import { HOOK_POINTS, SERVICE_RPCS } from './types.js';
 import { deploymentName } from './builders/common.js';
 import { getScope } from '../per-group-capabilities/types.js';
 const KNOWN_CHANNELS = [
@@ -32,8 +30,7 @@ const KNOWN_CHANNELS = [
 
 const MCP_DEFAULT_PORT = 3000;
 const HTTP_DEFAULT_PORT = 8080;
-const RAG_DEFAULT_PORT = 6333;
-const TRANSCRIPTION_DEFAULT_PORT = 9000;
+const SERVICE_DEFAULT_PORT = 8080;
 const WORKFLOW_DEFAULT_PORT = 3000;
 const HOOK_DEFAULT_PORT = 8080;
 
@@ -43,10 +40,8 @@ function defaultPort(spec: CapabilitySpec): number {
       return spec.port ?? MCP_DEFAULT_PORT;
     case 'http':
       return spec.port ?? HTTP_DEFAULT_PORT;
-    case 'rag':
-      return spec.port ?? RAG_DEFAULT_PORT;
-    case 'transcription':
-      return spec.port ?? TRANSCRIPTION_DEFAULT_PORT;
+    case 'service':
+      return spec.port ?? SERVICE_DEFAULT_PORT;
     case 'workflow':
       return spec.port ?? WORKFLOW_DEFAULT_PORT;
     case 'hook':
@@ -74,18 +69,6 @@ export function specToDiscoveryEntry(
           allowedTools: spec.allowedTools,
         },
       };
-    case 'rag': {
-      const normalized = normalizeRagSpec(spec);
-      return {
-        name: spec.name,
-        kind: 'rag',
-        endpoint,
-        kindMetadata: {
-          backend: normalized.backend,
-          provider: normalized.provider,
-        },
-      };
-    }
     case 'http':
       return {
         name: spec.name,
@@ -93,15 +76,17 @@ export function specToDiscoveryEntry(
         endpoint,
         kindMetadata: {},
       };
-    case 'transcription': {
-      const normalized = normalizeTranscriptionSpec(spec);
+    case 'service':
       return {
         name: spec.name,
-        kind: 'transcription',
+        kind: 'service',
         endpoint,
-        kindMetadata: { provider: normalized.provider },
+        kindMetadata: {
+          rpcs: spec.rpcs ?? ['preprocess'],
+          effect: spec.effect ?? 'augment',
+          order: spec.order ?? 100,
+        },
       };
-    }
     case 'workflow':
       return {
         name: spec.name,
@@ -147,84 +132,30 @@ export function getEntriesForChannel(
 }
 
 /**
- * Reject a RAG install that would leave any channel resolving to more than one
- * RAG entry. getRagEntry() picks the first match, so without this guard the
- * second pod is silently orphaned — bytes burned, no queries served.
- *
- * Two RAGs may coexist only if their `channels` ACLs are disjoint. An empty
- * or absent ACL means "all channels" and therefore conflicts with any other.
- * Updates to an existing spec (matched by name) are exempt.
+ * A service with an rpc outside SERVICE_RPCS or an unknown effect deploys a
+ * pod that is silently skipped by every dispatch site (buildDefaultPreprocessors /
+ * postTurnToServices filter on `rpcs.includes(...)`). Catch that at
+ * registration instead of leaving the operator to notice a pod that never fires.
  */
-function assertNoConflictingRag(spec: CapabilitySpec): void {
-  if (spec.kind !== 'rag') return;
-  const others = listCapabilitiesByKind('rag').filter(
-    (c) => c.name !== spec.name,
+function assertValidService(spec: CapabilitySpec): void {
+  if (spec.kind !== 'service') return;
+  const unknownRpcs = (spec.rpcs ?? []).filter(
+    (r) => !(SERVICE_RPCS as readonly string[]).includes(r),
   );
-  if (others.length === 0) return;
-
-  const incoming = spec.channels?.length ? new Set(spec.channels) : null;
-  for (const other of others) {
-    const otherChannels = other.channels?.length
-      ? new Set(other.channels)
-      : null;
-    if (incoming === null || otherChannels === null) {
-      const universal = incoming === null ? spec.name : other.name;
-      throw new Error(
-        `RAG '${spec.name}' conflicts with already-installed RAG '${other.name}': ` +
-          `'${universal}' is unscoped (applies to all channels). ` +
-          'Each channel may bind at most one RAG. Give both specs disjoint `channels` ACLs, ' +
-          `or remove '${other.name}' first.`,
-      );
-    }
-    const overlap = [...incoming].filter((c) => otherChannels.has(c));
-    if (overlap.length > 0) {
-      throw new Error(
-        `RAG '${spec.name}' conflicts with already-installed RAG '${other.name}' ` +
-          `on channel(s): ${overlap.join(', ')}. ` +
-          'Each channel may bind at most one RAG. Adjust the `channels` ACLs so they are disjoint, ' +
-          `or remove '${other.name}' first.`,
-      );
-    }
+  if (unknownRpcs.length > 0) {
+    throw new Error(
+      `Service '${spec.name}' is invalid: unknown rpcs ${unknownRpcs
+        .map((r) => `'${r}'`)
+        .join(', ')}. Known rpcs: ${SERVICE_RPCS.join(', ')}.`,
+    );
   }
-}
-
-/**
- * One-per-channel guard for transcription (D6). getTranscriptionEntry() returns
- * the first match, so a second transcription on the same channel silently
- * orphans a pod. Two may coexist only with disjoint `channels` ACLs; an empty/
- * absent ACL means "all channels" and conflicts with any other. Updates to an
- * existing spec (matched by name) are exempt.
- */
-function assertNoConflictingTranscription(spec: CapabilitySpec): void {
-  if (spec.kind !== 'transcription') return;
-  const others = listCapabilitiesByKind('transcription').filter(
-    (c) => c.name !== spec.name,
-  );
-  if (others.length === 0) return;
-
-  const incoming = spec.channels?.length ? new Set(spec.channels) : null;
-  for (const other of others) {
-    const otherChannels = other.channels?.length
-      ? new Set(other.channels)
-      : null;
-    if (incoming === null || otherChannels === null) {
-      const universal = incoming === null ? spec.name : other.name;
-      throw new Error(
-        `Transcription '${spec.name}' conflicts with already-installed transcription '${other.name}': ` +
-          `'${universal}' is unscoped (applies to all channels). ` +
-          'Each channel may bind at most one transcription. Give both specs disjoint `channels` ACLs, ' +
-          `or remove '${other.name}' first.`,
-      );
-    }
-    const overlap = [...incoming].filter((c) => otherChannels.has(c));
-    if (overlap.length > 0) {
-      throw new Error(
-        `Transcription '${spec.name}' conflicts with already-installed transcription '${other.name}' ` +
-          `on channel(s): ${overlap.join(', ')}. ` +
-          'Each channel may bind at most one transcription. Adjust the `channels` ACLs so they are disjoint, ' +
-          `or remove '${other.name}' first.`,
-      );
-    }
+  if (
+    spec.effect !== undefined &&
+    !['transform', 'augment'].includes(spec.effect)
+  ) {
+    throw new Error(
+      `Service '${spec.name}' is invalid: 'effect' must be 'transform' or 'augment'.`,
+    );
   }
 }
 
@@ -264,8 +195,7 @@ function assertValidHook(spec: CapabilitySpec): void {
 
 export async function installCapability(spec: CapabilitySpec): Promise<void> {
   assertValidHook(spec);
-  assertNoConflictingRag(spec);
-  assertNoConflictingTranscription(spec);
+  assertValidService(spec);
   setCapability(spec);
   // Group-scoped capabilities are one-instance-per-group, deployed on demand
   // by src/per-group-capabilities/ — never as a single cluster Deployment.
@@ -325,7 +255,7 @@ export async function notifyAllChannels(
   // multiple seconds of latency per install/remove operation.
   await Promise.all(
     [...targeted].map(async (channelName) => {
-      // Non-MCP entries from the existing sync registry path (rag, http).
+      // Non-MCP entries from the existing sync registry path (service, http).
       const nonMcp = getEntriesForChannel(channelName).filter(
         (e) => e.kind !== 'mcp',
       );

@@ -1,9 +1,9 @@
 import { KUBECLAW_NAMESPACE } from '../config.js';
 // Deferred: ../k8s/job-runner.js imports @kubernetes/client-node (~19s to
 // parse). This module is reachable from channel-runner.ts via
-// rag/provider -> capabilities/client -> capabilities/registry, so a static
-// import made every channel pod pay that cost at startup for orchestrator-only
-// reconciliation it never performs.
+// capabilities/client -> capabilities/registry, so a static import made every
+// channel pod pay that cost at startup for orchestrator-only reconciliation
+// it never performs.
 let jobRunnerPromise:
   | Promise<(typeof import('../k8s/job-runner.js'))['jobRunner']>
   | undefined;
@@ -49,10 +49,7 @@ export async function deleteSpec(spec: CapabilitySpec): Promise<void> {
   } catch (err) {
     logger.warn({ err, dep, ns }, 'Failed to delete Service');
   }
-  // RAG kinds always render a PVC (the builders default storage when the spec
-  // doesn't declare it); all other kinds (mcp/http/transcription) only when
-  // the spec explicitly declares storage.
-  const hasPvc = spec.kind === 'rag' || !!spec.storage;
+  const hasPvc = !!spec.storage;
   if (hasPvc) {
     try {
       await (

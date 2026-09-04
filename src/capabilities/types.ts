@@ -130,70 +130,17 @@ export interface McpCapabilitySpec extends CapabilityBase {
   allowedTools?: string[];
 }
 
-export interface EmbeddingConfig {
-  provider: 'openai' | 'voyage';
-  /** Model name. Default per provider (openai text-embedding-3-small, voyage voyage-3). */
-  model?: string;
-  /** Vector dimension. Default per provider (openai 1536, voyage 1024). */
-  dim?: number;
-  /** Optional separate embedding endpoint base URL. */
-  baseUrl?: string;
-  /** Name of the channel-pod env var holding the API key. Default per provider. */
-  apiKeyEnv?: string;
-}
+export const SERVICE_RPCS = ['preprocess', 'post_turn'] as const;
+export type ServiceRpc = (typeof SERVICE_RPCS)[number];
 
-export interface VectorStoreProviderConfig {
-  adapter: 'vector-store';
-  embedding: EmbeddingConfig;
-  /** Characters per chunk. Default 1800. */
-  chunkSize?: number;
-  /** Character overlap between chunks. Default 200. */
-  chunkOverlap?: number;
-  /** Max chunks retrieved per query. Default 5. */
-  topK?: number;
-  /** Minimum cosine similarity (0–1). Default 0.5. */
-  scoreThreshold?: number;
-}
-
-export interface RemoteProviderConfig {
-  adapter: 'remote';
-  /** Index endpoint path. Default '/documents/text'. */
-  indexPath?: string;
-  /** Query endpoint path. Default '/query'. */
-  queryPath?: string;
-  /** Query mode passed to the backend. Default 'hybrid'. */
-  queryMode?: string;
-  /** Request timeout in ms. Default 30000 index / 15000 query. */
-  timeoutMs?: number;
-}
-
-export type RagProviderConfig =
-  | VectorStoreProviderConfig
-  | RemoteProviderConfig;
-
-export interface RagCapabilitySpec extends CapabilityBase {
-  kind: 'rag';
-  /** Free-form backend label ('qdrant', 'weaviate', 'lightrag'…) — not behaviour-bearing. */
-  backend: string;
-  /** Adapter + embedding/retrieval config. Optional on persisted legacy rows; filled by normalizeRagSpec(). */
-  provider?: RagProviderConfig;
-}
-
-export interface TranscriptionProviderConfig {
-  /** Multipart upload endpoint path. Default '/v1/audio/transcriptions'. */
-  transcribePath?: string;
-  /** Model name; sent as a multipart field when set. */
-  model?: string;
-  /** JSON field holding the transcript in the response. Default 'text'. */
-  responseField?: string;
-  /** Request timeout in ms. Default 60000 (Whisper-class can be slow). */
-  timeoutMs?: number;
-}
-
-export interface TranscriptionCapabilitySpec extends CapabilityBase {
-  kind: 'transcription';
-  /** Optional; defaults filled by normalizeTranscriptionSpec() on read. */
-  provider?: TranscriptionProviderConfig;
+export interface ServiceCapabilitySpec extends CapabilityBase {
+  kind: 'service';
+  /** RPCs of kubeclaw.capability.v1.CapabilityService the image implements. Default ['preprocess']. */
+  rpcs?: ServiceRpc[];
+  /** Preprocess effect. Default 'augment'. */
+  effect?: 'transform' | 'augment';
+  /** Chain order among service preprocessors, ascending. Default 100. */
+  order?: number;
 }
 
 export interface HttpCapabilitySpec extends CapabilityBase {
@@ -231,8 +178,7 @@ export interface HookCapabilitySpec extends CapabilityBase {
 
 export type CapabilitySpec =
   | McpCapabilitySpec
-  | RagCapabilitySpec
-  | TranscriptionCapabilitySpec
+  | ServiceCapabilitySpec
   | HttpCapabilitySpec
   | WorkflowCapabilitySpec
   | HookCapabilitySpec;
@@ -263,7 +209,7 @@ export interface CapabilityStatus {
 
 /**
  * Entry returned to a channel via discovery. The kindMetadata field
- * carries kind-specific data (allowedTools for MCP, backend for RAG).
+ * carries kind-specific data (allowedTools for MCP, rpcs/effect/order for service).
  *
  * `state` is unset for cluster-scoped capabilities (treat as `'ready'`).
  * Set explicitly for group-scoped discovery responses where the orchestrator
@@ -287,14 +233,6 @@ export type CapabilityDiscoveryEntry =
     }
   | {
       name: string;
-      kind: 'rag';
-      endpoint: string;
-      kindMetadata: { backend: string; provider: RagProviderConfig };
-      state?: 'ready' | 'warming' | 'failed';
-      error?: string;
-    }
-  | {
-      name: string;
       kind: 'http';
       endpoint: string;
       kindMetadata: Record<string, never>;
@@ -303,11 +241,15 @@ export type CapabilityDiscoveryEntry =
     }
   | {
       name: string;
-      kind: 'transcription';
       endpoint: string;
-      kindMetadata: { provider: TranscriptionProviderConfig };
       state?: 'ready' | 'warming' | 'failed';
       error?: string;
+      kind: 'service';
+      kindMetadata: {
+        rpcs: ServiceRpc[];
+        effect: 'transform' | 'augment';
+        order: number;
+      };
     }
   | {
       name: string;

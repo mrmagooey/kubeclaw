@@ -1,7 +1,7 @@
 export type {
   CapabilitySpec,
   McpCapabilitySpec,
-  RagCapabilitySpec,
+  ServiceCapabilitySpec,
   HttpCapabilitySpec,
   CapabilityKind,
   CapabilityStatus,
@@ -24,4 +24,8 @@ export { startDiscoveryWatcher, stopDiscoveryWatcher } from './discovery.js';
 
 export { startHealthProbes, stopHealthProbes } from './health.js';
 
-export { getRagEntry, getMcpEntriesAsync, getHttpEntry } from './client.js';
+export {
+  getServiceEntries,
+  getMcpEntriesAsync,
+  getHttpEntry,
+} from './client.js';

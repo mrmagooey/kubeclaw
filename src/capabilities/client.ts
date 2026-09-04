@@ -7,22 +7,23 @@ import type {
 import { getCachedSchemas } from '../per-group-capabilities/schema-cache.js';
 import { getScope } from '../per-group-capabilities/types.js';
 
-export function getRagEntry(
+/**
+ * Service entries for a channel, in preprocess-chain order (order asc, then
+ * name asc). Callers filter further by `kindMetadata.rpcs`.
+ */
+export function getServiceEntries(
   channelName: string,
-): Extract<CapabilityDiscoveryEntry, { kind: 'rag' }> | undefined {
-  return getEntriesForChannel(channelName).find(
-    (e): e is Extract<CapabilityDiscoveryEntry, { kind: 'rag' }> =>
-      e.kind === 'rag',
-  );
-}
-
-export function getTranscriptionEntry(
-  channelName: string,
-): Extract<CapabilityDiscoveryEntry, { kind: 'transcription' }> | undefined {
-  return getEntriesForChannel(channelName).find(
-    (e): e is Extract<CapabilityDiscoveryEntry, { kind: 'transcription' }> =>
-      e.kind === 'transcription',
-  );
+): Extract<CapabilityDiscoveryEntry, { kind: 'service' }>[] {
+  return getEntriesForChannel(channelName)
+    .filter(
+      (e): e is Extract<CapabilityDiscoveryEntry, { kind: 'service' }> =>
+        e.kind === 'service',
+    )
+    .sort(
+      (a, b) =>
+        a.kindMetadata.order - b.kindMetadata.order ||
+        a.name.localeCompare(b.name),
+    );
 }
 
 export function getHttpEntry(

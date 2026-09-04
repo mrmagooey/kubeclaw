@@ -125,7 +125,7 @@ function renderProbeTarget(
   // The deleted capability-pods.yaml used an unconditional tcpSocket probe
   // for every Helm-declared cluster capability — it had no way to know
   // whether the image serves /health. Builders that pass an explicit
-  // healthPath (rag/transcription/mcp) have always relied on httpGet here
+  // healthPath (service/mcp) have always relied on httpGet here
   // and must keep doing so. So the tcp default only kicks in for a truly
   // bare spec (no probe, no healthPath) — the exact shape the deleted
   // template covered. Do not flatten this back to a single default: a bare

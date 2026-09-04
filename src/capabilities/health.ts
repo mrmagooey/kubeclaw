@@ -8,9 +8,8 @@ const PROBE_TIMEOUT_MS = 5_000;
 
 const DEFAULT_PORTS: Record<CapabilitySpec['kind'], number> = {
   mcp: 3000,
-  rag: 6333, // qdrant default; lightrag overrides via spec.port
   http: 8080,
-  transcription: 9000,
+  service: 8080,
   workflow: 3000,
   hook: 8080,
 };
