@@ -110,6 +110,9 @@ export function buildChannelDeployment(args: {
     kind: 'Deployment',
     metadata: {
       name: appLabel,
+      // Intentional: deps.createDeployment (admin-shell.ts's ChannelDeployDeps
+      // impl) always passes the same `namespace` to the create call, so this
+      // is redundant with — not in conflict with — the request namespace.
       namespace,
       labels: {
         app: appLabel,

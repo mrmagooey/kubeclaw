@@ -138,10 +138,6 @@ vi.mock('../src/per-group-capabilities/index.js', () => ({
   removeCapabilityInstance: vi.fn().mockResolvedValue({ ok: true }),
 }));
 
-vi.mock('../src/k8s/ipc-redis-bootstrap.js', () => ({
-  processCommitChannelConfig: vi.fn().mockResolvedValue(undefined),
-}));
-
 vi.mock('cron-parser', () => ({
   CronExpressionParser: {
     parse: vi.fn().mockReturnValue({
