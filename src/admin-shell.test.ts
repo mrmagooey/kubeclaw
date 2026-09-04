@@ -88,10 +88,6 @@ vi.mock('./db.js', () => ({
   getAllScheduledTasks: mockGetAllScheduledTasks,
   getAllSessions: mockGetAllSessions,
   clearConversationHistory: mockClearConversationHistory,
-  // Story 180
-  pruneOldBootstrapHistory: vi.fn().mockReturnValue(0),
-  recordBootstrapTerminal: vi.fn(),
-  getRecentBootstrapHistory: vi.fn().mockReturnValue([]),
 }));
 
 vi.mock('./skills/orchestrator/specialist-registry.js', () => ({
@@ -205,24 +201,6 @@ vi.mock('./logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
 }));
 
-vi.mock('./k8s/ipc-redis.js', () => ({
-  currentStepByJob: new Map(),
-  pendingBootstrapQuestionByJob: new Map(),
-  startBootstrapTaskWatcher: vi.fn(),
-  registerBootstrapDeps: vi.fn(),
-}));
-
-vi.mock('./k8s/bootstrap-runner.js', () => ({
-  bootstrapChannelFromSkill: vi
-    .fn()
-    .mockResolvedValue({ bootstrapJobId: 'test-job-id' }),
-  waitForBootstrapJobCompletion: vi.fn().mockResolvedValue(undefined),
-  bootstrapStatus: vi.fn().mockResolvedValue({ active: [], recent: [] }),
-  registerBootstrapMeta: vi.fn(),
-  deregisterBootstrapMeta: vi.fn(),
-  getBootstrapMeta: vi.fn().mockReturnValue(undefined),
-}));
-
 vi.mock('./k8s/job-runner.js', () => ({
   jobRunner: { waitForJobCompletion: vi.fn().mockResolvedValue(undefined) },
 }));
@@ -240,21 +218,9 @@ vi.mock('./k8s/redis-client.js', () => ({
 
 // ── Import after mocks ─────────────────────────────────────────────────────
 
-const {
-  executeTool,
-  TOOLS,
-  activeBootstraps,
-  buildPendingBootstrapNote,
-  broadcastBootstrapSse,
-  toolsRoute,
-} = await import('./admin-shell.js');
+const { executeTool, TOOLS, toolsRoute } = await import('./admin-shell.js');
 const { getRedisClient } = await import('./k8s/redis-client.js');
-const { pendingBootstrapQuestionByJob } = await import('./k8s/ipc-redis.js');
 const { mergeManifests } = await import('./channel-manifests/reconciler.js');
-const {
-  bootstrapChannelFromSkill: mockBootstrapChannelFromSkill,
-  waitForBootstrapJobCompletion: mockWaitForBootstrapJobCompletion,
-} = await import('./k8s/bootstrap-runner.js');
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
@@ -275,19 +241,6 @@ describe('admin-shell TOOLS array', () => {
       // Story 178: channel manifest IPC tools
       'list_channel_manifests',
       'register_channel_manifest',
-      // Story 179: bootstrap skill IPC tools
-      'list_bootstrap_skills',
-      'register_bootstrap_skill',
-      'remove_bootstrap_skill',
-      'bootstrap_channel_from_skill',
-      // Story 181: upgrade channel
-      'upgrade_channel',
-      // Story 180: bootstrap status tools
-      'report_step',
-      'reply_to_bootstrap',
-      'bootstrap_status',
-      // Story 184: bootstrap audit log
-      'bootstrap_audit_log',
       'get_orchestrator_status',
       'restart_orchestrator',
       'install_capability',
@@ -1102,6 +1055,24 @@ describe('executeTool', () => {
       });
       expect(result).toContain('Error');
     });
+
+    it('passes an optional capabilities object through to registerChannelManifest', async () => {
+      mockRegisterChannelManifest.mockReturnValue({
+        ok: true,
+        source: 'admin-registered',
+      });
+      await executeTool('register_channel_manifest', {
+        channel_type: 'irc',
+        image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+        capabilities: { typing: true },
+      });
+      expect(mockRegisterChannelManifest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          capabilities: { typing: true },
+        }),
+        expect.any(Function),
+      );
+    });
   });
 
   // ── install_channel (Task 8: deploy a channel from its manifest image) ──────
@@ -1182,419 +1153,6 @@ describe('executeTool', () => {
       expect(result).toMatch(/lowercase|alphanumeric/i);
     });
   });
-
-  // ── upgrade_channel tool (Story 181) ─────────────────────────────────────────
-  describe('upgrade_channel', () => {
-    it('returns error if instance_name is missing', async () => {
-      const result = await executeTool('upgrade_channel', {
-        target_manifest_hash: 'abc123',
-      });
-      expect(result).toMatch(
-        /instance_name.*required|required.*instance_name/i,
-      );
-    });
-
-    it('returns error if target_manifest_hash is missing', async () => {
-      const result = await executeTool('upgrade_channel', {
-        instance_name: 'my-telegram',
-      });
-      expect(result).toMatch(
-        /target_manifest_hash.*required|required.*target_manifest_hash/i,
-      );
-    });
-
-    it('returns error for invalid instance_name (uppercase)', async () => {
-      const result = await executeTool('upgrade_channel', {
-        instance_name: 'My-Telegram',
-        target_manifest_hash: 'abc123',
-      });
-      expect(result).toMatch(/lowercase|alphanumeric/i);
-    });
-  });
-
-  describe('reply_to_bootstrap', () => {
-    let publishSpy: ReturnType<typeof vi.fn>;
-
-    beforeEach(() => {
-      activeBootstraps.clear();
-      (pendingBootstrapQuestionByJob as Map<string, unknown>).clear();
-      publishSpy = vi.fn().mockResolvedValue(1);
-      (getRedisClient as ReturnType<typeof vi.fn>).mockReturnValue({
-        publish: publishSpy,
-      });
-    });
-
-    it('publishes the reply to the bootstrap-admin channel for an active bootstrap', async () => {
-      activeBootstraps.set('my-echo', 'job-uuid-123');
-      const result = await executeTool('reply_to_bootstrap', {
-        instance_name: 'my-echo',
-        message: 'Use port 8080.',
-      });
-      expect(publishSpy).toHaveBeenCalledWith(
-        'kubeclaw:bootstrap-admin:job-uuid-123',
-        JSON.stringify({ text: 'Use port 8080.' }),
-      );
-      expect(result).toMatch(/forwarded.*my-echo/i);
-    });
-
-    it('refuses and keeps the question pending when no subscriber received the publish', async () => {
-      activeBootstraps.set('my-echo', 'job-uuid-123');
-      pendingBootstrapQuestionByJob.set('job-uuid-123', {
-        text: 'Which port?',
-        ts: '2026-01-01T00:00:00.000Z',
-      });
-      publishSpy.mockResolvedValue(0);
-      const result = await executeTool('reply_to_bootstrap', {
-        instance_name: 'my-echo',
-        message: 'Use port 8080.',
-      });
-      expect(result).toMatch(/not listening/i);
-      expect(pendingBootstrapQuestionByJob.has('job-uuid-123')).toBe(true);
-    });
-
-    it('clears the pending question after forwarding the reply', async () => {
-      activeBootstraps.set('my-echo', 'job-uuid-123');
-      pendingBootstrapQuestionByJob.set('job-uuid-123', {
-        text: 'Which port?',
-        ts: '2026-01-01T00:00:00.000Z',
-      });
-      await executeTool('reply_to_bootstrap', {
-        instance_name: 'my-echo',
-        message: 'Use port 8080.',
-      });
-      expect(pendingBootstrapQuestionByJob.has('job-uuid-123')).toBe(false);
-    });
-
-    it('resolves the upgrade-keyed bootstrap when no plain instance entry exists', async () => {
-      activeBootstraps.set('my-echo:upgrade', 'job-upgrade-456');
-      const result = await executeTool('reply_to_bootstrap', {
-        instance_name: 'my-echo',
-        message: 'token-xyz',
-      });
-      expect(publishSpy).toHaveBeenCalledWith(
-        'kubeclaw:bootstrap-admin:job-upgrade-456',
-        JSON.stringify({ text: 'token-xyz' }),
-      );
-      expect(result).toMatch(/forwarded/i);
-    });
-
-    it('returns an error when no active bootstrap matches the instance', async () => {
-      const result = await executeTool('reply_to_bootstrap', {
-        instance_name: 'unknown',
-        message: 'hello',
-      });
-      expect(publishSpy).not.toHaveBeenCalled();
-      expect(result).toMatch(/no active bootstrap/i);
-    });
-
-    it('returns an error when instance_name or message is missing', async () => {
-      const r1 = await executeTool('reply_to_bootstrap', {
-        message: 'hi',
-      });
-      const r2 = await executeTool('reply_to_bootstrap', {
-        instance_name: 'my-echo',
-      });
-      expect(r1).toMatch(/required/i);
-      expect(r2).toMatch(/required/i);
-    });
-  });
-});
-
-describe('buildPendingBootstrapNote', () => {
-  beforeEach(() => {
-    activeBootstraps.clear();
-    (pendingBootstrapQuestionByJob as Map<string, unknown>).clear();
-  });
-
-  it('returns null when no bootstrap has a pending question', () => {
-    activeBootstraps.set('my-echo', 'job-1');
-    expect(buildPendingBootstrapNote()).toBeNull();
-  });
-
-  it('lists the pending question with its instance name', () => {
-    activeBootstraps.set('my-echo', 'job-1');
-    pendingBootstrapQuestionByJob.set('job-1', {
-      text: 'Which TCP port should the channel listen on?',
-      ts: '2026-01-01T00:00:00.000Z',
-    });
-    const note = buildPendingBootstrapNote();
-    expect(note).toContain('reply_to_bootstrap');
-    expect(note).toContain('"my-echo"');
-    expect(note).toContain('Which TCP port should the channel listen on?');
-  });
-
-  it('strips the :upgrade suffix from upgrade-keyed bootstraps', () => {
-    activeBootstraps.set('my-echo:upgrade', 'job-up');
-    pendingBootstrapQuestionByJob.set('job-up', {
-      text: 'API token?',
-      ts: '2026-01-01T00:00:00.000Z',
-    });
-    const note = buildPendingBootstrapNote();
-    expect(note).toContain('"my-echo"');
-    expect(note).not.toContain(':upgrade');
-  });
-
-  it('omits active bootstraps that have no pending question', () => {
-    activeBootstraps.set('waiting', 'job-w');
-    activeBootstraps.set('quiet', 'job-q');
-    pendingBootstrapQuestionByJob.set('job-w', {
-      text: 'Port?',
-      ts: '2026-01-01T00:00:00.000Z',
-    });
-    const note = buildPendingBootstrapNote();
-    expect(note).toContain('"waiting"');
-    expect(note).not.toContain('"quiet"');
-  });
-});
-
-// ── broadcastBootstrapSse ────────────────────────────────────────────────────
-
-describe('broadcastBootstrapSse', () => {
-  it('writes a correctly-formatted SSE data line to each live client', () => {
-    const writes: string[] = [];
-    const liveClient = {
-      res: {
-        writableEnded: false,
-        write: (data: string) => {
-          writes.push(data);
-        },
-      },
-    };
-    const writes2: string[] = [];
-    const liveClient2 = {
-      res: {
-        writableEnded: false,
-        write: (data: string) => {
-          writes2.push(data);
-        },
-      },
-    };
-
-    broadcastBootstrapSse(
-      [liveClient, liveClient2],
-      'bootstrap',
-      'Job timed out',
-    );
-
-    // Both clients should receive exactly one write call.
-    expect(writes).toHaveLength(1);
-    expect(writes2).toHaveLength(1);
-
-    // The SSE line must end with \n\n and each data: line must be a valid JSON object.
-    const line = writes[0];
-    expect(line.endsWith('\n\n')).toBe(true);
-    // Strip trailing \n\n and split by \n to get individual data: lines.
-    const dataLines = line.slice(0, -2).split('\n');
-    expect(dataLines.length).toBeGreaterThanOrEqual(1);
-    for (const dl of dataLines) {
-      expect(dl.startsWith('data: ')).toBe(true);
-    }
-    // Re-assemble the JSON body (handle multi-line payloads).
-    const jsonStr = dataLines.map((dl) => dl.slice('data: '.length)).join('\n');
-    const parsed = JSON.parse(jsonStr) as { type: string; text: string };
-    expect(parsed.type).toBe('bootstrap');
-    expect(parsed.text).toBe('Job timed out');
-  });
-
-  it('skips clients whose response is already ended (writableEnded=true) and removes them from the array', () => {
-    const writes: string[] = [];
-    const deadClient = {
-      res: {
-        writableEnded: true,
-        write: (data: string) => {
-          writes.push(data);
-        },
-      },
-    };
-    const liveWrites: string[] = [];
-    const liveClient = {
-      res: {
-        writableEnded: false,
-        write: (data: string) => {
-          liveWrites.push(data);
-        },
-      },
-    };
-
-    const clients = [deadClient, liveClient];
-    broadcastBootstrapSse(clients, 'bootstrap', 'step done');
-
-    expect(writes).toHaveLength(0); // dead client — skipped, not written to
-    expect(liveWrites).toHaveLength(1); // live client — written
-    // Dead client must be pruned from the array in place.
-    expect(clients).toHaveLength(1);
-    expect(clients[0]).toBe(liveClient);
-  });
-
-  it('removes clients whose write() throws from the array', () => {
-    const throwingClient = {
-      res: {
-        writableEnded: false,
-        write: (_data: string) => {
-          throw new Error('EPIPE');
-        },
-      },
-    };
-    const liveWrites: string[] = [];
-    const liveClient = {
-      res: {
-        writableEnded: false,
-        write: (data: string) => {
-          liveWrites.push(data);
-        },
-      },
-    };
-
-    const clients = [throwingClient, liveClient];
-    broadcastBootstrapSse(clients, 'bootstrap', 'step done');
-
-    // Throwing client must be pruned; live client still receives the event.
-    expect(clients).toHaveLength(1);
-    expect(clients[0]).toBe(liveClient);
-    expect(liveWrites).toHaveLength(1);
-  });
-});
-
-// ── bootstrap_channel_from_skill timeout_seconds handling ────────────────────
-
-describe('bootstrap_channel_from_skill timeout_seconds handling', () => {
-  beforeEach(() => {
-    vi.mocked(mockBootstrapChannelFromSkill).mockResolvedValue({
-      bootstrapJobId: 'test-job-id',
-    });
-    delete process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS;
-  });
-
-  it('uses timeout_seconds when provided and passes it to both job creation and orchestrator poll', async () => {
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-inv',
-      timeout_seconds: 25,
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 25 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 25 }),
-    );
-  });
-
-  it('falls back to BOOTSTRAP_SKILL_TIMEOUT_SECONDS env when timeout_seconds not provided', async () => {
-    process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS = '300';
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-env',
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 300 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 300 }),
-    );
-    delete process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS;
-  });
-
-  it('falls back to 900 when neither timeout_seconds nor env is set', async () => {
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-def',
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 900 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 900 }),
-    );
-  });
-
-  it('falls back to env default when timeout_seconds is out of range (too low)', async () => {
-    process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS = '120';
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-low',
-      timeout_seconds: 5, // below 10, invalid
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 120 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 120 }),
-    );
-    delete process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS;
-  });
-
-  it('falls back to env default when timeout_seconds is out of range (too high)', async () => {
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-high',
-      timeout_seconds: 9999, // above 3600, invalid
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 900 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 900 }),
-    );
-  });
-
-  it('falls back to env default when timeout_seconds is a float (non-integer)', async () => {
-    process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS = '200';
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-float',
-      timeout_seconds: 25.5 as unknown as number, // float — not an integer
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 200 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 200 }),
-    );
-    delete process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS;
-  });
-
-  it('falls back to 900 when BOOTSTRAP_SKILL_TIMEOUT_SECONDS is a non-numeric string', async () => {
-    process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS = 'bad';
-    await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'test-timeout-badenv',
-    });
-    expect(vi.mocked(mockBootstrapChannelFromSkill)).toHaveBeenCalledWith(
-      expect.objectContaining({ timeoutSeconds: 900 }),
-    );
-    expect(vi.mocked(mockWaitForBootstrapJobCompletion)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ bootstrapTimeoutSeconds: 900 }),
-    );
-    delete process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS;
-  });
 });
 
 // ── Additional imports used by new test blocks ────────────────────────────────
@@ -1603,8 +1161,6 @@ const {
   setGroupCredential: mockSetGroupCredential,
   unsetGroupCredential: mockUnsetGroupCredential,
 } = await import('./per-group-capabilities/credentials.js');
-const { bootstrapStatus: mockBootstrapStatus } =
-  await import('./k8s/bootstrap-runner.js');
 
 // ── set_group_credential ──────────────────────────────────────────────────────
 
@@ -1750,180 +1306,6 @@ describe('unset_group_credential', () => {
     });
     expect(result).toContain('Error');
     expect(result).toContain('credential not found');
-  });
-});
-
-// ── bootstrap_status ──────────────────────────────────────────────────────────
-
-describe('bootstrap_status', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.mocked(mockBootstrapStatus).mockResolvedValue({
-      active: [],
-      recent: [],
-    });
-  });
-
-  it('returns parseable JSON output containing active and recent arrays', async () => {
-    const result = await executeTool('bootstrap_status', {});
-    const parsed = JSON.parse(result) as {
-      active: unknown[];
-      recent: unknown[];
-    };
-    expect(Array.isArray(parsed.active)).toBe(true);
-    expect(Array.isArray(parsed.recent)).toBe(true);
-  });
-
-  it('passes limit parameter through to bootstrapStatus', async () => {
-    await executeTool('bootstrap_status', { limit: 5 });
-    expect(vi.mocked(mockBootstrapStatus)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ limit: 5 }),
-    );
-  });
-
-  it('passes channel_type_filter through to bootstrapStatus', async () => {
-    await executeTool('bootstrap_status', { channel_type_filter: 'telegram' });
-    expect(vi.mocked(mockBootstrapStatus)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ channelTypeFilter: 'telegram' }),
-    );
-  });
-
-  it('passes include_logs: true through to bootstrapStatus', async () => {
-    await executeTool('bootstrap_status', { include_logs: true });
-    expect(vi.mocked(mockBootstrapStatus)).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ includeLogs: true }),
-    );
-  });
-});
-
-// ── report_step ───────────────────────────────────────────────────────────────
-
-describe('report_step', () => {
-  const originalEnv = process.env.KUBECLAW_BOOTSTRAP_JOB_ID;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    delete process.env.KUBECLAW_BOOTSTRAP_JOB_ID;
-    vi.mocked(getRedisClient).mockReturnValue({
-      publish: vi.fn().mockResolvedValue(1),
-    } as unknown as ReturnType<typeof getRedisClient>);
-  });
-
-  afterEach(() => {
-    if (originalEnv !== undefined) {
-      process.env.KUBECLAW_BOOTSTRAP_JOB_ID = originalEnv;
-    } else {
-      delete process.env.KUBECLAW_BOOTSTRAP_JOB_ID;
-    }
-  });
-
-  it('returns error when label is missing', async () => {
-    process.env.KUBECLAW_BOOTSTRAP_JOB_ID = 'job-abc';
-    const result = await executeTool('report_step', {});
-    expect(result).toContain('label is required');
-  });
-
-  it('returns error when KUBECLAW_BOOTSTRAP_JOB_ID env is not set', async () => {
-    const result = await executeTool('report_step', {
-      label: 'Installing packages',
-    });
-    expect(result).toContain('KUBECLAW_BOOTSTRAP_JOB_ID not set');
-  });
-
-  it('publishes to the correct Redis topic and returns confirmation', async () => {
-    process.env.KUBECLAW_BOOTSTRAP_JOB_ID = 'job-xyz';
-    const mockPublish = vi.fn().mockResolvedValue(1);
-    vi.mocked(getRedisClient).mockReturnValue({
-      publish: mockPublish,
-    } as unknown as ReturnType<typeof getRedisClient>);
-
-    const result = await executeTool('report_step', {
-      label: 'Installing packages',
-    });
-
-    expect(mockPublish).toHaveBeenCalledWith(
-      'kubeclaw:bootstrap:job-xyz',
-      expect.stringContaining('"step"'),
-    );
-    expect(result).toContain('Installing packages');
-  });
-
-  it('truncates labels longer than 200 chars to 200 chars', async () => {
-    process.env.KUBECLAW_BOOTSTRAP_JOB_ID = 'job-truncate';
-    const longLabel = 'A'.repeat(250);
-    const mockPublish = vi.fn().mockResolvedValue(1);
-    vi.mocked(getRedisClient).mockReturnValue({
-      publish: mockPublish,
-    } as unknown as ReturnType<typeof getRedisClient>);
-
-    await executeTool('report_step', { label: longLabel });
-
-    const publishCall = mockPublish.mock.calls[0];
-    const payload = JSON.parse(publishCall[1] as string) as { label: string };
-    expect(payload.label.length).toBe(200);
-    expect(payload.label).toBe('A'.repeat(200));
-  });
-
-  it('returns error containing "Error publishing step" when publish throws', async () => {
-    process.env.KUBECLAW_BOOTSTRAP_JOB_ID = 'job-fail';
-    vi.mocked(getRedisClient).mockReturnValue({
-      publish: vi.fn().mockRejectedValue(new Error('Redis connection lost')),
-    } as unknown as ReturnType<typeof getRedisClient>);
-
-    const result = await executeTool('report_step', { label: 'step label' });
-    expect(result).toContain('Error publishing step');
-    expect(result).toContain('Redis connection lost');
-  });
-});
-
-// ── bootstrap_channel_from_skill extra paths ──────────────────────────────────
-
-describe('bootstrap_channel_from_skill — alreadyInProgress and instance_name validation', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('returns "already in progress" message when bootstrapChannelFromSkill signals alreadyInProgress', async () => {
-    vi.mocked(mockBootstrapChannelFromSkill).mockResolvedValue({
-      bootstrapJobId: 'job-running',
-      alreadyInProgress: true,
-    });
-    const result = await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'my-tg',
-    });
-    expect(result).toContain('already in progress');
-    expect(result).toContain('job-running');
-  });
-
-  it('returns success message containing "Bootstrap started successfully" and bootstrapJobId', async () => {
-    vi.mocked(mockBootstrapChannelFromSkill).mockResolvedValue({
-      bootstrapJobId: 'job-new',
-    });
-    const result = await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'my-tg',
-    });
-    expect(result).toContain('Bootstrap started successfully');
-    expect(result).toContain('job-new');
-  });
-
-  it('returns error with suggested sanitized version when instance_name contains uppercase', async () => {
-    const result = await executeTool('bootstrap_channel_from_skill', {
-      skill_name: 'bootstrap-telegram',
-      channel_type: 'telegram',
-      instance_name: 'My-Telegram-Channel',
-    });
-    expect(result).toContain('Error');
-    expect(result).toContain('my-telegram-channel');
   });
 });
 

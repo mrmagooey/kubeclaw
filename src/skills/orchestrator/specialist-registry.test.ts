@@ -32,11 +32,11 @@ describe('specialist-registry', () => {
   });
 
   it('register/edit/remove all persist to disk (regression)', () => {
-    // Same missing-saveDatabase() pattern as channel-manifest-registry.ts and
-    // bootstrap-skill-registry.ts: a write that only lives in the in-memory
-    // sql.js db is invisible to any other process reading messages.db, and
-    // lost outright if the orchestrator restarts before another code path
-    // happens to call saveDatabase().
+    // Same missing-saveDatabase() pattern as channel-manifest-registry.ts:
+    // a write that only lives in the in-memory sql.js db is invisible to any
+    // other process reading messages.db, and lost outright if the
+    // orchestrator restarts before another code path happens to call
+    // saveDatabase().
     const saveSpy = vi.spyOn(dbModule, 'saveDatabase');
     expect(registerSpecialist({ name: 'A', prompt: 'p' }).ok).toBe(true);
     expect(saveSpy).toHaveBeenCalled();

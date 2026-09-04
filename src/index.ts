@@ -48,22 +48,13 @@ import {
   startTaskRequestWatcher,
   registerSecretDeps,
   registerCapabilityDeps,
-  startBootstrapTaskWatcher,
   startFindToolsWatcher,
 } from './k8s/ipc-redis.js';
 import { CatalogInformer } from './k8s/catalog.js';
 import { startAclCleanupSweep } from './k8s/acl-manager.js';
 import { SecretManager } from './k8s/secret-manager.js';
 import { KubeConfig, CoreV1Api, BatchV1Api } from '@kubernetes/client-node';
-import {
-  activeBootstraps,
-  startBootstrapHistoryGcInterval,
-  reconcileChannelManifestsOnStartup,
-} from './admin-shell.js';
-import {
-  reconcileOrphanedBootstrapsOnStartup,
-  isNotFound,
-} from './k8s/bootstrap-runner.js';
+import { reconcileChannelManifestsOnStartup } from './admin-shell.js';
 import { KUBECLAW_NAMESPACE } from './config.js';
 import { getOutputChannel, getRedisClient } from './k8s/redis-client.js';
 import { jobRunner } from './k8s/job-runner.js';
@@ -525,16 +516,16 @@ async function main(): Promise<void> {
     });
 
     // ── Channel-manifest catalog reconcile ────────────────────────────────────
-    // Helm renders kubeclaw-channel-manifests empty; bootstrap Jobs mount it to
-    // read each channel type's package.json. Populate it from the Helm baseline +
-    // SQLite overrides so bootstrap Jobs find their manifest instead of stalling.
+    // Helm renders kubeclaw-channel-manifests empty. Populate it from the Helm
+    // baseline + SQLite overrides so install_channel and list_channel_manifests
+    // see the full catalog instead of an empty one.
     try {
       await reconcileChannelManifestsOnStartup();
       logger.info('Channel-manifests ConfigMap reconciled');
     } catch (err) {
       logger.warn(
         { err },
-        'Channel-manifests reconcile failed; bootstrap Jobs will use stale or empty catalog',
+        'Channel-manifests reconcile failed; admin shell will use stale or empty catalog',
       );
     }
 
@@ -636,117 +627,6 @@ async function main(): Promise<void> {
     timeoutMs: 30_000,
   }).catch((err) => {
     logger.warn({ err }, 'Orphan tool-job reconciliation failed');
-  });
-
-  // ── Orphaned bootstrap reconciliation (Story 175) ─────────────────────────
-  // Detect bootstrap Jobs that expired (DeadlineExceeded) while the orchestrator
-  // was down. For each orphan: delete the Job, PVC, and any partial Secret, then
-  // publish a timeout SSE notice so admin clients learn the bootstrap was rolled
-  // back. Bounded to 30 s. Idempotent — NotFound errors are swallowed.
-  await reconcileOrphanedBootstrapsOnStartup({
-    listFailedBootstrapJobs: async () => {
-      try {
-        const jobs = await batchApi.listNamespacedJob({
-          namespace: KUBECLAW_NAMESPACE,
-          labelSelector: 'kubeclaw.io/role=bootstrap',
-        });
-        const failed: import('./k8s/bootstrap-runner.js').FailedBootstrapJob[] =
-          [];
-        for (const job of jobs.items ?? []) {
-          const conditions = job.status?.conditions ?? [];
-          const failedCond = conditions.find(
-            (c: { type: string; status: string }) =>
-              c.type === 'Failed' && c.status === 'True',
-          );
-          if (!failedCond) continue;
-          const instanceName = job.metadata?.labels?.['kubeclaw-channel'] ?? '';
-          const bootstrapJobId =
-            job.metadata?.labels?.['kubeclaw.io/bootstrap-job-id'] ?? '';
-          const jobName = job.metadata?.name ?? '';
-          if (!instanceName || !bootstrapJobId || !jobName) continue;
-          failed.push({
-            jobName,
-            instanceName,
-            bootstrapJobId,
-            failureReason: failedCond.reason ?? 'Unknown',
-          });
-        }
-        return failed;
-      } catch (err) {
-        logger.warn({ err }, 'listFailedBootstrapJobs: K8s query failed');
-        return [];
-      }
-    },
-    cleanup: {
-      deleteJob: async (name: string) => {
-        try {
-          await batchApi.deleteNamespacedJob({
-            name,
-            namespace: KUBECLAW_NAMESPACE,
-            gracePeriodSeconds: 0,
-            // Without this the API default ORPHANS the pod (kubectl's default is
-            // Background). Captured live: rejected upgrade Job's pod lingered as
-            // Succeeded, still referencing the PVC being deleted.
-            propagationPolicy: 'Background',
-          });
-          logger.debug({ name }, 'reconcileBootstraps: Job deleted');
-        } catch (err: unknown) {
-          if (isNotFound(err)) {
-            logger.debug({ name }, 'reconcileBootstraps: Job already absent');
-            return;
-          }
-          throw err;
-        }
-      },
-      deletePvc: async (name: string) => {
-        try {
-          await coreApi.deleteNamespacedPersistentVolumeClaim({
-            name,
-            namespace: KUBECLAW_NAMESPACE,
-            gracePeriodSeconds: 0,
-          });
-          logger.debug({ name }, 'reconcileBootstraps: PVC deleted');
-        } catch (err: unknown) {
-          if (isNotFound(err)) {
-            logger.debug({ name }, 'reconcileBootstraps: PVC already absent');
-            return;
-          }
-          throw err;
-        }
-      },
-      deleteSecret: async (name: string) => {
-        try {
-          await coreApi.deleteNamespacedSecret({
-            name,
-            namespace: KUBECLAW_NAMESPACE,
-          });
-          logger.debug({ name }, 'reconcileBootstraps: Secret deleted');
-        } catch (err: unknown) {
-          if (isNotFound(err)) {
-            logger.debug(
-              { name },
-              'reconcileBootstraps: Secret already absent',
-            );
-            return;
-          }
-          throw err;
-        }
-      },
-      publishSse: async (topic, payload) => {
-        try {
-          await getRedisClient().publish(topic, JSON.stringify(payload));
-        } catch (err) {
-          logger.warn(
-            { topic, err },
-            'reconcileBootstraps: failed to publish SSE',
-          );
-        }
-      },
-      activeBootstraps,
-    },
-    timeoutMs: 30_000,
-  }).catch((err) => {
-    logger.warn({ err }, 'Orphan bootstrap reconciliation failed');
   });
 
   // Graceful shutdown handlers
@@ -892,8 +772,6 @@ async function main(): Promise<void> {
   startTaskRequestWatcher({ registerGroup }).catch((err) =>
     logger.error({ err }, 'Task request watcher crashed'),
   );
-  startBootstrapTaskWatcher();
-  startBootstrapHistoryGcInterval(); // Story 180: GC for bootstrap_history
   // Start the unified capabilities subsystem.
   startDiscoveryWatcher(orchMetrics);
   startHealthProbes();

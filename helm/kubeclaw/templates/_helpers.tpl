@@ -228,30 +228,6 @@ credentialInjection.auditOnly == false.
 {{- end -}}
 
 {{/*
-kubeclaw.bootstrap.runtimePvcAccessModes — renders the accessModes list for the
-per-channel runtime PVC. Defaults to [ReadWriteOnce] when not set.
-Usage: {{ include "kubeclaw.bootstrap.runtimePvcAccessModes" . }}
-*/}}
-{{- define "kubeclaw.bootstrap.runtimePvcAccessModes" -}}
-{{- $modes := .Values.bootstrap.runtimePvc.accessModes | default (list "ReadWriteOnce") -}}
-{{- range $modes }}
-- {{ . }}
-{{- end }}
-{{- end -}}
-
-{{/*
-kubeclaw.bootstrap.isRwx — returns "true" if accessModes includes ReadWriteMany.
-*/}}
-{{- define "kubeclaw.bootstrap.isRwx" -}}
-{{- $modes := .Values.bootstrap.runtimePvc.accessModes | default (list "ReadWriteOnce") -}}
-{{- range $modes -}}
-{{- if eq . "ReadWriteMany" -}}
-true
-{{- end -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
 Data volume source: a PVC reference normally, emptyDir when storage.ephemeral.
 Call with (dict "root" $ "claim" "<pvc-name>").
 */}}

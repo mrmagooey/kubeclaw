@@ -98,12 +98,6 @@ if [ "$BUILD_ORCHESTRATOR" = true ]; then
   echo ""
 fi
 
-# Channel-base image removed: bootstrap + steady-state channel modes are now
-# served by the kubeclaw-agent image (built above) via channel-loader.js, which
-# branches on KUBECLAW_BOOTSTRAP_SKILL / presence of /runtime/channel-entry.js.
-# The skill customises the generic agent container in the cluster — no
-# per-channel image is needed.
-
 echo "================================"
 echo "Build complete!"
 

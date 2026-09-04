@@ -39,30 +39,10 @@ vi.mock('./db.js', () => ({
   getAllScheduledTasks: vi.fn().mockReturnValue([]),
   getAllSessions: vi.fn().mockReturnValue({}),
   clearConversationHistory: vi.fn(),
-  pruneOldBootstrapHistory: vi.fn().mockReturnValue(0),
-  recordBootstrapTerminal: vi.fn(),
-  getRecentBootstrapHistory: vi.fn().mockReturnValue([]),
 }));
 
 vi.mock('./logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
-}));
-
-vi.mock('./k8s/ipc-redis.js', () => ({
-  currentStepByJob: new Map(),
-  startBootstrapTaskWatcher: vi.fn(),
-  registerBootstrapDeps: vi.fn(),
-}));
-
-vi.mock('./k8s/bootstrap-runner.js', () => ({
-  bootstrapChannelFromSkill: vi
-    .fn()
-    .mockResolvedValue({ bootstrapJobId: 'test-job-id' }),
-  waitForBootstrapJobCompletion: vi.fn().mockResolvedValue(undefined),
-  bootstrapStatus: vi.fn().mockResolvedValue({ active: [], recent: [] }),
-  registerBootstrapMeta: vi.fn(),
-  deregisterBootstrapMeta: vi.fn(),
-  getBootstrapMeta: vi.fn().mockReturnValue(undefined),
 }));
 
 vi.mock('./k8s/job-runner.js', () => ({
@@ -107,7 +87,6 @@ vi.mock('./skills/orchestrator/specialist-registry.js', () => ({
 vi.mock('./skills/orchestrator/channel-manifest-registry.js', () => ({
   registerChannelManifest: vi.fn().mockReturnValue({
     ok: true,
-    manifest_hash: 'abc',
     source: 'admin-registered',
   }),
   listChannelManifestOverrides: vi.fn().mockReturnValue([]),

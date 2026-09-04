@@ -77,7 +77,7 @@ const NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 //
 // Built-in / IPC tool names — names that are wired in-process by either the
 // direct-llm-runner (TOOLS array + registerLocalTool calls) or the agent-runner
-// (buildToolDefinitions: IPC, isMain, isSuperuser, and bootstrap tools).
+// (buildToolDefinitions: IPC, isMain, and isSuperuser tools).
 // A catalog tool with any of these names would silently shadow the built-in.
 //
 // Also reserved: two retired spawn-category names kept defensively so a catalog
@@ -113,10 +113,9 @@ const RESERVED_NAMES = new Set([
   'local_edit',
   'local_read',
   'local_write',
-  // agent-runner bootstrap tools
+  // retired bootstrap-Job tools + spawn-category names (historical, kept defensively)
   'ask_admin',
   'commit_channel_config',
-  // retired spawn-category names (historical, kept defensively)
   'execution',
   'places',
 ]);

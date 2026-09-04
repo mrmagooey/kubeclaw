@@ -21,6 +21,7 @@ import OpenAI from 'openai';
 import * as k8s from '@kubernetes/client-node';
 
 import { execSync } from 'child_process';
+import type { ChannelCapabilities } from './types.js';
 import { initDatabase } from './db.js';
 import * as db from './db.js';
 import { logger } from './logger.js';
@@ -67,49 +68,12 @@ import {
 } from './channel-manifests/reconciler.js';
 import { deployChannel, type ChannelDeployDeps } from './k8s/channel-deploy.js';
 import { watchChannelStatus } from './k8s/channel-lifecycle.js';
-import {
-  registerBootstrapSkill,
-  removeBootstrapSkill,
-  listBootstrapSkillOverrides,
-} from './skills/orchestrator/bootstrap-skill-registry.js';
-import {
-  BootstrapSkillReconciler,
-  loadBaselineFromDisk as loadBootstrapSkillBaselineFromDisk,
-  mergeSkills,
-} from './bootstrap-skills/reconciler.js';
 import { RealPerGroupK8sClient } from './per-group-capabilities/k8s-client.js';
 import {
   setGroupCredential,
   unsetGroupCredential,
 } from './per-group-capabilities/credentials.js';
 import { onGroupRemoved } from './per-group-capabilities/index.js';
-import {
-  bootstrapChannelFromSkill,
-  waitForBootstrapJobCompletion,
-  bootstrapStatus,
-  registerBootstrapMeta,
-  deregisterBootstrapMeta,
-  getBootstrapMeta,
-  runUpgrade,
-  isNotFound,
-} from './k8s/bootstrap-runner.js';
-import type {
-  BootstrapK8sDeps,
-  CleanupBootstrapDeps,
-  BootstrapStatusDeps,
-} from './k8s/bootstrap-runner.js';
-import {
-  currentStepByJob,
-  pendingBootstrapQuestionByJob,
-  registerBootstrapSsePublisher,
-} from './k8s/ipc-redis.js';
-import { jobRunner } from './k8s/job-runner.js';
-import { getRedisClient } from './k8s/redis-client.js';
-import {
-  startBootstrapAuditGcInterval,
-  queryBootstrapAudit,
-  type BootstrapAuditOutcome,
-} from './skills/orchestrator/bootstrap-audit.js';
 
 // K8s clients (in-cluster config, auto-detected from service account)
 const kc = new k8s.KubeConfig();
@@ -405,107 +369,9 @@ export async function reconcileChannelManifestsOnStartup(): Promise<void> {
   await channelManifestReconciler.apply();
 }
 
-const bootstrapSkillReconciler = new BootstrapSkillReconciler({
-  baselineLoader: loadBootstrapSkillBaselineFromDisk,
-  configMapApply: async (rendered: string) => {
-    // Parse rendered JSON to build ConfigMap data: one key per skill name (*.md).
-    const parsed = JSON.parse(rendered) as {
-      skills: Array<{
-        name: string;
-        markdown?: string;
-        content_hash: string;
-        source: string;
-        registered_at: string;
-        registered_by: string;
-      }>;
-    };
-    const data: Record<string, string> = {};
-    for (const s of parsed.skills) {
-      if (s.markdown) {
-        data[`${s.name}.md`] = s.markdown;
-      }
-    }
-
-    let resourceVersion: string | undefined;
-    try {
-      const existing = await coreV1.readNamespacedConfigMap({
-        name: 'kubeclaw-bootstrap-skills',
-        namespace: NAMESPACE,
-      });
-      resourceVersion = existing.metadata?.resourceVersion;
-    } catch (err: unknown) {
-      const status = (err as { response?: { statusCode?: number } })?.response
-        ?.statusCode;
-      if (status !== 404) throw err;
-    }
-
-    const body = {
-      apiVersion: 'v1',
-      kind: 'ConfigMap',
-      metadata: {
-        name: 'kubeclaw-bootstrap-skills',
-        namespace: NAMESPACE,
-        ...(resourceVersion ? { resourceVersion } : {}),
-      },
-      data,
-    };
-    if (resourceVersion !== undefined) {
-      await coreV1.replaceNamespacedConfigMap({
-        name: 'kubeclaw-bootstrap-skills',
-        namespace: NAMESPACE,
-        body,
-      });
-    } else {
-      await coreV1.createNamespacedConfigMap({ namespace: NAMESPACE, body });
-    }
-  },
-});
-
 // Guard moved to main() so this module can be imported without side effects.
 
 const MODEL = process.env.ADMIN_SHELL_MODEL || DEFAULT_DIRECT_MODEL;
-
-// ─── Story 180: Bootstrap history GC ─────────────────────────────────────────
-
-export const BOOTSTRAP_HISTORY_RETENTION_HOURS = parseInt(
-  process.env.BOOTSTRAP_HISTORY_RETENTION_HOURS ?? '24',
-  10,
-);
-const BOOTSTRAP_HISTORY_GC_INTERVAL_MS = 60_000; // 60 s
-
-/**
- * Start a background interval that deletes bootstrap_history rows older than
- * BOOTSTRAP_HISTORY_RETENTION_HOURS.
- *
- * When BOOTSTRAP_HISTORY_RETENTION_HOURS=0 GC is disabled (infinite retention).
- * Mirrors startToolJobPruneInterval from channel-runner.ts exactly.
- */
-export function startBootstrapHistoryGcInterval(): void {
-  if (
-    !Number.isFinite(BOOTSTRAP_HISTORY_RETENTION_HOURS) ||
-    BOOTSTRAP_HISTORY_RETENTION_HOURS <= 0
-  ) {
-    logger.info(
-      'bootstrap-history GC disabled (BOOTSTRAP_HISTORY_RETENTION_HOURS=0)',
-    );
-    return;
-  }
-  setInterval(() => {
-    try {
-      const deleted = db.pruneOldBootstrapHistory(
-        BOOTSTRAP_HISTORY_RETENTION_HOURS,
-      );
-      if (deleted > 0) {
-        logger.info(
-          { deleted, retentionHours: BOOTSTRAP_HISTORY_RETENTION_HOURS },
-          'Pruned old bootstrap_history rows',
-        );
-      }
-    } catch (err) {
-      logger.warn({ err }, 'bootstrap-history GC interval iteration failed');
-    }
-  }, BOOTSTRAP_HISTORY_GC_INTERVAL_MS).unref();
-}
 
 // ---- Tool definitions ----
 
@@ -710,246 +576,10 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
             description:
               'SidecarSpec: image, port, sessionMountPath, sessionStorageGi, env?, healthPath?, egressPorts?, apiUrlEnv?, runAsUser?',
           },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'list_bootstrap_skills',
-      description:
-        'List all bootstrap skills — both Helm-baseline entries and admin-registered overrides. Returns an array with {name, channel_type, manifest_version, content_hash, source, registered_at, registered_by}. Admin-registered entries win on name collision (source: "admin-registered").',
-      parameters: { type: 'object', properties: {}, required: [] },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'register_bootstrap_skill',
-      description:
-        'Register a new bootstrap skill at runtime. Validates YAML frontmatter strictly at upload time (not at bootstrap runtime): name must match the argument, description non-empty, bootstrap.channelType non-empty, bootstrap.manifestVersion must match an existing entry in kubeclaw-channel-manifests, bootstrap.expectedQuestions non-empty array. Computes sha256(markdown), persists to SQLite bootstrap_skill_overrides, and triggers a ConfigMap reconcile. Idempotent on identical (name, content).',
-      parameters: {
-        type: 'object',
-        required: ['name', 'markdown'],
-        properties: {
-          name: {
-            type: 'string',
+          capabilities: {
+            type: 'object',
             description:
-              'Skill name (e.g. "bootstrap-telegram"). Must match the name field in the markdown frontmatter.',
-          },
-          markdown: {
-            type: 'string',
-            description:
-              'Full markdown content of the skill file, including YAML frontmatter block (--- ... ---). Required frontmatter fields: name, description, bootstrap.channelType, bootstrap.manifestVersion, bootstrap.expectedQuestions.',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'remove_bootstrap_skill',
-      description:
-        'Remove an admin-registered bootstrap skill. Refuses Helm baseline skills with code PROTECTED_BASELINE. Idempotent on already-removed skills (returns status: "already absent").',
-      parameters: {
-        type: 'object',
-        required: ['name'],
-        properties: {
-          name: {
-            type: 'string',
-            description: 'Skill name to remove.',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'bootstrap_channel_from_skill',
-      description:
-        'Bootstrap a new channel using a skill. Spawns a slim bootstrap Job that installs npm packages onto a per-channel runtime PVC, gathers credentials interactively, then hands off to a steady-state channel pod. Returns a bootstrapJobId for tracking via the SSE stream. Use this for channel types that have a bootstrap skill (e.g. "bootstrap-telegram").',
-      parameters: {
-        type: 'object',
-        properties: {
-          skill_name: {
-            type: 'string',
-            description:
-              'Name of the bootstrap skill (e.g. "bootstrap-telegram"). Must exist in the kubeclaw-bootstrap-skills ConfigMap.',
-          },
-          channel_type: {
-            type: 'string',
-            description:
-              'Channel type (e.g. "telegram"). Must have a manifest in the kubeclaw-channel-manifests ConfigMap.',
-          },
-          instance_name: {
-            type: 'string',
-            description:
-              'Unique instance name (lowercase, hyphens only). Used for K8s resource naming: PVC, Job, and Deployment will all be named after this.',
-          },
-          channel_credentials_hint: {
-            type: 'string',
-            description:
-              'Optional hint about credentials the admin already has (forwarded to the bootstrap agent).',
-          },
-          timeout_seconds: {
-            type: 'integer',
-            description:
-              "Override the bootstrap Job's timeout in seconds (activeDeadlineSeconds + orchestrator poll). " +
-              'Defaults to BOOTSTRAP_SKILL_TIMEOUT_SECONDS or 900. Valid range: 10–3600. Mainly for tests/short-lived bootstraps.',
-          },
-        },
-        required: ['skill_name', 'channel_type', 'instance_name'],
-      },
-    },
-  },
-  // Story 181: upgrade_channel
-  {
-    type: 'function',
-    function: {
-      name: 'upgrade_channel',
-      description:
-        'Upgrade a running channel to a new manifest version using blue-green runtime PVC swap. ' +
-        'Creates a new versioned runtime PVC, runs the bootstrap skill against the target manifest, ' +
-        'then atomically patches the Deployment to the new PVC. ' +
-        'On failure (MANIFEST_DIVERGENCE, skill error, or refused credentials), the new PVC is deleted ' +
-        'and the channel continues serving on the old version with zero downtime. ' +
-        'On success, the old PVC is deleted after a grace period (default 5 min). ' +
-        'Returns an upgradeJobId for tracking via the SSE stream.',
-      parameters: {
-        type: 'object',
-        properties: {
-          instance_name: {
-            type: 'string',
-            description:
-              'Channel instance name (lowercase, hyphens only). Must match an existing channel Deployment.',
-          },
-          target_manifest_hash: {
-            type: 'string',
-            description:
-              'SHA-256 hash of the target manifest (from list_channel_manifests). The upgrade will be rejected if the installed packages do not match this hash.',
-          },
-        },
-        required: ['instance_name', 'target_manifest_hash'],
-      },
-    },
-  },
-  // Story 180: bootstrap status tools
-  {
-    type: 'function',
-    function: {
-      name: 'report_step',
-      description:
-        'Publish a human-readable step label to the orchestrator during a bootstrap run. ' +
-        'Call this between major steps (e.g. after npm ci completes, during credential validation) ' +
-        'so operators can see progress via bootstrap_status. ' +
-        'Only callable inside a bootstrap agent loop (requires KUBECLAW_BOOTSTRAP_JOB_ID env var). ' +
-        'Labels longer than 200 characters are automatically truncated.',
-      parameters: {
-        type: 'object',
-        required: ['label'],
-        properties: {
-          label: {
-            type: 'string',
-            description:
-              'Human-readable step label (max 200 chars). E.g. "Running npm ci", "Validating credentials".',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'reply_to_bootstrap',
-      description:
-        "Forward the admin user's reply to an in-progress channel bootstrap " +
-        '(e.g. answering a port or credential question the bootstrap agent asked). ' +
-        'Looks up the active bootstrap by instance name and delivers the message ' +
-        'to the bootstrap pod over Redis. Call this whenever the user answers a ' +
-        'question raised by a running bootstrap.',
-      parameters: {
-        type: 'object',
-        required: ['instance_name', 'message'],
-        properties: {
-          instance_name: {
-            type: 'string',
-            description:
-              'The channel instance name of the active bootstrap to reply to.',
-          },
-          message: {
-            type: 'string',
-            description:
-              "The admin's reply text to forward to the bootstrap pod.",
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'bootstrap_status',
-      description:
-        'Return a structured snapshot of all in-progress and recently-completed bootstrap operations. ' +
-        'active[] entries come from the in-memory activeBootstraps map joined with K8s pod-phase reads. ' +
-        'recent[] entries come from the SQLite bootstrap_history table and persist across orchestrator restarts.',
-      parameters: {
-        type: 'object',
-        required: [],
-        properties: {
-          limit: {
-            type: 'number',
-            description:
-              'Optional cap on the number of recent[] entries returned (sorted by completed_at DESC). Must be a positive integer. Does not affect active[].',
-          },
-          channel_type_filter: {
-            type: 'string',
-            description:
-              'Optional exact-match filter: only entries whose channelType equals this string appear in both active[] and recent[].',
-          },
-          include_logs: {
-            type: 'boolean',
-            description:
-              'When true, each active[] entry includes logsTail (last 50 lines of the bootstrap pod stdout). Defaults to false.',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'bootstrap_audit_log',
-      description:
-        'Query the immutable bootstrap_audit compliance log. Returns rows ordered by recorded_at DESC. ' +
-        'Each bootstrap_channel_from_skill call produces exactly two rows: a start row (outcome=in-progress) ' +
-        'and a terminal row (succeeded | timed-out | manifest-divergence | rejected | error).',
-      parameters: {
-        type: 'object',
-        required: [],
-        properties: {
-          limit: {
-            type: 'number',
-            description:
-              'Maximum rows to return (default 50, capped at 500). Must be a positive integer.',
-          },
-          channel_type: {
-            type: 'string',
-            description:
-              'Exact-match filter on channel_type (e.g. "telegram").',
-          },
-          outcome: {
-            type: 'string',
-            description:
-              'Exact-match filter on outcome. One of: in-progress, succeeded, timed-out, manifest-divergence, rejected, error.',
-          },
-          since: {
-            type: 'string',
-            description:
-              'ISO-8601 datetime string. Only rows with recorded_at >= since are returned.',
+              "Informational capability flags: typing, groupSync, inboundImages, inboundPdfs, inboundVoice, markdownOutput, outboundMedia (all boolean, all optional). No core code branches on this — the channel host reads the adapter's live capabilities object.",
           },
         },
       },
@@ -1348,12 +978,6 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
 
 type ToolInput = Record<string, unknown>;
 
-/**
- * In-memory map tracking active bootstrap operations: instanceName → bootstrapJobId.
- * Exported so orchestrator startup can pass it to registerBootstrapDeps.
- */
-export const activeBootstraps: Map<string, string> = new Map();
-
 function handleListGroups(): string {
   const groups = db.getAllRegisteredGroups();
   const entries = Object.entries(groups);
@@ -1459,426 +1083,6 @@ async function handleRemoveChannel(input: ToolInput): Promise<string> {
   if (!instanceName) return 'Error: instanceName is required.';
   const result = await removeChannel(instanceName);
   return result.summary;
-}
-
-/**
- * Resolve the skill's content hash for the bootstrap_audit start row. Never throws.
- *
- * `manifestHashRequested` is always '' — Task 7 (repo-split) moved channel
- * manifests from npm package.json/lockfile content (which had a sha256
- * integrity hash) to OCI image references (which don't). This function, and
- * the bootstrap_audit hash-verification path it feeds, are npm-bootstrap-era
- * survivors removed wholesale in Task 9.
- */
-export function lookupBootstrapAuditHashes(
-  skillName: string,
-  _channelType: string,
-): { skillContentHash: string; manifestHashRequested: string } {
-  let skillContentHash = '';
-  try {
-    skillContentHash =
-      listBootstrapSkillOverrides().find((r) => r.name === skillName)
-        ?.content_hash ??
-      loadBootstrapSkillBaselineFromDisk().find((e) => e.name === skillName)
-        ?.content_hash ??
-      '';
-  } catch (err) {
-    logger.warn(
-      { err, skillName },
-      'bootstrap audit: skill hash lookup failed',
-    );
-  }
-  return { skillContentHash, manifestHashRequested: '' };
-}
-
-async function handleBootstrapChannelFromSkill(
-  input: ToolInput,
-  adminIdentity: string = 'anonymous',
-  adminSessionId: string | null = null,
-): Promise<string> {
-  const skillName = input.skill_name as string;
-  const channelType = input.channel_type as string;
-  const instanceName = input.instance_name as string;
-  const channelCredentialsHint = input.channel_credentials_hint as
-    | string
-    | undefined;
-
-  const rawTimeoutSeconds = input.timeout_seconds as number | undefined;
-  // Validate per-invocation timeout if provided
-  let invocationTimeoutSeconds: number | undefined;
-  if (rawTimeoutSeconds !== undefined) {
-    const parsed =
-      typeof rawTimeoutSeconds === 'number'
-        ? rawTimeoutSeconds
-        : parseInt(String(rawTimeoutSeconds), 10);
-    if (!Number.isInteger(parsed) || parsed < 10 || parsed > 3600) {
-      // Fall back to env default rather than erroring — bad values are silently discarded
-      invocationTimeoutSeconds = undefined;
-    } else {
-      invocationTimeoutSeconds = parsed;
-    }
-  }
-  const effectiveTimeoutSeconds =
-    invocationTimeoutSeconds ??
-    (parseInt(process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS || '900', 10) || 900);
-
-  if (!skillName || !channelType || !instanceName) {
-    return 'Error: skill_name, channel_type, and instance_name are required.';
-  }
-
-  // Validate instanceName is safe for K8s resource naming
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(instanceName) || instanceName.length > 40) {
-    const sanitized = instanceName
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 40);
-    return `Error: instance_name must be lowercase alphanumeric with hyphens only (max 40 chars). Suggested: "${sanitized}"`;
-  }
-
-  try {
-    const { BatchV1Api: BatchV1ApiClass } =
-      await import('@kubernetes/client-node');
-    const batchV1 = kc.makeApiClient(BatchV1ApiClass);
-
-    const k8sDeps: BootstrapK8sDeps = { coreV1, batchV1 };
-
-    const channelBaseImage =
-      process.env.KUBECLAW_BOOTSTRAP_AGENT_IMAGE || 'kubeclaw-agent:latest';
-
-    const result = await bootstrapChannelFromSkill({
-      skillName,
-      channelType,
-      instanceName,
-      channelCredentialsHint,
-      k8sDeps,
-      namespace: NAMESPACE,
-      channelBaseImage,
-      activeBootstraps,
-      timeoutSeconds: effectiveTimeoutSeconds,
-      pvcSize: process.env.BOOTSTRAP_PVC_SIZE || '1Gi',
-      redisUrl: process.env.REDIS_URL,
-      redisUsername: process.env.REDIS_BOOTSTRAP_USERNAME,
-      redisAdminPassword: process.env.REDIS_ADMIN_PASSWORD,
-      openaiApiKey: process.env.OPENAI_API_KEY,
-      openaiBaseUrl: process.env.OPENAI_BASE_URL,
-      directLlmModel: process.env.DIRECT_LLM_MODEL,
-      // Story 184: thread admin identity for bootstrap_audit start row.
-      adminIdentity,
-      adminSessionId,
-      // Story 184: what the admin asked for, as the registries saw it at
-      // call time. Advisory on the audit row; a lookup failure must not
-      // block the bootstrap, so this degrades to '' with a warning.
-      ...lookupBootstrapAuditHashes(skillName, channelType),
-    });
-
-    if (result.alreadyInProgress) {
-      return `Bootstrap already in progress for instance "${instanceName}" (bootstrapJobId: ${result.bootstrapJobId}). Follow progress via the /events SSE stream.`;
-    }
-
-    // Story 180: register bootstrap metadata so bootstrapStatus can return it
-    const bootstrapStartedAt = new Date().toISOString();
-    registerBootstrapMeta(instanceName, {
-      channelType,
-      skillName,
-      startedAt: bootstrapStartedAt,
-    });
-
-    // ── Fire-and-forget: watch the bootstrap Job for DeadlineExceeded (Story 175) ──
-    // Build the cleanup deps inline so waitForBootstrapJobCompletion can delete
-    // K8s resources and publish the timeout SSE if the job's activeDeadlineSeconds fires.
-    const batchV1ForCleanup = batchV1;
-    const coreV1ForCleanup = coreV1;
-    const cleanupDeps: CleanupBootstrapDeps = {
-      deleteJob: async (name: string) => {
-        try {
-          await batchV1ForCleanup.deleteNamespacedJob({
-            name,
-            namespace: NAMESPACE,
-            gracePeriodSeconds: 0,
-            propagationPolicy: 'Background',
-          });
-        } catch (err: unknown) {
-          if (isNotFound(err)) {
-            logger.debug({ name }, 'bootstrap cleanup: Job already absent');
-            return;
-          }
-          throw err;
-        }
-      },
-      deletePvc: async (name: string) => {
-        try {
-          await coreV1ForCleanup.deleteNamespacedPersistentVolumeClaim({
-            name,
-            namespace: NAMESPACE,
-            gracePeriodSeconds: 0,
-          });
-        } catch (err: unknown) {
-          if (isNotFound(err)) {
-            logger.debug({ name }, 'bootstrap cleanup: PVC already absent');
-            return;
-          }
-          throw err;
-        }
-      },
-      deleteSecret: async (name: string) => {
-        try {
-          await coreV1ForCleanup.deleteNamespacedSecret({
-            name,
-            namespace: NAMESPACE,
-          });
-        } catch (err: unknown) {
-          if (isNotFound(err)) {
-            logger.debug({ name }, 'bootstrap cleanup: Secret already absent');
-            return;
-          }
-          throw err;
-        }
-      },
-      publishSse: async (topic, payload) => {
-        try {
-          await getRedisClient().publish(topic, JSON.stringify(payload));
-        } catch (err) {
-          logger.warn(
-            { topic, err },
-            'bootstrap cleanup: failed to publish SSE',
-          );
-        }
-      },
-      activeBootstraps,
-      pendingBootstrapQuestions: pendingBootstrapQuestionByJob,
-      // Story 180: record terminal outcome and deregister metadata
-      recordTerminal: (instName: string, bjId: string, outcome: string) => {
-        const meta = getBootstrapMeta(instName);
-        if (meta) {
-          db.recordBootstrapTerminal({
-            bootstrapJobId: bjId,
-            channelType: meta.channelType,
-            instanceName: instName,
-            skillName: meta.skillName,
-            startedAt: meta.startedAt,
-            outcome:
-              outcome as import('./db.js').BootstrapHistoryRow['outcome'],
-          });
-        }
-        deregisterBootstrapMeta(instName);
-      },
-      // Story 184: pass audit context so cleanupBootstrapResources can write terminal audit row.
-      // Both Story 180 (bootstrap_history) and Story 184 (bootstrap_audit) terminal rows are
-      // written from cleanupBootstrapResources to prevent drift between the two tables.
-      auditContext: {
-        adminIdentity,
-        adminSessionId,
-        channelType,
-        instanceName,
-        skillName,
-        skillContentHash: '',
-        manifestHashRequested: '',
-        startedAt: bootstrapStartedAt,
-      },
-    };
-
-    const timeoutSeconds = effectiveTimeoutSeconds;
-    const bootstrapJobName = `kubeclaw-bootstrap-${instanceName}`;
-    waitForBootstrapJobCompletion(
-      bootstrapJobName,
-      result.bootstrapJobId,
-      instanceName,
-      {
-        waitForJob: (name: string, timeoutMs: number) =>
-          jobRunner.waitForJobCompletion(name, timeoutMs),
-        cleanupDeps,
-        bootstrapTimeoutSeconds: timeoutSeconds,
-      },
-    ).catch((err) => {
-      logger.warn(
-        { bootstrapJobName, instanceName, err },
-        'waitForBootstrapJobCompletion crashed unexpectedly',
-      );
-    });
-
-    return [
-      `Bootstrap started successfully.`,
-      `  bootstrapJobId: ${result.bootstrapJobId}`,
-      `  Channel: ${channelType}/${instanceName}`,
-      `  Skill: ${skillName}`,
-      `  Job: kubeclaw-bootstrap-${instanceName}`,
-      `  PVC: kubeclaw-channel-${instanceName}-runtime`,
-      ``,
-      `The bootstrap agent will appear on the SSE event stream (/events).`,
-      `Respond to its questions via /chat in the admin shell.`,
-    ].join('\n');
-  } catch (err) {
-    return `Error: ${err instanceof Error ? err.message : String(err)}`;
-  }
-}
-
-// ─── Story 181: upgrade_channel handler ──────────────────────────────────────
-
-async function handleUpgradeChannel(input: ToolInput): Promise<string> {
-  const instanceName = input.instance_name as string;
-  const targetManifestHash = input.target_manifest_hash as string;
-
-  if (!instanceName) return 'Error: instance_name is required.';
-  if (!targetManifestHash) return 'Error: target_manifest_hash is required.';
-
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(instanceName) || instanceName.length > 40) {
-    return `Error: instance_name must be lowercase alphanumeric with hyphens only (max 40 chars).`;
-  }
-
-  try {
-    const { BatchV1Api: BatchV1ApiClass } =
-      await import('@kubernetes/client-node');
-    const batchV1 = kc.makeApiClient(BatchV1ApiClass);
-    const k8sDeps = { coreV1, batchV1, appsV1 };
-
-    const channelBaseImage =
-      process.env.KUBECLAW_BOOTSTRAP_AGENT_IMAGE || 'kubeclaw-agent:latest';
-
-    const result = await runUpgrade({
-      instanceName,
-      targetManifestHash,
-      k8sDeps,
-      namespace: NAMESPACE,
-      channelBaseImage,
-      activeBootstraps,
-      timeoutSeconds: parseInt(
-        process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS || '900',
-        10,
-      ),
-      pvcSize: process.env.BOOTSTRAP_PVC_SIZE || '1Gi',
-      redisUrl: process.env.REDIS_URL,
-      redisUsername: process.env.REDIS_BOOTSTRAP_USERNAME,
-      redisAdminPassword: process.env.REDIS_ADMIN_PASSWORD,
-      openaiApiKey: process.env.OPENAI_API_KEY,
-      openaiBaseUrl: process.env.OPENAI_BASE_URL,
-      directLlmModel: process.env.DIRECT_LLM_MODEL,
-    });
-
-    if (result.alreadyInProgress === 'upgrade') {
-      return JSON.stringify({
-        code: 'ALREADY_IN_PROGRESS',
-        reason: `upgrade already active for ${instanceName}`,
-      });
-    }
-    if (result.alreadyInProgress === 'bootstrap') {
-      return JSON.stringify({
-        code: 'ALREADY_IN_PROGRESS',
-        reason: `bootstrap already active for ${instanceName}`,
-      });
-    }
-
-    // Register metadata under composite key so bootstrap_status shows state: "upgrading"
-    const upgradeKey = `${instanceName}:upgrade`;
-    registerBootstrapMeta(upgradeKey, {
-      channelType: 'upgrade',
-      skillName: 'upgrade',
-      startedAt: new Date().toISOString(),
-    });
-
-    const graceSec = parseInt(
-      process.env.UPGRADE_OLD_PVC_GRACE_SECONDS || '300',
-      10,
-    );
-
-    // Build cleanup deps (same pattern as handleBootstrapChannelFromSkill)
-    const cleanupDeps: CleanupBootstrapDeps = {
-      deleteJob: async (name: string) => {
-        try {
-          await batchV1.deleteNamespacedJob({
-            name,
-            namespace: NAMESPACE,
-            gracePeriodSeconds: 0,
-            propagationPolicy: 'Background',
-          });
-        } catch (err: unknown) {
-          if (isNotFound(err)) return;
-          throw err;
-        }
-      },
-      deletePvc: async (name: string) => {
-        try {
-          await coreV1.deleteNamespacedPersistentVolumeClaim({
-            name,
-            namespace: NAMESPACE,
-            gracePeriodSeconds: 0,
-          });
-        } catch (err: unknown) {
-          if (isNotFound(err)) return;
-          throw err;
-        }
-      },
-      // Upgrade path never creates a credentials Secret — no-op
-      deleteSecret: async (_name: string) => {},
-      publishSse: async (topic, payload) => {
-        try {
-          await getRedisClient().publish(topic, JSON.stringify(payload));
-        } catch (err) {
-          logger.warn({ topic, err }, 'upgrade cleanup: failed to publish SSE');
-        }
-      },
-      activeBootstraps,
-      pendingBootstrapQuestions: pendingBootstrapQuestionByJob,
-      recordTerminal: (instKey: string, bjId: string, outcome: string) => {
-        const meta = getBootstrapMeta(instKey);
-        if (meta) {
-          db.recordBootstrapTerminal({
-            bootstrapJobId: bjId,
-            channelType: meta.channelType,
-            instanceName: instKey,
-            skillName: meta.skillName,
-            startedAt: meta.startedAt,
-            outcome:
-              outcome as import('./db.js').BootstrapHistoryRow['outcome'],
-          });
-        }
-        deregisterBootstrapMeta(instKey);
-      },
-    };
-
-    const upgradeJobName = `kubeclaw-bootstrap-${instanceName}-upgrade`;
-    const timeoutSeconds = parseInt(
-      process.env.BOOTSTRAP_SKILL_TIMEOUT_SECONDS || '900',
-      10,
-    );
-
-    // Fire-and-forget: watch the upgrade Job for DeadlineExceeded (Story 175 pattern)
-    waitForBootstrapJobCompletion(
-      upgradeJobName,
-      result.upgradeJobId,
-      upgradeKey,
-      {
-        waitForJob: (name: string, ms: number) =>
-          jobRunner.waitForJobCompletion(name, ms),
-        cleanupDeps,
-        bootstrapTimeoutSeconds: timeoutSeconds,
-      },
-    ).catch((err) => {
-      logger.warn(
-        { upgradeJobName, instanceName, err },
-        'upgrade: waitForBootstrapJobCompletion crashed unexpectedly',
-      );
-    });
-
-    return [
-      `Upgrade started successfully.`,
-      `  upgradeJobId: ${result.upgradeJobId}`,
-      `  Instance: ${instanceName}`,
-      `  Old PVC: ${result.oldPvcName}`,
-      `  New PVC: ${result.newPvcName}`,
-      `  Target hash: ${targetManifestHash}`,
-      ``,
-      `The upgrade agent will appear on the SSE event stream (/events).`,
-      `Old PVC will be deleted ${graceSec}s after successful rollout.`,
-      `On failure, the new PVC is deleted and the channel continues on ${result.oldPvcName}.`,
-      ``,
-      `DURABILITY NOTE: The old PVC grace-period deletion is scheduled via setTimeout.`,
-      `If the orchestrator restarts during the grace window, the deletion is lost.`,
-      `(Follow-on story: persist pending deletions in SQLite for durability.)`,
-    ].join('\n');
-  } catch (err) {
-    return `Error: ${err instanceof Error ? err.message : String(err)}`;
-  }
 }
 
 async function handleGetOrchestratorStatus(): Promise<string> {
@@ -2176,6 +1380,9 @@ function getMergedChannelManifests(): ChannelManifestEntry[] {
     registered_by: row.registered_by,
     ...(row.http_port !== undefined ? { httpPort: row.http_port } : {}),
     ...(row.sidecar !== undefined ? { sidecar: row.sidecar } : {}),
+    ...(row.capabilities !== undefined
+      ? { capabilities: row.capabilities }
+      : {}),
   }));
   return mergeManifests(baselineEntries, overrides);
 }
@@ -2237,6 +1444,7 @@ async function handleRegisterChannelManifest(
   const jid_prefix = input.jid_prefix as string | undefined;
   const httpPort = input.http_port as number | undefined;
   const sidecar = input.sidecar as SidecarSpec | undefined;
+  const capabilities = input.capabilities as ChannelCapabilities | undefined;
   if (!channel_type || !image) {
     return 'Error: channel_type and image are both required.';
   }
@@ -2247,6 +1455,7 @@ async function handleRegisterChannelManifest(
       jid_prefix,
       httpPort,
       sidecar,
+      capabilities,
       registered_by: adminIdentity,
     },
     channelManifestReconciler.apply.bind(channelManifestReconciler),
@@ -2259,88 +1468,6 @@ async function handleRegisterChannelManifest(
     image,
     source: result.source,
   });
-}
-
-// ---- Bootstrap skill tool handlers (Story 179) ----
-
-function handleListBootstrapSkills(): string {
-  const baselineEntries = loadBootstrapSkillBaselineFromDisk();
-  const overrideRows = listBootstrapSkillOverrides();
-  const overrides = overrideRows.map((row) => {
-    const channelTypeMatch = /channelType:\s*(\S+)/.exec(row.markdown);
-    const manifestVersionMatch = /manifestVersion:\s*(\S+)/.exec(row.markdown);
-    return {
-      name: row.name,
-      channel_type: channelTypeMatch ? channelTypeMatch[1] : '',
-      manifest_version: manifestVersionMatch ? manifestVersionMatch[1] : '',
-      content_hash: row.content_hash,
-      source: 'admin-registered' as const,
-      registered_at: row.registered_at,
-      registered_by: row.registered_by,
-    };
-  });
-  const merged = mergeSkills(baselineEntries, overrides);
-  if (merged.length === 0) return 'No bootstrap skills registered.';
-  // Strip raw markdown from list output for readability
-  const listView = merged.map(({ markdown: _md, ...rest }) => rest);
-  return JSON.stringify(listView, null, 2);
-}
-
-async function handleRegisterBootstrapSkill(input: ToolInput): Promise<string> {
-  const name = input.name as string;
-  const markdown = input.markdown as string;
-  if (!name || !markdown) {
-    return 'Error: name and markdown are both required.';
-  }
-
-  // Build knownManifests from the Story 178 registry (baseline + overrides).
-  // This is the cross-validation source for bootstrap.channelType/manifestVersion.
-  const manifestBaselineEntries = loadChannelManifestBaselineFromDisk();
-  const manifestOverrideRows = listChannelManifestOverrides();
-  // Task 7 (repo-split): channel manifests carry an OCI image reference, not
-  // an npm package.json with a "version" field, so there is no manifestVersion
-  // to extract any more. Every known channel type reports '0.0.0' — a
-  // npm-bootstrap-era survivor; the whole cross-check is removed in Task 9.
-  const knownManifests = [
-    ...manifestBaselineEntries.map((e) => ({
-      channelType: e.channel_type,
-      manifestVersion: '0.0.0',
-    })),
-    ...manifestOverrideRows.map((row) => ({
-      channelType: row.channel_type,
-      manifestVersion: '0.0.0',
-    })),
-  ];
-
-  const result = registerBootstrapSkill(
-    { name, markdown },
-    knownManifests,
-    bootstrapSkillReconciler.apply.bind(bootstrapSkillReconciler),
-  );
-  if (!result.ok) return `Error: ${result.error}`;
-  // Report success only once the ConfigMap reflects the write.
-  await result.reconciled;
-  return JSON.stringify({
-    name,
-    content_hash: result.content_hash,
-    source: result.source,
-  });
-}
-
-async function handleRemoveBootstrapSkill(input: ToolInput): Promise<string> {
-  const name = input.name as string;
-  if (!name) return 'Error: name is required.';
-  const result = removeBootstrapSkill(
-    name,
-    loadBootstrapSkillBaselineFromDisk,
-    bootstrapSkillReconciler.apply.bind(bootstrapSkillReconciler),
-  );
-  if (!result.ok) {
-    // PROTECTED_BASELINE structured error
-    return JSON.stringify(result);
-  }
-  await result.reconciled;
-  return JSON.stringify({ name, status: result.status });
 }
 
 async function handleSetGroupCredential(input: ToolInput): Promise<string> {
@@ -2385,156 +1512,6 @@ async function handleUnsetGroupCredential(input: ToolInput): Promise<string> {
   } catch (err) {
     return `Error: ${err instanceof Error ? err.message : String(err)}`;
   }
-}
-
-// ─── Story 180: report_step + bootstrap_status handlers ──────────────────────
-
-async function handleReportStep(input: ToolInput): Promise<string> {
-  const rawLabel = input.label as string | undefined;
-  if (!rawLabel) return 'Error: label is required.';
-
-  // Client-side truncation (max 200 chars)
-  const label = rawLabel.slice(0, 200);
-
-  const bootstrapJobId = process.env.KUBECLAW_BOOTSTRAP_JOB_ID;
-  if (!bootstrapJobId) {
-    return 'Error: report_step can only be called inside a bootstrap agent loop (KUBECLAW_BOOTSTRAP_JOB_ID not set).';
-  }
-
-  const topic = `kubeclaw:bootstrap:${bootstrapJobId}`;
-  const payload = {
-    type: 'step',
-    label,
-    ts: new Date().toISOString(),
-  };
-
-  try {
-    await getRedisClient().publish(topic, JSON.stringify(payload));
-    return `Step reported: "${label}"`;
-  } catch (err) {
-    return `Error publishing step: ${err instanceof Error ? err.message : String(err)}`;
-  }
-}
-
-async function handleReplyToBootstrap(input: ToolInput): Promise<string> {
-  const instanceName = input.instance_name as string | undefined;
-  const message = input.message as string | undefined;
-
-  if (!instanceName || !message) {
-    return 'Error: instance_name and message are required.';
-  }
-
-  // activeBootstraps maps instanceName -> bootstrapJobId; the bootstrap pod
-  // subscribes to kubeclaw:bootstrap-admin:<bootstrapJobId>. Also support the
-  // upgrade path, whose key is "<instance>:upgrade".
-  const bjid =
-    activeBootstraps.get(instanceName) ??
-    activeBootstraps.get(`${instanceName}:upgrade`);
-  if (!bjid) {
-    return `Error: No active bootstrap found for instance "${instanceName}".`;
-  }
-
-  try {
-    const receivers = await getRedisClient().publish(
-      `kubeclaw:bootstrap-admin:${bjid}`,
-      JSON.stringify({ text: message }),
-    );
-    // Pub/sub delivers to whoever is subscribed at that instant and to no
-    // one else. If the bootstrap pod is not listening the message is gone,
-    // and reporting "forwarded" here sent admins (and e2e tests) chasing
-    // replies that never arrived. Keep the question pending so it can be
-    // retried; the pod subscribes before it publishes a question, so a
-    // pending question means a listener is expected.
-    if (receivers === 0) {
-      logger.warn(
-        { instanceName, bjid },
-        'reply_to_bootstrap: no subscriber on the bootstrap-admin channel',
-      );
-      return `Error: the bootstrap pod for "${instanceName}" is not listening for a reply right now; retry in a moment.`;
-    }
-    // Only clear after a delivered publish: if the publish throws the pod never
-    // received the reply and is still waiting, so the question must stay pending
-    // (it keeps surfacing in the admin LLM's context so the reply can be retried).
-    pendingBootstrapQuestionByJob.delete(bjid);
-    return `Reply forwarded to bootstrap pod for ${instanceName}.`;
-  } catch (err) {
-    return `Error publishing reply: ${err instanceof Error ? err.message : String(err)}`;
-  }
-}
-
-async function handleBootstrapStatus(input: ToolInput): Promise<string> {
-  const limit = input.limit as number | undefined;
-  const channelTypeFilter = input.channel_type_filter as string | undefined;
-  const includeLogs = (input.include_logs as boolean | undefined) ?? false;
-
-  const { BatchV1Api: BatchV1ApiClass } =
-    await import('@kubernetes/client-node');
-  const batchV1 = kc.makeApiClient(BatchV1ApiClass);
-
-  const deps: BootstrapStatusDeps = {
-    getStepLabel: (bjid: string) => currentStepByJob.get(bjid),
-    getPodPhase: async (instanceName: string) => {
-      try {
-        const jobName = `kubeclaw-bootstrap-${instanceName}`;
-        const job = await batchV1.readNamespacedJob({
-          name: jobName,
-          namespace: NAMESPACE,
-        });
-        if (job.status?.succeeded) return 'Succeeded';
-        if (job.status?.failed) return 'Failed';
-        return 'Running';
-      } catch {
-        return null;
-      }
-    },
-    getPodLogs: includeLogs
-      ? async (instanceName: string) => {
-          try {
-            const podList = await coreV1.listNamespacedPod({
-              namespace: NAMESPACE,
-              labelSelector: `kubeclaw-channel=${instanceName},kubeclaw.io/role=bootstrap`,
-            });
-            const pod = podList.items[0];
-            if (!pod?.metadata?.name) return null;
-            const logs = await coreV1.readNamespacedPodLog({
-              name: pod.metadata.name,
-              namespace: NAMESPACE,
-              container: 'bootstrap',
-              tailLines: 50,
-            });
-            return typeof logs === 'string' ? logs : null;
-          } catch {
-            return null;
-          }
-        }
-      : undefined,
-    getBootstrapMeta: (instanceName: string) => getBootstrapMeta(instanceName),
-  };
-
-  const result = await bootstrapStatus(activeBootstraps, deps, {
-    limit,
-    channelTypeFilter,
-    includeLogs,
-  });
-
-  return JSON.stringify(result, null, 2);
-}
-
-// ─── Story 184: bootstrap_audit_log handler ───────────────────────────────────
-
-function handleBootstrapAuditLog(input: ToolInput): string {
-  const limit = input.limit as number | undefined;
-  const channelType = input.channel_type as string | undefined;
-  const outcome = input.outcome as BootstrapAuditOutcome | undefined;
-  const since = input.since as string | undefined;
-
-  const rows = queryBootstrapAudit({
-    limit,
-    channelType,
-    outcome,
-    since,
-  });
-  return JSON.stringify(rows, null, 2);
 }
 
 // db may be undefined when this module is imported directly (e.g. via kubectl
@@ -2603,32 +1580,10 @@ export async function executeTool(
       return handleListChannelManifests();
     case 'register_channel_manifest':
       return handleRegisterChannelManifest(input, adminIdentity);
-    case 'list_bootstrap_skills':
-      return handleListBootstrapSkills();
-    case 'register_bootstrap_skill':
-      return handleRegisterBootstrapSkill(input);
-    case 'remove_bootstrap_skill':
-      return handleRemoveBootstrapSkill(input);
     case 'set_group_credential':
       return handleSetGroupCredential(input);
     case 'unset_group_credential':
       return handleUnsetGroupCredential(input);
-    case 'bootstrap_channel_from_skill':
-      return handleBootstrapChannelFromSkill(
-        input,
-        adminIdentity,
-        adminSessionId,
-      );
-    case 'bootstrap_audit_log':
-      return handleBootstrapAuditLog(input);
-    case 'upgrade_channel':
-      return handleUpgradeChannel(input);
-    case 'report_step':
-      return handleReportStep(input);
-    case 'reply_to_bootstrap':
-      return handleReplyToBootstrap(input);
-    case 'bootstrap_status':
-      return handleBootstrapStatus(input);
     default:
       return `Unknown tool: ${name}`;
   }
@@ -2646,40 +1601,11 @@ Key concepts:
 - Main group: the primary control group with elevated privileges. Only one group should have isMain=true.
 
 When setting up a channel:
-Channels are installed via the bootstrap skill path (bootstrap_channel_from_skill) or declarative Helm values — there is no setup_channel tool. Use bootstrap_channel_from_skill to start a new channel install; the bootstrap agent will collect credentials and provision K8s resources. After the channel pod starts, call register_group to register each group with direct=true.
+Channels are installed via install_channel (deploys a registered channel type as a named instance from its image) or declarative Helm values. Use register_channel_manifest first if the channel type is not yet in list_channel_manifests. After the channel pod starts, call register_group to register each group with direct=true.
 
-When registering a group, confirm the details before calling register_group. After registering, inform the user that changes take effect on the next orchestrator poll (~2 seconds).
-
-When a channel bootstrap is in progress (started via bootstrap_channel_from_skill) and the user provides an answer to a question the bootstrap agent asked — such as a TCP port, API token, or other configuration value — call reply_to_bootstrap with the channel instance name and the user's answer as the message. Do not answer such questions yourself; forward them so the bootstrap agent can continue.`;
+When registering a group, confirm the details before calling register_group. After registering, inform the user that changes take effect on the next orchestrator poll (~2 seconds).`;
 
 // ---- Shared agentic loop ----
-
-/**
- * Build a system note listing bootstrap agents currently blocked on an
- * ask_admin question, so the admin LLM knows what is pending and which
- * instance_name to pass to reply_to_bootstrap. Reverse-maps activeBootstraps
- * (instanceName -> bootstrapJobId) against the pending-question map populated by
- * the bootstrap topic subscriber. Returns null when nothing is pending.
- */
-export function buildPendingBootstrapNote(): string | null {
-  const lines: string[] = [];
-  for (const [instanceKey, bjid] of activeBootstraps) {
-    const pending = pendingBootstrapQuestionByJob.get(bjid);
-    if (!pending) continue;
-    // Upgrade bootstraps are keyed "<instance>:upgrade"; reply_to_bootstrap
-    // resolves either form, so report the base instance name.
-    const instanceName = instanceKey.replace(/:upgrade$/, '');
-    lines.push(`- instance "${instanceName}" is waiting for: ${pending.text}`);
-  }
-  if (lines.length === 0) return null;
-  return (
-    "A bootstrap agent is blocked waiting for an admin answer. If the user's " +
-    'message answers one of these questions, call reply_to_bootstrap with the ' +
-    "matching instance_name and the user's answer as the message. Do not answer " +
-    'these questions yourself.\n' +
-    lines.join('\n')
-  );
-}
 
 async function runAgenticTurn(
   client: OpenAI,
@@ -2692,12 +1618,10 @@ async function runAgenticTurn(
   let lastToolResult = '';
 
   while (true) {
-    const pendingNote = buildPendingBootstrapNote();
     const messages: OpenAI.ChatCompletionMessageParam[] = [
       { role: 'system', content: SYSTEM },
       ...history,
     ];
-    if (pendingNote) messages.push({ role: 'system', content: pendingNote });
     const response = await client.chat.completions.create({
       model: MODEL,
       messages,
@@ -2833,45 +1757,9 @@ input.addEventListener('keydown', e => {
 
 interface SseAdminClient {
   username: string;
-  /** UUID generated at SSE registration — used as admin_session_id in bootstrap_audit rows. */
+  /** UUID generated at SSE registration — identifies this admin session. */
   sessionId: string;
   res: http.ServerResponse;
-}
-
-/**
- * Broadcast a bootstrap SSE event to all live connected admin SSE clients.
- * Exported for unit testing; called by the registerBootstrapSsePublisher
- * callback wired inside startHttpAdminServer.
- *
- * Dead clients (writableEnded or write throws) are pruned from the passed
- * array in place — mirrors the pushSse pattern so both stay consistent.
- */
-export function broadcastBootstrapSse(
-  clients: Array<{
-    res: { writableEnded: boolean; write: (data: string) => void };
-  }>,
-  type: string,
-  text: string,
-): void {
-  const payload = JSON.stringify({ type, text });
-  const lines =
-    payload
-      .split('\n')
-      .map((l) => `data: ${l}`)
-      .join('\n') + '\n\n';
-  const dead: typeof clients = [];
-  for (const c of clients) {
-    try {
-      if (c.res.writableEnded) {
-        dead.push(c);
-      } else {
-        c.res.write(lines);
-      }
-    } catch {
-      dead.push(c);
-    }
-  }
-  for (const c of dead) clients.splice(clients.indexOf(c), 1);
 }
 
 /**
@@ -2925,15 +1813,6 @@ export function startHttpAdminServer(client?: OpenAI): void {
   const histories = new Map<string, OpenAI.ChatCompletionMessageParam[]>();
   const inProgress = new Set<string>();
   const sseClients: SseAdminClient[] = [];
-
-  // Wire bootstrap event → admin SSE broadcast (all connected admins).
-  // Bootstrap events carry no per-admin username, and admins are a trusted
-  // single-user control plane, so broadcasting to all connected SSE clients
-  // is correct here.
-  registerBootstrapSsePublisher((type, text) => {
-    broadcastBootstrapSse(sseClients, type, text);
-  });
-
   function checkAuth(req: http.IncomingMessage): string | null {
     if (!password) return username; // no auth configured — accept all
     const header = req.headers.authorization;
@@ -3154,11 +2033,6 @@ async function main() {
   }
 
   await initDatabase();
-
-  // Story 180: prune old bootstrap_history rows
-  startBootstrapHistoryGcInterval();
-  // Story 184: prune old bootstrap_audit rows
-  startBootstrapAuditGcInterval();
 
   const client: OpenAI = createLLMClient();
   const httpPort = parseInt(process.env.ADMIN_HTTP_PORT || '0', 10);
