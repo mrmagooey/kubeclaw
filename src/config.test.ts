@@ -202,6 +202,30 @@ describe('assertGroupMountAllowed', () => {
   });
 });
 
+describe('assertChannelImageAllowed', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  it('permits anything when CHANNEL_IMAGE_ALLOWLIST is empty', async () => {
+    vi.stubEnv('CHANNEL_IMAGE_ALLOWLIST', '');
+    const { assertChannelImageAllowed } = await import('./config.js');
+    expect(() => assertChannelImageAllowed('any/image:1')).not.toThrow();
+  });
+  it('rejects an image outside the allowlist', async () => {
+    vi.stubEnv('CHANNEL_IMAGE_ALLOWLIST', 'ghcr.io/kubeclaw/*');
+    vi.resetModules();
+    const { assertChannelImageAllowed } = await import('./config.js');
+    expect(() => assertChannelImageAllowed('docker.io/evil/x:1')).toThrow(
+      /CHANNEL_IMAGE_ALLOWLIST/,
+    );
+    expect(() =>
+      assertChannelImageAllowed('ghcr.io/kubeclaw/channel-irc:1'),
+    ).not.toThrow();
+  });
+});
+
 describe('sanitizeProvider', () => {
   const originalEnv = { ...process.env };
 

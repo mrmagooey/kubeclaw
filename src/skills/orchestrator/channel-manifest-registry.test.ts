@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   registerChannelManifest,
   listChannelManifestOverrides,
@@ -6,16 +6,7 @@ import {
 import { _initTestDatabase, __resetDbForTest, db } from '../../db.js';
 import * as dbModule from '../../db.js';
 
-const VALID_PKG = JSON.stringify({
-  name: 'runtime',
-  version: '1.0.0',
-  dependencies: { telegraf: '4.16.3' },
-});
-const VALID_LOCK = JSON.stringify({
-  name: 'runtime',
-  lockfileVersion: 3,
-  packages: {},
-});
+const IMAGE = 'ghcr.io/kubeclaw/channel-irc:1';
 
 describe('channel_manifest_overrides table', () => {
   beforeEach(async () => {
@@ -38,17 +29,18 @@ describe('registerChannelManifest', () => {
     __resetDbForTest();
   });
 
-  it('inserts a valid manifest and returns the hash', () => {
+  it('inserts a valid manifest', () => {
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
+      channel_type: 'irc',
+      image: IMAGE,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(r.manifest_hash).toMatch(/^[a-f0-9]{64}$/);
     expect(r.source).toBe('admin-registered');
-    expect(listChannelManifestOverrides()).toHaveLength(1);
+    const list = listChannelManifestOverrides();
+    expect(list).toHaveLength(1);
+    expect(list[0].image).toBe(IMAGE);
   });
 
   it('persists to disk so the write survives a process restart (regression)', () => {
@@ -60,273 +52,90 @@ describe('registerChannelManifest', () => {
     // see e2e/results/sig3-channel-manifest-registry.log (AC2/AC4/AC5).
     const saveSpy = vi.spyOn(dbModule, 'saveDatabase');
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
+      channel_type: 'irc',
+      image: IMAGE,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     expect(saveSpy).toHaveBeenCalled();
     saveSpy.mockRestore();
   });
 
-  it('rejects package_json that is not valid JSON', () => {
+  it('defaults jid_prefix to `${channel_type}:` when omitted', () => {
+    registerChannelManifest({
+      channel_type: 'irc',
+      image: IMAGE,
+      registered_by: 'admin',
+    });
+    const list = listChannelManifestOverrides();
+    expect(list[0].jid_prefix).toBe('irc:');
+  });
+
+  it('honours an explicit jid_prefix', () => {
+    registerChannelManifest({
+      channel_type: 'irc',
+      image: IMAGE,
+      jid_prefix: 'irc-eu:',
+      registered_by: 'admin',
+    });
+    const list = listChannelManifestOverrides();
+    expect(list[0].jid_prefix).toBe('irc-eu:');
+  });
+
+  it('rejects a missing image', () => {
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: 'not-json',
-      package_lock_json: VALID_LOCK,
+      channel_type: 'irc',
+      image: '',
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
-    expect(r.error).toMatch(/invalid JSON/i);
+    expect(r.error).toMatch(/image/i);
   });
 
-  it('rejects package_json missing top-level dependencies', () => {
+  it('rejects a channel_type that does not match /^[a-z][a-z0-9-]*$/', () => {
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: JSON.stringify({ name: 'runtime', version: '1.0.0' }),
-      package_lock_json: VALID_LOCK,
+      channel_type: 'IRC_v2',
+      image: IMAGE,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
-    expect(r.error).toMatch(/dependencies/i);
+    expect(r.error).toMatch(/channel_type/i);
   });
 
-  it('rejects package_json with devDependencies', () => {
-    const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: JSON.stringify({
-        name: 'runtime',
-        dependencies: { telegraf: '4.16.3' },
-        devDependencies: { typescript: '5.0.0' },
-      }),
-      package_lock_json: VALID_LOCK,
+  it('rejects an image outside CHANNEL_IMAGE_ALLOWLIST and writes nothing', async () => {
+    vi.stubEnv('CHANNEL_IMAGE_ALLOWLIST', 'ghcr.io/kubeclaw/*');
+    vi.resetModules();
+    const { registerChannelManifest: register } =
+      await import('./channel-manifest-registry.js');
+    const { listChannelManifestOverrides: list } =
+      await import('./channel-manifest-registry.js');
+    const { _initTestDatabase: init, __resetDbForTest: reset } =
+      await import('../../db.js');
+    await init();
+    reset();
+    const r = register({
+      channel_type: 'irc',
+      image: 'docker.io/evil/irc:1',
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
-    expect(r.error).toMatch(/devDependencies/i);
-  });
-
-  it('rejects non-allowlisted lifecycle script in package.json scripts', () => {
-    const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: JSON.stringify({
-        name: 'runtime',
-        dependencies: { telegraf: '4.16.3' },
-        scripts: { postinstall: 'echo hi' },
-      }),
-      package_lock_json: VALID_LOCK,
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error).toMatch(/postinstall/i);
-  });
-
-  it('accepts lifecycle script when it is in the allowlist', () => {
-    const r = registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: JSON.stringify({
-          name: 'runtime',
-          dependencies: { telegraf: '4.16.3' },
-          scripts: { prepare: 'node setup.js' },
-        }),
-        package_lock_json: VALID_LOCK,
-      },
-      ['prepare'],
-    );
-    expect(r.ok).toBe(true);
-  });
-
-  it('rejects non-allowlisted lifecycle script in lockfile packages', () => {
-    const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: JSON.stringify({
-        name: 'runtime',
-        lockfileVersion: 3,
-        packages: {
-          'node_modules/foo': { scripts: { postinstall: 'echo bad' } },
-        },
-      }),
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error).toMatch(/node_modules\/foo/);
-    expect(r.error).toMatch(/postinstall/);
-  });
-
-  it('rejects lockfile v1/v2 (lockfileVersion !== 3)', () => {
-    const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: JSON.stringify({
-        name: 'runtime',
-        lockfileVersion: 2,
-        packages: {},
-      }),
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error).toMatch(/lockfileVersion/i);
-  });
-
-  it('is idempotent on identical (channel_type, content) — no reconcile on second call', async () => {
-    const reconcile = vi.fn().mockResolvedValue(undefined);
-    const r1 = registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-      },
-      [],
-      reconcile,
-    );
-    expect(r1.ok).toBe(true);
-    // Give the fire-and-forget reconcile a tick to run
-    await Promise.resolve();
-    expect(reconcile).toHaveBeenCalledTimes(1);
-
-    const r2 = registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-      },
-      [],
-      reconcile,
-    );
-    expect(r2.ok).toBe(true);
-    // Same hash — idempotent short-circuit, reconcile NOT called again
-    await Promise.resolve();
-    expect(reconcile).toHaveBeenCalledTimes(1);
-  });
-
-  it('calls reconcile again on same channel_type with different content', async () => {
-    const reconcile = vi.fn().mockResolvedValue(undefined);
-    registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-      },
-      [],
-      reconcile,
-    );
-    await Promise.resolve();
-    expect(reconcile).toHaveBeenCalledTimes(1);
-
-    // Different content for same channel_type → new hash → reconcile
-    const newPkg = JSON.stringify({
-      name: 'runtime',
-      version: '2.0.0',
-      dependencies: { telegraf: '4.16.4' },
-    });
-    registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: newPkg,
-        package_lock_json: VALID_LOCK,
-      },
-      [],
-      reconcile,
-    );
-    await Promise.resolve();
-    expect(reconcile).toHaveBeenCalledTimes(2);
+    expect(r.error).toMatch(/CHANNEL_IMAGE_ALLOWLIST/);
+    expect(list()).toHaveLength(0);
+    vi.unstubAllEnvs();
+    vi.resetModules();
   });
 
   it('triggers reconcile after successful insert', async () => {
     const reconcile = vi.fn().mockResolvedValue(undefined);
     registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-      },
-      [],
+      { channel_type: 'irc', image: IMAGE, registered_by: 'admin' },
       reconcile,
     );
     await Promise.resolve();
     expect(reconcile).toHaveBeenCalledOnce();
-  });
-});
-
-describe('registerChannelManifest host_mode', () => {
-  beforeEach(async () => {
-    await _initTestDatabase();
-    __resetDbForTest();
-  });
-
-  it('persists host_mode channel-runner when provided', () => {
-    const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
-    });
-    expect(r.ok).toBe(true);
-    const list = listChannelManifestOverrides();
-    expect(list).toHaveLength(1);
-    expect(list[0].host_mode).toBe('channel-runner');
-  });
-
-  it('defaults host_mode to standalone when omitted', () => {
-    registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-    });
-    const list = listChannelManifestOverrides();
-    expect(list[0].host_mode).toBe('standalone');
-  });
-
-  it('rejects host_mode bogus with an error', () => {
-    const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'bogus' as 'standalone',
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error).toMatch(/host_mode/i);
-  });
-
-  it('updates host_mode even when manifest hash is unchanged', async () => {
-    const reconcile = vi.fn().mockResolvedValue(undefined);
-    // Register with standalone host_mode
-    registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-        host_mode: 'standalone',
-      },
-      [],
-      reconcile,
-    );
-    await Promise.resolve();
-    expect(reconcile).toHaveBeenCalledTimes(1);
-
-    // Re-register with same package files (same hash) but different host_mode
-    const r2 = registerChannelManifest(
-      {
-        channel_type: 'telegram',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-        host_mode: 'channel-runner',
-      },
-      [],
-      reconcile,
-    );
-    expect(r2.ok).toBe(true);
-    await Promise.resolve();
-    // Should have called reconcile again because host_mode changed
-    expect(reconcile).toHaveBeenCalledTimes(2);
-
-    // Verify the stored host_mode is now 'channel-runner'
-    const list = listChannelManifestOverrides();
-    expect(list).toHaveLength(1);
-    expect(list[0].host_mode).toBe('channel-runner');
   });
 });
 
@@ -336,12 +145,12 @@ describe('registerChannelManifest http_port', () => {
     __resetDbForTest();
   });
 
-  it('persists http_port 4080 when provided and returns entry with httpPort: 4080', () => {
+  it('persists httpPort 4080 when provided', () => {
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      http_port: 4080,
+      channel_type: 'irc',
+      image: IMAGE,
+      httpPort: 4080,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     const list = listChannelManifestOverrides();
@@ -351,37 +160,37 @@ describe('registerChannelManifest http_port', () => {
 
   it('entry has no http_port (undefined) when not provided', () => {
     registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
+      channel_type: 'irc',
+      image: IMAGE,
+      registered_by: 'admin',
     });
     const list = listChannelManifestOverrides();
     expect(list[0].http_port).toBeUndefined();
   });
 
-  it('rejects http_port 80 (below 1024) with descriptive error', () => {
+  it('rejects httpPort 80 (below 1024) with descriptive error', () => {
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      http_port: 80,
+      channel_type: 'irc',
+      image: IMAGE,
+      httpPort: 80,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
-    expect(r.error).toMatch(/http_port/i);
+    expect(r.error).toMatch(/httpPort/i);
     expect(r.error).toMatch(/1024/);
   });
 
-  it('rejects http_port 70000 (above 65535) with descriptive error', () => {
+  it('rejects httpPort 70000 (above 65535) with descriptive error', () => {
     const r = registerChannelManifest({
-      channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      http_port: 70000,
+      channel_type: 'irc',
+      image: IMAGE,
+      httpPort: 70000,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
-    expect(r.error).toMatch(/http_port/i);
+    expect(r.error).toMatch(/httpPort/i);
     expect(r.error).toMatch(/65535/);
   });
 });
@@ -399,13 +208,12 @@ describe('registerChannelManifest sidecar', () => {
     sessionStorageGi: 2,
   };
 
-  it('registers a valid sidecar + host_mode channel-runner and persists it', () => {
+  it('registers a valid sidecar and persists it', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: VALID_SIDECAR,
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     const list = listChannelManifestOverrides();
@@ -416,15 +224,14 @@ describe('registerChannelManifest sidecar', () => {
   it('stores optional sidecar fields when provided', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: {
         ...VALID_SIDECAR,
         env: [{ name: 'MODE', value: 'normal' }],
         healthPath: '/v1/about',
         egressPorts: [443],
       },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     const list = listChannelManifestOverrides();
@@ -433,38 +240,12 @@ describe('registerChannelManifest sidecar', () => {
     expect(list[0].sidecar?.egressPorts).toEqual([443]);
   });
 
-  it('rejects sidecar when host_mode is standalone', () => {
-    const r = registerChannelManifest({
-      channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'standalone',
-      sidecar: VALID_SIDECAR,
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error).toMatch(/channel-runner/i);
-  });
-
-  it('rejects sidecar when host_mode is omitted (defaults to standalone)', () => {
-    const r = registerChannelManifest({
-      channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      sidecar: VALID_SIDECAR,
-    });
-    expect(r.ok).toBe(false);
-    if (r.ok) return;
-    expect(r.error).toMatch(/channel-runner/i);
-  });
-
   it('rejects sidecar with missing image', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, image: '' },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -474,10 +255,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar with missing port (zero)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, port: 0 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -487,10 +267,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar with port above 65535', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, port: 70000 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -500,10 +279,9 @@ describe('registerChannelManifest sidecar', () => {
   it('accepts a valid mid-range port (1234)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, port: 1234 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
   });
@@ -511,10 +289,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar with missing sessionMountPath', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, sessionMountPath: '' },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -524,10 +301,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar with non-absolute sessionMountPath', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, sessionMountPath: 'relative/path' },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -537,10 +313,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar with sessionStorageGi = 0', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, sessionStorageGi: 0 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -550,10 +325,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects egressPorts containing an out-of-range port (70000)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, egressPorts: [443, 70000] },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -563,10 +337,9 @@ describe('registerChannelManifest sidecar', () => {
   it('accepts egressPorts: [443]', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, egressPorts: [443] },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
   });
@@ -574,10 +347,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects env entry with empty name', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, env: [{ name: '', value: 'x' }] },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -587,10 +359,9 @@ describe('registerChannelManifest sidecar', () => {
   it('accepts sidecar with runAsUser=101 (nginx-unprivileged uid)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, runAsUser: 101 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     const list = listChannelManifestOverrides();
@@ -600,10 +371,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar.runAsUser=0 (must be > 0)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, runAsUser: 0 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -613,10 +383,9 @@ describe('registerChannelManifest sidecar', () => {
   it('rejects sidecar.runAsUser=-1 (negative)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: { ...VALID_SIDECAR, runAsUser: -1 },
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(false);
     if (r.ok) return;
@@ -626,10 +395,9 @@ describe('registerChannelManifest sidecar', () => {
   it('accepts sidecar without runAsUser (omitted is valid — lets image USER apply)', () => {
     const r = registerChannelManifest({
       channel_type: 'signal',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
-      host_mode: 'channel-runner',
+      image: 'ghcr.io/kubeclaw/channel-signal:1',
       sidecar: VALID_SIDECAR, // no runAsUser
+      registered_by: 'admin',
     });
     expect(r.ok).toBe(true);
     const list = listChannelManifestOverrides();
@@ -650,16 +418,13 @@ describe('listChannelManifestOverrides', () => {
   it('returns all overrides ordered by channel_type', () => {
     registerChannelManifest({
       channel_type: 'telegram',
-      package_json: VALID_PKG,
-      package_lock_json: VALID_LOCK,
+      image: 'ghcr.io/kubeclaw/channel-telegram:1',
+      registered_by: 'admin',
     });
     registerChannelManifest({
       channel_type: 'slack',
-      package_json: JSON.stringify({
-        name: 'runtime',
-        dependencies: { '@slack/bolt': '3.0.0' },
-      }),
-      package_lock_json: VALID_LOCK,
+      image: 'ghcr.io/kubeclaw/channel-slack:1',
+      registered_by: 'admin',
     });
     const list = listChannelManifestOverrides();
     expect(list).toHaveLength(2);
@@ -686,12 +451,7 @@ describe('registerChannelManifest — reconcile is awaitable', () => {
         ),
     );
     const r = registerChannelManifest(
-      {
-        channel_type: 'slack',
-        package_json: VALID_PKG,
-        package_lock_json: VALID_LOCK,
-      },
-      [],
+      { channel_type: 'slack', image: IMAGE, registered_by: 'admin' },
       reconcile,
     );
     expect(r.ok).toBe(true);

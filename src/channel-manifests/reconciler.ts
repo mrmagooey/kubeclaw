@@ -5,6 +5,10 @@
  * ConfigMap. Merges Helm baseline entries with SQLite admin overrides (admin
  * entry wins on channel_type collision) and applies the result to the live
  * ConfigMap.
+ *
+ * Task 7 (repo-split): entries carry an OCI `image` reference (plus
+ * `jid_prefix`, `httpPort`, `sidecar`) instead of npm package.json/lockfile
+ * content.
  */
 
 import { readFileSync, existsSync, readdirSync } from 'fs';
@@ -18,30 +22,21 @@ import { logger } from '../logger.js';
 
 export interface ChannelManifestEntry {
   channel_type: string;
-  package_name: string;
-  package_version: string;
-  manifest_hash: string;
+  image: string;
+  jid_prefix: string;
   source: 'helm-baseline' | 'admin-registered';
   registered_at: string;
   registered_by: string;
-  /** Raw package.json string — present for baseline and admin entries. */
-  package_json?: string;
-  /** Raw package-lock.json string — present for baseline and admin entries. */
-  package_lock_json?: string;
-  /** Determines the pod command for the resident channel host. Default 'standalone'. */
-  hostMode?: 'standalone' | 'channel-runner';
   /** The channel's HTTP port if it serves HTTP traffic (e.g. 4080). Optional — omitted when not set. */
   httpPort?: number;
-  /** Optional sidecar container spec; only valid when hostMode === 'channel-runner'. */
+  /** Optional sidecar container spec. */
   sidecar?: SidecarSpec;
 }
 
 /** Shape of each per-channel-type JSON file in the baseline ConfigMap mount. */
 interface BaselineFileContent {
-  packageJson: string;
-  packageLockJson: string;
-  manifestHash: string;
-  hostMode?: 'standalone' | 'channel-runner';
+  image: string;
+  jidPrefix?: string;
   httpPort?: number;
   sidecar?: SidecarSpec;
 }
@@ -91,22 +86,16 @@ export function loadBaselineFromDisk(
     try {
       const raw = readFileSync(`${dir}/${file}`, 'utf-8');
       const content = JSON.parse(raw) as BaselineFileContent;
-      const pkg = JSON.parse(content.packageJson) as {
-        name?: string;
-        version?: string;
-      };
       entries.push({
         channel_type,
-        package_name: pkg.name ?? channel_type,
-        package_version: pkg.version ?? '0.0.0',
-        manifest_hash: content.manifestHash,
+        image: content.image,
+        jid_prefix: content.jidPrefix ?? `${channel_type}:`,
         source: 'helm-baseline',
         registered_at: new Date(0).toISOString(),
         registered_by: 'helm',
-        package_json: content.packageJson,
-        package_lock_json: content.packageLockJson,
-        hostMode: content.hostMode,
-        httpPort: content.httpPort,
+        ...(content.httpPort !== undefined
+          ? { httpPort: content.httpPort }
+          : {}),
         ...(content.sidecar !== undefined ? { sidecar: content.sidecar } : {}),
       });
     } catch (err) {
@@ -124,35 +113,24 @@ export function loadBaselineFromDisk(
 /** Minimal shape needed to render a manifest into the per-type ConfigMap value. */
 export type RenderableManifest = Pick<
   ChannelManifestEntry,
-  | 'channel_type'
-  | 'package_json'
-  | 'package_lock_json'
-  | 'manifest_hash'
-  | 'hostMode'
-  | 'httpPort'
-  | 'sidecar'
+  'channel_type' | 'image' | 'jid_prefix' | 'httpPort' | 'sidecar'
 >;
 
 /**
  * Build the live `kubeclaw-channel-manifests` ConfigMap `data` map: one key per
  * channel type (`<channel_type>.json`) whose value is the JSON the orchestrator
- * reads at commit time (packageJson, packageLockJson, manifestHash, hostMode).
- *
- * `hostMode` MUST be included: getChannelHostMode reads it to choose the
- * steady-state pod command (channel-runner vs standalone). Entries missing
- * package files are skipped (nothing to install/deliver).
+ * (and, eventually, the pod-spec builder) reads at deploy time (image, jidPrefix,
+ * httpPort, sidecar). Entries missing an image are skipped (nothing to deploy).
  */
 export function renderChannelManifestConfigMapData(
   manifests: RenderableManifest[],
 ): Record<string, string> {
   const data: Record<string, string> = {};
   for (const m of manifests) {
-    if (m.package_json && m.package_lock_json) {
+    if (m.image) {
       data[`${m.channel_type}.json`] = JSON.stringify({
-        packageJson: m.package_json,
-        packageLockJson: m.package_lock_json,
-        manifestHash: m.manifest_hash,
-        hostMode: m.hostMode ?? 'standalone',
+        image: m.image,
+        jidPrefix: m.jid_prefix,
         ...(m.httpPort !== undefined ? { httpPort: m.httpPort } : {}),
         ...(m.sidecar !== undefined ? { sidecar: m.sidecar } : {}),
       });
@@ -189,35 +167,18 @@ export class ChannelManifestReconciler {
     const rawOverrides = listChannelManifestOverrides();
 
     // Convert SQLite rows to ChannelManifestEntry shape
-    const overrides: ChannelManifestEntry[] = rawOverrides.map((row) => {
-      const pkg = JSON.parse(row.package_json) as {
-        name?: string;
-        version?: string;
-      };
-      return {
-        channel_type: row.channel_type,
-        package_name: pkg.name ?? row.channel_type,
-        package_version: pkg.version ?? '0.0.0',
-        manifest_hash: row.manifest_hash,
-        source: 'admin-registered' as const,
-        registered_at: row.registered_at,
-        registered_by: row.registered_by,
-        package_json: row.package_json,
-        package_lock_json: row.package_lock_json,
-        hostMode:
-          (row.host_mode as 'standalone' | 'channel-runner' | undefined) ??
-          'standalone',
-        ...(row.http_port !== undefined
-          ? { httpPort: row.http_port as number }
-          : {}),
-        ...(row.sidecar !== undefined ? { sidecar: row.sidecar } : {}),
-      };
-    });
-
-    const merged = mergeManifests(baseline, overrides).map((entry) => ({
-      ...entry,
-      hostMode: entry.hostMode ?? 'standalone',
+    const overrides: ChannelManifestEntry[] = rawOverrides.map((row) => ({
+      channel_type: row.channel_type,
+      image: row.image,
+      jid_prefix: row.jid_prefix,
+      source: 'admin-registered' as const,
+      registered_at: row.registered_at,
+      registered_by: row.registered_by,
+      ...(row.http_port !== undefined ? { httpPort: row.http_port } : {}),
+      ...(row.sidecar !== undefined ? { sidecar: row.sidecar } : {}),
     }));
+
+    const merged = mergeManifests(baseline, overrides);
     this.generation += 1;
     const rendered = JSON.stringify(
       { version: 1, generation: this.generation, manifests: merged },

@@ -216,6 +216,10 @@ spec:
             - name: TOOL_IMAGE_ALLOWLIST
               value: {{ .Values.orchestrator.toolImageAllowlist | quote }}
             {{- end }}
+            {{- if .Values.orchestrator.channelImageAllowlist }}
+            - name: CHANNEL_IMAGE_ALLOWLIST
+              value: {{ .Values.orchestrator.channelImageAllowlist | quote }}
+            {{- end }}
             {{- if .Values.orchestrator.toolGroupMountAllowlist }}
             - name: TOOL_GROUP_MOUNT_ALLOWLIST
               value: {{ .Values.orchestrator.toolGroupMountAllowlist | quote }}

@@ -59,6 +59,7 @@ import {
 import {
   registerChannelManifest,
   listChannelManifestOverrides,
+  type SidecarSpec,
 } from './skills/orchestrator/channel-manifest-registry.js';
 import {
   ChannelManifestReconciler,
@@ -207,13 +208,10 @@ const channelManifestReconciler = new ChannelManifestReconciler({
   configMapApply: async (rendered: string) => {
     // Parse the rendered JSON to extract per-channel-type ConfigMap keys.
     // Build ConfigMap data: one key per channel_type, value is JSON with
-    // packageJson, packageLockJson, manifestHash (same shape Helm baseline uses).
+    // image, jidPrefix, httpPort?, sidecar? (same shape Helm baseline uses).
     const parsed = JSON.parse(rendered) as {
       manifests: RenderableManifest[];
     };
-    // Build one ConfigMap key per channel type. hostMode is propagated here so
-    // the orchestrator's getChannelHostMode (which reads data[`${type}.json`])
-    // can pick the steady-state pod command (channel-runner vs standalone).
     const data = renderChannelManifestConfigMapData(parsed.manifests);
 
     let resourceVersion: string | undefined;
@@ -254,13 +252,11 @@ const channelManifestReconciler = new ChannelManifestReconciler({
 /**
  * Startup reconcile for the live `kubeclaw-channel-manifests` ConfigMap.
  *
- * Helm renders that ConfigMap empty (`data: {}`) and the bootstrap Job mounts it
- * to read each channel type's package.json / package-lock.json. Without a startup
- * reconcile the ConfigMap stays empty until an admin registers a manifest, so
- * bootstrap Jobs cannot find their package manifest and stall asking the admin.
- * This merges the Helm baseline (mounted from the `-baseline` ConfigMap) with any
- * SQLite admin overrides and writes the result, honouring the "on startup and on
- * every mutation" contract documented in the ConfigMap template.
+ * Helm renders that ConfigMap empty (`data: {}`). Without a startup reconcile
+ * it stays empty until an admin registers a manifest. This merges the Helm
+ * baseline (mounted from the `-baseline` ConfigMap) with any SQLite admin
+ * overrides and writes the result, honouring the "on startup and on every
+ * mutation" contract documented in the ConfigMap template.
  */
 export async function reconcileChannelManifestsOnStartup(): Promise<void> {
   await channelManifestReconciler.apply();
@@ -502,7 +498,7 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
     function: {
       name: 'list_channel_manifests',
       description:
-        'List all channel manifests — both Helm-baseline entries and admin-registered overrides. Returns an array of objects with {channel_type, package_name, package_version, manifest_hash, source, registered_at, registered_by}. Admin-registered entries win on channel_type collision (source: "admin-registered").',
+        'List all channel manifests — both Helm-baseline entries and admin-registered overrides. Returns an array of objects with {channel_type, image, jid_prefix, source, registered_at, registered_by}. Admin-registered entries win on channel_type collision (source: "admin-registered").',
       parameters: { type: 'object', properties: {}, required: [] },
     },
   },
@@ -511,36 +507,35 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
     function: {
       name: 'register_channel_manifest',
       description:
-        'Register a new per-channel-type npm manifest at runtime. Validates JSON structure (top-level dependencies required, no devDependencies, lifecycle-script allowlist enforced), computes sha256 integrity hash, persists to SQLite, and triggers a ConfigMap reconcile. Idempotent on identical (channel_type, content).',
+        'Register a channel type at runtime by pointing it at an OCI image. Validates the image against CHANNEL_IMAGE_ALLOWLIST, persists to SQLite, and triggers a ConfigMap reconcile.',
       parameters: {
         type: 'object',
-        required: ['channel_type', 'package_json', 'package_lock_json'],
+        required: ['channel_type', 'image'],
         properties: {
           channel_type: {
             type: 'string',
             description:
-              'Channel type name (e.g. "telegram", "slack"). Used as the ConfigMap key.',
+              'Channel type name (e.g. "telegram", "slack"). Lowercase letters, digits, and hyphens only. Used as the ConfigMap key.',
           },
-          package_json: {
+          image: {
             type: 'string',
             description:
-              'Full content of package.json as a JSON string. Must have top-level "dependencies", no "devDependencies", no non-allowlisted lifecycle scripts.',
+              'OCI image reference for the channel pod, e.g. "ghcr.io/kubeclaw/channel-irc:1.0.0". Must be permitted by CHANNEL_IMAGE_ALLOWLIST.',
           },
-          package_lock_json: {
+          jid_prefix: {
             type: 'string',
             description:
-              'Full content of package-lock.json as a JSON string. Must be npm lockfile v3 (lockfileVersion: 3). Per-package lifecycle scripts checked against the same allowlist.',
-          },
-          host_mode: {
-            type: 'string',
-            enum: ['standalone', 'channel-runner'],
-            description:
-              "Steady-state pod host for this channel type. 'channel-runner' (full resident host: agent loop, slash commands, IPC — for first-party channels like irc/http/oauth) or 'standalone' (thin self-contained server — for simple channels). Defaults to 'standalone' if omitted.",
+              'JID prefix this channel type owns (e.g. "irc:"). Defaults to "${channel_type}:" if omitted.',
           },
           http_port: {
             type: 'integer',
             description:
               "The channel's HTTP port if it serves HTTP, e.g. 4080. Must be in range 1024..65535. Omit if the channel does not expose HTTP.",
+          },
+          sidecar: {
+            type: 'object',
+            description:
+              'SidecarSpec: image, port, sessionMountPath, sessionStorageGi, env?, healthPath?, egressPorts?, apiUrlEnv?, runAsUser?',
           },
         },
       },
@@ -1294,16 +1289,19 @@ async function handleRemoveChannel(input: ToolInput): Promise<string> {
 }
 
 /**
- * Resolve the skill's content hash and the channel type's manifest hash from
- * the registries (admin override wins, then Helm baseline) for the
- * bootstrap_audit start row. Never throws.
+ * Resolve the skill's content hash for the bootstrap_audit start row. Never throws.
+ *
+ * `manifestHashRequested` is always '' — Task 7 (repo-split) moved channel
+ * manifests from npm package.json/lockfile content (which had a sha256
+ * integrity hash) to OCI image references (which don't). This function, and
+ * the bootstrap_audit hash-verification path it feeds, are npm-bootstrap-era
+ * survivors removed wholesale in Task 9.
  */
 export function lookupBootstrapAuditHashes(
   skillName: string,
-  channelType: string,
+  _channelType: string,
 ): { skillContentHash: string; manifestHashRequested: string } {
   let skillContentHash = '';
-  let manifestHashRequested = '';
   try {
     skillContentHash =
       listBootstrapSkillOverrides().find((r) => r.name === skillName)
@@ -1317,21 +1315,7 @@ export function lookupBootstrapAuditHashes(
       'bootstrap audit: skill hash lookup failed',
     );
   }
-  try {
-    manifestHashRequested =
-      listChannelManifestOverrides().find((r) => r.channel_type === channelType)
-        ?.manifest_hash ??
-      loadChannelManifestBaselineFromDisk().find(
-        (e) => e.channel_type === channelType,
-      )?.manifest_hash ??
-      '';
-  } catch (err) {
-    logger.warn(
-      { err, channelType },
-      'bootstrap audit: manifest hash lookup failed',
-    );
-  }
-  return { skillContentHash, manifestHashRequested };
+  return { skillContentHash, manifestHashRequested: '' };
 }
 
 async function handleBootstrapChannelFromSkill(
@@ -2009,56 +1993,42 @@ function handleListTools(): string {
 function handleListChannelManifests(): string {
   const baselineEntries = loadChannelManifestBaselineFromDisk();
   const overrideRows = listChannelManifestOverrides();
-  const overrides = overrideRows.map((row) => {
-    const p = JSON.parse(row.package_json) as {
-      name?: string;
-      version?: string;
-    };
-    return {
-      channel_type: row.channel_type,
-      package_name: p.name ?? row.channel_type,
-      package_version: p.version ?? '0.0.0',
-      manifest_hash: row.manifest_hash,
-      source: 'admin-registered' as const,
-      registered_at: row.registered_at,
-      registered_by: row.registered_by,
-    };
-  });
+  const overrides = overrideRows.map((row) => ({
+    channel_type: row.channel_type,
+    image: row.image,
+    jid_prefix: row.jid_prefix,
+    source: 'admin-registered' as const,
+    registered_at: row.registered_at,
+    registered_by: row.registered_by,
+    ...(row.http_port !== undefined ? { httpPort: row.http_port } : {}),
+    ...(row.sidecar !== undefined ? { sidecar: row.sidecar } : {}),
+  }));
   const merged = mergeManifests(baselineEntries, overrides);
   if (merged.length === 0) return 'No channel manifests registered.';
-  // Strip raw package content from list output for readability
-  const listView = merged.map(
-    ({ package_json: _pj, package_lock_json: _pl, ...rest }) => rest,
-  );
-  return JSON.stringify(listView, null, 2);
+  return JSON.stringify(merged, null, 2);
 }
 
 async function handleRegisterChannelManifest(
   input: ToolInput,
+  adminIdentity: string = 'anonymous',
 ): Promise<string> {
   const channel_type = input.channel_type as string;
-  const package_json = input.package_json as string;
-  const package_lock_json = input.package_lock_json as string;
-  const host_mode = input.host_mode as
-    | 'standalone'
-    | 'channel-runner'
-    | undefined;
-  const http_port = input.http_port as number | undefined;
-  if (!channel_type || !package_json || !package_lock_json) {
-    return 'Error: channel_type, package_json, and package_lock_json are all required.';
+  const image = input.image as string;
+  const jid_prefix = input.jid_prefix as string | undefined;
+  const httpPort = input.http_port as number | undefined;
+  const sidecar = input.sidecar as SidecarSpec | undefined;
+  if (!channel_type || !image) {
+    return 'Error: channel_type and image are both required.';
   }
-  // Read allowedLifecycleScripts from env (set by Helm values via env injection).
-  // Default: empty (no lifecycle scripts allowed).
-  const allowedRaw = process.env.BOOTSTRAP_ALLOWED_LIFECYCLE_SCRIPTS ?? '';
-  const allowedLifecycleScripts = allowedRaw
-    ? allowedRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [];
   const result = registerChannelManifest(
-    { channel_type, package_json, package_lock_json, host_mode, http_port },
-    allowedLifecycleScripts,
+    {
+      channel_type,
+      image,
+      jid_prefix,
+      httpPort,
+      sidecar,
+      registered_by: adminIdentity,
+    },
     channelManifestReconciler.apply.bind(channelManifestReconciler),
   );
   if (!result.ok) return `Error: ${result.error}`;
@@ -2066,7 +2036,7 @@ async function handleRegisterChannelManifest(
   await result.reconciled;
   return JSON.stringify({
     channel_type,
-    manifest_hash: result.manifest_hash,
+    image,
     source: result.source,
   });
 }
@@ -2107,31 +2077,19 @@ async function handleRegisterBootstrapSkill(input: ToolInput): Promise<string> {
   // This is the cross-validation source for bootstrap.channelType/manifestVersion.
   const manifestBaselineEntries = loadChannelManifestBaselineFromDisk();
   const manifestOverrideRows = listChannelManifestOverrides();
+  // Task 7 (repo-split): channel manifests carry an OCI image reference, not
+  // an npm package.json with a "version" field, so there is no manifestVersion
+  // to extract any more. Every known channel type reports '0.0.0' — a
+  // npm-bootstrap-era survivor; the whole cross-check is removed in Task 9.
   const knownManifests = [
     ...manifestBaselineEntries.map((e) => ({
       channelType: e.channel_type,
-      manifestVersion: (() => {
-        try {
-          const pkg = JSON.parse(e.package_json ?? '{}') as {
-            version?: string;
-          };
-          return pkg.version ?? '0.0.0';
-        } catch {
-          return '0.0.0';
-        }
-      })(),
+      manifestVersion: '0.0.0',
     })),
-    ...manifestOverrideRows.map((row) => {
-      try {
-        const pkg = JSON.parse(row.package_json) as { version?: string };
-        return {
-          channelType: row.channel_type,
-          manifestVersion: pkg.version ?? '0.0.0',
-        };
-      } catch {
-        return { channelType: row.channel_type, manifestVersion: '0.0.0' };
-      }
-    }),
+    ...manifestOverrideRows.map((row) => ({
+      channelType: row.channel_type,
+      manifestVersion: '0.0.0',
+    })),
   ];
 
   const result = registerBootstrapSkill(
@@ -2422,7 +2380,7 @@ export async function executeTool(
     case 'list_channel_manifests':
       return handleListChannelManifests();
     case 'register_channel_manifest':
-      return handleRegisterChannelManifest(input);
+      return handleRegisterChannelManifest(input, adminIdentity);
     case 'list_bootstrap_skills':
       return handleListBootstrapSkills();
     case 'register_bootstrap_skill':

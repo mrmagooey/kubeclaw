@@ -274,6 +274,37 @@ export function assertToolImageAllowed(image: string): void {
   }
 }
 
+// --- Channel Image Allowlist ---
+// Comma-separated glob patterns for permitted channel pod images.
+// Supports '*' wildcards (e.g. "ghcr.io/kubeclaw/*").
+// If empty, any image is permitted.
+export const CHANNEL_IMAGE_ALLOWLIST: string[] = (
+  process.env.CHANNEL_IMAGE_ALLOWLIST || ''
+)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+/**
+ * Throws if `image` is not permitted by CHANNEL_IMAGE_ALLOWLIST.
+ * A no-op when the allowlist is empty.
+ */
+export function assertChannelImageAllowed(image: string): void {
+  if (CHANNEL_IMAGE_ALLOWLIST.length === 0) {
+    // No restriction configured — all images permitted.
+    return;
+  }
+  const allowed = CHANNEL_IMAGE_ALLOWLIST.some((pattern) =>
+    imageMatchesPattern(image, pattern),
+  );
+  if (!allowed) {
+    throw new Error(
+      `Channel image '${image}' is not in CHANNEL_IMAGE_ALLOWLIST. ` +
+        `Permitted patterns: ${CHANNEL_IMAGE_ALLOWLIST.join(', ')}`,
+    );
+  }
+}
+
 // --- Group-mount Image Allowlist (default-DENY) ---
 // Images permitted to mount the group PVC into their tool container.
 // Unlike TOOL_IMAGE_ALLOWLIST (permits all when empty), this permits NOTHING

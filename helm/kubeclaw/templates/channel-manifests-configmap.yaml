@@ -12,20 +12,18 @@ metadata:
     app: kubeclaw
     component: channel-manifests-baseline
 data:
-  {{- range $channelType, $manifest := .Values.bootstrap.channelManifests }}
+  {{- range $channelType, $manifest := .Values.channelManifests }}
   {{ $channelType }}.json: |
-    {{- $entry := dict "packageJson" $manifest.packageJson "packageLockJson" $manifest.packageLockJson "manifestHash" $manifest.manifestHash "hostMode" ($manifest.hostMode | default "standalone") }}
-    {{- if $manifest.httpPort }}
-    {{- $_ := set $entry "httpPort" $manifest.httpPort }}
-    {{- end }}
+    {{- $entry := dict "image" (required (printf "channelManifests.%s.image is required" $channelType) $manifest.image) "jidPrefix" ($manifest.jidPrefix | default (printf "%s:" $channelType)) }}
+    {{- if $manifest.httpPort }}{{ $_ := set $entry "httpPort" $manifest.httpPort }}{{ end }}
+    {{- if $manifest.sidecar }}{{ $_ := set $entry "sidecar" $manifest.sidecar }}{{ end }}
     {{ toJson $entry }}
   {{- end }}
 ---
 # kubeclaw-channel-manifests: the live merged catalog written by the orchestrator
 # reconciler. Starts empty from Helm; the reconciler writes the merged content
 # (Helm baseline + admin SQLite overrides) on startup and on every mutation.
-# Bootstrap Jobs mount this ConfigMap to obtain the packageJson and packageLockJson
-# for npm ci. The orchestrator uses the same GET+replace (PUT) pattern as the
+# The orchestrator uses the same GET+replace (PUT) pattern as the
 # kubeclaw-specialists ConfigMap.
 apiVersion: v1
 kind: ConfigMap

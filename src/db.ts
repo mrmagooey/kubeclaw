@@ -239,14 +239,26 @@ function createSchema(database: SqlJsDatabase): void {
   `);
 
   // Story 178: admin-registered channel manifests (runtime write path).
+  // Task 7 (repo-split): moved from npm package manifests to OCI image
+  // references. Rows from the npm era cannot be converted (no image to
+  // carry forward) — drop and recreate rather than migrate in place.
+  try {
+    const info = database.exec(`PRAGMA table_info(channel_manifest_overrides)`);
+    const hasImageColumn =
+      info.length > 0 && info[0].values.some((row) => row[1] === 'image');
+    if (!hasImageColumn) {
+      database.run(`DROP TABLE IF EXISTS channel_manifest_overrides`);
+    }
+  } catch {
+    /* best effort; CREATE TABLE below still runs */
+  }
   database.run(`
     CREATE TABLE IF NOT EXISTS channel_manifest_overrides (
-      channel_type      TEXT PRIMARY KEY,
-      package_json      TEXT NOT NULL,
-      package_lock_json TEXT NOT NULL,
-      manifest_hash     TEXT NOT NULL,
-      registered_at     TEXT NOT NULL,
-      registered_by     TEXT NOT NULL
+      channel_type  TEXT PRIMARY KEY,
+      image         TEXT NOT NULL,
+      jid_prefix    TEXT NOT NULL DEFAULT '',
+      registered_at TEXT NOT NULL,
+      registered_by TEXT NOT NULL
     )
   `);
 

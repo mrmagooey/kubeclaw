@@ -4,11 +4,10 @@
  * Stores admin-registered channel manifests in the `channel_manifest_overrides`
  * SQLite table. Mirrors the structure of `specialist-registry.ts` exactly.
  *
- * Hash algorithm:
- *   sha256(canonicalJson(packageJson) + '\n' + canonicalJson(packageLockJson))
- * where canonicalJson sorts all object keys recursively (no third-party lib).
- * This matches `computeManifestHash` in `src/k8s/bootstrap-runner.ts` and the
- * algorithm the bootstrap pod uses for post-install hash verification.
+ * Task 7 (repo-split): manifests carry an OCI `image` reference (plus
+ * `jid_prefix`, `httpPort`, `sidecar`) instead of npm package.json/lockfile
+ * content. `assertChannelImageAllowed` gates the image against
+ * CHANNEL_IMAGE_ALLOWLIST before it is persisted.
  *
  * TODO (Story 184): unregister_channel_manifest — remove the admin override
  * from SQLite and trigger reconcile, reverting list_channel_manifests to the
@@ -18,10 +17,7 @@
 
 import { db, saveDatabase } from '../../db.js';
 import { logger } from '../../logger.js';
-import {
-  computeManifestHash,
-  validateChannelManifest,
-} from '../../k8s/bootstrap-runner.js';
+import { assertChannelImageAllowed } from '../../config.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -55,21 +51,19 @@ export interface SidecarSpec {
 
 export interface RegisterArgs {
   channel_type: string;
-  package_json: string;
-  package_lock_json: string;
-  host_mode?: 'standalone' | 'channel-runner';
-  http_port?: number;
+  image: string;
+  jid_prefix?: string;
+  httpPort?: number;
   sidecar?: SidecarSpec;
+  registered_by: string;
 }
 
 export interface OverrideRow {
   channel_type: string;
-  package_json: string;
-  package_lock_json: string;
-  manifest_hash: string;
+  image: string;
+  jid_prefix: string;
   registered_at: string;
   registered_by: string;
-  host_mode: 'standalone' | 'channel-runner';
   http_port?: number;
   sidecar?: SidecarSpec;
 }
@@ -77,106 +71,60 @@ export interface OverrideRow {
 // ─── Register ─────────────────────────────────────────────────────────────────
 
 /**
- * Register (or upsert if different content) a channel manifest override.
+ * Register (or upsert) a channel manifest override.
  *
- * Validation order:
- *  1. JSON parsability of both strings
- *  2. lockfileVersion === 3 (we only support npm lockfile v3)
- *  3. top-level `dependencies` key present in package.json
- *  4. no `devDependencies` in package.json
- *  5. lifecycle-script allowlist (package.json scripts + lockfile per-package scripts)
+ * Validation:
+ *  1. channel_type must match /^[a-z][a-z0-9-]*$/
+ *  2. image non-empty and permitted by CHANNEL_IMAGE_ALLOWLIST
+ *  3. httpPort (if provided) in range 1024..65535
+ *  4. sidecar (if provided) has a well-formed shape
  *
- * On identical (channel_type, manifest_hash) → short-circuit, no reconcile.
- * On new channel_type or different hash → INSERT OR REPLACE, then reconcile.
+ * jid_prefix defaults to `${channel_type}:` when omitted.
  */
 export function registerChannelManifest(
   args: RegisterArgs,
-  allowedLifecycleScripts: string[] = [],
   reconcile?: ReconcileFn,
 ): Result<{
-  manifest_hash: string;
   source: 'admin-registered';
   /** Resolves once the ConfigMap reconcile triggered by this write has finished (or failed, logged). */
   reconciled?: Promise<void>;
 }> {
-  // 1. JSON parsability
-  let pkg: Record<string, unknown>;
-  let lock: Record<string, unknown>;
-  try {
-    pkg = JSON.parse(args.package_json) as Record<string, unknown>;
-  } catch {
-    return { ok: false, error: 'invalid JSON in package_json' };
-  }
-  try {
-    lock = JSON.parse(args.package_lock_json) as Record<string, unknown>;
-  } catch {
-    return { ok: false, error: 'invalid JSON in package_lock_json' };
-  }
-
-  // 2. lockfileVersion must be 3
-  if (lock.lockfileVersion !== 3) {
+  // 1. channel_type shape
+  if (!args.channel_type || !/^[a-z][a-z0-9-]*$/.test(args.channel_type)) {
     return {
       ok: false,
-      error: `package_lock_json must have lockfileVersion: 3 (got ${String(lock.lockfileVersion)})`,
+      error: `channel_type must match /^[a-z][a-z0-9-]*$/ (got '${args.channel_type}')`,
     };
   }
 
-  // 3. top-level dependencies required
-  if (!pkg.dependencies) {
-    return {
-      ok: false,
-      error: 'package_json must contain a top-level "dependencies" key',
-    };
+  // 2. image required + allowlisted
+  if (!args.image) {
+    return { ok: false, error: 'image is required' };
   }
-
-  // 4–5. Delegate to the shared validateChannelManifest (devDependencies + lifecycle scripts)
   try {
-    validateChannelManifest(
-      {
-        packageJson: args.package_json,
-        packageLockJson: args.package_lock_json,
-      },
-      allowedLifecycleScripts,
-    );
+    assertChannelImageAllowed(args.image);
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
 
-  // 6. Validate host_mode (if provided)
-  const validHostModes = ['standalone', 'channel-runner'];
-  if (
-    args.host_mode !== undefined &&
-    !validHostModes.includes(args.host_mode)
-  ) {
-    return {
-      ok: false,
-      error: `host_mode must be one of ${validHostModes.map((m) => `'${m}'`).join(', ')} (got '${args.host_mode}')`,
-    };
-  }
-  const host_mode = args.host_mode ?? 'standalone';
+  const jid_prefix = args.jid_prefix ?? `${args.channel_type}:`;
 
-  // 7. Validate http_port (if provided)
-  if (args.http_port !== undefined) {
+  // 3. Validate httpPort (if provided)
+  if (args.httpPort !== undefined) {
     if (
-      !Number.isInteger(args.http_port) ||
-      args.http_port < 1024 ||
-      args.http_port > 65535
+      !Number.isInteger(args.httpPort) ||
+      args.httpPort < 1024 ||
+      args.httpPort > 65535
     ) {
       return {
         ok: false,
-        error: `http_port must be an integer in range 1024..65535 (got ${String(args.http_port)})`,
+        error: `httpPort must be an integer in range 1024..65535 (got ${String(args.httpPort)})`,
       };
     }
   }
 
-  // 8. Validate sidecar (if provided)
+  // 4. Validate sidecar (if provided)
   if (args.sidecar !== undefined) {
-    if (host_mode !== 'channel-runner') {
-      return {
-        ok: false,
-        error: `sidecar requires host_mode 'channel-runner' (got '${host_mode}')`,
-      };
-    }
     const s = args.sidecar;
     if (!s.image || typeof s.image !== 'string') {
       return { ok: false, error: 'sidecar.image must be a non-empty string' };
@@ -242,53 +190,19 @@ export function registerChannelManifest(
     }
   }
 
-  // Compute hash
-  const manifest_hash = computeManifestHash(
-    args.package_json,
-    args.package_lock_json,
-  );
-
-  // Idempotency check — same channel_type AND same hash AND same host_mode AND same http_port AND same sidecar → short-circuit
-  const existing = db.exec(
-    `SELECT manifest_hash, host_mode, http_port, sidecar FROM channel_manifest_overrides WHERE channel_type = ?`,
-    [args.channel_type],
-  );
-  if (existing.length > 0 && existing[0].values.length > 0) {
-    const storedHash = existing[0].values[0][0] as string;
-    const storedHostMode = ((existing[0].values[0][1] as string | null) ??
-      'standalone') as 'standalone' | 'channel-runner';
-    const storedHttpPort =
-      (existing[0].values[0][2] as number | null) ?? undefined;
-    const storedSidecarJson =
-      (existing[0].values[0][3] as string | null) ?? undefined;
-    const newSidecarJson =
-      args.sidecar !== undefined ? JSON.stringify(args.sidecar) : undefined;
-    if (
-      storedHash === manifest_hash &&
-      storedHostMode === host_mode &&
-      storedHttpPort === args.http_port &&
-      storedSidecarJson === newSidecarJson
-    ) {
-      // Identical content, host_mode, http_port, and sidecar — no-op, no reconcile
-      return { ok: true, manifest_hash, source: 'admin-registered' };
-    }
-  }
-
   // Upsert
   const now = new Date().toISOString();
   db.run(
     `INSERT OR REPLACE INTO channel_manifest_overrides
-      (channel_type, package_json, package_lock_json, manifest_hash, registered_at, registered_by, host_mode, http_port, sidecar)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (channel_type, image, jid_prefix, registered_at, registered_by, http_port, sidecar)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [
       args.channel_type,
-      args.package_json,
-      args.package_lock_json,
-      manifest_hash,
+      args.image,
+      jid_prefix,
       now,
-      'admin',
-      host_mode,
-      args.http_port ?? null,
+      args.registered_by,
+      args.httpPort ?? null,
       args.sidecar !== undefined ? JSON.stringify(args.sidecar) : null,
     ],
   );
@@ -301,7 +215,7 @@ export function registerChannelManifest(
     logger.warn({ err }, 'reconcile after channel manifest mutation failed');
   });
 
-  return { ok: true, manifest_hash, source: 'admin-registered', reconciled };
+  return { ok: true, source: 'admin-registered', reconciled };
 }
 
 // ─── List ─────────────────────────────────────────────────────────────────────
@@ -311,24 +225,20 @@ export function registerChannelManifest(
  */
 export function listChannelManifestOverrides(): OverrideRow[] {
   const rows = db.exec(
-    `SELECT channel_type, package_json, package_lock_json, manifest_hash, registered_at, registered_by, host_mode, http_port, sidecar
+    `SELECT channel_type, image, jid_prefix, registered_at, registered_by, http_port, sidecar
      FROM channel_manifest_overrides
      ORDER BY channel_type`,
   );
   if (rows.length === 0) return [];
   return rows[0].values.map((row) => {
-    const sidecarJson = row[8] as string | null;
+    const sidecarJson = row[6] as string | null;
     return {
       channel_type: row[0] as string,
-      package_json: row[1] as string,
-      package_lock_json: row[2] as string,
-      manifest_hash: row[3] as string,
-      registered_at: row[4] as string,
-      registered_by: row[5] as string,
-      host_mode: ((row[6] as string | null) ?? 'standalone') as
-        | 'standalone'
-        | 'channel-runner',
-      http_port: (row[7] as number | null) ?? undefined,
+      image: row[1] as string,
+      jid_prefix: row[2] as string,
+      registered_at: row[3] as string,
+      registered_by: row[4] as string,
+      http_port: (row[5] as number | null) ?? undefined,
       ...(sidecarJson !== null
         ? { sidecar: JSON.parse(sidecarJson) as SidecarSpec }
         : {}),

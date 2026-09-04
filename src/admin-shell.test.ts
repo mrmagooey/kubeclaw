@@ -31,6 +31,8 @@ const {
   mockEditTool,
   mockRemoveTool,
   mockListToolOverrides,
+  mockRegisterChannelManifest,
+  mockListChannelManifestOverrides,
 } = vi.hoisted(() => ({
   mockGetAllRegisteredGroups: vi.fn().mockReturnValue({}),
   mockSetRegisteredGroup: vi.fn(),
@@ -57,6 +59,11 @@ const {
   mockEditTool: vi.fn().mockReturnValue({ ok: true }),
   mockRemoveTool: vi.fn().mockReturnValue({ ok: true }),
   mockListToolOverrides: vi.fn().mockReturnValue([]),
+  mockRegisterChannelManifest: vi.fn().mockReturnValue({
+    ok: true,
+    source: 'admin-registered',
+  }),
+  mockListChannelManifestOverrides: vi.fn().mockReturnValue([]),
   mockReadNamespacedConfigMap: vi
     .fn()
     .mockResolvedValue({ metadata: { resourceVersion: '1' } }),
@@ -107,12 +114,8 @@ vi.mock('./tools/reconciler.js', () => ({
 }));
 
 vi.mock('./skills/orchestrator/channel-manifest-registry.js', () => ({
-  registerChannelManifest: vi.fn().mockReturnValue({
-    ok: true,
-    manifest_hash: 'abc',
-    source: 'admin-registered',
-  }),
-  listChannelManifestOverrides: vi.fn().mockReturnValue([]),
+  registerChannelManifest: mockRegisterChannelManifest,
+  listChannelManifestOverrides: mockListChannelManifestOverrides,
 }));
 
 vi.mock('./channel-manifests/reconciler.js', () => ({
@@ -1039,6 +1042,50 @@ describe('executeTool', () => {
       const result = await executeTool('list_tools', {});
       expect(result).toContain('Name: calc');
       expect(result).toContain('all');
+    });
+  });
+
+  // ── register_channel_manifest (Task 7: image-based channel manifests) ───────
+
+  describe('register_channel_manifest', () => {
+    it('registers a channel manifest with an image and passes it through', async () => {
+      mockRegisterChannelManifest.mockReturnValue({
+        ok: true,
+        source: 'admin-registered',
+      });
+      const result = await executeTool('register_channel_manifest', {
+        channel_type: 'irc',
+        image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+      });
+      expect(mockRegisterChannelManifest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          channel_type: 'irc',
+          image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+        }),
+        expect.any(Function),
+      );
+      expect(result).toContain('irc');
+      expect(result).toContain('ghcr.io/kubeclaw/channel-irc:1.0.0');
+    });
+
+    it('returns error when registerChannelManifest fails validation', async () => {
+      mockRegisterChannelManifest.mockReturnValue({
+        ok: false,
+        error: "Channel image 'evil:1' is not in CHANNEL_IMAGE_ALLOWLIST.",
+      });
+      const result = await executeTool('register_channel_manifest', {
+        channel_type: 'irc',
+        image: 'evil:1',
+      });
+      expect(result).toContain('Error');
+      expect(result).toContain('CHANNEL_IMAGE_ALLOWLIST');
+    });
+
+    it('returns error when channel_type or image is missing', async () => {
+      const result = await executeTool('register_channel_manifest', {
+        channel_type: 'irc',
+      });
+      expect(result).toContain('Error');
     });
   });
 

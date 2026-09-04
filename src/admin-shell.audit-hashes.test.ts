@@ -34,7 +34,7 @@ vi.mock('./channel-manifests/reconciler.js', () => ({
   loadBaselineFromDisk: vi
     .fn()
     .mockReturnValue([
-      { channel_type: 'x', manifest_hash: 'baseline-manifest-hash' },
+      { channel_type: 'x', image: 'ghcr.io/kubeclaw/channel-x:1' },
     ]),
   ChannelManifestReconciler: class {
     apply() {
@@ -47,10 +47,12 @@ vi.mock('./db.js', () => ({ db: {}, initDatabase: vi.fn() }));
 const { lookupBootstrapAuditHashes } = await import('./admin-shell.js');
 
 describe('lookupBootstrapAuditHashes', () => {
-  it('prefers the admin override skill hash and falls back to the baseline manifest hash', () => {
+  // Task 7 (repo-split): channel manifests moved from npm content (sha256
+  // hash) to OCI image references, so manifestHashRequested is always ''.
+  it('prefers the admin override skill hash; manifestHashRequested is always empty', () => {
     expect(lookupBootstrapAuditHashes('bootstrap-x', 'x')).toEqual({
       skillContentHash: 'override-skill-hash',
-      manifestHashRequested: 'baseline-manifest-hash',
+      manifestHashRequested: '',
     });
   });
 

@@ -16,6 +16,19 @@ image:
   # empty, and Always when a registry is set.
   pullPolicy: ""
 
+# channelManifests: image-based channel manifests (Task 7, repo-split).
+# Each key is a channel type name; each value is an object with:
+#   image:     string — OCI image reference for the channel pod (required)
+#   jidPrefix: string — JID prefix this channel type owns (default: "<type>:")
+#   httpPort:  int    — the channel's HTTP port, if it serves HTTP
+#   sidecar:   object — SidecarSpec (image, port, sessionMountPath, sessionStorageGi, ...)
+# Example:
+#   channelManifests:
+#     irc:
+#       image: ghcr.io/kubeclaw/channel-irc:1.0.0
+#       httpPort: 4080
+channelManifests: {}
+
 orchestrator:
   replicas: 1
   # Maximum number of tool Jobs that can run concurrently.
@@ -31,6 +44,10 @@ orchestrator:
   # Supports '*' wildcards, e.g. "kubeclaw-*:*,registry.example.com/*".
   # Empty (default) permits any image — set this in production to lock down tool containers.
   toolImageAllowlist: ""
+  # Comma-separated glob patterns for permitted channel pod images.
+  # Supports '*' wildcards, e.g. "ghcr.io/kubeclaw/*".
+  # Empty (default) permits any image — set this in production to lock down channel pods.
+  channelImageAllowlist: ""
   # Images permitted to mount the group PVC into their tool container.
   # Default-deny: empty allows nothing. alpine:* enables the bash_persist tool.
   toolGroupMountAllowlist: "alpine:*"
