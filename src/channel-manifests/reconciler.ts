@@ -17,6 +17,7 @@ import {
   type SidecarSpec,
 } from '../skills/orchestrator/channel-manifest-registry.js';
 import { logger } from '../logger.js';
+import type { ChannelCapabilities } from '../types.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -31,6 +32,12 @@ export interface ChannelManifestEntry {
   httpPort?: number;
   /** Optional sidecar container spec. */
   sidecar?: SidecarSpec;
+  /**
+   * Informational capability flags (see ChannelCapabilities in types.ts). v1:
+   * no core code branches on it — the channel host reads the adapter's live
+   * `capabilities` object. Passed through so admins/tooling can inspect it.
+   */
+  capabilities?: ChannelCapabilities;
 }
 
 /** Shape of each per-channel-type JSON file in the baseline ConfigMap mount. */
@@ -39,6 +46,7 @@ interface BaselineFileContent {
   jidPrefix?: string;
   httpPort?: number;
   sidecar?: SidecarSpec;
+  capabilities?: ChannelCapabilities;
 }
 
 // ─── Merge ────────────────────────────────────────────────────────────────────
@@ -97,6 +105,9 @@ export function loadBaselineFromDisk(
           ? { httpPort: content.httpPort }
           : {}),
         ...(content.sidecar !== undefined ? { sidecar: content.sidecar } : {}),
+        ...(content.capabilities !== undefined
+          ? { capabilities: content.capabilities }
+          : {}),
       });
     } catch (err) {
       logger.warn(
@@ -113,7 +124,12 @@ export function loadBaselineFromDisk(
 /** Minimal shape needed to render a manifest into the per-type ConfigMap value. */
 export type RenderableManifest = Pick<
   ChannelManifestEntry,
-  'channel_type' | 'image' | 'jid_prefix' | 'httpPort' | 'sidecar'
+  | 'channel_type'
+  | 'image'
+  | 'jid_prefix'
+  | 'httpPort'
+  | 'sidecar'
+  | 'capabilities'
 >;
 
 /**
@@ -133,6 +149,9 @@ export function renderChannelManifestConfigMapData(
         jidPrefix: m.jid_prefix,
         ...(m.httpPort !== undefined ? { httpPort: m.httpPort } : {}),
         ...(m.sidecar !== undefined ? { sidecar: m.sidecar } : {}),
+        ...(m.capabilities !== undefined
+          ? { capabilities: m.capabilities }
+          : {}),
       });
     }
   }
@@ -176,6 +195,9 @@ export class ChannelManifestReconciler {
       registered_by: row.registered_by,
       ...(row.http_port !== undefined ? { httpPort: row.http_port } : {}),
       ...(row.sidecar !== undefined ? { sidecar: row.sidecar } : {}),
+      ...(row.capabilities !== undefined
+        ? { capabilities: row.capabilities }
+        : {}),
     }));
 
     const merged = mergeManifests(baseline, overrides);

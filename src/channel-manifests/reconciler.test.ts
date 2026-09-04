@@ -410,6 +410,37 @@ describe('renderChannelManifestConfigMapData', () => {
     };
     expect(parsed.sidecar).toEqual(sidecar);
   });
+
+  it('includes capabilities in per-type ConfigMap value when present', () => {
+    const data = renderChannelManifestConfigMapData([
+      {
+        channel_type: 'irc',
+        image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+        jid_prefix: 'irc:',
+        capabilities: { typing: true },
+      },
+    ]);
+    const parsed = JSON.parse(data['irc.json']) as {
+      capabilities?: { typing?: boolean };
+    };
+    expect(parsed.capabilities).toEqual({ typing: true });
+  });
+
+  it('omits capabilities key entirely when not set', () => {
+    const data = renderChannelManifestConfigMapData([
+      {
+        channel_type: 'irc',
+        image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+        jid_prefix: 'irc:',
+      },
+    ]);
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        JSON.parse(data['irc.json']),
+        'capabilities',
+      ),
+    ).toBe(false);
+  });
 });
 
 // ── Helm-render integration test for image-based channel manifests ──────────
@@ -431,5 +462,15 @@ describe('helm-render: channelManifests (image-based)', () => {
       encoding: 'utf8',
     });
     expect(rendered).toContain('kubeclaw-channel-manifests-baseline');
+  });
+
+  it('passes channelManifests.<type>.capabilities through to the rendered ConfigMap', () => {
+    const rendered = execSync(
+      'helm template kubeclaw helm/kubeclaw ' +
+        '--set channelManifests.irc.image=ghcr.io/kubeclaw/channel-irc:1.0.0 ' +
+        `--set-json 'channelManifests.irc.capabilities={"typing":true}'`,
+      { cwd: process.cwd(), encoding: 'utf8' },
+    );
+    expect(rendered).toContain('"capabilities":{"typing":true}');
   });
 });

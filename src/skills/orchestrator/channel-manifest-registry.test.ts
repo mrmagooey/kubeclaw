@@ -405,6 +405,61 @@ describe('registerChannelManifest sidecar', () => {
   });
 });
 
+describe('registerChannelManifest capabilities', () => {
+  beforeEach(async () => {
+    await _initTestDatabase();
+    __resetDbForTest();
+  });
+
+  it('round-trips capabilities through register and list', () => {
+    const r = registerChannelManifest({
+      channel_type: 'irc',
+      image: IMAGE,
+      capabilities: { typing: true, groupSync: false },
+      registered_by: 'admin',
+    });
+    expect(r.ok).toBe(true);
+    const list = listChannelManifestOverrides();
+    expect(list).toHaveLength(1);
+    expect(list[0].capabilities).toEqual({ typing: true, groupSync: false });
+  });
+
+  it('omits capabilities from the listed row when not provided', () => {
+    registerChannelManifest({
+      channel_type: 'irc',
+      image: IMAGE,
+      registered_by: 'admin',
+    });
+    const list = listChannelManifestOverrides();
+    expect(list[0].capabilities).toBeUndefined();
+  });
+
+  it('rejects an unknown capability key', () => {
+    const r = registerChannelManifest({
+      channel_type: 'irc',
+      image: IMAGE,
+      capabilities: { typing: true, notARealFlag: true } as never,
+      registered_by: 'admin',
+    });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toMatch(/unknown key/i);
+    expect(listChannelManifestOverrides()).toHaveLength(0);
+  });
+
+  it('rejects a non-boolean capability value', () => {
+    const r = registerChannelManifest({
+      channel_type: 'irc',
+      image: IMAGE,
+      capabilities: { typing: 'yes' } as never,
+      registered_by: 'admin',
+    });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toMatch(/must be a boolean/i);
+  });
+});
+
 describe('listChannelManifestOverrides', () => {
   beforeEach(async () => {
     await _initTestDatabase();

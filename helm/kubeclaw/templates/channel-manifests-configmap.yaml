@@ -17,6 +17,7 @@ data:
     {{- $entry := dict "image" (required (printf "channelManifests.%s.image is required" $channelType) $manifest.image) "jidPrefix" ($manifest.jidPrefix | default (printf "%s:" $channelType)) }}
     {{- if $manifest.httpPort }}{{ $_ := set $entry "httpPort" $manifest.httpPort }}{{ end }}
     {{- if $manifest.sidecar }}{{ $_ := set $entry "sidecar" $manifest.sidecar }}{{ end }}
+    {{- if $manifest.capabilities }}{{ $_ := set $entry "capabilities" $manifest.capabilities }}{{ end }}
     {{ toJson $entry }}
   {{- end }}
 ---

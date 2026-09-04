@@ -18,6 +18,17 @@
 import { db, saveDatabase } from '../../db.js';
 import { logger } from '../../logger.js';
 import { assertChannelImageAllowed } from '../../config.js';
+import type { ChannelCapabilities } from '../../types.js';
+
+const CHANNEL_CAPABILITY_KEYS = [
+  'typing',
+  'groupSync',
+  'inboundImages',
+  'inboundPdfs',
+  'inboundVoice',
+  'markdownOutput',
+  'outboundMedia',
+] as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -55,6 +66,7 @@ export interface RegisterArgs {
   jid_prefix?: string;
   httpPort?: number;
   sidecar?: SidecarSpec;
+  capabilities?: ChannelCapabilities;
   registered_by: string;
 }
 
@@ -66,6 +78,7 @@ export interface OverrideRow {
   registered_by: string;
   http_port?: number;
   sidecar?: SidecarSpec;
+  capabilities?: ChannelCapabilities;
 }
 
 // ─── Register ─────────────────────────────────────────────────────────────────
@@ -190,12 +203,32 @@ export function registerChannelManifest(
     }
   }
 
+  // 5. Validate capabilities (if provided): keys must be a subset of the
+  // known ChannelCapabilities flags, values must be boolean. Informational
+  // only in v1 — no core code branches on it (see the addendum ruling).
+  if (args.capabilities !== undefined) {
+    for (const [key, value] of Object.entries(args.capabilities)) {
+      if (!(CHANNEL_CAPABILITY_KEYS as readonly string[]).includes(key)) {
+        return {
+          ok: false,
+          error: `capabilities has unknown key '${key}' (allowed: ${CHANNEL_CAPABILITY_KEYS.join(', ')})`,
+        };
+      }
+      if (typeof value !== 'boolean') {
+        return {
+          ok: false,
+          error: `capabilities.${key} must be a boolean (got ${typeof value})`,
+        };
+      }
+    }
+  }
+
   // Upsert
   const now = new Date().toISOString();
   db.run(
     `INSERT OR REPLACE INTO channel_manifest_overrides
-      (channel_type, image, jid_prefix, registered_at, registered_by, http_port, sidecar)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      (channel_type, image, jid_prefix, registered_at, registered_by, http_port, sidecar, capabilities)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       args.channel_type,
       args.image,
@@ -204,6 +237,9 @@ export function registerChannelManifest(
       args.registered_by,
       args.httpPort ?? null,
       args.sidecar !== undefined ? JSON.stringify(args.sidecar) : null,
+      args.capabilities !== undefined
+        ? JSON.stringify(args.capabilities)
+        : null,
     ],
   );
   saveDatabase();
@@ -225,13 +261,14 @@ export function registerChannelManifest(
  */
 export function listChannelManifestOverrides(): OverrideRow[] {
   const rows = db.exec(
-    `SELECT channel_type, image, jid_prefix, registered_at, registered_by, http_port, sidecar
+    `SELECT channel_type, image, jid_prefix, registered_at, registered_by, http_port, sidecar, capabilities
      FROM channel_manifest_overrides
      ORDER BY channel_type`,
   );
   if (rows.length === 0) return [];
   return rows[0].values.map((row) => {
     const sidecarJson = row[6] as string | null;
+    const capabilitiesJson = row[7] as string | null;
     return {
       channel_type: row[0] as string,
       image: row[1] as string,
@@ -241,6 +278,9 @@ export function listChannelManifestOverrides(): OverrideRow[] {
       http_port: (row[5] as number | null) ?? undefined,
       ...(sidecarJson !== null
         ? { sidecar: JSON.parse(sidecarJson) as SidecarSpec }
+        : {}),
+      ...(capabilitiesJson !== null
+        ? { capabilities: JSON.parse(capabilitiesJson) as ChannelCapabilities }
         : {}),
     };
   });
