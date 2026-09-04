@@ -71,7 +71,7 @@ Other useful admin shell tools: `list_channel_manifests` (lists Helm-baseline an
 
 ### (b) Declarative Helm
 
-For automation, GitOps, or CI, declare the image-based manifest under `channelManifests.<type>` and the instance under `channels.<name>`:
+For automation, GitOps, or CI, declare the image-based manifest under `channelManifests.<type>` and the instance under `channels.<name>`: Helm-declared manifests are operator-authored and are not checked against `CHANNEL_IMAGE_ALLOWLIST`; the allowlist gates images registered at runtime through the admin shell, the same trust model as `TOOL_IMAGE_ALLOWLIST`.
 
 ```yaml
 channelManifests:

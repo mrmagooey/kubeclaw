@@ -276,7 +276,7 @@ No capability-pipeline changes are needed either — `specToDiscoveryEntry` and
   redelivered. A channel pod that starts (or restarts) after the last broadcast has an
   empty local capability store and dispatches no hooks — of any kind — until the next
   install or remove triggers a fresh broadcast. This is inherited architecture shared by
-  every capability kind (`mcp`/`rag`/`http`/`transcription`/`workflow`/`hook`), not a
+  every capability kind (`mcp`/`service`/`http`/`workflow`/`hook`), not a
   hook-specific defect.
 - **Hook dispatch is UNVERIFIED — and likely broken — under `credentialInjection.mode:
   "sidecar"`, the chart's default for new installs.** In that mode a channel pod installs
@@ -324,7 +324,7 @@ No capability-pipeline changes are needed either — `specToDiscoveryEntry` and
   SDK's `StreamableHTTPClientTransport`/`SSEClientTransport` (`src/runtime/mcp-manager.ts`)
   use the Node global `fetch` with no custom dispatcher, so they're subject to the same
   `EnvHttpProxyAgent`, and MCP capability endpoints are bare Service names from the same
-  `endpointFor()` — so `rag`/`http`/`transcription`/`workflow` capabilities would hit the
+  `endpointFor()` — so `mcp`/`service`/`http`/`workflow` capabilities would hit the
   same wall. And the pod-boot failures above mean the channel pod cannot even start
   regardless of capability kind. These are pre-existing bugs in `credentialInjection.mode:
   "sidecar"` itself, not introduced by this branch — they simply had no live e2e coverage
