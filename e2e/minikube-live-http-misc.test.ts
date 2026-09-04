@@ -23,7 +23,8 @@
  *   expectation that conflicts with the port assignment (5678 is > 1024 so no
  *   privilege issue), the pod will still start. However if the cluster's
  *   admission/PSP prevents any override you may see a CrashLoopBackOff similar
- *   to the Qdrant runAsUser issue documented in minikube-live-rag.test.ts. In
+ *   to the Qdrant runAsUser issue documented for the rag capability, which now
+ *   lives in the kubeclaw-capability-rag repo. In
  *   that case the Deployment poll below will timeout and the test will fail with
  *   a descriptive message.
  */
@@ -148,8 +149,8 @@ describe('Minikube-live: HTTP-misc (http capability deploy + image attachment)',
     // Wait for the Deployment to be created by the orchestrator (up to 60 s).
     // We only verify K8s wiring (Deployment + Service) — not pod readiness —
     // because hashicorp/http-echo may CrashLoop under the capability builder's
-    // runAsUser=1000 securityContext (same issue documented for Qdrant in
-    // minikube-live-rag.test.ts). Confirming the Deployment exists is
+    // runAsUser=1000 securityContext (same issue documented for Qdrant, which
+    // now lives in the kubeclaw-capability-rag repo). Confirming the Deployment exists is
     // sufficient to prove the IPC install_capability path is wired correctly.
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
@@ -206,8 +207,8 @@ describe('Minikube-live: HTTP-misc (http capability deploy + image attachment)',
   // NOTE: We test wiring only and do NOT assert pod readiness or HTTP
   // reachability. hashicorp/http-echo may CrashLoop under the capability
   // builder's runAsUser=1000 securityContext (src/capabilities/builders/
-  // common.ts:130). This is the same root cause documented for Qdrant in
-  // minikube-live-rag.test.ts. The Deployment + Service being created
+  // common.ts:130). This is the same root cause documented for Qdrant, which
+  // now lives in the kubeclaw-capability-rag repo. The Deployment + Service being created
   // proves the install_capability IPC path is correctly wired end-to-end.
   it(
     'http-capability-deploy: a runtime-installed http capability is reachable from the channel pod',

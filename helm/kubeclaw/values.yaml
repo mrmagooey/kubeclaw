@@ -574,7 +574,7 @@ credentialInjection:
       credentialFields:
         - { name: api_key, envVar: VOYAGE_API_KEY }
       baseUrlEnvs:
-        # Bare host — embedding-client.ts posts to ${VOYAGE_BASE_URL}/v1/embeddings,
+        # Bare host — the rag capability service posts to ${VOYAGE_BASE_URL}/v1/embeddings,
         # so the base URL must be the bare host without any path suffix.
         VOYAGE_BASE_URL: "http://api.voyageai.com"
       allowOperatorFallback: true
