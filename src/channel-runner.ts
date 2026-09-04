@@ -96,8 +96,6 @@ import {
   handleSearchCommand,
   isSearchCommand,
 } from './runtime/search-command.js';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import {
   startIpcWatcher,
   startControlChannelWatcher,
@@ -139,8 +137,6 @@ import { Registry } from 'prom-client';
 import { createChannelMetrics } from './metrics/channel.js';
 import { createMetricsServer } from './metrics/registry.js';
 import { READ_USER_PROFILE_TOOL } from './runtime/tools/read-user-profile.js';
-
-const execFileAsync = promisify(execFile);
 
 /** Publish a lifecycle status event to the orchestrator. */
 async function publishChannelStatus(
@@ -374,9 +370,8 @@ export function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
 /**
  * Handle a 'configure' control command from the orchestrator.
  *
- * Installs npm dependencies, dynamically imports the channel module,
- * registers it, and starts the connection. This is the self-configuration
- * path for blank channel pods.
+ * Dynamically imports the channel module, registers it, and starts the
+ * connection. This is the self-configuration path for blank channel pods.
  *
  * SECURITY: This handler is only reachable via the Redis control channel
  * (kubeclaw:control:{channelName}), which only the orchestrator can
@@ -402,23 +397,6 @@ async function handleConfigure(
     logger.error('Configure command missing channelType');
     await publishChannelStatus('error', 'Missing channelType');
     return;
-  }
-
-  // Install npm dependencies if specified
-  const deps = (msg as any).dependencies as string[] | undefined;
-  if (deps && deps.length > 0) {
-    logger.info({ deps }, 'Installing npm dependencies...');
-    try {
-      await execFileAsync('npm', ['install', '--save', ...deps], {
-        cwd: process.cwd(),
-        timeout: 120_000,
-      });
-      logger.info({ deps }, 'Dependencies installed successfully');
-    } catch (err) {
-      logger.error({ err, deps }, 'Failed to install dependencies');
-      await publishChannelStatus('error', `npm install failed: ${err}`);
-      return;
-    }
   }
 
   // If the channel factory is already registered (built-in), use it directly
