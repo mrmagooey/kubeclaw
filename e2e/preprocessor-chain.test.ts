@@ -2,10 +2,9 @@
  * Preprocessor-chain E2E
  *
  * Verifies that DirectLLMRunner's inbound-preprocessor chain (chain.ts,
- * registry.ts, rag-preprocessor.ts, transcription-preprocessor.ts) runs
- * end-to-end: transforms execute first, augmenters execute after, the
- * augmented text reaches the LLM, and only the canonical (pre-augment,
- * post-transform) text is persisted.
+ * registry.ts, service-preprocessor.ts) runs end-to-end: transforms execute
+ * first, augmenters execute after, the augmented text reaches the LLM, and
+ * only the canonical (pre-augment, post-transform) text is persisted.
  *
  * No Kubernetes, no GPU, no Qdrant, no Whisper required.
  * Uses the in-process mock LLM server started by e2e/setup.ts.
@@ -13,7 +12,12 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { getMockLlmPort } from './setup.js';
 import { _initTestDatabase } from '../src/db.js';
-import type { InboundPreprocessor, PreprocessorInput, PreprocessorResult } from '../src/runtime/preprocessors/types.js';
+import type {
+  InboundPreprocessor,
+  PreprocessorInput,
+  PreprocessorResult,
+} from '../src/runtime/preprocessors/types.js';
+import type { CapabilityClient } from '../src/runtime/preprocessors/service-client.js';
 
 // ---------------------------------------------------------------------------
 // Stub preprocessors — deterministic, no external dependencies
@@ -25,7 +29,10 @@ class StubTransform implements InboundPreprocessor {
   readonly effect = 'transform' as const;
   async apply({ prompt }: PreprocessorInput): Promise<PreprocessorResult> {
     const transformed = `${prompt} [TRANSFORM_APPLIED]`;
-    return { prompt: transformed, persistedContent: 'CANONICAL:' + transformed };
+    return {
+      prompt: transformed,
+      persistedContent: 'CANONICAL:' + transformed,
+    };
   }
 }
 
@@ -34,7 +41,9 @@ class StubAugment implements InboundPreprocessor {
   readonly name = 'stub-augment';
   readonly effect = 'augment' as const;
   async apply({ prompt }: PreprocessorInput): Promise<PreprocessorResult> {
-    return { prompt: `<retrieved_context>AUGMENT_BLOCK</retrieved_context>\n${prompt}` };
+    return {
+      prompt: `<retrieved_context>AUGMENT_BLOCK</retrieved_context>\n${prompt}`,
+    };
   }
 }
 
@@ -62,12 +71,23 @@ class ThrowingAugment implements InboundPreprocessor {
 
 /** Minimal group object accepted by runAgent. */
 function makeGroup(folder: string) {
-  return { name: folder, folder, trigger: '', added_at: new Date().toISOString() };
+  return {
+    name: folder,
+    folder,
+    trigger: '',
+    added_at: new Date().toISOString(),
+  };
 }
 
 /** Minimal ContainerInput accepted by runAgent. */
 function makeInput(prompt: string, groupFolder: string) {
-  return { prompt, groupFolder, chatJid: 'e2e@e2e', isMain: false, assistantName: 'TestBot' };
+  return {
+    prompt,
+    groupFolder,
+    chatJid: 'e2e@e2e',
+    isMain: false,
+    assistantName: 'TestBot',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -93,49 +113,68 @@ describe('preprocessor-chain', () => {
   it('empty chain: runAgent succeeds and stores the original prompt', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
     const { getConversationHistory } = await import('../src/db.js');
 
     const runner = new DirectLLMRunner();
-    runner.preprocessors = [];           // explicitly empty — chain is a no-op
+    runner.preprocessors = []; // explicitly empty — chain is a no-op
 
     const groupFolder = `pp-empty-${Date.now()}`;
     const prompt = 'hello from empty chain';
 
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput(prompt, groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput(prompt, groupFolder),
+    );
 
     expect(output.status).toBe('success');
 
     const history = getConversationHistory(groupFolder);
-    expect(history.some((m) => m.role === 'user' && m.content.includes('hello from empty chain'))).toBe(true);
+    expect(
+      history.some(
+        (m) =>
+          m.role === 'user' && m.content.includes('hello from empty chain'),
+      ),
+    ).toBe(true);
   });
 
   // -------------------------------------------------------------------------
-  // Default chain: both real preprocessors registered, neither capability
-  // installed → non-fatal, turn succeeds (TranscriptionPreprocessor fast-paths
-  // when no [VoiceAttachment] marker; RagPreprocessor catches augmentPrompt
-  // failure and returns prompt unchanged)
+  // Default chain: buildDefaultPreprocessors() reads the (empty) capability
+  // registry and returns an empty chain → non-fatal, turn succeeds with the
+  // prompt untouched.
   // -------------------------------------------------------------------------
 
   it('default chain with no capabilities installed: turn succeeds and prompt is stored', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
-    const { buildDefaultPreprocessors } = await import('../src/runtime/preprocessors/registry.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
+    const { buildDefaultPreprocessors } =
+      await import('../src/runtime/preprocessors/registry.js');
     const { getConversationHistory } = await import('../src/db.js');
 
     const runner = new DirectLLMRunner();
-    runner.preprocessors = buildDefaultPreprocessors();   // real, no capabilities wired
+    runner.preprocessors = buildDefaultPreprocessors(); // real, no capabilities wired
 
     const groupFolder = `pp-default-nocap-${Date.now()}`;
     const prompt = 'plain text, no voice markers';
 
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput(prompt, groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput(prompt, groupFolder),
+    );
 
     expect(output.status).toBe('success');
 
     const history = getConversationHistory(groupFolder);
-    expect(history.some((m) => m.role === 'user' && m.content.includes('plain text, no voice markers'))).toBe(true);
+    expect(
+      history.some(
+        (m) =>
+          m.role === 'user' &&
+          m.content.includes('plain text, no voice markers'),
+      ),
+    ).toBe(true);
   });
 
   // -------------------------------------------------------------------------
@@ -145,7 +184,8 @@ describe('preprocessor-chain', () => {
   it('transform preprocessor: persisted content is post-transform, not raw input', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
     const { getConversationHistory } = await import('../src/db.js');
 
     const runner = new DirectLLMRunner();
@@ -154,7 +194,10 @@ describe('preprocessor-chain', () => {
     const groupFolder = `pp-transform-${Date.now()}`;
     const rawPrompt = 'raw input text';
 
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput(rawPrompt, groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput(rawPrompt, groupFolder),
+    );
 
     expect(output.status).toBe('success');
 
@@ -176,7 +219,8 @@ describe('preprocessor-chain', () => {
     if (!getMockLlmPort()) return;
 
     const port = getMockLlmPort()!;
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
     const { getConversationHistory } = await import('../src/db.js');
 
     const runner = new DirectLLMRunner();
@@ -185,21 +229,31 @@ describe('preprocessor-chain', () => {
     const groupFolder = `pp-augment-${Date.now()}`;
     const rawPrompt = 'augment probe message';
 
-    await runner.runAgent(makeGroup(groupFolder), makeInput(rawPrompt, groupFolder));
+    await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput(rawPrompt, groupFolder),
+    );
 
     // Inspect what was actually sent to the mock LLM
     const resp = await fetch(`http://localhost:${port}/last-request`);
     if (resp.ok) {
-      const body = await resp.json() as { messages?: { role: string; content: string }[] };
-      const userMessages = (body.messages ?? []).filter((m) => m.role === 'user');
-      const lastUserContent = userMessages[userMessages.length - 1]?.content ?? '';
+      const body = (await resp.json()) as {
+        messages?: { role: string; content: string }[];
+      };
+      const userMessages = (body.messages ?? []).filter(
+        (m) => m.role === 'user',
+      );
+      const lastUserContent =
+        userMessages[userMessages.length - 1]?.content ?? '';
 
       // Augmenter prepended the context block — LLM must have received it
       expect(lastUserContent).toContain('AUGMENT_BLOCK');
       expect(lastUserContent).toContain('<retrieved_context>');
     } else {
       // /last-request not supported by this mock variant — degrade to status check
-      console.warn('⚠️  /last-request not available; asserting turn status only');
+      console.warn(
+        '⚠️  /last-request not available; asserting turn status only',
+      );
     }
 
     // Persisted content must NOT contain the augment block
@@ -219,7 +273,8 @@ describe('preprocessor-chain', () => {
     if (!getMockLlmPort()) return;
 
     const port = getMockLlmPort()!;
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
     const { getConversationHistory } = await import('../src/db.js');
 
     const runner = new DirectLLMRunner();
@@ -228,13 +283,21 @@ describe('preprocessor-chain', () => {
     const groupFolder = `pp-both-${Date.now()}`;
     const rawPrompt = 'combined chain probe';
 
-    await runner.runAgent(makeGroup(groupFolder), makeInput(rawPrompt, groupFolder));
+    await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput(rawPrompt, groupFolder),
+    );
 
     const resp = await fetch(`http://localhost:${port}/last-request`);
     if (resp.ok) {
-      const body = await resp.json() as { messages?: { role: string; content: string }[] };
-      const userMessages = (body.messages ?? []).filter((m) => m.role === 'user');
-      const lastUserContent = userMessages[userMessages.length - 1]?.content ?? '';
+      const body = (await resp.json()) as {
+        messages?: { role: string; content: string }[];
+      };
+      const userMessages = (body.messages ?? []).filter(
+        (m) => m.role === 'user',
+      );
+      const lastUserContent =
+        userMessages[userMessages.length - 1]?.content ?? '';
 
       // LLM-facing prompt has: augment block prefix + transformed text
       expect(lastUserContent).toContain('AUGMENT_BLOCK');
@@ -257,13 +320,17 @@ describe('preprocessor-chain', () => {
   it('throwing transform: chain continues; runAgent returns success', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
 
     const runner = new DirectLLMRunner();
     runner.preprocessors = [new ThrowingTransform()];
 
     const groupFolder = `pp-throw-t-${Date.now()}`;
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput('should still work', groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput('should still work', groupFolder),
+    );
 
     expect(output.status).toBe('success');
   });
@@ -271,13 +338,17 @@ describe('preprocessor-chain', () => {
   it('throwing augment: chain continues; runAgent returns success', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
 
     const runner = new DirectLLMRunner();
     runner.preprocessors = [new ThrowingAugment()];
 
     const groupFolder = `pp-throw-a-${Date.now()}`;
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput('should still work', groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput('should still work', groupFolder),
+    );
 
     expect(output.status).toBe('success');
   });
@@ -285,14 +356,18 @@ describe('preprocessor-chain', () => {
   it('throwing transform AND augment: both no-ops; runAgent returns success with original prompt persisted', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
     const { getConversationHistory } = await import('../src/db.js');
 
     const runner = new DirectLLMRunner();
     runner.preprocessors = [new ThrowingTransform(), new ThrowingAugment()];
 
     const groupFolder = `pp-throw-both-${Date.now()}`;
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput('original text', groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput('original text', groupFolder),
+    );
 
     expect(output.status).toBe('success');
 
@@ -303,54 +378,98 @@ describe('preprocessor-chain', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Voice marker fast-path: TranscriptionPreprocessor returns prompt unchanged
-  // when no [VoiceAttachment: …] marker present (no capability lookup needed)
+  // ServicePreprocessor (kind: 'service', effect: 'transform') round-trips a
+  // marker-free prompt unchanged when the backing service is unreachable.
   // -------------------------------------------------------------------------
 
-  it('TranscriptionPreprocessor: no marker in prompt → fast-path, prompt unchanged', async () => {
+  it('ServicePreprocessor: no marker in prompt, service unreachable → non-fatal, prompt unchanged', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
-    const { TranscriptionPreprocessor } = await import('../src/runtime/preprocessors/transcription-preprocessor.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
+    const { ServicePreprocessor } =
+      await import('../src/runtime/preprocessors/service-preprocessor.js');
     const { getConversationHistory } = await import('../src/db.js');
 
+    const entry = {
+      name: 'stub-transcribe',
+      kind: 'service' as const,
+      endpoint: 'http://127.0.0.1:1',
+      kindMetadata: {
+        rpcs: ['preprocess' as const],
+        effect: 'transform' as const,
+        order: 0,
+      },
+    };
+    const unreachableClient = {
+      preprocess: () => Promise.reject(new Error('connection refused')),
+    } as unknown as CapabilityClient;
+
     const runner = new DirectLLMRunner();
-    runner.preprocessors = [new TranscriptionPreprocessor()];
+    runner.preprocessors = [
+      new ServicePreprocessor(entry, 'e2e', () => unreachableClient),
+    ];
 
     const groupFolder = `pp-voice-fp-${Date.now()}`;
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput('no markers here', groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput('no markers here', groupFolder),
+    );
 
     expect(output.status).toBe('success');
 
     const history = getConversationHistory(groupFolder);
-    expect(history.some((m) => m.role === 'user' && m.content.includes('no markers here'))).toBe(true);
+    expect(
+      history.some(
+        (m) => m.role === 'user' && m.content.includes('no markers here'),
+      ),
+    ).toBe(true);
   });
 
   // -------------------------------------------------------------------------
-  // Voice marker present, no capability: non-fatal, marker left in prompt
+  // Voice marker present, service call fails: non-fatal, marker left in prompt
   // -------------------------------------------------------------------------
 
-  it('TranscriptionPreprocessor: voice marker + no capability → non-fatal, marker preserved in stored content', async () => {
+  it('ServicePreprocessor: voice marker + unreachable service → non-fatal, marker preserved in stored content', async () => {
     if (!getMockLlmPort()) return;
 
-    const { DirectLLMRunner } = await import('../src/runtime/direct-llm-runner.js');
-    const { TranscriptionPreprocessor } = await import('../src/runtime/preprocessors/transcription-preprocessor.js');
+    const { DirectLLMRunner } =
+      await import('../src/runtime/direct-llm-runner.js');
+    const { ServicePreprocessor } =
+      await import('../src/runtime/preprocessors/service-preprocessor.js');
     const { getConversationHistory } = await import('../src/db.js');
 
-    // TranscriptionPreprocessor calls getTranscriptionEntry(channel) from
-    // ../../capabilities/client.js. In the test environment no real capability
-    // is registered, so getTranscriptionEntry returns undefined → the
-    // preprocessor logs a warn and returns { prompt } unchanged.  No vi.mock
-    // needed — the real in-memory capability registry is empty by default.
+    // ServicePreprocessor.apply wraps the RPC call in try/catch: any failure
+    // (unreachable endpoint, timeout, malformed response) is non-fatal — the
+    // original prompt (marker intact) is returned unchanged.
+    const entry = {
+      name: 'stub-transcribe',
+      kind: 'service' as const,
+      endpoint: 'http://127.0.0.1:1',
+      kindMetadata: {
+        rpcs: ['preprocess' as const],
+        effect: 'transform' as const,
+        order: 0,
+      },
+    };
+    const unreachableClient = {
+      preprocess: () => Promise.reject(new Error('connection refused')),
+    } as unknown as CapabilityClient;
 
     const runner = new DirectLLMRunner();
-    runner.preprocessors = [new TranscriptionPreprocessor()];
+    runner.preprocessors = [
+      new ServicePreprocessor(entry, 'e2e', () => unreachableClient),
+    ];
 
     const groupFolder = `pp-voice-nocap-${Date.now()}`;
     // Attach a marker exactly as a channel would produce it
-    const prompt = 'Please listen to this [VoiceAttachment: attachments/raw/audio.ogg]';
+    const prompt =
+      'Please listen to this [VoiceAttachment: attachments/raw/audio.ogg]';
 
-    const output = await runner.runAgent(makeGroup(groupFolder), makeInput(prompt, groupFolder));
+    const output = await runner.runAgent(
+      makeGroup(groupFolder),
+      makeInput(prompt, groupFolder),
+    );
 
     expect(output.status).toBe('success');
 

@@ -107,11 +107,10 @@ vi.mock('./k8s/ipc-redis.js', () => ({
   startControlChannelWatcher: vi.fn(),
 }));
 
-// rag/provider.js — resetRagProvider is called by handleCapabilitiesUpdate;
-// stub so it does not attempt to read from capabilities/registry.
-vi.mock('./rag/provider.js', () => ({
-  resetRagProvider: vi.fn(),
-  getRagProvider: vi.fn().mockReturnValue(null),
+// runtime/preprocessors/service-client.js — resetCapabilityClients is called
+// by handleCapabilitiesUpdate; stub so it does not attempt any network I/O.
+vi.mock('./runtime/preprocessors/service-client.js', () => ({
+  resetCapabilityClients: vi.fn(),
 }));
 
 // capabilities/registry.js — transitively imported; stub to avoid K8s client.
@@ -161,7 +160,7 @@ import {
   handleCapabilitiesUpdate,
   syncCapabilitiesToLocalDb,
 } from './channel-runner.js';
-import { resetRagProvider } from './rag/provider.js';
+import { resetCapabilityClients } from './runtime/preprocessors/service-client.js';
 
 // ── Test suite ────────────────────────────────────────────────────────────────
 
@@ -170,130 +169,56 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe('handleCapabilitiesUpdate — adapter-aware rag sync', () => {
-  it('mirrors a vector-store rag entry with its provider config into local DB', async () => {
+describe('handleCapabilitiesUpdate — service sync', () => {
+  it('mirrors a service entry with its rpcs/effect/order into local DB', async () => {
     await handleCapabilitiesUpdate({
       capabilities: JSON.stringify([
         {
           name: 'r',
-          kind: 'rag',
-          endpoint: 'http://kubeclaw-cap-r:6333',
+          kind: 'service',
+          endpoint: 'http://kubeclaw-cap-r:8080',
           kindMetadata: {
-            backend: 'qdrant',
-            provider: {
-              adapter: 'vector-store',
-              embedding: { provider: 'openai' },
-            },
+            rpcs: ['preprocess', 'post_turn'],
+            effect: 'transform',
+            order: 5,
           },
         },
       ]),
     } as never);
 
-    const rows = getAllCapabilities().filter((c) => c.kind === 'rag');
+    const rows = getAllCapabilities().filter((c) => c.kind === 'service');
     expect(rows).toHaveLength(1);
     expect(
-      (rows[0] as { provider?: { adapter: string } }).provider?.adapter,
-    ).toBe('vector-store');
-    expect(resetRagProvider).toHaveBeenCalledTimes(1);
+      rows[0] as { rpcs?: string[]; effect?: string; order?: number },
+    ).toMatchObject({
+      rpcs: ['preprocess', 'post_turn'],
+      effect: 'transform',
+      order: 5,
+    });
+    expect(resetCapabilityClients).toHaveBeenCalledTimes(1);
   });
 
-  it('skips an unknown adapter without writing a malformed row', async () => {
+  it('defaults rpcs, effect and order when kindMetadata omits them', async () => {
     await handleCapabilitiesUpdate({
       capabilities: JSON.stringify([
         {
-          name: 'bad',
-          kind: 'rag',
-          endpoint: 'http://x:1',
-          kindMetadata: { backend: 'x', provider: { adapter: 'mystery' } },
-        },
-      ]),
-    } as never);
-
-    expect(getAllCapabilities().filter((c) => c.kind === 'rag')).toHaveLength(
-      0,
-    );
-  });
-
-  it('accepts a remote adapter and writes the row', async () => {
-    await handleCapabilitiesUpdate({
-      capabilities: JSON.stringify([
-        {
-          name: 'lr',
-          kind: 'rag',
-          endpoint: 'http://kubeclaw-cap-lr:9621',
-          kindMetadata: {
-            backend: 'lightrag',
-            provider: { adapter: 'remote' },
-          },
-        },
-      ]),
-    } as never);
-
-    const rows = getAllCapabilities().filter((c) => c.kind === 'rag');
-    expect(rows).toHaveLength(1);
-    expect(
-      (rows[0] as { provider?: { adapter: string } }).provider?.adapter,
-    ).toBe('remote');
-  });
-
-  it('skips a rag entry with no provider field', async () => {
-    await handleCapabilitiesUpdate({
-      capabilities: JSON.stringify([
-        {
-          name: 'noProvider',
-          kind: 'rag',
-          endpoint: 'http://x:1',
-          kindMetadata: { backend: 'qdrant' },
-        },
-      ]),
-    } as never);
-
-    expect(getAllCapabilities().filter((c) => c.kind === 'rag')).toHaveLength(
-      0,
-    );
-  });
-});
-
-describe('handleCapabilitiesUpdate — transcription sync', () => {
-  it('mirrors a transcription entry with its provider config into local DB', async () => {
-    await handleCapabilitiesUpdate({
-      capabilities: JSON.stringify([
-        {
-          name: 'whisper',
-          kind: 'transcription',
-          endpoint: 'http://kubeclaw-cap-whisper:9000',
-          kindMetadata: {
-            provider: {
-              transcribePath: '/v1/audio/transcriptions',
-              responseField: 'text',
-              timeoutMs: 60000,
-            },
-          },
-        },
-      ]),
-    } as never);
-    const rows = getAllCapabilities().filter((c) => c.kind === 'transcription');
-    expect(rows).toHaveLength(1);
-    expect(
-      (rows[0] as { provider?: { transcribePath?: string } }).provider
-        ?.transcribePath,
-    ).toBe('/v1/audio/transcriptions');
-  });
-
-  it('skips a transcription entry missing its provider block', async () => {
-    await handleCapabilitiesUpdate({
-      capabilities: JSON.stringify([
-        {
-          name: 'bad',
-          kind: 'transcription',
-          endpoint: 'http://x:9000',
+          name: 'bare',
+          kind: 'service',
+          endpoint: 'http://x:8080',
           kindMetadata: {},
         },
       ]),
     } as never);
+
+    const rows = getAllCapabilities().filter((c) => c.kind === 'service');
+    expect(rows).toHaveLength(1);
     expect(
-      getAllCapabilities().filter((c) => c.kind === 'transcription'),
-    ).toHaveLength(0);
+      rows[0] as { rpcs?: string[]; effect?: string; order?: number },
+    ).toMatchObject({
+      rpcs: ['preprocess'],
+      effect: 'augment',
+      order: 100,
+    });
   });
 });
 
@@ -400,7 +325,7 @@ describe('syncCapabilitiesToLocalDb — hook sync', () => {
   // capabilities/types.ts, where endpoint is intentionally absent) used to
   // throw `Cannot read properties of undefined (reading 'match')` out of the
   // whole loop. In production that meant EVERY capabilities_update was
-  // discarded and the channel silently ran with no RAG at all.
+  // discarded and the channel silently ran with no service capabilities at all.
   it('persists the remaining entries when one carries no endpoint', () => {
     syncCapabilitiesToLocalDb([
       {

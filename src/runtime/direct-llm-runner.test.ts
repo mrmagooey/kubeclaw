@@ -130,6 +130,10 @@ vi.mock('../tools/reconciler.js', () => ({
   ToolReconciler: class {},
 }));
 
+vi.mock('../capabilities/client.js', () => ({
+  getServiceEntries: vi.fn().mockReturnValue([]),
+}));
+
 // ---- Tests ----------------------------------------------------------------
 
 import { buildCatalogToolDefs } from './direct-llm-runner.js';

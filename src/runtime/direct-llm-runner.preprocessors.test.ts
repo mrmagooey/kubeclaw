@@ -4,14 +4,14 @@
  * Asserts:
  * 1. Transcription transform fires; transcript (not marker) reaches LLM.
  * 2. RAG augment fires; <retrieved_context> reaches LLM after the transcript.
- * 3. Persist + index receive the transcript (post-transform, PRE-augment).
+ * 3. Persist + PostTurn dispatch receive the transcript (post-transform, PRE-augment).
  * 4. REGRESSION: no voice marker → byte-identical to SP2 (augmented to LLM, original persisted).
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // ---- Hoisted mock state ----
 
-const indexConversationTurn = vi.hoisted(() => vi.fn(async () => {}));
+const postTurnToServices = vi.hoisted(() => vi.fn(async () => {}));
 
 const mockCreate = vi.hoisted(() => vi.fn());
 
@@ -20,15 +20,11 @@ const mockAppendConversationHistory = vi.hoisted(() => vi.fn());
 
 // ---- Mocks ----
 
-// Keep augmentPrompt mocked (not used directly by runner after task 9, but
-// RagPreprocessor within the default chain would call it if we didn't inject
-// fakes). We inject fakes, so augmentPrompt is effectively bypassed.
-vi.mock('../rag/provider.js', () => ({
-  augmentPrompt: vi.fn(),
-  getRagProvider: () => ({
-    indexConversationTurn,
-    retrieveContext: async () => '',
-  }),
+// The default preprocessor chain and PostTurn dispatch both go through
+// capabilities/service discovery; these tests inject fake preprocessors
+// directly (runner.preprocessors), so only PostTurn needs a fake.
+vi.mock('./preprocessors/service-client.js', () => ({
+  postTurnToServices,
 }));
 
 vi.mock('openai', () => ({
@@ -246,7 +242,8 @@ describe('preprocessor chain wired into the agent loop', () => {
     expect(persistedUser).not.toContain('[VoiceAttachment:');
 
     // Check what was indexed
-    expect(indexConversationTurn).toHaveBeenCalledWith(
+    expect(postTurnToServices).toHaveBeenCalledWith(
+      '',
       'g',
       '[Voice: hello world]',
       'Indexed.',
@@ -279,7 +276,8 @@ describe('preprocessor chain wired into the agent loop', () => {
     expect(persistedUser).toBe('hello');
 
     // Indexed is also 'hello'
-    expect(indexConversationTurn).toHaveBeenCalledWith(
+    expect(postTurnToServices).toHaveBeenCalledWith(
+      '',
       'g',
       'hello',
       'Replied.',

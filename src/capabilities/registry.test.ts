@@ -151,67 +151,6 @@ describe('registry', () => {
     ).toEqual(['public-mcp']);
   });
 
-  describe('RAG uniqueness', () => {
-    const rag = (name: string, channels?: string[]) => ({
-      kind: 'rag' as const,
-      name,
-      image: `rag/${name}:1.0`,
-      backend: 'qdrant' as const,
-      ...(channels ? { channels } : {}),
-    });
-
-    it('rejects a second unscoped RAG', async () => {
-      await installCapability(rag('rag-a'));
-      await expect(installCapability(rag('rag-b'))).rejects.toThrow(
-        /conflicts with already-installed RAG 'rag-a'/,
-      );
-      expect(listCapabilities()).toHaveLength(1);
-      // Side-effects must not have fired for the rejected install.
-      expect(mockApply).toHaveBeenCalledOnce();
-    });
-
-    it('rejects a RAG when an unscoped RAG already exists, even if the new one is scoped', async () => {
-      await installCapability(rag('rag-a'));
-      await expect(installCapability(rag('rag-b', ['slack']))).rejects.toThrow(
-        /unscoped \(applies to all channels\)/,
-      );
-    });
-
-    it('rejects a RAG when the existing scoped RAG covers the same channel', async () => {
-      await installCapability(rag('rag-a', ['slack', 'telegram']));
-      await expect(
-        installCapability(rag('rag-b', ['telegram', 'discord'])),
-      ).rejects.toThrow(/on channel\(s\): telegram/);
-    });
-
-    it('allows two RAGs with disjoint channel ACLs', async () => {
-      await installCapability(rag('rag-a', ['slack']));
-      await installCapability(rag('rag-b', ['telegram']));
-      expect(listCapabilities()).toHaveLength(2);
-    });
-
-    it('allows updating an existing RAG (same name) even when unscoped', async () => {
-      await installCapability(rag('rag-a'));
-      await installCapability({
-        ...rag('rag-a'),
-        image: 'rag/rag-a:2.0',
-      });
-      const list = listCapabilities();
-      expect(list).toHaveLength(1);
-      expect(list[0].image).toBe('rag/rag-a:2.0');
-    });
-
-    it('does not block an MCP install when a RAG is present', async () => {
-      await installCapability(rag('rag-a'));
-      await installCapability({
-        kind: 'mcp',
-        name: 'weather',
-        image: 'mcp/weather:1.0',
-      });
-      expect(listCapabilities()).toHaveLength(2);
-    });
-  });
-
   it("remove notifies a non-standard channel name that was ACL'd to the removed spec", async () => {
     await installCapability({
       kind: 'mcp',
@@ -249,63 +188,75 @@ describe('registry', () => {
     });
   });
 
-  describe('rag discovery entry', () => {
-    it('emits backend + normalized provider in kindMetadata for a legacy spec', () => {
+  describe('service discovery entry', () => {
+    it('defaults rpcs, effect and order', () => {
       const entry = specToDiscoveryEntry({
-        kind: 'rag',
-        backend: 'qdrant',
-        name: 'r',
-        image: 'qdrant/qdrant',
+        kind: 'service',
+        name: 'rag',
+        image: 'x/rag:1',
       });
-      if (entry.kind !== 'rag') throw new Error('expected rag entry');
-      expect(entry.kindMetadata.backend).toBe('qdrant');
-      expect(entry.kindMetadata.provider.adapter).toBe('vector-store');
-      expect(entry.endpoint).toBe('http://kubeclaw-cap-r:6333');
+      if (entry.kind !== 'service') throw new Error('expected service entry');
+      expect(entry.kindMetadata).toEqual({
+        rpcs: ['preprocess'],
+        effect: 'augment',
+        order: 100,
+      });
+      expect(entry.endpoint).toBe('http://kubeclaw-cap-rag:8080');
     });
 
-    it('passes an explicit provider through to kindMetadata', () => {
+    it('passes explicit rpcs, effect and order through to kindMetadata', () => {
       const entry = specToDiscoveryEntry({
-        kind: 'rag',
-        backend: 'lightrag',
-        name: 'lr',
-        image: 'lightrag',
-        port: 9621,
-        provider: { adapter: 'remote', queryMode: 'naive' },
+        kind: 'service',
+        name: 'transcribe',
+        image: 'x/transcribe:1',
+        port: 9000,
+        rpcs: ['preprocess', 'post_turn'],
+        effect: 'transform',
+        order: 10,
       });
-      if (entry.kind !== 'rag') throw new Error('expected rag entry');
-      expect(entry.kindMetadata.provider.adapter).toBe('remote');
-      expect(entry.endpoint).toBe('http://kubeclaw-cap-lr:9621');
+      if (entry.kind !== 'service') throw new Error('expected service entry');
+      expect(entry.kindMetadata).toEqual({
+        rpcs: ['preprocess', 'post_turn'],
+        effect: 'transform',
+        order: 10,
+      });
+      expect(entry.endpoint).toBe('http://kubeclaw-cap-transcribe:9000');
     });
   });
 
-  describe('transcription discovery entry', () => {
-    it('emits the normalized provider in kindMetadata with NO secrets', () => {
-      const entry = specToDiscoveryEntry({
-        kind: 'transcription',
-        name: 'whisper',
-        image: 'onerahmet/openai-whisper-asr-webservice:latest',
-      });
-      if (entry.kind !== 'transcription')
-        throw new Error('expected transcription entry');
-      expect(entry.kindMetadata.provider.transcribePath).toBe(
-        '/v1/audio/transcriptions',
-      );
-      expect(entry.kindMetadata.provider.responseField).toBe('text');
-      expect(entry.endpoint).toBe('http://kubeclaw-cap-whisper:9000');
-      // No secret/key fields exist on the entry — provider config is the whole shape.
-      expect(JSON.stringify(entry)).not.toMatch(/apiKey|secret|token/i);
+  describe('installCapability — service validation', () => {
+    it('rejects an unknown rpc', async () => {
+      await expect(
+        installCapability({
+          kind: 'service',
+          name: 's',
+          image: 'img',
+          rpcs: ['bogus' as never],
+        }),
+      ).rejects.toThrow(/unknown rpcs/);
     });
 
-    it('honours an explicit port', () => {
-      const entry = specToDiscoveryEntry({
-        kind: 'transcription',
-        name: 'w',
-        image: 'img',
-        port: 8080,
-      });
-      if (entry.kind !== 'transcription')
-        throw new Error('expected transcription entry');
-      expect(entry.endpoint).toBe('http://kubeclaw-cap-w:8080');
+    it('rejects an unknown effect', async () => {
+      await expect(
+        installCapability({
+          kind: 'service',
+          name: 's',
+          image: 'img',
+          effect: 'bogus' as never,
+        }),
+      ).rejects.toThrow(/'effect' must be/);
+    });
+
+    it('accepts a valid service', async () => {
+      await expect(
+        installCapability({
+          kind: 'service',
+          name: 's',
+          image: 'img',
+          rpcs: ['preprocess', 'post_turn'],
+          effect: 'transform',
+        }),
+      ).resolves.toBeUndefined();
     });
   });
 
@@ -330,66 +281,6 @@ describe('registry', () => {
       });
       if (entry.kind !== 'workflow') throw new Error('expected workflow entry');
       expect(entry.endpoint).toBe('http://kubeclaw-cap-dag-runner:8080');
-    });
-  });
-
-  describe('one-per-channel transcription guard', () => {
-    it('rejects a second universal transcription on the same (all) channels', async () => {
-      await installCapability({
-        kind: 'transcription',
-        name: 't1',
-        image: 'img',
-      });
-      await expect(
-        installCapability({ kind: 'transcription', name: 't2', image: 'img' }),
-      ).rejects.toThrow(/transcription/i);
-    });
-
-    it('allows two transcriptions with disjoint channel ACLs', async () => {
-      await installCapability({
-        kind: 'transcription',
-        name: 't1',
-        image: 'img',
-        channels: ['telegram'],
-      });
-      await expect(
-        installCapability({
-          kind: 'transcription',
-          name: 't2',
-          image: 'img',
-          channels: ['slack'],
-        }),
-      ).resolves.toBeUndefined();
-    });
-
-    it('allows updating an existing transcription (same name) even when unscoped', async () => {
-      await installCapability({
-        kind: 'transcription',
-        name: 't1',
-        image: 'img:1',
-      });
-      await installCapability({
-        kind: 'transcription',
-        name: 't1',
-        image: 'img:2',
-      });
-      const list = listCapabilities().filter((c) => c.kind === 'transcription');
-      expect(list).toHaveLength(1);
-      expect(list[0].image).toBe('img:2');
-    });
-
-    it('does not block an MCP install when a transcription is present', async () => {
-      await installCapability({
-        kind: 'transcription',
-        name: 't1',
-        image: 'img',
-      });
-      await installCapability({
-        kind: 'mcp',
-        name: 'weather',
-        image: 'mcp/weather:1.0',
-      });
-      expect(listCapabilities()).toHaveLength(2);
     });
   });
 

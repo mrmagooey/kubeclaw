@@ -10,7 +10,7 @@
  *      → notifyAllChannels → redis.publish('kubeclaw:control:<channel>', ...)
  *      → channel-side handleCapabilitiesUpdate(msg)
  *      → getDirectLLMRunner().configureMcp(mcpServers)
- *      → resetRagProvider() (so the cached singleton picks up new RAG entries)
+ *      → resetCapabilityClients() (so the cached clients pick up new service entries)
  *
  * The test mocks the K8s and runtime sides; the registry, builders, DB, and
  * channel-runner handler logic run for real.
@@ -42,7 +42,7 @@ const mockDeletePvc = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const mockPublish = vi.hoisted(() => vi.fn().mockResolvedValue(1));
 
 const mockConfigureMcp = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
-const mockResetRag = vi.hoisted(() => vi.fn());
+const mockResetClients = vi.hoisted(() => vi.fn());
 
 vi.mock('../k8s/job-runner.js', () => ({
   jobRunner: {
@@ -63,8 +63,8 @@ vi.mock('../runtime/index.js', () => ({
   shutdownAllRunners: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock('../rag/provider.js', () => ({
-  resetRagProvider: mockResetRag,
+vi.mock('../runtime/preprocessors/service-client.js', () => ({
+  resetCapabilityClients: mockResetClients,
 }));
 
 vi.mock('../logger.js', () => ({
@@ -92,7 +92,7 @@ beforeEach(async () => {
   mockDeletePvc.mockClear();
   mockPublish.mockClear();
   mockConfigureMcp.mockClear();
-  mockResetRag.mockClear();
+  mockResetClients.mockClear();
 });
 
 /**
@@ -145,8 +145,9 @@ describe('capabilities subsystem — end-to-end', () => {
       { name: 'weather', url: 'http://kubeclaw-cap-weather:3000/mcp' },
     ]);
 
-    // RAG cache invalidated even when no RAG entries are present (cheap).
-    expect(mockResetRag).toHaveBeenCalledOnce();
+    // Capability-client cache invalidated even when no service entries are
+    // present (cheap).
+    expect(mockResetClients).toHaveBeenCalledOnce();
   });
 
   it('install MCP with allowedTools and custom path propagates through to runtime', async () => {
@@ -168,19 +169,18 @@ describe('capabilities subsystem — end-to-end', () => {
     ]);
   });
 
-  it('install RAG capability triggers cache reset but yields no MCP runtime change', async () => {
+  it('install service capability triggers client-cache reset but yields no MCP runtime change', async () => {
     await installCapability({
-      kind: 'rag',
-      backend: 'qdrant',
+      kind: 'service',
       name: 'main-rag',
-      image: 'qdrant/qdrant:latest',
+      image: 'x/rag:latest',
     });
     await deliverUpdateTo('http');
     // The runtime is told there are zero MCP servers (empty list, not skipped).
     expect(mockConfigureMcp).toHaveBeenCalledWith([]);
-    // RAG provider cache was invalidated so the next provider lookup picks up
-    // the freshly installed Qdrant entry.
-    expect(mockResetRag).toHaveBeenCalledOnce();
+    // Capability-client cache was invalidated so the next preprocess call
+    // picks up the freshly installed service.
+    expect(mockResetClients).toHaveBeenCalledOnce();
   });
 
   it('install ACL-restricted capability only notifies the targeted channel', async () => {
@@ -231,12 +231,12 @@ describe('capabilities subsystem — end-to-end', () => {
     expect(mockConfigureMcp).toHaveBeenCalledWith([]);
   });
 
-  it('remove RAG capability also deletes its PVC', async () => {
+  it('remove service capability with storage also deletes its PVC', async () => {
     await installCapability({
-      kind: 'rag',
-      backend: 'qdrant',
+      kind: 'service',
       name: 'main-rag',
-      image: 'qdrant/qdrant:latest',
+      image: 'x/rag:latest',
+      storage: { sizeGi: 20, mountPath: '/data' },
     });
     mockDeletePvc.mockClear();
     await removeCapability('main-rag');
@@ -246,22 +246,20 @@ describe('capabilities subsystem — end-to-end', () => {
     );
   });
 
-  it('handleCapabilitiesUpdate with RAG entry syncs it to local DB so getRagEntry can resolve it', async () => {
-    // Simulate a capabilities_update message arriving at the channel pod with a
-    // Qdrant RAG entry. The channel pod has no prior knowledge of this entry.
+  it('handleCapabilitiesUpdate with a service entry syncs it to local DB so getServiceEntries can resolve it', async () => {
+    // Simulate a capabilities_update message arriving at the channel pod with
+    // a service entry. The channel pod has no prior knowledge of this entry.
     const msg: ControlMessage = {
       command: 'capabilities_update',
       capabilities: JSON.stringify([
         {
           name: 'test-rag',
-          kind: 'rag',
-          endpoint: 'http://kubeclaw-cap-test-rag:6333',
+          kind: 'service',
+          endpoint: 'http://kubeclaw-cap-test-rag:8080',
           kindMetadata: {
-            backend: 'qdrant',
-            provider: {
-              adapter: 'vector-store',
-              embedding: { provider: 'openai' },
-            },
+            rpcs: ['preprocess'],
+            effect: 'augment',
+            order: 100,
           },
         },
       ]),
@@ -272,33 +270,31 @@ describe('capabilities subsystem — end-to-end', () => {
 
     await handleCapabilitiesUpdate(msg);
 
-    // syncCapabilitiesToLocalDb should have written the RAG entry so
-    // DirectLLMRunner.runAgent → getRagProvider() → getRagEntry() can find it.
+    // syncCapabilitiesToLocalDb should have written the service entry so
+    // buildDefaultPreprocessors() → getServiceEntries() can find it.
     const caps = getAllCapabilities();
     expect(caps).toHaveLength(1);
-    expect(caps[0].kind).toBe('rag');
+    expect(caps[0].kind).toBe('service');
     expect(caps[0].name).toBe('test-rag');
-    expect((caps[0] as { backend?: string }).backend).toBe('qdrant');
+    expect((caps[0] as { effect?: string }).effect).toBe('augment');
 
-    // The provider cache was also reset.
-    expect(mockResetRag).toHaveBeenCalledOnce();
+    // The capability-client cache was also reset.
+    expect(mockResetClients).toHaveBeenCalledOnce();
   });
 
   it('handleCapabilitiesUpdate removes stale entries no longer in the update', async () => {
-    // Seed the channel-side DB with an old RAG entry.
+    // Seed the channel-side DB with an old service entry.
     const seedMsg: ControlMessage = {
       command: 'capabilities_update',
       capabilities: JSON.stringify([
         {
           name: 'old-rag',
-          kind: 'rag',
-          endpoint: 'http://kubeclaw-cap-old-rag:6333',
+          kind: 'service',
+          endpoint: 'http://kubeclaw-cap-old-rag:8080',
           kindMetadata: {
-            backend: 'qdrant',
-            provider: {
-              adapter: 'vector-store',
-              embedding: { provider: 'openai' },
-            },
+            rpcs: ['preprocess'],
+            effect: 'augment',
+            order: 100,
           },
         },
       ]),
@@ -311,11 +307,11 @@ describe('capabilities subsystem — end-to-end', () => {
       command: 'capabilities_update',
       capabilities: JSON.stringify([]),
     };
-    mockResetRag.mockClear();
+    mockResetClients.mockClear();
     await handleCapabilitiesUpdate(updateMsg);
 
     expect(getAllCapabilities()).toHaveLength(0);
-    expect(mockResetRag).toHaveBeenCalledOnce();
+    expect(mockResetClients).toHaveBeenCalledOnce();
   });
 
   it('two installs aggregate so the channel sees both MCP servers in one update', async () => {

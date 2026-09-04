@@ -109,12 +109,6 @@ vi.mock('./tools/propose-skill.js', () => ({
   }),
 }));
 
-vi.mock('../rag/provider.js', () => ({
-  getRagProvider: vi.fn(() => ({
-    indexConversationTurn: vi.fn().mockResolvedValue(undefined),
-  })),
-}));
-
 vi.mock('./mcp-manager.js', () => ({
   McpManager: class {
     initialize = vi.fn().mockResolvedValue(undefined);

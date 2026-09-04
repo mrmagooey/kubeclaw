@@ -38,8 +38,8 @@ vi.mock('../k8s/redis-client.js', () => ({
   getSpawnToolPodStream: vi.fn().mockReturnValue('sp'),
 }));
 
-vi.mock('../rag/provider.js', () => ({
-  resetRagProvider: vi.fn(),
+vi.mock('../runtime/preprocessors/service-client.js', () => ({
+  resetCapabilityClients: vi.fn(),
 }));
 
 vi.mock('../logger.js', () => ({

@@ -3,7 +3,7 @@ import { _initTestDatabase, __resetDbForTest } from '../db.js';
 import { setCapability } from './db.js';
 import {
   getMcpEntriesAsync,
-  getTranscriptionEntry,
+  getServiceEntries,
   getWorkflowEntry,
   getHookEntries,
 } from './client.js';
@@ -17,36 +17,40 @@ beforeEach(() => {
   __resetDbForTest();
 });
 
-describe('getTranscriptionEntry', () => {
-  it('returns the first transcription entry for the channel', () => {
+describe('getServiceEntries', () => {
+  it('returns service entries for the channel, sorted by order then name', () => {
     setCapability({ kind: 'mcp', name: 'r', image: 'img-r' });
-    setCapability({ kind: 'transcription', name: 't', image: 'img-t' });
-    const entry = getTranscriptionEntry('*');
-    expect(entry?.name).toBe('t');
-    expect(entry?.kind).toBe('transcription');
+    setCapability({ kind: 'service', name: 'zeta', image: 'img-z', order: 1 });
+    setCapability({ kind: 'service', name: 'alpha', image: 'img-a', order: 1 });
+    setCapability({ kind: 'service', name: 'first', image: 'img-f', order: 0 });
+    const entries = getServiceEntries('*');
+    expect(entries.map((e) => e.name)).toEqual(['first', 'alpha', 'zeta']);
+    expect(entries.every((e) => e.kind === 'service')).toBe(true);
   });
 
-  it('returns undefined when no transcription entry exists', () => {
+  it('returns an empty array when no service entry exists', () => {
     setCapability({ kind: 'http', name: 'h', image: 'img-h' });
-    expect(getTranscriptionEntry('*')).toBeUndefined();
+    expect(getServiceEntries('*')).toEqual([]);
   });
 
   it('respects channel ACL — excludes entry scoped to a different channel', () => {
     setCapability({
-      kind: 'transcription',
-      name: 't-discord',
+      kind: 'service',
+      name: 's-discord',
       image: 'img',
       channels: ['discord'],
     });
-    expect(getTranscriptionEntry('telegram')).toBeUndefined();
-    expect(getTranscriptionEntry('discord')?.name).toBe('t-discord');
+    expect(getServiceEntries('telegram')).toEqual([]);
+    expect(getServiceEntries('discord').map((e) => e.name)).toEqual([
+      's-discord',
+    ]);
   });
 
   it('does not leak apiKey/secret/token fields in the discovery entry', () => {
-    setCapability({ kind: 'transcription', name: 'whisper', image: 'img' });
-    const entry = getTranscriptionEntry('*');
-    expect(entry).toBeDefined();
-    expect(JSON.stringify(entry)).not.toMatch(/apiKey|secret|token/i);
+    setCapability({ kind: 'service', name: 'whisper', image: 'img' });
+    const entries = getServiceEntries('*');
+    expect(entries).toHaveLength(1);
+    expect(JSON.stringify(entries[0])).not.toMatch(/apiKey|secret|token/i);
   });
 });
 

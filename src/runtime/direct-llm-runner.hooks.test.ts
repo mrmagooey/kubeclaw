@@ -135,6 +135,10 @@ vi.mock('../hooks/dispatcher.js', () => ({
   dispatchPostToolHooks: vi.fn(),
 }));
 
+vi.mock('../capabilities/client.js', () => ({
+  getServiceEntries: vi.fn().mockReturnValue([]),
+}));
+
 import {
   dispatchPreToolHooks,
   dispatchPostToolHooks,

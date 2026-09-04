@@ -18,11 +18,10 @@ const mcpSpec: CapabilitySpec = {
   allowedTools: ['get_forecast'],
 };
 
-const ragSpec: CapabilitySpec = {
-  kind: 'rag',
+const serviceSpec: CapabilitySpec = {
+  kind: 'service',
   name: 'main-rag',
   image: 'qdrant/qdrant:latest',
-  backend: 'qdrant',
   storage: { sizeGi: 20, mountPath: '/qdrant/storage' },
 };
 
@@ -47,14 +46,14 @@ describe('capabilities/db', () => {
 
   it('lists all capabilities', () => {
     setCapability(mcpSpec);
-    setCapability(ragSpec);
+    setCapability(serviceSpec);
     expect(getAllCapabilities()).toHaveLength(2);
   });
 
   it('filters by kind', () => {
     setCapability(mcpSpec);
-    setCapability(ragSpec);
-    expect(getCapabilitiesByKind('rag')).toEqual([ragSpec]);
+    setCapability(serviceSpec);
+    expect(getCapabilitiesByKind('service')).toEqual([serviceSpec]);
   });
 
   it('deletes by name', () => {

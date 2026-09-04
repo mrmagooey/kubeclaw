@@ -92,14 +92,15 @@ vi.mock('./k8s/ipc-redis.js', () => ({
     .mockReturnValue(vi.fn().mockResolvedValue({ ok: true, result: [] })),
 }));
 
-// Mock rag/provider so it doesn't attempt to import capabilities/registry →
-// capabilities/reconciler → k8s/job-runner (which needs a live cluster).
-vi.mock('./rag/provider.js', () => ({
-  resetRagProvider: vi.fn(),
-  getRagProvider: vi.fn().mockReturnValue(null),
+// Mock the capability-service client so it doesn't attempt to import
+// capabilities/registry → capabilities/reconciler → k8s/job-runner (which
+// needs a live cluster).
+vi.mock('./runtime/preprocessors/service-client.js', () => ({
+  resetCapabilityClients: vi.fn(),
+  postTurnToServices: vi.fn().mockResolvedValue(undefined),
 }));
 
-// Mock capabilities/registry transitively imported via rag/provider → capabilities/client.
+// Mock capabilities/registry transitively imported via service-client → capabilities/client.
 vi.mock('./capabilities/registry.js', () => ({
   getEntriesForChannel: vi.fn().mockReturnValue([]),
   listCapabilities: vi.fn().mockReturnValue([]),
