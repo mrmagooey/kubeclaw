@@ -1,23 +1,19 @@
 # Installing a Channel or Capability
 
-This guide is for **operators** who want to install an existing channel (Telegram, Slack, etc.) or capability (RAG, image-vision, MCP server) into a running KubeClaw deployment.
+This guide is for **operators** who want to install an existing channel (Telegram, Slack, etc.) or capability (a service, MCP server, or model server) into a running KubeClaw deployment.
 
-For developers who want to _write a brand-new channel TYPE_ (the TypeScript code), see [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md). For other dev-time customization (modifying behavior, triggers, router), use the `/customize` Claude Code skill.
+For developers who want to _write a brand-new channel TYPE_ (the code that connects to a chat platform), see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md) and [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md). For other dev-time customization (modifying behavior, triggers, router), use the `/customize` Claude Code skill.
 
 ---
 
 ## Installing a channel
 
-Every channel is a **runtime adapter** — a plain JS file shipped in the `kubeclaw-channel-src` ConfigMap and loaded at runtime by the channel-runner host. There is one install mechanism (deliver the adapter + create the channel Deployment), with two front-ends:
+Every channel is **its own OCI image** — one container that owns the whole channel pod (agent loop, LLM conversation, IPC). There is no in-cluster build step and no adapter loaded from a ConfigMap. Installing a channel means telling the orchestrator which image serves a given channel type, then deploying a named instance from it. There are two front-ends for the same steady-state result:
 
-- **(a) Interactive bootstrap** — LLM-driven credential gathering via the admin shell.
-- **(b) Declarative Helm** — deterministic, LLM-free; suitable for automation and GitOps.
+- **(a) Admin shell** — `register_channel_manifest` then `install_channel`; good for interactive use and one-off instances.
+- **(b) Declarative Helm** — `channelManifests` + `channels` values; deterministic, LLM-free, suitable for automation and GitOps.
 
-Both produce the same steady-state Deployment. Credentials reach the channel pod via environment variables sourced from its Secret.
-
-Currently available adapters: `discord`, `http`, `imessage`, `irc`, `matrix`, `oauth-webchat`, `signal`, `telegram`, `whatsapp`.
-
-For developers writing a new adapter, see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md).
+Credentials reach the channel pod via environment variables sourced from its instance Secret either way.
 
 ### Two access modes for the admin shell
 
@@ -34,58 +30,68 @@ kubectl -n kubeclaw port-forward deploy/kubeclaw-orchestrator 8080:8080
 # Open http://localhost:8080 in browser; auth with ADMIN_HTTP_USERNAME/PASSWORD
 ```
 
-### (a) Interactive bootstrap
+### (a) Admin shell: `register_channel_manifest` + `install_channel`
 
-The bootstrap flow is LLM-driven and suited for gathering credentials interactively. You need a channel manifest and a bootstrap skill in place first — these ship in `bootstrap.channelManifests` Helm values and `helm/kubeclaw/files/bootstrap-skills/`, or you can register them at runtime:
-
-```
-register_channel_manifest(type="irc", ...)
-register_bootstrap_skill(type="irc", ...)
-```
-
-Then trigger the install:
+`register_channel_manifest` points a channel type at an OCI image. It validates the image against `CHANNEL_IMAGE_ALLOWLIST`, persists the manifest to SQLite, and triggers a reconcile of the `kubeclaw-channel-manifests` ConfigMap:
 
 ```
-bootstrap_channel_from_skill(type="irc")
+register_channel_manifest(
+  channel_type="irc",
+  image="ghcr.io/kubeclaw/channel-irc:1.0.0",
+  http_port=4080,          # optional — omit if the channel doesn't serve HTTP
+)
 ```
 
-The orchestrator launches a short-lived bootstrap Job. An init container stages the adapter and runs `npm ci` deterministically. The agent then gathers credentials via one combined question and calls `commit_channel_config`. The orchestrator independently re-hashes the staged `/runtime` files and rejects the install with `MANIFEST_DIVERGENCE` if the files do not match the registered manifest hash (TOCTOU check). On success it creates the credentials Secret and the steady-state Deployment (plus Service and NetworkPolicy for channels with an `httpPort`).
+Optional fields: `jid_prefix` (defaults to `"<channel_type>:"`), `sidecar` (see [Channels with an external backend](#channels-with-an-external-backend-sidecar) below), `capabilities` (informational flags — see [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md) for the full set; no core code branches on them).
 
-**Multi-instance** — pass a distinct `instance_name` to `bootstrap_channel_from_skill`:
+Then deploy a named instance from the registered type:
 
 ```
-bootstrap_channel_from_skill(type="irc", instance_name="irc-work")
-bootstrap_channel_from_skill(type="irc", instance_name="irc-personal")
+install_channel(
+  instance_name="irc-work",
+  channel_type="irc",
+  credentials={ "IRC_SERVER": "irc.work.example.com", "IRC_NICK": "kubeclaw-work" },
+)
+```
+
+`credentials` becomes the instance's credentials Secret, injected into the pod via `envFrom`. This creates the steady-state Deployment (plus a Service and NetworkPolicy when the manifest has an `http_port`) — there is no separate bootstrap step.
+
+**Multi-instance** — call `install_channel` again with a distinct `instance_name` against the same `channel_type`:
+
+```
+install_channel(instance_name="irc-work", channel_type="irc", credentials={...})
+install_channel(instance_name="irc-personal", channel_type="irc", credentials={...})
 ```
 
 Each instance gets its own Deployment (`kubeclaw-channel-irc-work`, `kubeclaw-channel-irc-personal`) and Secret.
 
-Other useful admin shell tools: `list_channel_manifests`, `list_bootstrap_skills`, `remove_bootstrap_skill`.
+Other useful admin shell tools: `list_channel_manifests` (lists Helm-baseline and admin-registered manifests), `remove_channel` (see [Removing a channel](#removing-a-channel) below).
+
+**Upgrading a channel to a new image:** re-register the same `channel_type` with a new `image` tag via `register_channel_manifest`, then call `install_channel` again for each existing instance — it deploys the updated manifest to that instance's Deployment.
 
 ### (b) Declarative Helm
 
-For automation, GitOps, or CI, set `channels.<name>.enabled=true` with at minimum `type`, and optionally `httpPort` and `envVars`:
+For automation, GitOps, or CI, declare the image-based manifest under `channelManifests.<type>` and the instance under `channels.<name>`:
 
 ```yaml
+channelManifests:
+  http:
+    image: ghcr.io/kubeclaw/channel-http:1.0.0
+    httpPort: 3000
+
 channels:
   my-http:
     enabled: true
     type: http
     httpPort: 3000
     envVars:
-      HTTP_BASIC_USERS: 'alice:secret,bob:s3cr3t'
+      - name: HTTP_BASIC_USERS
+        key: users # from Secret kubeclaw-channel-my-http
 ```
 
-The channel pod includes a `stage-runtime` init container that copies `<type>__channel-entry.js` from the `kubeclaw-channel-src` ConfigMap and the package files from `kubeclaw-channel-manifests-baseline` into a `/runtime` emptyDir, then runs `npm ci`. The resident `channel-runner.js` then loads `/runtime/channel-entry.js`.
+Apply with `helm upgrade --install kubeclaw ./helm/kubeclaw -n kubeclaw -f your-values.yaml`. Create the instance Secret first (`kubectl create secret generic kubeclaw-channel-my-http --from-literal=users=...`), or set `optional: true` on an `envVars` entry the channel doesn't require.
 
-**Note:** the `npm ci` step needs outbound HTTPS (port 443) to the npm registry. This works out of the box with `credentialInjection.mode=off`. With `sidecar` or `istio` mode, add:
-
-```yaml
-networkPolicy:
-  extraEgressPorts: [443]
-```
-
-**Multi-instance** — use distinct keys under `channels:`:
+**Multi-instance** — use distinct keys under `channels:`, all pointing at the same `channelManifests` type via `type:`:
 
 ```yaml
 channels:
@@ -93,60 +99,66 @@ channels:
     enabled: true
     type: irc
     envVars:
-      IRC_SERVER: irc.work.example.com
-      IRC_NICK: kubeclaw-work
+      - name: IRC_SERVER
+        key: server
   irc-personal:
     enabled: true
     type: irc
     envVars:
-      IRC_SERVER: irc.libera.chat
-      IRC_NICK: kubeclaw-personal
+      - name: IRC_SERVER
+        key: server
 ```
 
-Apply with `helm upgrade --install kubeclaw ./helm/kubeclaw -n kubeclaw -f your-values.yaml`.
+See `helm/kubeclaw/values.yaml` for the full field reference on both `channelManifests` and `channels`.
 
 ### Per-channel credentials
 
-Credentials are gathered by the bootstrap dialogue (interactive) or supplied via `envVars` / a channel Secret (declarative). The table below lists what each adapter needs — note that most of these channel types are aspirational; only `http`, `irc`, and `oauth-webchat` have adapters today.
+The table below lists what each channel type needs — note that most of these channel types are aspirational; check with your operator which channel images actually exist and are published before planning around one.
 
 | Channel                  | Credentials needed                                      | Where to obtain                                                                                                                  |
-| ------------------------ | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| ------------------------ | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `http`                   | Username:password pairs                                 | None (you choose them)                                                                                                           |
 | `irc`                    | Server, nick, optional channels list                    | None (just the IRC server you want to join)                                                                                      |
-| `oauth-webchat`          | OIDC issuer, client ID, client secret, allowed emails   | Your OIDC provider (Google Workspace, Okta, etc.)                                                                                |
-| `telegram`               | Bot token                                               | Talk to [@BotFather](https://t.me/BotFather)                                                                                     |
-| `discord`                | Bot token                                               | https://discord.com/developers/applications → Bot → Token                                                                        |
-| `slack` _(aspirational)_ | Bot token + App token                                   | https://api.slack.com/apps → OAuth & Permissions / Socket Mode                                                                   |
-| `whatsapp`               | Access token, Phone Number ID, Verify Token, App Secret | Meta App Dashboard (see [WhatsApp](#whatsapp) below); requires HTTPS Ingress                                                     |
-| `signal`                 | Phone number (E.164)                                    | See [Signal](#signal) below — the signal-cli sidecar is created with the channel pod; link the device afterward via port-forward |
-| `imessage`               | BlueBubbles server URL, BlueBubbles password            | See [iMessage](#imessage) below — **requires a Mac running BlueBubbles** (https://bluebubbles.app)                               |
-| `gmail` _(aspirational)_ | OAuth credentials                                       | Google Cloud project with Gmail API enabled                                                                                      |
+| `oauth-webchat`          | OIDC issuer, client ID, client secret, allowed emails    | Your OIDC provider (Google Workspace, Okta, etc.)                                                                                |
+| `telegram`               | Bot token                                                | Talk to [@BotFather](https://t.me/BotFather)                                                                                     |
+| `discord`                | Bot token                                                | https://discord.com/developers/applications → Bot → Token                                                                        |
+| `slack` _(aspirational)_ | Bot token + App token                                    | https://api.slack.com/apps → OAuth & Permissions / Socket Mode                                                                   |
+| `whatsapp`               | Access token, Phone Number ID, Verify Token, App Secret  | Meta App Dashboard (see [WhatsApp](#whatsapp) below); requires HTTPS Ingress                                                     |
+| `signal`                 | Phone number (E.164)                                     | See [Signal](#signal) below — the signal-cli sidecar is created with the channel pod; link the device afterward via port-forward |
+| `imessage`               | BlueBubbles server URL, BlueBubbles password             | See [iMessage](#imessage) below — **requires a Mac running BlueBubbles** (https://bluebubbles.app)                               |
+| `gmail` _(aspirational)_ | OAuth credentials                                        | Google Cloud project with Gmail API enabled                                                                                      |
 
 ### Signal
 
-Signal is a **channel-runner** adapter backed by a per-channel `bbernhard/signal-cli-rest-api` sidecar. There is no separately-deployed shared Signal daemon — the sidecar is created automatically alongside the channel pod when you install a Signal instance.
+Signal is backed by a per-instance `bbernhard/signal-cli-rest-api` sidecar declared in the channel manifest. There is no separately-deployed shared Signal daemon — the sidecar is created automatically alongside the channel pod when you install a Signal instance.
 
-**What the sidecar field does:**
+**What the `sidecar` manifest field does:**
 
 - Adds a second container (`signal-backend`) to the channel pod running `bbernhard/signal-cli-rest-api:0.93`.
 - Creates a `kubeclaw-channel-<instance>-auxsession` PVC (5 GiB by default) mounted exclusively on the sidecar at `/home/.local/share/signal-cli`.
 - Injects `SIGNAL_API_URL=http://localhost:8080` into the channel container automatically (via `apiUrlEnv`).
 - Adds a per-channel `sidecar-egress` NetworkPolicy allowing outbound TCP 443 for Signal's infrastructure.
 
-The adapter has **no npm dependencies** — it uses Node's built-in `fetch` to poll and send.
-
-**Bootstrap (interactive, Path A):**
-
-Ensure the Signal manifest ships in `bootstrap.channelManifests.signal` (it is included in `values-minikube.yaml` and any overlay that inherits from it). Then:
+**Install:**
 
 ```
-# In the admin shell:
-bootstrap_channel_from_skill(type="signal")
-# Or for a named instance:
-bootstrap_channel_from_skill(type="signal", instance_name="signal-personal")
+register_channel_manifest(
+  channel_type="signal",
+  image="ghcr.io/kubeclaw/channel-signal:1.0.0",
+  sidecar={
+    "image": "bbernhard/signal-cli-rest-api:0.93",
+    "port": 8080,
+    "sessionMountPath": "/home/.local/share/signal-cli",
+    "sessionStorageGi": 5,
+    "healthPath": "/v1/health",
+    "egressPorts": [443],
+    "apiUrlEnv": "SIGNAL_API_URL"
+  },
+)
+install_channel(instance_name="signal-personal", channel_type="signal", credentials={ "SIGNAL_PHONE_NUMBER": "+61412345678" })
 ```
 
-You will be asked for the bot's E.164 phone number (e.g. `+61412345678`). That is the only credential gathered; the `SIGNAL_API_URL` is injected by the manifest and does not need to be provided.
+You will need the bot's E.164 phone number (e.g. `+61412345678`) as the only credential; the `SIGNAL_API_URL` is injected by the manifest and does not need to be provided.
 
 **Linking the device (post-install — required):**
 
@@ -172,16 +184,11 @@ Once linked, the session is durable — the `auxsession` PVC keeps the linked-de
 
 **Multi-instance:** each instance gets its own sidecar, its own `auxsession` PVC, and therefore its own Signal device. You must link each instance separately.
 
-```
-bootstrap_channel_from_skill(type="signal", instance_name="signal-personal")
-bootstrap_channel_from_skill(type="signal", instance_name="signal-work")
-```
-
-For developer notes on extending or modifying the Signal adapter, see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md#channels-with-an-external-backend-sidecar).
+For developer notes on the `sidecar` manifest field, see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md#channels-with-an-external-backend-sidecar).
 
 ### Telegram
 
-Telegram is a **channel-runner** adapter that uses [Telegraf](https://telegraf.js.org/) for long-poll updates. No sidecar or external backend is needed — the bot token is the only credential required.
+No sidecar or external backend is needed — the bot token is the only credential required.
 
 **Prerequisites:** Create a bot via [@BotFather](https://t.me/BotFather) on Telegram:
 
@@ -193,125 +200,98 @@ Telegram is a **channel-runner** adapter that uses [Telegraf](https://telegraf.j
 
 Keep this token secret — it is equivalent to a password for your bot.
 
-**Bootstrap (interactive, Path A):**
+**Admin shell:**
 
 ```
-# In the admin shell:
-bootstrap_channel_from_skill(type="telegram")
-# Or for a named instance:
-bootstrap_channel_from_skill(type="telegram", instance_name="telegram-personal")
+register_channel_manifest(channel_type="telegram", image="ghcr.io/kubeclaw/channel-telegram:1.0.0")
+install_channel(
+  instance_name="telegram-personal",
+  channel_type="telegram",
+  credentials={ "TELEGRAM_BOT_TOKEN": "7412345678:AAExampleTokenXXX" },
+)
 ```
 
-You will be prompted for `TELEGRAM_BOT_TOKEN` (and optionally `TELEGRAM_BOT_USERNAME` — the `@botname` without the `@`). The bootstrap skill re-hashes the staged runtime files before creating the Deployment and rejects the install with `MANIFEST_DIVERGENCE` if there is a discrepancy.
+`TELEGRAM_BOT_USERNAME` (the `@botname` without the `@`) is optional but recommended.
 
-**Declarative Helm (Path B):**
-
-Create a Secret first, then reference it in `values.yaml`:
-
-```bash
-kubectl create secret generic kubeclaw-channel-telegram \
-  --from-literal=TELEGRAM_BOT_TOKEN="7412345678:AAExampleTokenXXX" \
-  -n kubeclaw
-```
+**Declarative Helm:**
 
 ```yaml
-# In your values overrides:
+channelManifests:
+  telegram:
+    image: ghcr.io/kubeclaw/channel-telegram:1.0.0
+
 channels:
   telegram:
     enabled: true
     type: telegram
     envVars:
-      TELEGRAM_BOT_USERNAME: 'mybotname' # optional but recommended
+      - name: TELEGRAM_BOT_TOKEN
+        key: token
+      - name: TELEGRAM_BOT_USERNAME
+        key: username
+        optional: true
+```
+
+```bash
+kubectl create secret generic kubeclaw-channel-telegram \
+  --from-literal=token="7412345678:AAExampleTokenXXX" -n kubeclaw
 ```
 
 Apply with `helm upgrade --install kubeclaw ./helm/kubeclaw -n kubeclaw -f your-values.yaml`.
 
-**Multi-instance** — one bot per instance; use distinct keys:
+**Multi-instance:** each instance needs its own bot token (i.e. two separate bots created via @BotFather), installed as distinct `install_channel` instances or distinct `channels:` keys with their own Secrets.
 
-```yaml
-channels:
-  telegram-personal:
-    enabled: true
-    type: telegram
-  telegram-work:
-    enabled: true
-    type: telegram
-```
-
-Each instance needs its own bot token (i.e. two separate bots created via @BotFather) stored in distinct Secrets:
-
-```bash
-kubectl create secret generic kubeclaw-channel-telegram-personal \
-  --from-literal=TELEGRAM_BOT_TOKEN="<personal-bot-token>" -n kubeclaw
-kubectl create secret generic kubeclaw-channel-telegram-work \
-  --from-literal=TELEGRAM_BOT_TOKEN="<work-bot-token>" -n kubeclaw
-```
-
-**Registering chats:** After the pod starts, add the bot to the chats you want it to monitor using the normal `register_group` admin shell flow. The adapter listens for messages only in registered chats.
+**Registering chats:** After the pod starts, add the bot to the chats you want it to monitor using the normal `register_group` admin shell flow. The channel listens for messages only in registered chats.
 
 **Group trigger:** In group chats, a message must mention the assistant by name (e.g. `@Andy`) to trigger a response. Private chats respond to every message that passes the trigger pattern.
 
-For developer notes on the Telegram adapter, see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md).
-
 ### Discord
 
-Discord is a **channel-runner** adapter that uses [discord.js@14](https://discord.js.org/) and the Gateway WebSocket transport. No sidecar or external backend is needed — the bot token is the only credential required.
+No sidecar or external backend is needed — the bot token is the only credential required.
 
 **Prerequisites:** Create a bot in the Discord Developer Portal:
 
 1. Go to https://discord.com/developers/applications and click **New Application**.
 2. Give your application a name (e.g. `KubeClaw`), then go to **Bot** in the left sidebar.
-3. Click **Reset Token** to generate your bot token. Copy it — you will need it during bootstrap.
+3. Click **Reset Token** to generate your bot token. Copy it — you will need it during install.
 4. Under **Privileged Gateway Intents**, toggle **Message Content Intent** to **ON** and save.
    This step is mandatory. Without it the bot will receive empty messages in servers.
 5. Under **OAuth2 → URL Generator**, select scopes `bot` and permissions `Send Messages` and
    `Read Message History`, then use the generated URL to invite the bot to your server.
 
-**Bootstrap (interactive, Path A):**
+**Admin shell:**
 
 ```
-# In the admin shell:
-bootstrap_channel_from_skill(type="discord")
-# Or for a named instance:
-bootstrap_channel_from_skill(type="discord", instance_name="discord-personal")
+register_channel_manifest(channel_type="discord", image="ghcr.io/kubeclaw/channel-discord:1.0.0")
+install_channel(
+  instance_name="discord-personal",
+  channel_type="discord",
+  credentials={ "DISCORD_BOT_TOKEN": "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.EXAMPLE.abc123" },
+)
 ```
 
-You will be prompted for `DISCORD_BOT_TOKEN`. The bootstrap skill also validates the token
-against the Discord API (`GET /users/@me`) and reminds you to enable the Message Content Intent.
-
-**Declarative Helm (Path B):**
-
-Create a Secret first, then reference it in `values.yaml`:
-
-```bash
-kubectl create secret generic kubeclaw-channel-discord \
-  --from-literal=DISCORD_BOT_TOKEN="MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.EXAMPLE.abc123" \
-  -n kubeclaw
-```
+**Declarative Helm:**
 
 ```yaml
-# In your values overrides:
+channelManifests:
+  discord:
+    image: ghcr.io/kubeclaw/channel-discord:1.0.0
+
 channels:
   discord:
     enabled: true
     type: discord
+    envVars:
+      - name: DISCORD_BOT_TOKEN
+        key: token
 ```
 
-Apply with `helm upgrade --install kubeclaw ./helm/kubeclaw -n kubeclaw -f your-values.yaml`.
-
-**Multi-instance** — one bot per instance; use distinct keys:
-
-```yaml
-channels:
-  discord-personal:
-    enabled: true
-    type: discord
-  discord-work:
-    enabled: true
-    type: discord
+```bash
+kubectl create secret generic kubeclaw-channel-discord \
+  --from-literal=token="MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.EXAMPLE.abc123" -n kubeclaw
 ```
 
-Each instance needs its own bot token stored in a distinct Secret.
+**Multi-instance:** each instance needs its own bot token stored in a distinct Secret.
 
 **Registering channels:** After the pod starts, register the Discord channel IDs (not server IDs)
 that the bot should monitor using `register_group` in the admin shell. The JID format is
@@ -325,13 +305,9 @@ Developer Mode enabled.
 logs, the Message Content privileged intent is not enabled in the Developer Portal. Enable it
 and the bot will start receiving message text immediately (no pod restart needed).
 
-For developer notes on the Discord adapter, see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md).
-
 ### Matrix
 
-Matrix is a **channel-runner** adapter that uses [matrix-js-sdk](https://github.com/matrix-org/matrix-js-sdk) and the `/sync` long-poll transport. No sidecar or external backend is needed — three credentials are required.
-
-**IMPORTANT — Unencrypted rooms only (v1):** This adapter runs in unencrypted mode. It does **not** call `initRustCrypto()`, so end-to-end encrypted rooms (rooms with the padlock icon in Element) will not work. The bot can only send and receive messages in rooms without E2EE. This is a deliberate design choice for v1 — it avoids the complexity of key management and the `@matrix-org/matrix-sdk-crypto-wasm` native binary.
+**IMPORTANT — Unencrypted rooms only (v1):** This channel runs in unencrypted mode. It does **not** call `initRustCrypto()`, so end-to-end encrypted rooms (rooms with the padlock icon in Element) will not work. The bot can only send and receive messages in rooms without E2EE. This is a deliberate design choice for v1 — it avoids the complexity of key management and the `@matrix-org/matrix-sdk-crypto-wasm` native binary.
 
 **Prerequisites:** You need a Matrix bot account and its access token:
 
@@ -358,40 +334,19 @@ Matrix is a **channel-runner** adapter that uses [matrix-js-sdk](https://github.
 
 4. Create rooms **without** end-to-end encryption. In Element: click **+** next to Rooms → do NOT enable "Enable end-to-end encryption" when creating.
 
-**Bootstrap (Path A — interactive):**
-
-Run the bootstrap skill from the admin shell:
+**Admin shell:**
 
 ```
-bootstrap_channel_from_skill("bootstrap-matrix", instance_name="matrix-main")
-```
-
-The skill asks for:
-
-- Homeserver URL (e.g. `https://matrix.org`)
-- User ID (e.g. `@mybot:matrix.org`)
-- Access token
-
-It validates by calling `GET /_matrix/client/v3/account/whoami` with the token,
-then calls `commit_channel_config` to install the channel.
-
-**Declarative (Path B — Helm values):**
-
-```yaml
-channels:
-  - type: matrix
-    name: matrix-main
-    secretRef: kubeclaw-channel-matrix-main
-```
-
-Create the Secret:
-
-```bash
-kubectl create secret generic kubeclaw-channel-matrix-main \
-  -n kubeclaw \
-  --from-literal=MATRIX_HOMESERVER_URL=https://matrix.org \
-  --from-literal=MATRIX_USER_ID=@mybot:matrix.org \
-  --from-literal=MATRIX_ACCESS_TOKEN=syt_...
+register_channel_manifest(channel_type="matrix", image="ghcr.io/kubeclaw/channel-matrix:1.0.0")
+install_channel(
+  instance_name="matrix-main",
+  channel_type="matrix",
+  credentials={
+    "MATRIX_HOMESERVER_URL": "https://matrix.org",
+    "MATRIX_USER_ID": "@mybot:matrix.org",
+    "MATRIX_ACCESS_TOKEN": "syt_..."
+  },
+)
 ```
 
 **JID scheme:** `matrix:<roomId>` where `roomId` is the full Matrix room ID including its internal colon, e.g. `matrix:!abc123:home.server`. Find the room ID in Element: **Room Settings → Advanced → Internal room ID**.
@@ -399,41 +354,226 @@ kubectl create secret generic kubeclaw-channel-matrix-main \
 **Registering rooms:** After the channel pod starts, register rooms as KubeClaw groups using their Matrix JID:
 
 ```
-add_group(jid="matrix:!abc123:home.server", name="my-room", trigger="@Andy")
+register_group(jid="matrix:!abc123:home.server", name="my-room", trigger="@Andy")
 ```
 
 **Capabilities:** `typing`. No `inboundImages` in v1 — image messages (`m.image`) are silently dropped; only `m.text` is processed. No `markdownOutput` (plain text only). No outbound media.
 
-**Node version requirement:** The Matrix channel pod image must run Node ≥22 (required by matrix-js-sdk@41). The standard KubeClaw channel pod image satisfies this. The repo-wide `engines.node >=20` is intentionally not bumped — only the Matrix channel has this constraint.
+**Node version requirement:** The Matrix channel image must run Node ≥22 (required by matrix-js-sdk@41).
 
-For developer notes on the Matrix adapter, see [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md).
+### WhatsApp
+
+WhatsApp uses the **Meta WhatsApp Business Cloud API**. Inbound messages arrive via a webhook HTTP server (port 4080 by default); outbound messages are sent via HTTPS to `graph.facebook.com`.
+
+**HTTPS/`ingress.tls` requirement:** Meta requires that your webhook callback URL uses HTTPS. You **must** configure TLS termination at the Ingress. Without HTTPS, the Meta webhook verification handshake will fail and no inbound messages will be received.
+
+#### Meta App Setup
+
+1. Go to https://developers.facebook.com/ and create or open a **Business App**.
+2. Add the **WhatsApp** product to your app.
+3. Under **WhatsApp → API Setup**, note your **Phone Number ID** (numeric string).
+4. Create a **System User** and generate a long-lived **Access Token** with `whatsapp_business_messaging` permission.
+5. Note your **App Secret** from **App Settings → Basic**.
+6. After deploying the channel, go to **WhatsApp → Configuration → Webhooks**:
+   - Set **Callback URL** to `https://<your-domain>/webhook` (must be HTTPS)
+   - Set **Verify Token** to the value you will provide as `WHATSAPP_VERIFY_TOKEN`
+   - Click **Verify and Save**
+   - Subscribe to the **messages** webhook field
+
+#### Admin shell
+
+```
+register_channel_manifest(channel_type="whatsapp", image="ghcr.io/kubeclaw/channel-whatsapp:1.0.0", http_port=4080)
+install_channel(
+  instance_name="whatsapp-business",
+  channel_type="whatsapp",
+  credentials={
+    "WHATSAPP_ACCESS_TOKEN": "EAAxxxxxxxx...",
+    "WHATSAPP_PHONE_NUMBER_ID": "123456789012345",
+    "WHATSAPP_VERIFY_TOKEN": "my-random-verify-token",
+    "WHATSAPP_APP_SECRET": "abcdef1234567890..."
+  },
+)
+```
+
+#### Declarative Helm values
+
+```yaml
+channelManifests:
+  whatsapp:
+    image: ghcr.io/kubeclaw/channel-whatsapp:1.0.0
+    httpPort: 4080
+
+channels:
+  my-whatsapp:
+    type: whatsapp
+    enabled: true
+    httpPort: 4080
+    ingress:
+      enabled: true
+      host: whatsapp.example.com
+      # REQUIRED: Meta mandates HTTPS for webhook delivery
+      tls:
+        - secretName: whatsapp-tls
+          hosts:
+            - whatsapp.example.com
+    envVars:
+      - name: WHATSAPP_ACCESS_TOKEN
+        key: access-token
+      - name: WHATSAPP_PHONE_NUMBER_ID
+        key: phone-number-id
+      - name: WHATSAPP_VERIFY_TOKEN
+        key: verify-token
+      - name: WHATSAPP_APP_SECRET
+        key: app-secret
+```
+
+Create the Secret manually:
+
+```bash
+kubectl create secret generic kubeclaw-channel-my-whatsapp \
+  --from-literal=access-token='EAAxxxxxxxx...' \
+  --from-literal=phone-number-id='123456789012345' \
+  --from-literal=verify-token='my-random-verify-token' \
+  --from-literal=app-secret='abcdef1234567890...' \
+  -n kubeclaw
+```
+
+#### JID scheme
+
+| Conversation type | JID format                      |
+| ------------------ | -------------------------------- |
+| 1:1 chat           | `whatsapp:+14155238886` (E.164) |
+| Group chat         | `whatsapp:group.<groupId>`      |
+
+Register chats as groups using these JIDs in the orchestrator admin shell.
+
+#### Capabilities (v1)
+
+- **Text messages only** — inbound images and other media are delivered with an `[Attachment: unsupported in v1]` marker appended to any text
+- `inboundImages: false`, `outboundMedia: false`
+- No markdown rendering (plain text output)
+- **1:1 messaging only** — the Cloud API supports sending to individual E.164 numbers (`whatsapp:+14155238886`) only; outbound to group JIDs (`whatsapp:group.<id>`) is not supported and will be dropped with a warning (v1 limitation)
+
+### iMessage
+
+> **⚠️ HARD EXTERNAL PREREQUISITE — a Mac running BlueBubbles is required.**
+>
+> iMessage is Apple-hardware-only. There is no Linux/container iMessage client.
+> KubeClaw bridges iMessage through **BlueBubbles** (https://bluebubbles.app),
+> a third-party open-source macOS app that exposes iMessage via a REST API.
+> **You must run BlueBubbles on a Mac that has iMessage signed in**, and that
+> Mac must be network-reachable from the Kubernetes cluster at all times while
+> the channel is active.
+
+The channel polls the BlueBubbles REST API on an interval (default 3 s) and tracks a `lastSeen` cursor to prevent duplicate delivery. **No `httpPort`** — the channel polls outbound; no inbound webhook server is needed.
+
+#### BlueBubbles Setup
+
+1. Download and install BlueBubbles from https://bluebubbles.app on a Mac that is signed into iMessage.
+2. During BlueBubbles setup, set a **server password** and note the **server URL** (typically `http://<mac-local-ip>:<port>`).
+3. Make the BlueBubbles URL reachable from your Kubernetes cluster. Options:
+   - **Same local network**: use `http://<mac-ip>:<port>` directly.
+   - **Reverse proxy / tunnel**: use ngrok, Cloudflare Tunnel, or a self-hosted proxy to expose the BlueBubbles port with a stable URL.
+   - **Static IP or domain**: configure port forwarding on your router.
+4. Verify reachability before installing:
+   ```bash
+   curl "http://<mac-ip>:<port>/api/v1/ping?password=<your-password>"
+   # expect: {"status":200,"message":"pong"}
+   ```
+
+#### Admin shell
+
+```
+register_channel_manifest(channel_type="imessage", image="ghcr.io/kubeclaw/channel-imessage:1.0.0")
+install_channel(
+  instance_name="imessage-personal",
+  channel_type="imessage",
+  credentials={
+    "IMESSAGE_BRIDGE_URL": "http://192.168.1.50:1234",
+    "IMESSAGE_BRIDGE_PASSWORD": "your-bluebubbles-password"
+  },
+)
+```
+
+#### Declarative Helm values
+
+```yaml
+channelManifests:
+  imessage:
+    image: ghcr.io/kubeclaw/channel-imessage:1.0.0
+
+channels:
+  my-imessage:
+    type: imessage
+    enabled: true
+    # No httpPort — iMessage uses polling, not webhooks
+    envVars:
+      - name: IMESSAGE_BRIDGE_URL
+        key: bridge-url
+      - name: IMESSAGE_BRIDGE_PASSWORD
+        key: bridge-password
+```
+
+Create the Secret manually:
+
+```bash
+kubectl create secret generic kubeclaw-channel-my-imessage \
+  --from-literal=bridge-url='http://192.168.1.50:1234' \
+  --from-literal=bridge-password='your-bluebubbles-password' \
+  -n kubeclaw
+```
+
+#### JID scheme
+
+| Conversation type | JID format                       |
+| ------------------ | ---------------------------------- |
+| 1:1 (phone)        | `imessage:+14155238886` (E.164)  |
+| 1:1 (email)        | `imessage:alice@example.com`     |
+| Group chat         | `imessage:group.<chatGuid>`      |
+
+The `chatGuid` for group chats comes from the BlueBubbles API (format: `iMessage;+;<uuid>`). Use the BlueBubbles web UI or API to find the GUID of an existing group chat.
+
+Register chats as groups using these JIDs in the orchestrator admin shell.
+
+#### Capabilities (v1)
+
+- **Text messages only** — inbound images and other media are delivered with an `[Attachment: unsupported in v1]` marker prepended to any text
+- No media capabilities declared (`capabilities: {}`)
+- No markdown rendering (plain text output)
+- Polling model: messages arrive within one poll interval (default 3 s) of being sent
+
+#### Operational notes
+
+- The Mac running BlueBubbles must remain **on, awake, and connected** for the channel to function. If the Mac sleeps or BlueBubbles stops, messages will be missed until it resumes (the poll cursor will skip ahead on reconnect — missed messages are not replayed).
+- BlueBubbles handles iMessage authentication; no Apple ID credentials are stored in KubeClaw.
 
 ### Removing a channel
 
-Use the `remove_channel` admin shell tool. It deletes the full per-channel resource set — Deployment, ServiceAccount, Services (including `-metrics`), Ingress, NetworkPolicy, all Secret name variants, PVCs (`groups`, `store`, `sessions`, `runtime`, versioned runtime), and the bootstrap/upgrade Jobs. Failures are reported under a `FAILED` section; the operation never aborts early.
+Use the `remove_channel` admin shell tool. It deletes the full per-channel resource set — Deployment, ServiceAccount, Services (including `-metrics`), Ingress, NetworkPolicy, all Secret name variants, and the PVCs (`groups`, `store`, `sessions`, `auxsession`). Failures are reported under a `FAILED` section; the operation never aborts early.
 
 ```
-remove_channel(name="irc-work")
+remove_channel(instanceName="irc-work")
 ```
 
 ---
 
 ## Installing a capability
 
-Capabilities are configured via Helm values and applied with `helm upgrade`. There are two shapes depending on whether the capability is a **separate model server / MCP server** (deploy as its own pod) or an **inline preprocessing pipeline** (modifies orchestrator/channel source code).
+Capabilities are configured via Helm values and applied with `helm upgrade`, or registered at runtime via the admin shell's `install_capability` tool. There are a few shapes depending on what the capability is.
 
 ### Capability shape decision tree
 
 | If the capability is...                                                                                         | Install via...                                                                                                                                                                                                      |
-| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A separate model server you'd run anyway (Ollama LLM, image vision API)                                         | Helm values `capabilities:` map                                                                                                                                                                                     |
 | An MCP server exposing tools (calendar, weather, your own service)                                              | Helm values `mcpServers:` map                                                                                                                                                                                       |
-| Voice transcription (Whisper-class STT)                                                                         | A `transcription` capability — install the spec via the admin shell (see "Installing voice transcription" below). The channel-side preprocessor reads the `[VoiceAttachment: …]` marker and calls it automatically. |
-| An inline preprocessing pipeline (image resize, PDF text extraction) that runs inside channel/orchestrator pods | Source code change via `/customize` (see ADDING_A_CHANNEL.md for the markers contract)                                                                                                                              |
+| A preprocessing/indexing service implementing `kubeclaw.capability.v1` (RAG, voice transcription, image/PDF transforms) | A `kind: "service"` capability — install the spec via the admin shell (see "Installing a `service` capability" below).                                                                                             |
+| An inline preprocessing pipeline that runs inside channel/orchestrator pods rather than as its own service       | Source code change via `/customize` (see ADDING_A_CHANNEL.md for the markers contract)                                                                                                                              |
 
 ### `capabilities:` example — `use-local-whisper`
 
-Run a local Whisper STT server as a capability pod that channel pods can call for voice transcription:
+Run a local Whisper STT server as a plain HTTP capability pod:
 
 ```yaml
 # In your values overrides:
@@ -483,320 +623,56 @@ mcpServers:
 These previously had `/add-*` Claude skills that modified source files directly. They cannot be installed via Helm because they need to run _inside_ the channel or orchestrator pod's existing process:
 
 | Capability     | What it does                                                                       | Where to add it                                                                                 |
-| -------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| -------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `image-vision` | Reads `[ImageAttachment: ...]` markers, resizes images, rewrites to `[Image: ...]` | New module `src/preprocessing/image-vision.ts` called from the orchestrator's preprocessing job |
-| `pdf-reader`   | Extracts text from PDF attachments before the agent sees them                      | New module `src/preprocessing/pdf-reader.ts`                                                    |
-| `parallel`     | Parallel skill execution support                                                   | Orchestrator router/runtime change                                                              |
+| `pdf-reader`   | Extracts text from PDF attachments before the agent sees them                       | New module `src/preprocessing/pdf-reader.ts`                                                    |
+| `parallel`     | Parallel skill execution support                                                     | Orchestrator router/runtime change                                                              |
 
 Use the `/customize` Claude Code skill to add these; it'll ask the right questions and write the code following the existing patterns.
 
-### Installing Qdrant as a RAG capability
+### Installing a `service` capability
 
-RAG is no longer baked into the chart. Install Qdrant as a `rag` capability with
-an embedded `provider` block. The `vector-store` adapter embeds + chunks in the
-channel pod and upserts/searches Qdrant's REST API.
+The generic `kind: "service"` capability replaces the old `rag` and `transcription` kinds. Any image that implements `kubeclaw.capability.v1`'s `Preprocess`/`PostTurn`/`Health` RPCs (see [docs/PROTOCOLS.md](PROTOCOLS.md)) installs this way — a RAG service backed by Qdrant, a Whisper-class transcription service, or your own transform. Dedicated images (`kubeclaw-capability-rag`, `kubeclaw-capability-transcription`) are on the roadmap as separate repos; until they're published, point `image` at any image that speaks the protocol.
 
 Spec (passed to the admin shell `install_capability` tool):
 
 ```json
 {
-  "kind": "rag",
-  "name": "main-rag",
-  "backend": "qdrant",
-  "image": "qdrant/qdrant:latest",
-  "port": 6333,
+  "kind": "service",
+  "name": "whisper",
+  "image": "ghcr.io/kubeclaw/capability-transcription:1.0.0",
+  "port": 8080,
   "healthPath": "/healthz",
-  "storage": { "sizeGi": 20, "mountPath": "/qdrant/storage" },
-  "podSecurity": { "fsGroup": 1000, "runAsUser": 1000 },
-  "provider": {
-    "adapter": "vector-store",
-    "embedding": { "provider": "openai", "apiKeyEnv": "OPENAI_API_KEY" },
-    "topK": 5,
-    "scoreThreshold": 0.5
-  }
+  "rpcs": ["preprocess"],
+  "effect": "transform",
+  "order": 100
 }
 ```
 
-The `healthPath`, `storage`, and `port` values above match the RAG builder
-defaults, so they can be omitted; they are shown here for clarity. The
-`podSecurity` block (`fsGroup: 1000`) is required for Qdrant to own the mounted
-PVC.
+Fields (all but `kind`, `name`, `image` are optional and default as shown):
 
-The embedding API key is read from the channel pod's `OPENAI_API_KEY`
-(or `VOYAGE_API_KEY` for `provider: "voyage"`) — the raw key never appears in the
-spec. To install a backend that embeds server-side (e.g. LightRAG), use the
-`remote` adapter instead:
+- **`port`** — defaults to `8080`.
+- **`healthPath`** — defaults to `/healthz`; superseded by `probe` if both are set.
+- **`rpcs`** — RPCs of `CapabilityService` the image implements. Defaults to `["preprocess"]`.
+- **`effect`** — `"transform"` or `"augment"`. `"augment"` (the default) services get the prompt only and may prefix it; their `persistedContent` is discarded. `"transform"` services additionally receive the raw bytes of any attachment referenced by a marker in the prompt (e.g. `[VoiceAttachment: attachments/raw/a.ogg]`) — this is how a voice-transcription or image/PDF transform reads the file without its own filesystem access.
+- **`order`** — chain order among service preprocessors, ascending. Defaults to `100`.
+- **`channels`** — ACL of channel types allowed to use this capability; empty/absent means all.
 
-```json
-{
-  "kind": "rag",
-  "name": "lightrag",
-  "backend": "lightrag",
-  "image": "ghcr.io/hkuds/lightrag:latest",
-  "port": 9621,
-  "healthPath": "/health",
-  "provider": { "adapter": "remote", "queryMode": "hybrid" }
-}
-```
-
-**Note:** the RAG builder probes `/healthz` by default. Backends that expose a
-different health endpoint (e.g. LightRAG at `/health`) must set `healthPath`
-explicitly, as shown above.
-
-A backend speaking either protocol installs as pure config — no code change.
+`resources`, `storage`, `scheduling`, `podSecurity`, `command`, `args`, `envFromSecrets` follow the same shape as every other capability kind — see `src/capabilities/types.ts`.
 
 To invoke from the admin shell, describe what you want and the LLM will call
 `install_capability` with the spec. You can also pass the spec directly in
 a message: `install_capability(spec=<json above>)`.
 
 After install, use `list_capabilities` to confirm the lifecycle reaches `ready`,
-or `get_capability_logs(name="main-rag")` to diagnose startup issues.
-
-### Installing voice transcription as a `transcription` capability
-
-Voice notes arrive at channels as an audio file on the group PVC plus a
-`[VoiceAttachment: attachments/raw/<file>]` marker in the message text. Install a
-Whisper-class STT server as a `transcription` capability; the channel-side
-inbound-preprocessor chain detects the marker, reads the audio from the group PVC,
-POSTs it to the capability, and replaces the marker with `[Voice: <transcript>]`
-BEFORE the LLM turn — so the model, stored history, and RAG all see the spoken
-words, not the raw marker.
-
-Spec (passed to the admin shell `install_capability` tool / Redis IPC). This uses
-an OpenAI-compatible image, so it installs as pure config:
-
-```json
-{
-  "kind": "transcription",
-  "name": "whisper",
-  "image": "onerahmet/openai-whisper-asr-webservice:latest",
-  "port": 9000,
-  "env": { "ASR_ENGINE": "faster_whisper", "ASR_MODEL": "base.en" },
-  "resources": { "gpu": 1, "memoryRequest": "2Gi", "memoryLimit": "4Gi" },
-  "scheduling": { "runtimeClassName": "nvidia" },
-  "probe": {
-    "type": "http",
-    "path": "/health",
-    "startup": { "failureThreshold": 60, "periodSeconds": 5 }
-  },
-  "endpointScheme": "http",
-  "provider": {
-    "transcribePath": "/v1/audio/transcriptions",
-    "model": "base.en",
-    "responseField": "text",
-    "timeoutMs": 60000
-  }
-}
-```
-
-Notes:
-
-- **`port` and `probe.path`** — the builder defaults both to `9000` and `/health`
-  respectively, so they can be omitted; they are shown here for clarity.
-- **`scheduling.runtimeClassName: "nvidia"`** — required for GPU scheduling on most
-  clusters. Add `nodeSelector` and `tolerations` if your GPU nodes carry taints.
-- **`probe.startup`** (SP1) — guards liveness/readiness while the model warms up.
-  GPU images can take a minute to load weights; `failureThreshold * periodSeconds`
-  = 300 s of grace time before Kubernetes marks the pod unhealthy.
-- **`provider.transcribePath`** defaults to `/v1/audio/transcriptions` (OpenAI
-  audio API shape). For images that expose `/asr` (e.g. the ASR webservice's native
-  route), set `"transcribePath": "/asr"` and set `responseField` to match its JSON
-  response key.
-- **`provider.responseField`** defaults to `"text"`; `provider.timeoutMs` defaults
-  to `60000`. Both can be omitted when using the OpenAI-compatible shape.
-- **One transcription capability per channel** — the preprocessor picks the first
-  matching entry for the channel. To run different STT servers for different
-  channels, use disjoint `channels` ACL lists on each spec (empty/absent means all
-  channels).
-- **No raw secrets in the spec** — in-cluster STT needs no API key. If a hosted STT
-  backend requires one, store it as a K8s Secret and reference it via
-  `"envFromSecrets": ["my-stt-secret"]`; the key never appears in the spec or the
-  discovery entry.
-
-A backend speaking the OpenAI audio shape installs with no code change.
-
-To invoke from the admin shell, describe what you want and the LLM will call
-`install_capability` with the spec. You can also pass the spec directly:
-`install_capability(spec=<json above>)`.
-
-After install, use `list_capabilities` to confirm the lifecycle reaches `ready`,
 or `get_capability_logs(name="whisper")` to diagnose startup issues.
-
----
-
-### WhatsApp
-
-WhatsApp is a **channel-runner** adapter using the **Meta WhatsApp Business Cloud API**. Inbound messages arrive via a webhook HTTP server (port 4080 by default); outbound messages are sent via HTTPS to `graph.facebook.com`. No npm dependencies — native `fetch`, `node:http`, and `node:crypto` only.
-
-**HTTPS/`ingress.tls` requirement:** Meta requires that your webhook callback URL uses HTTPS. You **must** configure TLS termination at the Ingress. Without HTTPS, the Meta webhook verification handshake will fail and no inbound messages will be received.
-
-#### Meta App Setup
-
-1. Go to https://developers.facebook.com/ and create or open a **Business App**.
-2. Add the **WhatsApp** product to your app.
-3. Under **WhatsApp → API Setup**, note your **Phone Number ID** (numeric string).
-4. Create a **System User** and generate a long-lived **Access Token** with `whatsapp_business_messaging` permission.
-5. Note your **App Secret** from **App Settings → Basic**.
-6. After deploying the channel, go to **WhatsApp → Configuration → Webhooks**:
-   - Set **Callback URL** to `https://<your-domain>/webhook` (must be HTTPS)
-   - Set **Verify Token** to the value you will provide as `WHATSAPP_VERIFY_TOKEN`
-   - Click **Verify and Save**
-   - Subscribe to the **messages** webhook field
-
-#### Installing via the admin shell (interactive)
-
-```python
-bootstrap_channel_from_skill(type="whatsapp")
-# or with a custom instance name:
-bootstrap_channel_from_skill(type="whatsapp", instance_name="whatsapp-business")
-```
-
-The bootstrap skill will ask for all four credentials, validate the access token against the Graph API, and call `commit_channel_config`.
-
-#### Declarative Helm values
-
-```yaml
-channels:
-  my-whatsapp:
-    type: whatsapp
-    httpPort: 4080
-    enabled: true
-    ingress:
-      enabled: true
-      host: whatsapp.example.com
-      # REQUIRED: Meta mandates HTTPS for webhook delivery
-      tls:
-        - secretName: whatsapp-tls
-          hosts:
-            - whatsapp.example.com
-```
-
-Create the Secret manually:
-
-```bash
-kubectl create secret generic kubeclaw-channel-my-whatsapp \
-  --from-literal=WHATSAPP_ACCESS_TOKEN='EAAxxxxxxxx...' \
-  --from-literal=WHATSAPP_PHONE_NUMBER_ID='123456789012345' \
-  --from-literal=WHATSAPP_VERIFY_TOKEN='my-random-verify-token' \
-  --from-literal=WHATSAPP_APP_SECRET='abcdef1234567890...' \
-  -n kubeclaw
-```
-
-#### JID scheme
-
-| Conversation type | JID format                      |
-| ----------------- | ------------------------------- |
-| 1:1 chat          | `whatsapp:+14155238886` (E.164) |
-| Group chat        | `whatsapp:group.<groupId>`      |
-
-Register chats as groups using these JIDs in the orchestrator admin shell.
-
-#### Capabilities (v1)
-
-- **Text messages only** — inbound images and other media are delivered with an `[Attachment: unsupported in v1]` marker appended to any text
-- `inboundImages: false`, `outboundMedia: false`
-- No markdown rendering (plain text output)
-- **1:1 messaging only** — the Cloud API supports sending to individual E.164 numbers (`whatsapp:+14155238886`) only; outbound to group JIDs (`whatsapp:group.<id>`) is not supported and will be dropped with a warning (v1 limitation)
-
----
-
-### iMessage
-
-> **⚠️ HARD EXTERNAL PREREQUISITE — a Mac running BlueBubbles is required.**
->
-> iMessage is Apple-hardware-only. There is no Linux/container iMessage client.
-> KubeClaw bridges iMessage through **BlueBubbles** (https://bluebubbles.app),
-> a third-party open-source macOS app that exposes iMessage via a REST API.
-> **You must run BlueBubbles on a Mac that has iMessage signed in**, and that
-> Mac must be network-reachable from the Kubernetes cluster at all times while
-> the channel is active.
-
-iMessage is a **channel-runner** adapter. It polls the BlueBubbles REST API on an interval (default 3 s) and tracks a `lastSeen` cursor to prevent duplicate delivery. **No npm dependencies** — native `fetch` only. **No httpPort** — the adapter polls outbound; no inbound webhook server is needed.
-
-#### BlueBubbles Setup
-
-1. Download and install BlueBubbles from https://bluebubbles.app on a Mac that is signed into iMessage.
-2. During BlueBubbles setup, set a **server password** and note the **server URL** (typically `http://<mac-local-ip>:<port>`).
-3. Make the BlueBubbles URL reachable from your Kubernetes cluster. Options:
-   - **Same local network**: use `http://<mac-ip>:<port>` directly.
-   - **Reverse proxy / tunnel**: use ngrok, Cloudflare Tunnel, or a self-hosted proxy to expose the BlueBubbles port with a stable URL.
-   - **Static IP or domain**: configure port forwarding on your router.
-4. Verify reachability before bootstrapping:
-   ```bash
-   curl "http://<mac-ip>:<port>/api/v1/ping?password=<your-password>"
-   # expect: {"status":200,"message":"pong"}
-   ```
-
-#### Installing via the admin shell (interactive)
-
-```python
-bootstrap_channel_from_skill(type="imessage")
-# or with a custom instance name:
-bootstrap_channel_from_skill(type="imessage", instance_name="imessage-personal")
-```
-
-The bootstrap skill will:
-
-1. Prominently remind you of the BlueBubbles prerequisite.
-2. Ask for `IMESSAGE_BRIDGE_URL` (the full URL, e.g. `http://192.168.1.50:1234`) and `IMESSAGE_BRIDGE_PASSWORD`.
-3. Validate by calling `GET <url>/api/v1/ping` — fails fast if BlueBubbles is unreachable.
-4. Call `commit_channel_config`.
-
-#### Declarative Helm values
-
-```yaml
-channels:
-  my-imessage:
-    type: imessage
-    enabled: true
-    # No httpPort — iMessage uses polling, not webhooks
-```
-
-Create the Secret manually:
-
-```bash
-kubectl create secret generic kubeclaw-channel-my-imessage \
-  --from-literal=IMESSAGE_BRIDGE_URL='http://192.168.1.50:1234' \
-  --from-literal=IMESSAGE_BRIDGE_PASSWORD='your-bluebubbles-password' \
-  -n kubeclaw
-```
-
-Optional tuning:
-
-```bash
-# Poll interval in milliseconds (default: 3000)
-kubectl patch secret kubeclaw-channel-my-imessage \
-  --patch='{"stringData":{"IMESSAGE_POLL_MS":"5000"}}' -n kubeclaw
-```
-
-#### JID scheme
-
-| Conversation type | JID format                      |
-| ----------------- | ------------------------------- |
-| 1:1 (phone)       | `imessage:+14155238886` (E.164) |
-| 1:1 (email)       | `imessage:alice@example.com`    |
-| Group chat        | `imessage:group.<chatGuid>`     |
-
-The `chatGuid` for group chats comes from the BlueBubbles API (format: `iMessage;+;<uuid>`). Use the BlueBubbles web UI or API to find the GUID of an existing group chat.
-
-Register chats as groups using these JIDs in the orchestrator admin shell.
-
-#### Capabilities (v1)
-
-- **Text messages only** — inbound images and other media are delivered with an `[Attachment: unsupported in v1]` marker prepended to any text
-- No media capabilities declared (`capabilities: {}`)
-- No markdown rendering (plain text output)
-- Polling model: messages arrive within one poll interval (default 3 s) of being sent
-
-#### Operational notes
-
-- The Mac running BlueBubbles must remain **on, awake, and connected** for the channel to function. If the Mac sleeps or BlueBubbles stops, messages will be missed until it resumes (the poll cursor will skip ahead on reconnect — missed messages are not replayed).
-- BlueBubbles handles iMessage authentication; no Apple ID credentials are stored in KubeClaw.
 
 ---
 
 ## See also
 
-- [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md) — for developers writing a brand-new channel TYPE in TypeScript
+- [ADDING_A_CHANNEL.md](ADDING_A_CHANNEL.md) — for developers writing a brand-new channel TYPE
+- [DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md) — packaging a channel as an image
+- [PROTOCOLS.md](PROTOCOLS.md) — the wire contracts a channel or capability image must speak
 - `helm/kubeclaw/values.yaml` — full Helm value reference with inline comments
 - `/customize` Claude Code skill — for source-code customization (channel types, behavior, triggers)

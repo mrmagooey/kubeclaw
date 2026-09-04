@@ -1,6 +1,6 @@
 # Adding a Channel
 
-This guide explains how to implement a new channel as a runtime adapter. For packaging, install, and the bootstrap/Helm workflow, see [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md).
+This guide explains how to implement a new channel's `Channel` interface. For packaging it as an image and installing it, see [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md).
 
 ## Required interface
 
@@ -209,12 +209,12 @@ When your platform requires specific escaping (e.g. Telegram's `MarkdownV2`), ha
 
 ## Adapter registration
 
-Channels are **runtime adapters** — plain JS files shipped in the `kubeclaw-channel-src` ConfigMap and loaded at runtime. There are no compiled-in channel modules; `src/channels/index.ts` imports no channel code.
+A channel is built into its own image, starting from `kubeclaw-channel-template` (see [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md)). There are no compiled-in channel modules in this repo; `src/channels/index.ts` imports no channel code.
 
 An adapter must **default-export a `register(sdk)` function** that calls `sdk.registerChannel`:
 
 ```js
-// helm/kubeclaw/files/channel-src/mychannel/channel-entry.js
+// adapter/channel-entry.ts (template repo layout)
 
 class MyChannel {
   name = 'mychannel';
@@ -256,7 +256,7 @@ Pure transports (IRC, Signal) typically use only `sdk.logger` and `sdk.readEnvFi
 
 ## Packaging, install, and the full authoring workflow
 
-The adapter contract described above (the `register(sdk)` export and the `Channel` interface) is all you need to understand when writing a channel implementation. For everything else — the Helm manifest, bootstrap skill, host-selector (`hostMode`), declarative vs. interactive install, and the `remove_channel` tool — see:
+The adapter contract described above (the `register(sdk)` export and the `Channel` interface) is all you need to understand when writing a channel implementation. For everything else — building the image from the template, the channel manifest, and the `remove_channel` tool — see:
 
 **[docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md)**
 
@@ -269,7 +269,7 @@ That guide owns the full runtime-adapter packaging and install lifecycle. This g
 - [ ] `readonly capabilities` declared (even if `{}`)
 - [ ] Default-exports `register(sdk)` which calls `sdk.registerChannel('<type>', factory)`
 - [ ] Factory returns `null` when credentials are missing
-- [ ] File placed at `helm/kubeclaw/files/channel-src/<type>/channel-entry.js`
+- [ ] File placed at `adapter/channel-entry.ts` in a repo cloned from `kubeclaw-channel-template`
 - [ ] Manifest and install steps covered in `docs/DEVELOPING_A_CHANNEL.md`
 - [ ] Tests cover: message receipt, `ownsJid`, `sendMessage`, credential-missing returns null
 

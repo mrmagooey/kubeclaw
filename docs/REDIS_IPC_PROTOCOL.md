@@ -1,5 +1,13 @@
 # Redis IPC Protocol
 
+> **`proto/kubeclaw/channel/v1` is authoritative.** This document is a
+> human-readable tour of the Redis wire shapes; the `.proto` files under
+> `proto/kubeclaw/channel/v1/` (generated into `src/gen/`, see
+> [docs/PROTOCOLS.md](PROTOCOLS.md)) are the source of truth and are what the
+> orchestrator actually validates inbound messages against
+> (`src/ipc/validate.ts`). Where this document and the proto disagree, the
+> proto wins — file an issue/PR to fix the doc.
+
 KubeClaw uses Redis pub/sub channels and streams for inter-process communication (IPC) between the orchestrator, channel pods, and tool job containers. This document describes the naming conventions, message formats, and communication patterns.
 
 ## Overview
@@ -57,7 +65,7 @@ kubeclaw:tasks:{groupFolder}
 **Who writes**: Tool containers via Redis pub/sub.
 **Who reads**: Orchestrator.
 
-**Wire format**: JSON object matching `TaskRequest` interface (see below).
+**Wire format**: One of the request messages in `proto/kubeclaw/channel/v1/task_requests.proto` (see [Task requests](#task-requests) below).
 
 **Authorization**:
 
@@ -70,17 +78,20 @@ kubeclaw:tasks:{groupFolder}
 kubeclaw:control:{channelName}
 ```
 
-**Purpose**: Send control commands (reload, mcp_update) from the orchestrator to a specific channel pod.
+**Purpose**: Send control commands (`reload`, `capabilities_update`, `configure`) from the orchestrator to a specific channel pod.
 
 **Who writes**: Orchestrator.
 **Who reads**: Channel pod identified by `{channelName}`.
 
-**Wire format**: JSON object:
+**Wire format**: `ControlMessage` (`proto/kubeclaw/channel/v1/control.proto`):
 
 ```json
 {
-  "command": "reload|mcp_update",
-  "servers": "[{...}]" // only for mcp_update
+  "command": "reload|capabilities_update|configure",
+  "capabilities": "[{...}]",   // JSON-encoded CapabilityDiscoveryEntry[]; only for capabilities_update
+  "channelType": "...",        // only for configure
+  "skillDocument": "...",      // only for configure
+  "dependencies": ["..."]      // only for configure
 }
 ```
 
@@ -258,7 +269,7 @@ kubeclaw:task-requests
 **Who writes**: Tool containers.
 **Who reads**: Orchestrator (`startTaskRequestWatcher`).
 
-**Wire format**: JSON matching `TaskRequest` interface.
+**Wire format**: One of the request messages in `proto/kubeclaw/channel/v1/task_requests.proto` (e.g. `ScheduleTaskRequest`, `JobCancelRequest`) — see that file for the authoritative field list per `type`.
 
 ## Message Types and Wire Formats
 
@@ -272,7 +283,9 @@ interface AgentOutputMessage {
   jobId: string;
   groupFolder: string;
   timestamp: string;
-  payload: ContainerOutput | TaskRequest | StatusUpdate | LogMessage;
+  // 'task_request' payloads are one of the messages in
+  // proto/kubeclaw/channel/v1/task_requests.proto, not this interface.
+  payload: ContainerOutput | StatusUpdate | LogMessage;
 }
 ```
 
@@ -297,69 +310,19 @@ interface HostInputMessage {
 }
 ```
 
-### TaskRequest
+### Task requests
 
-Task management requests from agents:
-
-```typescript
-interface TaskRequest {
-  type:
-    | 'schedule_task'
-    | 'pause_task'
-    | 'resume_task'
-    | 'cancel_task'
-    | 'update_task'
-    | 'register_group'
-    | 'refresh_groups'
-    | 'deploy_channel'
-    | 'control_channel'
-    | 'deploy_mcp_server'
-    | 'remove_mcp_server'
-    | 'list_mcp_servers'
-    | 'job.cancel';
-
-  // Common fields
-  taskId?: string;
-
-  // For schedule_task, update_task
-  prompt?: string;
-  schedule_type?: 'cron' | 'interval' | 'once';
-  schedule_value?: string; // cron expression, ms, or ISO 8601 date
-  context_mode?: 'group' | 'isolated';
-  targetJid?: string;
-
-  // For register_group
-  jid?: string;
-  name?: string;
-  folder?: string;
-  trigger?: string;
-  requiresTrigger?: boolean;
-  containerConfig?: Record<string, unknown>;
-
-  // For deploy_channel
-  yaml?: string; // Kubernetes YAML to apply
-
-  // For control_channel
-  channelName?: string;
-  command?: 'reload' | 'mcp_update';
-
-  // For deploy_mcp_server
-  image?: string;
-  port?: string;
-  path?: string;
-  env?: string; // JSON-encoded
-  channels?: string; // JSON-encoded string[]
-  allowedTools?: string; // JSON-encoded string[]
-  resources?: string; // JSON-encoded
-
-  // For list_mcp_servers, job.cancel
-  resultStream?: string; // stream to write results to
-
-  // For job.cancel
-  chatJid?: string; // chat to deliver the "Cancelled" notice to
-  jobId?: string; // optional: targeted cancel of a specific tool job
-}
-```
+Task management requests from agents are defined message-by-message in
+`proto/kubeclaw/channel/v1/task_requests.proto` — `ScheduleTaskRequest`,
+`ListTasksRequest`, `CancelTaskRequest`, `PauseTaskRequest`,
+`InstallCapabilityRequest`, `RemoveCapabilityRequest`,
+`ListCapabilitiesRequest`, `SecretAddRequest`, `SecretRemoveRequest`,
+`SecretListRequest`, `CatalogListRequest`, `GroupCapabilityAddRequest`,
+`GroupCapabilityListRequest`, `GroupCapabilityRemoveRequest`,
+`JobCancelRequest`, `JobLogsRequest`. Each is a flat bag of string fields
+(strict-parsed, unknown fields rejected); the `type` field selects the
+schema. The orchestrator replies with `IpcResponse` (`{ok, error?, result?}`)
+on the request's `result_stream`.
 
 ### job.cancel
 

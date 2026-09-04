@@ -38,7 +38,7 @@ The codebase assumes you have an AI collaborator. It doesn't need to be excessiv
 
 ### First-class channels, operator-installable
 
-Channels are first-class TypeScript modules in `src/channels/`. The orchestrator's admin shell installs the ones an operator wants — see `docs/INSTALLING_A_CHANNEL.md`. Source-code contributions add new channel TYPES (the messaging-platform integration); operator deployments select from what exists. This replaces an earlier design where each channel shipped as a Claude Code skill that transformed the codebase.
+Every channel is its own OCI image, built from `kubeclaw-channel-template`. The orchestrator's admin shell installs the ones an operator wants — see `docs/INSTALLING_A_CHANNEL.md`. Source-code contributions add new channel TYPES (the messaging-platform integration) in the channel's own repo; operator deployments select from what images exist. This replaces an earlier design where each channel shipped as a Claude Code skill that transformed the codebase, and a later one where every channel was a runtime adapter shipped in-cluster via a ConfigMap.
 
 ---
 
@@ -50,10 +50,7 @@ Items contributors could pick up:
 - SMS via Twilio or similar (no `src/channels/sms.ts` today)
 
 ### Lifecycle tools for the admin shell
-- `remove_channel` and `rotate_channel_credentials` tools in `src/admin-shell.ts` — currently operators must manually `kubectl delete` the Deployment + Secret + PVCs.
-
-### First-class capability kinds
-- A `kind: 'transcription'` (e.g. Whisper) so multiple channels can share one speech-to-text pod via the capabilities subsystem instead of bolting voice handling onto each channel that supports inbound voice.
+- `rotate_channel_credentials` tool in `src/admin-shell.ts` — currently operators must manually update the instance Secret and restart the Deployment. (`remove_channel` already exists.)
 
 ---
 

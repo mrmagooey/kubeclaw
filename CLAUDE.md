@@ -14,6 +14,11 @@ Four-tier pod architecture: **Orchestrator** (high priv, only K8s API access, Re
 | `src/channels/registry.ts`          | Channel registry (self-registration at startup)            |
 | `src/k8s/ipc-redis.ts`              | Redis IPC watcher and task processing                      |
 | `src/k8s/job-runner.ts`             | Manages pod lifecycles and tool job creation                |
+| `proto/`                            | Four wire-contract packages (`channel`/`capability`/`manifest`/`credential` v1); `npm run proto:gen\|lint\|check`; see `docs/PROTOCOLS.md` |
+| `src/ipc/validate.ts`               | Strict proto3-JSON validation of inbound channel-pod IPC; rejects unknown fields |
+| `src/k8s/channel-deploy.ts`         | Deploys a channel instance's Deployment/Secret/Service/NetworkPolicy from its manifest image |
+| `src/capabilities/builders/service.ts` | Builder for the generic `kind: 'service'` capability (replaces `rag`/`transcription`) |
+| `src/runtime/preprocessors/service-preprocessor.ts` | Channel-side preprocessor calling a `service` capability's `Preprocess` RPC |
 | `src/runtime/index.ts`              | Agent runner abstraction                                   |
 | `src/router.ts`                     | Message formatting and outbound routing                    |
 | `src/config.ts`                     | Trigger pattern, paths, intervals                          |

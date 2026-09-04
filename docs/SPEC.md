@@ -97,7 +97,7 @@ KubeClaw uses a four-tier pod architecture with clear privilege separation. Each
 
 Channels are the user-facing tier of KubeClaw. Each channel runs as its own pod, owns its LLM conversation directly against provider endpoints, and communicates with users via a specific platform (WhatsApp, Telegram, HTTP, etc.).
 
-The core ships with no channels built in — each channel is installed as a [Claude Code skill](https://code.claude.com/docs/en/skills) that adds the channel code to your fork.
+The core ships with no channels built in — each channel type is its own OCI image, built from [`kubeclaw-channel-template`](https://github.com/kubeclaw/kubeclaw-channel-template) (see [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md)), and an operator installs one via the admin shell or declarative Helm values (see [docs/INSTALLING_A_CHANNEL.md](INSTALLING_A_CHANNEL.md)).
 
 ### System Diagram
 
@@ -195,48 +195,23 @@ interface Channel {
 }
 ```
 
-### Runtime Adapter Model
+### Channel Image Model
 
-Channels are **runtime adapters** — there are no compiled-in channel files. A single generic image supports all channel types; the channel is selected and customised at install time, not at build time.
+Every channel type is its own OCI image, built from `kubeclaw-channel-template`. There is no ConfigMap-delivered source and no per-manifest mode flag selecting how the pod runs — whatever the image's entrypoint does is how the channel runs. See [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md) for the authoring contract and [docs/PROTOCOLS.md](PROTOCOLS.md) section 3 for the channel pod contract the image must satisfy.
 
-Each adapter lives at `helm/kubeclaw/files/channel-src/<type>/channel-entry.js` and is shipped in the `kubeclaw-channel-src` ConfigMap. At startup the resident host (`channel-runner.js`) loads the adapter from `/runtime/channel-entry.js` (see `src/channel-sdk/load-runtime-adapter.ts`). Current adapters: `http`, `irc`, `oauth-webchat` (real channels); `http-echo`, `nanoid-echo` (echo demos); `signal` (skeleton/template).
+Internally, the template host still injects a `ChannelSdk` (built by `buildChannelSdk()` in `src/channel-sdk/index.ts`) into the adapter's `register(sdk)` export — `registerChannel`, `logger`, `readEnvFile`, `assistantName`, `groupsDir`, plus a data-facade (`config`, `history`, `tasks`, `jobs`, `audit`, `diag`, `skills`) for channels that expose REST/data endpoints. This is an implementation detail of the template, not something an operator configures.
 
-A channel-runner adapter (see [Host Selector](#host-selector) for the standalone variant) default-exports a `register(sdk)` function that calls `sdk.registerChannel()` to add its factory to the in-process registry:
-
-```javascript
-// helm/kubeclaw/files/channel-src/<type>/channel-entry.js
-export default function register(sdk) {
-  sdk.registerChannel('<type>', (opts) => new MyChannel(cfg, opts, sdk));
-}
-```
-
-`src/channels/index.ts` no longer imports any channel modules; it plays no role in adapter registration.
-
-### Channel SDK
-
-The host injects a `ChannelSdk` object (built by `buildChannelSdk()` in `src/channel-sdk/index.ts`) into every adapter's `register(sdk)` call. The surface is:
-
-- **Core:** `registerChannel`, `logger`, `readEnvFile`, `assistantName: string`, `groupsDir: string`.
-- **Data-facade** — typed pass-throughs to the host db, skill-store, and config so adapters never import `db.ts` directly: `config`, `history`, `tasks`, `jobs`, `audit`, `diag`, `skills`. Pure-transport adapters (e.g. irc) use only the core members; REST-serving adapters (e.g. http) use the full facade.
-
-### Host Selector
-
-The channel manifest (`bootstrap.channelManifests.<type>` in Helm values; `kubeclaw-channel-manifests` ConfigMap) includes a `hostMode` field:
-
-- `hostMode: standalone` — pod runs `node /app/channel-loader.js` (thin self-contained loader) using the **agent image**. A standalone adapter is **self-executing**: `channel-loader.js` does a bare `await import('/runtime/channel-entry.js')`, so the adapter runs on import (no `register(sdk)` export, no SDK injection). Used for simple self-contained channels (the `http-echo`/`nanoid-echo` demos).
-- `hostMode: channel-runner` — pod runs `node dist/channel-runner.js` (full resident host with agent loop, slash commands, IPC, and the Channel SDK) using the **orchestrator image**. A channel-runner adapter **default-exports `register(sdk)`** (the form shown above) and consumes the injected SDK. This is the form for real first-party channels; current channel-runner channels: `irc`, `oauth-webchat`, `http`.
-
-An optional `httpPort` field additionally provisions container ports, liveness (`/liveness`) + readiness (`/readyz`) probes, a ClusterIP Service `kubeclaw-channel-<inst>` (+ `-metrics`), and an ingress NetworkPolicy.
+An optional `httpPort` manifest field provisions container ports, liveness (`/liveness`) + readiness (`/readyz`) probes, a ClusterIP Service `kubeclaw-channel-<inst>` (+ `-metrics`), and an ingress NetworkPolicy.
 
 ### Install Model
 
-There is **one mechanism, two front-ends** — both produce the same steady-state pod:
+An operator points a channel type at an image and deploys a named instance from it — see [docs/INSTALLING_A_CHANNEL.md](INSTALLING_A_CHANNEL.md) for both front-ends:
 
-1. **Interactive bootstrap** (LLM-driven; for credential gathering). Admin shell tools: `register_channel_manifest`, `register_bootstrap_skill`, then `bootstrap_channel_from_skill`. A short-lived bootstrap Job runs an agent that stages the manifest, gathers credentials, and calls `commit_channel_config`; the orchestrator independently re-hashes the staged runtime files (rejects `MANIFEST_DIVERGENCE`) and creates the steady-state Deployment.
+1. **Admin shell** — `register_channel_manifest(channel_type, image, http_port?, sidecar?, capabilities?)` registers the type, then `install_channel(instance_name, channel_type, credentials)` deploys the instance's Deployment (+ Service/NetworkPolicy when `http_port` is set) directly — no staging step.
 
-2. **Declarative Helm** (deterministic; for automation/tests/operators). `channels.<name>.enabled=true` with `type`, `httpPort`, `envVars`. A `stage-runtime` init container copies the adapter from `kubeclaw-channel-src` + package files from `kubeclaw-channel-manifests-baseline` into a `/runtime` emptyDir and runs `npm ci`, then `channel-runner.js` loads `/runtime/channel-entry.js`.
+2. **Declarative Helm** (deterministic; for automation/tests/operators) — `channelManifests.<type>` (`image`, `jidPrefix?`, `httpPort?`, `sidecar?`, `capabilities?`) plus `channels.<name>` (`enabled`, `type`, `httpPort`, `envVars`).
 
-See `docs/DEVELOPING_A_CHANNEL.md` for the adapter authoring contract and `docs/INSTALLING_A_CHANNEL.md` for the operator install path.
+Channel images are gated by `orchestrator.channelImageAllowlist` / `CHANNEL_IMAGE_ALLOWLIST`.
 
 ### Key Files
 
@@ -245,10 +220,9 @@ See `docs/DEVELOPING_A_CHANNEL.md` for the adapter authoring contract and `docs/
 | `src/channels/registry.ts`                    | Channel factory registry (`registerChannel`, `getChannelFactory`, `getRegisteredChannelNames`) |
 | `src/channels/index.ts`                       | Module entry point — no longer imports channel modules        |
 | `src/types.ts`                                | `Channel` interface, `ChannelOpts`, message types             |
-| `src/channel-sdk/index.ts`                    | `buildChannelSdk()` — assembles the SDK injected into adapters |
-| `src/channel-sdk/load-runtime-adapter.ts`     | Loads `/runtime/channel-entry.js` at startup                  |
-| `src/channel-runner.ts`                       | Resident host: agent loop, slash commands, IPC, SDK wiring    |
-| `helm/kubeclaw/files/channel-src/`            | Per-type adapter files (`<type>/channel-entry.js`)            |
+| `src/channel-sdk/index.ts`                    | `buildChannelSdk()` — assembles the SDK injected into adapters (template-internal) |
+| `src/channel-manifests/reconciler.ts`         | Merges Helm-baseline + admin-registered channel manifests into the `kubeclaw-channel-manifests` ConfigMap |
+| `src/k8s/channel-deploy.ts`                   | Deploys a channel instance's Deployment/Secret/Service/NetworkPolicy straight from its manifest image |
 | `src/index.ts`                                | Orchestrator — instantiates channels, runs message loop       |
 | `src/router.ts`                               | Finds the owning channel for a JID, formats messages          |
 

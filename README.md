@@ -79,11 +79,11 @@ The codebase is small enough that Claude can safely modify it.
 
 ## Contributing
 
-Channels are runtime adapters — plain JS files at `helm/kubeclaw/files/channel-src/<type>/channel-entry.js`, shipped via the `kubeclaw-channel-src` ConfigMap. To add a new channel type:
+Every channel is its own OCI image, built from `kubeclaw-channel-template`. To add a new channel type:
 
-1. Implement the `Channel` interface from `src/types.ts` — see [docs/DEVELOPING_A_CHANNEL.md](docs/DEVELOPING_A_CHANNEL.md) for the full guide (runtime adapter model, JID conventions, capability declarations, host modes).
-2. Add the channel manifest to `bootstrap.channelManifests` in `helm/kubeclaw/values.yaml` so the admin shell can install it.
-3. Open a PR.
+1. Implement the `Channel` interface from `src/types.ts` — see [docs/DEVELOPING_A_CHANNEL.md](docs/DEVELOPING_A_CHANNEL.md) for the full guide (starting from the template, JID conventions, capability declarations, the channel pod contract).
+2. Register the image with `register_channel_manifest` (admin shell) or `channelManifests.<type>` (Helm values) so an operator can install it.
+3. Open a PR against the channel's own repo.
 
 For installing an existing channel into your own KubeClaw deployment, see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). For other source-code customization (triggers, behavior, router), use `/customize`.
 
