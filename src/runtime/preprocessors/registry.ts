@@ -1,14 +1,20 @@
 /**
  * Default inbound-preprocessor chain for a channel pod.
  *
- * Registration order: transcription (transform) then RAG (augment). The chain
- * runs all transforms before all augmenters regardless, so transcription always
- * precedes RAG; this order also pins the within-phase order.
+ * One preprocessor per discovered `service` capability that implements
+ * `preprocess`, in the chain's declared `order`. The chain (chain.ts) runs
+ * all `transform` preprocessors before all `augment` preprocessors regardless
+ * of registration order, so `order` only pins the within-effect sequence.
  */
-import { TranscriptionPreprocessor } from './transcription-preprocessor.js';
-import { RagPreprocessor } from './rag-preprocessor.js';
+import { KUBECLAW_CHANNEL } from '../../config.js';
+import { getServiceEntries } from '../../capabilities/client.js';
+import { ServicePreprocessor } from './service-preprocessor.js';
 import type { InboundPreprocessor } from './types.js';
 
-export function buildDefaultPreprocessors(): InboundPreprocessor[] {
-  return [new TranscriptionPreprocessor(), new RagPreprocessor()];
+export function buildDefaultPreprocessors(
+  channel: string = KUBECLAW_CHANNEL,
+): InboundPreprocessor[] {
+  return getServiceEntries(channel)
+    .filter((e) => e.kindMetadata.rpcs.includes('preprocess'))
+    .map((e) => new ServicePreprocessor(e, channel));
 }

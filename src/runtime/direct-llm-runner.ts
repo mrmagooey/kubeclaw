@@ -25,7 +25,7 @@ import {
 } from '../db.js';
 import { estimateMessagesTokens } from './compression/token-estimate.js';
 import { summarize } from './compression/summarizer.js';
-import { getRagProvider } from '../rag/provider.js';
+import { postTurnToServices } from './preprocessors/service-client.js';
 import { runPreprocessorChain } from './preprocessors/chain.js';
 import { buildDefaultPreprocessors } from './preprocessors/registry.js';
 import type { InboundPreprocessor } from './preprocessors/types.js';
@@ -1620,7 +1620,8 @@ export class DirectLLMRunner implements MessageRunner {
       }
 
       if (fullResponse) {
-        void getRagProvider().indexConversationTurn(
+        void postTurnToServices(
+          KUBECLAW_CHANNEL,
           input.groupFolder,
           persistedUserContent,
           fullResponse,
@@ -1628,7 +1629,7 @@ export class DirectLLMRunner implements MessageRunner {
       } else {
         logger.debug(
           { group: group.name, toolRounds },
-          'DirectLLMRunner: empty response — skipping RAG indexing',
+          'DirectLLMRunner: empty response — skipping PostTurn dispatch',
         );
       }
 

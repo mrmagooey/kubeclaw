@@ -91,7 +91,7 @@ import { detectMentionedSpecialists } from './specialists.js';
 import { SpecialistCatalogLoader } from './specialists/catalog-loader.js';
 import { ToolCatalogLoader } from './tools/catalog-loader.js';
 import type { RunAgentOverrides } from './runtime/types.js';
-import { resetRagProvider } from './rag/provider.js';
+import { resetCapabilityClients } from './runtime/preprocessors/service-client.js';
 import {
   handleSearchCommand,
   isSearchCommand,
@@ -163,8 +163,8 @@ async function publishChannelStatus(
  * The orchestrator broadcasts this whenever a capability is installed or
  * removed. The channel pod filters MCP entries out of the payload, projects
  * them to McpServerStatus shape, reconfigures the MCP runtime, and resets
- * the cached RAG provider so a newly installed Qdrant/LightRAG takes effect
- * without a pod restart.
+ * the cached capability-service clients so a newly installed service takes
+ * effect without a pod restart.
  *
  * Exported for the e2e test in capabilities-e2e.test.ts.
  */
@@ -179,10 +179,10 @@ export async function handleCapabilitiesUpdate(
       kindMetadata: {
         path?: string;
         allowedTools?: string[];
-        backend?: string;
-        provider?: import('./capabilities/types.js').RagProviderConfig;
-        hookPoints?: import('./capabilities/types.js').HookPoint[];
+        rpcs?: import('./capabilities/types.js').ServiceRpc[];
+        effect?: 'transform' | 'augment';
         order?: number;
+        hookPoints?: import('./capabilities/types.js').HookPoint[];
         failurePolicy?: 'fail' | 'ignore';
         timeoutMs?: number;
         tools?: string[];
@@ -190,11 +190,11 @@ export async function handleCapabilitiesUpdate(
     }>;
 
     // Mirror the orchestrator's authoritative capability list into this
-    // channel pod's local SQLite. Channel-pod callers like getRagEntry()
+    // channel pod's local SQLite. Channel-pod callers like getServiceEntries()
     // and getEntriesForChannel() (src/capabilities/client.ts,
     // src/capabilities/registry.ts) read from the local DB; without this
-    // sync, runtime-installed RAG (and other) capabilities never become
-    // visible to DirectLLMRunner's getRagProvider() path.
+    // sync, runtime-installed service (and other) capabilities never become
+    // visible to buildDefaultPreprocessors()'s path.
     //
     // The discovery entries received here are a subset of full
     // CapabilitySpec, so we synthesize the missing fields (image, etc.)
@@ -208,7 +208,7 @@ export async function handleCapabilitiesUpdate(
     } catch (err) {
       logger.warn(
         { err },
-        'Failed to mirror capabilities to local DB — RAG provider may still resolve to NullRagProvider',
+        'Failed to mirror capabilities to local DB — services may resolve stale',
       );
     }
 
@@ -231,9 +231,9 @@ export async function handleCapabilitiesUpdate(
     if (groupTemplates.length > 0) {
       await getDirectLLMRunner().configureGroupMcpTemplates(groupTemplates);
     }
-    // Drop the cached RAG provider so the next call re-selects against
-    // the new capability set (e.g. a newly installed Qdrant or LightRAG).
-    resetRagProvider();
+    // Drop cached capability-service clients so the next call re-selects
+    // against the new capability set (e.g. a newly installed service).
+    resetCapabilityClients();
     logger.info(
       { count: mcpServers.length, total: capabilities.length },
       'MCP servers reconfigured from capabilities_update',
@@ -258,10 +258,10 @@ interface DiscoveryEntryLite {
   kindMetadata: {
     path?: string;
     allowedTools?: string[];
-    backend?: string;
-    provider?: import('./capabilities/types.js').RagProviderConfig;
-    hookPoints?: import('./capabilities/types.js').HookPoint[];
+    rpcs?: import('./capabilities/types.js').ServiceRpc[];
+    effect?: 'transform' | 'augment';
     order?: number;
+    hookPoints?: import('./capabilities/types.js').HookPoint[];
     failurePolicy?: 'fail' | 'ignore';
     timeoutMs?: number;
     tools?: string[];
@@ -290,8 +290,8 @@ export function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
     // Endpointless kinds ('mcp-group') reach the `default: continue` arm below
     // and are never persisted here anyway. Skip before parsing: an unguarded
     // parse throws out of the whole loop, so ONE such entry discarded every
-    // other capability in the batch and left the channel with no RAG, no
-    // transcription and no hooks.
+    // other capability in the batch and left the channel with no service, no
+    // hook entries at all.
     if (typeof entry.endpoint !== 'string') {
       // Same hazard the 'hook' branch below documents: this name IS in
       // `incoming`, so the delete-stale pass above spared any previous row.
@@ -322,55 +322,18 @@ export function syncCapabilitiesToLocalDb(entries: DiscoveryEntryLite[]): void {
             : {}),
         };
         break;
-      case 'rag': {
-        const backend = entry.kindMetadata.backend;
-        const provider = entry.kindMetadata.provider;
-        // Validate the adapter; skip unknown shapes rather than write a bad row.
-        if (
-          !provider ||
-          (provider.adapter !== 'vector-store' && provider.adapter !== 'remote')
-        ) {
-          continue;
-        }
-        spec = {
-          ...common,
-          kind: 'rag',
-          backend: backend ?? 'unknown',
-          provider,
-        };
-        break;
-      }
       case 'http':
         spec = { ...common, kind: 'http' };
         break;
-      case 'transcription': {
-        // The shared kindMetadata lite type declares provider? as RagProviderConfig
-        // (used by the 'rag' case). Transcription entries also use kindMetadata.provider
-        // but carry a TranscriptionProviderConfig (no 'adapter' field). We do NOT
-        // widen the shared field — that would collapse two distinct types onto one key
-        // and mislead future readers. Instead, read the provider via a local guarded cast.
-        const provider = (
-          entry.kindMetadata as {
-            provider?: import('./capabilities/types.js').TranscriptionProviderConfig;
-          }
-        ).provider;
-        // Skip a malformed entry (no provider block) rather than write a bad row.
-        // The 'adapter' in provider check is belt-and-suspenders: RAG providers always
-        // carry 'adapter'; transcription providers never do.
-        if (
-          !provider ||
-          typeof provider !== 'object' ||
-          'adapter' in provider
-        ) {
-          continue;
-        }
+      case 'service':
         spec = {
           ...common,
-          kind: 'transcription',
-          provider,
+          kind: 'service',
+          rpcs: entry.kindMetadata.rpcs ?? ['preprocess'],
+          effect: entry.kindMetadata.effect ?? 'augment',
+          order: entry.kindMetadata.order ?? 100,
         };
         break;
-      }
       case 'hook': {
         const hookPoints = entry.kindMetadata.hookPoints;
         // Skip a malformed entry rather than write a row that dispatches nothing.
