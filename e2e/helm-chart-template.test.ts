@@ -457,7 +457,9 @@ describe.skipIf(!hasHelm)('helm template — mode=istio', () => {
     // The channel pod's URLs come from a different helper
     // (kubeclaw.llmBrokerEnv / credentialInjection.catalog.baseUrlEnvs) and
     // carry API-version suffixes that the capability-side helper doesn't.
-    const out = render('--set channels.http.enabled=true');
+    const out = render(
+      '--set channelManifests.http.image=ghcr.io/kubeclaw/channel-http:test --set channels.http.enabled=true',
+    );
     expect(out).toContain('value: "http://api.openai.com/v1"');
     expect(out).toContain('value: "http://api.anthropic.com"');
     expect(out).toContain('value: "http://openrouter.ai/api/v1"');
@@ -550,7 +552,7 @@ describe.skipIf(!hasHelm)(
   () => {
     const render = () =>
       execSync(
-        `helm template helm/kubeclaw --set credentialInjection.mode=sidecar --set namespace=kubeclaw --set channels.http.enabled=true`,
+        `helm template helm/kubeclaw --set credentialInjection.mode=sidecar --set namespace=kubeclaw --set channelManifests.http.image=ghcr.io/kubeclaw/channel-http:test --set channels.http.enabled=true`,
         { encoding: 'utf8' },
       );
 
@@ -1111,6 +1113,8 @@ describe.skipIf(!hasHelm)(
       '--set',
       'redis.password=test',
       '--set',
+      'channelManifests.http.image=ghcr.io/kubeclaw/channel-http:test',
+      '--set',
       'channels.http.enabled=true',
       '--set',
       'channels.http.type=http',
@@ -1192,7 +1196,7 @@ describe.skipIf(!hasHelm)(
       expect(result.stdout).toContain('kind: NetworkPolicy');
     });
 
-    it('channel pod renders stage-runtime init container, channel-src volume, and /runtime mount', () => {
+    it('channel pod runs the manifest image directly, with no stage-runtime init container', () => {
       const result = spawnSync(
         'helm',
         ['template', 'smoke', CHART_DIR, ...baseArgs],
@@ -1212,15 +1216,14 @@ describe.skipIf(!hasHelm)(
         'channel Deployment (kind: Deployment, name: kubeclaw-channel-http) not found',
       ).toBeDefined();
 
-      // (a) stage-runtime init container must be present.
-      expect(deployDoc).toContain('name: stage-runtime');
-
-      // (b) channel-src volume must reference the kubeclaw-channel-src ConfigMap.
-      expect(deployDoc).toContain('name: channel-src');
-      expect(deployDoc).toContain('name: kubeclaw-channel-src');
-
-      // (c) main container must mount /runtime.
-      expect(deployDoc).toContain('mountPath: /runtime');
+      // Task 8 (repo-split): the channel pod is deployed straight from its
+      // manifest image — no init container stages a runtime, and there is a
+      // single container named "channel".
+      expect(deployDoc).not.toContain('name: stage-runtime');
+      expect(deployDoc).not.toContain('name: channel-src');
+      expect(deployDoc).not.toContain('mountPath: /runtime');
+      expect(deployDoc).toContain('name: channel');
+      expect(deployDoc).toContain('image: ghcr.io/kubeclaw/channel-http:test');
     });
   },
 );
@@ -1243,27 +1246,21 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
     '--set',
     'channels.signal.type=signal',
     '--set',
-    'bootstrap.channelManifests.signal.packageJson={"name":"runtime"}',
+    'channelManifests.signal.image=ghcr.io/kubeclaw/channel-signal:test',
     '--set',
-    'bootstrap.channelManifests.signal.packageLockJson={}',
+    'channelManifests.signal.sidecar.image=registry.example.com/signal-backend:latest',
     '--set',
-    'bootstrap.channelManifests.signal.manifestHash=testhash',
+    'channelManifests.signal.sidecar.port=8080',
     '--set',
-    'bootstrap.channelManifests.signal.hostMode=channel-runner',
+    'channelManifests.signal.sidecar.sessionMountPath=/root/.local/share/signal-cli',
     '--set',
-    'bootstrap.channelManifests.signal.sidecar.image=registry.example.com/signal-backend:latest',
+    'channelManifests.signal.sidecar.sessionStorageGi=2',
     '--set',
-    'bootstrap.channelManifests.signal.sidecar.port=8080',
+    'channelManifests.signal.sidecar.healthPath=/.well-known/health',
     '--set',
-    'bootstrap.channelManifests.signal.sidecar.sessionMountPath=/root/.local/share/signal-cli',
+    'channelManifests.signal.sidecar.apiUrlEnv=SIGNAL_CLI_REST_API_URL',
     '--set',
-    'bootstrap.channelManifests.signal.sidecar.sessionStorageGi=2',
-    '--set',
-    'bootstrap.channelManifests.signal.sidecar.healthPath=/.well-known/health',
-    '--set',
-    'bootstrap.channelManifests.signal.sidecar.apiUrlEnv=SIGNAL_CLI_REST_API_URL',
-    '--set',
-    'bootstrap.channelManifests.signal.sidecar.egressPorts[0]=8080',
+    'channelManifests.signal.sidecar.egressPorts[0]=8080',
     '--set',
     'networkPolicy.enabled=true',
     '--set',
@@ -1391,6 +1388,8 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
     // Use the existing http channel base args — no sidecar manifest set for "http"
     const noSidecarArgs = [
       '--set',
+      'channelManifests.http.image=ghcr.io/kubeclaw/channel-http:test',
+      '--set',
       'channels.http.enabled=true',
       '--set',
       'channels.http.type=http',
@@ -1429,14 +1428,15 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
       'sidecar-egress NetworkPolicy should not render without sidecar',
     ).toBeUndefined();
 
-    // No fsGroup in pod securityContext
+    // Task 8 (repo-split): fsGroup: 1000 is now unconditional on every channel
+    // pod (PVC ownership for groups/store/sessions), not gated on a sidecar.
     const deployDoc = allDocs.find(
       (d) =>
         /^kind: Deployment$/m.test(d) &&
         /^\s+name: kubeclaw-channel-http$/m.test(d),
     );
     expect(deployDoc, 'http channel Deployment not found').toBeDefined();
-    expect(deployDoc).not.toContain('fsGroup');
+    expect(deployDoc).toContain('fsGroup: 1000');
 
     // Only one named container (not counting credential-sidecar in off mode)
     // channel container present, no backend container
@@ -1452,13 +1452,16 @@ describe.skipIf(!hasHelm)('channel manifest sidecar rendering', () => {
 //   2. NO kubeclaw-signal-cli StatefulSet or Service is rendered anywhere.
 //   3. SIGNAL_API_URL is injected as http://localhost:8080 (apiUrlEnv).
 //
-// We render with values-minikube.yaml (which includes the full signal sidecar
-// manifest) plus channels.signal.enabled=true to activate the channel.
+// We render with values-minikube.yaml plus channels.signal.enabled=true to
+// activate the channel. values-minikube.yaml's bootstrap.channelManifests.signal
+// entry is the old npm-manifest schema (Task 9 deletes it); the new image-based
+// channelManifests.signal entry — including the sidecar spec — is supplied here
+// via --set, mirroring "channel manifest sidecar rendering" above.
 
 describe.skipIf(!hasHelm)(
   'signal channel: per-channel sidecar migration (no shared StatefulSet)',
   () => {
-    // Use values-minikube.yaml which has the full signal sidecar manifest defined.
+    // Use values-minikube.yaml for the rest of the minikube-sized defaults.
     const MINIKUBE_VALUES = './helm/kubeclaw/values-minikube.yaml';
 
     let rendered: string;
@@ -1477,6 +1480,22 @@ describe.skipIf(!hasHelm)(
           'channels.signal.enabled=true',
           '--set',
           'channels.signal.type=signal',
+          '--set',
+          'channelManifests.signal.image=ghcr.io/kubeclaw/channel-signal:test',
+          '--set',
+          'channelManifests.signal.sidecar.image=bbernhard/signal-cli-rest-api:0.93',
+          '--set',
+          'channelManifests.signal.sidecar.port=8080',
+          '--set',
+          'channelManifests.signal.sidecar.sessionMountPath=/home/.local/share/signal-cli',
+          '--set',
+          'channelManifests.signal.sidecar.sessionStorageGi=5',
+          '--set',
+          'channelManifests.signal.sidecar.healthPath=/v1/health',
+          '--set',
+          'channelManifests.signal.sidecar.apiUrlEnv=SIGNAL_API_URL',
+          '--set',
+          'channelManifests.signal.sidecar.egressPorts[0]=443',
           '--set',
           'networkPolicy.enabled=true',
           '--set',

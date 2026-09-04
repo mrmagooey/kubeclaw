@@ -33,6 +33,8 @@ const {
   mockListToolOverrides,
   mockRegisterChannelManifest,
   mockListChannelManifestOverrides,
+  mockCreateNamespacedService,
+  mockCreateNamespacedNetworkPolicy,
 } = vi.hoisted(() => ({
   mockGetAllRegisteredGroups: vi.fn().mockReturnValue({}),
   mockSetRegisteredGroup: vi.fn(),
@@ -69,6 +71,8 @@ const {
     .mockResolvedValue({ metadata: { resourceVersion: '1' } }),
   mockReplaceNamespacedConfigMap: vi.fn().mockResolvedValue(undefined),
   mockCreateNamespacedConfigMap: vi.fn().mockResolvedValue(undefined),
+  mockCreateNamespacedService: vi.fn().mockResolvedValue(undefined),
+  mockCreateNamespacedNetworkPolicy: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('./db.js', () => ({
@@ -160,6 +164,7 @@ vi.mock('@kubernetes/client-node', () => {
     readNamespacedConfigMap: mockReadNamespacedConfigMap,
     replaceNamespacedConfigMap: mockReplaceNamespacedConfigMap,
     createNamespacedConfigMap: mockCreateNamespacedConfigMap,
+    createNamespacedService: mockCreateNamespacedService,
   };
   const mockAppsV1 = {
     readNamespacedDeployment: mockReadNamespacedDeployment,
@@ -169,7 +174,9 @@ vi.mock('@kubernetes/client-node', () => {
     replaceNamespacedDeployment: mockReplaceNamespacedDeployment,
   };
   const mockBatchV1 = {};
-  const mockNetV1 = {};
+  const mockNetV1 = {
+    createNamespacedNetworkPolicy: mockCreateNamespacedNetworkPolicy,
+  };
   class MockKubeConfig {
     loadFromCluster() {}
     loadFromDefault() {}
@@ -224,6 +231,11 @@ vi.mock('./k8s/redis-client.js', () => ({
   getRedisClient: vi.fn(() => ({
     publish: vi.fn().mockResolvedValue(1),
   })),
+  // Used by channel-lifecycle.js's watchChannelStatus (install_channel path).
+  getRedisSubscriber: vi.fn(() => ({ subscribe: vi.fn() })),
+  getChannelStatusChannel: vi.fn(
+    (name: string) => `kubeclaw:channel-status:${name}`,
+  ),
 }));
 
 // ── Import after mocks ─────────────────────────────────────────────────────
@@ -238,6 +250,7 @@ const {
 } = await import('./admin-shell.js');
 const { getRedisClient } = await import('./k8s/redis-client.js');
 const { pendingBootstrapQuestionByJob } = await import('./k8s/ipc-redis.js');
+const { mergeManifests } = await import('./channel-manifests/reconciler.js');
 const {
   bootstrapChannelFromSkill: mockBootstrapChannelFromSkill,
   waitForBootstrapJobCompletion: mockWaitForBootstrapJobCompletion,
@@ -257,6 +270,8 @@ describe('admin-shell TOOLS array', () => {
       'get_sessions',
       'clear_conversation',
       'remove_channel',
+      // Task 8 (repo-split): install a registered channel type from its image
+      'install_channel',
       // Story 178: channel manifest IPC tools
       'list_channel_manifests',
       'register_channel_manifest',
@@ -1086,6 +1101,85 @@ describe('executeTool', () => {
         channel_type: 'irc',
       });
       expect(result).toContain('Error');
+    });
+  });
+
+  // ── install_channel (Task 8: deploy a channel from its manifest image) ──────
+
+  describe('install_channel', () => {
+    beforeEach(() => {
+      vi.mocked(mergeManifests).mockReturnValue([
+        {
+          channel_type: 'irc',
+          image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+          jid_prefix: 'irc:',
+          source: 'helm-baseline',
+          registered_at: '',
+          registered_by: 'helm',
+        },
+      ]);
+    });
+
+    it('deploys the manifest image as the named instance', async () => {
+      const result = await executeTool('install_channel', {
+        instance_name: 'irc-main',
+        channel_type: 'irc',
+        credentials: { IRC_TOKEN: 'secret' },
+      });
+
+      expect(mockCreateNamespacedDeployment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: expect.objectContaining({
+            spec: expect.objectContaining({
+              template: expect.objectContaining({
+                spec: expect.objectContaining({
+                  containers: expect.arrayContaining([
+                    expect.objectContaining({
+                      name: 'channel',
+                      image: 'ghcr.io/kubeclaw/channel-irc:1.0.0',
+                    }),
+                  ]),
+                }),
+              }),
+            }),
+          }),
+        }),
+      );
+      expect(mockCreateNamespacedSecret).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: expect.objectContaining({
+            metadata: expect.objectContaining({
+              name: 'kubeclaw-channel-irc-main-credentials',
+            }),
+          }),
+        }),
+      );
+      expect(result).toContain('"ok":true');
+      expect(result).toContain('kubeclaw-channel-irc-main');
+    });
+
+    it('returns error for an unknown channel type', async () => {
+      const result = await executeTool('install_channel', {
+        instance_name: 'irc-main',
+        channel_type: 'nope',
+      });
+      expect(result).toContain('Error');
+      expect(result).toContain('unknown channel type');
+    });
+
+    it('returns error when instance_name or channel_type is missing', async () => {
+      const result = await executeTool('install_channel', {
+        channel_type: 'irc',
+      });
+      expect(result).toContain('Error');
+    });
+
+    it('returns error for an invalid instance_name', async () => {
+      const result = await executeTool('install_channel', {
+        instance_name: 'IRC-Main',
+        channel_type: 'irc',
+      });
+      expect(result).toMatch(/lowercase|alphanumeric/i);
     });
   });
 

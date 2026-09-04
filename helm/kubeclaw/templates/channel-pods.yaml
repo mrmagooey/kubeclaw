@@ -1,7 +1,7 @@
 {{- range $name, $cfg := .Values.channels }}
 {{- if $cfg.enabled }}
 {{- $type := ($cfg.type | default $name) }}
-{{- $manifest := index $.Values.bootstrap.channelManifests $type }}
+{{- $manifest := index $.Values.channelManifests $type }}
 {{- $sidecar := "" }}
 {{- if and $manifest $manifest.sidecar }}
 {{- $sidecar = $manifest.sidecar }}
@@ -30,37 +30,8 @@ spec:
       serviceAccountName: kubeclaw-channel-{{ $name }}
       {{- end }}
       securityContext:
-        runAsUser: 0
-        runAsNonRoot: false
-        seccompProfile:
-          type: RuntimeDefault
-        {{- if $sidecar }}
         fsGroup: 1000
-        {{- end }}
       initContainers:
-        - name: stage-runtime
-          image: {{ include "kubeclaw.image" (dict "root" $ "name" "kubeclaw-orchestrator") }}
-          imagePullPolicy: {{ include "kubeclaw.pullPolicy" $ }}
-          command:
-            - sh
-            - -c
-            - >-
-              if [ -f "/workspace/manifests/${KUBECLAW_CHANNEL_TYPE}.json" ]; then
-                node -e "const fs=require('fs');const t=process.env.KUBECLAW_CHANNEL_TYPE;const m=JSON.parse(fs.readFileSync('/workspace/manifests/'+t+'.json','utf8'));fs.writeFileSync('/runtime/package.json',m.packageJson);fs.writeFileSync('/runtime/package-lock.json',m.packageLockJson);fs.copyFileSync('/workspace/channel-src/'+t+'__channel-entry.js','/runtime/channel-entry.js');" &&
-                npm ci --prefix /runtime --omit=dev --ignore-scripts;
-              else
-                node -e "const fs=require('fs');const t=process.env.KUBECLAW_CHANNEL_TYPE;fs.copyFileSync('/workspace/channel-src/'+t+'__channel-entry.js','/runtime/channel-entry.js');";
-              fi
-          env:
-            - name: KUBECLAW_CHANNEL_TYPE
-              value: {{ $cfg.type | default $name }}
-          volumeMounts:
-            - name: runtime
-              mountPath: /runtime
-            - name: channel-src
-              mountPath: /workspace/channel-src
-            - name: channel-manifests
-              mountPath: /workspace/manifests
         - name: fix-permissions
           image: busybox:latest
           command:
@@ -78,9 +49,8 @@ spec:
               mountPath: /data/sessions
       containers:
         - name: channel
-          image: {{ include "kubeclaw.image" (dict "root" $ "name" "kubeclaw-orchestrator") }}
+          image: {{ $manifest.image }}
           imagePullPolicy: {{ include "kubeclaw.pullPolicy" $ }}
-          command: ["node", "dist/channel-runner.js"]
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -210,8 +180,6 @@ spec:
             timeoutSeconds: 5
           {{- end }}
           volumeMounts:
-            - name: runtime
-              mountPath: /runtime
             - name: groups
               mountPath: /app/groups
             - name: store
@@ -269,14 +237,6 @@ spec:
               readOnly: false
         {{- end }}
       volumes:
-        - name: runtime
-          emptyDir: {}
-        - name: channel-src
-          configMap:
-            name: kubeclaw-channel-src
-        - name: channel-manifests
-          configMap:
-            name: kubeclaw-channel-manifests-baseline
         - name: groups
           {{- include "kubeclaw.dataVolumeSource" (dict "root" $ "claim" (printf "kubeclaw-channel-%s-groups" $name)) | nindent 10 }}
         - name: store

@@ -10,12 +10,10 @@ const mockDeleteIngress = vi.fn();
 const mockDeleteSecret = vi.fn();
 const mockDeletePvc = vi.fn();
 const mockListPvc = vi.fn();
-const mockDeleteJob = vi.fn();
 
 vi.mock('@kubernetes/client-node', () => {
   class MockCoreV1Api {}
   class MockAppsV1Api {}
-  class MockBatchV1Api {}
   class MockNetworkingV1Api {}
 
   return {
@@ -24,9 +22,6 @@ vi.mock('@kubernetes/client-node', () => {
       makeApiClient(cls: unknown) {
         if (cls === MockAppsV1Api) {
           return { deleteNamespacedDeployment: mockDeleteDeployment };
-        }
-        if (cls === MockBatchV1Api) {
-          return { deleteNamespacedJob: mockDeleteJob };
         }
         if (cls === MockNetworkingV1Api) {
           return {
@@ -45,7 +40,6 @@ vi.mock('@kubernetes/client-node', () => {
     },
     CoreV1Api: MockCoreV1Api,
     AppsV1Api: MockAppsV1Api,
-    BatchV1Api: MockBatchV1Api,
     NetworkingV1Api: MockNetworkingV1Api,
   };
 });
@@ -70,7 +64,6 @@ function allDeletesSucceed() {
   mockDeleteIngress.mockResolvedValue({});
   mockDeleteSecret.mockResolvedValue({});
   mockDeletePvc.mockResolvedValue({});
-  mockDeleteJob.mockResolvedValue({});
   mockListPvc.mockResolvedValue({ items: [] });
 }
 /** All single-resource deletes return 404 (resource absent). */
@@ -82,7 +75,6 @@ function allDeletesAbsent() {
   mockDeleteIngress.mockRejectedValue(notFound());
   mockDeleteSecret.mockRejectedValue(notFound());
   mockDeletePvc.mockRejectedValue(notFound());
-  mockDeleteJob.mockRejectedValue(notFound());
   mockListPvc.mockResolvedValue({ items: [] });
 }
 
@@ -90,7 +82,7 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
   beforeEach(() => vi.clearAllMocks());
 
   describe('deletes every resource a channel can own (both install paths)', () => {
-    it('deletes Deployment, SA, Services, Ingress, NetworkPolicy, all Secret variants, and both bootstrap Jobs by name', async () => {
+    it('deletes Deployment, SA, Services, Ingress, NetworkPolicy, and all Secret variants by name', async () => {
       allDeletesSucceed();
       await removeChannel('http');
 
@@ -129,14 +121,6 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
           'kubeclaw-channel-http',
           'kubeclaw-channel-http-credentials',
           'kubeclaw-http-secrets',
-        ]),
-      );
-      // Initial bootstrap Job + the upgrade Job.
-      const jobNames = mockDeleteJob.mock.calls.map((c) => c[0].name);
-      expect(jobNames).toEqual(
-        expect.arrayContaining([
-          'kubeclaw-bootstrap-http',
-          'kubeclaw-bootstrap-http-upgrade',
         ]),
       );
     });
@@ -189,8 +173,6 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
           'secret/kubeclaw-channel-http',
           'secret/kubeclaw-channel-http-credentials',
           'secret/kubeclaw-http-secrets',
-          'job/kubeclaw-bootstrap-http',
-          'job/kubeclaw-bootstrap-http-upgrade',
         ]),
       );
     });
@@ -297,8 +279,6 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
           'ingress/kubeclaw-channel-gone',
           'networkpolicy/kubeclaw-channel-gone-ingress',
           'networkpolicy/kubeclaw-channel-gone-sidecar-egress',
-          'job/kubeclaw-bootstrap-gone',
-          'job/kubeclaw-bootstrap-gone-upgrade',
         ]),
       );
       expect(r2.summary).toContain('Already absent:');
@@ -308,6 +288,9 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
   describe('best-effort — one resource failing does NOT abort the rest', () => {
     it('records a non-404 error (e.g. a 403 RBAC gap) as failed and still deletes everything else', async () => {
       allDeletesSucceed();
+      mockListPvc.mockResolvedValue({
+        items: [pvcItem('kubeclaw-channel-http-groups')],
+      });
       // ServiceAccount delete fails with 403 (the exact RBAC cascade the e2e
       // exposed: with fail-fast this orphaned every later resource).
       mockDeleteServiceAccount.mockRejectedValue(
@@ -323,18 +306,19 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
         ),
       ).toBe(true);
       expect(result.summary).toContain('FAILED (could not delete):');
-      // Everything AFTER the failed SA was still deleted.
+      // Everything AFTER the failed SA was still deleted, through to the
+      // final PVC-listing step.
       expect(result.deleted).toEqual(
         expect.arrayContaining([
           'service/kubeclaw-channel-http',
           'networkpolicy/kubeclaw-channel-http-ingress',
           'secret/kubeclaw-channel-http-credentials',
-          'job/kubeclaw-bootstrap-http',
+          'persistentvolumeclaim/kubeclaw-channel-http-groups',
         ]),
       );
     });
 
-    it('a list failure (e.g. PVC list) is recorded but does not abort the Job deletes after it', async () => {
+    it('a list failure (e.g. PVC list) is recorded but does not affect resources deleted before it', async () => {
       allDeletesSucceed();
       mockListPvc.mockRejectedValue(new Error('list boom'));
       const result = await removeChannel('http');
@@ -343,7 +327,9 @@ describe('removeChannel — comprehensive name-based cleanup', () => {
           f.startsWith('persistentvolumeclaims (list)'),
         ),
       ).toBe(true);
-      expect(result.deleted).toContain('job/kubeclaw-bootstrap-http');
+      expect(result.deleted).toContain(
+        'secret/kubeclaw-channel-http-credentials',
+      );
     });
   });
 

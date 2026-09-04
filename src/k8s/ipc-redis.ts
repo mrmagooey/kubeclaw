@@ -87,8 +87,6 @@ import {
   removeCapabilityInstance,
   type ProvisionDeps,
 } from '../per-group-capabilities/provision.js';
-import { processCommitChannelConfig } from './ipc-redis-bootstrap.js';
-import type { CommitChannelConfigDeps } from './ipc-redis-bootstrap.js';
 import {
   getFindToolsStream,
   getFindToolsResultStream,
@@ -162,11 +160,6 @@ export function _resetCapabilityDepsForTest(): void {
   _capabilityDeps = null;
 }
 
-// Bootstrap deps — set by registerBootstrapDeps() called from index.ts (Story 174)
-let _bootstrapCommitDeps: CommitChannelConfigDeps | null = null;
-let _channelBaseImage = 'kubeclaw-agent:latest';
-let _bootstrapNamespace = process.env.KUBECLAW_NAMESPACE || 'kubeclaw';
-
 // SSE publisher — set by registerBootstrapSsePublisher() called from admin-shell.ts
 // so that bootstrap Redis events can be forwarded to admin SSE clients without
 // creating a circular import (admin-shell → ipc-redis, not the reverse).
@@ -203,38 +196,19 @@ export const pendingBootstrapQuestionByJob: Map<
 > = new Map();
 
 /**
- * Register bootstrap dependencies used by the commit_channel_config IPC handler.
- * Must be called before startBootstrapTaskWatcher().
- */
-export function registerBootstrapDeps(
-  deps: CommitChannelConfigDeps,
-  channelBaseImage: string,
-  namespace: string,
-): void {
-  _bootstrapCommitDeps = deps;
-  _channelBaseImage = channelBaseImage;
-  _bootstrapNamespace = namespace;
-}
-
-/**
- * Watch the kubeclaw:bootstrap-task:* pub/sub pattern for commit_channel_config
- * messages sent by bootstrap pods. Each message is handled by processCommitChannelConfig.
+ * Watch the kubeclaw:bootstrap:* pub/sub pattern for step/question/timeout/
+ * result messages published by bootstrap pods via report_step and friends,
+ * updating currentStepByJob / pendingBootstrapQuestionByJob and forwarding to
+ * the admin SSE stream.
  *
- * Story 180: also psubscribes kubeclaw:bootstrap:* to capture { type: "step" }
- * messages published by bootstrap pods via report_step, updating currentStepByJob.
+ * Task 8 (repo-split): the commit_channel_config handling that used to live
+ * here (kubeclaw:bootstrap-task:* → processCommitChannelConfig) was removed
+ * along with ipc-redis-bootstrap.ts — channels are now deployed directly from
+ * their manifest image via install_channel (src/k8s/channel-deploy.ts), not
+ * committed after an in-pod npm install.
  */
 export function startBootstrapTaskWatcher(): void {
   const subscriber = getRedisSubscriber();
-
-  // Existing: listen for commit_channel_config messages from bootstrap pods.
-  subscriber.psubscribe('kubeclaw:bootstrap-task:*', (err) => {
-    if (err)
-      logger.error({ err }, 'Failed to subscribe to bootstrap task pattern');
-    else
-      logger.info(
-        'Bootstrap task watcher subscribed (kubeclaw:bootstrap-task:*)',
-      );
-  });
 
   // Story 180: listen for step/question/commit_ack messages published on the
   // SSE-forward topic by bootstrap pods so we can update currentStepByJob.
@@ -248,34 +222,6 @@ export function startBootstrapTaskWatcher(): void {
   subscriber.on(
     'pmessage',
     (_pattern: string, channel: string, message: string) => {
-      // Handle commit_channel_config (existing path)
-      if (channel.startsWith('kubeclaw:bootstrap-task:')) {
-        if (!_bootstrapCommitDeps) {
-          logger.error(
-            { channel },
-            'commit_channel_config received but bootstrap deps not registered',
-          );
-          return;
-        }
-        try {
-          const data = JSON.parse(message);
-          if (data.type === 'commit_channel_config') {
-            void processCommitChannelConfig(
-              data,
-              _bootstrapCommitDeps,
-              _bootstrapNamespace,
-              _channelBaseImage,
-            );
-          }
-        } catch (err) {
-          logger.error(
-            { err, channel },
-            'Error processing bootstrap task message',
-          );
-        }
-        return;
-      }
-
       // Story 180: handle step messages on kubeclaw:bootstrap:<bootstrapJobId>
       if (channel.startsWith('kubeclaw:bootstrap:')) {
         const bootstrapJobId = channel.slice('kubeclaw:bootstrap:'.length);
@@ -316,11 +262,11 @@ export function startBootstrapTaskWatcher(): void {
             );
             _bootstrapSsePublisher?.('bootstrap', data.text.slice(0, 500));
           } else if (data.type === 'result' && typeof data.text === 'string') {
-            // Story 176 follow-up: terminal commit_channel_config outcomes
-            // (success, MANIFEST_DIVERGENCE rejection, and any other
-            // processing failure) published by processCommitChannelConfig
-            // in ipc-redis-bootstrap.ts. A single generic type covers all of
-            // them rather than special-casing each outcome individually.
+            // Story 176 follow-up: a generic terminal-outcome envelope (success,
+            // MANIFEST_DIVERGENCE rejection, or any other processing failure).
+            // Its only publisher (ipc-redis-bootstrap.ts's commit_channel_config
+            // handler) was removed in Task 8; kept here as a harmless generic
+            // sink in case a future bootstrap-runner.ts path reuses it.
             logger.info(
               { bootstrapJobId },
               'bootstrap commit result received; forwarding to admin SSE',

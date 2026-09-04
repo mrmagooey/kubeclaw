@@ -25,10 +25,6 @@ import { initDatabase } from './db.js';
 import * as db from './db.js';
 import { logger } from './logger.js';
 import { createLLMClient, DEFAULT_DIRECT_MODEL } from './runtime/llm-client.js';
-import {
-  patchRuntimePvc,
-  waitForDeploymentRollout,
-} from './skills/orchestrator/channel-setup.js';
 import { removeChannel } from './skills/orchestrator/channel-remove.js';
 import {
   installCapability,
@@ -66,8 +62,11 @@ import {
   loadBaselineFromDisk as loadChannelManifestBaselineFromDisk,
   mergeManifests,
   renderChannelManifestConfigMapData,
+  type ChannelManifestEntry,
   type RenderableManifest,
 } from './channel-manifests/reconciler.js';
+import { deployChannel, type ChannelDeployDeps } from './k8s/channel-deploy.js';
+import { watchChannelStatus } from './k8s/channel-lifecycle.js';
 import {
   registerBootstrapSkill,
   removeBootstrapSkill,
@@ -117,9 +116,153 @@ const kc = new k8s.KubeConfig();
 kc.loadFromCluster();
 const coreV1 = kc.makeApiClient(k8s.CoreV1Api);
 const appsV1 = kc.makeApiClient(k8s.AppsV1Api);
+const networkingV1 = kc.makeApiClient(k8s.NetworkingV1Api);
 const perGroupK8s = new RealPerGroupK8sClient(kc);
 const NAMESPACE = process.env.KUBECLAW_NAMESPACE || 'kubeclaw';
 const ORCHESTRATOR_DEPLOYMENT = 'kubeclaw-orchestrator';
+
+// ── install_channel: ChannelDeployDeps built from the module's k8s clients ──
+const channelDeployDeps: ChannelDeployDeps = {
+  createSecret: async (name: string, data: Record<string, string>) => {
+    const b64 = Object.fromEntries(
+      Object.entries(data).map(([k, v]) => [
+        k,
+        Buffer.from(v).toString('base64'),
+      ]),
+    );
+    try {
+      await coreV1.createNamespacedSecret({
+        namespace: NAMESPACE,
+        body: {
+          apiVersion: 'v1',
+          kind: 'Secret',
+          metadata: { name, namespace: NAMESPACE },
+          data: b64,
+        },
+      });
+    } catch (err: any) {
+      if (
+        err?.code === 409 ||
+        err?.statusCode === 409 ||
+        err?.body?.code === 409
+      ) {
+        await coreV1.patchNamespacedSecret({
+          name,
+          namespace: NAMESPACE,
+          body: { data: b64 },
+        });
+      } else {
+        throw err;
+      }
+    }
+  },
+  createPvc: async (name: string, sizeGi: number) => {
+    try {
+      await coreV1.createNamespacedPersistentVolumeClaim({
+        namespace: NAMESPACE,
+        body: {
+          apiVersion: 'v1',
+          kind: 'PersistentVolumeClaim',
+          metadata: { name, labels: { 'kubeclaw/channel-pvc': 'true' } },
+          spec: {
+            accessModes: ['ReadWriteOnce'],
+            resources: { requests: { storage: `${sizeGi}Gi` } },
+          },
+        },
+      });
+    } catch (err: any) {
+      if (
+        err?.code === 409 ||
+        err?.statusCode === 409 ||
+        err?.body?.code === 409
+      )
+        return;
+      throw err;
+    }
+  },
+  createDeployment: async (body) => {
+    try {
+      await appsV1.createNamespacedDeployment({ namespace: NAMESPACE, body });
+    } catch (err: any) {
+      if (
+        err?.code === 409 ||
+        err?.statusCode === 409 ||
+        err?.body?.code === 409
+      ) {
+        await appsV1.replaceNamespacedDeployment({
+          name: body.metadata!.name!,
+          namespace: NAMESPACE,
+          body,
+        });
+      } else {
+        throw err;
+      }
+    }
+  },
+  createService: async (body) => {
+    const name = body.metadata!.name!;
+    try {
+      await coreV1.createNamespacedService({ namespace: NAMESPACE, body });
+    } catch (err: any) {
+      if (
+        err?.code === 409 ||
+        err?.statusCode === 409 ||
+        err?.body?.code === 409
+      ) {
+        const existing = await coreV1.readNamespacedService({
+          name,
+          namespace: NAMESPACE,
+        });
+        await coreV1.replaceNamespacedService({
+          name,
+          namespace: NAMESPACE,
+          body: {
+            ...body,
+            metadata: {
+              ...body.metadata,
+              resourceVersion: existing.metadata?.resourceVersion,
+            },
+          },
+        });
+      } else {
+        throw err;
+      }
+    }
+  },
+  createNetworkPolicy: async (body) => {
+    const name = body.metadata!.name!;
+    try {
+      await networkingV1.createNamespacedNetworkPolicy({
+        namespace: NAMESPACE,
+        body,
+      });
+    } catch (err: any) {
+      if (
+        err?.code === 409 ||
+        err?.statusCode === 409 ||
+        err?.body?.code === 409
+      ) {
+        const existing = await networkingV1.readNamespacedNetworkPolicy({
+          name,
+          namespace: NAMESPACE,
+        });
+        await networkingV1.replaceNamespacedNetworkPolicy({
+          name,
+          namespace: NAMESPACE,
+          body: {
+            ...body,
+            metadata: {
+              ...body.metadata,
+              resourceVersion: existing.metadata?.resourceVersion,
+            },
+          },
+        });
+      } else {
+        throw err;
+      }
+    }
+  },
+};
 
 const specialistReconciler = new SpecialistReconciler({
   baselineLoader: loadBaselineFromDisk,
@@ -490,6 +633,36 @@ export const TOOLS: OpenAI.ChatCompletionTool[] = [
           },
         },
         required: ['instanceName'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'install_channel',
+      description:
+        'Deploy a registered channel type as a named instance from its image. Credentials become the instance Secret.',
+      parameters: {
+        type: 'object',
+        properties: {
+          instance_name: {
+            type: 'string',
+            description:
+              'The channel instance name to create (e.g. "irc-main"). Lowercase alphanumeric and hyphens only, max 40 chars.',
+          },
+          channel_type: {
+            type: 'string',
+            description:
+              'A channel type from list_channel_manifests (Helm baseline or admin-registered).',
+          },
+          credentials: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description:
+              'Key/value credentials written into the instance credentials Secret (envFrom).',
+          },
+        },
+        required: ['instance_name', 'channel_type'],
       },
     },
   },
@@ -1990,10 +2163,11 @@ function handleListTools(): string {
 
 // ---- Channel manifest tool handlers ----
 
-function handleListChannelManifests(): string {
+/** Helm baseline merged with SQLite admin overrides (admin wins on collision). */
+function getMergedChannelManifests(): ChannelManifestEntry[] {
   const baselineEntries = loadChannelManifestBaselineFromDisk();
   const overrideRows = listChannelManifestOverrides();
-  const overrides = overrideRows.map((row) => ({
+  const overrides: ChannelManifestEntry[] = overrideRows.map((row) => ({
     channel_type: row.channel_type,
     image: row.image,
     jid_prefix: row.jid_prefix,
@@ -2003,9 +2177,55 @@ function handleListChannelManifests(): string {
     ...(row.http_port !== undefined ? { httpPort: row.http_port } : {}),
     ...(row.sidecar !== undefined ? { sidecar: row.sidecar } : {}),
   }));
-  const merged = mergeManifests(baselineEntries, overrides);
+  return mergeManifests(baselineEntries, overrides);
+}
+
+function handleListChannelManifests(): string {
+  const merged = getMergedChannelManifests();
   if (merged.length === 0) return 'No channel manifests registered.';
   return JSON.stringify(merged, null, 2);
+}
+
+async function handleInstallChannel(input: ToolInput): Promise<string> {
+  const instanceName = input.instance_name as string | undefined;
+  const channelType = input.channel_type as string | undefined;
+  const credentials =
+    (input.credentials as Record<string, string> | undefined) ?? {};
+
+  if (!instanceName || !channelType) {
+    return 'Error: instance_name and channel_type are both required.';
+  }
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(instanceName) || instanceName.length > 40) {
+    return 'Error: instance_name must be lowercase alphanumeric with hyphens only (max 40 chars).';
+  }
+
+  const manifest = getMergedChannelManifests().find(
+    (m) => m.channel_type === channelType,
+  );
+  if (!manifest) return `Error: unknown channel type "${channelType}".`;
+
+  try {
+    await deployChannel(
+      {
+        instanceName,
+        manifest,
+        credentials,
+        namespace: NAMESPACE,
+        version: process.env.KUBECLAW_VERSION || '',
+      },
+      channelDeployDeps,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return `Error: ${msg}`;
+  }
+
+  watchChannelStatus(instanceName);
+
+  return JSON.stringify({
+    ok: true,
+    deployment: `kubeclaw-channel-${instanceName}`,
+  });
 }
 
 async function handleRegisterChannelManifest(
@@ -2349,6 +2569,8 @@ export async function executeTool(
       return handleClearConversation(input);
     case 'remove_channel':
       return handleRemoveChannel(input);
+    case 'install_channel':
+      return handleInstallChannel(input);
     case 'get_orchestrator_status':
       return handleGetOrchestratorStatus();
     case 'restart_orchestrator':

@@ -59,7 +59,7 @@ spec:
 {{- range $name, $cfg := .Values.channels }}
 {{- if $cfg.enabled }}
 {{- $type := ($cfg.type | default $name) }}
-{{- $manifest := index $.Values.bootstrap.channelManifests $type }}
+{{- $manifest := index $.Values.channelManifests $type }}
 {{- $sidecar := "" }}
 {{- if and $manifest $manifest.sidecar }}
 {{- $sidecar = $manifest.sidecar }}

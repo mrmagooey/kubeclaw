@@ -19,7 +19,6 @@
  *   - Secret          kubeclaw-<instance>-secrets            (legacy setup_channel)
  *   - PVCs            kubeclaw-channel-<instance>-{groups,store,sessions,runtime}
  *                     plus versioned runtime PVCs (…-runtime-v<N>) from upgrades
- *   - Jobs            kubeclaw-bootstrap-<instance>[-upgrade] (bootstrap/upgrade)
  */
 import * as k8s from '@kubernetes/client-node';
 
@@ -27,7 +26,6 @@ import * as k8s from '@kubernetes/client-node';
 // which throws outside a K8s cluster (e.g. during builds or tests).
 let coreV1: k8s.CoreV1Api;
 let appsV1: k8s.AppsV1Api;
-let batchV1: k8s.BatchV1Api;
 let networkingV1: k8s.NetworkingV1Api;
 function getK8sClients() {
   if (!coreV1) {
@@ -35,10 +33,9 @@ function getK8sClients() {
     kc.loadFromCluster();
     coreV1 = kc.makeApiClient(k8s.CoreV1Api);
     appsV1 = kc.makeApiClient(k8s.AppsV1Api);
-    batchV1 = kc.makeApiClient(k8s.BatchV1Api);
     networkingV1 = kc.makeApiClient(k8s.NetworkingV1Api);
   }
-  return { coreV1, appsV1, batchV1, networkingV1 };
+  return { coreV1, appsV1, networkingV1 };
 }
 
 const NAMESPACE = process.env.KUBECLAW_NAMESPACE || 'kubeclaw';
@@ -146,11 +143,6 @@ const tryDeletePvc = (name: string) =>
       namespace: NAMESPACE,
     }),
   );
-const tryDeleteJob = (name: string) =>
-  tryDelete(() =>
-    getK8sClients().batchV1.deleteNamespacedJob({ name, namespace: NAMESPACE }),
-  );
-
 /** Escape regex metacharacters (instance names are validated [a-z0-9-], but be safe). */
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -244,15 +236,6 @@ export async function removeChannel(
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     failed.push(`persistentvolumeclaims (list): ${raw.split('\n')[0]}`);
-  }
-
-  // 7. Bootstrap Jobs — the initial bootstrap Job and the upgrade Job (both
-  //    have a finished-TTL, but remove them deterministically rather than wait).
-  for (const job of [
-    `kubeclaw-bootstrap-${instanceName}`,
-    `kubeclaw-bootstrap-${instanceName}-upgrade`,
-  ]) {
-    record(`job/${job}`, await tryDeleteJob(job));
   }
 
   const deletedLines =
