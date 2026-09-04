@@ -53,7 +53,7 @@ import {
 import { CatalogInformer } from './k8s/catalog.js';
 import { startAclCleanupSweep } from './k8s/acl-manager.js';
 import { SecretManager } from './k8s/secret-manager.js';
-import { KubeConfig, CoreV1Api, BatchV1Api } from '@kubernetes/client-node';
+import { KubeConfig, CoreV1Api } from '@kubernetes/client-node';
 import { reconcileChannelManifestsOnStartup } from './admin-shell.js';
 import { KUBECLAW_NAMESPACE } from './config.js';
 import { getOutputChannel, getRedisClient } from './k8s/redis-client.js';
@@ -335,7 +335,6 @@ async function main(): Promise<void> {
   const kc = new KubeConfig();
   kc.loadFromDefault();
   const coreApi = kc.makeApiClient(CoreV1Api);
-  const batchApi = kc.makeApiClient(BatchV1Api);
 
   const catalogInformer = new CatalogInformer({
     namespace: KUBECLAW_NAMESPACE,
