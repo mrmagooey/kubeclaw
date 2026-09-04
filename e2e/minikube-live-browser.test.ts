@@ -452,8 +452,10 @@ describe('Minikube-live: browser/web tool pod spawned via LLM directive', () => 
         // Informational only — NOT a structural assertion. `sendMessage`/SSE
         // carries only the LLM's final natural-language reply text (see
         // src/router.ts routeOutbound -> channel.sendMessage(jid, text), and
-        // helm/kubeclaw/files/channel-src/http/channel-entry.js sendMessage(),
-        // which persists/streams `text` verbatim and nothing else). The raw
+        // e2e/fixtures/channel-image/channel-entry.js sendMessage() — the
+        // same http channel adapter code baked into the OCI image this task
+        // deploys the http channel from — which persists/streams `text`
+        // verbatim and nothing else). The raw
         // tool-call result array (with its `snippet` field — see
         // container/agent-runner/src/tool-server.ts:163,208) is consumed by
         // the LLM inside the agent loop and is never relayed to the channel.

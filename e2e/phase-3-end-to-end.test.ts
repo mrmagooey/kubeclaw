@@ -20,9 +20,12 @@ const NAMESPACE = getNamespace();
  * - Agent container lifecycle
  * - IPC communication
  *
- * IRC channel integration coverage lives in
- * src/channel-src/irc-adapter.test.ts (the old compiled-in IRCChannel class
- * these describe blocks tested was removed in bcfce77).
+ * IRC channel integration coverage: these describe blocks used to test the
+ * compiled-in IRCChannel class, removed in bcfce77 (2026-06-20). IRC became
+ * a runtime SDK adapter (src/channel-src/irc-adapter.test.ts), and Task 9
+ * (repo-split) then deleted that adapter and the npm bootstrap path
+ * entirely; there is currently NO unit or e2e coverage of an IRC adapter in
+ * core.
  */
 describe('Phase 3: End-to-End', () => {
   const namespace = 'kubeclaw';

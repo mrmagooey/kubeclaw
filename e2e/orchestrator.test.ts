@@ -16,12 +16,13 @@
  *
  * An 'IRC Channel Integration with Orchestrator' sub-suite lived here until
  * 2026-08-30. It imported src/channels/irc.ts, which bcfce77 (2026-06-20)
- * deleted in the runtime-adapter cutover — IRC is now an SDK adapter under
+ * deleted in the runtime-adapter cutover — IRC became an SDK adapter under
  * helm/kubeclaw/files/channel-src/irc, not a compiled-in channel class. That
  * commit removed the compiled-in module and its unit test but missed this
  * file, so those 2 tests failed with 'Cannot find module' in every run for
- * two months. Unit coverage lives in src/channel-src/irc-adapter.test.ts;
- * there is currently NO e2e coverage of the IRC adapter path.
+ * two months. Task 9 (repo-split) then deleted helm/kubeclaw/files/channel-src/
+ * entirely along with the npm bootstrap path; there is currently NO unit or
+ * e2e coverage of an IRC adapter in core.
  *
  * Prerequisites:
  * - Kubernetes cluster accessible (minikube or real)

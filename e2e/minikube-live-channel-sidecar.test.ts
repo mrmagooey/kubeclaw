@@ -135,25 +135,31 @@ beforeAll(() => {
       `channels.${INSTANCE}.envVars[0].name=HTTP_CHANNEL_USERS`,
       '--set',
       `channels.${INSTANCE}.envVars[0].key=users`,
+      // Base image for the "http" manifest (Task 10, repo-split: channels are
+      // image-based — see e2e/fixtures/channel-image/Dockerfile, a TEST
+      // FIXTURE ONLY image). Without this the "channel" container would
+      // render with an empty image.
+      '--set',
+      `channelManifests.http.image=kubeclaw-channel-http-fixture:latest`,
       // Sidecar: lightweight non-root stand-in (uid 101, serves / on :8080).
       // runAsNonRoot: true in the rendered securityContext makes the unprivileged
       // variant mandatory — plain nginx (root) would be rejected by the kubelet.
       '--set',
-      `bootstrap.channelManifests.http.sidecar.image=nginxinc/nginx-unprivileged:stable-alpine`,
+      `channelManifests.http.sidecar.image=nginxinc/nginx-unprivileged:stable-alpine`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.runAsUser=101`,
+      `channelManifests.http.sidecar.runAsUser=101`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.port=8080`,
+      `channelManifests.http.sidecar.port=8080`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.sessionMountPath=/tmp/session`,
+      `channelManifests.http.sidecar.sessionMountPath=/tmp/session`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.sessionStorageGi=1`,
+      `channelManifests.http.sidecar.sessionStorageGi=1`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.healthPath=/`,
+      `channelManifests.http.sidecar.healthPath=/`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.egressPorts={443}`,
+      `channelManifests.http.sidecar.egressPorts={443}`,
       '--set',
-      `bootstrap.channelManifests.http.sidecar.apiUrlEnv=TEST_BACKEND_URL`,
+      `channelManifests.http.sidecar.apiUrlEnv=TEST_BACKEND_URL`,
       '--show-only',
       'templates/storage.yaml',
       '--show-only',
@@ -203,9 +209,9 @@ describe.skipIf(!clusterReachable)(
       'AC1 [render+ready]: channel pod has 2 containers and auxsession PVC is Bound',
       async () => {
         // Wait for the deployment to reach readyReplicas=1. Both containers must
-        // be ready: the stage-runtime init container must have staged the adapter,
-        // and the nginx-unprivileged sidecar must have passed its readiness probe
-        // (GET / on :8080 → 200).
+        // be ready: the "channel" container running the manifest image directly
+        // (no init container — Task 10, repo-split), and the nginx-unprivileged
+        // sidecar must have passed its readiness probe (GET / on :8080 → 200).
         const ready = await (async () => {
           const deadline = Date.now() + 300_000; // 5 min — image pull may be slow
           while (Date.now() < deadline) {
@@ -238,9 +244,7 @@ describe.skipIf(!clusterReachable)(
           ]).stdout.trim();
           console.error(
             `[AC1 not Ready] pod=${pod}\n` +
-              '[stage-runtime logs]\n' +
-              kc(['logs', `pod/${pod}`, '-c', 'stage-runtime', '-n', NAMESPACE]).stdout +
-              '\n[channel logs]\n' +
+              '[channel logs]\n' +
               kc(['logs', `pod/${pod}`, '-c', 'channel', '-n', NAMESPACE, '--tail=40'])
                 .stdout +
               '\n[http-backend (sidecar) logs]\n' +

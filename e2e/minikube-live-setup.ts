@@ -16,7 +16,7 @@
  *   PASS  = livepass
  *
  * Test driver port-forwards svc/kubeclaw-channel-e2e-http →
- * localhost:KUBECLAW_LIVE_HTTP_LOCAL_PORT (bootstrapped in global setup).
+ * localhost:KUBECLAW_LIVE_HTTP_LOCAL_PORT (installed in global setup).
  */
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { readdirSync, statSync } from 'fs';
@@ -28,6 +28,7 @@ import {
   startMockLLMServer,
   stopMockLLMServer,
 } from './lib/mock-llm-server.js';
+import { runAdminToolHttp } from './lib/admin-tool-http.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const RELEASE = 'kubeclaw-live';
@@ -36,12 +37,14 @@ const CHART_DIR = './helm/kubeclaw';
 // ── KUBECLAW_LIVE_MOCK=1 ────────────────────────────────────────────────────
 // Opt-in, default OFF. When set, globalSetup:
 //   1. installs the http channel DECLARATIVELY (helm `channels.*` values)
-//      instead of running the LLM-driven bootstrap dialogue, and
+//      instead of calling the admin install_channel tool, and
 //   2. points the deployed release at the e2e mock LLM server (already used
 //      by the whole regular e2e suite — e2e/lib/mock-llm-server.ts) instead
 //      of a real provider.
-// This removes the ~100s+ LLM bootstrap dialogue and the real-provider
-// dependency for every live file that makes only K8s/DB assertions.
+// installHttpChannel() itself has no LLM in the loop (install_channel is a
+// direct tool call), so (2) is the only thing MOCK_MODE still buys the REST
+// e2e suite files that make only K8s/DB assertions — (1) exists to also
+// exercise the declarative Helm install path distinctly from install_channel.
 const MOCK_MODE = process.env.KUBECLAW_LIVE_MOCK === '1';
 // Dedicated port, distinct from the regular e2e suite's shared mock server
 // (11434) and every other port this file reserves — no reason to contend
@@ -665,10 +668,10 @@ async function helmInstall(llm: {
         'create',
         'secret',
         'generic',
-        `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`,
+        `kubeclaw-channel-${HTTP_INSTANCE}`,
         '-n',
         NAMESPACE,
-        `--from-literal=users=${HTTP_BOOTSTRAP_USERS}`,
+        `--from-literal=users=${HTTP_INSTANCE_USERS}`,
       ],
       { allowFail: true },
     );
@@ -721,24 +724,24 @@ async function helmInstall(llm: {
     ...(MOCK_MODE
       ? [
           // Declarative install (docs/INSTALLING_A_CHANNEL.md "(b) Declarative
-          // Helm") in place of the LLM-driven bootstrap dialogue. Same
-          // instance name as the bootstrap path (HTTP_BOOTSTRAP_INSTANCE) so
-          // the resulting Deployment/Service (kubeclaw-channel-e2e-http) and
-          // its label (app=kubeclaw-channel-e2e-http) are unchanged — every
-          // test file that references them keeps working unmodified. The
-          // `http` channelManifest is already declared above (bootstrap.
-          // channelManifests), so stage-runtime finds /workspace/manifests/
-          // http.json exactly as it would for the bootstrap path.
+          // Helm") in place of the admin install_channel tool call. Same
+          // instance name as the install_channel path (HTTP_INSTANCE) so the
+          // resulting Deployment/Service (kubeclaw-channel-e2e-http) and its
+          // label (app=kubeclaw-channel-e2e-http) are unchanged — every test
+          // file that references them keeps working unmodified. The `http`
+          // channelManifest (image + httpPort) is already declared above via
+          // `channelManifests.http.*`, so the channel container renders with
+          // a valid image straight from that entry.
           '--set',
-          `channels.${HTTP_BOOTSTRAP_INSTANCE}.enabled=true`,
+          `channels.${HTTP_INSTANCE}.enabled=true`,
           '--set',
-          `channels.${HTTP_BOOTSTRAP_INSTANCE}.type=http`,
+          `channels.${HTTP_INSTANCE}.type=http`,
           '--set',
-          `channels.${HTTP_BOOTSTRAP_INSTANCE}.httpPort=4080`,
+          `channels.${HTTP_INSTANCE}.httpPort=4080`,
           '--set',
-          `channels.${HTTP_BOOTSTRAP_INSTANCE}.envVars[0].name=HTTP_CHANNEL_USERS`,
+          `channels.${HTTP_INSTANCE}.envVars[0].name=HTTP_CHANNEL_USERS`,
           '--set',
-          `channels.${HTTP_BOOTSTRAP_INSTANCE}.envVars[0].key=users`,
+          `channels.${HTTP_INSTANCE}.envVars[0].key=users`,
         ]
       : []),
     // Note: the test MCP capability is installed at RUNTIME from the test
@@ -794,23 +797,22 @@ async function helmInstall(llm: {
     // Used by e2e/minikube-live-researcher.test.ts.
     '--set-json',
     'specialists=[{"name":"Researcher","prompt":"You are a web-research specialist. When given a topic or question:\\n1. Search for relevant, current information using available search tools.\\n2. Fetch and read promising sources to gather details.\\n3. Synthesise findings into a concise, structured summary with:\\n   - A one-paragraph executive summary.\\n   - Key facts as a bulleted list.\\n   - Source URLs cited inline.\\nStay factual; note when information is uncertain or conflicting.\\n","triggers":["researcher"],"llmProvider":"openrouter","tools":["web_search","web_fetch"]}]',
-    // Bootstrap http-echo + nanoid-echo + irc + oauth-webchat + http manifests + skills —
-    // installed at chart-time so the orchestrator's baseline reconciler picks them up at startup.
-    // http-echo used by e2e/minikube-live-bootstrap-channel-http-echo.test.ts.
-    // nanoid-echo used by e2e/minikube-live-channel-src-push.test.ts.
-    // http bootstrapped in global setup (bootstrapHttpChannel) for the REST e2e suite.
-    '--set-json',
-    'bootstrap.channelManifests={"http-echo":{"packageJson":"{\\"name\\":\\"http-echo-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{}}","packageLockJson":"{\\"name\\":\\"http-echo-runtime\\",\\"version\\":\\"1.0.0\\",\\"lockfileVersion\\":3,\\"requires\\":true,\\"packages\\":{\\"\\":{\\"name\\":\\"http-echo-runtime\\",\\"version\\":\\"1.0.0\\"}}}","manifestHash":"edbb5411113738f81dcb0b203fcf41fbc12197bff9a64d80bb0d7641a18a9961"},"nanoid-echo":{"packageJson":"{\\"name\\":\\"nanoid-echo-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"nanoid\\":\\"5.0.7\\"}}","packageLockJson":"{\\"name\\":\\"nanoid-echo-runtime\\",\\"version\\":\\"1.0.0\\",\\"lockfileVersion\\":3,\\"requires\\":true,\\"packages\\":{\\"\\": {\\"name\\":\\"nanoid-echo-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"nanoid\\":\\"5.0.7\\"}},\\"node_modules/nanoid\\":{\\"version\\":\\"5.0.7\\",\\"resolved\\":\\"https://registry.npmjs.org/nanoid/-/nanoid-5.0.7.tgz\\",\\"integrity\\":\\"sha512-oLxFY2gd2IqnjcYyOXD8XGCftpGtZP2AbHbOkthDkvRywH5ayNtPVy9YlOPcHckXzbLTCHpkb7FB+yuxKV13pQ==\\",\\"funding\\":[{\\"type\\":\\"github\\",\\"url\\":\\"https://github.com/sponsors/ai\\"}],\\"license\\":\\"MIT\\",\\"bin\\":{\\"nanoid\\":\\"bin/nanoid.js\\"},\\"engines\\":{\\"node\\":\\"^18 || >=20\\"}}}}","manifestHash":"eed310417fb4b8d830ab79c719aca128293e065601a0bdbf575a1ab05b2962c5"},"irc":{"packageJson":"{\\"name\\":\\"irc-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"irc-upd\\":\\"0.11.0\\"}}","packageLockJson":"{\\"name\\":\\"irc-runtime\\",\\"version\\":\\"1.0.0\\",\\"lockfileVersion\\":3,\\"requires\\":true,\\"packages\\":{\\"\\":{\\"name\\":\\"irc-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"irc-upd\\":\\"0.11.0\\"}},\\"node_modules/chardet\\":{\\"version\\":\\"1.6.0\\",\\"resolved\\":\\"https://registry.npmjs.org/chardet/-/chardet-1.6.0.tgz\\",\\"integrity\\":\\"sha512-+QOTw3otC4+FxdjK9RopGpNOglADbr4WPFi0SonkO99JbpkTPbMxmdm4NenhF5Zs+4gPXLI1+y2uazws5TMe8w==\\",\\"license\\":\\"MIT\\",\\"optional\\":true},\\"node_modules/iconv-lite\\":{\\"version\\":\\"0.6.3\\",\\"resolved\\":\\"https://registry.npmjs.org/iconv-lite/-/iconv-lite-0.6.3.tgz\\",\\"integrity\\":\\"sha512-4fCk79wshMdzMp2rH06qWrJE4iolqLhCUH+OiuIgU++RB0+94NlDL81atO7GX55uUKueo0txHNtvEyI6D7WdMw==\\",\\"license\\":\\"MIT\\",\\"optional\\":true,\\"dependencies\\":{\\"safer-buffer\\":\\">= 2.1.2 < 3.0.0\\"},\\"engines\\":{\\"node\\":\\">=0.10.0\\"}},\\"node_modules/irc-colors\\":{\\"version\\":\\"1.5.0\\",\\"resolved\\":\\"https://registry.npmjs.org/irc-colors/-/irc-colors-1.5.0.tgz\\",\\"integrity\\":\\"sha512-HtszKchBQTcqw1DC09uD7i7vvMayHGM1OCo6AHt5pkgZEyo99ClhHTMJdf+Ezc9ovuNNxcH89QfyclGthjZJOw==\\",\\"license\\":\\"MIT\\",\\"engines\\":{\\"node\\":\\">=6\\"}},\\"node_modules/irc-upd\\":{\\"version\\":\\"0.11.0\\",\\"resolved\\":\\"https://registry.npmjs.org/irc-upd/-/irc-upd-0.11.0.tgz\\",\\"integrity\\":\\"sha512-A1hV5cUkl5HZsKWRYcszD2Usfz33hB8igSSox8dEmrMyfy8/Ra6T/o4jwzs7jYMZ7ljLquSIWzcvSZHZ/bEAZA==\\",\\"license\\":\\"GPL-3.0\\",\\"dependencies\\":{\\"irc-colors\\":\\"^1.5.0\\"},\\"engines\\":{\\"node\\":\\">=0.10.0\\"},\\"optionalDependencies\\":{\\"chardet\\":\\"^1.2.1\\",\\"iconv-lite\\":\\"^0.6.2\\"}},\\"node_modules/safer-buffer\\":{\\"version\\":\\"2.1.2\\",\\"resolved\\":\\"https://registry.npmjs.org/safer-buffer/-/safer-buffer-2.1.2.tgz\\",\\"integrity\\":\\"sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg==\\",\\"license\\":\\"MIT\\",\\"optional\\":true}}}","manifestHash":"bb913713e2ca96ca392f3febbb9b5355fa6d0636e3d82f0c0f86d4f44406d652","hostMode":"channel-runner"},"oauth-webchat":{"packageJson":"{\\"name\\":\\"oauth-webchat-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"openid-client\\":\\"5.7.1\\"}}","packageLockJson":"{\\"name\\":\\"oauth-webchat-runtime\\",\\"version\\":\\"1.0.0\\",\\"lockfileVersion\\":3,\\"requires\\":true,\\"packages\\":{\\"\\": {\\"name\\":\\"oauth-webchat-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"openid-client\\":\\"5.7.1\\"}},\\"node_modules/jose\\":{\\"version\\":\\"4.15.9\\",\\"resolved\\":\\"https://registry.npmjs.org/jose/-/jose-4.15.9.tgz\\",\\"integrity\\":\\"sha512-1vUQX+IdDMVPj4k8kOxgUqlcK518yluMuGZwqlr44FS1ppZB/5GWh4rZG89erpOBOJjU/OBsnCVFfapsRz6nEA==\\",\\"license\\":\\"MIT\\",\\"funding\\":{\\"url\\":\\"https://github.com/sponsors/panva\\"}},\\"node_modules/lru-cache\\":{\\"version\\":\\"6.0.0\\",\\"resolved\\":\\"https://registry.npmjs.org/lru-cache/-/lru-cache-6.0.0.tgz\\",\\"integrity\\":\\"sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA==\\",\\"license\\":\\"ISC\\",\\"dependencies\\":{\\"yallist\\":\\"^4.0.0\\"},\\"engines\\":{\\"node\\":\\">=10\\"}},\\"node_modules/object-hash\\":{\\"version\\":\\"2.2.0\\",\\"resolved\\":\\"https://registry.npmjs.org/object-hash/-/object-hash-2.2.0.tgz\\",\\"integrity\\":\\"sha512-gScRMn0bS5fH+IuwyIFgnh9zBdo4DV+6GhygmWM9HyNJSgS0hScp1f5vjtm7oIIOiT9trXrShAkLFSc2IqKNgw==\\",\\"license\\":\\"MIT\\",\\"engines\\":{\\"node\\":\\">= 6\\"}},\\"node_modules/oidc-token-hash\\":{\\"version\\":\\"5.2.0\\",\\"resolved\\":\\"https://registry.npmjs.org/oidc-token-hash/-/oidc-token-hash-5.2.0.tgz\\",\\"integrity\\":\\"sha512-6gj2m8cJZ+iSW8bm0FXdGF0YhIQbKrfP4yWTNzxc31U6MOjfEmB1rHvlYvxI1B7t7BCi1F2vYTT6YhtQRG4hxw==\\",\\"license\\":\\"MIT\\",\\"engines\\":{\\"node\\":\\"^10.13.0 || >=12.0.0\\"}},\\"node_modules/openid-client\\":{\\"version\\":\\"5.7.1\\",\\"resolved\\":\\"https://registry.npmjs.org/openid-client/-/openid-client-5.7.1.tgz\\",\\"integrity\\":\\"sha512-jDBPgSVfTnkIh71Hg9pRvtJc6wTwqjRkN88+gCFtYWrlP4Yx2Dsrow8uPi3qLr/aeymPF3o2+dS+wOpglK04ew==\\",\\"license\\":\\"MIT\\",\\"dependencies\\":{\\"jose\\":\\"^4.15.9\\",\\"lru-cache\\":\\"^6.0.0\\",\\"object-hash\\":\\"^2.2.0\\",\\"oidc-token-hash\\":\\"^5.0.3\\"},\\"funding\\":{\\"url\\":\\"https://github.com/sponsors/panva\\"}},\\"node_modules/yallist\\":{\\"version\\":\\"4.0.0\\",\\"resolved\\":\\"https://registry.npmjs.org/yallist/-/yallist-4.0.0.tgz\\",\\"integrity\\":\\"sha512-3wdGidZyq5PB084XLES5TpOSRA3wjXAlIWMhum2kRcv/41Sn2emQ0dycQW4uZXLejwKvg6EsvbdlVL+FYEct7A==\\",\\"license\\":\\"ISC\\"}}}","manifestHash":"23bbf5942ef45bd32ed83d1a46c18b337dd005d402474c90046130183dd40c8b","hostMode":"channel-runner","httpPort":4080},"http":{"packageJson":"{\\"name\\":\\"http-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"cron-parser\\":\\"5.5.0\\"}}","packageLockJson":"{\\"name\\":\\"http-runtime\\",\\"version\\":\\"1.0.0\\",\\"lockfileVersion\\":3,\\"requires\\":true,\\"packages\\":{\\"\\":{\\"name\\":\\"http-runtime\\",\\"version\\":\\"1.0.0\\",\\"dependencies\\":{\\"cron-parser\\":\\"5.5.0\\"}},\\"node_modules/cron-parser\\":{\\"version\\":\\"5.5.0\\",\\"resolved\\":\\"https://registry.npmjs.org/cron-parser/-/cron-parser-5.5.0.tgz\\",\\"integrity\\":\\"sha512-oML4lKUXxizYswqmxuOCpgFS8BNUJpIu6k/2HVHyaL8Ynnf3wdf9tkns0yRdJLSIjkJ+b0DXHMZEHGpMwjnPww==\\",\\"license\\":\\"MIT\\",\\"dependencies\\":{\\"luxon\\":\\"^3.7.1\\"},\\"engines\\":{\\"node\\":\\">=18\\"}},\\"node_modules/luxon\\":{\\"version\\":\\"3.7.2\\",\\"resolved\\":\\"https://registry.npmjs.org/luxon/-/luxon-3.7.2.tgz\\",\\"integrity\\":\\"sha512-vtEhXh/gNjI9Yg1u4jX/0YVPMvxzHuGgCm6tC5kZyb08yjGWGnqAjGJvcXbqQR2P3MyMEFnRbpcdFS6PBcLqew==\\",\\"license\\":\\"MIT\\",\\"engines\\":{\\"node\\":\\">=12\\"}}}}","manifestHash":"0562b85165edd209b7e451a3010b7a89f1df36f432a651fafd8ae3aaabbe56fb","hostMode":"channel-runner","httpPort":4080}}',
-    '--set-file',
-    'bootstrap.skills.bootstrap-http-echo=helm/kubeclaw/files/bootstrap-skills/bootstrap-http-echo.md',
-    '--set-file',
-    'bootstrap.skills.bootstrap-nanoid-echo=helm/kubeclaw/files/bootstrap-skills/bootstrap-nanoid-echo.md',
-    '--set-file',
-    'bootstrap.skills.bootstrap-irc=helm/kubeclaw/files/bootstrap-skills/bootstrap-irc.md',
-    '--set-file',
-    'bootstrap.skills.bootstrap-oauth-webchat=helm/kubeclaw/files/bootstrap-skills/bootstrap-oauth-webchat.md',
-    '--set-file',
-    'bootstrap.skills.bootstrap-http=helm/kubeclaw/files/bootstrap-skills/bootstrap-http.md',
+    // Register the "http" channel type against the test fixture image (Task
+    // 10, repo-split) — a TEST FIXTURE ONLY image (see
+    // e2e/fixtures/channel-image/Dockerfile) that wraps the same http
+    // channel-entry.js adapter used by the deleted npm bootstrap path, now
+    // baked into an OCI image. installHttpChannel() below deploys it as
+    // instance "e2e-http" via the admin install_channel tool for the REST
+    // e2e suite.
+    '--set',
+    'channelManifests.http.image=kubeclaw-channel-http-fixture:latest',
+    '--set',
+    'channelManifests.http.httpPort=4080',
+    // Restrict channel images to the local test images (kubeclaw-*) so
+    // e2e/minikube-live-channel-install-from-image.test.ts's
+    // CHANNEL_IMAGE_ALLOWLIST rejection assertion is meaningful.
+    '--set-string',
+    'orchestrator.channelImageAllowlist=kubeclaw-*',
     '--set',
     // 6 live files drive admin-shell tools via `kubectl exec ... node -e
     // "import(admin-shell.js)"`, which runs a FRESH Node process inside the
@@ -836,275 +838,75 @@ async function helmInstall(llm: {
   console.log('✅ helm install complete\n');
 }
 
-// Instance name for the bootstrapped http channel. The Service will be
+// Instance name for the installed http channel. The Service will be
 // kubeclaw-channel-e2e-http (kubeclaw-channel-<instance>).
-const HTTP_BOOTSTRAP_INSTANCE = 'e2e-http';
+const HTTP_INSTANCE = 'e2e-http';
 
-// HTTP_CHANNEL_USERS value used for the bootstrapped channel.
-// alice:livepass and bob:bobpass match the KUBECLAW_LIVE_USER_A/B constants
-// exported above — preserving these credentials exactly keeps the REST e2e
-// suite working without any changes to the test files.
-const HTTP_BOOTSTRAP_USERS = `${KUBECLAW_LIVE_USER_A}:${KUBECLAW_LIVE_PASS_A},${KUBECLAW_LIVE_USER_B}:${KUBECLAW_LIVE_PASS_B}`;
-
-/**
- * POST a chat message to the admin shell and collect the first assistant reply
- * via the SSE /events stream. Returns the reply text or null if none arrives
- * within timeoutMs. Retries on 429 (previous request still in progress).
- *
- * Mirrors the postChatAndCollectReply helper in the oauth bootstrap test.
- */
-async function postChatAndCollectReply(
-  adminUrl: string,
-  authHeader: string,
-  text: string,
-  timeoutMs: number,
-): Promise<string | null> {
-  const eventsController = new AbortController();
-  const eventsRes = await fetch(`${adminUrl}/events`, {
-    headers: { Authorization: authHeader, Accept: 'text/event-stream' },
-    signal: eventsController.signal,
-  });
-  if (eventsRes.status !== 200) {
-    throw new Error(`SSE /events returned ${eventsRes.status}`);
-  }
-
-  let chatRes: Response | undefined;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    chatRes = await fetch(`${adminUrl}/chat`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: authHeader,
-      },
-      body: JSON.stringify({ text }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (chatRes.status !== 429) break;
-    await sleep(2000);
-  }
-  if (!chatRes || chatRes.status !== 202) {
-    eventsController.abort();
-    throw new Error(`POST /chat returned ${chatRes?.status}`);
-  }
-
-  const reader = eventsRes.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  const deadline = Date.now() + timeoutMs;
-
-  try {
-    while (Date.now() < deadline) {
-      const readTimeout = Math.min(5000, deadline - Date.now());
-      const result = await Promise.race([
-        reader.read(),
-        sleep(readTimeout).then(() => ({ value: undefined, done: false })),
-      ]);
-      if (result.done) break;
-      if (result.value) {
-        buffer += decoder.decode(result.value, { stream: true });
-      }
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        if (line.startsWith('data:')) {
-          try {
-            const payload = JSON.parse(line.slice(5).trim()) as {
-              type?: string;
-              text?: string;
-            };
-            if (payload.type === 'assistant' && payload.text) {
-              return payload.text;
-            }
-          } catch {
-            // not JSON
-          }
-        }
-      }
-    }
-  } finally {
-    eventsController.abort();
-  }
-
-  return null;
-}
+// HTTP_CHANNEL_USERS value used for the installed channel's credentials
+// Secret. alice:livepass and bob:bobpass match the KUBECLAW_LIVE_USER_A/B
+// constants exported above — preserving these credentials exactly keeps the
+// REST e2e suite working without any changes to the test files.
+const HTTP_INSTANCE_USERS = `${KUBECLAW_LIVE_USER_A}:${KUBECLAW_LIVE_PASS_A},${KUBECLAW_LIVE_USER_B}:${KUBECLAW_LIVE_PASS_B}`;
 
 /**
- * Bootstrap the http channel via the admin shell. This mirrors the flow used
- * in minikube-live-channel-oauth-bootstrap.test.ts:
- *   1. POST /tools to run bootstrap_channel_from_skill('bootstrap-http') in-process
- *   2. Wait for the bootstrap Job to appear + the skill's single combined question
- *   3. Answer with users + port
- *   4. Wait for the bootstrap Job to Complete
- *   5. Wait for the steady-state Deployment + pod Ready
+ * Install the http channel as instance "e2e-http" via the admin shell's
+ * install_channel tool (Task 10, repo-split). Replaces the LLM-driven
+ * bootstrap dialogue (bootstrap_channel_from_skill / postChatAndCollectReply)
+ * that this task deleted along with the rest of the npm bootstrap path
+ * (Tasks 8-9): deployChannel() is synchronous end-to-end (credentials
+ * Secret, PVCs, Deployment, Service, and ingress NetworkPolicy are all
+ * awaited before the tool call returns), so there is no bootstrap Job to
+ * poll and no chat dialogue to drive here — just wait for the resulting
+ * pod to reach Ready.
  *
- * The channel is bootstrapped as instance "e2e-http", producing the Service
+ * The channel is installed as instance "e2e-http", producing the Service
  * kubeclaw-channel-e2e-http which the http port-forward targets.
  */
-async function bootstrapHttpChannel(): Promise<void> {
-  const adminUrl = `http://127.0.0.1:${KUBECLAW_LIVE_ADMIN_LOCAL_PORT}`;
-  const authHeader =
-    'Basic ' +
-    Buffer.from(
-      `${KUBECLAW_LIVE_ADMIN_USERNAME}:${KUBECLAW_LIVE_ADMIN_PASS}`,
-    ).toString('base64');
+async function installHttpChannel(): Promise<void> {
+  console.log(`🚀 Installing http channel (instance=${HTTP_INSTANCE})...`);
 
-  console.log(
-    `🤖 Bootstrapping http channel (instance=${HTTP_BOOTSTRAP_INSTANCE})...`,
-  );
-
-  // Pre-clean any stale bootstrap leftovers from a reused (KUBECLAW_LIVE_KEEP=1)
-  // namespace — a surviving bootstrap Job or steady-state resources would make
-  // the orchestrator reject the new bootstrap or the dialogue race against old
-  // logs. The orchestrator restart earlier in setup already cleared its
-  // in-memory activeBootstraps; this clears the cluster-side objects.
+  // Pre-clean any stale leftovers from a reused (KUBECLAW_LIVE_KEEP=1)
+  // namespace — a surviving Deployment/Service/NetworkPolicy/credentials
+  // Secret would make install_channel collide with a previous run's
+  // resources.
   for (const [kind, name] of [
-    ['job', `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`],
-    ['deployment', `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`],
-    ['service', `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`],
-    ['networkpolicy', `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}-ingress`],
-    ['secret', `kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}-credentials`],
+    ['deployment', `kubeclaw-channel-${HTTP_INSTANCE}`],
+    ['service', `kubeclaw-channel-${HTTP_INSTANCE}`],
+    ['networkpolicy', `kubeclaw-channel-${HTTP_INSTANCE}-ingress`],
+    ['secret', `kubeclaw-channel-${HTTP_INSTANCE}-credentials`],
   ] as const) {
     run(
       'kubectl',
       ['delete', kind, name, '-n', NAMESPACE, '--ignore-not-found'],
-      {
-        allowFail: true,
-      },
+      { allowFail: true },
     );
   }
 
-  // Trigger the bootstrap through POST /tools, which runs the tool in the
-  // orchestrator process with no LLM in the loop. The previous form asked the
-  // admin LLM to call it and raced the Job against a 90 s budget; on
-  // 2026-09-02 a batch launch died right here ("bootstrap Job ... did not
-  // appear within 90000ms") before a single test ran. The dialogue that
-  // follows (answering the settings question) still goes through /chat --
-  // that IS the admin conversation path under test.
-  const RACE_TIMEOUT_MS = 90_000;
-  const toolRes = await fetch(`${adminUrl}/tools`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-    body: JSON.stringify({
-      name: 'bootstrap_channel_from_skill',
-      input: {
-        skill_name: 'bootstrap-http',
-        channel_type: 'http',
-        instance_name: HTTP_BOOTSTRAP_INSTANCE,
-      },
-    }),
-    signal: AbortSignal.timeout(RACE_TIMEOUT_MS),
+  const res = runAdminToolHttp('install_channel', {
+    instance_name: HTTP_INSTANCE,
+    channel_type: 'http',
+    credentials: { HTTP_CHANNEL_USERS: HTTP_INSTANCE_USERS },
   });
-  const toolText = await toolRes.text();
-  if (toolRes.status !== 200 || /^Error:/.test(toolText)) {
+  if (!res.ok || /^Error:/.test(res.stdout)) {
     throw new Error(
-      `bootstrap_channel_from_skill via /tools failed (${toolRes.status}): ${toolText.slice(0, 300)}`,
+      `install_channel failed: ok=${res.ok} stdout=${res.stdout} stderr=${res.stderr}`,
     );
   }
 
-  // Poll for the bootstrap Job to appear.
-  const jobAppearedPromise = (async () => {
-    const deadline = Date.now() + RACE_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      const r = run(
-        'kubectl',
-        [
-          'get',
-          'job',
-          `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
-          '-n',
-          NAMESPACE,
-          '-o',
-          'yaml',
-        ],
-        { allowFail: true },
-      );
-      if (r.ok && r.stdout) return r.stdout;
-      await sleep(2000);
-    }
-    throw new Error(
-      `bootstrap Job kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE} did not appear within ${RACE_TIMEOUT_MS}ms`,
-    );
-  })();
-
-  // The tool returned, so the Job is being created; wait for it to exist.
-  await jobAppearedPromise;
-
-  // Wait for the bootstrap skill to ask its combined question (polls Job logs).
-  let askAppeared = false;
-  const askDeadline = Date.now() + 120_000;
-  while (Date.now() < askDeadline) {
-    const logs = run(
-      'kubectl',
-      [
-        'logs',
-        '-n',
-        NAMESPACE,
-        `job/kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
-        '--tail=300',
-      ],
-      { allowFail: true },
-    );
-    if (logs.ok && /HTTP channel settings/i.test(logs.stdout)) {
-      askAppeared = true;
-      break;
-    }
-    await sleep(3000);
-  }
-  if (!askAppeared) {
-    throw new Error(
-      'bootstrap-http skill did not ask for HTTP channel settings within 120s',
-    );
-  }
-
-  // Answer the single combined question: users + port.
-  const answer = `users=${HTTP_BOOTSTRAP_USERS} port=4080`;
-  await postChatAndCollectReply(adminUrl, authHeader, answer, 60_000).catch(
-    () => undefined,
-  );
-
-  // Wait for the bootstrap Job to Complete.
-  let complete = false;
-  const completeDeadline = Date.now() + 360_000; // 6 min budget for npm ci + LLM turn (matches oauth)
-  while (Date.now() < completeDeadline) {
-    const r = run(
-      'kubectl',
-      [
-        'get',
-        'job',
-        `kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE}`,
-        '-n',
-        NAMESPACE,
-        '-o',
-        'jsonpath={.status.conditions[?(@.type=="Complete")].status}',
-      ],
-      { allowFail: true },
-    );
-    if (r.ok && r.stdout.trim() === 'True') {
-      complete = true;
-      break;
-    }
-    await sleep(3000);
-  }
-  if (!complete) {
-    throw new Error(
-      `bootstrap Job kubeclaw-bootstrap-${HTTP_BOOTSTRAP_INSTANCE} did not Complete within 360s`,
-    );
-  }
-
-  console.log('⏳ Waiting for bootstrapped http channel pod Ready...');
-  await waitForPod(`app=kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`, 360_000);
+  console.log('⏳ Waiting for installed http channel pod Ready...');
+  await waitForPod(`app=kubeclaw-channel-${HTTP_INSTANCE}`, 360_000);
   console.log(
-    `✅ http channel bootstrapped and pod Ready (svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE})\n`,
+    `✅ http channel installed and pod Ready (svc/kubeclaw-channel-${HTTP_INSTANCE})\n`,
   );
 }
 
 async function startPortForward(): Promise<void> {
-  // The bootstrapped channel Service is named after the bootstrap instance
+  // The installed channel Service is named after the channel instance
   // (kubeclaw-channel-<instance>), NOT the old helm channel name. The http
-  // bootstrap in global setup uses instance "e2e-http", so the Service is
+  // channel in global setup uses instance "e2e-http", so the Service is
   // kubeclaw-channel-e2e-http.
   console.log(
-    `🔌 Port-forward svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE} → localhost:${KUBECLAW_LIVE_HTTP_LOCAL_PORT}`,
+    `🔌 Port-forward svc/kubeclaw-channel-${HTTP_INSTANCE} → localhost:${KUBECLAW_LIVE_HTTP_LOCAL_PORT}`,
   );
   // Auto-restart wrapper: `kubectl port-forward` exits cleanly when the
   // underlying TCP connection is reset (e.g. by a transient channel-pod
@@ -1115,7 +917,7 @@ async function startPortForward(): Promise<void> {
     'bash',
     [
       '-c',
-      `while true; do >&2 echo "[port-forward restart $(date +%T)] http"; kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE} ${KUBECLAW_LIVE_HTTP_LOCAL_PORT}:80 || true; sleep 0.1; done`,
+      `while true; do >&2 echo "[port-forward restart $(date +%T)] http"; kubectl port-forward -n ${NAMESPACE} svc/kubeclaw-channel-${HTTP_INSTANCE} ${KUBECLAW_LIVE_HTTP_LOCAL_PORT}:80 || true; sleep 0.1; done`,
     ],
     { stdio: ['ignore', 'ignore', 'inherit'], detached: true },
   );
@@ -1346,7 +1148,7 @@ export async function restartChannelPortForward(): Promise<void> {
   // Belt-and-braces: kill any stray kubectl holding the HTTP port.
   spawnSync('bash', [
     '-c',
-    `pkill -f 'kubectl port-forward.*channel-${HTTP_BOOTSTRAP_INSTANCE}.*${KUBECLAW_LIVE_HTTP_LOCAL_PORT}:80' || true; pkill -f 'kubectl port-forward.*${KUBECLAW_LIVE_HTTP_LOCAL_PORT}:80' || true`,
+    `pkill -f 'kubectl port-forward.*channel-${HTTP_INSTANCE}.*${KUBECLAW_LIVE_HTTP_LOCAL_PORT}:80' || true; pkill -f 'kubectl port-forward.*${KUBECLAW_LIVE_HTTP_LOCAL_PORT}:80' || true`,
   ]);
   // Give the OS TIME_WAIT to clear the listen socket (typically <1 s).
   await sleep(1000);
@@ -1471,10 +1273,18 @@ export default async function setup() {
     'e2e/fixtures/test-oauth-provider/Dockerfile',
     'e2e/fixtures/test-oauth-provider',
   );
-  // Bootstrap Jobs and steady-state channel pods share the generic agent image
-  // (kubeclaw-agent:latest). The image's channel-loader.js dispatches on
-  // KUBECLAW_BOOTSTRAP_SKILL / presence of /runtime/channel-entry.js,
-  // so no separate channel-base image is needed.
+  // TEST FIXTURE ONLY (Task 10, repo-split) — wraps the http channel adapter
+  // in an OCI image built FROM kubeclaw-orchestrator:latest, standing in for
+  // a real first-party channel image until kubeclaw-channel-echo exists
+  // (sub-plan C). See e2e/fixtures/channel-image/Dockerfile. Must be built
+  // after kubeclaw-orchestrator:latest above, since it's the base image.
+  await ensureImage(
+    'kubeclaw-channel-http-fixture:latest',
+    'e2e/fixtures/channel-image/Dockerfile',
+    'e2e/fixtures/channel-image',
+    [],
+    ['e2e/fixtures/channel-image'],
+  );
 
   try {
     await installCertManager();
@@ -1506,14 +1316,15 @@ export default async function setup() {
 
   // `helm upgrade` with the :latest tag does NOT roll the orchestrator
   // Deployment when only its baseline ConfigMaps changed (e.g. a newly-added
-  // channel manifest in bootstrap.channelManifests). The channel-manifests
-  // reconcile runs only at orchestrator startup, so on a REUSED namespace the
-  // surviving orchestrator pod keeps its stale reconcile — the live
-  // kubeclaw-channel-manifests ConfigMap is missing the new <type>.json, and
-  // a bootstrap of that channel then crash-loops (its stage-runtime init
-  // container can't read /workspace/manifests/<type>.json → ENOENT →
-  // BackoffLimitExceeded). Force a rollout restart so the orchestrator always
-  // re-reconciles the current baseline (and runs the freshly-built image).
+  // entry in channelManifests). The kubeclaw-channel-manifests-baseline
+  // ConfigMap volume mount only picks up the change on the kubelet's next
+  // periodic sync (up to ~60-90s), so on a REUSED namespace the surviving
+  // orchestrator pod can still see a stale baseline for a few seconds after
+  // `helm upgrade` returns — install_channel against that channel_type would
+  // then fail with "unknown channel type" (getMergedChannelManifests missing
+  // the new/changed entry). Force a rollout restart so the orchestrator
+  // always re-reads the current baseline immediately (and runs the
+  // freshly-built image).
   console.log(
     '♻️  Restarting orchestrator to re-reconcile baseline manifests...',
   );
@@ -1561,16 +1372,15 @@ export default async function setup() {
     // Declarative install already created the Deployment inside helmInstall()
     // above — no LLM dialogue to run, just wait for the pod.
     console.log('⏳ Waiting for declaratively-installed http channel pod Ready...');
-    await waitForPod(`app=kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE}`, 240_000);
+    await waitForPod(`app=kubeclaw-channel-${HTTP_INSTANCE}`, 240_000);
     console.log(
-      `✅ http channel installed declaratively and pod Ready (svc/kubeclaw-channel-${HTTP_BOOTSTRAP_INSTANCE})\n`,
+      `✅ http channel installed declaratively and pod Ready (svc/kubeclaw-channel-${HTTP_INSTANCE})\n`,
     );
   } else {
-    // Bootstrap the http channel via the admin shell. This runs the full dialogue
-    // flow (trigger → question → answer → Job Complete → pod Ready) so the
-    // channel is live at svc/kubeclaw-channel-e2e-http before the REST e2e suite
-    // starts. The port-forward is started after the channel is ready.
-    await bootstrapHttpChannel();
+    // Install the http channel via the admin shell's install_channel tool so
+    // the channel is live at svc/kubeclaw-channel-e2e-http before the REST
+    // e2e suite starts. The port-forward is started after the channel is ready.
+    await installHttpChannel();
   }
 
   // Start the http port-forward AFTER the channel pod is Ready — the Service

@@ -2,8 +2,14 @@
  * Test affordance: build the http channel (now a runtime adapter) in-process,
  * with a real SDK whose data-facade is wired to the live (test) db — so the
  * existing in-process http endpoint tests work against the adapter unchanged.
+ *
+ * Imports from e2e/fixtures/channel-image/ (Task 10, repo-split): the real
+ * adapter source, helm/kubeclaw/files/channel-src/http/channel-entry.js, was
+ * deleted with the npm bootstrap path (Task 9). The fixture copy is the same
+ * file baked into the kubeclaw-channel-http-fixture test image, so this
+ * in-process helper and the image run identical adapter code.
  */
-import { HttpChannel, getAttachmentUsage, detectMediaType, buildVersionPayload } from '../../helm/kubeclaw/files/channel-src/http/channel-entry.js';
+import { HttpChannel, getAttachmentUsage, detectMediaType, buildVersionPayload } from '../fixtures/channel-image/channel-entry.js';
 import { buildChannelSdk } from '../../src/channel-sdk/index.js';
 
 // Loose opts type: the base ChannelOpts + the http-specific injectable overrides

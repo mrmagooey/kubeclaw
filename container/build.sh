@@ -14,10 +14,15 @@ BUILD_AGENT=true
 BUILD_BROWSER=false
 BUILD_ORCHESTRATOR=false
 BUILD_WORKFLOW_ENGINE=false
+BUILD_E2E_FIXTURES=false
 while [[ $# -gt 0 ]]; do
   case $1 in
     --browser)
       BUILD_BROWSER=true
+      shift
+      ;;
+    --e2e-fixtures)
+      BUILD_E2E_FIXTURES=true
       shift
       ;;
     --workflow-engine)
@@ -40,7 +45,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown option: $1"
-      echo "Usage: $0 [--browser|--orchestrator|--workflow-engine|--all]"
+      echo "Usage: $0 [--browser|--orchestrator|--workflow-engine|--e2e-fixtures|--all]"
       exit 1
       ;;
   esac
@@ -98,6 +103,19 @@ if [ "$BUILD_ORCHESTRATOR" = true ]; then
   echo ""
 fi
 
+# Build the e2e channel-image fixture (TEST FIXTURE ONLY — see
+# e2e/fixtures/channel-image/Dockerfile; sub-plan C replaces this with
+# kubeclaw-channel-echo). Requires kubeclaw-orchestrator:latest to already
+# exist as its base image — build with --orchestrator (or --all) first, or
+# on a host where it's already built.
+if [ "$BUILD_E2E_FIXTURES" = true ]; then
+  echo "Building e2e channel-image fixture..."
+  echo "Image: kubeclaw-channel-http-fixture:latest"
+  bash e2e/fixtures/channel-image/build.sh
+  echo "e2e fixture build complete!"
+  echo ""
+fi
+
 echo "================================"
 echo "Build complete!"
 
@@ -112,6 +130,9 @@ if [ "$BUILD_ORCHESTRATOR" = true ]; then
 fi
 if [ "$BUILD_WORKFLOW_ENGINE" = true ] && [ -d "container/workflow-engine" ]; then
   echo "  Workflow Engine image: kubeclaw-workflow-engine:latest"
+fi
+if [ "$BUILD_E2E_FIXTURES" = true ]; then
+  echo "  e2e channel-image fixture (test only): kubeclaw-channel-http-fixture:latest"
 fi
 echo ""
 echo "Test agent with:"

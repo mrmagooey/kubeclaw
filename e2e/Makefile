@@ -25,6 +25,9 @@ RESULTS_DIR := $(E2E_DIR)/results
 # Docker images
 ORCHESTRATOR_IMAGE := kubeclaw-orchestrator:latest
 AGENT_IMAGE := kubeclaw-agent:latest
+# TEST FIXTURE ONLY (see e2e/fixtures/channel-image/Dockerfile) — sub-plan C
+# replaces this with kubeclaw-channel-echo. Built FROM $(ORCHESTRATOR_IMAGE).
+CHANNEL_HTTP_FIXTURE_IMAGE := kubeclaw-channel-http-fixture:latest
 FILE_ADAPTER_IMAGE := kubeclaw-file-adapter:latest
 HTTP_ADAPTER_IMAGE := kubeclaw-http-adapter:latest
 TEST_FILE_ECHO_IMAGE := kubeclaw-test-file-echo:latest
@@ -97,6 +100,7 @@ build-images: ## Build Docker images for testing
 	@echo "$(GREEN)Building Docker images...$(NC)"
 	@cd $(PROJECT_ROOT) && docker build -t $(ORCHESTRATOR_IMAGE) .
 	@cd $(PROJECT_ROOT)/container && docker build -f Dockerfile -t $(AGENT_IMAGE) ..
+	@cd $(PROJECT_ROOT) && bash container/build.sh --e2e-fixtures
 	@echo "$(GREEN)Images built:$(NC)"
 	@docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep kubeclaw || true
 
@@ -104,6 +108,7 @@ load-images: ## Load images into minikube
 	@echo "$(GREEN)Loading images into minikube...$(NC)"
 	@minikube image load $(ORCHESTRATOR_IMAGE)
 	@minikube image load $(AGENT_IMAGE)
+	@minikube image load $(CHANNEL_HTTP_FIXTURE_IMAGE)
 	@echo "$(GREEN)Images loaded$(NC)"
 
 build-test-containers: ## Build test container images for sidecar e2e tests
