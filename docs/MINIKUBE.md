@@ -11,7 +11,7 @@ By default the setup uses minikube's built-in **bridge** CNI (or auto-detects th
 > - **iptables-nft on Ubuntu 24.04+**: Cilium does not work with the default `iptables-nft`. The setup auto-detects this and falls back to bridge CNI.
 > - **Resources**: Budget ~6 GB RAM and 4 CPUs free for the minikube VM. The setup script defaults to `--memory 6144` and `--cpus 4` — adjust if you have less headroom (see the setup options).
 > - **Build time**: First-time setup takes ~10 minutes total. Most of that is Falco's eBPF probe compilation (3 minutes) and Docker image builds (2–3 minutes). Rerunning `npm run setup:minikube` is much faster if the cluster already exists.
-> - **Network security**: With Cilium CNI active, tool jobs can only reach `api.anthropic.com` and `statsig.anthropic.com` by default. See "Network Security (CiliumNetworkPolicy)" to allow additional FQDNs or unlock tool-friendly mode for browser automation and unrestricted HTTPS.
+> - **Network security**: With Cilium CNI active, tool jobs can only reach `api.anthropic.com` and `statsig.anthropic.com` by default. See "Network security (CiliumNetworkPolicy) and the credential broker" to allow additional FQDNs or unlock tool-friendly mode for browser automation and unrestricted HTTPS.
 
 ## Prerequisites
 

@@ -10,7 +10,10 @@
  *       for kubeclaw-infra's internal-CA; core's own chart needs none)
  *   3.75 Install kubeclaw-infra (credential broker + network substrate) — only
  *        with --with-infra, before this repo's own chart
- *   4. Deploy KubeClaw via Helm (laptop-optimised values)
+ *   4. Deploy KubeClaw via Helm (laptop-optimised values). With --with-infra,
+ *      credentialInjection.mode is forced (via --set) to whatever the
+ *      kubeclaw-infra release actually resolved to, so the two releases
+ *      never disagree about credential injection.
  *   5. Verify everything is running
  *
  * Usage:
@@ -30,6 +33,7 @@
 import { spawnSync } from 'child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'path';
+import { parse as parseYaml } from 'yaml';
 
 import { logger } from '../src/logger.js';
 import { emitStatus } from './status.js';
@@ -467,21 +471,67 @@ async function installFalco(projectRoot: string): Promise<void> {
 export function buildInfraHelmArgs(
   infraChartPath: string,
   hasMinikubeValues: boolean,
+  useCilium = false,
+  hasCiliumValues = false,
   namespace = 'kubeclaw',
 ): string[] {
   const args = ['upgrade', '--install', 'kubeclaw-infra', infraChartPath];
   if (hasMinikubeValues) {
     args.push('-f', path.join(infraChartPath, 'values-minikube.yaml'));
   }
+  if (useCilium && hasCiliumValues) {
+    // infra's own values-cilium.yaml — the FQDN-locked CiliumNetworkPolicy
+    // overlay. Distinct from (and applied alongside) core's values-cilium.yaml.
+    args.push('-f', path.join(infraChartPath, 'values-cilium.yaml'));
+  }
   args.push('--namespace', namespace, '--create-namespace', '--timeout', '3m', '--wait');
   return args;
 }
 
-async function deployInfra(infraChartPath: string): Promise<void> {
+/**
+ * Read the credentialInjection.mode that a kubeclaw-infra chart checkout
+ * will actually deploy with, by re-applying the same -f precedence Helm
+ * uses (base values.yaml, then values-minikube.yaml, then values-cilium.yaml
+ * when Cilium is in use — later files win). Used to force core's chart to
+ * install with the same mode: two separate Helm releases share no values,
+ * so nothing else keeps them in sync. Falls back to 'sidecar' — the chart's
+ * own shipped default — if no file sets the key.
+ */
+export function resolveInfraCredentialMode(infraChartPath: string, useCilium: boolean): string {
+  const files = [
+    path.join(infraChartPath, 'values.yaml'),
+    path.join(infraChartPath, 'values-minikube.yaml'),
+    ...(useCilium ? [path.join(infraChartPath, 'values-cilium.yaml')] : []),
+  ];
+  let mode = 'sidecar';
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    try {
+      const doc = parseYaml(readFileSync(file, 'utf8')) as
+        | { credentialInjection?: { mode?: string } }
+        | undefined;
+      if (typeof doc?.credentialInjection?.mode === 'string') {
+        mode = doc.credentialInjection.mode;
+      }
+    } catch {
+      // Malformed overlay — keep the last known-good mode rather than fail here;
+      // the actual `helm upgrade` below will surface the real parse error.
+    }
+  }
+  return mode;
+}
+
+async function deployInfra(infraChartPath: string, useCilium: boolean): Promise<void> {
   const valuesPath = path.join(infraChartPath, 'values-minikube.yaml');
-  const helmArgs = buildInfraHelmArgs(infraChartPath, existsSync(valuesPath));
+  const ciliumValuesPath = path.join(infraChartPath, 'values-cilium.yaml');
+  const helmArgs = buildInfraHelmArgs(
+    infraChartPath,
+    existsSync(valuesPath),
+    useCilium,
+    existsSync(ciliumValuesPath),
+  );
   logger.info(
-    { infraChartPath },
+    { infraChartPath, useCilium },
     'Deploying kubeclaw-infra via Helm (credential broker + network substrate)',
   );
   const result = spawnSync('helm', helmArgs, { stdio: 'inherit' });
@@ -493,29 +543,54 @@ async function deployInfra(infraChartPath: string): Promise<void> {
 
 // ── phase 4: deploy kubeclaw ─────────────────────────────────────────────────
 
-async function deployKubeclaw(projectRoot: string, useCilium: boolean): Promise<void> {
-  const chartPath = path.join(projectRoot, 'helm', 'kubeclaw');
+/**
+ * Pure builder so the exact helm invocation is unit-testable without spawning.
+ * `credentialInjectionMode`, when set, is applied via --set — the highest
+ * Helm precedence — so it wins over whatever values-minikube.yaml /
+ * values-cilium.yaml say. Used to force agreement with a kubeclaw-infra
+ * release installed alongside this one (see resolveInfraCredentialMode).
+ */
+export function buildKubeclawHelmArgs(
+  chartPath: string,
+  useCilium: boolean,
+  credentialInjectionMode?: string,
+  namespace = 'kubeclaw',
+): string[] {
   const valuesPath = path.join(chartPath, 'values-minikube.yaml');
   const ciliumValuesPath = path.join(chartPath, 'values-cilium.yaml');
 
-  const helmArgs = [
-    'upgrade', '--install', 'kubeclaw', chartPath,
-    '-f', valuesPath,
-  ];
+  const args = ['upgrade', '--install', 'kubeclaw', chartPath, '-f', valuesPath];
 
   if (useCilium) {
-    helmArgs.push('-f', ciliumValuesPath);
+    args.push('-f', ciliumValuesPath);
+  }
+  if (credentialInjectionMode) {
+    args.push('--set', `credentialInjection.mode=${credentialInjectionMode}`);
+  }
+
+  args.push('--namespace', namespace, '--create-namespace', '--timeout', '3m', '--wait');
+  return args;
+}
+
+async function deployKubeclaw(
+  projectRoot: string,
+  useCilium: boolean,
+  credentialInjectionMode?: string,
+): Promise<void> {
+  const chartPath = path.join(projectRoot, 'helm', 'kubeclaw');
+  const helmArgs = buildKubeclawHelmArgs(chartPath, useCilium, credentialInjectionMode);
+
+  if (useCilium) {
     logger.info('Deploying KubeClaw via Helm (minikube + Cilium values)');
   } else {
     logger.info('Deploying KubeClaw via Helm (minikube values, bridge CNI)');
   }
-
-  helmArgs.push(
-    '--namespace', 'kubeclaw',
-    '--create-namespace',
-    '--timeout', '3m',
-    '--wait',
-  );
+  if (credentialInjectionMode) {
+    logger.info(
+      { credentialInjectionMode },
+      'Forcing credentialInjection.mode to match kubeclaw-infra release',
+    );
+  }
 
   const result = spawnSync('helm', helmArgs, { stdio: 'inherit' });
   if (result.status !== 0) {
@@ -713,7 +788,7 @@ export async function run(args: string[]): Promise<void> {
   // script still works standalone against a kubeclaw-core-only checkout.
   if (opts.withInfra) {
     try {
-      await deployInfra(opts.withInfra);
+      await deployInfra(opts.withInfra, useCilium);
       emitStatus('SETUP_MINIKUBE_INFRA', { STATUS: 'ok' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -732,8 +807,15 @@ export async function run(args: string[]): Promise<void> {
   }
 
   // Phase 4: deploy
+  // With --with-infra, force this chart's credentialInjection.mode to match
+  // whatever the kubeclaw-infra release actually resolved to — the two are
+  // separate Helm releases that share no values, so nothing else keeps them
+  // in agreement (see resolveInfraCredentialMode).
+  const credentialInjectionMode = opts.withInfra
+    ? resolveInfraCredentialMode(opts.withInfra, useCilium)
+    : undefined;
   try {
-    await deployKubeclaw(projectRoot, useCilium);
+    await deployKubeclaw(projectRoot, useCilium, credentialInjectionMode);
     emitStatus('SETUP_MINIKUBE_DEPLOY', { STATUS: 'ok' });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
