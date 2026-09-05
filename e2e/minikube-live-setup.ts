@@ -21,7 +21,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { readdirSync, statSync } from 'fs';
 import { join } from 'path';
-import { installCertManager } from '../setup/cert-manager.js';
 import { LIVE_BASE_URL, LIVE_MODEL, LIVE_API_KEY } from './lib/live-llm.js';
 import { reclaimPort } from './lib/port-forward.js';
 import {
@@ -1286,13 +1285,12 @@ export default async function setup() {
     ['e2e/fixtures/channel-image'],
   );
 
-  try {
-    await installCertManager();
-  } catch (err) {
-    console.warn(
-      `⚠️  cert-manager install warning: ${err instanceof Error ? err.message : err}`,
-    );
-  }
+  // cert-manager is not needed here: this harness always installs core's
+  // chart with credentialInjection.mode=off (see `--set
+  // credentialInjection.mode=off` below), and core's chart has no
+  // cert-manager.io templates of its own (that moved to kubeclaw-infra's
+  // internal-ca.yaml). See setup/minikube.ts for the --with-infra path,
+  // which is the only place core still installs cert-manager.
 
   // Resolve which LLM the release should point at. MOCK_MODE swaps the real
   // provider for the e2e mock LLM server (e2e/lib/mock-llm-server.ts),
