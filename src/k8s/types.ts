@@ -10,7 +10,7 @@ import {
   ContainerSecurityContext,
   ToolSpec,
 } from '../types.js';
-import type { CatalogEntry } from '../credential-broker/resolver.js';
+import type { CatalogEntry } from '../credential-config.js';
 
 export interface JobInput extends ContainerInput {
   jobId?: string;

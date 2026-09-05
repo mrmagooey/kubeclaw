@@ -1,8 +1,8 @@
 import {
   loadBrokerConfig,
   type BrokerConfig,
-} from '../credential-broker/config.js';
-import type { CatalogEntry } from '../credential-broker/resolver.js';
+  type CatalogEntry,
+} from '../credential-config.js';
 import { logger } from '../logger.js';
 
 /** Returns true when a Kubernetes API error indicates the resource was not found (HTTP 404). */

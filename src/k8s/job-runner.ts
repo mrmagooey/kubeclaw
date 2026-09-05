@@ -67,7 +67,7 @@ import {
   RawAttachment,
   ToolSpec,
 } from './types.js';
-import type { CatalogEntry } from '../credential-broker/resolver.js';
+import type { CatalogEntry } from '../credential-config.js';
 import { ContainerOutput } from '../runtime/types.js';
 import {
   getRedisSubscriber,

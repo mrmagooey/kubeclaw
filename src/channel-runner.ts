@@ -125,7 +125,7 @@ import {
   parseCompactArgs,
   isCompactCommand,
 } from './runtime/compression-commands.js';
-import type { CatalogEntry } from './credential-broker/resolver.js';
+import type { CatalogEntry } from './credential-config.js';
 import { randomBytes } from 'node:crypto';
 import {
   listCredentialsTool,

@@ -171,7 +171,7 @@ import {
   type ScheduleAddCommand,
 } from './channel-runner.js';
 import type { GroupMcpEntry } from './capabilities/types.js';
-import type { CatalogEntry } from './credential-broker/resolver.js';
+import type { CatalogEntry } from './credential-config.js';
 import { buildCredentialSystemBlock } from './tools/list-credentials.js';
 import type { CredentialEntry } from './tools/list-credentials.js';
 import * as db from './db.js';

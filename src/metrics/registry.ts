@@ -22,9 +22,9 @@ export interface MetricsServer {
 /**
  * Create a minimal HTTP server that serves a prom-client Registry on GET /metrics.
  *
- * Mirrors the pattern in src/credential-broker/index.ts — a dedicated metrics
- * server runs on a separate port so scrape traffic does not appear in any
- * workload-specific histogram the tier is recording.
+ * Mirrors the pattern in the credential broker (kubeclaw-infra repo) — a
+ * dedicated metrics server runs on a separate port so scrape traffic does
+ * not appear in any workload-specific histogram the tier is recording.
  */
 export function createMetricsServer(opts: MetricsServerOptions): MetricsServer {
   const { registry, port } = opts;
