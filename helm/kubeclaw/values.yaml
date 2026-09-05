@@ -395,6 +395,40 @@ capabilities:
       requests: { memory: 256Mi, cpu: 100m }
       limits: { memory: 1Gi, cpu: "1" }
 
+  # RAG (kubeclaw-capability-rag): augments the prompt with retrieved
+  # context before the agent sees it (kind: service, effect: augment).
+  #   rag:
+  #     kind: service
+  #     image: kubeclaw-capability-rag:0.1.0
+  #     port: 8080
+  #     rpcs: [preprocess, post_turn]
+  #     effect: augment
+  #     env:
+  #       RAG_ADAPTER: vector-store
+  #       QDRANT_URL: http://kubeclaw-cap-rag-qdrant:6333
+  #       EMBEDDING_PROVIDER: openai
+  #     envFromSecrets: [kubeclaw-secrets]
+  #
+  # Transcription (kubeclaw-capability-transcription): replaces
+  # [VoiceAttachment: ...] markers with transcripts (kind: service,
+  # effect: transform).
+  #   transcription:
+  #     kind: service
+  #     image: kubeclaw-capability-transcription:0.1.0
+  #     port: 8080
+  #     rpcs: [preprocess]
+  #     effect: transform
+  #     env:
+  #       WHISPER_URL: http://kubeclaw-cap-transcription-whisper:9000
+  #       TRANSCRIBE_PATH: /asr
+  #
+  # Workflow (kubeclaw-capability-workflow): DAG execution over MCP-over-
+  # HTTP, kind: workflow — does NOT implement kubeclaw.capability.v1.
+  #   dag-runner:
+  #     kind: workflow
+  #     image: kubeclaw-capability-workflow:0.1.0
+  #     port: 3000
+
 # Default resource limits for capability pods.
 capabilityPod:
   resources:
