@@ -173,7 +173,11 @@ kubeclaw-infra	helm/kubeclaw/files/envoy-substitution-filter.lua	helm/kubeclaw-i
 kubeclaw-infra	helm/kubeclaw/values-cilium.yaml	helm/kubeclaw-infra/values-cilium.yaml
 kubeclaw-infra	helm/kubeclaw/values-minikube.yaml	helm/kubeclaw-infra/values-minikube.yaml
 kubeclaw-infra	docs/CREDENTIAL_INJECTION.md	docs/CREDENTIAL_INJECTION.md
-kubeclaw-infra	docs/SIDECAR_ACL.md	docs/SIDECAR_ACL.md
+# docs/SIDECAR_ACL.md was copied to kubeclaw-infra at split-baseline and is being KEPT in core.
+# It documents RedisACLManager (src/k8s/acl-manager.ts) and JobRunner.createSidecarToolPodJob,
+# both orchestrator-owned and both staying in core. The 'sidecar' in its title is the tool-pod
+# BRIDGE sidecar, not the credential-injection Envoy sidecar — the two were conflated by name.
+# Infra's copy should be dropped in sub-plan B Task 7.
 kubeclaw-infra	docs/MINIKUBE.md	docs/MINIKUBE.md
 kubeclaw-infra	docs/APPLE-CONTAINER-NETWORKING.md	docs/APPLE-CONTAINER-NETWORKING.md
 kubeclaw-infra	e2e/credential-broker.test.ts	e2e/credential-broker.test.ts

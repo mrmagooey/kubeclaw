@@ -259,7 +259,6 @@ describe('Story 7 — live per-group capability idle scale-down', () => {
       '--set', `namespace=${NS}`,
       '--set', 'image.tag=e2e-test',
       '--set', 'image.pullPolicy=IfNotPresent',
-      '--set', `credentialInjection.broker.image=kubeclaw-orchestrator:e2e-test`,
       '--set', 'credentialInjection.mode=off',
       '--set', 'orchestrator.replicas=1',
       '--set', 'secrets.anthropicApiKey=test-key',

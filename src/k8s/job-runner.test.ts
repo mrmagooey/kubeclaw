@@ -25,6 +25,7 @@ vi.mock('../config.js', () => ({
   REDIS_TOOL_SERVER_PASSWORD: '',
   CREDENTIAL_SIDECAR_IMAGE: 'envoyproxy/envoy:v1.31-latest',
   CREDENTIAL_SIDECAR_PORT: 8443,
+  CREDENTIAL_BROKER_ADDRESS: 'kubeclaw-credential-broker',
   assertToolImageAllowed: vi.fn(),
   assertGroupMountAllowed: vi.fn(),
   getContainerImage: vi.fn(() => 'kubeclaw-agent:latest'),
@@ -1902,7 +1903,7 @@ describe('JobRunner', () => {
       expect(userEnvMap.BRAVE_API_KEY).toMatch(/^(KC_PH_|injected-by-broker)/);
       expect(userEnvMap.HTTPS_PROXY).toBeDefined();
       // No private-CA env: Envoy never MITMs TLS (no tls_certificate in
-      // envoy-sidecar-config.yaml), so the workload has nothing to trust it for.
+      // kubeclaw-infra's envoy-sidecar-config.yaml), so the workload has nothing to trust it for.
       expect(userEnvMap.SSL_CERT_FILE).toBeUndefined();
       expect(userEnvMap.NODE_EXTRA_CA_CERTS).toBeUndefined();
       const bridge = podSpec.containers.find(

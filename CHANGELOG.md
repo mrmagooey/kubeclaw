@@ -40,6 +40,9 @@ All notable changes to KubeClaw will be documented in this file.
 
   In-flight conversations may produce one failed tool call after upgrade if the LLM tries a stale name; the next turn picks up the new names from the refreshed tool list.
 
+- **The credential broker moves to a separate repo and chart: `kubeclaw-infra`** (image `kubeclaw-credential-broker`, chart `kubeclaw-infra`). Install it BEFORE this chart, into the same namespace — see `docs/MINIKUBE.md` or run `setup/minikube.ts --with-infra <path>`. `KUBECLAW_MODE=credential-broker` no longer exists in this repo's binary.
+- `helm/kubeclaw/values.yaml`'s `credentialInjection.broker.image/port/replicas/configWatchIntervalMs/resources`, `.internalCA.*`, `.istio.*`, `.catalog[]`, and `.metrics.*` moved to kubeclaw-infra's values. `credentialInjection.mode`/`auditOnly` stay, plus a new `broker.address` (empty by default — `_helpers.tpl`'s `kubeclaw.brokerAddress` helper then resolves to the bare Service name `kubeclaw-credential-broker`, reachable via the pod's own-namespace DNS search path; override it if kubeclaw-infra's broker lives under a different release name or namespace).
+
 ### Features
 
 - **`register_channel_manifest`/`channelManifests.<type>` accept a `capabilities` field** — the same seven informational `ChannelCapabilities` flags (`typing`, `groupSync`, `inboundImages`, `inboundPdfs`, `inboundVoice`, `markdownOutput`, `outboundMedia`) a channel's own `Channel.capabilities` object carries, passed through so admins/tooling can inspect a manifest without querying the running pod. No core code branches on it in v1.

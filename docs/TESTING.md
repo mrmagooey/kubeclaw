@@ -103,65 +103,36 @@ npm run test:alerts:e2e  # tests/e2e/alerts-fire.test.sh
 
 ## Credential-injection e2e (sidecar vs istio)
 
-`credentialInjection` runs in `off`, `sidecar`, or `istio` mode. The two live
-suites cannot share cluster state and must be run **separately**, in order.
+The credential broker, its RBAC, and the Istio egress substrate moved to the
+`kubeclaw-infra` repo, which deploys as a separate Helm release sharing this
+chart's namespace. Core still owns and renders the Envoy sidecar (or the
+istio-mode env rewriting) into its own channel and tool-job pods, and still
+carries the `credentialInjection.mode` (`off` / `sidecar` / `istio`) value,
+but core no longer runs the broker, so it no longer tests the broker's own
+runtime behavior (header stamping, RBAC, the Istio egress gateway, or
+Redis-ACL lifecycle) end to end — that suite now lives in `kubeclaw-infra`.
 
-### 1. Sidecar mode
+What core still tests, all of it static (no live cluster required):
 
-```bash
-eval "$(minikube docker-env)"
-./container/build.sh --all
-docker tag kubeclaw-orchestrator:latest kubeclaw-orchestrator:e2e-injection  # broker tag the suite expects
+- **`e2e/helm-channel-pod-llm-broker-env.test.ts`** — renders this chart for
+  `credentialInjection.mode` = `off`, `sidecar`, and `istio` (plus
+  `auditOnly=true`) and asserts the channel pod gets the right LLM env vars:
+  operator-fallback sentinels + `http://` base URLs when injection is active,
+  raw `secretKeyRef` vars when `mode=off`.
+- **`src/credential-injection/sidecar-spec.test.ts`** and
+  **`workload-env.test.ts`** — unit-test the sidecar container/volume specs
+  and the workload's `HTTPS_PROXY`/`NO_PROXY` env, including a parity check
+  (`execSync('helm template ...')`) that the Helm-rendered
+  `kubeclaw.credentialSidecarEnv` and the TS `workloadEnvForSidecar` never
+  drift apart.
+- **`src/credential-config.test.ts`** — unit-tests parsing the
+  `kubeclaw-credential-broker-config` ConfigMap that kubeclaw-infra publishes.
 
-KC_E2E_SKIP_BUILD=1 npm run test:e2e -- \
-  e2e/credential-injection.test.ts \
-  e2e/credential-injection-integration.test.ts
-```
+Run all of the above with `npm test` (no `test:e2e`, no cluster) except the
+first, which needs `npm run test:e2e -- e2e/helm-channel-pod-llm-broker-env.test.ts`
+(still cluster-free — it only shells out to `helm template`).
 
-The sidecar suite's per-group cases layer on the baseline `kubeclaw` release
-that `global-setup` installs (chart-default mode = sidecar). The integration
-file is static `helm template` checks (no cluster work).
-
-### 2. Istio mode
-
-The istio suite installs its **own** `mode=istio` release into the `kubeclaw`
-namespace, so that namespace must be empty first, and `global-setup` must not
-install the baseline release. It expects images tagged `:e2e-test`.
-
-```bash
-# Istio is installed by default on minikube (via npm run setup:minikube).
-# If running manually, ensure istiod is running in istio-system.
-
-eval "$(minikube docker-env)"
-./container/build.sh --all
-for img in orchestrator agent; do
-  docker tag "kubeclaw-${img}:latest" "kubeclaw-${img}:e2e-test"
-done
-
-# Clean the kubeclaw namespace so the suite can do its own istio install.
-helm uninstall kubeclaw -n kubeclaw 2>/dev/null || true
-kubectl delete namespace kubeclaw --wait=true 2>/dev/null || true
-
-KUBECLAW_SKIP_HELM_INSTALL=true KC_E2E_SKIP_BUILD=1 \
-  npm run test:e2e -- e2e/credential-injection-istio.test.ts
-```
-
-The suite labels the namespace `istio-injection=enabled`, deploys the egress
-gateway + broker + a `mock-upstream` fixture, and verifies broker-stamped egress
-and per-group catalog credentials. In CI it runs on minikube (Istio installed by
-default) via `.github/workflows/e2e-istio.yml`.
-
-> One istio case (identity-mismatch) self-skips on minikube when the
-> pod-informer IP-lookup it depends on doesn't resolve in time — a known timing
-> edge covered by `src/k8s/pod-informer.test.ts` and `identity.test.ts`.
-
-After the istio run the suite tears down its `kubeclaw` namespace; reinstall a
-baseline release if you want a running install:
-
-```bash
-helm upgrade --install kubeclaw ./helm/kubeclaw -n kubeclaw \
-  --set namespace=kubeclaw --set secrets.anthropicApiKey=<key> \
-  --set credentialInjection.broker.image=kubeclaw-orchestrator:latest
-```
-
-See [CREDENTIAL_INJECTION.md](CREDENTIAL_INJECTION.md) for what each mode does.
+For the broker's own e2e suites (sidecar header-stamping against a live
+upstream, Istio egress-gateway routing, per-group catalog credentials, and
+Redis-ACL lifecycle), see `kubeclaw-infra`'s own test docs and its
+`docs/CREDENTIAL_INJECTION.md` for what each mode does end to end.

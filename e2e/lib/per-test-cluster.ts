@@ -210,12 +210,9 @@ export interface ClusterOpts {
   setupTimeoutMs?: number;
   /**
    * Which deployments/statefulsets to wait for before returning. Defaults to
-   * orchestrator + redis. Add 'channel-http' when httpChannel is set, and
-   * 'credential-broker' when credentialInjection.mode != off via extraSet.
+   * orchestrator + redis. Add 'channel-http' when httpChannel is set.
    */
-  waitForReady?: Array<
-    'orchestrator' | 'redis' | 'channel-http' | 'credential-broker'
-  >;
+  waitForReady?: Array<'orchestrator' | 'redis' | 'channel-http'>;
   /** Quiet noisy kubectl/helm stdout/stderr in this test. */
   quiet?: boolean;
 }
@@ -339,11 +336,12 @@ export async function setupTestCluster(
 
     // Build helm --set args.
     //
-    // `credentialInjection.mode=off` by default: the in-cluster credential
-    // broker image (ghcr.io/mrmagooey/kubeclaw-credential-broker:latest) is
-    // not loaded into minikube and pulls would fail with ErrImageNeverPull,
-    // bringing the channel pod down via its Envoy sidecar. Tests that
-    // actually exercise credential injection re-enable it via extraSet.
+    // `credentialInjection.mode=off` by default: the credential broker now
+    // ships from the kubeclaw-infra chart, which core's e2e does not install,
+    // so any other mode would render an Envoy sidecar pointing at a Service
+    // that does not exist and bring the channel pod down. Broker behaviour is
+    // tested in kubeclaw-infra; tests here that need a sidecar rendered set
+    // the mode themselves via extraSet.
     const setArgs: string[] = [
       `namespace=${opts.namespace}`,
       `secrets.anthropicApiKey=test-key`,
@@ -464,21 +462,6 @@ export async function setupTestCluster(
           'rollout',
           'status',
           'deployment/kubeclaw-channel-http',
-          '-n',
-          opts.namespace,
-          `--timeout=${Math.floor(remaining() / 1000)}s`,
-        ],
-        { timeout: remaining() + 5000 },
-      );
-    }
-
-    if (waitTargets.has('credential-broker')) {
-      run(
-        'kubectl',
-        [
-          'rollout',
-          'status',
-          'deployment/kubeclaw-credential-broker',
           '-n',
           opts.namespace,
           `--timeout=${Math.floor(remaining() / 1000)}s`,

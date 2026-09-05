@@ -319,7 +319,6 @@ function helmValues(ns: string): string[] {
     '--set', `namespace=${ns}`,
     '--set', 'image.tag=e2e-test',
     '--set', 'image.pullPolicy=IfNotPresent',
-    '--set', 'credentialInjection.broker.image=kubeclaw-orchestrator:e2e-test',
     '--set', 'channels.http.enabled=true',
     '--set', 'channels.http.httpPort=4080',
     '--set', 'channels.http.type=http',

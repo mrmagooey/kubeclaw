@@ -8,7 +8,10 @@ import {
 
 describe('workloadEnvForSidecar', () => {
   it('produces HTTPS_PROXY pointing at localhost', () => {
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const proxy = env.find((e) => e.name === ENV_HTTPS_PROXY);
     expect(proxy?.value).toBe('http://127.0.0.1:8443');
   });
@@ -19,32 +22,47 @@ describe('workloadEnvForSidecar', () => {
     // rewritten to http:// base URLs, so the workload never needs to trust a
     // private CA. Pointing SSL_CERT_FILE at one would REPLACE the system
     // trust store and break any direct HTTPS the workload does.
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     expect(env).toHaveLength(3);
     expect(env.find((e) => e.name === 'NODE_EXTRA_CA_CERTS')).toBeUndefined();
     expect(env.find((e) => e.name === 'SSL_CERT_FILE')).toBeUndefined();
   });
 
   it('NO_PROXY includes kubeclaw-redis', () => {
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const noProxy = env.find((e) => e.name === ENV_NO_PROXY)?.value ?? '';
     expect(noProxy.split(',')).toContain('kubeclaw-redis');
   });
 
   it('NO_PROXY includes kubeclaw-credential-broker', () => {
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const noProxy = env.find((e) => e.name === ENV_NO_PROXY)?.value ?? '';
     expect(noProxy.split(',')).toContain('kubeclaw-credential-broker');
   });
 
   it('NO_PROXY includes ollama', () => {
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const noProxy = env.find((e) => e.name === ENV_NO_PROXY)?.value ?? '';
     expect(noProxy.split(',')).toContain('ollama');
   });
 
   it('NO_PROXY does NOT hardcode kubeclaw-qdrant (capabilities bypass via .svc)', () => {
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const noProxy = env.find((e) => e.name === ENV_NO_PROXY)?.value ?? '';
     expect(noProxy.split(',')).not.toContain('kubeclaw-qdrant');
     // In-cluster capability traffic still bypasses the broker via the .svc suffix.
@@ -52,7 +70,10 @@ describe('workloadEnvForSidecar', () => {
   });
 
   it('NO_PROXY includes .svc.cluster.local', () => {
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const noProxy = env.find((e) => e.name === ENV_NO_PROXY)?.value ?? '';
     expect(noProxy.split(',')).toContain('.svc.cluster.local');
   });
@@ -72,7 +93,10 @@ describe('helm chart NO_PROXY parity', () => {
     expect(rendered).toContain(expectedNoProxy);
 
     // Verify the TS constant matches too
-    const env = workloadEnvForSidecar({ port: 8443 });
+    const env = workloadEnvForSidecar({
+      port: 8443,
+      brokerAddress: 'kubeclaw-credential-broker',
+    });
     const tsNoProxy = env.find((e) => e.name === ENV_NO_PROXY)?.value;
     expect(tsNoProxy).toBe(expectedNoProxy);
   });

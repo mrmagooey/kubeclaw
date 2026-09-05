@@ -14,7 +14,9 @@ export const file_kubeclaw_credential_v1_config: GenFile = /*@__PURE__*/
 
 /**
  * Broker configuration as mounted from the kubeclaw-credential-broker-config
- * ConfigMap. Mirrors the zod schemas in src/credential-broker/resolver.ts.
+ * ConfigMap. Mirrors the zod schemas in kubeclaw-infra's
+ * src/credential-broker/resolver.ts, which is the sole writer of this
+ * ConfigMap; core only consumes it, via src/credential-config.ts.
  *
  * @generated from message kubeclaw.credential.v1.BrokerConfig
  */

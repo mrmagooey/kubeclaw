@@ -315,8 +315,8 @@ No capability-pipeline changes are needed either — `specToDiscoveryEntry` and
   all right now — independent of whether the `NO_PROXY` gap above would also deny hook
   calls once the pod could boot. Code inspection says it would: an unrecognized
   destination host falls through `resolver.find()` and `resolveSubstitutionMapAsync()` in
-  `src/credential-broker/ext-authz.ts` to `unknown_destination` → HTTP 403 from the
-  broker's `ext_authz` check → the hook POST fails as a network error → the default
+  the broker's `ext-authz.ts` (now in the kubeclaw-infra repo) to `unknown_destination` →
+  HTTP 403 from the broker's `ext_authz` check → the hook POST fails as a network error → the default
   `failurePolicy: 'fail'` denies (at `tool.pre`) or errors (at `tool.post`) every eligible
   tool call.
 

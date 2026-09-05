@@ -317,8 +317,6 @@ async function runSetup(): Promise<void> {
       '--set',
       'image.pullPolicy=IfNotPresent',
       '--set',
-      'credentialInjection.broker.image=kubeclaw-orchestrator:e2e-test',
-      '--set',
       'channels.http.enabled=true',
       '--set',
       'channels.http.httpPort=4080',

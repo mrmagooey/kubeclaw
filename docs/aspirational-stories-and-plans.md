@@ -225,7 +225,7 @@ Ten distinct gaps emerged across the three stories. Two were duplicated (current
 
 ## Risks / open questions
 
-- **Brave's non-standard header name:** the broker today is well-attested for stamping `Authorization: Bearer <key>` via ext_authz. Brave uses `X-Subscription-Token`. Verify `src/credential-broker/ext-authz.ts` and the Envoy Lua filter support arbitrary header names; if not, the catalog needs an `allowedPositions: [header]` + custom `headerName` extension before this plan is shippable.
+- **Brave's non-standard header name:** the broker today is well-attested for stamping `Authorization: Bearer <key>` via ext_authz. Brave uses `X-Subscription-Token`. Verify `ext-authz.ts` (kubeclaw-infra repo) and the Envoy Lua filter support arbitrary header names; if not, the catalog needs an `allowedPositions: [header]` + custom `headerName` extension before this plan is shippable.
 - **Free tier limit** (2 000 req/month) — document in `values.yaml` comments.
 - **Backward compatibility of return format**: existing callers that split on `\n` for `title: url` pairs will break. Audit researcher and specialist prompts before shipping.
 

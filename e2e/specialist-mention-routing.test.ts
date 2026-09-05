@@ -328,7 +328,6 @@ function helmUpgrade(extraArgs: string[]): void {
       '--set', 'channels.http.envVars[1].key=port',
       '--set', 'channels.http.envVars[1].optional=true',
       '--set', 'credentialInjection.mode=off',
-      '--set', 'credentialInjection.broker.image=kubeclaw-orchestrator:e2e-test',
       '--set', 'image.tag=e2e-test',
       '--set', 'image.pullPolicy=IfNotPresent',
       '--set', 'orchestrator.replicas=1',

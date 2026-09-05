@@ -29,7 +29,7 @@ import {
   type SecretCommandDeps,
   type IpcResponse,
 } from '../src/channel-runner.js';
-import type { CatalogEntry } from '../src/credential-broker/resolver.js';
+import type { CatalogEntry } from '../src/credential-config.js';
 
 const HTTP_PORT = 14166;
 const TEST_USER = 'alice';

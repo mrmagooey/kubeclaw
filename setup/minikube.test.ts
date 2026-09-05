@@ -20,13 +20,17 @@ vi.mock('child_process', () => ({ spawnSync: mockSpawnSync }));
 
 // Intercept readFileSync calls (used by checkInotifyLimits).
 const mockReadFileResults: Map<string, string | Error> = new Map();
+// Generic file store for readFileSync/existsSync (used by resolveInfraCredentialMode).
+const mockFsFiles: Map<string, string> = new Map();
 vi.mock('node:fs', () => ({
   readFileSync: vi.fn((filePath: string) => {
+    if (mockFsFiles.has(filePath)) return mockFsFiles.get(filePath) as string;
     const result = mockReadFileResults.get(filePath);
     if (result === undefined) throw new Error(`ENOENT: ${filePath}`);
     if (result instanceof Error) throw result;
     return result;
   }),
+  existsSync: vi.fn((filePath: string) => mockFsFiles.has(filePath)),
 }));
 
 // Silence logger output during tests.
@@ -198,6 +202,166 @@ describe('parseArgs', () => {
     expect(opts.skipFalco).toBe(true);
     expect(opts.profile).toBe('kubeclaw');
     expect(opts.cni).toBe('bridge');
+  });
+});
+
+// ── parseArgs — --with-infra ────────────────────────────────────────────────
+
+describe('parseArgs — --with-infra', () => {
+  let parseArgs: (args: string[]) => { withInfra: string };
+
+  beforeEach(async () => {
+    const mod = await import('./minikube.js');
+    parseArgs = mod.parseArgs;
+  });
+
+  it('parses the chart path', () => {
+    const opts = parseArgs(['--with-infra', '../kubeclaw-infra/helm/kubeclaw-infra']);
+    expect(opts.withInfra).toBe('../kubeclaw-infra/helm/kubeclaw-infra');
+  });
+  it('defaults to empty string (skip)', () => {
+    expect(parseArgs([]).withInfra).toBe('');
+  });
+});
+
+// ── buildInfraHelmArgs ───────────────────────────────────────────────────────
+
+describe('buildInfraHelmArgs', () => {
+  let buildInfraHelmArgs: (
+    infraChartPath: string,
+    hasMinikubeValues: boolean,
+    useCilium?: boolean,
+    hasCiliumValues?: boolean,
+    namespace?: string,
+  ) => string[];
+
+  beforeEach(async () => {
+    const mod = await import('./minikube.js');
+    buildInfraHelmArgs = mod.buildInfraHelmArgs;
+  });
+
+  it('adds -f values-minikube.yaml when it exists', () => {
+    expect(buildInfraHelmArgs('/x/helm/kubeclaw-infra', true)).toEqual([
+      'upgrade', '--install', 'kubeclaw-infra', '/x/helm/kubeclaw-infra',
+      '-f', '/x/helm/kubeclaw-infra/values-minikube.yaml',
+      '--namespace', 'kubeclaw', '--create-namespace', '--timeout', '3m', '--wait',
+    ]);
+  });
+  it('omits -f when values-minikube.yaml is absent', () => {
+    expect(buildInfraHelmArgs('/x/helm/kubeclaw-infra', false)).toEqual([
+      'upgrade', '--install', 'kubeclaw-infra', '/x/helm/kubeclaw-infra',
+      '--namespace', 'kubeclaw', '--create-namespace', '--timeout', '3m', '--wait',
+    ]);
+  });
+  it('accepts a custom namespace', () => {
+    expect(buildInfraHelmArgs('/x', true, false, false, 'other')).toContain('other');
+  });
+
+  // Finding 2: --with-infra --cni=cilium must apply infra's own
+  // values-cilium.yaml (the FQDN-locked CiliumNetworkPolicy overlay) —
+  // previously this was never passed at all.
+  it('adds -f values-cilium.yaml when useCilium and the file exists', () => {
+    expect(buildInfraHelmArgs('/x/helm/kubeclaw-infra', true, true, true)).toEqual([
+      'upgrade', '--install', 'kubeclaw-infra', '/x/helm/kubeclaw-infra',
+      '-f', '/x/helm/kubeclaw-infra/values-minikube.yaml',
+      '-f', '/x/helm/kubeclaw-infra/values-cilium.yaml',
+      '--namespace', 'kubeclaw', '--create-namespace', '--timeout', '3m', '--wait',
+    ]);
+  });
+  it('omits -f values-cilium.yaml when useCilium is false', () => {
+    const args = buildInfraHelmArgs('/x/helm/kubeclaw-infra', true, false, true);
+    expect(args).not.toContain('/x/helm/kubeclaw-infra/values-cilium.yaml');
+  });
+  it('omits -f values-cilium.yaml when the file does not exist, even if useCilium is true', () => {
+    const args = buildInfraHelmArgs('/x/helm/kubeclaw-infra', true, true, false);
+    expect(args).not.toContain('/x/helm/kubeclaw-infra/values-cilium.yaml');
+  });
+});
+
+// ── buildKubeclawHelmArgs ────────────────────────────────────────────────────
+
+describe('buildKubeclawHelmArgs', () => {
+  let buildKubeclawHelmArgs: (
+    chartPath: string,
+    useCilium: boolean,
+    credentialInjectionMode?: string,
+    namespace?: string,
+  ) => string[];
+
+  beforeEach(async () => {
+    const mod = await import('./minikube.js');
+    buildKubeclawHelmArgs = mod.buildKubeclawHelmArgs;
+  });
+
+  it('does not set credentialInjection.mode when none is given', () => {
+    const args = buildKubeclawHelmArgs('/x/helm/kubeclaw', false);
+    expect(args).not.toContain('--set');
+  });
+
+  // Finding 1: --with-infra must force core's mode to match kubeclaw-infra's
+  // resolved mode, overriding values-minikube.yaml / values-cilium.yaml.
+  it('appends --set credentialInjection.mode=<mode> when given', () => {
+    const args = buildKubeclawHelmArgs('/x/helm/kubeclaw', false, 'sidecar');
+    const i = args.indexOf('--set');
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toBe('credentialInjection.mode=sidecar');
+  });
+
+  it('includes both -f values-cilium.yaml and the --set override when both apply', () => {
+    const args = buildKubeclawHelmArgs('/x/helm/kubeclaw', true, 'istio');
+    expect(args).toContain('/x/helm/kubeclaw/values-cilium.yaml');
+    expect(args).toContain('credentialInjection.mode=istio');
+  });
+});
+
+// ── resolveInfraCredentialMode ───────────────────────────────────────────────
+
+describe('resolveInfraCredentialMode', () => {
+  let resolveInfraCredentialMode: (infraChartPath: string, useCilium: boolean) => string;
+
+  beforeEach(async () => {
+    mockFsFiles.clear();
+    const mod = await import('./minikube.js');
+    resolveInfraCredentialMode = mod.resolveInfraCredentialMode;
+  });
+
+  function setFile(p: string, contents: string) {
+    mockFsFiles.set(p, contents);
+  }
+
+  it('falls back to sidecar when no value file exists', () => {
+    expect(resolveInfraCredentialMode('/infra', false)).toBe('sidecar');
+  });
+
+  it('reads mode from values.yaml when it is the only file present', () => {
+    setFile('/infra/values.yaml', 'credentialInjection:\n  mode: "off"\n');
+    expect(resolveInfraCredentialMode('/infra', false)).toBe('off');
+  });
+
+  it('values-minikube.yaml overrides values.yaml', () => {
+    setFile('/infra/values.yaml', 'credentialInjection:\n  mode: "off"\n');
+    setFile('/infra/values-minikube.yaml', 'credentialInjection:\n  mode: "sidecar"\n');
+    expect(resolveInfraCredentialMode('/infra', false)).toBe('sidecar');
+  });
+
+  it('ignores values-cilium.yaml when useCilium is false, even if it sets mode', () => {
+    setFile('/infra/values-minikube.yaml', 'credentialInjection:\n  mode: "sidecar"\n');
+    setFile('/infra/values-cilium.yaml', 'credentialInjection:\n  mode: "istio"\n');
+    expect(resolveInfraCredentialMode('/infra', false)).toBe('sidecar');
+  });
+
+  it('values-cilium.yaml overrides values-minikube.yaml when useCilium is true', () => {
+    setFile('/infra/values-minikube.yaml', 'credentialInjection:\n  mode: "sidecar"\n');
+    setFile('/infra/values-cilium.yaml', 'credentialInjection:\n  mode: "istio"\n');
+    expect(resolveInfraCredentialMode('/infra', true)).toBe('istio');
+  });
+
+  it('a values-cilium.yaml that does not set the key leaves the prior mode intact', () => {
+    // Matches the real kubeclaw-infra chart: values-cilium.yaml only touches
+    // ciliumNetworkPolicy, not credentialInjection.
+    setFile('/infra/values-minikube.yaml', 'credentialInjection:\n  mode: "sidecar"\n');
+    setFile('/infra/values-cilium.yaml', 'ciliumNetworkPolicy:\n  enabled: true\n');
+    expect(resolveInfraCredentialMode('/infra', true)).toBe('sidecar');
   });
 });
 

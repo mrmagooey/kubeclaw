@@ -106,7 +106,7 @@ import { sweepStaleAutoTools } from './tool-selection/sweep.js';
 import { prunePendingDiscovered } from './tool-selection/pending-discovered.js';
 import { buildTsaSearchRegistry } from './tool-selection/discovery.js';
 import { makeHttpJsonFetcher } from './tool-selection/registry/http-fetch.js';
-import { loadBrokerConfig } from './credential-broker/config.js';
+import { loadBrokerConfig } from './credential-config.js';
 
 // Re-export for backwards compatibility during refactor
 export { escapeXml, formatMessages } from './router.js';
@@ -261,14 +261,6 @@ export function _resetState(): void {
 
 async function main(): Promise<void> {
   installProxyDispatcher();
-  if (KUBECLAW_MODE === 'credential-broker') {
-    const { startBroker } = await import('./credential-broker/index.js');
-    await startBroker();
-    // The broker keeps the process alive via its HTTP server.
-    // No further orchestrator/channel setup runs in this mode.
-    return;
-  }
-
   startOrchestratorHealthServer();
 
   const metricsRegistry = new Registry();

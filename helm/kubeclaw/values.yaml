@@ -460,61 +460,36 @@ mcpServers: {}
 
 # CiliumNetworkPolicy — FQDN-based egress control for tool jobs and orchestrator.
 # Requires Cilium as the cluster CNI. Disabled by default (uses standard NetworkPolicy).
-# Enable in values-minikube.yaml or any Cilium-enabled environment.
+# The per-role allowedFQDNs lists that used to live here only ever fed the
+# cilium-network-policies.yaml template, which moved to kubeclaw-infra along
+# with the CRD-based policies themselves; this chart's own runtime code
+# (CILIUM_NETWORK_POLICY_ENABLED env, src/k8s/egress/*) only reads the toggle.
 ciliumNetworkPolicy:
   enabled: false
-  agent:
-    # FQDNs tool jobs may contact externally (port 443 only).
-    # Use matchName for exact hostnames; see values-minikube.yaml for examples.
-    allowedFQDNs: []
-  orchestrator:
-    # FQDNs the orchestrator may contact externally (ports 443 and 80).
-    allowedFQDNs: []
-  channel:
-    # FQDNs channel pods may contact externally (ports 443 and 80).
-    # Add channel-specific APIs here, e.g. api.telegram.org, discord.com, slack.com.
-    # If empty, falls back to broad port-based egress in the standard NetworkPolicy.
-    allowedFQDNs: []
-  toolPod:
-    # FQDNs tool pods may contact externally (ports 443 and 80).
-    # Tool pods handle web_fetch, browser, and bash with curl — they need internet access.
-    # If empty, all HTTP/HTTPS egress is allowed (standard NetworkPolicy behaviour).
-    allowedFQDNs: []
 
 # --- Credential injection (network-layer auth header injection) ---
-# When enabled, third-party API credentials are NOT injected as env vars
-# into channel/capability/tool-job pods. Instead, a credential-broker
-# service holds the secrets and a sidecar (or Istio egress gateway)
-# stamps the Authorization header on outbound HTTPS requests.
-# See docs/CREDENTIAL_INJECTION.md for operator detail.
+# When mode != off, the credential broker (a separate release — see the
+# kubeclaw-infra chart, installed BEFORE this one, same namespace) holds
+# secrets and a sidecar (or Istio egress gateway) stamps the Authorization
+# header on outbound HTTPS requests. broker.address here MUST resolve to
+# that other release's Service. See kubeclaw-infra's docs/CREDENTIAL_INJECTION.md.
 credentialInjection:
-  # mode: off | sidecar | istio
-  # - off:     no broker, env-var injection (legacy behavior)
-  # - sidecar: per-pod Envoy sidecar, works on any cluster (default for new installs)
-  # - istio:   Istio egress gateway (requires Istio CRDs)
+  # mode: off | sidecar | istio — MUST match kubeclaw-infra's credentialInjection.mode.
   mode: "sidecar"
 
-  # auditOnly: when true, the broker is deployed and sidecar-injected but does NOT
-  # strip workload env vars and does NOT stamp the Authorization header.
-  # The broker logs and metrics record every decision as a dry-run.
-  # Requires mode != off (fail at render time if mode=off).
+  # auditOnly: workload env vars are not stripped and the header is not
+  # stamped; the broker (in kubeclaw-infra) logs every decision as a dry-run.
+  # MUST match kubeclaw-infra's credentialInjection.auditOnly.
   auditOnly: false
 
+  # broker.address: where channel/tool-job pods reach the credential broker
+  # (used to exempt it from HTTP(S)_PROXY — see kubeclaw.credentialSidecarEnv
+  # / workloadEnvForSidecar). No port: core never dials the broker itself:
+  # the sidecar's connection details are entirely kubeclaw-infra's config.
+  # Default assumes kubeclaw-infra is installed into this chart's own
+  # namespace under its default release name.
   broker:
-    # Broker image reference (optional). When empty, reuses the orchestrator
-    # image (the broker is a mode of the orchestrator binary, selected by
-    # KUBECLAW_MODE=credential-broker). Set explicitly to use a separate image
-    # (e.g. for e2e tests that tag the orchestrator image differently).
-    image: ""
-    port: 8080
-    replicas: 1
-    # How often to poll the config file for changes (ms).
-    # Uses stat() to follow symlinks — required for Kubernetes ConfigMap mounts
-    # which update via symlink swap (inotify/watchFile miss these).
-    configWatchIntervalMs: 5000
-    resources:
-      requests: { cpu: 50m, memory: 64Mi }
-      limits:   { cpu: 500m, memory: 256Mi }
+    address: ""  # default computed in _helpers.tpl: kubeclaw-credential-broker
 
   sidecar:
     image: envoyproxy/envoy:v1.31-latest
@@ -522,136 +497,6 @@ credentialInjection:
       requests: { cpu: 25m, memory: 32Mi }
       limits:   { cpu: 200m, memory: 128Mi }
     listenPort: 8443
-
-  internalCA:
-    # If false, operator must supply their own kubeclaw-egress-ca-tls Secret.
-    autoProvision: true
-    # Renewal threshold; cert-manager defaults are fine.
-    duration: 87600h    # 10y
-    renewBefore: 720h   # 30d
-
-  # istio: settings for mode=istio (Istio egress gateway).
-  # Ignored when mode != "istio".
-  istio:
-    gateway:
-      # replicas: number of egress gateway pods. 2 for HA (recommended for production).
-      replicas: 2
-      resources:
-        requests: { cpu: 100m, memory: 128Mi }
-        limits:   { cpu: 500m, memory: 256Mi }
-
-    # ambientMode: ambient + waypoint support. MUST remain false — ambient mode is
-    # out of scope for Phase 2. A follow-up plan will cover waypoint-based header
-    # injection when Istio 1.26+ stabilises the API.
-    ambientMode: false
-
-    # additionalDestinations: hostnames beyond the built-in broker mappings that
-    # the egress gateway should allow and create ServiceEntry resources for.
-    # Example: ["my-mcp-server.internal:8443"]
-    additionalDestinations: []
-
-    # testFixture: e2e-only knob. Renders an in-cluster mock upstream and
-    # adds a broker mapping for it. Never enable in production — the broker
-    # mapping accepts the kubeclaw-tool-job identity and stamps a literal
-    # test token, which is harmless in isolation but pollutes the audit log.
-    testFixture:
-      enabled: false
-
-  # Operator-curated catalog of destinations users can register their own credentials for.
-  # Each entry declares the destination host, what credential fields it needs, and which
-  # env vars on tool-job pods will carry the placeholders. The broker substitutes the real
-  # credential value at egress.
-  catalog:
-    - id: brave-search
-      host: api.search.brave.com
-      upstreamPort: 443
-      credentialFields:
-        - { name: api_key, envVar: BRAVE_API_KEY }
-      allowOperatorFallback: true
-      allowedPositions: [header]
-      apiKeyShape: { prefix: "BSA", minLength: 30 }
-    - id: google-places
-      host: places.googleapis.com
-      upstreamPort: 443
-      credentialFields:
-        - { name: api_key, envVar: GOOGLE_PLACES_API_KEY }
-      baseUrlEnvs:
-        # http:// scheme is intentional — istio egress needs it so the sidecar
-        # can intercept. The broker upgrades the upstream connection to HTTPS
-        # internally.
-        GOOGLE_PLACES_BASE_URL: "http://places.googleapis.com"
-      allowOperatorFallback: false
-      allowedPositions: [header]
-      apiKeyShape: { prefix: "AIza", minLength: 39 }
-    - id: openai
-      host: api.openai.com
-      upstreamPort: 443
-      credentialFields:
-        - { name: api_key, envVar: OPENAI_API_KEY }
-      baseUrlEnvs:
-        # http:// scheme is intentional — Envoy originates TLS upstream; cleartext
-        # hop is loopback (sidecar) or mesh-mTLS (istio), never the external wire.
-        # /v1 suffix required: pi-ai and the OpenAI SDK append paths like
-        # /chat/completions to this base URL, so it must end at /v1.
-        OPENAI_BASE_URL: "http://api.openai.com/v1"
-      allowOperatorFallback: true
-      allowedPositions: [header]
-      apiKeyShape: { prefix: "sk-", minLength: 20 }
-    - id: anthropic
-      host: api.anthropic.com
-      upstreamPort: 443
-      credentialFields:
-        - { name: api_key, envVar: ANTHROPIC_API_KEY }
-      baseUrlEnvs:
-        # Bare host — pi-ai's anthropic-messages api uses the host directly and
-        # appends its own paths (e.g. /v1/messages). No trailing path here.
-        ANTHROPIC_BASE_URL: "http://api.anthropic.com"
-      allowOperatorFallback: true
-      allowedPositions: [header]
-      apiKeyShape: { prefix: "sk-ant-", minLength: 20 }
-    - id: openrouter
-      host: openrouter.ai
-      upstreamPort: 443
-      credentialFields:
-        - { name: api_key, envVar: OPENROUTER_API_KEY }
-      baseUrlEnvs:
-        # /api/v1 suffix required: pi-ai defaults https://openrouter.ai/api/v1
-        # and appends paths like /chat/completions to this base URL.
-        OPENROUTER_BASE_URL: "http://openrouter.ai/api/v1"
-      allowOperatorFallback: true
-      allowedPositions: [header]
-      apiKeyShape: { prefix: "sk-or-", minLength: 20 }
-    - id: voyage
-      host: api.voyageai.com
-      upstreamPort: 443
-      credentialFields:
-        - { name: api_key, envVar: VOYAGE_API_KEY }
-      baseUrlEnvs:
-        # Bare host — the rag capability service posts to ${VOYAGE_BASE_URL}/v1/embeddings,
-        # so the base URL must be the bare host without any path suffix.
-        VOYAGE_BASE_URL: "http://api.voyageai.com"
-      allowOperatorFallback: true
-      allowedPositions: [header]
-  #   - id: replicate
-  #     host: api.replicate.com
-  #     upstreamPort: 443
-  #     credentialFields:
-  #       - { name: token, envVar: REPLICATE_API_TOKEN }
-  #     baseUrlEnvs:
-  #       REPLICATE_API_URL: "http://api.replicate.com"
-  #     allowOperatorFallback: false
-  #     allowedPositions: [header, body]
-  #     apiKeyShape: { prefix: "r8_", minLength: 30 }
-
-  metrics:
-    enabled: true
-    # Metrics are served on a dedicated port separate from broker.port (8080)
-    # so scraping does not compete with authz request traffic.
-    port: 9090
-    serviceMonitor:
-      # Set to true if your cluster runs prometheus-operator.
-      enabled: false
-      interval: "30s"
 
 # Global specialist catalog. Empty by default — every channel sees no specialists
 # until you register some here or via the admin shell. See docs/SPECIALISTS.md.

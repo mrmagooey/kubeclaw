@@ -113,14 +113,22 @@ async function ipcRequest(
     '0',
   );
 
-  if (!resp) throw new Error(`IPC timeout: no response on ${resultStream} within ${IPC_BLOCK_MS}ms`);
+  if (!resp)
+    throw new Error(
+      `IPC timeout: no response on ${resultStream} within ${IPC_BLOCK_MS}ms`,
+    );
 
   const [[, messages]] = resp as [string, [string, string[]][]][];
   const [, msgFields] = messages[0];
   const obj: Record<string, string> = {};
-  for (let i = 0; i < msgFields.length; i += 2) obj[msgFields[i]] = msgFields[i + 1];
+  for (let i = 0; i < msgFields.length; i += 2)
+    obj[msgFields[i]] = msgFields[i + 1];
 
-  return JSON.parse(obj['result']) as { ok: boolean; result?: unknown; error?: string };
+  return JSON.parse(obj['result']) as {
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  };
 }
 
 /**
@@ -181,14 +189,23 @@ describe.skipIf(!clusterReachable)(
       );
       // Wait for full termination
       for (let i = 0; i < 30; i++) {
-        const nsOut = kubeGlobal(`get namespace ${NS} 2>/dev/null || echo GONE`, {
-          allowFail: true,
-        });
+        const nsOut = kubeGlobal(
+          `get namespace ${NS} 2>/dev/null || echo GONE`,
+          {
+            allowFail: true,
+          },
+        );
         if (nsOut.includes('GONE') || nsOut === '') break;
         await sleep(2000);
       }
 
-      // Install kubeclaw with credential injection enabled and a catalog entry
+      // Install kubeclaw with credential injection enabled. The catalog entry
+      // used to be seeded via `--set-json credentialInjection.catalog=...`,
+      // rendered into a kubeclaw-credential-broker-config ConfigMap by this
+      // chart. That template (and the catalog values key) moved to
+      // kubeclaw-infra; core's CatalogInformer (src/k8s/catalog.ts) still
+      // reads a ConfigMap of that exact name by convention, so we create it
+      // by hand below — same pattern as e2e/secret-slash-command.test.ts.
       execSync(
         [
           `helm --kube-context ${CONTEXT} upgrade --install ${RELEASE} ./helm/kubeclaw`,
@@ -196,15 +213,41 @@ describe.skipIf(!clusterReachable)(
           `--set namespace=${NS}`,
           `--set image.tag=e2e-test`,
           `--set image.pullPolicy=IfNotPresent`,
-          `--set credentialInjection.broker.image=kubeclaw-orchestrator:e2e-test`,
           `--set credentialInjection.mode=sidecar`,
           `--set orchestrator.replicas=1`,
           `--set networkPolicy.enabled=false`,
-          `--set-json 'credentialInjection.catalog=[{"id":"replicate","host":"api.replicate.com","upstreamPort":443,"credentialFields":[{"name":"token","envVar":"REPLICATE_API_TOKEN"}],"baseUrlEnvs":{},"allowOperatorFallback":false,"allowedPositions":["header","body"]}]'`,
         ].join(' '),
         { stdio: 'inherit', timeout: 120_000 },
       );
       installed = true;
+
+      // Manually create the kubeclaw-credential-broker-config ConfigMap that
+      // the orchestrator's CatalogInformer reads (see comment above). Format
+      // must match what loadBrokerConfig() expects: a "config.yaml" key with
+      // a YAML document containing "mappings" and "catalog" arrays.
+      const catalogConfigMap = [
+        `apiVersion: v1`,
+        `kind: ConfigMap`,
+        `metadata:`,
+        `  name: kubeclaw-credential-broker-config`,
+        `  namespace: ${NS}`,
+        `data:`,
+        `  config.yaml: |`,
+        `    mappings: []`,
+        `    catalog:`,
+        `      - id: "${CATALOG_ID}"`,
+        `        host: "api.replicate.com"`,
+        `        upstreamPort: 443`,
+        `        credentialFields:`,
+        `          - { name: "token", envVar: "REPLICATE_API_TOKEN" }`,
+        `        baseUrlEnvs: {}`,
+        `        allowOperatorFallback: false`,
+        `        allowedPositions: ["header", "body"]`,
+      ].join('\n');
+      execSync(
+        `kubectl --context ${CONTEXT} apply -f - <<'YAML'\n${catalogConfigMap}\nYAML`,
+        { shell: '/bin/bash', stdio: 'pipe' },
+      );
 
       // Wait for orchestrator to be ready
       execSync(
@@ -213,15 +256,19 @@ describe.skipIf(!clusterReachable)(
       );
 
       // Kill any stale port-forward on our local port
-      execSync(`fuser -k ${REDIS_LOCAL_PORT}/tcp 2>/dev/null || true`, { shell: true });
+      execSync(`fuser -k ${REDIS_LOCAL_PORT}/tcp 2>/dev/null || true`, {
+        shell: true,
+      });
       await sleep(500);
 
       // Start port-forward to Redis service
       redisPfProc = spawn(
         'kubectl',
         [
-          '--context', CONTEXT,
-          '--namespace', NS,
+          '--context',
+          CONTEXT,
+          '--namespace',
+          NS,
           'port-forward',
           `svc/kubeclaw-redis`,
           `${REDIS_LOCAL_PORT}:${REDIS_SERVICE_PORT}`,
@@ -235,7 +282,9 @@ describe.skipIf(!clusterReachable)(
       const adminPassB64 = kube(
         `get secret kubeclaw-redis -o jsonpath={.data.admin-password}`,
       );
-      const adminPass = Buffer.from(adminPassB64, 'base64').toString('utf8').trim();
+      const adminPass = Buffer.from(adminPassB64, 'base64')
+        .toString('utf8')
+        .trim();
 
       // Connect to Redis via port-forward with admin credentials
       redis = new Redis({
@@ -293,13 +342,18 @@ describe.skipIf(!clusterReachable)(
           fields: JSON.stringify({ token: 'test-token-value-ac1' }),
         });
 
-        expect(resp.ok, `secret.add failed: ${JSON.stringify(resp)}`).toBe(true);
+        expect(resp.ok, `secret.add failed: ${JSON.stringify(resp)}`).toBe(
+          true,
+        );
 
         // Verify the K8s Secret exists and has base64 data for the catalogId
         const secretData = kube(
           `get secret kubeclaw-group-secrets-${TEST_GROUP} -o jsonpath={.data.${CATALOG_ID}}`,
         );
-        expect(secretData, 'K8s Secret data for catalogId must be non-empty').toBeTruthy();
+        expect(
+          secretData,
+          'K8s Secret data for catalogId must be non-empty',
+        ).toBeTruthy();
 
         // The data must be valid base64 (ioredis/kubectl returns b64 as-is)
         const decoded = Buffer.from(secretData, 'base64').toString('utf8');
@@ -326,13 +380,21 @@ describe.skipIf(!clusterReachable)(
           group: TEST_GROUP,
         });
 
-        expect(resp.ok, `secret.list failed: ${JSON.stringify(resp)}`).toBe(true);
-        const result = resp.result as Array<{ catalogId: string; registeredAt: string }>;
+        expect(resp.ok, `secret.list failed: ${JSON.stringify(resp)}`).toBe(
+          true,
+        );
+        const result = resp.result as Array<{
+          catalogId: string;
+          registeredAt: string;
+        }>;
         expect(Array.isArray(result)).toBe(true);
         expect(result.length).toBeGreaterThan(0);
 
         const entry = result.find((e) => e.catalogId === CATALOG_ID);
-        expect(entry, `Expected entry with catalogId "${CATALOG_ID}" in list result`).toBeDefined();
+        expect(
+          entry,
+          `Expected entry with catalogId "${CATALOG_ID}" in list result`,
+        ).toBeDefined();
         expect(typeof entry!.registeredAt).toBe('string');
         expect(entry!.registeredAt).toBeTruthy();
 
@@ -374,14 +436,19 @@ describe.skipIf(!clusterReachable)(
           catalogId: CATALOG_ID,
         });
 
-        expect(resp.ok, `secret.remove failed: ${JSON.stringify(resp)}`).toBe(true);
+        expect(resp.ok, `secret.remove failed: ${JSON.stringify(resp)}`).toBe(
+          true,
+        );
 
         // Verify the K8s Secret is gone (404)
         const out = kube(
           `get secret kubeclaw-group-secrets-${TEST_GROUP} 2>&1 || echo NOTFOUND`,
           { allowFail: true },
         );
-        expect(out, 'K8s Secret must not exist after sole-entry removal').toMatch(/not found|NOTFOUND/i);
+        expect(
+          out,
+          'K8s Secret must not exist after sole-entry removal',
+        ).toMatch(/not found|NOTFOUND/i);
       },
       TEST_TIMEOUT,
     );
@@ -396,7 +463,9 @@ describe.skipIf(!clusterReachable)(
           groupFolder: TEST_GROUP_FOLDER,
         });
 
-        expect(resp.ok, `catalog.list failed: ${JSON.stringify(resp)}`).toBe(true);
+        expect(resp.ok, `catalog.list failed: ${JSON.stringify(resp)}`).toBe(
+          true,
+        );
         const catalog = resp.result as Array<{ id: string }>;
         expect(Array.isArray(catalog)).toBe(true);
 
@@ -425,14 +494,19 @@ describe.skipIf(!clusterReachable)(
         });
 
         expect(resp.ok).toBe(false);
-        expect((resp as { ok: false; error: string }).error).toBe('unknown_catalog_entry');
+        expect((resp as { ok: false; error: string }).error).toBe(
+          'unknown_catalog_entry',
+        );
 
         // No K8s Secret must have been created
         const out = kube(
           `get secret kubeclaw-group-secrets-${TEST_GROUP} 2>&1 || echo NOTFOUND`,
           { allowFail: true },
         );
-        expect(out, 'No K8s Secret must be created for unknown catalogId').toMatch(/not found|NOTFOUND/i);
+        expect(
+          out,
+          'No K8s Secret must be created for unknown catalogId',
+        ).toMatch(/not found|NOTFOUND/i);
       },
       TEST_TIMEOUT,
     );

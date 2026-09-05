@@ -3,8 +3,6 @@ import { existsSync, mkdirSync, readdirSync, statSync } from 'fs';
 import { createConnection } from 'net';
 import { join } from 'path';
 
-import { installCertManager } from '../setup/cert-manager.js';
-
 /**
  * Newest mtime (ms since epoch) across the given files/directories, recursing
  * into directories. Missing paths are skipped. Returns 0 if nothing matched.
@@ -395,23 +393,6 @@ export default async function setup() {
     console.warn(`⚠️  Could not build orchestrator image: ${err}\n`);
   }
 
-  // Ensure cert-manager is available before the kubeclaw helm install. The
-  // chart's credentialInjection internal-CA template references
-  // cert-manager.io/v1 CRDs; without them, `helm install` fails with
-  // "no matches for kind Certificate". Idempotent — a no-op if cert-manager
-  // is already installed (the common case after `npm run setup:minikube`).
-  try {
-    await installCertManager();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(
-      `⚠️  cert-manager install/check failed: ${msg}\n` +
-        '   The kubeclaw helm install may fail if credentialInjection.mode ' +
-        '!= off and the chart references Certificate/Issuer resources.\n' +
-        '   Run `kubectl get pods -n cert-manager` to check the installation state.\n',
-    );
-  }
-
   // ── Install kubeclaw via Helm ────────────────────────────────────────────
   // Skip if kubeclaw is already deployed — we must not overwrite a live user
   // installation with test credentials, and teardown must not uninstall it.
@@ -505,11 +486,6 @@ export default async function setup() {
         'secrets.anthropicApiKey=test-key',
         '--set',
         `redis.password=${E2E_REDIS_PASSWORD}`,
-        // Override the broker image so it resolves to the locally-built
-        // kubeclaw-orchestrator image rather than the ghcr.io registry image
-        // (which is private/unpullable in minikube with pullPolicy=Never).
-        '--set',
-        'credentialInjection.broker.image=kubeclaw-orchestrator:latest',
       ],
       { encoding: 'utf8', stdio: 'pipe' },
     );
