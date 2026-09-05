@@ -111,13 +111,13 @@ The orchestrator mediates all cross-tier communication. Operations are verified 
 
 ## Per-group credential injection threats
 
-These threat-model entries cover risks introduced by the per-group user-supplied credentials feature. See [`docs/CREDENTIAL_INJECTION.md#per-group-user-supplied-credentials`](CREDENTIAL_INJECTION.md#per-group-user-supplied-credentials) for the full design.
+These threat-model entries cover risks introduced by the per-group user-supplied credentials feature. See kubeclaw-infra's `docs/CREDENTIAL_INJECTION.md#per-group-user-supplied-credentials` for the full design.
 
-### A.1 — RBAC widening: broker namespace-wide Secret read
+### A.1 — RBAC widening: broker namespace-wide Secret read (kubeclaw-infra)
 
-**Description.** The credential broker's Kubernetes Role previously restricted Secret access to a single named Secret (`resourceNames: ["kubeclaw-secrets"]`). Per-group credential support requires the broker to watch all Secrets labelled `kubeclaw.io/group-secrets=true`, which demands dropping the `resourceNames` constraint. The broker now holds `get, list, watch` on all Secrets in the `kubeclaw` namespace, giving it technical access to `kubeclaw-redis`, per-channel HTTP secrets, the admin-shell password, and any other Secret in the namespace.
+**Description.** This entry describes `kubeclaw-infra`'s threat surface, not core's: the credential broker, its Kubernetes Role, and `k8s-secret-source.ts` all moved to that separate repo/release, which core neither implements, deploys, nor holds secrets for. The broker's Role previously restricted Secret access to a single named Secret (`resourceNames: ["kubeclaw-secrets"]`). Per-group credential support requires the broker to watch all Secrets labelled `kubeclaw.io/group-secrets=true`, which demands dropping the `resourceNames` constraint. The broker now holds `get, list, watch` on all Secrets in the `kubeclaw` namespace, giving it technical access to `kubeclaw-redis`, per-channel HTTP secrets, the admin-shell password, and any other Secret in the namespace.
 
-**Accepted risk.** The trust boundary shifts from "broker RBAC is precisely scoped" to "broker code is correct." The broker's `k8s-secret-source.ts` contains one labeled-selector watch (for `kubeclaw.io/group-secrets=true`) and one named get (for `kubeclaw-secrets`); no code path reads arbitrary Secrets. Future hardening option: move per-group Secrets to a dedicated sub-namespace and re-scope the Role to that namespace.
+**Accepted risk.** The trust boundary shifts from "broker RBAC is precisely scoped" to "broker code is correct." The broker's `k8s-secret-source.ts` (in `kubeclaw-infra`) contains one labeled-selector watch (for `kubeclaw.io/group-secrets=true`) and one named get (for `kubeclaw-secrets`); no code path reads arbitrary Secrets. Future hardening option: move per-group Secrets to a dedicated sub-namespace and re-scope the Role to that namespace. Core's own involvement ends at rendering the credential-sidecar container into its channel/tool-job pods (`kubeclaw.credentialSidecarContainer`/`Volumes`/`Env`); it never reads or forwards the Secrets the broker resolves.
 
 ### A.1 (residual) — Istio IP-recycle race in identity resolution
 

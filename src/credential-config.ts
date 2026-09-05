@@ -4,9 +4,12 @@
 // see docs/superpowers/specs/2026-09-02-repo-split-design.md §7). Core only
 // CONSUMES this catalog (CatalogInformer, job-runner, channel-runner); it
 // does not re-validate every zod constraint the broker used to enforce
-// (id regex, non-empty destination/identity arrays, envVar casing) — the
-// broker is the sole writer of this ConfigMap and still enforces those with
-// its own zod schemas before publishing it.
+// (id regex, non-empty destination/identity arrays, envVar casing,
+// upstreamPort positivity, apiKeyShape.minLength positivity) and silently
+// falls back to a default (443 for a falsy upstreamPort, 'header'/'bearer'
+// for an unrecognised allowedPositions/headerScheme enum value) rather than
+// rejecting it — the broker is the sole writer of this ConfigMap and still
+// enforces those with its own zod schemas before publishing it.
 import YAML from 'yaml';
 import { fromJson, type JsonValue } from '@bufbuild/protobuf';
 import {

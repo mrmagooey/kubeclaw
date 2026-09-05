@@ -20,8 +20,9 @@ import { resolve } from 'path';
 
 const CHART_DIR = 'helm/kubeclaw';
 
-// Base URL values from credentialInjection.catalog.baseUrlEnvs in values.yaml.
-// These MUST stay in sync with the catalog entries.
+// Base URL values hardcoded in _helpers.tpl's kubeclaw.llmBrokerEnv.
+// These MUST stay in sync with the catalog's baseUrlEnvs in kubeclaw-infra's
+// values.yaml (that chart now owns the operator-curated catalog).
 const CATALOG_BASE_URLS = {
   OPENAI_BASE_URL: 'http://api.openai.com/v1',
   ANTHROPIC_BASE_URL: 'http://api.anthropic.com',
