@@ -45,15 +45,11 @@ on multi-node clusters. For production use ReadWriteMany with a compatible
 CSI driver (EFS, Azure Files, NFS, Ceph).
 {{- end }}
 
-{{- include "kubeclaw.requireIstio" . }}
 {{- if eq .Values.credentialInjection.mode "istio" }}
 
 Credential injection mode: istio
-  Minimum Istio version required: 1.24 LTS
-  The kubeclaw namespace is labeled istio-injection=enabled.
-  Egress gateway: kubeclaw-istio-egressgateway ({{ .Values.credentialInjection.istio.gateway.replicas }} replica(s))
-  All workload egress is forced through the gateway via a Sidecar resource.
-  Workload pods receive Istio mesh sidecars (SPIFFE identity).
-  The orchestrator pod is excluded from injection (sidecar.istio.io/inject=false).
-  Ambient mode is not supported — see docs/CREDENTIAL_INJECTION.md.
+  This chart no longer renders the Istio gateway/policy resources or
+  validates that Istio CRDs are installed — that moved to the kubeclaw-infra
+  chart. Install kubeclaw-infra with credentialInjection.mode=istio FIRST;
+  see its NOTES.txt for the gateway/CRD detail this used to print here.
 {{- end }}

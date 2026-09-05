@@ -1,54 +1,23 @@
 # Optional Cilium egress overlay for the KubeClaw Helm chart.
 #
-# Locks external connections to specific FQDNs instead of allowing all
-# port-443 traffic. Requires Cilium as the cluster CNI.
+# The FQDN-locked CiliumNetworkPolicy resources that used to render from this
+# file's allowedFQDNs lists moved to the kubeclaw-infra chart along with the
+# rest of the CRD-based network substrate — see that chart's
+# values-cilium.yaml. This file now only sets the toggle this chart's own
+# runtime code reads (CILIUM_NETWORK_POLICY_ENABLED env, src/k8s/egress/*)
+# and the credentialInjection mode, which MUST match kubeclaw-infra's.
 #
 # Apply alongside your main values file:
 #   helm upgrade --install kubeclaw ./helm/kubeclaw \
 #     -f ./helm/kubeclaw/values-minikube.yaml \
 #     -f ./helm/kubeclaw/values-cilium.yaml
-#
-# ── Strict mode (default) ────────────────────────────────────────────────────
-# Only the LLM provider endpoints are reachable from tool jobs.
-# The browser tool and arbitrary curl/git will be blocked.
-# Recommended for laptops that also hold SSH keys, cloud credentials, etc.
-#
-# ── Tool-friendly mode ───────────────────────────────────────────────────────
-# Uncomment the matchPattern entry under agent.allowedFQDNs to allow arbitrary
-# HTTPS. Non-HTTPS ports remain blocked; Falco still logs all connections.
-#
-# ── Adding channel FQDNs ─────────────────────────────────────────────────────
-# As you enable channels, add their API hostnames to orchestrator.allowedFQDNs:
-#   Telegram : api.telegram.org
-#   Slack    : slack.com, wss-primary.slack.com
-#   Discord  : discord.com, gateway.discord.gg
-#   Gmail    : oauth2.googleapis.com, www.googleapis.com
-#   OpenRouter: openrouter.ai
 
 ciliumNetworkPolicy:
   enabled: true
 
-  agent:
-    allowedFQDNs:
-      - api.anthropic.com      # Anthropic API — required
-      - statsig.anthropic.com  # Anthropic SDK feature flags — required by SDK
-      # Tool-friendly mode: uncomment to allow arbitrary HTTPS for browser/curl/git:
-      # - matchPattern: "*"
-
-  orchestrator:
-    allowedFQDNs:
-      - api.anthropic.com      # Anthropic API
-      - statsig.anthropic.com  # Anthropic SDK feature flags
-      # Capability-service egress (e.g. an embedding provider a service talks to):
-      # - api.openai.com
-      # - api.voyageai.com
-      # Channel and LLM provider FQDNs:
-      # - openrouter.ai
-      # - api.telegram.org
-      # - slack.com
-
 # Cilium installs typically already have egress controls. The credential
-# broker + sidecar still adds value (header injection, audit). Default
-# to sidecar; switch to istio if you also run Istio on top of Cilium.
+# broker + sidecar (installed separately via kubeclaw-infra) still adds
+# value (header injection, audit). Default to sidecar; switch to istio if
+# you also run Istio on top of Cilium.
 credentialInjection:
   mode: "sidecar"
