@@ -421,6 +421,7 @@ capabilities:
   #     env:
   #       WHISPER_URL: http://kubeclaw-cap-transcription-whisper:9000
   #       TRANSCRIBE_PATH: /asr
+  #       RESPONSE_FIELD: text
   #
   # Workflow (kubeclaw-capability-workflow): DAG execution over MCP-over-
   # HTTP, kind: workflow — does NOT implement kubeclaw.capability.v1.
