@@ -210,12 +210,9 @@ export interface ClusterOpts {
   setupTimeoutMs?: number;
   /**
    * Which deployments/statefulsets to wait for before returning. Defaults to
-   * orchestrator + redis. Add 'channel-http' when httpChannel is set, and
-   * 'credential-broker' when credentialInjection.mode != off via extraSet.
+   * orchestrator + redis. Add 'channel-http' when httpChannel is set.
    */
-  waitForReady?: Array<
-    'orchestrator' | 'redis' | 'channel-http' | 'credential-broker'
-  >;
+  waitForReady?: Array<'orchestrator' | 'redis' | 'channel-http'>;
   /** Quiet noisy kubectl/helm stdout/stderr in this test. */
   quiet?: boolean;
 }
@@ -464,21 +461,6 @@ export async function setupTestCluster(
           'rollout',
           'status',
           'deployment/kubeclaw-channel-http',
-          '-n',
-          opts.namespace,
-          `--timeout=${Math.floor(remaining() / 1000)}s`,
-        ],
-        { timeout: remaining() + 5000 },
-      );
-    }
-
-    if (waitTargets.has('credential-broker')) {
-      run(
-        'kubectl',
-        [
-          'rollout',
-          'status',
-          'deployment/kubeclaw-credential-broker',
           '-n',
           opts.namespace,
           `--timeout=${Math.floor(remaining() / 1000)}s`,
