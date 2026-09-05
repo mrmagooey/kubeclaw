@@ -10,7 +10,7 @@ Set `metrics.serviceMonitor.enabled: true` in `values.yaml` (requires
 prometheus-operator CRDs). All tiers bind their metrics server on the port
 defined by `metrics.port` (default `9091`) and serve OpenMetrics text at `GET /metrics`.
 
-The credential-broker uses a separate value: `credentialInjection.metrics.serviceMonitor.enabled`.
+The credential broker is a separate Helm release (kubeclaw-infra) and configures its own metrics/ServiceMonitor via that chart's `credentialInjection.metrics.serviceMonitor.enabled`.
 
 ---
 

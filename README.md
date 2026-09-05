@@ -24,7 +24,7 @@ Tell it in plain English: `"set up Telegram"` — it will ask for your credentia
 
 ## Philosophy
 
-**Secure by isolation.** Four-tier pod model with clear privilege separation. Only the orchestrator has K8s API access. Channels, capabilities, and tool jobs run in isolated pods and can only see what's explicitly mounted. Tool jobs additionally never see LLM or third-party API keys directly — a [credential broker](docs/CREDENTIAL_INJECTION.md) holds the secrets and stamps outbound requests via an Envoy sidecar (or Istio egress gateway), so a prompt-injection attack can't exfiltrate the key value itself.
+**Secure by isolation.** Four-tier pod model with clear privilege separation. Only the orchestrator has K8s API access. Channels, capabilities, and tool jobs run in isolated pods and can only see what's explicitly mounted. Tool jobs additionally never see LLM or third-party API keys directly — a credential broker (installed separately from [kubeclaw-infra](https://github.com/kubeclaw/kubeclaw-infra), see its docs/CREDENTIAL_INJECTION.md) holds the secrets and stamps outbound requests via an Envoy sidecar (or Istio egress gateway), so a prompt-injection attack can't exfiltrate the key value itself.
 
 **Operator-installable.** Channels are runtime adapters installed via the orchestrator's admin shell — see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). Capabilities (MCP servers, model servers, RAG) are configured via Helm values. Source-code customizations (new channel TYPES, behavior tweaks) use the `/customize` Claude Code skill.
 

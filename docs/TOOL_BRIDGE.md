@@ -245,7 +245,7 @@ These are read from the bridge container's environment; the Job manifest does no
 
 ## Redis authentication
 
-The bridge authenticates to Redis using per-job ACL credentials injected via `REDIS_URL` (the URL contains the username and password). The credentials are minted by the orchestrator before the pod is created; see [docs/SIDECAR_ACL.md](./SIDECAR_ACL.md) for ACL minting details.
+The bridge authenticates to Redis using per-job ACL credentials injected via `REDIS_URL` (the URL contains the username and password). The credentials are minted by the orchestrator before the pod is created; see `src/k8s/acl-manager.ts` (`RedisACLManager.createToolPodACL()`) for ACL minting details.
 
 If the bridge loses its Redis connection, it reconnects with exponential backoff: `min(2^retries × 100 ms, 10 s)`, giving up after 10 retries.
 
