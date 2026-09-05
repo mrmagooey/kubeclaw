@@ -78,8 +78,8 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
     - { name: broker-token, mountPath: /var/run/secrets/tokens, readOnly: true }
     # The egress CA is deliberately NOT mounted here (nor anywhere else). Mounting
     # a Secret volume at /etc/ssl/certs replaces the directory, deleting
-    # ca-certificates.crt — which is exactly the file envoy-sidecar-config.yaml's
-    # validation_context.trusted_ca reads. Envoy never references the private CA
+    # ca-certificates.crt — which is exactly the file kubeclaw-infra's
+    # envoy-sidecar-config.yaml's validation_context.trusted_ca reads. Envoy never references the private CA
     # (no tls_certificate on the downstream listener), and the workload doesn't
     # need it either — see src/credential-injection/workload-env.ts.
   resources: {{ toYaml .Values.credentialInjection.sidecar.resources | nindent 4 }}
@@ -104,7 +104,7 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
           path: broker-token
 {{/*
   No egress-ca volume: neither Envoy (no tls_certificate/private_key on the
-  downstream listener in envoy-sidecar-config.yaml — it never MITMs TLS) nor
+  downstream listener in kubeclaw-infra's envoy-sidecar-config.yaml — it never MITMs TLS) nor
   the workload (built-in/catalog destinations are rewritten to http:// base
   URLs; see kubeclaw.llmBrokerEnv and workload-env.ts) ever reads the private
   CA.
@@ -115,19 +115,20 @@ Caller must have already gated on .Values.credentialInjection.mode == "sidecar".
 - { name: HTTPS_PROXY,        value: "http://127.0.0.1:{{ .Values.credentialInjection.sidecar.listenPort }}" }
 - { name: HTTP_PROXY,         value: "http://127.0.0.1:{{ .Values.credentialInjection.sidecar.listenPort }}" }
 {{/* keep in sync with src/credential-injection/workload-env.ts workloadEnvForSidecar */}}
-- { name: NO_PROXY,           value: "localhost,127.0.0.1,kubeclaw-redis,kubeclaw-credential-broker,ollama,.svc,.svc.cluster.local,.cluster.local" }
+- { name: NO_PROXY,           value: "localhost,127.0.0.1,kubeclaw-redis,{{ include "kubeclaw.brokerAddress" . }},ollama,.svc,.svc.cluster.local,.cluster.local" }
 {{- end -}}
 
 {{/*
-kubeclaw.brokerAddress — the credential broker's cluster DNS name. Assumes
-kubeclaw-infra is installed into this release's namespace; override
-credentialInjection.broker.address if it lives elsewhere.
+kubeclaw.brokerAddress — the credential broker's cluster DNS name. Defaults
+to the bare Service name (resolves via the pod's own-namespace DNS search
+path, same as kubeclaw-redis below); override credentialInjection.broker.address
+if kubeclaw-infra's broker lives elsewhere (different release name or namespace).
 */}}
 {{- define "kubeclaw.brokerAddress" -}}
 {{- if .Values.credentialInjection.broker.address -}}
 {{ .Values.credentialInjection.broker.address }}
 {{- else -}}
-kubeclaw-credential-broker.{{ include "kubeclaw.namespace" . }}.svc
+kubeclaw-credential-broker
 {{- end -}}
 {{- end }}
 

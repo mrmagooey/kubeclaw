@@ -52,6 +52,7 @@ import {
   getAuditOnly,
   CREDENTIAL_SIDECAR_IMAGE,
   CREDENTIAL_SIDECAR_PORT,
+  CREDENTIAL_BROKER_ADDRESS,
 } from '../config.js';
 import { workloadEnvForSidecar } from '../credential-injection/workload-env.js';
 import {
@@ -1157,7 +1158,10 @@ export class JobRunner {
       // mode has already had them replaced by catalog placeholders above.
       finalEnv = [
         ...baseEnvVars,
-        ...workloadEnvForSidecar({ port: CREDENTIAL_SIDECAR_PORT }),
+        ...workloadEnvForSidecar({
+          port: CREDENTIAL_SIDECAR_PORT,
+          brokerAddress: CREDENTIAL_BROKER_ADDRESS,
+        }),
       ];
     } else {
       // istio (transparent) or off: baseEnvVars already has the right keys
@@ -2045,7 +2049,10 @@ export class JobRunner {
       }
       if (injectionMode === 'sidecar') {
         credEnv.push(
-          ...workloadEnvForSidecar({ port: CREDENTIAL_SIDECAR_PORT }),
+          ...workloadEnvForSidecar({
+            port: CREDENTIAL_SIDECAR_PORT,
+            brokerAddress: CREDENTIAL_BROKER_ADDRESS,
+          }),
         );
         credContainers.push(
           sidecarContainerSpec({

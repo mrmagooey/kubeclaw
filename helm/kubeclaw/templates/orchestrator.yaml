@@ -260,11 +260,14 @@ spec:
             # (channel/tool-job pods) reads these straight from Values; the
             # capability builder and job-runner.ts read them from these env
             # vars instead (process-based rendering, not a Helm template) —
-            # keep both sources in sync with credentialInjection.sidecar.*.
+            # keep both sources in sync with credentialInjection.sidecar.* and
+            # credentialInjection.broker.address (kubeclaw.brokerAddress).
             - name: CREDENTIAL_SIDECAR_IMAGE
               value: {{ .Values.credentialInjection.sidecar.image | quote }}
             - name: CREDENTIAL_SIDECAR_PORT
               value: {{ .Values.credentialInjection.sidecar.listenPort | quote }}
+            - name: CREDENTIAL_BROKER_ADDRESS
+              value: {{ include "kubeclaw.brokerAddress" . | quote }}
             - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:

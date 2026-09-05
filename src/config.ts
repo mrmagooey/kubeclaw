@@ -357,6 +357,10 @@ export const CREDENTIAL_SIDECAR_PORT = parseInt(
   process.env.CREDENTIAL_SIDECAR_PORT ?? '8443',
   10,
 );
+// The broker's cluster DNS name (kubeclaw-infra, a separate release) — keep
+// in sync with helm/kubeclaw/templates/_helpers.tpl kubeclaw.brokerAddress.
+export const CREDENTIAL_BROKER_ADDRESS =
+  process.env.CREDENTIAL_BROKER_ADDRESS ?? 'kubeclaw-credential-broker';
 
 export {
   getInjectionMode,

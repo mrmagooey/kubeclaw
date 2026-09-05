@@ -60,6 +60,8 @@ const CREDENTIAL_SIDECAR_PORT = parseInt(
   process.env.CREDENTIAL_SIDECAR_PORT ?? '8443',
   10,
 );
+const CREDENTIAL_BROKER_ADDRESS =
+  process.env.CREDENTIAL_BROKER_ADDRESS ?? 'kubeclaw-credential-broker';
 const METRICS_PORT = parseInt(process.env.METRICS_PORT ?? '9091', 10);
 
 // Default resources for a capability that declares no `resources:` of its
@@ -284,9 +286,10 @@ export function renderDeploymentAndService(a: CommonRenderArgs): string {
     // credentialSidecarEnv sets HTTPS_PROXY regardless of auditOnly so the
     // sidecar observes traffic even in audit-only mode (see capability-pods.yaml).
     credentialEnvEntries.push(
-      ...workloadEnvForSidecar({ port: CREDENTIAL_SIDECAR_PORT }).map((e) =>
-        renderEnvEntry(e.name, e.value),
-      ),
+      ...workloadEnvForSidecar({
+        port: CREDENTIAL_SIDECAR_PORT,
+        brokerAddress: CREDENTIAL_BROKER_ADDRESS,
+      }).map((e) => renderEnvEntry(e.name, e.value)),
     );
   } else if (injectionMode === 'istio') {
     credentialEnvEntries.push(

@@ -471,8 +471,8 @@ ciliumNetworkPolicy:
 # When mode != off, the credential broker (a separate release — see the
 # kubeclaw-infra chart, installed BEFORE this one, same namespace) holds
 # secrets and a sidecar (or Istio egress gateway) stamps the Authorization
-# header on outbound HTTPS requests. broker.address/port here MUST resolve
-# to that other release's Service. See kubeclaw-infra's docs/CREDENTIAL_INJECTION.md.
+# header on outbound HTTPS requests. broker.address here MUST resolve to
+# that other release's Service. See kubeclaw-infra's docs/CREDENTIAL_INJECTION.md.
 credentialInjection:
   # mode: off | sidecar | istio — MUST match kubeclaw-infra's credentialInjection.mode.
   mode: "sidecar"
@@ -482,12 +482,14 @@ credentialInjection:
   # MUST match kubeclaw-infra's credentialInjection.auditOnly.
   auditOnly: false
 
-  # broker.address: where channel/tool-job pods reach the credential broker.
+  # broker.address: where channel/tool-job pods reach the credential broker
+  # (used to exempt it from HTTP(S)_PROXY — see kubeclaw.credentialSidecarEnv
+  # / workloadEnvForSidecar). No port: core never dials the broker itself:
+  # the sidecar's connection details are entirely kubeclaw-infra's config.
   # Default assumes kubeclaw-infra is installed into this chart's own
   # namespace under its default release name.
   broker:
-    address: ""  # default computed in _helpers.tpl: kubeclaw-credential-broker.<namespace>.svc
-    port: 8080
+    address: ""  # default computed in _helpers.tpl: kubeclaw-credential-broker
 
   sidecar:
     image: envoyproxy/envoy:v1.31-latest
