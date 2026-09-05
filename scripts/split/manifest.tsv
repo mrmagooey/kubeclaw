@@ -182,13 +182,19 @@ kubeclaw-infra	e2e/credential-broker-live-reload.test.ts	e2e/credential-broker-l
 kubeclaw-infra	e2e/credential-injection.test.ts	e2e/credential-injection.test.ts
 kubeclaw-infra	e2e/credential-injection-integration.test.ts	e2e/credential-injection-integration.test.ts
 kubeclaw-infra	e2e/credential-injection-istio.test.ts	e2e/credential-injection-istio.test.ts
+# sidecar-acl.test.ts is a PARTIAL split: infra dropped the "Tool pod ACLs (createToolPodACL)"
+# describe block, which drives core's src/k8s/acl-manager.ts (orchestrator-owned). Sub-plan F
+# trims core's copy down to that block. Never overwrite infra's copy wholesale from core.
 kubeclaw-infra	e2e/sidecar-acl.test.ts	e2e/sidecar-acl.test.ts
 kubeclaw-infra	e2e/sidecar-security.test.ts	e2e/sidecar-security.test.ts
 kubeclaw-infra	e2e/sidecar-tool-pod.test.ts	e2e/sidecar-tool-pod.test.ts
 kubeclaw-infra	e2e/minikube-live-network-policy.test.ts	e2e/minikube-live-network-policy.test.ts
 kubeclaw-infra	e2e/minikube-live-llm-broker.test.ts	e2e/minikube-live-llm-broker.test.ts
 kubeclaw-infra	e2e/minikube-live-brave-broker.test.ts	e2e/minikube-live-brave-broker.test.ts
-kubeclaw-infra	e2e/helm-channel-pod-llm-broker-env.test.ts	e2e/helm-channel-pod-llm-broker-env.test.ts
+# helm-channel-pod-llm-broker-env.test.ts was copied to kubeclaw-infra at split-baseline and
+# then deleted there: it renders CORE's chart (kubeclaw.llmBrokerEnv, channel-pods.yaml),
+# which stays in core. Core keeps the file. Do not re-sync it to infra, and do not let
+# sub-plan F delete core's copy.
 kubeclaw-infra	e2e/dynamic-tool-selection-egress.test.ts	e2e/dynamic-tool-selection-egress.test.ts
 kubeclaw-infra	tsconfig.json	tsconfig.json
 kubeclaw-infra	vitest.config.ts	vitest.config.ts
