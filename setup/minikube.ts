@@ -6,7 +6,10 @@
  *   1.5 Install Istio (idempotent; skipped if virtualservices CRD already present)
  *   2. Build container images into minikube's Docker daemon
  *   3. Install Falco (runtime security)
- *   3.5 Install cert-manager (Issuer/Certificate CRDs for credentialInjection)
+ *   3.5 Install cert-manager — only with --with-infra (Issuer/Certificate CRDs
+ *       for kubeclaw-infra's internal-CA; core's own chart needs none)
+ *   3.75 Install kubeclaw-infra (credential broker + network substrate) — only
+ *        with --with-infra, before this repo's own chart
  *   4. Deploy KubeClaw via Helm (laptop-optimised values)
  *   5. Verify everything is running
  *
@@ -15,15 +18,17 @@
  *   npm run setup:minikube -- --reset          # delete & recreate cluster
  *   npm run setup:minikube -- --skip-build     # skip image build
  *   npm run setup:minikube -- --skip-falco     # skip Falco install
- *   npm run setup:minikube -- --skip-cert-manager  # skip cert-manager install
+ *   npm run setup:minikube -- --skip-cert-manager  # skip cert-manager (only relevant with --with-infra)
  *   npm run setup:minikube -- --skip-istio     # skip Istio install
  *   npm run setup:minikube -- --cpus 6 --memory 8192
  *   npm run setup:minikube -- --profile kubeclaw  # use a named minikube profile
  *   npm run setup:minikube -- --cni=cilium     # opt-in to Cilium CNI
  *   npm run setup:minikube -- --with-cilium    # shortcut for --cni=cilium
+ *   npm run setup:minikube -- --with-infra ../kubeclaw-infra/helm/kubeclaw-infra
+ *                              # install kubeclaw-infra (credential broker) first
  */
 import { spawnSync } from 'child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'path';
 
 import { logger } from '../src/logger.js';
@@ -44,6 +49,9 @@ export interface MinikubeOpts {
   skipIstio: boolean;
   profile: string; // named minikube profile; empty = default profile
   cni: CniMode;
+  /** Path to a kubeclaw-infra chart checkout (e.g. helm/kubeclaw-infra inside
+   * a sibling kubeclaw-infra repo). Empty = skip installing it. */
+  withInfra: string;
 }
 
 export function parseArgs(args: string[]): MinikubeOpts {
@@ -57,6 +65,7 @@ export function parseArgs(args: string[]): MinikubeOpts {
   let skipIstio = false;
   let profile = '';
   let cni: CniMode = 'auto';
+  let withInfra = '';
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--reset') reset = true;
@@ -65,6 +74,7 @@ export function parseArgs(args: string[]): MinikubeOpts {
     else if (args[i] === '--skip-cert-manager') skipCertManager = true;
     else if (args[i] === '--skip-istio') skipIstio = true;
     else if (args[i] === '--with-cilium') cni = 'cilium';
+    else if (args[i] === '--with-infra' && args[i + 1]) { withInfra = args[++i]; }
     else if (args[i] === '--cpus' && args[i + 1]) { cpus = parseInt(args[++i], 10); }
     else if (args[i] === '--memory' && args[i + 1]) { memory = parseInt(args[++i], 10); }
     else if (args[i] === '--disk' && args[i + 1]) { disk = args[++i]; }
@@ -86,7 +96,7 @@ export function parseArgs(args: string[]): MinikubeOpts {
     }
   }
 
-  return { cpus, memory, disk, reset, skipBuild, skipFalco, skipCertManager, skipIstio, profile, cni };
+  return { cpus, memory, disk, reset, skipBuild, skipFalco, skipCertManager, skipIstio, profile, cni, withInfra };
 }
 
 /** Returns `['-p', profile]` when a named profile is set, otherwise `[]`. */
@@ -451,6 +461,36 @@ async function installFalco(projectRoot: string): Promise<void> {
   logger.info('Falco is ready');
 }
 
+// ── phase 3.75: kubeclaw-infra ───────────────────────────────────────────────
+
+/** Pure builder so the exact helm invocation is unit-testable without spawning. */
+export function buildInfraHelmArgs(
+  infraChartPath: string,
+  hasMinikubeValues: boolean,
+  namespace = 'kubeclaw',
+): string[] {
+  const args = ['upgrade', '--install', 'kubeclaw-infra', infraChartPath];
+  if (hasMinikubeValues) {
+    args.push('-f', path.join(infraChartPath, 'values-minikube.yaml'));
+  }
+  args.push('--namespace', namespace, '--create-namespace', '--timeout', '3m', '--wait');
+  return args;
+}
+
+async function deployInfra(infraChartPath: string): Promise<void> {
+  const valuesPath = path.join(infraChartPath, 'values-minikube.yaml');
+  const helmArgs = buildInfraHelmArgs(infraChartPath, existsSync(valuesPath));
+  logger.info(
+    { infraChartPath },
+    'Deploying kubeclaw-infra via Helm (credential broker + network substrate)',
+  );
+  const result = spawnSync('helm', helmArgs, { stdio: 'inherit' });
+  if (result.status !== 0) {
+    const podStatus = runKubectl(['get', 'pods', '-n', 'kubeclaw'], 30);
+    throw Object.assign(new Error('helm_infra_deploy_failed'), { podStatus });
+  }
+}
+
 // ── phase 4: deploy kubeclaw ─────────────────────────────────────────────────
 
 async function deployKubeclaw(projectRoot: string, useCilium: boolean): Promise<void> {
@@ -638,26 +678,57 @@ export async function run(args: string[]): Promise<void> {
   }
 
   // Phase 3.5: cert-manager
-  // Required by the kubeclaw chart's credentialInjection internal-CA template
-  // (Issuer + Certificate CRDs). The installer is idempotent: production
-  // clusters with cert-manager already installed get a no-op.
-  try {
-    const certManagerResult = await installCertManager({
-      skip: opts.skipCertManager,
-    });
-    emitStatus('SETUP_MINIKUBE_CERT_MANAGER', {
-      STATUS: certManagerResult === 'skipped' ? 'skipped' : 'ok',
-      RESULT: certManagerResult,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const diag = runKubectl(['get', 'pods', '-n', 'cert-manager'], 10);
-    emitStatus('SETUP_MINIKUBE_CERT_MANAGER', {
-      STATUS: 'failed',
-      ERROR: msg,
-      ...(diag ? { CERT_MANAGER_PODS: truncateText(diag) } : {}),
-    });
-    process.exit(1);
+  // Only needed alongside --with-infra: kubeclaw-infra's internal-CA template
+  // (Issuer + Certificate CRDs) requires it; core's own chart has no
+  // cert-manager.io resources of its own. The installer is idempotent:
+  // production clusters with cert-manager already installed get a no-op.
+  if (opts.withInfra) {
+    try {
+      const certManagerResult = await installCertManager({
+        skip: opts.skipCertManager,
+      });
+      emitStatus('SETUP_MINIKUBE_CERT_MANAGER', {
+        STATUS: certManagerResult === 'skipped' ? 'skipped' : 'ok',
+        RESULT: certManagerResult,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const diag = runKubectl(['get', 'pods', '-n', 'cert-manager'], 10);
+      emitStatus('SETUP_MINIKUBE_CERT_MANAGER', {
+        STATUS: 'failed',
+        ERROR: msg,
+        ...(diag ? { CERT_MANAGER_PODS: truncateText(diag) } : {}),
+      });
+      process.exit(1);
+    }
+  } else {
+    logger.info('Skipping cert-manager install (no --with-infra)');
+    emitStatus('SETUP_MINIKUBE_CERT_MANAGER', { STATUS: 'skipped' });
+  }
+
+  // Phase 3.75: kubeclaw-infra (credential broker + Cilium/Istio policy).
+  // Installs BEFORE the main chart per
+  // docs/superpowers/specs/2026-09-02-repo-split-design.md §7. Opt-in via
+  // --with-infra <path-to-kubeclaw-infra-chart>; skipped by default so this
+  // script still works standalone against a kubeclaw-core-only checkout.
+  if (opts.withInfra) {
+    try {
+      await deployInfra(opts.withInfra);
+      emitStatus('SETUP_MINIKUBE_INFRA', { STATUS: 'ok' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const extra = (err as Record<string, unknown>).podStatus as string | undefined;
+      emitStatus('SETUP_MINIKUBE_INFRA', {
+        STATUS: 'failed',
+        ERROR: msg,
+        HINT: 'helm status kubeclaw-infra -n kubeclaw',
+        ...(extra ? { POD_STATUS: truncateText(extra) } : {}),
+      });
+      process.exit(1);
+    }
+  } else {
+    logger.info('Skipping kubeclaw-infra install (no --with-infra)');
+    emitStatus('SETUP_MINIKUBE_INFRA', { STATUS: 'skipped' });
   }
 
   // Phase 4: deploy

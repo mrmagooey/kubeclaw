@@ -201,6 +201,57 @@ describe('parseArgs', () => {
   });
 });
 
+// ── parseArgs — --with-infra ────────────────────────────────────────────────
+
+describe('parseArgs — --with-infra', () => {
+  let parseArgs: (args: string[]) => { withInfra: string };
+
+  beforeEach(async () => {
+    const mod = await import('./minikube.js');
+    parseArgs = mod.parseArgs;
+  });
+
+  it('parses the chart path', () => {
+    const opts = parseArgs(['--with-infra', '../kubeclaw-infra/helm/kubeclaw-infra']);
+    expect(opts.withInfra).toBe('../kubeclaw-infra/helm/kubeclaw-infra');
+  });
+  it('defaults to empty string (skip)', () => {
+    expect(parseArgs([]).withInfra).toBe('');
+  });
+});
+
+// ── buildInfraHelmArgs ───────────────────────────────────────────────────────
+
+describe('buildInfraHelmArgs', () => {
+  let buildInfraHelmArgs: (
+    infraChartPath: string,
+    hasMinikubeValues: boolean,
+    namespace?: string,
+  ) => string[];
+
+  beforeEach(async () => {
+    const mod = await import('./minikube.js');
+    buildInfraHelmArgs = mod.buildInfraHelmArgs;
+  });
+
+  it('adds -f values-minikube.yaml when it exists', () => {
+    expect(buildInfraHelmArgs('/x/helm/kubeclaw-infra', true)).toEqual([
+      'upgrade', '--install', 'kubeclaw-infra', '/x/helm/kubeclaw-infra',
+      '-f', '/x/helm/kubeclaw-infra/values-minikube.yaml',
+      '--namespace', 'kubeclaw', '--create-namespace', '--timeout', '3m', '--wait',
+    ]);
+  });
+  it('omits -f when values-minikube.yaml is absent', () => {
+    expect(buildInfraHelmArgs('/x/helm/kubeclaw-infra', false)).toEqual([
+      'upgrade', '--install', 'kubeclaw-infra', '/x/helm/kubeclaw-infra',
+      '--namespace', 'kubeclaw', '--create-namespace', '--timeout', '3m', '--wait',
+    ]);
+  });
+  it('accepts a custom namespace', () => {
+    expect(buildInfraHelmArgs('/x', true, 'other')).toContain('other');
+  });
+});
+
 // ── hostUsesNftables ──────────────────────────────────────────────────────────
 
 describe('hostUsesNftables', () => {
