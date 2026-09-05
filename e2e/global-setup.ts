@@ -486,11 +486,6 @@ export default async function setup() {
         'secrets.anthropicApiKey=test-key',
         '--set',
         `redis.password=${E2E_REDIS_PASSWORD}`,
-        // Override the broker image so it resolves to the locally-built
-        // kubeclaw-orchestrator image rather than the ghcr.io registry image
-        // (which is private/unpullable in minikube with pullPolicy=Never).
-        '--set',
-        'credentialInjection.broker.image=kubeclaw-orchestrator:latest',
       ],
       { encoding: 'utf8', stdio: 'pipe' },
     );

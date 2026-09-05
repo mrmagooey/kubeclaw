@@ -196,7 +196,6 @@ describe.skipIf(!clusterReachable)(
           `--set namespace=${NS}`,
           `--set image.tag=e2e-test`,
           `--set image.pullPolicy=IfNotPresent`,
-          `--set credentialInjection.broker.image=kubeclaw-orchestrator:e2e-test`,
           `--set credentialInjection.mode=sidecar`,
           `--set orchestrator.replicas=1`,
           `--set networkPolicy.enabled=false`,

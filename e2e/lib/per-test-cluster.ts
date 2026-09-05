@@ -336,11 +336,12 @@ export async function setupTestCluster(
 
     // Build helm --set args.
     //
-    // `credentialInjection.mode=off` by default: the in-cluster credential
-    // broker image (ghcr.io/mrmagooey/kubeclaw-credential-broker:latest) is
-    // not loaded into minikube and pulls would fail with ErrImageNeverPull,
-    // bringing the channel pod down via its Envoy sidecar. Tests that
-    // actually exercise credential injection re-enable it via extraSet.
+    // `credentialInjection.mode=off` by default: the credential broker now
+    // ships from the kubeclaw-infra chart, which core's e2e does not install,
+    // so any other mode would render an Envoy sidecar pointing at a Service
+    // that does not exist and bring the channel pod down. Broker behaviour is
+    // tested in kubeclaw-infra; tests here that need a sidecar rendered set
+    // the mode themselves via extraSet.
     const setArgs: string[] = [
       `namespace=${opts.namespace}`,
       `secrets.anthropicApiKey=test-key`,
