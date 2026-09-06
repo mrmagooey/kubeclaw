@@ -162,7 +162,8 @@ function assertValidService(spec: CapabilitySpec): void {
 /**
  * A hook that subscribes to nothing, or to a mistyped point, deploys a pod
  * that passes health probes yet is silently skipped by every dispatch site
- * (see src/channel-runner.ts). Catch that at registration instead of leaving
+ * (the dispatcher now lives in kubeclaw-channel-template's channel-runner.ts,
+ * not this repo). Catch that at registration instead of leaving
  * the operator to notice a container that never fires. `timeoutMs` is
  * deliberately not validated here — out-of-range values are clamped by
  * `specToDiscoveryEntry`, per spec.

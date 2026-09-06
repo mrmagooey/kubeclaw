@@ -25,10 +25,11 @@ Four-tier pod architecture: **Orchestrator** (high priv, only K8s API access, Re
 | `src/specialists/catalog-loader.ts` | Channel-side: mounts kubeclaw-specialists ConfigMap, fs.watch reload |
 | `src/specialists/reconciler.ts`     | Orchestrator-side: merge(Helm baseline, SQLite overrides) → ConfigMap |
 | `src/skills/orchestrator/specialist-registry.ts` | Admin-shell IPC tools: register / edit / remove / list specialists |
-| `src/credential-broker/`            | Stamps `Authorization` headers via Envoy `ext_authz`; orchestrator-side secret holder |
-| `src/credential-injection/`         | Mode flag (`sidecar`/`istio`/`off`) + Envoy sidecar spec for tool-job pods |
+| `src/credential-injection/`         | Mode flag (`sidecar`/`istio`/`off`) + Envoy sidecar spec for tool-job pods; the broker itself moved to the separate `kubeclaw-infra` repo/chart |
+| `src/llm-client.ts`                 | The one channel-host module the orchestrator still uses directly (moved from `src/runtime/llm-client.ts`) |
 | `src/tool-selection/`               | Tool Selection Agent: tiered tool discovery — catalog (tier 1) / library (tier 2) / open discovery (tier 3); `agent.ts` orchestrates tiers; `discovery.ts` runs the registry-search → draft → coherence → probe pipeline; `probe/` runs sandboxed one-shot probe jobs; `provenance.ts` + `sweep.ts` track and prune auto-acquired tools |
 | `e2e/WRITING_E2E_TESTS.md`          | **Read before adding/changing an e2e test** — phase choice, timing, probes, isolation, teardown |
+| `conformance/`                      | Published fixtures/scripts (`run-channel-conformance.sh`, `run-capability-conformance.sh`, fake-orchestrator, fake-llm) so any channel or capability repo can verify itself against core's fixtures |
 | `groups/{name}/CLAUDE.md`           | Per-group memory (isolated)                                |
 | `groups/{name}/skills/{slug}.md`    | Accepted learned skills (git-trackable markdown)           |
 

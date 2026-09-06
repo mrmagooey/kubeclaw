@@ -1,3 +1,10 @@
+> **Pre-split note:** this document predates the repo-split programme. Its
+> file paths (`src/runtime/direct-llm-runner.ts`, `src/channel-runner.ts`,
+> `src/router.ts`, etc.) refer to the pre-split monorepo layout — that code
+> now lives in `kubeclaw-channel-template`, not `kubeclaw-core`. Line
+> numbers throughout are stale. Treat this as a backlog of ideas, not a
+> current-state reference.
+
 # Aspirational user stories, gap analysis, and remediation plans
 
 Three forward-looking user stories that the current KubeClaw system **cannot yet deliver**, along with the gaps that block them and a tight implementation plan per gap.

@@ -156,25 +156,7 @@ A channel pod:
 
 ### Channel Registry
 
-The channel system is built on a factory registry in `src/channels/registry.ts`:
-
-```typescript
-export type ChannelFactory = (opts: ChannelOpts) => Channel | null;
-
-const registry = new Map<string, ChannelFactory>();
-
-export function registerChannel(name: string, factory: ChannelFactory): void {
-  registry.set(name, factory);
-}
-
-export function getChannelFactory(name: string): ChannelFactory | undefined {
-  return registry.get(name);
-}
-
-export function getRegisteredChannelNames(): string[] {
-  return [...registry.keys()];
-}
-```
+The factory registry (`ChannelFactory`, `registerChannel`/`getChannelFactory`/`getRegisteredChannelNames`) is template-host code — it lives in `kubeclaw-channel-template`'s `src/channels/registry.ts`, not in this repo. `kubeclaw-core` has no compiled-in channel modules and no registry; it only defines the shared `Channel`/`ChannelOpts` shapes (below) and deploys a channel instance from its registered image (see [Channel Image Model](#channel-image-model)).
 
 Each factory receives `ChannelOpts` (callbacks for `onMessage`, `onChatMetadata`, and `registeredGroups`) and returns either a `Channel` instance or `null` if that channel's credentials are not configured.
 
@@ -217,14 +199,14 @@ Channel images are gated by `orchestrator.channelImageAllowlist` / `CHANNEL_IMAG
 
 | File                                          | Purpose                                                       |
 | --------------------------------------------- | ------------------------------------------------------------- |
-| `src/channels/registry.ts`                    | Channel factory registry (`registerChannel`, `getChannelFactory`, `getRegisteredChannelNames`) |
-| `src/channels/index.ts`                       | Module entry point — no longer imports channel modules        |
-| `src/types.ts`                                | `Channel` interface, `ChannelOpts`, message types             |
-| `src/channel-sdk/index.ts`                    | `buildChannelSdk()` — assembles the SDK injected into adapters (template-internal) |
+| `src/types.ts`                                | `Channel` interface, `ChannelOpts`, message types (the shared contract; no implementation lives here) |
 | `src/channel-manifests/reconciler.ts`         | Merges Helm-baseline + admin-registered channel manifests into the `kubeclaw-channel-manifests` ConfigMap |
 | `src/k8s/channel-deploy.ts`                   | Deploys a channel instance's Deployment/Secret/Service/NetworkPolicy straight from its manifest image |
-| `src/index.ts`                                | Orchestrator — instantiates channels, runs message loop       |
-| `src/router.ts`                               | Finds the owning channel for a JID, formats messages          |
+| `src/index.ts`                                | Orchestrator — deploys/manages channel pods, runs discovery and IPC |
+
+The channel factory registry, `ChannelSdk`, and the message-formatting/router
+code (`src/router.ts` in the pre-split monorepo) are template-host internals
+now — they live in `kubeclaw-channel-template`, not `kubeclaw-core`.
 
 ---
 

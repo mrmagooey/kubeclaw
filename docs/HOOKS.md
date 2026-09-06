@@ -18,9 +18,15 @@ channel pod then talks to the hook container directly — the orchestrator does 
 hook traffic.
 
 Design background: `docs/superpowers/specs/2026-08-26-hook-capability-kind-design.md`.
-Code: `src/hooks/` (wire contract, HTTP client, dispatcher), `src/capabilities/types.ts`
-(`HookCapabilitySpec`), `src/capabilities/registry.ts` (`specToDiscoveryEntry`, where
-defaults are applied), `src/runtime/direct-llm-runner.ts` (the call site).
+
+**Split note:** the hook *registration* side stays in `kubeclaw-core` —
+`src/capabilities/types.ts` (`HookCapabilitySpec`) and
+`src/capabilities/registry.ts` (`specToDiscoveryEntry`, where defaults are
+applied). The hook *dispatch* side (wire contract, HTTP client, dispatcher,
+and the tool-call-loop call site) left with the channel host and now lives
+in `kubeclaw-channel-template`. Every `src/hooks/*` and `src/runtime/*` path
+referenced below is in that template repo, not in `kubeclaw-core` — this
+document predates the split and hasn't been re-pathed per-reference.
 
 ## The two hook points
 

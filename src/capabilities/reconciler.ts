@@ -1,9 +1,10 @@
 import { KUBECLAW_NAMESPACE } from '../config.js';
 // Deferred: ../k8s/job-runner.js imports @kubernetes/client-node (~19s to
-// parse). This module is reachable from channel-runner.ts via
-// capabilities/client -> capabilities/registry, so a static import made every
-// channel pod pay that cost at startup for orchestrator-only reconciliation
-// it never performs.
+// parse). Pre repo-split this module was reachable from the in-repo
+// channel-runner.ts via capabilities/client -> capabilities/registry, so a
+// static import made every channel pod pay that cost at startup for
+// orchestrator-only reconciliation it never performed. That importer left
+// with the channel host; the deferred import stays cheap regardless.
 let jobRunnerPromise:
   | Promise<(typeof import('../k8s/job-runner.js'))['jobRunner']>
   | undefined;

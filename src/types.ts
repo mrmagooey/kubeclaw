@@ -246,8 +246,8 @@ export type OnChatMetadata = (
 // --- MCP Server Types ---
 
 /**
- * Internal shape used by the runtime MCP manager (`src/runtime/mcp-manager.ts`)
- * and the channel-side reconfigure path. Capabilities are externally typed as
+ * Internal shape used by the channel host's MCP manager (`mcp-manager.ts` in
+ * kubeclaw-channel-template) and the channel-side reconfigure path. Capabilities are externally typed as
  * `CapabilityDiscoveryEntry` (kind === 'mcp'); this type is the post-projection
  * view the MCP client code consumes — keep it in sync if the MCP discovery
  * shape evolves.

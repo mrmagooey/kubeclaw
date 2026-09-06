@@ -54,7 +54,7 @@ The part before the colon is the channel type name (the string passed to `regist
 
 ### How `jidToFolder` derives the group folder name
 
-In channel-pod mode (`KUBECLAW_MODE=channel`), every new chat seen via `onChatMetadata` is automatically registered. The folder name is derived from the channel type and the JID identifier by `jidToFolder` in `src/channel-runner.ts`, which calls the exported `folderPrefixForChannel` utility.
+In channel-pod mode (`KUBECLAW_MODE=channel`), every new chat seen via `onChatMetadata` is automatically registered. The folder name is derived from the channel type and the JID identifier by `jidToFolder` in the template host's `channel-runner.ts` (`kubeclaw-channel-template`), which calls the exported `folderPrefixForChannel` utility.
 
 The full prefix table (from `folderPrefixForChannel`):
 
@@ -209,7 +209,7 @@ When your platform requires specific escaping (e.g. Telegram's `MarkdownV2`), ha
 
 ## Adapter registration
 
-A channel is built into its own image, starting from `kubeclaw-channel-template` (see [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md)). There are no compiled-in channel modules in this repo; `src/channels/index.ts` imports no channel code.
+A channel is built into its own image, starting from `kubeclaw-channel-template` (see [docs/DEVELOPING_A_CHANNEL.md](DEVELOPING_A_CHANNEL.md)). There is no `src/channels/` directory in this repo at all — the channel host and every adapter live in the template and channel repos, not in `kubeclaw-core`.
 
 An adapter must **default-export a `register(sdk)` function** that calls `sdk.registerChannel`:
 

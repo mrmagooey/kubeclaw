@@ -26,7 +26,7 @@ Tell it in plain English: `"set up Telegram"` — it will ask for your credentia
 
 **Secure by isolation.** Four-tier pod model with clear privilege separation. Only the orchestrator has K8s API access. Channels, capabilities, and tool jobs run in isolated pods and can only see what's explicitly mounted. Tool jobs additionally never see LLM or third-party API keys directly — a credential broker (installed separately from [kubeclaw-infra](https://github.com/kubeclaw/kubeclaw-infra), see its docs/CREDENTIAL_INJECTION.md) holds the secrets and stamps outbound requests via an Envoy sidecar (or Istio egress gateway), so a prompt-injection attack can't exfiltrate the key value itself.
 
-**Operator-installable.** Channels are runtime adapters installed via the orchestrator's admin shell — see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). Capabilities (MCP servers, model servers, RAG) are configured via Helm values. Source-code customizations (new channel TYPES, behavior tweaks) use the `/customize` Claude Code skill.
+**Operator-installable.** Each channel type ships as its own OCI image from its own repo (`kubeclaw-channel-<type>`), built from a shared template; the orchestrator's admin shell deploys a named instance from a registered image manifest — see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md). Capabilities (MCP servers, model servers, RAG) are configured via Helm values or the same admin shell. Source-code customizations (new channel TYPES, behavior tweaks) happen in the relevant channel repo, or use the `/customize` Claude Code skill for orchestrator-side changes.
 
 **Best harness, best model.** KubeClaw runs on [pi-agent-core](https://github.com/badlogic/pi-mono), giving you access to 20+ LLM providers including Anthropic, OpenAI, Google, Groq, Ollama, and more — route different groups to different models based on cost or capability. Claude Code guides setup, customization, and debugging.
 
@@ -105,22 +105,19 @@ Four-tier pod model with clear privilege separation:
 | Tier | Privilege | Role |
 |------|-----------|------|
 | **Orchestrator** | High (superuser) | Only pod with K8s API access. Manages all pod lifecycles, mediates discovery. Redis is part of this tier. |
-| **Channel** | Low | User-facing I/O. Owns the LLM conversation directly against provider endpoints. The channel *is* the agent. |
+| **Channel** | Low | User-facing I/O. Owns the LLM conversation directly against provider endpoints. The channel *is* the agent. Each channel type ships as its own image from its own repo (`kubeclaw-channel-<type>`), built from a shared template; the orchestrator deploys it from a registered image manifest, never from bundled source. |
 | **Capability** | Low | Long-lived feature pods (memory/RAG, MCP servers). Channels talk directly after orchestrator-mediated discovery. |
 | **Tool Job** | None | Short-lived specialist jobs (web search, browser). Can use external container images with IPC sidecars. |
 
 The orchestrator never relays data — it handles discovery and authorization, then channels communicate directly with capabilities and tool jobs. For the full architecture details, see [docs/SPEC.md](docs/SPEC.md).
 
-Key files:
+Key files (in `kubeclaw-core`; the channel host itself lives in `kubeclaw-channel-template` and the per-type `kubeclaw-channel-<type>` repos):
 
 - `src/index.ts` — Orchestrator
-- `src/channels/registry.ts` — Channel registry
 - `src/k8s/ipc-redis.ts` — Redis IPC watcher
 - `src/k8s/job-runner.ts` — Spawns Kubernetes Jobs and manages pod lifecycles
-- `src/runtime/index.ts` — Agent runner abstraction
-- `src/router.ts` — Message formatting and outbound routing
-- `src/group-queue.ts` — Per-group queue with global concurrency limit
-- `src/task-scheduler.ts` — Runs scheduled tasks
+- `src/k8s/channel-deploy.ts` — Deploys a channel instance from its registered image manifest
+- `src/task-scheduler.ts` — Runs scheduled tasks, dispatching each run to the owning channel pod via `run_task`
 - `src/db.ts` — SQLite operations
 - `groups/*/CLAUDE.md` — Per-group memory
 

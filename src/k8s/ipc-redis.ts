@@ -51,11 +51,14 @@ import {
 import { FindToolsRequestSchema } from '../gen/kubeclaw/channel/v1/discovery_pb.js';
 // Deferred, not static: ./job-runner.js imports @kubernetes/client-node, which
 // costs ~19s to parse and evaluate (measured in-pod; CPU-bound, unchanged by a
-// warm page cache). channel-runner.ts imports THIS module for startIpcWatcher /
-// startControlChannelWatcher, so a static import made every channel pod pay
-// that 19s at startup — on the critical path of every helm install the e2e
-// suite performs — for orchestrator-only job handling it never invokes. Channel
-// pods are low-privilege and hold no Kubernetes client by design.
+// warm page cache). Pre repo-split, this module was also imported by the
+// in-repo channel-runner.ts for startIpcWatcher/startControlChannelWatcher, so
+// a static import here made every low-privilege channel pod pay that 19s at
+// startup for orchestrator-only job handling it never invoked. That importer
+// left with the channel host (it now lives in kubeclaw-channel-template,
+// which has its own IPC client and does not import this file at all), but the
+// deferred import is kept — it's still free and the file remains
+// orchestrator-only.
 let jobRunnerPromise:
   | Promise<(typeof import('./job-runner.js'))['jobRunner']>
   | undefined;
@@ -80,8 +83,11 @@ import type { ToolSpec } from '../tools/types.js';
 // Import from the concrete module, NOT the ../per-group-capabilities/index.js
 // barrel. That barrel value-re-exports RealPerGroupK8sClient from
 // ./k8s-client.js, which pulls in @kubernetes/client-node (~19s to parse) for
-// every importer — including channel pods, which reach this file via
-// channel-runner.ts and never touch a Kubernetes client.
+// every importer. Pre repo-split this also mattered for channel pods, which
+// reached this file via the in-repo channel-runner.ts and never touched a
+// Kubernetes client; that importer has since left with the channel host
+// (now in kubeclaw-channel-template), but the concrete-module import stays
+// cheap regardless.
 import {
   provisionCapability,
   listGroupCapabilities,
@@ -1969,7 +1975,11 @@ export async function startTaskRequestWatcher(
 /**
  * Subscribe to the control channel for a channel pod and invoke onCommand
  * when a control message arrives (e.g. { command: 'reload' }).
- * Called by channel-runner.ts after startIpcWatcher().
+ * This is the channel-pod side of the watch: it was called by the in-repo
+ * channel-runner.ts after startIpcWatcher(). That caller left with the
+ * channel host (now in kubeclaw-channel-template, which has its own control
+ * watcher), so this function has no caller left in kubeclaw-core — kept
+ * exported for now as a reference implementation, not because core uses it.
  */
 export interface ControlMessage {
   command: string;
@@ -1984,7 +1994,8 @@ export interface ControlMessage {
 
 /**
  * Publish a control command to a channel pod.
- * Called by the orchestrator to send configure, reload, etc. commands.
+ * Called by the orchestrator to send reload, capabilities_update, run_task,
+ * etc. commands.
  */
 export async function publishControlCommand(
   channelName: string,

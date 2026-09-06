@@ -47,7 +47,7 @@ Every channel is its own OCI image, built from `kubeclaw-channel-template`. The 
 Items contributors could pick up:
 
 ### Communication channels not yet supported
-- SMS via Twilio or similar (no `src/channels/sms.ts` today)
+- SMS via Twilio or similar (no `kubeclaw-channel-sms` repo/image today)
 
 ### Lifecycle tools for the admin shell
 - `rotate_channel_credentials` tool in `src/admin-shell.ts` — currently operators must manually update the instance Secret and restart the Deployment. (`remove_channel` already exists.)
@@ -202,7 +202,7 @@ These conventions govern what agents write and how the orchestrator interprets i
 
 ### `<internal>` tag — hide reasoning from users
 
-Agents can wrap any content in `<internal>...</internal>` tags. The orchestrator strips these blocks (via `stripInternalTags` in `src/router.ts`) before sending output to the user.
+Agents can wrap any content in `<internal>...</internal>` tags. The channel pod that owns the conversation strips these blocks (`stripInternalTags`, in the channel-template host) before sending output to the user — the orchestrator keeps no agent loop and never sees raw LLM output to strip.
 
 Use this for chain-of-thought, scratchpad reasoning, or planning steps that should inform the response but must not appear in the final message.
 

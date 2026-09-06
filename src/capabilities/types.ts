@@ -170,7 +170,7 @@ export interface HookCapabilitySpec extends CapabilityBase {
   failurePolicy?: 'fail' | 'ignore';
   /** Per-call timeout in ms. Default 3000, clamped to 10000. */
   timeoutMs?: number;
-  /** Exact tool names. Omitted = the default scope rule (see src/hooks/types.ts). */
+  /** Exact tool names. Omitted = the default scope rule (see hooks/types.ts in kubeclaw-channel-template). */
   tools?: string[];
   /** POST path on the hook container. Default '/hook'. */
   path?: string;
