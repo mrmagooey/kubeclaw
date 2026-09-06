@@ -2750,4 +2750,3 @@ describe('job.logs handler via startTaskRequestWatcher', () => {
     );
   });
 });
-
