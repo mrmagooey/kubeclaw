@@ -38,6 +38,19 @@ describe('parseTaskRequest', () => {
       parseTaskRequest({ type: 'catalog.list', resultStream: 's', extra: '1' }),
     ).toThrow(/extra/);
   });
+  it('accepts a task_run_report', () => {
+    const r = parseTaskRequest({
+      type: 'task_run_report',
+      taskId: 't1',
+      groupFolder: 'main',
+      chatJid: 'http:alice',
+      status: 'success',
+      result: 'done',
+      durationMs: '1200',
+    });
+    expect(r.type).toBe('task_run_report');
+    expect(r.body.status).toBe('success');
+  });
 });
 
 describe('parseFields', () => {

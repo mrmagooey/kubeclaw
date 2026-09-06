@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file kubeclaw/channel/v1/task_requests.proto.
  */
 export const file_kubeclaw_channel_v1_task_requests: GenFile = /*@__PURE__*/
-  fileDesc("CidrdWJlY2xhdy9jaGFubmVsL3YxL3Rhc2tfcmVxdWVzdHMucHJvdG8SE2t1YmVjbGF3LmNoYW5uZWwudjEi2QEKE1NjaGVkdWxlVGFza1JlcXVlc3QSDAoEdHlwZRgBIAEoCRIPCgd0YXNrX2lkGAIgASgJEhQKDGdyb3VwX2ZvbGRlchgDIAEoCRIQCghjaGF0X2ppZBgEIAEoCRIPCgdpc19tYWluGAUgASgJEg4KBnByb21wdBgGIAEoCRIVCg1zY2hlZHVsZV90eXBlGAcgASgJEhYKDnNjaGVkdWxlX3ZhbHVlGAggASgJEhQKDGNvbnRleHRfbW9kZRgJIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAogASgJIk0KEExpc3RUYXNrc1JlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSFQoNcmVzdWx0X3N0cmVhbRgDIAEoCSJfChFDYW5jZWxUYXNrUmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAMgASgJEg8KB3Rhc2tfaWQYBCABKAkibgoQUGF1c2VUYXNrUmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAMgASgJEg8KB3Rhc2tfaWQYBCABKAkSDgoGYWN0aW9uGAUgASgJIl0KGEluc3RhbGxDYXBhYmlsaXR5UmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIPCgdpc19tYWluGAMgASgJEgwKBHNwZWMYBCABKAkiXAoXUmVtb3ZlQ2FwYWJpbGl0eVJlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSDwoHaXNfbWFpbhgDIAEoCRIMCgRuYW1lGAQgASgJImUKF0xpc3RDYXBhYmlsaXRpZXNSZXF1ZXN0EgwKBHR5cGUYASABKAkSFAoMZ3JvdXBfZm9sZGVyGAIgASgJEg8KB2lzX21haW4YAyABKAkSFQoNcmVzdWx0X3N0cmVhbRgEIAEoCSKAAQoQU2VjcmV0QWRkUmVxdWVzdBIMCgR0eXBlGAEgASgJEhUKDXJlc3VsdF9zdHJlYW0YAiABKAkSFAoMZ3JvdXBfZm9sZGVyGAMgASgJEg0KBWdyb3VwGAQgASgJEhIKCmNhdGFsb2dfaWQYBSABKAkSDgoGZmllbGRzGAYgASgJInMKE1NlY3JldFJlbW92ZVJlcXVlc3QSDAoEdHlwZRgBIAEoCRINCgVncm91cBgCIAEoCRISCgpjYXRhbG9nX2lkGAMgASgJEhUKDXJlc3VsdF9zdHJlYW0YBCABKAkSFAoMZ3JvdXBfZm9sZGVyGAUgASgJIl0KEVNlY3JldExpc3RSZXF1ZXN0EgwKBHR5cGUYASABKAkSDQoFZ3JvdXAYAiABKAkSFQoNcmVzdWx0X3N0cmVhbRgDIAEoCRIUCgxncm91cF9mb2xkZXIYBCABKAkiTwoSQ2F0YWxvZ0xpc3RSZXF1ZXN0EgwKBHR5cGUYASABKAkSFQoNcmVzdWx0X3N0cmVhbRgCIAEoCRIUCgxncm91cF9mb2xkZXIYAyABKAkibwoZR3JvdXBDYXBhYmlsaXR5QWRkUmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIXCg9jYXBhYmlsaXR5X3R5cGUYAyABKAkSFQoNcmVzdWx0X3N0cmVhbRgEIAEoCSJXChpHcm91cENhcGFiaWxpdHlMaXN0UmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAMgASgJInIKHEdyb3VwQ2FwYWJpbGl0eVJlbW92ZVJlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSFwoPY2FwYWJpbGl0eV90eXBlGAMgASgJEhUKDXJlc3VsdF9zdHJlYW0YBCABKAkikQEKEEpvYkNhbmNlbFJlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSFQoNcmVzdWx0X3N0cmVhbRgDIAEoCRIVCghjaGF0X2ppZBgEIAEoCUgAiAEBEhMKBmpvYl9pZBgFIAEoCUgBiAEBQgsKCV9jaGF0X2ppZEIJCgdfam9iX2lkIlsKDkpvYkxvZ3NSZXF1ZXN0EgwKBHR5cGUYASABKAkSDgoGam9iX2lkGAIgASgJEhQKDGdyb3VwX2ZvbGRlchgDIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAQgASgJIlcKC0lwY1Jlc3BvbnNlEgoKAm9rGAEgASgIEhIKBWVycm9yGAIgASgJSACIAQESEwoGcmVzdWx0GAMgASgJSAGIAQFCCAoGX2Vycm9yQgkKB19yZXN1bHRiBnByb3RvMw");
+  fileDesc("CidrdWJlY2xhdy9jaGFubmVsL3YxL3Rhc2tfcmVxdWVzdHMucHJvdG8SE2t1YmVjbGF3LmNoYW5uZWwudjEi2QEKE1NjaGVkdWxlVGFza1JlcXVlc3QSDAoEdHlwZRgBIAEoCRIPCgd0YXNrX2lkGAIgASgJEhQKDGdyb3VwX2ZvbGRlchgDIAEoCRIQCghjaGF0X2ppZBgEIAEoCRIPCgdpc19tYWluGAUgASgJEg4KBnByb21wdBgGIAEoCRIVCg1zY2hlZHVsZV90eXBlGAcgASgJEhYKDnNjaGVkdWxlX3ZhbHVlGAggASgJEhQKDGNvbnRleHRfbW9kZRgJIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAogASgJIk0KEExpc3RUYXNrc1JlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSFQoNcmVzdWx0X3N0cmVhbRgDIAEoCSJfChFDYW5jZWxUYXNrUmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAMgASgJEg8KB3Rhc2tfaWQYBCABKAkibgoQUGF1c2VUYXNrUmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAMgASgJEg8KB3Rhc2tfaWQYBCABKAkSDgoGYWN0aW9uGAUgASgJIl0KGEluc3RhbGxDYXBhYmlsaXR5UmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIPCgdpc19tYWluGAMgASgJEgwKBHNwZWMYBCABKAkiXAoXUmVtb3ZlQ2FwYWJpbGl0eVJlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSDwoHaXNfbWFpbhgDIAEoCRIMCgRuYW1lGAQgASgJImUKF0xpc3RDYXBhYmlsaXRpZXNSZXF1ZXN0EgwKBHR5cGUYASABKAkSFAoMZ3JvdXBfZm9sZGVyGAIgASgJEg8KB2lzX21haW4YAyABKAkSFQoNcmVzdWx0X3N0cmVhbRgEIAEoCSKAAQoQU2VjcmV0QWRkUmVxdWVzdBIMCgR0eXBlGAEgASgJEhUKDXJlc3VsdF9zdHJlYW0YAiABKAkSFAoMZ3JvdXBfZm9sZGVyGAMgASgJEg0KBWdyb3VwGAQgASgJEhIKCmNhdGFsb2dfaWQYBSABKAkSDgoGZmllbGRzGAYgASgJInMKE1NlY3JldFJlbW92ZVJlcXVlc3QSDAoEdHlwZRgBIAEoCRINCgVncm91cBgCIAEoCRISCgpjYXRhbG9nX2lkGAMgASgJEhUKDXJlc3VsdF9zdHJlYW0YBCABKAkSFAoMZ3JvdXBfZm9sZGVyGAUgASgJIl0KEVNlY3JldExpc3RSZXF1ZXN0EgwKBHR5cGUYASABKAkSDQoFZ3JvdXAYAiABKAkSFQoNcmVzdWx0X3N0cmVhbRgDIAEoCRIUCgxncm91cF9mb2xkZXIYBCABKAkiTwoSQ2F0YWxvZ0xpc3RSZXF1ZXN0EgwKBHR5cGUYASABKAkSFQoNcmVzdWx0X3N0cmVhbRgCIAEoCRIUCgxncm91cF9mb2xkZXIYAyABKAkibwoZR3JvdXBDYXBhYmlsaXR5QWRkUmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIXCg9jYXBhYmlsaXR5X3R5cGUYAyABKAkSFQoNcmVzdWx0X3N0cmVhbRgEIAEoCSJXChpHcm91cENhcGFiaWxpdHlMaXN0UmVxdWVzdBIMCgR0eXBlGAEgASgJEhQKDGdyb3VwX2ZvbGRlchgCIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAMgASgJInIKHEdyb3VwQ2FwYWJpbGl0eVJlbW92ZVJlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSFwoPY2FwYWJpbGl0eV90eXBlGAMgASgJEhUKDXJlc3VsdF9zdHJlYW0YBCABKAkikQEKEEpvYkNhbmNlbFJlcXVlc3QSDAoEdHlwZRgBIAEoCRIUCgxncm91cF9mb2xkZXIYAiABKAkSFQoNcmVzdWx0X3N0cmVhbRgDIAEoCRIVCghjaGF0X2ppZBgEIAEoCUgAiAEBEhMKBmpvYl9pZBgFIAEoCUgBiAEBQgsKCV9jaGF0X2ppZEIJCgdfam9iX2lkIlsKDkpvYkxvZ3NSZXF1ZXN0EgwKBHR5cGUYASABKAkSDgoGam9iX2lkGAIgASgJEhQKDGdyb3VwX2ZvbGRlchgDIAEoCRIVCg1yZXN1bHRfc3RyZWFtGAQgASgJIsABChRUYXNrUnVuUmVwb3J0UmVxdWVzdBIMCgR0eXBlGAEgASgJEg8KB3Rhc2tfaWQYAiABKAkSFAoMZ3JvdXBfZm9sZGVyGAMgASgJEhAKCGNoYXRfamlkGAQgASgJEg4KBnN0YXR1cxgFIAEoCRITCgZyZXN1bHQYBiABKAlIAIgBARISCgVlcnJvchgHIAEoCUgBiAEBEhMKC2R1cmF0aW9uX21zGAggASgJQgkKB19yZXN1bHRCCAoGX2Vycm9yIlcKC0lwY1Jlc3BvbnNlEgoKAm9rGAEgASgIEhIKBWVycm9yGAIgASgJSACIAQESEwoGcmVzdWx0GAMgASgJSAGIAQFCCAoGX2Vycm9yQgkKB19yZXN1bHRiBnByb3RvMw");
 
 /**
  * @generated from message kubeclaw.channel.v1.ScheduleTaskRequest
@@ -616,6 +616,67 @@ export const JobLogsRequestSchema: GenMessage<JobLogsRequest> = /*@__PURE__*/
   messageDesc(file_kubeclaw_channel_v1_task_requests, 15);
 
 /**
+ * Sent by a channel pod to report the outcome of a run_task it was dispatched
+ * via ControlMessage — the reply half of the run_task control command.
+ *
+ * @generated from message kubeclaw.channel.v1.TaskRunReportRequest
+ */
+export type TaskRunReportRequest = Message<"kubeclaw.channel.v1.TaskRunReportRequest"> & {
+  /**
+   * "task_run_report"
+   *
+   * @generated from field: string type = 1;
+   */
+  type: string;
+
+  /**
+   * @generated from field: string task_id = 2;
+   */
+  taskId: string;
+
+  /**
+   * @generated from field: string group_folder = 3;
+   */
+  groupFolder: string;
+
+  /**
+   * @generated from field: string chat_jid = 4;
+   */
+  chatJid: string;
+
+  /**
+   * "success" | "error"
+   *
+   * @generated from field: string status = 5;
+   */
+  status: string;
+
+  /**
+   * @generated from field: optional string result = 6;
+   */
+  result?: string | undefined;
+
+  /**
+   * @generated from field: optional string error = 7;
+   */
+  error?: string | undefined;
+
+  /**
+   * milliseconds as decimal string, matches other timeout/duration fields' v1 string convention
+   *
+   * @generated from field: string duration_ms = 8;
+   */
+  durationMs: string;
+};
+
+/**
+ * Describes the message kubeclaw.channel.v1.TaskRunReportRequest.
+ * Use `create(TaskRunReportRequestSchema)` to create a new message.
+ */
+export const TaskRunReportRequestSchema: GenMessage<TaskRunReportRequest> = /*@__PURE__*/
+  messageDesc(file_kubeclaw_channel_v1_task_requests, 16);
+
+/**
  * Reply envelope written as the `result` field on `result_stream`.
  * `result` is JSON whose shape depends on the request type (see ipc-redis.ts).
  *
@@ -645,5 +706,5 @@ export type IpcResponse = Message<"kubeclaw.channel.v1.IpcResponse"> & {
  * Use `create(IpcResponseSchema)` to create a new message.
  */
 export const IpcResponseSchema: GenMessage<IpcResponse> = /*@__PURE__*/
-  messageDesc(file_kubeclaw_channel_v1_task_requests, 16);
+  messageDesc(file_kubeclaw_channel_v1_task_requests, 17);
 

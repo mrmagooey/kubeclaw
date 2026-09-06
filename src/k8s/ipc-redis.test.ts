@@ -101,6 +101,8 @@ vi.mock('../db.js', () => ({
   getAllRegisteredGroups: vi.fn().mockReturnValue({}),
   updateTask: vi.fn(),
   getToolJobByIdForGroup: vi.fn().mockReturnValue(null),
+  logTaskRun: vi.fn(),
+  updateTaskAfterRun: vi.fn(),
 }));
 
 vi.mock('../logger.js', () => ({
@@ -190,6 +192,8 @@ import {
   getAllRegisteredGroups,
   getTaskById,
   updateTask,
+  logTaskRun,
+  updateTaskAfterRun,
 } from '../db.js';
 import { isValidGroupFolder } from '../group-folder.js';
 import {
@@ -2264,6 +2268,49 @@ describe('handleTaskRequestFields: validation', () => {
       { xadd } as never,
     );
     expect(xadd.mock.calls[0][3]).toMatch(/"ok":false/);
+  });
+});
+
+describe('handleTaskRequestFields: task_run_report', () => {
+  it('handles task_run_report: logs the run and advances next_run', async () => {
+    vi.mocked(getTaskById).mockReturnValue({
+      id: 't1',
+      group_folder: 'main',
+      chat_jid: 'http:alice',
+      prompt: 'daily digest',
+      schedule_type: 'interval',
+      schedule_value: '3600000',
+      context_mode: 'isolated',
+      next_run: '2026-01-01T00:00:00Z',
+      last_run: null,
+      last_result: null,
+      status: 'active',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    await handleTaskRequestFields(
+      {
+        type: 'task_run_report',
+        taskId: 't1',
+        groupFolder: 'main',
+        chatJid: 'http:alice',
+        status: 'success',
+        result: 'ok',
+        durationMs: '500',
+      },
+      {} as never,
+    );
+    expect(logTaskRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        task_id: 't1',
+        status: 'success',
+        duration_ms: 500,
+      }),
+    );
+    expect(updateTaskAfterRun).toHaveBeenCalledWith(
+      't1',
+      expect.any(String),
+      'ok',
+    );
   });
 });
 

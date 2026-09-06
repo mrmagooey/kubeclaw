@@ -18,7 +18,6 @@ import { loadChannelPlugins } from './channels/plugin-loader.js';
 import {
   AvailableGroup,
   getToolJobRunner,
-  getRunnerForGroup,
   getDirectLLMRunner,
   shutdownAllRunners,
 } from './runtime/index.js';
@@ -697,35 +696,6 @@ async function main(): Promise<void> {
   // Start subsystems (independently of connection handler)
   startSchedulerLoop({
     registeredGroups: () => registeredGroups,
-    getSessions: () => sessions,
-    queue,
-    onProcess: () => {},
-    sendMessage: async (jid, rawText) => {
-      const text = formatOutbound(rawText);
-      if (!text) return;
-      if (KUBECLAW_MODE === 'orchestrator') {
-        // Channels run in separate pods — route via Redis pub/sub to the channel pod
-        const group = registeredGroups[jid];
-        if (!group) {
-          logger.warn(
-            { jid },
-            'No registered group for JID, cannot route scheduled message',
-          );
-          return;
-        }
-        await getRedisClient().publish(
-          getOutputChannel(group.folder),
-          JSON.stringify({ type: 'message', chatJid: jid, text }),
-        );
-      } else {
-        const channel = findChannel(channels, jid);
-        if (!channel) {
-          logger.warn({ jid }, 'No channel owns JID, cannot send message');
-          return;
-        }
-        await channel.sendMessage(jid, text);
-      }
-    },
   });
 
   const ipcDeps = {

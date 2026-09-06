@@ -19,6 +19,8 @@ import {
   recordToolJob,
   resolveToolJob,
   getToolJobByIdForGroup,
+  logTaskRun,
+  updateTaskAfterRun,
 } from '../db.js';
 import { isValidGroupFolder } from '../group-folder.js';
 import { logger } from '../logger.js';
@@ -97,6 +99,7 @@ import {
 } from '../tool-selection/agent.js';
 import type { ChatFn } from '../tool-selection/matcher.js';
 import { recordAutoToolUse } from '../tool-selection/provenance.js';
+import { computeNextRun } from '../task-scheduler.js';
 
 export interface IpcDeps {
   sendMessage: (jid: string, text: string) => Promise<void>;
@@ -1890,6 +1893,32 @@ export async function handleTaskRequestFields(
       response = JSON.stringify({ ok: false, error });
     }
     await redis.xadd(resultStream, '*', 'result', response);
+  } else if (type === 'task_run_report') {
+    // Reply half of run_task: a channel pod reporting the outcome of a
+    // scheduled task it ran through its own agent loop. No result_stream —
+    // nothing waits synchronously on this, it's orchestrator bookkeeping.
+    const { taskId, status, result, error, durationMs } = obj;
+    if (!taskId) return;
+    const task = getTaskById(taskId);
+    const resolvedNextRun = task ? computeNextRun(task) : null;
+    logTaskRun({
+      task_id: taskId,
+      run_at: new Date().toISOString(),
+      duration_ms: Number(durationMs) || 0,
+      status: status === 'success' ? 'success' : 'error',
+      result: result ?? null,
+      error: error ?? null,
+    });
+    updateTaskAfterRun(
+      taskId,
+      resolvedNextRun,
+      status === 'success'
+        ? result
+          ? result.slice(0, 200)
+          : 'Completed'
+        : `Error: ${error ?? 'unknown'}`,
+    );
+    logger.info({ taskId, status }, 'Recorded scheduled task run report');
   }
 }
 

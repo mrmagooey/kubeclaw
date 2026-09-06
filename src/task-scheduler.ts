@@ -1,18 +1,16 @@
 import { CronExpressionParser } from 'cron-parser';
 import fs from 'fs';
 
-import { ASSISTANT_NAME, SCHEDULER_POLL_INTERVAL, TIMEZONE } from './config.js';
-import { ContainerOutput, getRunnerForGroup } from './runtime/index.js';
+import { SCHEDULER_POLL_INTERVAL, TIMEZONE } from './config.js';
 import {
-  getAllTasks,
+  getChatByJid,
   getDueTasks,
-  getGroupProfile,
   getTaskById,
   logTaskRun,
   updateTask,
   updateTaskAfterRun,
 } from './db.js';
-import { GroupQueue } from './group-queue.js';
+import { publishControlCommand } from './k8s/ipc-redis.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
 import { RegisteredGroup, ScheduledTask } from './types.js';
@@ -66,15 +64,6 @@ export function computeNextRun(
 
 export interface SchedulerDependencies {
   registeredGroups: () => Record<string, RegisteredGroup>;
-  getSessions: () => Record<string, string>;
-  queue: GroupQueue;
-  onProcess: (
-    groupJid: string,
-    proc: unknown,
-    containerName: string,
-    groupFolder: string,
-  ) => void;
-  sendMessage: (jid: string, text: string) => Promise<void>;
 }
 
 async function runTask(
@@ -131,101 +120,46 @@ async function runTask(
 
   fs.mkdirSync(groupDir, { recursive: true });
 
-  logger.info(
-    { taskId: task.id, group: task.group_folder },
-    'Running scheduled task',
-  );
-
-  // Update tasks snapshot for container to read (filtered by group)
-  const isMain = group.isMain === true;
-  const tasks = getAllTasks();
-  getRunnerForGroup(group).writeTasksSnapshot(
-    task.group_folder,
-    isMain,
-    tasks.map((t) => ({
-      id: t.id,
-      groupFolder: t.group_folder,
-      prompt: t.prompt,
-      schedule_type: t.schedule_type,
-      schedule_value: t.schedule_value,
-      status: t.status,
-      next_run: t.next_run,
-    })),
-  );
-
-  let result: string | null = null;
-  let error: string | null = null;
-
-  // For group context mode, use the group's current session
-  const sessions = deps.getSessions();
-  const sessionId =
-    task.context_mode === 'group' ? sessions[task.group_folder] : undefined;
-
-  try {
-    const output = await getRunnerForGroup(group).runAgent(
-      group,
-      {
-        prompt: task.prompt,
-        sessionId,
-        groupFolder: task.group_folder,
-        chatJid: task.chat_jid,
-        isMain,
-        isScheduledTask: true,
-        assistantName: ASSISTANT_NAME,
-      },
-      (proc, containerName) =>
-        deps.onProcess(task.chat_jid, proc, containerName, task.group_folder),
-      async (streamedOutput: ContainerOutput) => {
-        if (streamedOutput.result) {
-          result = streamedOutput.result;
-          // Forward result to user (sendMessage handles formatting)
-          await deps.sendMessage(task.chat_jid, streamedOutput.result);
-        }
-        if (streamedOutput.status === 'success') {
-          deps.queue.notifyIdle(task.chat_jid);
-        }
-        if (streamedOutput.status === 'error') {
-          error = streamedOutput.error || 'Unknown error';
-        }
-      },
-      {},
+  const chat = getChatByJid(task.chat_jid);
+  if (!chat?.channel) {
+    logger.error(
+      { taskId: task.id, chatJid: task.chat_jid },
+      'Cannot dispatch scheduled task: no channel is recorded for this chat (no inbound message ever seen for it)',
     );
-
-    if (output.status === 'error') {
-      error = output.error || 'Unknown error';
-    } else if (output.result) {
-      // Result was already forwarded to the user via the streaming callback above
-      result = output.result;
-    }
-
-    logger.info(
-      { taskId: task.id, durationMs: Date.now() - startTime },
-      'Task completed',
+    logTaskRun({
+      task_id: task.id,
+      run_at: new Date().toISOString(),
+      duration_ms: Date.now() - startTime,
+      status: 'error',
+      result: null,
+      error: `No channel recorded for chat ${task.chat_jid}`,
+    });
+    updateTaskAfterRun(
+      task.id,
+      computeNextRun(task),
+      'Error: no channel recorded for this chat',
     );
-  } catch (err) {
-    error = err instanceof Error ? err.message : String(err);
-    logger.error({ taskId: task.id, error }, 'Task failed');
+    return;
   }
 
-  const durationMs = Date.now() - startTime;
+  logger.info(
+    { taskId: task.id, group: task.group_folder, channel: chat.channel },
+    'Dispatching scheduled task to owning channel pod',
+  );
 
-  logTaskRun({
-    task_id: task.id,
-    run_at: new Date().toISOString(),
-    duration_ms: durationMs,
-    status: error ? 'error' : 'success',
-    result,
-    error,
+  await publishControlCommand(chat.channel, {
+    command: 'run_task',
+    taskId: task.id,
+    groupFolder: task.group_folder,
+    chatJid: task.chat_jid,
+    prompt: task.prompt,
+    contextMode: task.context_mode,
   });
 
-  const profile = getGroupProfile(task.group_folder);
-  const nextRun = computeNextRun(task, profile?.timezone);
-  const resultSummary = error
-    ? `Error: ${error}`
-    : result
-      ? result.slice(0, 200)
-      : 'Completed';
-  updateTaskAfterRun(task.id, nextRun, resultSummary);
+  // Run outcome (status, result, next_run) now arrives asynchronously via the
+  // orchestrator's task-request watcher (src/k8s/ipc-redis.ts, case
+  // 'task_run_report'), which calls logTaskRun/updateTaskAfterRun the same
+  // way this function used to, inline, right here.
 }
 
 let schedulerRunning = false;
@@ -252,8 +186,11 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
           continue;
         }
 
-        deps.queue.enqueueTask(currentTask.chat_jid, currentTask.id, () =>
-          runTask(currentTask, deps),
+        runTask(currentTask, deps).catch((err) =>
+          logger.error(
+            { err, taskId: currentTask.id },
+            'runTask failed to publish run_task',
+          ),
         );
       }
     } catch (err) {
