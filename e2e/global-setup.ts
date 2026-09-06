@@ -351,7 +351,7 @@ export default async function setup() {
         'bash',
         [
           '-c',
-          'eval $(minikube docker-env) && docker build -t kubeclaw-mock-llm:latest container/mock-llm',
+          'eval $(minikube docker-env) && docker build -t kubeclaw-mock-llm:latest conformance/fixtures/mock-llm',
         ],
         { encoding: 'utf8', stdio: 'inherit', timeout: 120_000 },
       );

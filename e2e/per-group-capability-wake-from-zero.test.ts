@@ -118,7 +118,7 @@ describe.skipIf(!K8S_AVAILABLE)('Story 39 — per-group capability wake from zer
     try {
       sh(
         'eval $(minikube docker-env) && ' +
-          `docker build -t ${ECHO_IMAGE} -f container/echo-mcp/Dockerfile container/echo-mcp`,
+          `docker build -t ${ECHO_IMAGE} -f conformance/fixtures/echo-mcp/Dockerfile conformance/fixtures/echo-mcp`,
       );
     } catch {
       try {

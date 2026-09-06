@@ -213,7 +213,7 @@ describe.skipIf(!hasHelm)('hook capability — helm template e2e', () => {
 // (e2e/lib/per-test-cluster.ts — see e2e/cancel-command.test.ts) instead of
 // bridging in-cluster DNS from the host process: a fresh namespace gets its
 // own kubeclaw release with a real HTTP channel pod and the in-cluster mock
-// LLM (container/mock-llm, deployed via e2e/manifests/mock-llm.yaml exactly
+// LLM (conformance/fixtures/mock-llm, deployed via e2e/manifests/mock-llm.yaml exactly
 // as cancel-command.test.ts does). The channel pod and hook capability pods
 // both run inside that same cluster and resolve each other through ordinary
 // Kubernetes DNS.
@@ -228,7 +228,7 @@ describe.skipIf(!hasHelm)('hook capability — helm template e2e', () => {
 // later one's expected dispatch order.
 //
 // Proof reads the channel pod's own logs rather than the chat reply: the
-// in-cluster mock LLM's default text reply (container/mock-llm/server.mjs)
+// in-cluster mock LLM's default text reply (conformance/fixtures/mock-llm/server.mjs)
 // is a static canned string, not an echo of the tool result, so neither a
 // deny nor a mutate can be proven from the user-visible SSE text. Every
 // decision src/hooks/dispatcher.ts records logs distinctly enough to prove

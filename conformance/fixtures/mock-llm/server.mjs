@@ -21,7 +21,8 @@ let toolCallIdCounter = 0;
 
 // ── Default text response ─────────────────────────────────────────────────────
 
-const DEFAULT_RESPONSE_CONTENT = "Hello! I'm your KubeClaw assistant. How can I help you today?";
+const DEFAULT_RESPONSE_CONTENT =
+  "Hello! I'm your KubeClaw assistant. How can I help you today?";
 
 function buildTextResponse(model) {
   return {
@@ -115,30 +116,38 @@ const server = http.createServer(async (req, res) => {
       } else {
         json(res, 200, buildTextResponse(model));
       }
-
     } else if (url.pathname === '/v1/models' && req.method === 'GET') {
       json(res, 200, {
         object: 'list',
         data: [
-          { id: 'test/model', object: 'model', created: 1700000000, owned_by: 'test' },
-          { id: 'test/fast-model', object: 'model', created: 1700000000, owned_by: 'test' },
+          {
+            id: 'test/model',
+            object: 'model',
+            created: 1700000000,
+            owned_by: 'test',
+          },
+          {
+            id: 'test/fast-model',
+            object: 'model',
+            created: 1700000000,
+            owned_by: 'test',
+          },
         ],
       });
-
     } else if (url.pathname === '/health' && req.method === 'GET') {
       json(res, 200, { status: 'ok' });
-
-    } else if (url.pathname === '/control/queue-tool-call' && req.method === 'POST') {
+    } else if (
+      url.pathname === '/control/queue-tool-call' &&
+      req.method === 'POST'
+    ) {
       const raw = await readBody(req);
       const def = JSON.parse(raw);
       pendingToolCalls.push(def);
       json(res, 200, { queued: true, queueLength: pendingToolCalls.length });
-
     } else if (url.pathname === '/control/clear' && req.method === 'POST') {
       pendingToolCalls = [];
       toolCallIdCounter = 0;
       json(res, 200, { cleared: true });
-
     } else {
       json(res, 404, { error: 'Not found' });
     }

@@ -127,7 +127,7 @@ describe.skipIf(!K8S_AVAILABLE)('per-group MCP consumer (real K8s + Redis)', () 
       console.warn('namespace setup failed:', err);
     }
     try {
-      sh(`./container/echo-mcp/build.sh ${ECHO_IMAGE}`);
+      sh(`./conformance/fixtures/echo-mcp/build.sh ${ECHO_IMAGE}`);
     } catch {
       console.warn('echo-mcp build failed.');
     }
