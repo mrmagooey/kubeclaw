@@ -212,7 +212,6 @@ import {
   startToolJobSpawnWatcher,
   startTaskRequestWatcher,
   handleTaskRequestFields,
-  startControlChannelWatcher,
 } from './ipc-redis.js';
 import { getToolJobByIdForGroup } from '../db.js';
 import { jobRunner } from './job-runner.js';
@@ -2752,92 +2751,3 @@ describe('job.logs handler via startTaskRequestWatcher', () => {
   });
 });
 
-// ─── A3: startControlChannelWatcher ──────────────────────────────────────────
-
-describe('startControlChannelWatcher', () => {
-  let capturedSubscribeCb: ((err: Error | null) => void) | null = null;
-  let capturedMessageHandler: ((ch: string, message: string) => void) | null =
-    null;
-  const onCommand = vi.fn().mockResolvedValue(undefined);
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    capturedSubscribeCb = null;
-    capturedMessageHandler = null;
-
-    // Override the subscribe mock to capture its callback
-    mockSubscribe.mockImplementation(
-      (_channel: string, cb: (err: Error | null) => void) => {
-        capturedSubscribeCb = cb;
-      },
-    );
-
-    // The subscriber.on mock already stores message handler in subscriberOnRef.
-    // We reset it here so each test starts fresh.
-    subscriberOnRef.messageHandler = null;
-  });
-
-  const callSubscribeCb = (err: Error | null) => {
-    capturedSubscribeCb?.(err);
-  };
-
-  const fireMessage = (ch: string, msg: string) => {
-    subscriberOnRef.messageHandler?.(ch, msg);
-  };
-
-  it('subscribe error callback → logger.error called with "Failed to subscribe to control channel"', () => {
-    startControlChannelWatcher('my-channel', onCommand);
-
-    const err = new Error('connection refused');
-    callSubscribeCb(err);
-
-    expect(vi.mocked(logger.error)).toHaveBeenCalledWith(
-      expect.objectContaining({ err, channel: 'kubeclaw:control:my-channel' }),
-      'Failed to subscribe to control channel',
-    );
-  });
-
-  it('subscribe success callback → logger.info called with "Subscribed to control channel"', () => {
-    startControlChannelWatcher('my-channel', onCommand);
-
-    callSubscribeCb(null);
-
-    expect(vi.mocked(logger.error)).not.toHaveBeenCalled();
-  });
-
-  it('non-matching channel → onCommand NOT called', () => {
-    startControlChannelWatcher('my-channel', onCommand);
-
-    // Fire a message on a different channel
-    fireMessage(
-      'kubeclaw:control:other-channel',
-      JSON.stringify({ command: 'reload' }),
-    );
-
-    expect(onCommand).not.toHaveBeenCalled();
-  });
-
-  it('malformed JSON → logger.error called with "Failed to parse control channel message"', () => {
-    startControlChannelWatcher('my-channel', onCommand);
-
-    fireMessage('kubeclaw:control:my-channel', 'not-json{{{');
-
-    expect(vi.mocked(logger.error)).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
-      'Failed to parse control channel message',
-    );
-    expect(onCommand).not.toHaveBeenCalled();
-  });
-
-  it('valid message → onCommand called with parsed ControlMessage', async () => {
-    startControlChannelWatcher('my-channel', onCommand);
-
-    const msg = { command: 'reload' };
-    fireMessage('kubeclaw:control:my-channel', JSON.stringify(msg));
-
-    // Allow promise microtasks to settle
-    await Promise.resolve();
-
-    expect(onCommand).toHaveBeenCalledWith(msg);
-  });
-});

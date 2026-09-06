@@ -32,14 +32,12 @@ If the request is in the No row, tell the user to read `docs/INSTALLING_A_CHANNE
 
 | File | Purpose |
 |---|---|
-| `src/index.ts` | Orchestrator: state, message loop, agent invocation |
-| `src/channels/registry.ts` | Channel registry (self-registration at startup) |
-| `src/channels/index.ts` | Barrel file — import each channel here so it self-registers |
-| `src/channels/{name}.ts` | A channel implementation (see `src/channels/telegram.ts` for reference) |
+| `src/index.ts` | Orchestrator: state, pod lifecycle, discovery |
 | `src/k8s/ipc-redis.ts` | Redis IPC watcher and task processing |
 | `src/k8s/job-runner.ts` | Manages pod lifecycles and tool job creation |
-| `src/router.ts` | Message formatting and outbound routing |
-| `src/types.ts` | TypeScript interfaces (includes `Channel`) |
+| `src/k8s/channel-deploy.ts` | Renders a channel instance's Deployment/Secret/Service from its manifest image |
+| `src/skills/orchestrator/channel-manifest-registry.ts` | Admin-shell `register_channel_manifest` / `install_channel` |
+| `src/types.ts` | TypeScript interfaces |
 | `src/config.ts` | Assistant name, trigger pattern, paths |
 | `src/db.ts` | SQLite operations |
 | `groups/{name}/CLAUDE.md` | Per-group memory (isolated) |
@@ -57,17 +55,27 @@ Questions to ask:
 - What does a JID look like for that platform? (must follow `<channel>:<id>` format)
 - Same trigger word or different?
 
-Implementation pattern (full contract in `docs/ADDING_A_CHANNEL.md`):
-1. Create `src/channels/{name}.ts` implementing the `Channel` interface from `src/types.ts` (use `src/channels/telegram.ts` as reference)
-2. Add `import './{name}.js'` to `src/channels/index.ts` so it self-registers
-3. Add the channel's env-var-driven credential check (return `null` if missing)
-4. Write a unit test at `src/channels/{name}.test.ts`
-5. Run `npm test && npm run typecheck && npm run build`
+**A new channel is a new REPO, not a file in this one.** Since the repo split,
+core carries no channel implementations and no channel-pod host at all — a
+channel is an OCI image built from its own repo, and core only registers its
+manifest and deploys it.
 
-For installation by an operator after the type exists, the new channel needs to be plumbed into `src/skills/orchestrator/channel-setup.ts` so the admin shell can install it. That requires:
-- Adding the type string to the validated enum in `src/skills/orchestrator/types.ts`
-- Adding a case in `buildSecretData()` in `src/skills/orchestrator/channel-setup.ts`
-- Adding a credential-validation block (e.g., the `validateTelegramToken` pattern) if applicable
+Implementation pattern:
+1. Fork `kubeclaw-channel-template` (it vendors the host and ships an echo
+   adapter as the reference implementation).
+2. Write that repo's `adapter/channel-entry.ts`, exporting a default
+   `register(sdk)` that calls `sdk.registerChannel(...)`. The vendored host
+   imports it at compile time — there is no runtime loading.
+3. Fill in its `channel.manifest.json` (`kubeclaw.manifest.v1.ChannelManifest`
+   proto3 JSON: `channelType`, `jidPrefix`, `image`, optional `httpPort`,
+   optional `sidecar`, `capabilities`).
+4. Run that repo's `npm run conformance` — it must pass, and it must fail if
+   you break the adapter.
+5. Build and publish the image from that repo.
+
+Nothing in core changes for a new channel type. An operator registers it with
+the admin shell's `register_channel_manifest`, then `install_channel` — see
+`docs/INSTALLING_A_CHANNEL.md`. JIDs still follow `<channel>:<id>`.
 
 ### Adding an inline preprocessing capability
 
@@ -101,7 +109,7 @@ Questions to ask:
 
 Implementation:
 1. Commands are handled by the agent naturally — add instructions to `groups/global/CLAUDE.md` or the group's `CLAUDE.md`
-2. For trigger-level routing changes, modify the router logic in `src/router.ts` and `src/index.ts`
+2. For trigger-level routing changes, modify `src/index.ts` (core) or the channel repo's own adapter
 
 ### Changing deployment
 

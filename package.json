@@ -27,7 +27,6 @@
     "test:e2e:setup": "cd e2e && make setup",
     "test:e2e:cleanup": "cd e2e && make cleanup",
     "test:workflow-engine": "vitest run --config container/workflow-engine/vitest.config.ts",
-    "test:live-llm": "vitest run --config vitest.live-llm.config.ts",
     "test:minikube-live": "vitest run --config vitest.minikube-live.config.ts",
     "test:alerts": "bash tests/helm/alerts.test.sh",
     "test:dashboards": "bash tests/helm/dashboards.test.sh",

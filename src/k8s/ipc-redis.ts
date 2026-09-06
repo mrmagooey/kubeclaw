@@ -52,7 +52,7 @@ import { FindToolsRequestSchema } from '../gen/kubeclaw/channel/v1/discovery_pb.
 // Deferred, not static: ./job-runner.js imports @kubernetes/client-node, which
 // costs ~19s to parse and evaluate (measured in-pod; CPU-bound, unchanged by a
 // warm page cache). Pre repo-split, this module was also imported by the
-// in-repo channel-runner.ts for startIpcWatcher/startControlChannelWatcher, so
+// in-repo channel-runner.ts for startIpcWatcher, so
 // a static import here made every low-privilege channel pod pay that 19s at
 // startup for orchestrator-only job handling it never invoked. That importer
 // left with the channel host (it now lives in kubeclaw-channel-template,
@@ -2007,35 +2007,6 @@ export async function publishControlCommand(
     { channelName, command: msg.command },
     'Published control command to channel',
   );
-}
-
-export function startControlChannelWatcher(
-  channelName: string,
-  onCommand: (msg: ControlMessage) => Promise<void>,
-): void {
-  const subscriber = getRedisSubscriber();
-  const channel = getControlChannel(channelName);
-  subscriber.subscribe(channel, (err) => {
-    if (err)
-      logger.error({ err, channel }, 'Failed to subscribe to control channel');
-    else logger.info({ channel }, 'Subscribed to control channel');
-  });
-  subscriber.on('message', (ch, message) => {
-    if (ch !== channel) return;
-    try {
-      const data = JSON.parse(message) as ControlMessage;
-      if (data.command) {
-        onCommand(data).catch((err) =>
-          logger.error(
-            { err, command: data.command },
-            'Error handling control command',
-          ),
-        );
-      }
-    } catch (err) {
-      logger.error({ err }, 'Failed to parse control channel message');
-    }
-  });
 }
 
 /**
