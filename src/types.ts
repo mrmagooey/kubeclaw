@@ -107,6 +107,37 @@ export interface RegisteredGroup {
   llmProvider?: LLMProvider; // Override default LLM provider for this group
 }
 
+export interface ContainerInput {
+  prompt: string;
+  sessionId?: string;
+  groupFolder: string;
+  chatJid: string;
+  isMain: boolean;
+  isScheduledTask?: boolean;
+  assistantName?: string;
+  secrets?: Record<string, string>;
+  /**
+   * User-facing message ID from the POST /message response (Story 25).
+   * Propagated to tool job spawn requests so orphan reconciliation (Story 37)
+   * can reference it in the interruption notice (AC2).
+   */
+  originMessageId?: string | null;
+}
+
+export interface ContainerOutput {
+  status: 'success' | 'error' | 'timeout' | 'oomkill';
+  result: string | null;
+  newSessionId?: string;
+  error?: string;
+}
+
+export interface AvailableGroup {
+  jid: string;
+  name: string;
+  lastActivity: string;
+  isRegistered: boolean;
+}
+
 export interface NewMessage {
   id: string;
   chat_jid: string;
@@ -215,8 +246,8 @@ export type OnChatMetadata = (
 // --- MCP Server Types ---
 
 /**
- * Internal shape used by the runtime MCP manager (`src/runtime/mcp-manager.ts`)
- * and the channel-side reconfigure path. Capabilities are externally typed as
+ * Internal shape used by the channel host's MCP manager (`mcp-manager.ts` in
+ * kubeclaw-channel-template) and the channel-side reconfigure path. Capabilities are externally typed as
  * `CapabilityDiscoveryEntry` (kind === 'mcp'); this type is the post-projection
  * view the MCP client code consumes — keep it in sync if the MCP discovery
  * shape evolves.

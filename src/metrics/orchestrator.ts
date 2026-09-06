@@ -1,4 +1,4 @@
-import { Counter, Gauge, Histogram, Registry } from 'prom-client';
+import { Counter, Histogram, Registry } from 'prom-client';
 
 export interface OrchestratorMetrics {
   recordToolJobSpawn(labels: { image: string }): void;
@@ -9,7 +9,6 @@ export interface OrchestratorMetrics {
   }): void;
   recordToolJobFailure(labels: { image: string; reason: string }): void;
   recordRedisMessage(labels: { stream: string }): void;
-  setGroupQueueDepth(labels: { group: string }, depth: number): void;
   recordSpecialistResolution(labels: { specialist: string }): void;
   recordDbQuery(labels: { operation: string; durationMs: number }): void;
   /** Increment when an inbound IPC stream message fails kubeclaw.channel.v1 schema validation */
@@ -56,13 +55,6 @@ export function createOrchestratorMetrics(
     registers: [registry],
   });
 
-  const groupQueueDepth = new Gauge({
-    name: 'kubeclaw_group_queue_depth',
-    help: 'Current number of pending messages in each group queue',
-    labelNames: ['group'] as const,
-    registers: [registry],
-  });
-
   const specialistResolutions = new Counter({
     name: 'kubeclaw_specialist_resolutions_total',
     help: 'Total @mention resolutions against the global specialist catalog',
@@ -100,9 +92,6 @@ export function createOrchestratorMetrics(
     },
     recordRedisMessage({ stream }) {
       redisIpcMessages.inc({ stream });
-    },
-    setGroupQueueDepth({ group }, depth) {
-      groupQueueDepth.set({ group }, depth);
     },
     recordSpecialistResolution({ specialist }) {
       specialistResolutions.inc({ specialist });

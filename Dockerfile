@@ -27,11 +27,11 @@ COPY . .
 # Build TypeScript
 RUN npm run build
 
-# Bundle the two critical-path entrypoints into single files.
+# Bundle the critical-path entrypoint into a single file.
 # Node spends ~25s parsing this project's ~7000-file module graph at every pod
 # start (CPU-bound; a warm page cache does not help). Measured in-pod:
-# 31.6s unbundled vs 6.5s bundled. The channel and orchestrator both gate
-# `helm install` readiness. See scripts/bundle-entrypoints.mjs.
+# 31.6s unbundled vs 6.5s bundled. The orchestrator gates `helm install`
+# readiness. See scripts/bundle-entrypoints.mjs.
 RUN npm run build:bundle
 
 # Create runtime directories (groups and store are overridden by PVCs in K8s;

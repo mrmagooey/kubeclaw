@@ -91,11 +91,18 @@ describe('e2e fixed-port allocation', () => {
     // Sanity check that the extractor still sees the registry at all. If a
     // refactor renames the port constants, the collision test above would go
     // vacuously green -- this keeps that failure visible.
+    //
+    // Floor recalibrated 2026-09 (repo split): 81 host-behavior e2e files
+    // moved to kubeclaw-channel-http, taking most of the port-declaring
+    // files with them. Core now has 88 e2e/*.test.ts files and the
+    // extractor finds 22 declared/derived host ports. 15 is comfortably
+    // below that (tolerates further file churn) while still catching total
+    // regex failure, which would drop map.size to 0.
     const map = portMap();
     expect(
       map.size,
       'No host ports were found in e2e/*.test.ts. The extraction regexes are ' +
         'probably stale, which would make the collision check vacuous.',
-    ).toBeGreaterThan(50);
+    ).toBeGreaterThan(15);
   });
 });

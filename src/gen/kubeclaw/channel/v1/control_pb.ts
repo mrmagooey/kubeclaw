@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file kubeclaw/channel/v1/control.proto.
  */
 export const file_kubeclaw_channel_v1_control: GenFile = /*@__PURE__*/
-  fileDesc("CiFrdWJlY2xhdy9jaGFubmVsL3YxL2NvbnRyb2wucHJvdG8SE2t1YmVjbGF3LmNoYW5uZWwudjEivwEKDkNvbnRyb2xNZXNzYWdlEg8KB2NvbW1hbmQYASABKAkSGQoMY2FwYWJpbGl0aWVzGAIgASgJSACIAQESGQoMY2hhbm5lbF90eXBlGAMgASgJSAGIAQESGwoOc2tpbGxfZG9jdW1lbnQYBCABKAlIAogBARIUCgxkZXBlbmRlbmNpZXMYBSADKAlCDwoNX2NhcGFiaWxpdGllc0IPCg1fY2hhbm5lbF90eXBlQhEKD19za2lsbF9kb2N1bWVudCI/Cg1DaGFubmVsU3RhdHVzEg4KBnN0YXR1cxgBIAEoCRITCgZkZXRhaWwYAiABKAlIAIgBAUIJCgdfZGV0YWlsIsQBCgxHcm91cE1lc3NhZ2USDAoEdHlwZRgBIAEoCRITCgZqb2JfaWQYAiABKAlIAIgBARIVCghjaGF0X2ppZBgDIAEoCUgBiAEBEhEKBHRleHQYBCABKAlIAogBARIUCgdwZXJzaXN0GAUgASgISAOIAQESFgoJbm90aWNlX2lkGAYgASgJSASIAQFCCQoHX2pvYl9pZEILCglfY2hhdF9qaWRCBwoFX3RleHRCCgoIX3BlcnNpc3RCDAoKX25vdGljZV9pZGIGcHJvdG8z");
+  fileDesc("CiFrdWJlY2xhdy9jaGFubmVsL3YxL2NvbnRyb2wucHJvdG8SE2t1YmVjbGF3LmNoYW5uZWwudjEi/QIKDkNvbnRyb2xNZXNzYWdlEg8KB2NvbW1hbmQYASABKAkSGQoMY2FwYWJpbGl0aWVzGAIgASgJSACIAQESGQoMY2hhbm5lbF90eXBlGAMgASgJSAGIAQESGwoOc2tpbGxfZG9jdW1lbnQYBCABKAlIAogBARIUCgxkZXBlbmRlbmNpZXMYBSADKAkSFAoHdGFza19pZBgGIAEoCUgDiAEBEhkKDGdyb3VwX2ZvbGRlchgHIAEoCUgEiAEBEhUKCGNoYXRfamlkGAggASgJSAWIAQESEwoGcHJvbXB0GAkgASgJSAaIAQESGQoMY29udGV4dF9tb2RlGAogASgJSAeIAQFCDwoNX2NhcGFiaWxpdGllc0IPCg1fY2hhbm5lbF90eXBlQhEKD19za2lsbF9kb2N1bWVudEIKCghfdGFza19pZEIPCg1fZ3JvdXBfZm9sZGVyQgsKCV9jaGF0X2ppZEIJCgdfcHJvbXB0Qg8KDV9jb250ZXh0X21vZGUiPwoNQ2hhbm5lbFN0YXR1cxIOCgZzdGF0dXMYASABKAkSEwoGZGV0YWlsGAIgASgJSACIAQFCCQoHX2RldGFpbCLEAQoMR3JvdXBNZXNzYWdlEgwKBHR5cGUYASABKAkSEwoGam9iX2lkGAIgASgJSACIAQESFQoIY2hhdF9qaWQYAyABKAlIAYgBARIRCgR0ZXh0GAQgASgJSAKIAQESFAoHcGVyc2lzdBgFIAEoCEgDiAEBEhYKCW5vdGljZV9pZBgGIAEoCUgEiAEBQgkKB19qb2JfaWRCCwoJX2NoYXRfamlkQgcKBV90ZXh0QgoKCF9wZXJzaXN0QgwKCl9ub3RpY2VfaWRiBnByb3RvMw");
 
 /**
  * Pub/sub kubeclaw:control:{channel_name} (orchestrator -> channel). JSON body.
@@ -19,7 +19,7 @@ export const file_kubeclaw_channel_v1_control: GenFile = /*@__PURE__*/
  */
 export type ControlMessage = Message<"kubeclaw.channel.v1.ControlMessage"> & {
   /**
-   * "reload" | "capabilities_update" | "configure"
+   * "reload" | "capabilities_update" | "run_task"
    *
    * @generated from field: string command = 1;
    */
@@ -46,6 +46,39 @@ export type ControlMessage = Message<"kubeclaw.channel.v1.ControlMessage"> & {
    * @generated from field: repeated string dependencies = 5;
    */
   dependencies: string[];
+
+  /**
+   * command "run_task": the orchestrator's task-scheduler asking the owning
+   * channel pod to run one scheduled task through its own agent loop. Core
+   * keeps no agent loop of its own (spec section 6) — every scheduled run
+   * executes exactly like a real inbound message would, in the channel pod's
+   * process, and reports back via a task_run_report task-request.
+   *
+   * @generated from field: optional string task_id = 6;
+   */
+  taskId?: string | undefined;
+
+  /**
+   * @generated from field: optional string group_folder = 7;
+   */
+  groupFolder?: string | undefined;
+
+  /**
+   * @generated from field: optional string chat_jid = 8;
+   */
+  chatJid?: string | undefined;
+
+  /**
+   * @generated from field: optional string prompt = 9;
+   */
+  prompt?: string | undefined;
+
+  /**
+   * "isolated" | "group"
+   *
+   * @generated from field: optional string context_mode = 10;
+   */
+  contextMode?: string | undefined;
 };
 
 /**

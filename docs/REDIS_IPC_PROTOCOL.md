@@ -78,7 +78,7 @@ kubeclaw:tasks:{groupFolder}
 kubeclaw:control:{channelName}
 ```
 
-**Purpose**: Send control commands (`reload`, `capabilities_update`, `configure`) from the orchestrator to a specific channel pod.
+**Purpose**: Send control commands (`reload`, `capabilities_update`, `run_task`) from the orchestrator to a specific channel pod.
 
 **Who writes**: Orchestrator.
 **Who reads**: Channel pod identified by `{channelName}`.
@@ -87,13 +87,24 @@ kubeclaw:control:{channelName}
 
 ```json
 {
-  "command": "reload|capabilities_update|configure",
+  "command": "reload|capabilities_update|run_task",
   "capabilities": "[{...}]",   // JSON-encoded CapabilityDiscoveryEntry[]; only for capabilities_update
-  "channelType": "...",        // only for configure
-  "skillDocument": "...",      // only for configure
-  "dependencies": ["..."]      // only for configure
+  "taskId": "...",             // only for run_task
+  "groupFolder": "...",        // only for run_task
+  "chatJid": "...",            // only for run_task
+  "prompt": "...",             // only for run_task
+  "contextMode": "isolated|group" // only for run_task
 }
 ```
+
+`channelType`/`skillDocument`/`dependencies` remain in the proto for
+wire-compatibility but have no current producer — they belonged to a
+`configure` command that was removed when the channel host moved to
+`kubeclaw-channel-template`.
+
+| Command | Direction | Fields | Notes |
+| --- | --- | --- | --- |
+| `run_task` | orchestrator -> channel | `task_id`, `group_folder`, `chat_jid`, `prompt`, `context_mode` | The channel pod runs `prompt` through its own agent loop (same code path as a real inbound message) and reports the outcome back via a `task_run_report` task-request. The orchestrator no longer runs scheduled tasks itself — see the "Breaking changes" entry in CHANGELOG.md for why. |
 
 ## Stream Naming Scheme
 
@@ -319,10 +330,15 @@ Task management requests from agents are defined message-by-message in
 `ListCapabilitiesRequest`, `SecretAddRequest`, `SecretRemoveRequest`,
 `SecretListRequest`, `CatalogListRequest`, `GroupCapabilityAddRequest`,
 `GroupCapabilityListRequest`, `GroupCapabilityRemoveRequest`,
-`JobCancelRequest`, `JobLogsRequest`. Each is a flat bag of string fields
-(strict-parsed, unknown fields rejected); the `type` field selects the
-schema. The orchestrator replies with `IpcResponse` (`{ok, error?, result?}`)
-on the request's `result_stream`.
+`JobCancelRequest`, `JobLogsRequest`, `TaskRunReportRequest`. Each is a flat
+bag of string fields (strict-parsed, unknown fields rejected); the `type`
+field selects the schema. The orchestrator replies with `IpcResponse`
+(`{ok, error?, result?}`) on the request's `result_stream` — except
+`task_run_report`, which is fire-and-forget (see below).
+
+| Type | Direction | Fields | Notes |
+| --- | --- | --- | --- |
+| `task_run_report` | channel -> orchestrator | `task_id`, `group_folder`, `chat_jid`, `status`, `result?`, `error?`, `duration_ms` | No reply stream — this is a fire-and-forget status report the orchestrator uses to update `scheduled_tasks`/`task_run_logs`. Reply half of the `run_task` control command above. |
 
 ### job.cancel
 

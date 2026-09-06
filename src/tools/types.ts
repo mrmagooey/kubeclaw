@@ -95,7 +95,8 @@ const RESERVED_NAMES = new Set([
   'propose_skill',
   'remove_mcp_server',
   'schedule_task',
-  // direct-llm-runner registerLocalTool (constructor + channel-runner.ts)
+  // registered as a local tool by the channel host (kubeclaw-channel-template's
+  // direct-llm-runner.ts / channel-runner.ts), not by this repo
   'list_credentials',
   'read_user_profile',
   'set_reminder',

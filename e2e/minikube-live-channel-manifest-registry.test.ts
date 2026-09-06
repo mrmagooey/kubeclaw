@@ -44,6 +44,7 @@
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { runAdminToolHttp } from './lib/admin-tool-http.js';
+import { HTTP_IMAGE } from './minikube-live-setup.js';
 
 const NAMESPACE = 'kubeclaw-live';
 
@@ -111,10 +112,11 @@ function callTool(
 
 // Image for a new "slack-test" channel type. Must match
 // orchestrator.channelImageAllowlist=kubeclaw-* (e2e/minikube-live-setup.ts).
-// Reuses the same TEST FIXTURE ONLY image the http channel is installed from
-// (e2e/fixtures/channel-image/Dockerfile) — this test only exercises the
-// registry's persistence/validation, never deploys the "slack-test" type.
-const SLACK_TEST_IMAGE = 'kubeclaw-channel-http-fixture:latest';
+// Reuses the same real kubeclaw-channel-http image the http channel is
+// installed from (see e2e/minikube-live-setup.ts's HTTP_IMAGE) — this test
+// only exercises the registry's persistence/validation, never deploys the
+// "slack-test" type, so the image is never pulled here.
+const SLACK_TEST_IMAGE = HTTP_IMAGE;
 
 // An image outside CHANNEL_IMAGE_ALLOWLIST — must be rejected.
 const DISALLOWED_IMAGE = 'ghcr.io/example/bad-channel:1.0.0';

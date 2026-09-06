@@ -51,7 +51,7 @@ describe.skipIf(!K8S_AVAILABLE)('per-group capabilities (real K8s)', () => {
     }
     // Build echo image and load into minikube (best effort).
     try {
-      sh(`./container/echo-mcp/build.sh ${ECHO_IMAGE}`);
+      sh(`./conformance/fixtures/echo-mcp/build.sh ${ECHO_IMAGE}`);
     } catch {
       console.warn(
         `echo-mcp build failed; integration tests will likely fail unless ${ECHO_IMAGE} already exists.`,

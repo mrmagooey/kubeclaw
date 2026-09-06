@@ -129,6 +129,19 @@ message JobLogsRequest {
   string result_stream = 4;
 }
 
+// Sent by a channel pod to report the outcome of a run_task it was dispatched
+// via ControlMessage — the reply half of the run_task control command.
+message TaskRunReportRequest {
+  string type = 1; // "task_run_report"
+  string task_id = 2;
+  string group_folder = 3;
+  string chat_jid = 4;
+  string status = 5; // "success" | "error"
+  optional string result = 6;
+  optional string error = 7;
+  string duration_ms = 8; // milliseconds as decimal string, matches other timeout/duration fields' v1 string convention
+}
+
 // Reply envelope written as the `result` field on `result_stream`.
 // `result` is JSON whose shape depends on the request type (see ipc-redis.ts).
 message IpcResponse {

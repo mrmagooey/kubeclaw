@@ -11,7 +11,7 @@ image live under [`proto/`](../proto). They are generated with `buf`
 | Package | Path | Transport | Consumed by |
 |---|---|---|---|
 | `kubeclaw.channel.v1` | `proto/kubeclaw/channel/v1/` | Redis streams and pub/sub, proto3 JSON field bags | Every channel pod ↔ the orchestrator. Implemented orchestrator-side by `src/ipc/validate.ts` and `src/k8s/ipc-redis.ts`. |
-| `kubeclaw.capability.v1` | `proto/kubeclaw/capability/v1/` | Connect (gRPC, or plain HTTP/JSON against the same route) | Every `kind: service` capability image ↔ the channel pod's preprocessor chain (`src/runtime/preprocessors/service-preprocessor.ts`, `service-client.ts`) and `src/capabilities/builders/service.ts`. |
+| `kubeclaw.capability.v1` | `proto/kubeclaw/capability/v1/` | Connect (gRPC, or plain HTTP/JSON against the same route) | Every `kind: service` capability image ↔ the channel pod's preprocessor chain (`service-preprocessor.ts`/`service-client.ts`, in the channel-template host) and `src/capabilities/builders/service.ts` (orchestrator-side). |
 | `kubeclaw.manifest.v1` | `proto/kubeclaw/manifest/v1/` | n/a — shared shape definition | The channel manifest (type, image, `jidPrefix`, `httpPort`, `sidecar`, `capabilities` flags) and the capability spec, mirroring `src/channel-manifests/reconciler.ts` and `src/capabilities/types.ts`. |
 | `kubeclaw.credential.v1` | `proto/kubeclaw/credential/v1/` | n/a — shared shape definition | Credential-broker config: mappings and catalog entries. Written by the broker (kubeclaw-infra repo); parsed here by `src/credential-config.ts`, consumed by core's catalog and job runner. |
 

@@ -20,6 +20,7 @@ import {
   GroupCapabilityRemoveRequestSchema,
   JobCancelRequestSchema,
   JobLogsRequestSchema,
+  TaskRunReportRequestSchema,
 } from '../gen/kubeclaw/channel/v1/task_requests_pb.js';
 
 export class IpcValidationError extends Error {
@@ -62,6 +63,7 @@ const TASK_REQUEST_SCHEMAS = {
   'capability.remove': GroupCapabilityRemoveRequestSchema,
   'job.cancel': JobCancelRequestSchema,
   'job.logs': JobLogsRequestSchema,
+  task_run_report: TaskRunReportRequestSchema,
 } as const;
 
 export type TaskRequestType = keyof typeof TASK_REQUEST_SCHEMAS;

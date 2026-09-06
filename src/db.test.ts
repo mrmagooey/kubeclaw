@@ -7,6 +7,7 @@ import {
   createTask,
   deleteTask,
   getAllChats,
+  getChatByJid,
   getAllRegisteredGroups,
   getMessagesSince,
   getNewMessages,
@@ -488,6 +489,22 @@ describe('storeChatMetadata', () => {
     storeChatMetadata('group@g.us', '2024-01-01T00:00:01.000Z');
     const chats = getAllChats();
     expect(chats[0].last_message_time).toBe('2024-01-01T00:00:05.000Z');
+  });
+});
+
+describe('getChatByJid', () => {
+  it('returns the channel a chat was last seen on', () => {
+    storeChatMetadata(
+      'http:alice',
+      '2026-01-01T00:00:00Z',
+      'Alice',
+      'http',
+      false,
+    );
+    expect(getChatByJid('http:alice')?.channel).toBe('http');
+  });
+  it('returns undefined for an unknown jid', () => {
+    expect(getChatByJid('http:nobody')).toBeUndefined();
   });
 });
 

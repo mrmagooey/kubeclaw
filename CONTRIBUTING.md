@@ -2,19 +2,17 @@
 
 ## What's accepted
 
-- New channel types (Telegram, Discord, Slack, etc. patterns) — first-class TypeScript modules in `src/channels/`. See [docs/ADDING_A_CHANNEL.md](docs/ADDING_A_CHANNEL.md) for the `Channel` interface contract and the plumbing required to make the new type installable via the admin shell.
-- Bug fixes, security fixes, simplifications, reducing code.
-- Capability pods (MCP servers, model-server adapters) — wire via Helm `capabilities:` / `mcpServers:` and document in [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md).
-- Inline preprocessing modules (image-vision, pdf-reader, voice-transcription) — `src/preprocessing/*.ts`, plumbed into the orchestrator's preprocessing job.
+- New channel types (Telegram, Discord, Slack, etc.) — each is its own OCI image and repo (`kubeclaw-channel-<type>`), built from `kubeclaw-channel-template`, not code in this repo. See [docs/DEVELOPING_A_CHANNEL.md](docs/DEVELOPING_A_CHANNEL.md) and [docs/ADDING_A_CHANNEL.md](docs/ADDING_A_CHANNEL.md) for the `Channel` interface contract and how to author and register a new type's image.
+- Bug fixes, security fixes, simplifications, reducing code — in this repo (`kubeclaw-core`, the orchestrator) or in the relevant channel/capability repo.
+- Capability pods (MCP servers, model-server adapters, `kind: "service"` images) — wire via Helm `capabilities:` values or the admin shell's `install_capability`, and document in [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md).
 
 ## How to contribute a new channel type
 
-1. Implement the `Channel` interface from `src/types.ts` in `src/channels/<name>.ts` — see existing channels (`telegram.ts`, `slack.ts`, `discord.ts`) for reference.
-2. Self-register at module bottom; add a barrel import to `src/channels/index.ts`.
-3. Plumb the new type into `src/skills/orchestrator/channel-setup.ts` and the validated enum in `src/skills/orchestrator/types.ts` so the admin shell `setup_channel` tool can install it.
-4. Write a unit test at `src/channels/<name>.test.ts` and an integration test if external behavior matters.
-5. Add a runtime spec at `skills/channel/<name>.md` describing dependencies and required env vars.
-6. Open a PR.
+A channel type is a separate repo/image, not a PR against `kubeclaw-core`:
+
+1. Clone `kubeclaw-channel-template` and implement the `Channel` interface from [docs/ADDING_A_CHANNEL.md](docs/ADDING_A_CHANNEL.md) — see [docs/DEVELOPING_A_CHANNEL.md](docs/DEVELOPING_A_CHANNEL.md) for the full authoring guide (JID conventions, capability declarations, the channel pod contract, conformance suite).
+2. Build and publish the image, then register it with `register_channel_manifest` (admin shell) or `channelManifests.<type>` (Helm values) — see [docs/INSTALLING_A_CHANNEL.md](docs/INSTALLING_A_CHANNEL.md) — so an operator can install it.
+3. Open a PR against the channel's own repo. Only orchestrator-side plumbing (e.g. a new `channelImageAllowlist` entry, a wire-protocol change in `proto/`) belongs in a `kubeclaw-core` PR.
 
 ## Testing
 

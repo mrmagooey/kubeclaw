@@ -797,6 +797,22 @@ export function getAllChats(): ChatInfo[] {
   }));
 }
 
+export function getChatByJid(jid: string): ChatInfo | undefined {
+  const result = db.exec(
+    `SELECT jid, name, last_message_time, channel, is_group FROM chats WHERE jid = ?`,
+    [jid],
+  );
+  if (result.length === 0 || result[0].values.length === 0) return undefined;
+  const row = result[0].values[0];
+  return {
+    jid: row[0] as string,
+    name: row[1] as string,
+    last_message_time: row[2] as string,
+    channel: row[3] as string,
+    is_group: row[4] as number,
+  };
+}
+
 export function getLastGroupSync(): string | null {
   const result = db.exec(
     `SELECT last_message_time FROM chats WHERE jid = '__group_sync__'`,

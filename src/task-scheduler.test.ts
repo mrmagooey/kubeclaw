@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScheduledTask } from './types.js';
 
-vi.mock('./runtime/index.js', () => ({
-  getToolJobRunner: vi.fn(),
-  getAgentRunner: vi.fn(),
-  getRunnerForGroup: vi.fn(),
+vi.mock('./k8s/ipc-redis.js', () => ({
+  publishControlCommand: vi.fn().mockResolvedValue(undefined),
 }));
 
 import {
@@ -12,13 +10,16 @@ import {
   createTask,
   getDueTasks,
   getTaskById,
+  storeChatMetadata,
   updateTaskAfterRun,
 } from './db.js';
+import { publishControlCommand } from './k8s/ipc-redis.js';
 import {
   _resetSchedulerLoopForTests,
   computeNextRun,
   startSchedulerLoop,
 } from './task-scheduler.js';
+import { resolveGroupFolderPath } from './group-folder.js';
 
 vi.mock('./group-folder.js', () => ({
   resolveGroupFolderPath: vi.fn((path: string) => {
@@ -34,6 +35,7 @@ describe('task scheduler', () => {
     await _initTestDatabase();
     _resetSchedulerLoopForTests();
     vi.useFakeTimers();
+    vi.clearAllMocks();
   });
 
   afterEach(() => {
@@ -54,19 +56,7 @@ describe('task scheduler', () => {
       created_at: '2026-02-22T00:00:00.000Z',
     });
 
-    const enqueueTask = vi.fn(
-      (_groupJid: string, _taskId: string, fn: () => Promise<void>) => {
-        void fn();
-      },
-    );
-
-    startSchedulerLoop({
-      registeredGroups: () => ({}),
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
-    });
+    startSchedulerLoop({ registeredGroups: () => ({}) });
 
     await vi.advanceTimersByTimeAsync(10);
 
@@ -251,19 +241,11 @@ describe('task scheduler', () => {
       created_at: '2026-02-22T00:00:00.000Z',
     });
 
-    const enqueueTask = vi.fn();
-
-    startSchedulerLoop({
-      registeredGroups: () => ({}),
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
-    });
+    startSchedulerLoop({ registeredGroups: () => ({}) });
 
     await vi.advanceTimersByTimeAsync(10);
 
-    expect(enqueueTask).not.toHaveBeenCalled();
+    expect(publishControlCommand).not.toHaveBeenCalled();
   });
 
   it('skips tasks when group not found in runTask', async () => {
@@ -280,19 +262,7 @@ describe('task scheduler', () => {
       created_at: '2026-02-22T00:00:00.000Z',
     });
 
-    const enqueueTask = vi.fn(
-      (_groupJid: string, _taskId: string, fn: () => Promise<void>) => {
-        void fn();
-      },
-    );
-
-    startSchedulerLoop({
-      registeredGroups: () => ({}),
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
-    });
+    startSchedulerLoop({ registeredGroups: () => ({}) });
 
     await vi.advanceTimersByTimeAsync(10);
 
@@ -320,23 +290,8 @@ describe('task scheduler', () => {
   });
 
   it('does not start duplicate scheduler loops', () => {
-    const enqueueTask = vi.fn();
-
-    startSchedulerLoop({
-      registeredGroups: () => ({}),
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
-    });
-
-    startSchedulerLoop({
-      registeredGroups: () => ({}),
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
-    });
+    startSchedulerLoop({ registeredGroups: () => ({}) });
+    startSchedulerLoop({ registeredGroups: () => ({}) });
 
     vi.advanceTimersByTime(60000);
   });
@@ -355,12 +310,6 @@ describe('task scheduler', () => {
       created_at: '2026-02-22T00:00:00.000Z',
     });
 
-    const enqueueTask = vi.fn(
-      (_groupJid: string, _taskId: string, fn: () => Promise<void>) => {
-        void fn();
-      },
-    );
-
     startSchedulerLoop({
       registeredGroups: () => ({
         test: {
@@ -371,10 +320,6 @@ describe('task scheduler', () => {
           isMain: false,
         },
       }),
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
     });
 
     await vi.advanceTimersByTimeAsync(10);
@@ -394,20 +339,10 @@ describe('task scheduler', () => {
       created_at: new Date().toISOString(),
     });
 
-    const enqueueTask = vi.fn(
-      (_groupJid: string, _taskId: string, fn: () => Promise<void>) => {
-        void fn();
-      },
-    );
-
     process.env.SCHEDULER_POLL_INTERVAL = '50';
 
     startSchedulerLoop({
       registeredGroups: () => ({}), // group deliberately missing
-      getSessions: () => ({}),
-      queue: { enqueueTask } as any,
-      onProcess: () => {},
-      sendMessage: async () => {},
     });
 
     // First poll cycle: task fires
@@ -416,8 +351,10 @@ describe('task scheduler', () => {
     // Second poll cycle: task must NOT fire again
     await vi.advanceTimersByTimeAsync(60);
 
-    // Exactly one enqueue across both cycles
-    expect(enqueueTask).toHaveBeenCalledTimes(1);
+    // Exactly one runTask attempt across both cycles — resolveGroupFolderPath
+    // is the first thing runTask calls, so its call count is a proxy for
+    // "runTask was invoked" now that there is no queue wrapper to spy on.
+    expect(resolveGroupFolderPath).toHaveBeenCalledTimes(1);
 
     // Status must be 'completed', not 'active'
     const task = getTaskById('once-exactly-once');
@@ -485,6 +422,86 @@ describe('task scheduler', () => {
 
       const due = getDueTasks();
       expect(due.map((t) => t.id)).not.toContain('once-no-refire');
+    });
+  });
+
+  describe('run_task dispatch', () => {
+    it('publishes run_task to the channel recorded for the chat, not the group folder', async () => {
+      storeChatMetadata(
+        'http:alice',
+        '2026-01-01T00:00:00Z',
+        'Alice',
+        'http',
+        false,
+      );
+      createTask({
+        id: 't1',
+        group_folder: 'main',
+        chat_jid: 'http:alice',
+        prompt: 'daily digest',
+        schedule_type: 'cron',
+        schedule_value: '0 9 * * *',
+        context_mode: 'isolated',
+        next_run: new Date(Date.now() - 60_000).toISOString(),
+        status: 'active',
+        created_at: '2026-01-01T00:00:00.000Z',
+      });
+
+      startSchedulerLoop({
+        registeredGroups: () => ({
+          main: {
+            name: 'main',
+            folder: 'main',
+            trigger: '',
+            added_at: '2026-01-01T00:00:00.000Z',
+            isMain: true,
+          },
+        }),
+      });
+
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(publishControlCommand).toHaveBeenCalledWith('http', {
+        command: 'run_task',
+        taskId: 't1',
+        groupFolder: 'main',
+        chatJid: 'http:alice',
+        prompt: 'daily digest',
+        contextMode: 'isolated',
+      });
+    });
+
+    it('fails the run and does not call publishControlCommand when the chat has no recorded channel', async () => {
+      createTask({
+        id: 't2',
+        group_folder: 'main',
+        chat_jid: 'http:nobody',
+        prompt: 'daily digest',
+        schedule_type: 'cron',
+        schedule_value: '0 9 * * *',
+        context_mode: 'isolated',
+        next_run: new Date(Date.now() - 60_000).toISOString(),
+        status: 'active',
+        created_at: '2026-01-01T00:00:00.000Z',
+      });
+
+      startSchedulerLoop({
+        registeredGroups: () => ({
+          main: {
+            name: 'main',
+            folder: 'main',
+            trigger: '',
+            added_at: '2026-01-01T00:00:00.000Z',
+            isMain: true,
+          },
+        }),
+      });
+
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(publishControlCommand).not.toHaveBeenCalled();
+      const task = getTaskById('t2');
+      expect(task?.last_result).toMatch(/no channel recorded/i);
     });
   });
 });

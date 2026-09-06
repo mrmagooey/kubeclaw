@@ -22,7 +22,7 @@ describe('per-group MCP consumer e2e', () => {
     // Build + load the echo image so a future implementation of the roundtrip
     // test below can scrape it from this namespace.
     try {
-      sh(`./container/echo-mcp/build.sh kubeclaw-echo-mcp:test`);
+      sh(`./conformance/fixtures/echo-mcp/build.sh kubeclaw-echo-mcp:test`);
       sh(`minikube image load kubeclaw-echo-mcp:test 2>&1 || true`);
     } catch (err) {
       console.warn('echo image setup failed:', err);
