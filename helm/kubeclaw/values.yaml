@@ -26,12 +26,47 @@ image:
 #                  inboundPdfs, inboundVoice, markdownOutput, outboundMedia), all
 #                  boolean and optional. No core code branches on this; the channel
 #                  host reads the adapter's live capabilities object.
+# Populated at runtime by register_channel_manifest; the entries below are
+# illustrative starting points for the declarative path
+# (channelManifests.<type> + channels.<instance>.enabled). Each mirrors that
+# channel repo's own channel.manifest.json — note httpPort appears only on the
+# channels that serve HTTP, and sidecar only on signal, which runs
+# signal-cli-rest-api alongside the pod.
 # Example:
 #   channelManifests:
-#     irc:
-#       image: ghcr.io/kubeclaw/channel-irc:1.0.0
+#     http:
+#       image: kubeclaw-channel-http:latest
+#       jidPrefix: "http:"
 #       httpPort: 4080
-#       capabilities: { typing: true }
+#     irc:
+#       image: kubeclaw-channel-irc:latest
+#       jidPrefix: "irc:"
+#     oauth-webchat:
+#       image: kubeclaw-channel-oauth-webchat:latest
+#       jidPrefix: "oauth-webchat:"
+#       httpPort: 4080
+#     discord:
+#       image: kubeclaw-channel-discord:latest
+#       jidPrefix: "discord:"
+#     telegram:
+#       image: kubeclaw-channel-telegram:latest
+#       jidPrefix: "telegram:"
+#     matrix:
+#       image: kubeclaw-channel-matrix:latest
+#       jidPrefix: "matrix:"
+#     whatsapp:
+#       image: kubeclaw-channel-whatsapp:latest
+#       jidPrefix: "whatsapp:"
+#       httpPort: 4080
+#     imessage:
+#       image: kubeclaw-channel-imessage:latest
+#       jidPrefix: "imessage:"
+#     signal:
+#       image: kubeclaw-channel-signal:latest
+#       jidPrefix: "signal:"
+#       sidecar:
+#         image: bbernhard/signal-cli-rest-api:0.93
+#         port: 8080
 channelManifests: {}
 
 orchestrator:
