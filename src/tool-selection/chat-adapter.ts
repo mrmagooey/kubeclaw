@@ -1,7 +1,4 @@
-import {
-  createLLMClient,
-  DEFAULT_DIRECT_MODEL,
-} from '../runtime/llm-client.js';
+import { createLLMClient, DEFAULT_DIRECT_MODEL } from '../llm-client.js';
 import type { ChatFn } from './matcher.js';
 
 export function makeOrchestratorChatFn(): ChatFn {

@@ -11,7 +11,6 @@ import {
 } from './db.js';
 import {
   _setRegisteredGroups,
-  _pushChannel,
   _resetState,
   registerGroup,
   getAvailableGroups,
@@ -50,22 +49,9 @@ vi.mock('./logger.js', () => ({
 }));
 
 // specialists.js mock removed — specialists are no longer used in index.ts (dispatch moved to channel-runner)
-
-vi.mock('./router.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...(actual as any),
-    findChannel: vi.fn(),
-    formatMessages: vi.fn().mockReturnValue('formatted prompt'),
-  };
-});
-
-vi.mock('./runtime/index.js', () => ({
-  getToolJobRunner: vi.fn(),
-  getAgentRunner: vi.fn(),
-  getRunnerForGroup: vi.fn(),
-  shutdownAllRunners: vi.fn(),
-}));
+// router.js / runtime/index.js mocks removed — index.ts no longer imports the
+// deleted channel host (spec section 6); this file's own writeGroupsSnapshot
+// and Redis-published sendMessage replace those call sites.
 
 vi.mock('./k8s/ipc-redis.js', () => ({
   startIpcWatcher: vi.fn(),

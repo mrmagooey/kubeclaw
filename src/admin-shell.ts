@@ -25,7 +25,7 @@ import type { ChannelCapabilities } from './types.js';
 import { initDatabase } from './db.js';
 import * as db from './db.js';
 import { logger } from './logger.js';
-import { createLLMClient, DEFAULT_DIRECT_MODEL } from './runtime/llm-client.js';
+import { createLLMClient, DEFAULT_DIRECT_MODEL } from './llm-client.js';
 import { removeChannel } from './skills/orchestrator/channel-remove.js';
 import {
   installCapability,

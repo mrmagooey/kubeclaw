@@ -6,7 +6,6 @@ import { CronExpressionParser } from 'cron-parser';
 import { Redis } from 'ioredis';
 
 import { TIMEZONE } from '../config.js';
-import { AvailableGroup } from '../runtime/types.js';
 import type { CatalogInformer } from './catalog.js';
 import type { SecretManager } from './secret-manager.js';
 import {
@@ -24,7 +23,7 @@ import {
 } from '../db.js';
 import { isValidGroupFolder } from '../group-folder.js';
 import { logger } from '../logger.js';
-import { RegisteredGroup } from '../types.js';
+import { RegisteredGroup, AvailableGroup } from '../types.js';
 import {
   getToolJobResultStream,
   getControlChannel,

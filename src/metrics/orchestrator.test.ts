@@ -11,7 +11,6 @@ describe('createOrchestratorMetrics', () => {
     expect(names).toContain('kubeclaw_tool_job_duration_seconds');
     expect(names).toContain('kubeclaw_tool_job_failures_total');
     expect(names).toContain('kubeclaw_redis_ipc_messages_total');
-    expect(names).toContain('kubeclaw_group_queue_depth');
     expect(names).toContain('kubeclaw_specialist_resolutions_total');
     expect(names).toContain('kubeclaw_db_query_duration_seconds');
   });

@@ -6,22 +6,11 @@ import { randomUUID } from 'node:crypto';
 import {
   ASSISTANT_NAME,
   GROUPS_DIR,
+  KUBECLAW_IPC_BASE,
   KUBECLAW_MODE,
   TIMEZONE,
 } from './config.js';
-import './channels/index.js';
-import {
-  getChannelFactory,
-  getRegisteredChannelNames,
-} from './channels/registry.js';
-import { loadChannelPlugins } from './channels/plugin-loader.js';
-import {
-  AvailableGroup,
-  getToolJobRunner,
-  getDirectLLMRunner,
-  shutdownAllRunners,
-} from './runtime/index.js';
-import { installProxyDispatcher } from './runtime/proxy-dispatcher.js';
+import { installProxyDispatcher } from './proxy-dispatcher.js';
 import {
   getAllChats,
   getAllRegisteredGroups,
@@ -35,10 +24,7 @@ import {
   setRegisteredGroup,
   setRouterState,
   setSession,
-  storeChatMetadata,
-  storeMessage,
 } from './db.js';
-import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import {
   startIpcWatcher as startRedisIpcWatcher,
@@ -58,14 +44,8 @@ import { KUBECLAW_NAMESPACE } from './config.js';
 import { getOutputChannel, getRedisClient } from './k8s/redis-client.js';
 import { jobRunner } from './k8s/job-runner.js';
 import { reconcileOrphanedJobsOnStartup } from './k8s/orphan-jobs.js';
-import { findChannel, formatMessages, formatOutbound } from './router.js';
-import {
-  isSenderAllowed,
-  loadSenderAllowlist,
-  shouldDropMessage,
-} from './sender-allowlist.js';
 import { startSchedulerLoop } from './task-scheduler.js';
-import { Channel, NewMessage, RegisteredGroup } from './types.js';
+import { AvailableGroup, Channel, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
 import { startHttpAdminServer } from './admin-shell.js';
 import { Registry } from 'prom-client';
@@ -107,9 +87,6 @@ import { buildTsaSearchRegistry } from './tool-selection/discovery.js';
 import { makeHttpJsonFetcher } from './tool-selection/registry/http-fetch.js';
 import { loadBrokerConfig } from './credential-config.js';
 
-// Re-export for backwards compatibility during refactor
-export { escapeXml, formatMessages } from './router.js';
-
 // ── Credential-broker catalog host lookup ─────────────────────────────────────
 function buildBrokerCatalogHostLookup(): (id: string) => string | undefined {
   try {
@@ -132,7 +109,6 @@ let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
 
 const channels: Channel[] = [];
-const queue = new GroupQueue();
 
 // ── Orchestrator health server ────────────────────────────────────────────────
 let healthRedisReady = false;
@@ -237,16 +213,46 @@ export function getAvailableGroups(): AvailableGroup[] {
     }));
 }
 
+/**
+ * Write the per-group available-groups snapshot to the group's IPC directory
+ * on the shared sessions PVC (KUBECLAW_IPC_BASE). Ported verbatim from the
+ * deleted src/runtime/index.ts's KubernetesToolJobRunner — the orchestrator
+ * still provisions this path for K8s-tool-job pods (see storage.yaml), even
+ * though core no longer runs an agent loop of its own.
+ */
+function writeGroupsSnapshot(
+  groupFolder: string,
+  isMain: boolean,
+  groups: AvailableGroup[],
+  _registeredJids: Set<string>,
+): void {
+  const groupIpcDir = path.join(KUBECLAW_IPC_BASE, groupFolder, 'ipc');
+  fs.mkdirSync(groupIpcDir, { recursive: true });
+
+  // Main sees all groups; others see nothing
+  const visibleGroups = isMain ? groups : [];
+
+  const groupsFile = path.join(groupIpcDir, 'available_groups.json');
+  fs.writeFileSync(
+    groupsFile,
+    JSON.stringify(
+      { groups: visibleGroups, lastSync: new Date().toISOString() },
+      null,
+      2,
+    ),
+  );
+
+  logger.debug(
+    { groupFolder, isMain, groupCount: visibleGroups.length },
+    'Written groups snapshot (K8s)',
+  );
+}
+
 /** @internal - exported for testing */
 export function _setRegisteredGroups(
   groups: Record<string, RegisteredGroup>,
 ): void {
   registeredGroups = groups;
-}
-
-/** @internal - exported for testing */
-export function _pushChannel(channel: Channel): void {
-  channels.push(channel);
 }
 
 /** @internal - exported for testing */
@@ -283,20 +289,6 @@ async function main(): Promise<void> {
     orchMetrics.recordDbQuery({ operation, durationMs });
   });
 
-  // Sample group queue depth every 5 s and publish to Prometheus.
-  // Choice: periodic setInterval rather than hooking enqueue/dequeue paths
-  // because the gauge is a sampled snapshot metric and polling keeps specialists.ts
-  // and group-queue.ts free of metrics imports.
-  const queueDepthInterval = setInterval(() => {
-    for (const jid of Object.keys(registeredGroups)) {
-      const group = registeredGroups[jid];
-      if (!group) continue;
-      const depth = queue.queueDepth(jid);
-      orchMetrics.setGroupQueueDepth({ group: group.folder }, depth);
-    }
-  }, 5000);
-  queueDepthInterval.unref(); // don't keep the process alive
-
   await initDatabase();
   logger.info('Database initialized');
 
@@ -307,7 +299,6 @@ async function main(): Promise<void> {
 
   loadState();
   healthGroupsLoaded = true;
-  await loadChannelPlugins('/workspace/plugins');
 
   // Track Redis readiness for health probe
   const redisClient = getRedisClient();
@@ -495,16 +486,6 @@ async function main(): Promise<void> {
       );
     }
 
-    // Inject the in-process merged catalog into the orchestrator's DirectLLMRunner
-    // so direct-mode scheduled tasks see catalog tools in their LLM tool list
-    // (seam-1), matching the orchestrator's name-resolution at spawn (seam-2).
-    getDirectLLMRunner().setToolCatalog({
-      getForChannel: (channel: string) =>
-        mergeCatalog(loadToolBaselineFromDisk(), listToolOverrides()).filter(
-          (t) => !t.channels?.length || t.channels.includes(channel),
-        ),
-    });
-
     // ── Channel-manifest catalog reconcile ────────────────────────────────────
     // Helm renders kubeclaw-channel-manifests empty. Populate it from the Helm
     // baseline + SQLite overrides so install_channel and list_channel_manifests
@@ -623,75 +604,18 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Shutdown signal received');
     stopCatalog();
-    clearInterval(queueDepthInterval);
     stopDiscoveryWatcher();
-    await queue.shutdown(10000);
-    await shutdownAllRunners();
     for (const ch of channels) await ch.disconnect();
     process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  // Channel callbacks (shared by all channels)
-  const channelOpts = {
-    onMessage: (chatJid: string, msg: NewMessage) => {
-      // Sender allowlist drop mode: discard messages from denied senders before storing
-      if (!msg.is_from_me && !msg.is_bot_message && registeredGroups[chatJid]) {
-        const cfg = loadSenderAllowlist();
-        if (
-          shouldDropMessage(chatJid, cfg) &&
-          !isSenderAllowed(chatJid, msg.sender, cfg)
-        ) {
-          if (cfg.logDenied) {
-            logger.debug(
-              { chatJid, sender: msg.sender },
-              'sender-allowlist: dropping message (drop mode)',
-            );
-          }
-          return;
-        }
-      }
-      storeMessage(msg);
-    },
-    onChatMetadata: (
-      chatJid: string,
-      timestamp: string,
-      name?: string,
-      channel?: string,
-      isGroup?: boolean,
-    ) => storeChatMetadata(chatJid, timestamp, name, channel, isGroup),
-    registeredGroups: () => registeredGroups,
-  };
-
-  // In orchestrator mode, channels run in dedicated channel pods — skip inline loading.
-  if (KUBECLAW_MODE !== 'orchestrator') {
-    const registeredChannelNames = getRegisteredChannelNames();
-    logger.info(
-      { channels: registeredChannelNames },
-      'Registered channel factories',
-    );
-
-    for (const channelName of registeredChannelNames) {
-      logger.info({ channel: channelName }, 'Creating channel');
-      const factory = getChannelFactory(channelName)!;
-      const channel = factory(channelOpts);
-      if (!channel) {
-        logger.warn(
-          { channel: channelName },
-          'Channel installed but credentials missing — skipping.',
-        );
-        continue;
-      }
-      channels.push(channel);
-      await channel.connect();
-      logger.info({ channel: channelName }, 'Channel connected successfully');
-    }
-  } else {
-    logger.info(
-      'Orchestrator mode: channels run in dedicated pods, skipping inline channel init',
-    );
-  }
+  // Channels always run in dedicated channel pods (spec section 6 — core keeps
+  // no in-process channel host), so there is never anything to load here.
+  logger.info(
+    'Orchestrator mode: channels run in dedicated pods, skipping inline channel init',
+  );
 
   // Start subsystems (independently of connection handler)
   startSchedulerLoop({
@@ -699,10 +623,13 @@ async function main(): Promise<void> {
   });
 
   const ipcDeps = {
-    sendMessage: (jid: string, text: string) => {
-      const channel = findChannel(channels, jid);
-      if (!channel) throw new Error(`No channel for JID: ${jid}`);
-      return channel.sendMessage(jid, text);
+    sendMessage: async (jid: string, text: string) => {
+      const group = registeredGroups[jid];
+      if (!group) throw new Error(`No registered group for JID: ${jid}`);
+      await getRedisClient().publish(
+        getOutputChannel(group.folder),
+        JSON.stringify({ type: 'message', chatJid: jid, text }),
+      );
     },
     registeredGroups: () => registeredGroups,
     registerGroup,
@@ -714,12 +641,7 @@ async function main(): Promise<void> {
       );
     },
     getAvailableGroups,
-    writeGroupsSnapshot: (
-      gf: string,
-      im: boolean,
-      ag: AvailableGroup[],
-      rj: Set<string>,
-    ) => getToolJobRunner().writeGroupsSnapshot(gf, im, ag, rj),
+    writeGroupsSnapshot,
     metrics: orchMetrics,
   };
   startRedisIpcWatcher(ipcDeps);

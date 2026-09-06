@@ -23,7 +23,7 @@ import {
 } from './egress/apply.js';
 import { detectEgressSubstrate } from './egress/substrate.js';
 
-import { RegisteredGroup } from '../types.js';
+import { RegisteredGroup, ContainerOutput } from '../types.js';
 import { logger } from '../logger.js';
 import type { CatalogInformer } from './catalog.js';
 import type { SecretManager } from './secret-manager.js';
@@ -69,7 +69,6 @@ import {
   ToolSpec,
 } from './types.js';
 import type { CatalogEntry } from '../credential-config.js';
-import { ContainerOutput } from '../runtime/types.js';
 import {
   getRedisSubscriber,
   getRedisClient,

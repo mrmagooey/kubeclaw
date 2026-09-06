@@ -1,5 +1,5 @@
 import { setGlobalDispatcher, EnvHttpProxyAgent } from 'undici';
-import { logger } from '../logger.js';
+import { logger } from './logger.js';
 
 /**
  * When the credential sidecar sets HTTP(S)_PROXY, Node's global `fetch` does NOT

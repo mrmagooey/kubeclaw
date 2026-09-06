@@ -2,8 +2,9 @@
  * Kubernetes-specific types for KubeClaw runtime
  */
 
-import { ContainerInput, ContainerOutput } from '../runtime/types.js';
 import {
+  ContainerInput,
+  ContainerOutput,
   AdditionalMount,
   K8sToleration,
   K8sAffinity,
