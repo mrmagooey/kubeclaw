@@ -25,12 +25,16 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { runAdminToolHttp } from './lib/admin-tool-http.js';
+import { HTTP_IMAGE } from './minikube-live-setup.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const CHANNEL_TYPE = 'httpfix';
 const INSTANCE = 'httpfix-a';
 const BASE = `kubeclaw-channel-${INSTANCE}`;
-const FIXTURE_IMAGE = 'kubeclaw-channel-http-fixture:latest';
+// Real kubeclaw-channel-http image (sub-plan D) — this test actually deploys
+// and waits for rollout, so the image must exist and be pullable in
+// minikube's Docker daemon (ensured by global setup's ensureExternalChannelImage).
+const FIXTURE_IMAGE = HTTP_IMAGE;
 
 // Every resource deployChannel() (src/k8s/channel-deploy.ts) creates for a
 // plain (no-sidecar) http-type instance.

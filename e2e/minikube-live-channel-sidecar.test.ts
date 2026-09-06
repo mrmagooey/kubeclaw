@@ -24,6 +24,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { runAdminToolHttp } from './lib/admin-tool-http.js';
+import { HTTP_IMAGE } from './minikube-live-setup.js';
 
 const NAMESPACE = 'kubeclaw-live';
 const RELEASE = 'kubeclaw-live';
@@ -135,12 +136,13 @@ beforeAll(() => {
       `channels.${INSTANCE}.envVars[0].name=HTTP_CHANNEL_USERS`,
       '--set',
       `channels.${INSTANCE}.envVars[0].key=users`,
-      // Base image for the "http" manifest (Task 10, repo-split: channels are
-      // image-based — see e2e/fixtures/channel-image/Dockerfile, a TEST
-      // FIXTURE ONLY image). Without this the "channel" container would
-      // render with an empty image.
+      // Base image for the "http" manifest (channels are image-based — the
+      // real kubeclaw-channel-http image, sub-plan D). This is `helm
+      // template` (dry-run render), never actually deployed, so the image
+      // need not be pullable here. Without this the "channel" container
+      // would render with an empty image.
       '--set',
-      `channelManifests.http.image=kubeclaw-channel-http-fixture:latest`,
+      `channelManifests.http.image=${HTTP_IMAGE}`,
       // Sidecar: lightweight non-root stand-in (uid 101, serves / on :8080).
       // runAsNonRoot: true in the rendered securityContext makes the unprivileged
       // variant mandatory — plain nginx (root) would be rejected by the kubelet.

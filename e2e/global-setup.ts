@@ -54,6 +54,62 @@ function imageNeedsRebuild(imageRef: string, sourcePaths: string[]): boolean {
   return newestMtimeMs(sourcePaths) > createdMs;
 }
 
+// The echo and http channel images this repo does not build from source —
+// their Dockerfiles live in kubeclaw-channel-template (echo) and
+// kubeclaw-channel-http (http), sibling repos of this one. Overridable so CI
+// (or a developer) can point at a real published tag once one exists.
+export const ECHO_IMAGE =
+  process.env.KUBECLAW_E2E_CHANNEL_ECHO_IMAGE ?? 'kubeclaw-channel-echo:latest';
+export const HTTP_IMAGE =
+  process.env.KUBECLAW_E2E_CHANNEL_HTTP_IMAGE ?? 'kubeclaw-channel-http:latest';
+
+/**
+ * Ensure a channel image this repo cannot build from source exists in
+ * minikube's Docker daemon. Same check-then-build spawnSync shape as the
+ * mock-llm/agent/orchestrator blocks below: a "check" with stdio: 'pipe',
+ * then a "build" with stdio: 'inherit' if it's missing. If the image is
+ * already present (built by a developer, or pre-pulled in CI), skip. If not,
+ * and a checkout path is given via env, build from it. Otherwise, warn and
+ * let the e2e files that need it fail with an actionable message instead of
+ * a mysterious ImagePullBackOff.
+ */
+function ensureChannelImage(image: string, checkoutEnv: string, label: string): void {
+  console.log(`🐳 Checking for ${image} in minikube...`);
+  try {
+    const checkResult = spawnSync(
+      'bash',
+      ['-c', `eval $(minikube docker-env) && docker image inspect ${image} -f "{{.Id}}" 2>/dev/null`],
+      { encoding: 'utf8', stdio: 'pipe' },
+    );
+    if (checkResult.status === 0 && checkResult.stdout.trim()) {
+      console.log(`✅ ${image} already present, skipping build\n`);
+      return;
+    }
+    const checkout = process.env[checkoutEnv];
+    if (!checkout) {
+      console.warn(
+        `⚠️  ${image} not found in minikube and ${checkoutEnv} is unset — ` +
+        `e2e files needing the ${label} channel will fail with ImagePullBackOff. ` +
+        `Set ${checkoutEnv}=/path/to/kubeclaw-channel-${label} to build it here, ` +
+        `or pre-build/pre-pull the image before running e2e.\n`,
+      );
+      return;
+    }
+    console.log(`🔨 Building ${image} from ${checkout} inside minikube Docker daemon...`);
+    const buildResult = spawnSync(
+      'bash',
+      ['-c', `eval $(minikube docker-env) && docker build -t ${image} ${checkout}`],
+      { encoding: 'utf8', stdio: 'inherit', timeout: 120_000 },
+    );
+    if (buildResult.status !== 0) {
+      throw new Error(`${label} channel image build failed with exit code ${buildResult.status}`);
+    }
+    console.log(`✅ ${image} built\n`);
+  } catch (err) {
+    console.warn(`⚠️  Could not ensure ${image}: ${err}\n`);
+  }
+}
+
 // Port used to forward kubeclaw-redis to the host for e2e tests
 // We use a non-standard port to avoid colliding with any host-local Redis.
 export const KUBECLAW_REDIS_LOCAL_PORT = 16379;
@@ -310,6 +366,10 @@ export default async function setup() {
     console.warn(`⚠️  Could not build mock-llm image: ${err}\n`);
     // Non-fatal — tests that require the in-cluster mock LLM will skip or fail gracefully
   }
+
+  // ── Ensure the echo and http channel images exist in minikube's Docker daemon ──
+  ensureChannelImage(ECHO_IMAGE, 'KUBECLAW_CHANNEL_TEMPLATE_CHECKOUT', 'echo');
+  ensureChannelImage(HTTP_IMAGE, 'KUBECLAW_CHANNEL_HTTP_CHECKOUT', 'http');
 
   // ── Build agent container image into minikube Docker daemon ─────────────
   // The tool-server and agent runner are both served from kubeclaw-agent:latest.

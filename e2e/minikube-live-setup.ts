@@ -33,6 +33,57 @@ const NAMESPACE = 'kubeclaw-live';
 const RELEASE = 'kubeclaw-live';
 const CHART_DIR = './helm/kubeclaw';
 
+// The echo and http channel images this repo does not build from source —
+// their Dockerfiles live in kubeclaw-channel-template (echo) and
+// kubeclaw-channel-http (http), sibling repos of this one. Same env vars as
+// e2e/global-setup.ts's equivalent consts. Overridable so CI (or a
+// developer) can point at a real published tag once one exists.
+export const ECHO_IMAGE =
+  process.env.KUBECLAW_E2E_CHANNEL_ECHO_IMAGE ?? 'kubeclaw-channel-echo:latest';
+export const HTTP_IMAGE =
+  process.env.KUBECLAW_E2E_CHANNEL_HTTP_IMAGE ?? 'kubeclaw-channel-http:latest';
+
+/**
+ * Ensure a channel image this repo cannot build from source (unlike the
+ * kubeclaw-test-* fixtures above, which ensureImage() builds from a local
+ * Dockerfile) exists in minikube's Docker daemon. If already present, skip.
+ * If not, and a checkout path is given via env, build from it. Otherwise,
+ * warn and let the e2e files that need it fail with an actionable message
+ * instead of a mysterious ImagePullBackOff.
+ */
+function ensureExternalChannelImage(image: string, checkoutEnv: string, label: string): void {
+  console.log(`🐳 Checking for ${image} in minikube docker daemon...`);
+  const check = spawnSync(
+    'bash',
+    ['-c', `eval $(minikube docker-env) && docker image inspect ${image} -f "{{.Id}}" 2>/dev/null`],
+    { encoding: 'utf8' },
+  );
+  if (check.status === 0 && check.stdout.trim()) {
+    console.log(`✅ ${image} already present\n`);
+    return;
+  }
+  const checkout = process.env[checkoutEnv];
+  if (!checkout) {
+    console.warn(
+      `⚠️  ${image} not found in minikube and ${checkoutEnv} is unset — ` +
+      `e2e files needing the ${label} channel will fail with ImagePullBackOff. ` +
+      `Set ${checkoutEnv}=/path/to/kubeclaw-channel-${label} to build it here, ` +
+      `or pre-build/pre-pull the image before running e2e.\n`,
+    );
+    return;
+  }
+  console.log(`🔨 Building ${image} from ${checkout} inside minikube docker daemon...`);
+  const build = spawnSync(
+    'bash',
+    ['-c', `eval $(minikube docker-env) && docker build -t ${image} ${checkout}`],
+    { encoding: 'utf8', stdio: 'inherit', timeout: 120_000 },
+  );
+  if (build.status !== 0) {
+    throw new Error(`${label} channel image build failed (exit ${build.status})`);
+  }
+  console.log(`✅ ${image} built\n`);
+}
+
 // ── KUBECLAW_LIVE_MOCK=1 ────────────────────────────────────────────────────
 // Opt-in, default OFF. When set, globalSetup:
 //   1. installs the http channel DECLARATIVELY (helm `channels.*` values)
@@ -796,17 +847,28 @@ async function helmInstall(llm: {
     // Used by e2e/minikube-live-researcher.test.ts.
     '--set-json',
     'specialists=[{"name":"Researcher","prompt":"You are a web-research specialist. When given a topic or question:\\n1. Search for relevant, current information using available search tools.\\n2. Fetch and read promising sources to gather details.\\n3. Synthesise findings into a concise, structured summary with:\\n   - A one-paragraph executive summary.\\n   - Key facts as a bulleted list.\\n   - Source URLs cited inline.\\nStay factual; note when information is uncertain or conflicting.\\n","triggers":["researcher"],"llmProvider":"openrouter","tools":["web_search","web_fetch"]}]',
-    // Register the "http" channel type against the test fixture image (Task
-    // 10, repo-split) — a TEST FIXTURE ONLY image (see
-    // e2e/fixtures/channel-image/Dockerfile) that wraps the same http
-    // channel-entry.js adapter used by the deleted npm bootstrap path, now
-    // baked into an OCI image. installHttpChannel() below deploys it as
-    // instance "e2e-http" via the admin install_channel tool for the REST
-    // e2e suite.
+    // Register the "http" channel type against the real kubeclaw-channel-http
+    // image (sub-plan D) — replaces the temporary fixture built FROM
+    // kubeclaw-orchestrator:latest that sub-plan A Task 10 used before that
+    // image existed. installHttpChannel() below deploys it as instance
+    // "e2e-http" via the admin install_channel tool for the REST e2e suite.
     '--set',
-    'channelManifests.http.image=kubeclaw-channel-http-fixture:latest',
+    `channelManifests.http.image=${HTTP_IMAGE}`,
     '--set',
     'channelManifests.http.httpPort=4080',
+    // Register the "echo" channel type against kubeclaw-channel-echo (sub-plan
+    // C, built from kubeclaw-channel-template) — a minimal reference channel
+    // for the many core files that only need identity/wiring (channel exists,
+    // pod is Ready, IPC round-trips) rather than a real conversation. Nothing
+    // in this checkout installs an "echo" instance yet (installEchoChannel()
+    // below is written but not called from setup() — no current caller needs
+    // a live instance, so we do not pay for a second pod on every run).
+    // ponytail: registration only; wire installEchoChannel() into setup() once
+    // a test file actually needs a running echo instance.
+    '--set',
+    `channelManifests.echo.image=${ECHO_IMAGE}`,
+    '--set',
+    'channelManifests.echo.httpPort=4080',
     // Restrict channel images to the local test images (kubeclaw-*) so
     // e2e/minikube-live-channel-install-from-image.test.ts's
     // CHANNEL_IMAGE_ALLOWLIST rejection assertion is meaningful.
@@ -896,6 +958,47 @@ async function installHttpChannel(): Promise<void> {
   await waitForPod(`app=kubeclaw-channel-${HTTP_INSTANCE}`, 360_000);
   console.log(
     `✅ http channel installed and pod Ready (svc/kubeclaw-channel-${HTTP_INSTANCE})\n`,
+  );
+}
+
+// Instance name for an installed echo channel. Mirrors installHttpChannel()
+// above; no test file calls this yet (see the "echo" registration comment in
+// helmInstall's setArgs) — written for the identity/wiring files this
+// channel type exists for, once one of them calls it.
+const ECHO_INSTANCE = 'e2e-echo';
+
+/** Install the echo channel as instance "e2e-echo" via install_channel. */
+async function installEchoChannel(): Promise<void> {
+  console.log(`🚀 Installing echo channel (instance=${ECHO_INSTANCE})...`);
+
+  for (const [kind, name] of [
+    ['deployment', `kubeclaw-channel-${ECHO_INSTANCE}`],
+    ['service', `kubeclaw-channel-${ECHO_INSTANCE}`],
+    ['networkpolicy', `kubeclaw-channel-${ECHO_INSTANCE}-ingress`],
+    ['secret', `kubeclaw-channel-${ECHO_INSTANCE}-credentials`],
+  ] as const) {
+    run(
+      'kubectl',
+      ['delete', kind, name, '-n', NAMESPACE, '--ignore-not-found'],
+      { allowFail: true },
+    );
+  }
+
+  const res = runAdminToolHttp('install_channel', {
+    instance_name: ECHO_INSTANCE,
+    channel_type: 'echo',
+    credentials: {},
+  });
+  if (!res.ok || /^Error:/.test(res.stdout)) {
+    throw new Error(
+      `install_channel failed: ok=${res.ok} stdout=${res.stdout} stderr=${res.stderr}`,
+    );
+  }
+
+  console.log('⏳ Waiting for installed echo channel pod Ready...');
+  await waitForPod(`app=kubeclaw-channel-${ECHO_INSTANCE}`, 360_000);
+  console.log(
+    `✅ echo channel installed and pod Ready (svc/kubeclaw-channel-${ECHO_INSTANCE})\n`,
   );
 }
 
@@ -1272,18 +1375,12 @@ export default async function setup() {
     'e2e/fixtures/test-oauth-provider/Dockerfile',
     'e2e/fixtures/test-oauth-provider',
   );
-  // TEST FIXTURE ONLY (Task 10, repo-split) — wraps the http channel adapter
-  // in an OCI image built FROM kubeclaw-orchestrator:latest, standing in for
-  // a real first-party channel image until kubeclaw-channel-echo exists
-  // (sub-plan C). See e2e/fixtures/channel-image/Dockerfile. Must be built
-  // after kubeclaw-orchestrator:latest above, since it's the base image.
-  await ensureImage(
-    'kubeclaw-channel-http-fixture:latest',
-    'e2e/fixtures/channel-image/Dockerfile',
-    'e2e/fixtures/channel-image',
-    [],
-    ['e2e/fixtures/channel-image'],
-  );
+  // kubeclaw-channel-echo and kubeclaw-channel-http now exist as real
+  // first-party images (sub-plans C and D) — the fixture that used to stand
+  // in for them (built FROM kubeclaw-orchestrator:latest, see git history
+  // for e2e/fixtures/channel-image/) is gone.
+  ensureExternalChannelImage(ECHO_IMAGE, 'KUBECLAW_CHANNEL_TEMPLATE_CHECKOUT', 'echo');
+  ensureExternalChannelImage(HTTP_IMAGE, 'KUBECLAW_CHANNEL_HTTP_CHECKOUT', 'http');
 
   // cert-manager is not needed here: this harness always installs core's
   // chart with credentialInjection.mode=off (see `--set
