@@ -273,7 +273,9 @@ nothing has to discover anything and adapters may run outside the cluster.
 
 ```proto
 service ChannelService {
-  rpc Connect(stream ChannelMsg) returns (stream CoordinatorMsg);
+  // Named Session, not Connect: tonic generates a `connect(dst)` client
+  // constructor, and an rpc named Connect collides with it (E0592).
+  rpc Session(stream ChannelMsg) returns (stream CoordinatorMsg);
 }
 
 // channel → coordinator

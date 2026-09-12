@@ -4,4 +4,10 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+prost = "0.13"
+tonic = "0.12"
 serde_json.workspace = true
+
+[build-dependencies]
+tonic-build = { version = "0.12", features = ["prost"] }
+protoc-bin-vendored = "3"

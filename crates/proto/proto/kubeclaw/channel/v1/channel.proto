@@ -1,0 +1,77 @@
+syntax = "proto3";
+package kubeclaw.channel.v1;
+
+service ChannelService {
+  rpc Connect(stream ChannelMsg) returns (stream CoordinatorMsg);
+}
+
+message AttachmentRef {
+  string uri = 1;
+  string mime = 2;
+  uint64 size = 3;
+  string sha256 = 4;
+}
+
+message Features {
+  bool streaming = 1;
+  bool attachments = 2;
+  bool threads = 3;
+  bool reactions = 4;
+  uint32 max_message_bytes = 5;
+}
+
+message Register {
+  string instance_id = 1;
+  string channel_type = 2;
+  string version = 3;
+  Features features = 4;
+}
+
+message Inbound {
+  string conversation_ref = 1;
+  string native_identity = 2;
+  string text = 3;
+  repeated AttachmentRef attachments = 4;
+  string reply_to = 5;
+  string idempotency_key = 6;
+  int64 ts = 7;
+  bytes signed_payload = 8;
+}
+
+message Ack {
+  string turn_id = 1;
+  string native_message_id = 2;
+}
+
+message Error {
+  string code = 1;
+  string message = 2;
+}
+
+message ChannelMsg {
+  oneof payload {
+    Register register = 1;
+    Inbound inbound = 2;
+    Ack ack = 3;
+    Error error = 4;
+  }
+}
+
+message OutboundStart { string turn_id = 1; string conversation_ref = 2; }
+message OutboundChunk { string turn_id = 1; string text_delta = 2; }
+message OutboundEnd {
+  string turn_id = 1;
+  string text = 2;
+  repeated AttachmentRef attachments = 3;
+  Error error = 4;
+}
+message Presence { string conversation_ref = 1; bool typing = 2; }
+
+message CoordinatorMsg {
+  oneof payload {
+    OutboundStart outbound_start = 1;
+    OutboundChunk outbound_chunk = 2;
+    OutboundEnd outbound_end = 3;
+    Presence presence = 4;
+  }
+}
