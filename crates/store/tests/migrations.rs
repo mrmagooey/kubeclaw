@@ -167,3 +167,134 @@ async fn role_permission_has_no_effect_column() {
         "role_permission must stay allow-only; no deny/effect/polarity column: {columns:?}"
     );
 }
+
+#[tokio::test]
+async fn registry_tables_enforce_digest_pinned_images() {
+    let (pool, _container) = test_pool().await;
+
+    let ok = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('web_search',
+                   'ghcr.io/kubeclaw/web-search@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                   'search the web', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(ok.is_ok(), "a digest-pinned image must be accepted: {ok:?}");
+
+    let rejected = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('bad_tool', 'ghcr.io/kubeclaw/bad-tool:latest', 'no digest', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "a floating tag without @sha256 must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn no_egress_hosts_column_anywhere_in_registry() {
+    let (pool, _container) = test_pool().await;
+    for table in [
+        "tool_manifest",
+        "capability_manifest",
+        "channel_manifest",
+        "channel_instance",
+    ] {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = $1",
+        )
+        .bind(table)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !columns.iter().any(|c| c.contains("egress")),
+            "{table} must not carry an egress_hosts column (spec §3.1/§6.4): {columns:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn channel_instance_requires_a_registered_channel_type() {
+    let (pool, _container) = test_pool().await;
+
+    let rejected = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('slack-prod', 'slack', '{}'::jsonb)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "channel_instance.type must FK to a registered channel_manifest"
+    );
+
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('slack',
+                   'ghcr.io/kubeclaw/slack@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                   'brokered', true)"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert channel_manifest");
+
+    let accepted = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('slack-prod', 'slack', '{}'::jsonb)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        accepted.is_ok(),
+        "channel_instance must be accepted once its type is registered: {accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn authz_audit_records_allow_and_deny_but_nothing_else() {
+    let (pool, _container) = test_pool().await;
+
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id)
+         VALUES (NULL, 'tool:web_search', 'invoke', 'allow', 'granted via role operator', 'turn-1')",
+    )
+    .execute(&pool)
+    .await
+    .expect("allow row must insert");
+
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id)
+         VALUES (NULL, 'tool:web_search', 'invoke', 'deny', 'no grant', 'turn-2')",
+    )
+    .execute(&pool)
+    .await
+    .expect("deny row must insert");
+
+    let bad_verdict = sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id)
+         VALUES (NULL, 'tool:web_search', 'invoke', 'maybe', 'no grant', 'turn-3')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_verdict.is_err(),
+        "verdict must be constrained to allow|deny -- there is no third state"
+    );
+}
+
+#[tokio::test]
+async fn quota_bucket_requires_a_principal_or_a_channel_instance() {
+    let (pool, _container) = test_pool().await;
+    let rejected = sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second)
+         VALUES (NULL, NULL, 'llm_turn', 10, 10, 1)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "a quota_bucket row scoped to neither a principal nor a channel instance is meaningless (spec §4.4)"
+    );
+}
