@@ -1,0 +1,499 @@
+# KubeClaw v2 — Architecture Design
+
+Status: proposed
+Date: 2026-09-12
+Supersedes: v1 (branch `main`) in full. v2 is a clean-slate rewrite; v1 is reference only.
+
+## 1. Purpose
+
+A secure, multi-user, agentic execution environment that uses Kubernetes for
+isolation rather than reimplementing it. Users reach the system through
+pluggable **channels**; a central **coordinator** runs the agent loop; agents
+call **tools** (ephemeral, untrusted) and **capabilities** (long-lived,
+conversation-augmenting). Access to every tool, capability and credential is
+governed by one RBAC system. No workload ever holds a plaintext secret.
+
+## 2. Locked decisions
+
+| Decision | Rationale |
+|---|---|
+| Coordinator in Rust, state in PostgreSQL | Security-critical mediator; multi-user concurrency rules out v1's SQLite |
+| Coordinator runs the agent loop | One policy chokepoint. Inverts v1, where the channel pod owned the loop |
+| Channels + capabilities out-of-process; tools are OCI images run as Jobs | Third-party code never shares the coordinator's memory or credentials |
+| Capabilities speak MCP streamable-HTTP | Don't invent a protocol that already exists; every off-the-shelf MCP server is a capability |
+| Tools use a bespoke stdin/stdout contract | A process that runs once needs no handshake, session, or framing |
+| Channel adapters assert native identity; coordinator maps to a principal | Adapters stay thin; identity resolution stays in the trusted tier |
+| RBAC built-in and SQL-backed, behind a pluggable `authorize()` seam | No new dependency now; OPA/Cedar can land later without touching call sites |
+| All workload classes are credential-brokered | One mechanism, no "off" mode, no exceptions to audit |
+| Milestone 1 is contracts + registry + conformance | Interfaces are the deliverable; see §11 for how they get pressure-tested |
+
+## 3. Topology and trust tiers
+
+One namespace per install. Five pod classes:
+
+| Tier | Pod | K8s API | Holds | Egress |
+|---|---|---|---|---|
+| T0 trusted | `coordinator` | Jobs + pod status, own ns only | DB creds, token signing key, blob PVC | Postgres, K8s API, broker, capabilities |
+| T1 semi | `channel-<instance>` | none | nothing (brokered) or a local device credential | broker, coordinator |
+| T2 low | `capability-<name>` | none | nothing | broker |
+| T3 untrusted | tool Job pod | no SA token mounted | nothing | broker |
+| — | `broker` | none | **every plaintext secret** | catalogued upstreams only |
+| — | `postgres` | none | state | none |
+
+The coordinator is the only mediator. No channel talks to a capability. No
+tool talks to a channel or to the coordinator. Capabilities are dialled by the
+coordinator and never dial out except through the broker.
+
+### 3.1 The single NetworkPolicy
+
+Every workload pod (T1, T2, T3) gets one static, identical policy:
+
+```
+egress ALLOW → broker:8443, restricted-dns:53
+egress ALLOW → coordinator:9000 (gRPC), coordinator:9001 (blob upload)   -- T1 only
+ingress ALLOW ← coordinator                                              -- T2 only
+egress DENY   → everything else
+```
+
+This policy is written once and never generated. Manifests **cannot** declare
+raw egress hosts — a tool needing arbitrary web fetch uses a *passthrough
+catalog entry* (a broker route with no credential attached), so the allow-list
+lives in operator-managed broker config rather than in generated CRDs. This is
+the single most important simplification in the design: v1's pain was dynamic
+per-workload egress config generation, and this removes the requirement rather
+than relocating it.
+
+A channel whose credential cannot be brokered (`credential_mode: local`, §5.5)
+is **not** given a NetworkPolicy exception. It reaches its provider through a
+passthrough catalog entry that forwards TCP without stamping anything. The
+broker sees an opaque TLS session it cannot inspect, which is the honest
+description of what is happening — but the destination allow-list still holds,
+and there is still exactly one egress policy in the system.
+
+The coordinator is subject to its own egress policy. It is not exempt from the
+model it enforces.
+
+### 3.2 DNS
+
+Workload pods resolve against a dedicated CoreDNS instance with **no upstream
+forwarding** — it answers cluster-internal names only. Since the only reachable
+destination is the broker's Service, workloads need almost no resolution, and
+DNS-tunnel exfiltration from a compromised tool closes at near-zero cost.
+
+### 3.3 Workload authentication
+
+Channel and capability instances authenticate to the coordinator with a
+per-instance credential minted at install time and stored as a Kubernetes
+Secret. It is rotatable and revocable, and it is the identity of the
+*connection* — never something the payload claims.
+
+## 4. Identity, principals and RBAC
+
+### 4.1 Schema
+
+```sql
+user(id, username, email, status)
+identity(provider, subject, user_id)   -- ('oidc:okta', sub) | ('channel:slack-prod', 'U123')
+group(id, name)
+group_member(group_id, user_id)
+role(id, name)
+role_permission(role_id, verb, resource)
+role_binding(role_id, subject_kind, subject_id)   -- subject_kind: user | group | channel_instance
+```
+
+One `identity` table covers OIDC subjects and channel-native IDs, so linking a
+Slack account is the same operation as linking an identity provider.
+
+Resources are prefixed strings: `tool:web_search`, `tool:*`, `capability:rag`,
+`channel:slack-prod`, `credential:brave_search`, `admin:users`.
+Verbs: `invoke`, `read`, `admin`.
+
+### 4.2 Composition
+
+```
+effective = grants(user) ∪ grants(user's groups)   ∩   ceiling(channel_instance)
+```
+
+A channel is a **ceiling, never a grantor**. Being present in a permissive
+channel cannot widen what a user may do; it can only narrow it. Without this,
+"add the bot to a channel" is a privilege-escalation primitive.
+
+There is no deny primitive. Grants are allow-only and the ceiling is the sole
+restriction mechanism — a deliberate simplification, since a deny effect is not
+representable in the schema above and nothing in scope requires one.
+
+Unlinked channel identities resolve to a built-in `anonymous` principal bound
+to nothing. A stranger in a group chat gets a conversation and zero tools.
+
+### 4.3 The seam
+
+```rust
+trait PolicyEngine {
+    fn authorize(&self, req: &AuthzRequest) -> Decision;   // Allow | Deny { reason }
+}
+
+struct AuthzRequest {
+    principal: PrincipalId,
+    verb:      Verb,
+    resource:  ResourceRef,
+    channel:   Option<ChannelInstanceId>,
+}
+```
+
+Every decision — allow or deny — writes an audit row (principal, resource,
+verdict, reason, turn id). That table answers "why couldn't Bob use the browser
+tool" and is the compliance record.
+
+No decision cache. A Postgres point-query is sub-millisecond and is noise
+against a multi-second Job spawn (§7).
+
+### 4.4 Quota
+
+A token bucket per principal and per channel instance is checked alongside
+`authorize()`, covering LLM turns and tool invocations. One compromised or
+spammy channel instance must not be able to exhaust the provider budget for the
+whole install.
+
+### 4.5 Channel identity assertion — trust and verification
+
+A channel instance may only assert identities under its own instance id;
+`slack-prod` asserting `signal:+61...` is rejected at the edge. This is
+enforced structurally: `Inbound.native_identity` is un-namespaced on the wire
+and the coordinator applies the `channel:<instance_id>` prefix itself.
+
+Namespacing does **not** prevent impersonation *within* a namespace. A
+compromised `channel-slack-prod` pod can claim to be any Slack user in that
+workspace. This is the same shape as v1's spoofable `isMain`/`groupFolder`
+flaw, and it is addressed rather than documented away:
+
+A channel manifest declares `verified_identity: true | false`.
+
+- `true` — the adapter forwards the provider's signed payload (Slack signing
+  secret, Telegram webhook secret token) and the **coordinator** verifies the
+  signature before resolving a principal. The adapter cannot forge an identity
+  it did not receive.
+- `false` — the adapter's assertion is taken on trust. Policy caps unverified
+  channel instances to a restricted ceiling.
+
+Each adapter earns its trust level. Verification code for a given provider
+lives in the coordinator, but only for adapters that opt in.
+
+## 5. Credential broker
+
+**Invariant: the broker is the only component in the system holding a plaintext
+secret.** Not the coordinator, not any workload. There is no "off" mode.
+
+The coordinator routes its own LLM calls through the broker like any other
+workload. Consequently, compromise of the coordinator lets an attacker *use*
+credentials but never *extract* them.
+
+### 5.1 Pieces
+
+**Catalog** — operator-declared upstreams, carried over from v1's `CatalogEntry`
+because that part worked: `id`, upstream `host`/`port`, credential position
+(header or body), and `base_url_envs` (the env vars that point a workload's SDK
+at the broker instead of the real service). A catalog entry with no credential
+is a *passthrough* route (§3.1).
+
+**Capability token** — when the coordinator creates a tool Job, or a channel or
+capability Deployment, it mints a short-lived signed token listing the
+credential ids that workload may use, bound to the workload identity and the
+turn it serves. It contains no secret. Exfiltrating it yields a list of *names*,
+and it dies with the job. Tokens carry a `kid`; the last N signing keys stay
+valid for verification so rotation doesn't strand in-flight tokens.
+
+**Broker** — a reverse proxy with one route per catalog entry. A workload calls
+`http://broker/anthropic/v1/messages` presenting its capability token; the
+broker verifies the signature, checks `anthropic` is in the allowed set, reads
+the real key from its Secret, stamps the credential, originates TLS to
+`api.anthropic.com`, and streams the response back. WebSocket upgrades are
+stamped at the handshake, after which the connection is a byte pipe.
+
+### 5.2 Why a central Deployment, not a per-pod sidecar
+
+A NetworkPolicy is scoped to a *pod*, not a container. With a sidecar it cannot
+distinguish the workload container from the proxy container — which is why
+Istio requires a `NET_ADMIN` init container doing iptables REDIRECT, and why
+v1's `sidecar` mode was broken as the default while Helm renders stayed green.
+A central broker makes the enforcement boundary a pod boundary, which is the
+boundary the tooling actually has. No `NET_ADMIN`, no iptables, no per-job proxy
+config generation.
+
+### 5.3 Interfaces
+
+```rust
+trait CredentialBroker {
+    /// Fails closed if the principal lacks any requested credential.
+    fn mint(&self, workload: WorkloadId, principal: PrincipalId,
+            requested: &[CredentialId], ttl: Duration) -> Result<WorkloadToken>;
+}
+
+trait SecretStore {
+    fn get(&self, r: &SecretRef) -> Result<SecretValue>;
+}
+// SecretRef { kind: "Secret", name, key } — v1's shape. Vault/ESO slot in behind the trait.
+
+trait LlmProvider {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionStream>;
+}
+// M1 ships one impl (Anthropic Messages). Provider credentials are catalog entries,
+// so adding a provider is a catalog row plus an impl, not a coordinator change.
+```
+
+### 5.4 RBAC integration
+
+Credentials are first-class resources: `credential:brave_search`. A tool
+manifest *declares* what it needs; the coordinator refuses to mint a token for
+a credential the invoking principal does not hold. "Who can spend the Brave API
+quota" is the same question as "who can use the browser tool", answered by the
+same table.
+
+### 5.5 Limits
+
+- Brokering requires an upstream whose client honours a base-URL override. A
+  tool hardcoding `https://api.example.com` is denied by the NetworkPolicy.
+  Upgrade path, if a real tool ever demands it: a transparent MITM proxy with a
+  cluster CA trusted only by T3 pods.
+- Protocols whose credential is a device registration or private key rather
+  than a bearer token (Signal, iMessage) cannot be brokered. Those channel
+  manifests declare `credential_mode: local` so the exception is visible in the
+  registry rather than implicit. Such a channel holds its own credential and
+  egresses via a passthrough route (§3.1); the broker enforces the destination
+  but cannot inspect or stamp the session.
+
+## 6. Contracts
+
+### 6.1 Channel protocol — gRPC bidi stream, channel dials coordinator
+
+The channel dials in. The coordinator never reaches into a channel pod, so
+nothing has to discover anything and adapters may run outside the cluster.
+
+```proto
+service ChannelService {
+  rpc Connect(stream ChannelMsg) returns (stream CoordinatorMsg);
+}
+
+// channel → coordinator
+message Register { string instance_id = 1; string channel_type = 2;
+                   string version = 3; Features features = 4; }
+message Features { bool streaming = 1; bool attachments = 2; bool threads = 3;
+                   bool reactions = 4; uint32 max_message_bytes = 5; }
+message Inbound  { string conversation_ref = 1;   // opaque, channel-defined
+                   string native_identity = 2;    // un-namespaced by design
+                   string text = 3;
+                   repeated AttachmentRef attachments = 4;
+                   string reply_to = 5; string idempotency_key = 6;
+                   int64 ts = 7;
+                   bytes signed_payload = 8; }    // when verified_identity = true
+message Ack      { string turn_id = 1; string native_message_id = 2; }
+
+// coordinator → channel
+message OutboundStart { string turn_id = 1; string conversation_ref = 2; }
+message OutboundChunk { string turn_id = 1; string text_delta = 2; }
+message OutboundEnd   { string turn_id = 1; string text = 2;
+                        repeated AttachmentRef attachments = 3; Error error = 4; }
+message Presence      { string conversation_ref = 1; bool typing = 2; }
+```
+
+`Features` at registration lets the coordinator degrade: a non-streaming
+channel receives one buffered `OutboundEnd` rather than each adapter faking it.
+
+Backpressure is gRPC flow control. A channel that stops reading stalls its own
+stream, not the coordinator; the coordinator drops `OutboundChunk`s for a
+stalled stream past a bounded buffer and delivers the complete text in
+`OutboundEnd`.
+
+### 6.2 Tool contract — OCI image, JSON on stdin/stdout
+
+```
+stdin   {"tool":"web_search","arguments":{...},"turn_id":"...","workspace":"/workspace"}
+stdout  {"content":[{"type":"text","text":"..."}],"isError":false}
+stderr  logs; captured into the error on non-zero exit
+exit 0  success
+/var/run/kubeclaw/token   capability token — a file, not an env var, because env
+                          leaks to `ps`, crash dumps and child processes
+env                       base-url overrides from the credential catalog
+/workspace                attachments materialised as files (see §6.5)
+```
+
+The payload shapes deliberately mirror MCP's `CallToolResult` even though the
+transport is not MCP, so a tool can later be lifted into an MCP server without
+reshaping anything.
+
+Non-JSON on stdout, a non-zero exit, a timeout, or an OOM kill all surface to
+the model as a tool error carrying the captured stderr tail.
+
+### 6.3 Capability contract — MCP streamable-HTTP, hooks as reserved tool names
+
+A capability serves `/mcp`; the coordinator is its only client. The hook
+extension costs zero protocol surface — a hook is an MCP tool with a reserved
+name:
+
+| Reserved name | Returns | Default `on_error` |
+|---|---|---|
+| `kubeclaw/on_turn_pre` | context to inject | fail_open |
+| `kubeclaw/on_attachment` | derived content (e.g. transcription) | fail_closed |
+| `kubeclaw/on_turn_post` | ignored | fail_open |
+
+At connect the coordinator lists tools; `kubeclaw/on_*` become hooks and are
+hidden from the model. A vanilla off-the-shelf MCP server exposes none of them
+and works as a pure tool provider.
+
+The entire `kubeclaw/` prefix is reserved: a capability registering any other
+tool under it is rejected at registration, so a capability cannot smuggle
+itself a hook.
+
+Additive hooks fail open — a RAG outage degrades the answer rather than taking
+the system down. Content-*transforming* hooks fail closed — an agent silently
+receiving an empty audio message is worse than an error.
+
+### 6.4 Registry
+
+Postgres tables, also expressible as Helm values for GitOps. Images pinned by
+digest.
+
+```
+tool_manifest       name, image@digest, description, args_json_schema,
+                    credentials[], resources, timeout, needs_workspace
+capability_manifest name, image@digest, endpoint, credentials[], hooks[]
+channel_manifest    type, image@digest, credential_mode(brokered|local),
+                    verified_identity, features
+channel_instance    id, type, config, credential_ref, ceiling_role_id
+```
+
+No `egress_hosts` field anywhere — see §3.1.
+
+`description` and `args_json_schema` are what the model sees, so adding a tool
+is a registry row, not a coordinator change. That is what "arbitrary tool usage
+once authorised" means in practice.
+
+Registering a tool is itself a privileged, reviewed action. A tool's declared
+credentials are inherited by every principal permitted to invoke it; combined
+with prompt injection steering a legitimately-invokable tool's arguments, this
+is a real residual exfiltration path. It is accepted, and it is why
+`admin:tools` should be granted narrowly.
+
+### 6.5 Attachments
+
+Attachments are content-addressed. The wire carries a reference, never bytes:
+
+```proto
+message AttachmentRef { string uri = 1; string mime = 2;
+                        uint64 size = 3; string sha256 = 4; }
+```
+
+A channel uploads bytes to a coordinator HTTP endpoint (authenticated with the
+same per-instance credential as its gRPC stream), which streams straight to a
+PVC without buffering whole objects in memory. Blobs never leave the trusted
+tier by URL, because T2 and T3 pods cannot reach the coordinator:
+
+- **Tools** get their attachments materialised as files under `/workspace`.
+- **Capabilities** receive content inline in the MCP call, using MCP's native
+  image and audio content blocks.
+
+Size is capped by `Features.max_message_bytes`. Blobs are garbage-collected
+with their conversation.
+
+## 7. A turn, end to end
+
+1. `Inbound` arrives on an authenticated channel stream.
+2. If the manifest sets `verified_identity`, verify `signed_payload` first.
+3. Resolve `channel:<instance>/<native_id>` → principal, or `anonymous`.
+4. Load or create the conversation, keyed on `(instance_id, conversation_ref)`.
+5. Check quota (§4.4).
+6. Build the tool list: `registry ∩ principal grants ∩ channel ceiling`.
+   Unauthorised tools are **invisible** to the model, not denied — the model
+   doesn't burn turns on them and the tool inventory isn't leaked.
+7. Run `on_attachment`, then `on_turn_pre` hooks.
+8. LLM call via `LlmProvider`, credentials stamped by the broker.
+9. On a tool call: **re-authorize** (grants can change mid-conversation), then
+   either call the capability over MCP, or mint a capability token and spawn a
+   Job.
+10. Stream deltas as `OutboundChunk`; run `on_turn_post`; persist; write audit
+    rows.
+
+Conversations are scoped to `(channel_instance, conversation_ref)`. There is no
+cross-conversation memory in the coordinator, which bounds content fetched
+under a high ceiling from resurfacing in a low-ceiling conversation. Long-term
+memory is a capability, and capability access is itself under the ceiling.
+
+### 7.1 Tool latency
+
+A cold Job costs roughly 2–5s warm-node with a pre-pulled digest-pinned image,
+and 10s+ on a cold pull, before the tool binary runs. A turn making two or
+three sequential tool calls therefore carries seconds of infrastructure
+latency. **This is an accepted v2 constraint, not a defect.** The upgrade path
+is a warm pod pool claimed per call and destroyed after use; it will not be
+built until a real workload demands it.
+
+### 7.2 Failure modes
+
+| Failure | Behaviour |
+|---|---|
+| Channel disconnects mid-turn | Coordinator buffers; redelivers on reconnect, deduplicated by `turn_id` |
+| Job timeout / OOM | Tool error to the model with stderr tail; Job reaped |
+| Capability unreachable at connect | Logged, capability's tools omitted from the turn (fail open) |
+| Declared hook errors mid-turn | Per §6.3 defaults, by hook kind |
+| LLM 429 / overload | Bounded retry with backoff, then a turn error to the channel |
+| Tool emits non-JSON on stdout | Tool error; raw output captured in the audit record |
+
+## 8. Administration
+
+M1 ships a CLI and a REST API on the coordinator, authenticated by OIDC or
+local accounts. **No web UI.** The install refuses to start without an admin
+credential configured — v1's "password unset ⇒ open to everyone" degenerate
+case does not get to exist.
+
+## 9. Accepted residual risks
+
+1. **Coordinator compromise** yields use of every credential and control of
+   every conversation, but not extraction of any secret (§5), and the
+   coordinator is egress-restricted like any other pod (§3.1).
+2. **Unverified channel adapters** can impersonate users within their own
+   namespace. Bounded by a restricted ceiling (§4.5).
+3. **Tool registration** is a privileged action; a registered tool's
+   credentials reach every principal permitted to invoke it (§6.4).
+4. **Non-brokerable protocols** (Signal, iMessage) keep a local credential,
+   declared in the manifest (§5.5).
+
+## 10. Non-goals for v2
+
+Federation across clusters; multi-namespace tenancy; a web UI; warm tool pools;
+transparent TLS interception; cross-conversation memory in the coordinator.
+
+## 11. Milestone 1 — contracts, registry, conformance
+
+Deliverables:
+
+1. `proto/` — channel protocol; JSON Schemas for the tool contract, the
+   manifests, and the broker catalog.
+2. Postgres schema and migrations for identity, RBAC, registry, audit.
+3. `PolicyEngine` with the SQL-backed implementation and the ceiling rule.
+4. Broker: catalog loading, token mint/verify with `kid` rotation, one
+   credentialled route and one passthrough route.
+5. Conformance harnesses — a fake coordinator that drives any channel adapter
+   through the protocol, and a tool harness that runs an image against the
+   stdin/stdout schema.
+
+The conformance harnesses ship with **real** reference implementations, not
+mocks: one HTTP channel adapter, one tool image, and a fake LLM. Together these
+form a working vertical slice, so the contracts are pressure-tested by a real
+consumer before the coordinator loop is built. This is a direct response to
+v1's recurring failure mode, where green Helm renders and e2e runs against a
+disabled code path concealed a broken default for a long time.
+
+## 12. Testing
+
+- **Unit** — policy evaluation (the ceiling rule especially), manifest
+  validation, token mint/verify and rotation, catalog matching.
+- **Integration** — coordinator against real Postgres, a fake channel, a fake
+  job runner and a fake MCP server.
+- **End-to-end** — kind or minikube with real Jobs, real NetworkPolicies, a
+  real broker, and the restricted resolver. Egress denial is asserted
+  positively: a test tool that *tries* to reach a non-catalogued host must
+  fail.
+- **Conformance** — the two harnesses above, run against every adapter and tool
+  image in the registry.
+
+No level is skipped. New behaviour needs tests at all three levels; a bug fix
+needs a regression test at the level where it surfaced.
