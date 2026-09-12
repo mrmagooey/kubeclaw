@@ -24,6 +24,9 @@ fn inbound_survives_a_roundtrip() {
 fn native_identity_is_carried_unnamespaced() {
     // Spec 4.5: the coordinator applies the `channel:<instance>` prefix itself,
     // so the wire type must not carry a namespaced identity.
-    let i = Inbound { native_identity: "U456".into(), ..Default::default() };
+    let i = Inbound {
+        native_identity: "U456".into(),
+        ..Default::default()
+    };
     assert!(!i.native_identity.contains(':'));
 }

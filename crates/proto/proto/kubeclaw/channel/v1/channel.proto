@@ -2,7 +2,9 @@ syntax = "proto3";
 package kubeclaw.channel.v1;
 
 service ChannelService {
-  rpc Connect(stream ChannelMsg) returns (stream CoordinatorMsg);
+  // Named Session, not Connect: tonic generates a `connect(dst)` client
+  // constructor, and an rpc named Connect collides with it (E0592).
+  rpc Session(stream ChannelMsg) returns (stream CoordinatorMsg);
 }
 
 message AttachmentRef {
