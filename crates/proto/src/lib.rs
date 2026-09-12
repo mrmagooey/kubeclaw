@@ -4,3 +4,6 @@
 pub mod channel {
     tonic::include_proto!("kubeclaw.channel.v1");
 }
+
+mod schema;
+pub use schema::{validate, SchemaError, SchemaKind};

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolManifest",
+  "type": "object",
+  "required": ["name", "image", "description", "args_json_schema",
+               "credentials", "timeout_seconds", "needs_workspace"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "pattern": "^(?!kubeclaw/)[a-z0-9_]+$" },
+    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]+$" },
+    "description": { "type": "string", "minLength": 1 },
+    "args_json_schema": { "type": "object" },
+    "credentials": { "type": "array", "items": { "type": "string" } },
+    "resources": { "type": "object" },
+    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+    "needs_workspace": { "type": "boolean" }
+  }
+}
