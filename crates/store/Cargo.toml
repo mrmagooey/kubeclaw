@@ -1,0 +1,4 @@
+[package]
+name = "kubeclaw-store"
+edition.workspace = true
+version.workspace = true

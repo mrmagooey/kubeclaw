@@ -1,0 +1,4 @@
+[package]
+name = "kubeclaw-broker"
+edition.workspace = true
+version.workspace = true
