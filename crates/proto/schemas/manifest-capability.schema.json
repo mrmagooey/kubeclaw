@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "properties": {
     "name": { "type": "string", "pattern": "^[a-z0-9_]+$" },
-    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]+$" },
+    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
     "endpoint": { "type": "string", "format": "uri" },
     "credentials": { "type": "array", "items": { "type": "string" } },
     "hooks": {

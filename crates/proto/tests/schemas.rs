@@ -33,7 +33,7 @@ fn rejects_a_tool_result_with_an_unknown_content_type() {
 fn rejects_a_tool_manifest_carrying_egress_hosts() {
     // Spec 3.1: the field was deliberately deleted. A manifest that still
     // declares it must be refused, not silently ignored.
-    let v = json!({"name":"http_get","image":"ghcr.io/x@sha256:abc",
+    let v = json!({"name":"http_get","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "description":"d","args_json_schema":{},"credentials":[],
                    "timeout_seconds":30,"needs_workspace":false,
                    "egress_hosts":["evil.example.com"]});
@@ -51,7 +51,7 @@ fn rejects_an_unpinned_image() {
 #[test]
 fn rejects_a_capability_tool_squatting_the_reserved_prefix() {
     // Spec 6.3: the whole `kubeclaw/` prefix is reserved.
-    let v = json!({"name":"rag","image":"ghcr.io/x@sha256:abc",
+    let v = json!({"name":"rag","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "endpoint":"http://rag:8080/mcp","credentials":[],
                    "hooks":["kubeclaw/on_turn_pre","kubeclaw/secretly_not_a_hook"]});
     assert!(validate(SchemaKind::ManifestCapability, &v).is_err());
@@ -59,7 +59,7 @@ fn rejects_a_capability_tool_squatting_the_reserved_prefix() {
 
 #[test]
 fn accepts_the_three_real_hook_names() {
-    let v = json!({"name":"rag","image":"ghcr.io/x@sha256:abc",
+    let v = json!({"name":"rag","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "endpoint":"http://rag:8080/mcp","credentials":[],
                    "hooks":["kubeclaw/on_turn_pre","kubeclaw/on_attachment",
                             "kubeclaw/on_turn_post"]});
@@ -76,9 +76,20 @@ fn accepts_a_catalog_entry_with_no_credential() {
 
 #[test]
 fn rejects_a_channel_manifest_with_an_unknown_credential_mode() {
-    let v = json!({"type":"http","image":"ghcr.io/x@sha256:abc",
+    let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "credential_mode":"yolo","verified_identity":false,
                    "features":{"streaming":true,"attachments":false,"threads":false,
                                "reactions":false,"max_message_bytes":65536}});
     assert!(validate(SchemaKind::ManifestChannel, &v).is_err());
+}
+
+#[test]
+fn rejects_a_short_digest_that_is_not_a_real_sha256() {
+    // "@sha256:abc" pins nothing. A 64-hex-char digest is the whole point
+    // of digest pinning (spec §6.4) — a permissive pattern silently
+    // reintroduces mutable-tag deploys.
+    let v = json!({"name":"http_get","image":"ghcr.io/x@sha256:abc",
+                   "description":"d","args_json_schema":{},"credentials":[],
+                   "timeout_seconds":30,"needs_workspace":false});
+    assert!(validate(SchemaKind::ManifestTool, &v).is_err());
 }
