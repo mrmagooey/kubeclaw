@@ -1,4 +1,29 @@
 [package]
 name = "kubeclaw-store"
-edition.workspace = true
-version.workspace = true
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
+async-trait = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "macros",
+    "migrate",
+] }
+# argon2 and clap are only used by the seed CLI (Task 6). Declared now so
+# this manifest is not edited a second time.
+argon2 = "0.5"
+clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["postgres"] }
