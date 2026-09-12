@@ -236,8 +236,10 @@ trait SecretStore {
 trait LlmProvider {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionStream>;
 }
-// M1 ships one impl (Anthropic Messages). Provider credentials are catalog entries,
-// so adding a provider is a catalog row plus an impl, not a coordinator change.
+// The trait is specified in M1; the first impl (Anthropic Messages) ships with the
+// coordinator loop in M2, because nothing in M1 drives a turn. Provider credentials
+// are catalog entries, so adding a provider is a catalog row plus an impl, not a
+// coordinator change.
 ```
 
 ### 5.4 RBAC integration
@@ -439,10 +441,17 @@ built until a real workload demands it.
 
 ## 8. Administration
 
-M1 ships a CLI and a REST API on the coordinator, authenticated by OIDC or
-local accounts. **No web UI.** The install refuses to start without an admin
-credential configured — v1's "password unset ⇒ open to everyone" degenerate
-case does not get to exist.
+The coordinator ships a CLI and a REST API, authenticated by OIDC or local
+accounts. **No web UI, ever, in v2.**
+
+The install refuses to start without an admin credential configured — v1's
+"password unset ⇒ open to everyone" degenerate case does not get to exist.
+
+**Amended 2026-09-12.** M1 contains no coordinator (§11), so there is no
+process to host an admin API; the REST surface and the full CLI move to M2
+alongside it. The security invariant does **not** move: M1's migrate/seed CLI
+requires an explicit admin credential argument and has no default, so there is
+never a window in which an install exists with an unset admin password.
 
 ## 9. Accepted residual risks
 
@@ -476,11 +485,25 @@ Deliverables:
    stdin/stdout schema.
 
 The conformance harnesses ship with **real** reference implementations, not
-mocks: one HTTP channel adapter, one tool image, and a fake LLM. Together these
-form a working vertical slice, so the contracts are pressure-tested by a real
-consumer before the coordinator loop is built. This is a direct response to
-v1's recurring failure mode, where green Helm renders and e2e runs against a
+mocks: one HTTP channel adapter and one tool image. Each contract is therefore
+exercised by a real counterparty rather than by a test double written against
+the same assumptions as the code under test. This is a direct response to v1's
+recurring failure mode, where green Helm renders and e2e runs against a
 disabled code path concealed a broken default for a long time.
+
+**Amended 2026-09-12.** This paragraph previously also named a fake LLM and
+claimed the three together formed "a working vertical slice". That was
+incoherent: a vertical slice implies something drives a turn, and the thing
+that drives a turn is the coordinator loop — which this same milestone
+excludes. M1 therefore validates each contract *in isolation* against a real
+counterparty, and does not claim end-to-end turn coverage. The fake LLM and the
+turn-level slice move to M2 with the loop.
+
+The honest consequence, stated rather than hidden: in M1 the channel gRPC
+contract is exercised only by the conformance harness, and no M1 code resembles
+the production consumer that will eventually sit behind it. That risk is
+accepted as the cost of the locked contracts-first ordering, and it is the
+first thing M2 retires.
 
 ## 12. Testing
 
@@ -495,5 +518,16 @@ disabled code path concealed a broken default for a long time.
 - **Conformance** — the two harnesses above, run against every adapter and tool
   image in the registry.
 
-No level is skipped. New behaviour needs tests at all three levels; a bug fix
-needs a regression test at the level where it surfaced.
+No level is skipped silently. New behaviour needs tests at all three levels; a
+bug fix needs a regression test at the level where it surfaced.
+
+Where a level genuinely does not apply in M1, it is named here rather than
+omitted:
+
+- **`PolicyEngine` / the ceiling rule has no M1 e2e coverage.** Its only
+  end-to-end surface is a coordinator turn deciding which tools are visible,
+  and M1 has no turn loop. Covered at unit and integration level in M1;
+  e2e coverage lands with the coordinator in M2.
+- **The channel gRPC contract has no M1 e2e coverage** for the same reason —
+  the reference adapter is exercised by the conformance harness at integration
+  level only.
