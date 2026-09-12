@@ -11,6 +11,7 @@
     "credential_ref": {
       "type": "object",
       "required": ["kind", "name", "key"],
+      "additionalProperties": false,
       "properties": {
         "kind": { "const": "Secret" },
         "name": { "type": "string" },

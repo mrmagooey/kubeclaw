@@ -6,7 +6,7 @@
                "credentials", "timeout_seconds", "needs_workspace"],
   "additionalProperties": false,
   "properties": {
-    "name": { "type": "string", "pattern": "^(?!kubeclaw/)[a-z0-9_]+$" },
+    "name": { "type": "string", "pattern": "^[a-z0-9_]+$" },
     "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
     "description": { "type": "string", "minLength": 1 },
     "args_json_schema": { "type": "object" },

@@ -93,3 +93,17 @@ fn rejects_a_short_digest_that_is_not_a_real_sha256() {
                    "timeout_seconds":30,"needs_workspace":false});
     assert!(validate(SchemaKind::ManifestTool, &v).is_err());
 }
+
+#[test]
+fn rejects_a_tool_name_under_the_reserved_prefix() {
+    // Spec §6.3 reserves the whole `kubeclaw/` prefix. Here that falls out of
+    // `^[a-z0-9_]+$` excluding `/` at all — there is no separate lookahead,
+    // and this test exists so that widening the character class fails loudly.
+    // Runtime enforcement against tool names a capability exposes over MCP is
+    // M2's job; M1 has no MCP client.
+    let v = json!({"name":"kubeclaw/on_turn_pre",
+                   "image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                   "description":"d","args_json_schema":{},"credentials":[],
+                   "timeout_seconds":30,"needs_workspace":false});
+    assert!(validate(SchemaKind::ManifestTool, &v).is_err());
+}
