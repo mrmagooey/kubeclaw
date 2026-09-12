@@ -236,10 +236,11 @@ trait SecretStore {
 trait LlmProvider {
     async fn complete(&self, req: CompletionRequest) -> Result<CompletionStream>;
 }
-// The trait is specified in M1; the first impl (Anthropic Messages) ships with the
-// coordinator loop in M2, because nothing in M1 drives a turn. Provider credentials
-// are catalog entries, so adding a provider is a catalog row plus an impl, not a
-// coordinator change.
+// Documentation only in M1 — the trait's shape is fixed here, but no M1 crate owns
+// it and no code is owed; it lands in the coordinator crate in M2 together with the
+// first impl (Anthropic Messages), because nothing in M1 drives a turn. Provider
+// credentials are catalog entries, so adding a provider is a catalog row plus an
+// impl, not a coordinator change.
 ```
 
 ### 5.4 RBAC integration
@@ -531,3 +532,9 @@ omitted:
 - **The channel gRPC contract has no M1 e2e coverage** for the same reason —
   the reference adapter is exercised by the conformance harness at integration
   level only.
+- **The manifest JSON Schemas (§6.4) have no M1 e2e coverage.** Their real
+  consumer is the admin API that registers manifests, which ships in M2. They
+  are pure validation functions and are covered exhaustively at unit level in
+  M1, including rejection cases. The tool *payload* schema (§6.2) is the
+  exception: it does have an M1 consumer, the tool conformance harness, and is
+  covered at integration level.
