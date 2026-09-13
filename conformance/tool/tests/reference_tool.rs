@@ -88,7 +88,10 @@ async fn non_json_stdout_is_a_tool_error_with_stderr_tail() {
         image: "kubeclaw/fixture-nonjson:conformance-test".to_string(),
         invocation: sample_invocation(),
         token: None,
-        timeout: Duration::from_secs(10),
+        // 30s: pure harness overhead (docker spawn + a two-line shell echo)
+        // with no semantic connection to what this test asserts — unlike
+        // the dedicated timeout test below, tightness here isn't the point.
+        timeout: Duration::from_secs(30),
     };
 
     match run_tool(&req).await.expect("run_tool failed") {
@@ -98,6 +101,55 @@ async fn non_json_stdout_is_a_tool_error_with_stderr_tail() {
         } => {
             assert_eq!(exit_code, 0);
             assert!(stderr_tail.contains("emitting garbage"));
+        }
+        other => panic!("expected ToolError, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn only_base_url_env_vars_reach_the_container() {
+    if !docker_available() {
+        eprintln!("skipping: docker daemon not reachable");
+        return;
+    }
+    build_image(
+        "tests/fixtures/env-echo",
+        "kubeclaw/fixture-env-echo:conformance-test",
+    );
+
+    // SAFETY: guarded by #[serial] — no other test in this file mutates
+    // the environment while this one runs.
+    unsafe {
+        std::env::set_var("HTTP_GET_BASE_URL", "http://example.invalid");
+        std::env::set_var("KUBECLAW_CONFORMANCE_TEST_UNRELATED_VAR", "must-not-leak");
+    }
+
+    let req = ToolRunRequest {
+        image: "kubeclaw/fixture-env-echo:conformance-test".to_string(),
+        invocation: sample_invocation(),
+        token: None,
+        timeout: Duration::from_secs(30),
+    };
+
+    let outcome = run_tool(&req).await.expect("run_tool failed");
+
+    unsafe {
+        std::env::remove_var("HTTP_GET_BASE_URL");
+        std::env::remove_var("KUBECLAW_CONFORMANCE_TEST_UNRELATED_VAR");
+    }
+
+    match outcome {
+        ToolOutcome::ToolError { stderr_tail, .. } => {
+            // Positive case: a *_BASE_URL var is exactly what a catalog
+            // entry's base_url_envs would inject, so it must reach the
+            // container.
+            assert!(stderr_tail.contains("HTTP_GET_BASE_URL=http://example.invalid"));
+            // Negative case, in the same test as the positive one so a
+            // detector that always reports "not found" can't pass by
+            // never actually checking: an unrelated host var must NOT
+            // reach the container's environment.
+            assert!(!stderr_tail.contains("KUBECLAW_CONFORMANCE_TEST_UNRELATED_VAR"));
         }
         other => panic!("expected ToolError, got {other:?}"),
     }
@@ -119,7 +171,7 @@ async fn nonzero_exit_is_a_tool_error_with_stderr_tail() {
         image: "kubeclaw/fixture-nonzero-exit:conformance-test".to_string(),
         invocation: sample_invocation(),
         token: None,
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
 
     match run_tool(&req).await.expect("run_tool failed") {
@@ -154,7 +206,16 @@ async fn image_exceeding_timeout_is_killed_and_reported() {
     };
 
     let outcome = run_tool(&req).await.expect("run_tool failed");
-    assert!(matches!(outcome, ToolOutcome::Timeout));
+    match outcome {
+        // The fixture writes this line to stderr *before* it sleeps — its
+        // presence proves the container actually started and ran (not just
+        // that the harness's own clock elapsed), turning a wedged run into
+        // a readable signal instead of a guess.
+        ToolOutcome::Timeout { stderr_tail } => {
+            assert!(stderr_tail.contains("sleeping past the harness timeout"));
+        }
+        other => panic!("expected Timeout, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -173,7 +234,7 @@ async fn schema_invalid_content_type_fails_conformance() {
         image: "kubeclaw/fixture-bad-schema:conformance-test".to_string(),
         invocation: sample_invocation(),
         token: None,
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
 
     match run_tool(&req).await.expect("run_tool failed") {
@@ -201,7 +262,7 @@ async fn missing_token_file_fails_cleanly_not_via_env() {
         image: "kubeclaw/tool-http-get:conformance-test".to_string(),
         invocation: sample_invocation(),
         token: None,
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     };
 
     match run_tool(&req).await.expect("run_tool failed") {
