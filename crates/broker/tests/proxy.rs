@@ -1,0 +1,511 @@
+//! Integration test: a real TLS upstream, a real broker HTTP server, a real
+//! reqwest client acting as the workload. This is the only layer that can
+//! prove the wire-level properties — that a client's own Authorization
+//! header never reaches the upstream, that the broker's stamped
+//! Authorization is what does, and that a rejected request never dials
+//! upstream at all.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
+use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
+use kubeclaw_broker::{
+    Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef, UpstreamScheme,
+};
+use rcgen::CertifiedKey;
+
+/// rustls 0.23 links both the `ring` and `aws-lc-rs` crypto backends
+/// transitively (reqwest and axum-server pick different defaults), so the
+/// process must install one explicitly before the first TLS connection or
+/// every rustls call panics with an ambiguous-provider error. One `Once`
+/// per test binary is enough.
+fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// A minimal upstream that reports exactly what it received, so tests
+/// assert on what the broker actually forwarded rather than trusting it.
+async fn echo_handler(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    Json(serde_json::json!({
+        "authorization": authorization,
+        "body": String::from_utf8_lossy(&body).to_string(),
+        "query": uri.query(),
+    }))
+}
+
+/// A real TLS upstream (self-signed cert). The broker's job under test is
+/// to *originate* TLS to the upstream — a plaintext test double would skip
+/// the exact code path (`https://` + rustls) that makes header stamping
+/// safe without distributing a MITM CA (spec §5.1, §5.5).
+///
+/// Returns a hit counter alongside the address so tests proving a request
+/// was *rejected* can assert the upstream was never dialed at all — a 400
+/// produced after dialing upstream still leaked the request, and a
+/// status-code-only assertion can't tell the difference.
+async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    ensure_crypto_provider();
+    let CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert.pem().into_bytes(),
+        key_pair.serialize_pem().into_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_handler = hits.clone();
+    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let hits = hits_for_handler.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            echo_handler(uri, headers, body).await
+        }
+    });
+    tokio::spawn(async move {
+        axum_server::bind_rustls(addr, config)
+            .serve(app.into_make_service())
+            .await
+            .unwrap();
+    });
+    // ponytail: fixed sleep instead of a readiness probe — fine for a test
+    // upstream on loopback, upgrade to a retry loop if this ever flakes.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    (addr, hits)
+}
+
+/// A broker wired to the echo upstream: one credentialled route ("up")
+/// whose real secret lives only in a temp-file-backed SecretStore, and one
+/// passthrough route ("open") with no credential at all.
+async fn spawn_broker(
+    upstream: SocketAddr,
+    secret_dir: &std::path::Path,
+    keyring: KeyRing,
+) -> SocketAddr {
+    let catalog = Catalog {
+        entries: vec![
+            CatalogEntry {
+                id: "up".to_string(),
+                host: "localhost".to_string(),
+                port: upstream.port(),
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "upstream-key".to_string(),
+                    key: "token".to_string(),
+                }),
+            },
+            CatalogEntry {
+                id: "open".to_string(),
+                host: "localhost".to_string(),
+                port: upstream.port(),
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+            // A deliberately misconfigured entry: `credential_ref.name` is
+            // a traversal segment, so `FileSecretStore::get` rejects it
+            // before touching the filesystem. Exists only so a test can
+            // confirm the resulting error never reaches the client.
+            CatalogEntry {
+                id: "bad-secret".to_string(),
+                host: "localhost".to_string(),
+                port: upstream.port(),
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "..".to_string(),
+                    key: "token".to_string(),
+                }),
+            },
+        ],
+    };
+    let state = Arc::new(AppState {
+        catalog,
+        keyring,
+        secrets: Arc::new(FileSecretStore {
+            base_dir: secret_dir.to_path_buf(),
+        }),
+        http: reqwest::Client::builder()
+            // Trusting only our own freshly-minted, test-only self-signed
+            // cert — never a production setting.
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broker_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    broker_addr
+}
+
+fn write_upstream_secret(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("upstream-key")).unwrap();
+    std::fs::write(
+        dir.join("upstream-key").join("token"),
+        "s3cr3t-upstream-key",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn credentialled_route_stamps_the_real_secret_and_discards_client_auth() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .header("x-kubeclaw-token", token)
+        // The workload never held the real secret; this header proves it
+        // couldn't smuggle a substitute past the broker either.
+        .header(
+            "authorization",
+            "Bearer client-supplied-and-must-be-discarded",
+        )
+        .body("hello upstream")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["authorization"], "Bearer s3cr3t-upstream-key");
+    assert_eq!(echoed["body"], "hello upstream");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// `Catalog::route` only ever sees `uri.path()`; nothing about it knows
+/// about a query string. That's fine as long as the query is still
+/// reattached when the upstream URL is built — otherwise every upstream
+/// API call using pagination, a version flag, or a streaming toggle breaks
+/// on its very first request. Assert on what the upstream actually
+/// received, not just that the broker returned 200.
+#[tokio::test]
+async fn query_string_is_forwarded_to_upstream_intact() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages?beta=true&limit=10"))
+        .header("x-kubeclaw-token", token)
+        .body("hello upstream")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["query"], "beta=true&limit=10");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// The query is forwarded via a verbatim `push_str`, which is structurally
+/// byte-preserving — but assert it directly rather than relying on the
+/// mechanism: a future refactor to a URL-builder API (which re-encodes by
+/// design) would silently mangle already-percent-encoded query bytes, and
+/// `beta=true&limit=10` alone (no reserved/escaped bytes) wouldn't catch
+/// that regression.
+#[tokio::test]
+async fn percent_encoded_query_bytes_survive_verbatim() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let query = "q=hello%20world&path=a%2Fb";
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages?{query}"))
+        .header("x-kubeclaw-token", token)
+        .body("hello upstream")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["query"], query);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// A misconfigured catalog entry (secret ref name is a traversal segment)
+/// must fail with a generic body — the whole point of rejecting before the
+/// filesystem read is defeated if the rejection's own error message then
+/// hands the workload the secret ref it was never supposed to see. No
+/// secret *value* is ever in play here (the read never happens), but the
+/// ref name/key is reconnaissance material about the catalog.
+#[tokio::test]
+async fn misconfigured_secret_ref_does_not_leak_into_the_client_response() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("bad-secret".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/bad-secret/v1/messages"))
+        .header("x-kubeclaw-token", token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let body = resp.text().await.unwrap();
+    assert_eq!(body, "secret unavailable");
+    assert!(
+        !body.contains(".."),
+        "client-visible body must not contain the secret ref's name: {body:?}"
+    );
+}
+
+#[tokio::test]
+async fn token_without_the_requested_credential_is_forbidden() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    // Valid signature, valid expiry — but it never lists "up". Fail closed,
+    // not fail open: a token proves identity, not blanket trust.
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:mallory",
+            &[CredentialId("some-other-credential".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .header("x-kubeclaw-token", token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    // Fail closed means the upstream is never even dialed.
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn missing_token_on_a_credentialled_route_is_unauthorized() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn expired_token_on_a_credentialled_route_is_rejected() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(0),
+        )
+        .unwrap();
+    // exp is truncated to whole seconds and verify() uses zero leeway; sleep
+    // past the second boundary so "now > exp" is unambiguous.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .header("x-kubeclaw-token", token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn passthrough_route_stamps_nothing_and_needs_no_token() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap(); // deliberately empty: no secret to read
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/open/whatever"))
+        .header("authorization", "Bearer client-tries-to-smuggle-this")
+        .body("hi")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["authorization"], serde_json::Value::Null);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// Sends a request with a literal, unnormalized request-target over a raw
+/// TCP connection. `reqwest` (via the `url` crate) normalizes dot segments
+/// — including percent-encoded ones — while *parsing* the URL passed to
+/// `.post(...)`, before a single byte goes on the wire; a test that built
+/// its request through `reqwest::Client::post(format!("...{path}"))` would
+/// therefore never actually transmit a literal `..`, and would prove
+/// nothing about the broker's own check. This bypasses that client-side
+/// normalization to exercise the exact bytes a hostile client could send.
+async fn raw_get_status(addr: SocketAddr, raw_target: &str, token: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = "hello";
+    let request = format!(
+        "POST {raw_target} HTTP/1.1\r\nHost: 127.0.0.1\r\nx-kubeclaw-token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // Note: deliberately no `stream.shutdown()` after the write — half-closing
+    // the write side here causes some platforms to tear down the whole
+    // socket before the server's response arrives. `Connection: close` plus
+    // a correct `Content-Length` is enough for the server to respond and
+    // close on its own.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp = String::from_utf8_lossy(&resp);
+    let status_line = resp.lines().next().expect("a response status line");
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("a status code in the status line")
+        .parse()
+        .expect("status code should be numeric")
+}
+
+/// Path traversal must be rejected before any upstream connection, for
+/// every form that could smuggle a `..` segment past a naive check: bare,
+/// percent-encoded (either case), and a `/`-smuggling encoded segment. A
+/// legitimate path merely containing ".." as a substring of a segment must
+/// still go through.
+#[tokio::test]
+async fn path_traversal_is_rejected_without_dialing_upstream() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let rejected_targets = [
+        "/up/../secret",
+        "/up/..",
+        "/up/%2e%2e/secret",
+        "/up/%2E%2E/secret",
+        "/up/a%2f..%2fsecret",
+    ];
+    for target in rejected_targets {
+        let status = raw_get_status(broker, target, &token).await;
+        assert_eq!(status, 400, "target {target} should be rejected with 400");
+    }
+    // None of the rejected requests dialed the upstream.
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // A legitimate path containing ".." as a substring of a segment, not as
+    // a whole segment, must still be forwarded normally.
+    let status = raw_get_status(broker, "/up/v1/a..b", &token).await;
+    assert_eq!(status, 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // A `..` inside the *query string* is not a path segment and must not
+    // trip the traversal guard — the check runs on `upstream_path` only,
+    // never on `uri.query()`. This proves the guard doesn't over-reject
+    // (and, together with `query_string_is_forwarded_to_upstream_intact`,
+    // that a query can't be used to sneak a traversal segment past it: the
+    // query is forwarded as opaque bytes, never parsed as part of the path).
+    let status = raw_get_status(broker, "/up/v1/messages?a=..&b=%2e%2e", &token).await;
+    assert_eq!(status, 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

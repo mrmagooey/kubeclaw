@@ -1,0 +1,501 @@
+use argon2::password_hash::PasswordVerifier;
+use kubeclaw_store::run_migrations;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::ContainerAsync;
+
+/// Starts a fresh Postgres container and returns its connection URL, without
+/// opening an in-process connection. Used by tests that need to hand the
+/// URL to a *subprocess* (the `kubeclaw-store` binary) rather than to a
+/// `PgPool` in this process.
+async fn test_database_url() -> (String, ContainerAsync<Postgres>) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("get mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    (url, container)
+}
+
+async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
+    let (url, container) = test_database_url().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    (pool, container)
+}
+
+#[tokio::test]
+async fn migrations_apply_and_identity_constraints_hold() {
+    let (pool, _container) = test_pool().await;
+
+    // duplicate username is rejected
+    sqlx::query(r#"INSERT INTO "user" (username, status) VALUES ('alice', 'active')"#)
+        .execute(&pool)
+        .await
+        .expect("insert first alice");
+    let dup = sqlx::query(r#"INSERT INTO "user" (username, status) VALUES ('alice', 'active')"#)
+        .execute(&pool)
+        .await;
+    assert!(
+        dup.is_err(),
+        "duplicate username must violate the unique constraint"
+    );
+
+    // identity's composite PK rejects a duplicate (provider, subject) pair
+    let user_id: uuid::Uuid =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'alice'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ('oidc:okta', 'sub-1', $1)",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("insert first identity link");
+    let dup_identity = sqlx::query(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ('oidc:okta', 'sub-1', $1)",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        dup_identity.is_err(),
+        "duplicate (provider, subject) must violate the composite PK"
+    );
+
+    // group_member cascades when the user is deleted
+    let group_id: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('ops') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)")
+        .bind(group_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert group member");
+    sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("delete user");
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM group_member WHERE group_id = $1")
+            .bind(group_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "group_member row must cascade-delete with its user"
+    );
+}
+
+#[tokio::test]
+async fn rbac_allow_only_constraints_hold() {
+    let (pool, _container) = test_pool().await;
+
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO role (name) VALUES ('operator') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // a valid grant is accepted
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:web_search')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .expect("insert valid permission");
+
+    // there is no 'deny' verb and no effect/polarity column -- RBAC here is
+    // allow-only by construction, not by convention
+    let bad_verb = sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'deny', 'tool:web_search')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_verb.is_err(),
+        "'deny' is not a valid verb; there is no deny primitive"
+    );
+
+    // role_binding.subject_kind is restricted to user | group | channel_instance
+    let bad_binding = sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'robot', 'x')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_binding.is_err(),
+        "subject_kind must be one of user | group | channel_instance"
+    );
+
+    // a channel_instance binding is how a channel's ceiling (spec §4.2) is expressed
+    let good_binding = sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'slack-prod')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await;
+    assert!(
+        good_binding.is_ok(),
+        "a channel_instance ceiling binding must be accepted"
+    );
+}
+
+#[tokio::test]
+async fn role_permission_has_no_effect_column() {
+    let (pool, _container) = test_pool().await;
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'role_permission'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !columns
+            .iter()
+            .any(|c| c == "effect" || c == "polarity" || c == "deny"),
+        "role_permission must stay allow-only; no deny/effect/polarity column: {columns:?}"
+    );
+}
+
+#[tokio::test]
+async fn registry_tables_enforce_digest_pinned_images() {
+    let (pool, _container) = test_pool().await;
+
+    let ok = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('web_search',
+                   'ghcr.io/kubeclaw/web-search@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                   'search the web', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(ok.is_ok(), "a digest-pinned image must be accepted: {ok:?}");
+
+    let rejected = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('bad_tool', 'ghcr.io/kubeclaw/bad-tool:latest', 'no digest', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "a floating tag without @sha256 must be rejected"
+    );
+
+    // capability_manifest and channel_manifest carry the identical
+    // image CHECK -- cover both, not just tool_manifest.
+    let capability_rejected = sqlx::query(
+        r#"INSERT INTO capability_manifest (name, image, endpoint)
+           VALUES ('bad_capability', 'ghcr.io/x:latest', 'https://example.com')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        capability_rejected.is_err(),
+        "capability_manifest must reject a floating tag without @sha256"
+    );
+
+    let channel_rejected = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('bad_channel', 'ghcr.io/x:latest', 'brokered', true)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        channel_rejected.is_err(),
+        "channel_manifest must reject a floating tag without @sha256"
+    );
+}
+
+#[tokio::test]
+async fn no_egress_hosts_column_anywhere_in_registry() {
+    let (pool, _container) = test_pool().await;
+    for table in [
+        "tool_manifest",
+        "capability_manifest",
+        "channel_manifest",
+        "channel_instance",
+    ] {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = $1",
+        )
+        .bind(table)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !columns.iter().any(|c| c.contains("egress")),
+            "{table} must not carry an egress_hosts column (spec §3.1/§6.4): {columns:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn channel_instance_requires_a_registered_channel_type() {
+    let (pool, _container) = test_pool().await;
+
+    let rejected = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('slack-prod', 'slack', '{}'::jsonb)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "channel_instance.type must FK to a registered channel_manifest"
+    );
+
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('slack',
+                   'ghcr.io/kubeclaw/slack@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                   'brokered', true)"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert channel_manifest");
+
+    let accepted = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('slack-prod', 'slack', '{}'::jsonb)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        accepted.is_ok(),
+        "channel_instance must be accepted once its type is registered: {accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn authz_audit_records_allow_and_deny_but_nothing_else() {
+    let (pool, _container) = test_pool().await;
+
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id)
+         VALUES (NULL, 'tool:web_search', 'invoke', 'allow', 'granted via role operator', 'turn-1')",
+    )
+    .execute(&pool)
+    .await
+    .expect("allow row must insert");
+
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id)
+         VALUES (NULL, 'tool:web_search', 'invoke', 'deny', 'no grant', 'turn-2')",
+    )
+    .execute(&pool)
+    .await
+    .expect("deny row must insert");
+
+    let bad_verdict = sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id)
+         VALUES (NULL, 'tool:web_search', 'invoke', 'maybe', 'no grant', 'turn-3')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_verdict.is_err(),
+        "verdict must be constrained to allow|deny -- there is no third state"
+    );
+}
+
+#[tokio::test]
+async fn quota_bucket_requires_a_principal_or_a_channel_instance() {
+    let (pool, _container) = test_pool().await;
+    let rejected = sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second)
+         VALUES (NULL, NULL, 'llm_turn', 10, 10, 1)",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "a quota_bucket row scoped to neither a principal nor a channel instance is meaningless (spec §4.4)"
+    );
+}
+
+#[test]
+fn seed_refuses_to_run_without_explicit_admin_credential() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+        .args(["--database-url", "postgres://ignored/ignored", "seed"])
+        .output()
+        .expect("run kubeclaw-store binary");
+
+    assert!(
+        !output.status.success(),
+        "seed must fail when no admin credential is supplied, got exit status {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--admin-username") && stderr.contains("--admin-password"),
+        "clap must report both missing required admin-credential flags, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn seed_admin_creates_a_working_local_admin_and_is_not_silently_repeatable() {
+    let (pool, _container) = test_pool().await;
+
+    let principal = kubeclaw_store::seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .expect("seed_admin must succeed with an explicit credential");
+
+    // the password is stored hashed, never in plaintext
+    let stored_hash: String =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored_hash.contains("correct horse battery staple"));
+    let parsed = argon2::password_hash::PasswordHash::new(&stored_hash)
+        .expect("stored hash must be a valid argon2 hash string");
+    assert!(
+        argon2::Argon2::default()
+            .verify_password(b"correct horse battery staple", &parsed)
+            .is_ok(),
+        "the stored hash must verify against the seeded password"
+    );
+
+    // resolve_principal finds the seeded admin under the 'local' provider
+    let resolved = kubeclaw_store::resolve_principal(&pool, "local", "admin")
+        .await
+        .unwrap();
+    assert_eq!(resolved, Some(principal));
+
+    // the seeded admin actually holds admin:* -- an admin with zero grants
+    // would satisfy "an admin account exists" while still being useless
+    let grant_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT count(*) FROM role_permission rp
+        JOIN role_binding rb ON rb.role_id = rp.role_id
+        WHERE rb.subject_kind = 'user' AND rb.subject_id = $1
+          AND rp.verb = 'admin' AND rp.resource = 'admin:*'
+        "#,
+    )
+    .bind(principal.0.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grant_count, 1);
+
+    // re-seeding the same username does not silently overwrite the existing admin
+    let second = kubeclaw_store::seed_admin(&pool, "admin", "a different password").await;
+    assert!(
+        second.is_err(),
+        "seeding an existing username must fail, not silently reset the password"
+    );
+}
+
+#[test]
+fn seed_rejects_both_password_flags_at_once() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+        .args([
+            "--database-url",
+            "postgres://ignored/ignored",
+            "seed",
+            "--admin-username",
+            "admin",
+            "--admin-password",
+            "correct horse battery staple",
+            "--admin-password-stdin",
+        ])
+        .output()
+        .expect("run kubeclaw-store binary");
+
+    assert!(
+        !output.status.success(),
+        "seed must fail when both password flags are given, got exit status {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--admin-password") && stderr.contains("--admin-password-stdin"),
+        "clap must report the conflicting password flags, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn seed_admin_password_stdin_seeds_a_working_admin_without_touching_argv() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (url, _container) = test_database_url().await;
+
+    // The binary itself owns running migrations against a fresh database;
+    // here we only need a pool afterwards to inspect what it stored.
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+        .args([
+            "--database-url",
+            &url,
+            "seed",
+            "--admin-username",
+            "admin",
+            "--admin-password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kubeclaw-store");
+
+    child
+        .stdin
+        .take()
+        .expect("child stdin must be piped")
+        .write_all(b"correct horse battery staple\n")
+        .expect("write password to child stdin");
+
+    let output = child
+        .wait_with_output()
+        .expect("wait for kubeclaw-store to exit");
+    assert!(
+        output.status.success(),
+        "seed via --admin-password-stdin must succeed, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // this is the assertion that proves the leak-free path is real: the
+    // password piped over stdin actually made it into the stored hash,
+    // never having appeared in this process's argv.
+    let stored_hash: String =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE username = 'admin'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let parsed = argon2::password_hash::PasswordHash::new(&stored_hash)
+        .expect("stored hash must be a valid argon2 hash string");
+    assert!(
+        argon2::Argon2::default()
+            .verify_password(b"correct horse battery staple", &parsed)
+            .is_ok(),
+        "the stored hash must verify against the password piped via stdin"
+    );
+}

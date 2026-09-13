@@ -1,0 +1,14 @@
+//! KubeClaw v2 policy engine.
+//!
+//! Pure ceiling-rule arithmetic (spec §4.2) plus the SQL-backed engine that
+//! loads grants and ceilings from Postgres and audits every decision.
+
+mod engine;
+mod permission;
+mod resource;
+mod sql;
+
+pub use engine::{AuthzRequest, Decision, PolicyEngine};
+pub use permission::{Grant, PermissionSet, Verb};
+pub use resource::ResourceRef;
+pub use sql::SqlPolicyEngine;

@@ -1,0 +1,298 @@
+//! Integration test: run the Task 13 reference HTTP channel adapter against
+//! this crate's fake coordinator and assert it conforms to the §6.1 protocol.
+//!
+//! No e2e tier applies here (spec §12): in M1 there is no coordinator turn
+//! loop for a channel adapter to sit behind, so the only real counterpart
+//! this contract is ever exercised against is this harness. Integration-level
+//! coverage against the real Task 13 process is the complete M1 story.
+//!
+//! The suite runs twice against two separately spawned adapter processes —
+//! once with `KUBECLAW_CHANNEL_DECLARE_STREAMING=true`, once with `=false` —
+//! on distinct ephemeral ports, so both halves of check 3 (feature
+//! negotiation) are exercised against a real adapter rather than only the
+//! streaming half.
+
+use std::{
+    net::{SocketAddr, TcpListener},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
+
+use kubeclaw_conformance_channel::run_channel_suite;
+use tokio::process::Command;
+
+/// Builds the real Task 13 binary explicitly (rather than relying on
+/// `CARGO_BIN_EXE_<name>`, which Cargo only sets for binaries owned by the
+/// *current* package, not other workspace members) and returns its path.
+fn reference_adapter_binary() -> PathBuf {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["build", "-p", "kubeclaw-channel-http"])
+        .status()
+        .expect("failed to invoke `cargo build -p kubeclaw-channel-http`");
+    assert!(status.success(), "building the reference adapter failed");
+
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.pop(); // conformance/
+    path.pop(); // workspace root
+    path.push("target/debug/kubeclaw-channel-http");
+    assert!(
+        path.exists(),
+        "expected reference adapter binary at {path:?}; did the package name change?"
+    );
+    path
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Parses an HTTP body in the exact SSE shape Task 13's adapter emits: each
+/// event is a single `data: <json>` line followed by a blank line, nothing
+/// else. Panics on anything that doesn't match, since a malformed event is
+/// itself a conformance defect this test should surface, not swallow.
+fn parse_sse_events(body: &str) -> Vec<serde_json::Value> {
+    body.split("\n\n")
+        .map(str::trim)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| {
+            let json = chunk
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("SSE line missing 'data: ' prefix: {chunk:?}"));
+            serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("SSE event body is not valid JSON: {chunk:?}: {e}"))
+        })
+        .collect()
+}
+
+async fn wait_for_healthy(client: &reqwest::Client, url: &str) {
+    for _ in 0..50 {
+        if let Ok(r) = client
+            .get(url)
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("reference adapter never became healthy at {url}");
+}
+
+/// Runs the full conformance suite against one freshly spawned instance of
+/// the reference adapter, configured with the given
+/// `KUBECLAW_CHANNEL_DECLARE_STREAMING` value. Called once per value from the
+/// two `#[tokio::test]` functions below so both feature-negotiation branches
+/// of check 3 run against a real adapter process, each on its own ephemeral
+/// ports.
+async fn run_reference_adapter_conformance(declare_streaming: &str) {
+    let adapter_bin = reference_adapter_binary();
+
+    let harness_addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let http_port = free_port();
+
+    let cred_dir = tempfile::tempdir().expect("tempdir");
+    let cred_path = cred_dir.path().join("credential");
+    std::fs::write(&cred_path, "conformance-test-credential").unwrap();
+
+    let suite = tokio::spawn(run_channel_suite(harness_addr));
+
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://{harness_addr}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "http-local")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &cred_path)
+        .env("KUBECLAW_HTTP_BIND", format!("127.0.0.1:{http_port}"))
+        .env("KUBECLAW_CHANNEL_DECLARE_STREAMING", declare_streaming)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn reference adapter");
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://127.0.0.1:{http_port}/healthz");
+    wait_for_healthy(&client, &health_url).await;
+
+    // Turn 1: fire-and-forget. The fake coordinator deliberately drops the
+    // gRPC stream mid-turn (after OutboundStart, before OutboundEnd) on the
+    // very first Inbound it ever sees, to exercise check 5 (reconnect).
+    // Check 5 only requires the adapter to reconnect and re-register, not
+    // that this particular turn ever completes, so the response is discarded.
+    let _ = client
+        .post(format!("http://127.0.0.1:{http_port}/message"))
+        .json(&serde_json::json!({
+            "user": "U-drop", "conversation": "C-drop",
+            "text": "trigger the mid-turn drop", "idempotency_key": "drop-1",
+        }))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+
+    // Give the adapter time to notice the drop and reconnect/re-register.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_for_healthy(&client, &health_url).await;
+
+    // Turn 2: exercises native_identity namespacing (check 2) and feature
+    // negotiation (check 3) on the now-reconnected, stable connection.
+    //
+    // The harness's own `feature_negotiation_honoured` check only proves it
+    // could still send its reply on the gRPC stream -- it says nothing about
+    // whether the adapter actually received, parsed, or rendered any of it
+    // (an adapter that silently drops every OutboundChunk would still pass
+    // that check). So this test reads and parses the real HTTP response
+    // body -- something only this test can do, since it alone knows this
+    // adapter's concrete HTTP contract -- and asserts its exact rendered
+    // shape against Task 13's contract for both feature-negotiation
+    // branches: `streaming: true` must render one-or-more `delta` events
+    // whose concatenation equals the final text, followed by exactly one
+    // `done` event; `streaming: false` must render *only* the `done` event,
+    // with no `delta` events at all (that absence is exactly the half of
+    // check 3 that would otherwise never be distinguished from "the adapter
+    // never tried").
+    let resp = client
+        .post(format!("http://127.0.0.1:{http_port}/message"))
+        .json(&serde_json::json!({
+            "user": "U123", "conversation": "C1",
+            "text": "hello", "idempotency_key": "k1",
+        }))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .expect("turn 2 request");
+    assert!(
+        resp.status().is_success(),
+        "turn 2 should succeed: {}",
+        resp.status()
+    );
+    let body = resp.text().await.expect("turn 2 response body");
+    let events = parse_sse_events(&body);
+    let streaming = declare_streaming == "true";
+    const EXPECTED_FINAL_TEXT: &str = "echo: hello";
+    if streaming {
+        let (done, deltas) = events
+            .split_last()
+            .unwrap_or_else(|| panic!("turn 2 (streaming:true) produced no SSE events at all"));
+        assert!(
+            !deltas.is_empty(),
+            "turn 2 declared streaming:true but rendered zero delta events \
+             before the done event: {events:#?}"
+        );
+        let mut concatenated = String::new();
+        for delta_event in deltas {
+            assert!(
+                delta_event.get("done").is_none(),
+                "a delta event must not also carry done: {delta_event:#?}"
+            );
+            let delta = delta_event["delta"].as_str().unwrap_or_else(|| {
+                panic!("delta event missing string 'delta' field: {delta_event:#?}")
+            });
+            concatenated.push_str(delta);
+        }
+        assert_eq!(
+            done["done"], true,
+            "final event must be done:true: {done:#?}"
+        );
+        assert_eq!(
+            done["text"], EXPECTED_FINAL_TEXT,
+            "unexpected final rendered text: {done:#?}"
+        );
+        assert_eq!(
+            concatenated, EXPECTED_FINAL_TEXT,
+            "concatenated deltas {concatenated:?} must equal the final text \
+             {EXPECTED_FINAL_TEXT:?}"
+        );
+    } else {
+        assert_eq!(
+            events.len(),
+            1,
+            "turn 2 declared streaming:false, which must render exactly one \
+             event (no deltas) from a bare OutboundEnd, got: {events:#?}"
+        );
+        let done = &events[0];
+        assert!(
+            done.get("delta").is_none(),
+            "a streaming:false adapter must never emit a delta event: {done:#?}"
+        );
+        assert_eq!(
+            done["done"], true,
+            "the sole event must be done:true: {done:#?}"
+        );
+        assert_eq!(
+            done["text"], EXPECTED_FINAL_TEXT,
+            "unexpected final rendered text: {done:#?}"
+        );
+    }
+
+    // Turns 3 and 4: the identical idempotency_key sent twice in a row must
+    // reach the coordinator as a single Inbound (check 4).
+    let dup_body = serde_json::json!({
+        "user": "U124", "conversation": "C2",
+        "text": "dup", "idempotency_key": "dup-1",
+    });
+    for _ in 0..2 {
+        let resp = client
+            .post(format!("http://127.0.0.1:{http_port}/message"))
+            .json(&dup_body)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("duplicate-key request");
+        assert!(resp.status().is_success());
+    }
+
+    // Turn 5: an over-long body must be rejected by the adapter itself
+    // (HTTP 413) and must never reach the coordinator as an Inbound
+    // (check 6).
+    let oversized = "x".repeat(70_000);
+    let resp = client
+        .post(format!("http://127.0.0.1:{http_port}/message"))
+        .json(&serde_json::json!({
+            "user": "U125", "conversation": "C3",
+            "text": oversized, "idempotency_key": "big-1",
+        }))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .expect("oversized request");
+    assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    let _ = adapter.kill().await;
+
+    let report = suite
+        .await
+        .expect("run_channel_suite panicked")
+        .expect("run_channel_suite returned an error");
+
+    assert!(
+        report.failed.is_empty(),
+        "conformance findings (KUBECLAW_CHANNEL_DECLARE_STREAMING={declare_streaming}): {:#?}",
+        report.failed
+    );
+}
+
+/// Check 3, streaming half: the adapter declares `streaming: true`, so the
+/// fake coordinator answers with `OutboundStart` -> N x `OutboundChunk` ->
+/// `OutboundEnd`.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_streaming_true() {
+    run_reference_adapter_conformance("true").await;
+}
+
+/// Check 3, non-streaming half: the adapter declares `streaming: false`, so
+/// the fake coordinator answers with a bare `OutboundEnd` and no preceding
+/// `OutboundStart`/`OutboundChunk`. The adapter must still render a correct
+/// final message from that single message.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_streaming_false() {
+    run_reference_adapter_conformance("false").await;
+}

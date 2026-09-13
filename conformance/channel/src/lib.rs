@@ -1,0 +1,566 @@
+//! A fake coordinator that drives a channel adapter through the §6.1 gRPC
+//! protocol and reports whether the adapter conforms.
+//!
+//! This is the *only* coordinator-side component in Milestone 1 (spec §11):
+//! no agent loop, no LLM client, no turn semantics. It answers exactly one
+//! question — does this adapter speak the wire protocol correctly? — and
+//! answers it against a real counterpart process, not a mock of one.
+
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context, Result};
+use kubeclaw_proto::channel::{
+    channel_msg::Payload as ChannelPayload,
+    channel_service_client::ChannelServiceClient,
+    channel_service_server::{ChannelService, ChannelServiceServer},
+    coordinator_msg::Payload as CoordinatorPayload,
+    ChannelMsg, CoordinatorMsg, Inbound, OutboundChunk, OutboundEnd, OutboundStart,
+};
+use tokio::sync::mpsc;
+use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
+use tonic::{transport::Server, Request, Response, Status, Streaming};
+
+/// A single named check that failed, with enough detail for a third-party
+/// adapter author to know what they got wrong. Never a bare assert — the
+/// harness's entire value is in this message.
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub check: String,
+    pub detail: String,
+}
+
+/// The result of a full conformance run: every check that ran and passed,
+/// and every check that either failed or could not be decided (timeouts
+/// count as failures — see `run_channel_suite`).
+#[derive(Debug, Clone, Default)]
+pub struct ConformanceReport {
+    pub passed: Vec<String>,
+    pub failed: Vec<Finding>,
+}
+
+impl ConformanceReport {
+    fn pass(&mut self, check: &str) {
+        // A check may be evaluated more than once across a session (e.g. once
+        // per Inbound). Only record it as passed if nothing has already
+        // failed it; a later pass never erases an earlier, real failure.
+        if !self.failed.iter().any(|f| f.check == check) && !self.passed.iter().any(|p| p == check)
+        {
+            self.passed.push(check.to_string());
+        }
+    }
+
+    fn fail(&mut self, check: &str, detail: impl Into<String>) {
+        self.passed.retain(|p| p != check);
+        self.failed.push(Finding {
+            check: check.to_string(),
+            detail: detail.into(),
+        });
+    }
+}
+
+// Public so external tests (e.g. tests/nonconforming_stub.rs) can assert
+// against a specific check name instead of duplicating these strings.
+pub const REGISTER_FIRST: &str = "register_first";
+pub const NATIVE_IDENTITY: &str = "native_identity_unnamespaced";
+/// NOTE: as recorded by this harness, this check only proves the harness's
+/// own reply could still be sent on the gRPC stream -- it is not proof the
+/// adapter rendered anything correctly. See the long comment at its one call
+/// site in `handle_inbound` for why, and
+/// `conformance/channel/tests/reference_adapter.rs` for where the real
+/// rendering proof (against a concrete adapter's own surface) lives.
+pub const FEATURE_NEGOTIATION: &str = "feature_negotiation_honoured";
+pub const IDEMPOTENCY_DEDUP: &str = "idempotency_dedup";
+pub const RECONNECT_AFTER_DROP: &str = "reconnect_after_drop";
+pub const MAX_MESSAGE_BYTES: &str = "max_message_bytes_respected";
+pub const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
+
+const ALL_CHECKS: [&str; 7] = [
+    REGISTER_FIRST,
+    NATIVE_IDENTITY,
+    FEATURE_NEGOTIATION,
+    IDEMPOTENCY_DEDUP,
+    RECONNECT_AFTER_DROP,
+    MAX_MESSAGE_BYTES,
+    MISSING_CREDENTIAL_REJECTED,
+];
+
+/// Bound on any single wait for a protocol event. A hung adapter fails the
+/// check it stalled on rather than hanging the test suite.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on how long a re-registration may take after a forced disconnect.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on the whole conformance session. Whatever isn't decided by then is
+/// reported as a failure, never silently dropped (see `run_channel_suite`).
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct SessionState {
+    report: ConformanceReport,
+    connections_seen: u32,
+    registered_instance_id: Option<String>,
+    /// Set once, on the very first Inbound of the whole session: the fake
+    /// coordinator replies with only `OutboundStart` and then closes the
+    /// stream, simulating a coordinator crash mid-turn (check 5). The
+    /// resulting reconnect must not be mistaken for check 4's duplicate rule,
+    /// so its idempotency_key is tracked separately in `forced_drop_key`.
+    forced_drop_done: bool,
+    forced_drop_at: Option<Instant>,
+    forced_drop_key: Option<String>,
+    seen_idempotency_keys: HashSet<String>,
+    /// Set the first time check 5 is decided (pass or fail). Without this,
+    /// every later connection also satisfies `forced_drop_done && conn_no >
+    /// 1` -- including ones caused by nothing more than this harness's own
+    /// per-message CHECK_TIMEOUT closing an otherwise-healthy idle
+    /// connection long after the real reconnect already succeeded. Each of
+    /// those re-evaluations measures elapsed time from the *original* drop,
+    /// which only grows, so a real pass would eventually get overwritten by
+    /// a spurious fail. The check verdict is decided once, from the first
+    /// connection after the drop, and never revisited.
+    reconnect_verdict_recorded: bool,
+}
+
+fn pass_shared(state: &Arc<Mutex<SessionState>>, check: &str) {
+    state.lock().unwrap().report.pass(check);
+}
+
+fn fail_shared(state: &Arc<Mutex<SessionState>>, check: &str, detail: impl Into<String>) {
+    state.lock().unwrap().report.fail(check, detail);
+}
+
+fn wrap(payload: CoordinatorPayload) -> CoordinatorMsg {
+    CoordinatorMsg {
+        payload: Some(payload),
+    }
+}
+
+/// UTF-8-safe split into at most `n` roughly-even pieces, by character count.
+/// Good enough for the ASCII-only reply text this harness sends; a real
+/// adapter's own chunking is whatever it likes on the way back to its users.
+fn split_into_chunks(text: &str, n: usize) -> Vec<&str> {
+    if text.is_empty() || n == 0 {
+        return vec![text];
+    }
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let char_count = boundaries.len() - 1;
+    let per = (char_count / n).max(1);
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx < char_count {
+        let end = (idx + per).min(char_count);
+        out.push(&text[boundaries[idx]..boundaries[end]]);
+        idx = end;
+    }
+    out
+}
+
+pub struct FakeCoordinator {
+    state: Arc<Mutex<SessionState>>,
+}
+
+type SessionStream = Pin<Box<dyn Stream<Item = Result<CoordinatorMsg, Status>> + Send + 'static>>;
+
+#[tonic::async_trait]
+impl ChannelService for FakeCoordinator {
+    type SessionStream = SessionStream;
+
+    async fn session(
+        &self,
+        request: Request<Streaming<ChannelMsg>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        // Spec §3.3: the per-instance credential identifies the *connection*,
+        // never something the payload claims. A connection with no
+        // credential metadata is rejected outright, matching the production
+        // coordinator's contract even though M1 has no broker wired in here
+        // to verify the credential's *value* — only its presence is checked.
+        if request
+            .metadata()
+            .get("x-kubeclaw-channel-credential")
+            .is_none()
+        {
+            return Err(Status::unauthenticated(
+                "missing x-kubeclaw-channel-credential metadata",
+            ));
+        }
+
+        let inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(handle_connection(self.state.clone(), inbound, tx));
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+async fn handle_connection(
+    state: Arc<Mutex<SessionState>>,
+    mut inbound: Streaming<ChannelMsg>,
+    tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
+) {
+    let conn_no = {
+        let mut s = state.lock().unwrap();
+        s.connections_seen += 1;
+        s.connections_seen
+    };
+
+    // Check 1: an adapter sending Inbound before Register is non-conformant.
+    // This is checked passively — the harness never induces bad ordering, it
+    // just insists the very first message on every connection is a Register.
+    let register = match tokio::time::timeout(CHECK_TIMEOUT, inbound.next()).await {
+        Ok(Some(Ok(ChannelMsg {
+            payload: Some(ChannelPayload::Register(r)),
+        }))) => r,
+        Ok(Some(Ok(other))) => {
+            fail_shared(
+                &state,
+                REGISTER_FIRST,
+                format!("connection {conn_no}: first message was {other:?}, expected Register"),
+            );
+            return;
+        }
+        Ok(Some(Err(e))) => {
+            fail_shared(
+                &state,
+                REGISTER_FIRST,
+                format!("connection {conn_no}: transport error before Register: {e}"),
+            );
+            return;
+        }
+        Ok(None) => {
+            fail_shared(
+                &state,
+                REGISTER_FIRST,
+                format!("connection {conn_no}: stream closed before sending Register"),
+            );
+            return;
+        }
+        Err(_) => {
+            fail_shared(
+                &state,
+                REGISTER_FIRST,
+                format!("connection {conn_no}: no message received within {CHECK_TIMEOUT:?}"),
+            );
+            return;
+        }
+    };
+    pass_shared(&state, REGISTER_FIRST);
+
+    let streaming = register
+        .features
+        .as_ref()
+        .map(|f| f.streaming)
+        .unwrap_or(false);
+    let max_bytes = register
+        .features
+        .as_ref()
+        .map(|f| f.max_message_bytes)
+        .unwrap_or(0);
+
+    // Check 5, verdict half: if this Register follows a forced mid-turn
+    // drop and names the same instance_id, the reconnect succeeded — as
+    // long as it happened inside the budget.
+    {
+        let mut s = state.lock().unwrap();
+        if s.forced_drop_done
+            && !s.reconnect_verdict_recorded
+            && conn_no > 1
+            && s.registered_instance_id.as_deref() == Some(register.instance_id.as_str())
+        {
+            let elapsed = s.forced_drop_at.map(|t| t.elapsed());
+            match elapsed {
+                Some(e) if e <= RECONNECT_TIMEOUT => {
+                    s.reconnect_verdict_recorded = true;
+                    s.report.pass(RECONNECT_AFTER_DROP);
+                }
+                Some(e) => {
+                    s.reconnect_verdict_recorded = true;
+                    s.report.fail(
+                        RECONNECT_AFTER_DROP,
+                        format!(
+                            "re-registered after {e:?}, later than the {RECONNECT_TIMEOUT:?} budget"
+                        ),
+                    );
+                }
+                None => {}
+            }
+        }
+        s.registered_instance_id = Some(register.instance_id.clone());
+    }
+
+    loop {
+        let msg = match tokio::time::timeout(CHECK_TIMEOUT, inbound.next()).await {
+            Ok(Some(Ok(m))) => m,
+            _ => break, // stream closed, errored, or went idle: nothing more to check here
+        };
+        let Some(ChannelPayload::Inbound(inb)) = msg.payload else {
+            continue; // Ack/Error frames carry nothing this suite checks
+        };
+        let should_drop = handle_inbound(&state, &tx, inb, streaming, max_bytes).await;
+        if should_drop {
+            break; // deliberate mid-turn disconnect for check 5
+        }
+    }
+}
+
+/// Runs checks 2, 4 and 6 against one Inbound, replies per check 3's rules,
+/// and returns `true` if this connection must now be force-dropped
+/// (the once-per-session check-5 trigger).
+async fn handle_inbound(
+    state: &Arc<Mutex<SessionState>>,
+    tx: &mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    inb: Inbound,
+    streaming: bool,
+    max_bytes: u32,
+) -> bool {
+    // Check 2 — the structural defence against v1's spoofable identity bug.
+    // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
+    // itself; `native_identity` must arrive un-namespaced. An adapter that
+    // namespaces its own identities (e.g. sends "http:U123" or
+    // "channel:http-local/U123") defeats that defence before the coordinator
+    // ever gets a chance to apply it, because the coordinator has no way to
+    // tell "the adapter's own namespacing" from "the real native id" — it
+    // would end up prefixing an already-prefixed string, silently corrupting
+    // every principal lookup for that instance.
+    if inb.native_identity.contains(':') || inb.native_identity.contains('/') {
+        fail_shared(
+            state,
+            NATIVE_IDENTITY,
+            format!(
+                "Inbound.native_identity = {:?} is namespaced; the coordinator applies \
+                 channel:<instance_id> itself (spec §4.5), the adapter must send the bare \
+                 native id",
+                inb.native_identity
+            ),
+        );
+    } else {
+        pass_shared(state, NATIVE_IDENTITY);
+    }
+
+    // Check 6.
+    if max_bytes > 0 && inb.text.len() as u32 > max_bytes {
+        fail_shared(
+            state,
+            MAX_MESSAGE_BYTES,
+            format!(
+                "Inbound.text is {} bytes, exceeding the declared max_message_bytes={}",
+                inb.text.len(),
+                max_bytes
+            ),
+        );
+    } else {
+        pass_shared(state, MAX_MESSAGE_BYTES);
+    }
+
+    let key = inb.idempotency_key.clone();
+
+    let force_drop = {
+        let mut s = state.lock().unwrap();
+        if !s.forced_drop_done {
+            s.forced_drop_done = true;
+            s.forced_drop_at = Some(Instant::now());
+            s.forced_drop_key = Some(key.clone());
+            true
+        } else {
+            false
+        }
+    };
+
+    // Check 4. The forced-drop turn's own, expected resend is not a
+    // violation — it is consumed exactly once. Any other repeat is.
+    if !force_drop && !key.is_empty() {
+        let mut s = state.lock().unwrap();
+        let is_expected_resend = s.forced_drop_key.as_deref() == Some(key.as_str());
+        if is_expected_resend {
+            s.forced_drop_key = None;
+            s.report.pass(IDEMPOTENCY_DEDUP);
+        } else if s.seen_idempotency_keys.insert(key.clone()) {
+            s.report.pass(IDEMPOTENCY_DEDUP);
+        } else {
+            s.report.fail(
+                IDEMPOTENCY_DEDUP,
+                format!(
+                    "idempotency_key={key:?} produced a second Inbound with no intervening \
+                     forced disconnect for that key"
+                ),
+            );
+        }
+    }
+
+    if force_drop {
+        let _ = tx
+            .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
+                turn_id: "conformance-forced-drop".to_string(),
+                conversation_ref: inb.conversation_ref.clone(),
+            }))))
+            .await;
+        return true;
+    }
+
+    // Check 3: reply exactly per the Features the adapter itself declared at
+    // Register time. A non-streaming adapter gets one buffered OutboundEnd;
+    // a streaming one gets Start -> N x Chunk -> End.
+    //
+    // IMPORTANT LIMIT: `ok` below only proves this harness's own mpsc send
+    // into the reply stream succeeded -- i.e. the gRPC connection was still
+    // alive when we tried to deliver these messages. An mpsc send with
+    // capacity 16 succeeds essentially unconditionally while the connection
+    // is up; this proves nothing about whether the adapter under test
+    // actually received, parsed, or correctly rendered any of
+    // OutboundStart/OutboundChunk/OutboundEnd. This harness deliberately
+    // does not speak the adapter's user-facing surface (HTTP here, but a
+    // third-party adapter may expose anything at all) to verify rendering
+    // from this side -- that would make the harness adapter-specific, which
+    // defeats the point of a protocol conformance suite. The actual
+    // rendering proof (deltas concatenate to the final text; a
+    // streaming:false declaration really produces zero delta events) lives
+    // in `conformance/channel/tests/reference_adapter.rs`, which reads and
+    // parses the real adapter's SSE body because it already knows that
+    // adapter's concrete HTTP contract. Treat `feature_negotiation_honoured`
+    // here as "the harness could still talk to the adapter", not as "the
+    // adapter rendered the reply correctly".
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let reply_text = format!("echo: {}", inb.text);
+    let mut ok = true;
+    if streaming {
+        ok &= tx
+            .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
+                turn_id: turn_id.clone(),
+                conversation_ref: inb.conversation_ref.clone(),
+            }))))
+            .await
+            .is_ok();
+        for chunk in split_into_chunks(&reply_text, 3) {
+            ok &= tx
+                .send(Ok(wrap(CoordinatorPayload::OutboundChunk(OutboundChunk {
+                    turn_id: turn_id.clone(),
+                    text_delta: chunk.to_string(),
+                }))))
+                .await
+                .is_ok();
+        }
+    }
+    ok &= tx
+        .send(Ok(wrap(CoordinatorPayload::OutboundEnd(OutboundEnd {
+            turn_id,
+            text: reply_text,
+            attachments: vec![],
+            error: None,
+        }))))
+        .await
+        .is_ok();
+
+    if ok {
+        pass_shared(state, FEATURE_NEGOTIATION);
+    } else {
+        fail_shared(
+            state,
+            FEATURE_NEGOTIATION,
+            "the coordinator->channel stream closed while delivering the reply",
+        );
+    }
+    false
+}
+
+async fn wait_for_port(addr: SocketAddr, timeout: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!("nothing listening on {addr} after {timeout:?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Spec §3.3 self-check: a Session call with no credential metadata at all
+/// must be rejected. This does not depend on the adapter under test — the
+/// harness dials its own listener to prove its own enforcement holds.
+async fn check_missing_credential_rejected(state: &Arc<Mutex<SessionState>>, addr: SocketAddr) {
+    let url = format!("http://{addr}");
+    let outcome = tokio::time::timeout(CHECK_TIMEOUT, async {
+        // `connect` here is tonic's client CONSTRUCTOR; `session` is the rpc.
+        // The rpc is not named Connect precisely because these would collide.
+        let mut client = ChannelServiceClient::connect(url)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let (_tx, rx) = mpsc::channel::<ChannelMsg>(1);
+        client.session(ReceiverStream::new(rx)).await
+    })
+    .await;
+
+    let mut s = state.lock().unwrap();
+    match outcome {
+        Ok(Ok(_)) => s.report.fail(
+            MISSING_CREDENTIAL_REJECTED,
+            "server accepted a Session stream with no x-kubeclaw-channel-credential metadata",
+        ),
+        Ok(Err(status)) if status.code() == tonic::Code::Unauthenticated => {
+            s.report.pass(MISSING_CREDENTIAL_REJECTED)
+        }
+        Ok(Err(status)) => s.report.fail(
+            MISSING_CREDENTIAL_REJECTED,
+            format!(
+                "expected Unauthenticated, got {:?}: {}",
+                status.code(),
+                status.message()
+            ),
+        ),
+        Err(_) => s.report.fail(
+            MISSING_CREDENTIAL_REJECTED,
+            format!("no response within {CHECK_TIMEOUT:?}"),
+        ),
+    }
+}
+
+/// Starts a fake coordinator on an ephemeral port, runs the suite against
+/// whatever adapter connects, and returns the report.
+///
+/// A harness that cannot determine an answer must report failure, not
+/// success: at the end of the fixed session window, any of the seven checks
+/// that never saw enough traffic to be decided is recorded as a failure
+/// naming the timeout, not silently omitted and not counted as a pass.
+pub async fn run_channel_suite(bind: SocketAddr) -> Result<ConformanceReport> {
+    let state = Arc::new(Mutex::new(SessionState::default()));
+    let svc = FakeCoordinator {
+        state: state.clone(),
+    };
+
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(ChannelServiceServer::new(svc))
+            .serve(bind),
+    );
+
+    wait_for_port(bind, Duration::from_secs(5))
+        .await
+        .context("fake coordinator never started listening")?;
+
+    check_missing_credential_rejected(&state, bind).await;
+
+    tokio::time::sleep(SESSION_TIMEOUT).await;
+    server.abort();
+
+    let mut report = state.lock().unwrap().report.clone();
+    for check in ALL_CHECKS {
+        let decided = report.passed.iter().any(|p| p == check)
+            || report.failed.iter().any(|f| f.check == check);
+        if !decided {
+            report.failed.push(Finding {
+                check: check.to_string(),
+                detail: format!(
+                    "no evidence observed before the {SESSION_TIMEOUT:?} session timeout"
+                ),
+            });
+        }
+    }
+    Ok(report)
+}

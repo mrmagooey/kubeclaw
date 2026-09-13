@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CapabilityManifest",
+  "type": "object",
+  "required": ["name", "image", "endpoint", "credentials", "hooks"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
+    "endpoint": { "type": "string", "format": "uri" },
+    "credentials": { "type": "array", "items": { "type": "string" } },
+    "hooks": {
+      "type": "array",
+      "items": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment",
+                          "kubeclaw/on_turn_post"] }
+    }
+  }
+}

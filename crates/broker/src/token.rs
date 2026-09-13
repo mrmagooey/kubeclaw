@@ -1,0 +1,451 @@
+//! Capability tokens. Populated below.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ed25519_dalek::pkcs8::EncodePrivateKey;
+use ed25519_dalek::SigningKey;
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::CredentialId;
+
+/// The claims embedded in a capability token. `creds` is a list of catalog
+/// entry ids the bearer may spend — never a secret. Exfiltrating a token
+/// exfiltrates a guest list, not a key (spec §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: String,
+    pub workload: String,
+    pub creds: Vec<String>,
+    pub exp: i64,
+}
+
+/// Ed25519 signing/verification keys, addressed by `kid`. Every token
+/// carries its signer's `kid` in the header; `verify` looks the key up by
+/// that id rather than trying every known key, so an unknown kid is a
+/// one-line rejection rather than N failed signature checks.
+///
+/// This struct — and its `to_json`/`from_json`/`load` form — is the only
+/// place the broker's private signing key exists outside process memory.
+/// The serialised form contains that private key **in the clear**: it is
+/// written only to a Kubernetes Secret mounted at mode 0400, and the file
+/// must never be logged. `load` refuses to read a file that is group- or
+/// world-readable, which catches the most common way that mount goes wrong.
+#[derive(Debug)]
+pub struct KeyRing {
+    active_kid: String,
+    active_signing_key: SigningKey,
+    verifying_keys: BTreeMap<String, [u8; 32]>,
+}
+
+/// The on-disk / on-wire form of a `KeyRing`. Kept as a private mirror
+/// struct rather than deriving `Serialize`/`Deserialize` on `KeyRing`
+/// itself, because the in-memory type is shaped for how keys are *used*
+/// (a `SigningKey`, raw verifying-key bytes looked up by kid) while this
+/// one is shaped for how they're *stored* (plain base64url text — no
+/// binary blobs inside a Secret).
+#[derive(Serialize, Deserialize)]
+struct KeyRingFile {
+    active_kid: String,
+    /// base64url (no padding) of the 32-byte Ed25519 signing key seed.
+    signing_key_seed: String,
+    /// kid -> base64url (no padding) of the 32-byte Ed25519 public key.
+    /// Every retired key lives here too, not just the active one — losing a
+    /// retired key on restart would make `rotate` meaningless.
+    verifying_keys: BTreeMap<String, String>,
+}
+
+/// Generates a fresh Ed25519 keypair. Only the raw key material is kept:
+/// `EncodingKey`/`DecodingKey` (the jsonwebtoken wrapper types) implement
+/// neither `Serialize` nor `Deserialize`, so a `KeyRing` that stored them
+/// directly could never survive a restart. `mint`, `verify` and `to_json`
+/// each build the wrapper they need from this raw material on demand.
+fn fresh_keypair() -> (SigningKey, [u8; 32]) {
+    let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let verifying_key_bytes = signing_key.verifying_key().to_bytes();
+    (signing_key, verifying_key_bytes)
+}
+
+impl KeyRing {
+    /// Generates a fresh keypair as the sole, active key under `active_kid`.
+    /// This is what tests use to build a self-contained ring of trust, and
+    /// what an operator uses (via `kubeclaw-broker init-keyring`, Task 10)
+    /// to create the file a running broker loads.
+    pub fn generate(active_kid: &str) -> KeyRing {
+        let (signing_key, verifying_key_bytes) = fresh_keypair();
+        let mut verifying_keys = BTreeMap::new();
+        verifying_keys.insert(active_kid.to_string(), verifying_key_bytes);
+        KeyRing {
+            active_kid: active_kid.to_string(),
+            active_signing_key: signing_key,
+            verifying_keys,
+        }
+    }
+
+    /// Serializes this ring — active kid, active signing key, and every
+    /// retired verification key — to JSON. The output contains a private
+    /// key in the clear; treat it exactly like the secret material it is.
+    pub fn to_json(&self) -> anyhow::Result<String> {
+        let file = KeyRingFile {
+            active_kid: self.active_kid.clone(),
+            signing_key_seed: URL_SAFE_NO_PAD.encode(self.active_signing_key.to_bytes()),
+            verifying_keys: self
+                .verifying_keys
+                .iter()
+                .map(|(kid, bytes)| (kid.clone(), URL_SAFE_NO_PAD.encode(bytes)))
+                .collect(),
+        };
+        Ok(serde_json::to_string_pretty(&file)?)
+    }
+
+    /// Reconstructs a ring from `to_json`'s output. Retired verification
+    /// keys round-trip along with the active signing key — rotation is only
+    /// meaningful if a token signed before a rotation still verifies after
+    /// the process that rotated it has restarted.
+    pub fn from_json(s: &str) -> anyhow::Result<KeyRing> {
+        let file: KeyRingFile = serde_json::from_str(s)?;
+        let seed = URL_SAFE_NO_PAD
+            .decode(&file.signing_key_seed)
+            .map_err(|e| anyhow::anyhow!("signing key seed is not valid base64url: {e}"))?;
+        let seed: [u8; 32] = seed
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("signing key seed must be exactly 32 bytes"))?;
+        let active_signing_key = SigningKey::from_bytes(&seed);
+
+        let mut verifying_keys = BTreeMap::new();
+        for (kid, encoded) in file.verifying_keys {
+            let raw = URL_SAFE_NO_PAD.decode(&encoded).map_err(|e| {
+                anyhow::anyhow!("verifying key for kid {kid} is not valid base64url: {e}")
+            })?;
+            let raw: [u8; 32] = raw.try_into().map_err(|_| {
+                anyhow::anyhow!("verifying key for kid {kid} must be exactly 32 bytes")
+            })?;
+            verifying_keys.insert(kid, raw);
+        }
+        Ok(KeyRing {
+            active_kid: file.active_kid,
+            active_signing_key,
+            verifying_keys,
+        })
+    }
+
+    /// Loads a ring from a file on disk — the only way the `kubeclaw-broker`
+    /// binary ever obtains one; it never generates its own (Task 10).
+    /// Refuses to read a file that is world-readable, but permits
+    /// group-readable: this file holds a plaintext private key, and the
+    /// threat model this check defends against is other users on a shared
+    /// host, or another container/pod entirely - `0o007` (reject any
+    /// "other" bit) still covers that. Group-read is not a meaningful
+    /// exposure here: a Kubernetes Secret volume is always root-owned, so
+    /// group-read plus `fsGroup` is the *only* way a non-root container can
+    /// ever read it, and the only processes sharing that group are other
+    /// containers in the same pod's own mount namespace - not a privilege
+    /// boundary this key needs to defend against.
+    ///
+    /// This was originally `mode & 0o077 != 0` (reject group- *or*
+    /// world-readable), which forces root: the sole permission combination
+    /// satisfying "group- and world-readable both forbidden" on a
+    /// root-owned Secret-volume file is 0400 read by root itself. That
+    /// made the one component holding every plaintext secret in the system
+    /// run as root - strictly worse than the world-readable file this check
+    /// was written to prevent. Relaxed after e2e testing against a real
+    /// Kubernetes Secret volume surfaced exactly that chain (Tasks 15/16).
+    pub fn load(path: &std::path::Path) -> anyhow::Result<KeyRing> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map_err(|e| anyhow::anyhow!("statting keyring at {}: {e}", path.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o007 != 0 {
+                anyhow::bail!(
+                    "refusing to load keyring at {}: mode {:o} is world-readable; it must be at most \
+                     0440 (owner/group read only) because it contains a plaintext private signing key",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("reading keyring at {}: {e}", path.display()))?;
+        KeyRing::from_json(&raw)
+    }
+
+    /// Mints a capability token naming exactly `creds` — no more, no
+    /// implicit "everything this principal could have". `workload` and
+    /// `principal` bind the token to who asked and on whose behalf; `ttl`
+    /// bounds its blast radius in time even if it leaks.
+    pub fn mint(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        let exp = (SystemTime::now() + ttl)
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
+            .as_secs() as i64;
+        let claims = Claims {
+            sub: principal.to_string(),
+            workload: workload.to_string(),
+            creds: creds.iter().map(|c| c.0.clone()).collect(),
+            exp,
+        };
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(self.active_kid.clone());
+
+        // `EncodingKey::from_ed_der` wants a PKCS8 DER private key — exactly
+        // what `SigningKey::to_pkcs8_der` produces — built fresh here since
+        // `EncodingKey` isn't something a `KeyRing` can store serializably.
+        let der = self
+            .active_signing_key
+            .to_pkcs8_der()
+            .map_err(|e| anyhow::anyhow!("PKCS8-encoding the active signing key: {e}"))?;
+        let encoding_key = EncodingKey::from_ed_der(der.as_bytes());
+        Ok(jsonwebtoken::encode(&header, &claims, &encoding_key)?)
+    }
+
+    /// Verifies signature, key freshness and expiry, fully fail-closed: an
+    /// unknown `kid`, a bad signature, or an expired token are all `Err`,
+    /// never a `Claims` with an empty or partial `creds`.
+    pub fn verify(&self, token: &str) -> anyhow::Result<Claims> {
+        let header = jsonwebtoken::decode_header(token)?;
+        let kid = header
+            .kid
+            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
+        let verifying_key_bytes = self
+            .verifying_keys
+            .get(&kid)
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
+
+        // `DecodingKey::from_ed_components` wants the raw 32-byte public key,
+        // base64url-encoded with no padding — the JWK `"x"` convention for
+        // OKP keys (RFC 8037) — built fresh here for the same reason as in
+        // `mint`: `DecodingKey` isn't something a `KeyRing` stores directly.
+        let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
+        let decoding_key = DecodingKey::from_ed_components(&x)
+            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+
+        // The broker mints and verifies on its own clock — there is no
+        // second host's clock skew to tolerate. Leeway would only widen the
+        // window in which an expired token remains usable, which is the
+        // opposite of what a credential broker wants.
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+
+        let data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
+        Ok(data.claims)
+    }
+
+    /// Adds a new active signing key under `new_kid`. The previous key stays
+    /// in the verification set (verify-only, never signs again) so tokens
+    /// minted moments before a rotation aren't stranded mid-flight — and,
+    /// via `to_json`, survives a restart too.
+    pub fn rotate(&mut self, new_kid: &str) {
+        let (signing_key, verifying_key_bytes) = fresh_keypair();
+        self.verifying_keys
+            .insert(new_kid.to_string(), verifying_key_bytes);
+        self.active_signing_key = signing_key;
+        self.active_kid = new_kid.to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::CredentialId;
+    use std::time::Duration;
+
+    #[test]
+    fn a_freshly_minted_token_verifies_and_carries_the_requested_creds() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .expect("mint should succeed");
+        let claims = ring
+            .verify(&token)
+            .expect("a freshly minted token should verify");
+        assert_eq!(claims.sub, "user:alice");
+        assert_eq!(claims.workload, "tool-abc123");
+        assert_eq!(claims.creds, vec!["anthropic".to_string()]);
+    }
+
+    #[test]
+    fn a_token_signed_by_a_retired_key_still_verifies() {
+        let mut ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        ring.rotate("k2");
+        // k1 is retired (no longer the active signing key) but a token it
+        // signed before rotation must not be stranded.
+        let claims = ring
+            .verify(&token)
+            .expect("a retired key must still verify existing tokens");
+        assert_eq!(claims.workload, "tool-abc123");
+    }
+
+    #[test]
+    fn a_token_signed_by_an_unknown_kid_does_not_verify() {
+        let ring_a = KeyRing::generate("k1");
+        let ring_b = KeyRing::generate("k2"); // an entirely separate ring of trust
+        let token = ring_b
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let err = ring_a
+            .verify(&token)
+            .expect_err("a kid ring_a never issued must not verify");
+        assert!(err.to_string().contains("unknown signing key id"));
+    }
+
+    #[test]
+    fn an_expired_token_is_rejected() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(0),
+            )
+            .unwrap();
+        // exp is truncated to whole seconds and verify() uses zero leeway;
+        // sleep past the second boundary so "now > exp" is unambiguous
+        // rather than a same-second race.
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(ring.verify(&token).is_err());
+    }
+
+    #[test]
+    fn a_tampered_payload_fails_signature_verification() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3, "a JWT is header.payload.signature");
+
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let mut claims_json: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        // Escalate our own privileges by adding a credential we were never
+        // granted. The signature was computed over the original payload, so
+        // this must be caught even though the resulting JSON is well-formed.
+        claims_json["creds"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("stolen-credential"));
+        let tampered_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims_json).unwrap());
+        let tampered = format!("{}.{}.{}", parts[0], tampered_payload, parts[2]);
+
+        assert!(ring.verify(&tampered).is_err());
+        // sanity: the original, untampered token still verifies fine.
+        assert!(ring.verify(&token).is_ok());
+    }
+
+    #[test]
+    fn keyring_round_trips_through_json_and_still_verifies() {
+        // This is the property the whole cross-process design rests on: the
+        // coordinator (M2) mints in one process, the broker verifies in
+        // another, and JSON on disk is the only thing connecting them.
+        let ring_a = KeyRing::generate("k1");
+        let token = ring_a
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let ring_b = KeyRing::from_json(&ring_a.to_json().unwrap()).unwrap();
+        let claims = ring_b
+            .verify(&token)
+            .expect("a token minted by ring_a must verify under ring_b");
+        assert_eq!(claims.workload, "tool-abc123");
+    }
+
+    #[test]
+    fn retired_keys_survive_a_json_round_trip() {
+        let mut ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc123",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        ring.rotate("k2");
+        let reloaded = KeyRing::from_json(&ring.to_json().unwrap()).unwrap();
+        // k1 was retired before the round trip; rotation is worthless if a
+        // restart silently drops what it retired.
+        let claims = reloaded
+            .verify(&token)
+            .expect("a retired key must survive a JSON round trip, not just an in-memory rotation");
+        assert_eq!(claims.workload, "tool-abc123");
+    }
+
+    #[test]
+    fn loading_a_world_readable_keyring_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ring = KeyRing::generate("k1");
+        let path =
+            std::env::temp_dir().join(format!("kubeclaw-keyring-test-{}.json", std::process::id()));
+        std::fs::write(&path, ring.to_json().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = KeyRing::load(&path).expect_err("a world-readable keyring file must be refused");
+        assert!(err.to_string().contains("world-readable"));
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn loading_a_group_readable_keyring_file_is_accepted() {
+        // Pins the property that stops someone reverting to the old
+        // `mode & 0o077 != 0` check and silently forcing the broker back
+        // onto root: a Kubernetes Secret volume is always root-owned, so
+        // group-read (via `fsGroup`) is the *only* way a non-root container
+        // can read this file at all. Rejecting it here would make non-root
+        // operation impossible again.
+        use std::os::unix::fs::PermissionsExt;
+
+        let ring = KeyRing::generate("k1");
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-keyring-test-group-readable-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, ring.to_json().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
+
+        KeyRing::load(&path).expect("a group-readable (0440) keyring file must be accepted");
+
+        std::fs::remove_file(&path).unwrap();
+    }
+}

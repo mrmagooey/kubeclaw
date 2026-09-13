@@ -190,10 +190,21 @@ credentials but never *extract* them.
 ### 5.1 Pieces
 
 **Catalog** — operator-declared upstreams, carried over from v1's `CatalogEntry`
-because that part worked: `id`, upstream `host`/`port`, credential position
-(header or body), and `base_url_envs` (the env vars that point a workload's SDK
-at the broker instead of the real service). A catalog entry with no credential
-is a *passthrough* route (§3.1).
+because that part worked: `id`, upstream `host`/`port`, an optional `scheme`
+(`https` by default), credential position (header or body), and `base_url_envs`
+(the env vars that point a workload's SDK at the broker instead of the real
+service). A catalog entry with no credential is a *passthrough* route (§3.1).
+
+**Amended 2026-09-12.** `scheme` was added after the e2e work found the broker
+could only ever reach publicly-CA-signed HTTPS hosts: the upstream URL was
+hardcoded to `https://` and the client carried no custom trust store. That
+made it structurally unable to front an in-cluster service on plain HTTP,
+which is a primary use case — a RAG capability or an internal API is normally
+reached over the cluster network, not the public internet. The default stays
+`https`, so nothing about the workload→broker leg changes: that leg is still
+plain HTTP, which is what allows header stamping without distributing a MITM
+CA. Trusting a *private* CA for a self-signed HTTPS upstream remains
+unsupported and is deferred to M2.
 
 **Capability token** — when the coordinator creates a tool Job, or a channel or
 capability Deployment, it mints a short-lived signed token listing the
@@ -273,7 +284,9 @@ nothing has to discover anything and adapters may run outside the cluster.
 
 ```proto
 service ChannelService {
-  rpc Connect(stream ChannelMsg) returns (stream CoordinatorMsg);
+  // Named Session, not Connect: tonic generates a `connect(dst)` client
+  // constructor, and an rpc named Connect collides with it (E0592).
+  rpc Session(stream ChannelMsg) returns (stream CoordinatorMsg);
 }
 
 // channel → coordinator

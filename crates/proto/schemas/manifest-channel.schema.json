@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ChannelManifest",
+  "type": "object",
+  "required": ["type", "image", "credential_mode", "verified_identity", "features"],
+  "additionalProperties": false,
+  "properties": {
+    "type": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
+    "credential_mode": { "enum": ["brokered", "local"] },
+    "verified_identity": { "type": "boolean" },
+    "features": {
+      "type": "object",
+      "required": ["streaming", "attachments", "threads", "reactions",
+                   "max_message_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "streaming": { "type": "boolean" },
+        "attachments": { "type": "boolean" },
+        "threads": { "type": "boolean" },
+        "reactions": { "type": "boolean" },
+        "max_message_bytes": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

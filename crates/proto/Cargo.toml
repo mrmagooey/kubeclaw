@@ -1,0 +1,15 @@
+[package]
+name = "kubeclaw-proto"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+prost = "0.13"
+tonic = "0.12"
+serde_json.workspace = true
+jsonschema = "0.26"
+once_cell = "1"
+
+[build-dependencies]
+tonic-build = { version = "0.12", features = ["prost"] }
+protoc-bin-vendored = "3"

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BrokerCatalog",
+  "type": "object",
+  "required": ["entries"],
+  "additionalProperties": false,
+  "properties": {
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "host", "port", "position", "base_url_envs"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "host": { "type": "string", "minLength": 1 },
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "scheme": { "enum": ["http", "https"], "default": "https" },
+          "position": { "enum": ["header", "body"] },
+          "base_url_envs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "credential_ref": {
+            "type": "object",
+            "required": ["kind", "name", "key"],
+            "additionalProperties": false,
+            "properties": {
+              "kind": { "const": "Secret" },
+              "name": { "type": "string", "minLength": 1 },
+              "key": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

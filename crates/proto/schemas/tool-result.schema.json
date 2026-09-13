@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolResult",
+  "type": "object",
+  "required": ["content"],
+  "additionalProperties": false,
+  "properties": {
+    "isError": { "type": "boolean", "default": false },
+    "content": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "enum": ["text", "image", "audio", "resource"] },
+          "text": { "type": "string" },
+          "data": { "type": "string" },
+          "mimeType": { "type": "string" }
+        },
+        "allOf": [{
+          "if": { "properties": { "type": { "const": "text" } } },
+          "then": { "required": ["text"] }
+        }]
+      }
+    }
+  }
+}
