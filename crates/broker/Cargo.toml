@@ -2,3 +2,13 @@
 name = "kubeclaw-broker"
 edition.workspace = true
 version.workspace = true
+
+[dependencies]
+kubeclaw-proto = { path = "../proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+jsonwebtoken = "9"
+ed25519-dalek = { version = "2", features = ["alloc", "pkcs8", "rand_core"] }
+rand = "0.8"
+base64 = "0.22"
