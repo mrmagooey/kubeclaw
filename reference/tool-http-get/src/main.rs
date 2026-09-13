@@ -51,6 +51,17 @@ fn read_token(path: &str) -> anyhow::Result<String> {
 /// the capability token as `Authorization: Bearer` (as this tool did before
 /// this was caught by e2e testing) makes the broker see no token at all and
 /// reject every request with 401, valid or expired alike.
+///
+/// Deliberately a local literal, not an import of `kubeclaw_proto::TOKEN_HEADER`,
+/// even though this workspace could reach across and import it: this crate
+/// stands in for a *third-party* tool author, who can never depend on our
+/// internal crates and can only get this value from published documentation.
+/// If this were an import, this reference implementation would stop
+/// demonstrating what an outside author actually has to do. The guard
+/// against the two copies drifting isn't a shared type here — it's e2e
+/// assertion 2 (the credentialled route stamping the real secret), which
+/// runs this real tool against the real broker in a cluster and fails if
+/// the header names ever disagree.
 const TOKEN_HEADER: &str = "x-kubeclaw-token";
 
 /// Upstream failures (4xx/5xx, connection errors) are reported as a normal
@@ -146,6 +157,15 @@ mod tests {
     /// upstream, never a real broker. Pin the wire contract here so a future
     /// change can't reintroduce the mismatch without a fast, cluster-free
     /// test catching it.
+    ///
+    /// This is a different job from the broker/proto side's compile-time
+    /// share: `TOKEN_HEADER` here is a literal, not an import, so nothing
+    /// stops it being edited independently of the broker's copy. This test
+    /// is what makes that edit visible fast — it fails the moment the local
+    /// literal (the published wire value, as this tool sends it) no longer
+    /// matches what it's asserting against. It cannot catch the broker's
+    /// copy drifting the other way; only the e2e run against a real broker
+    /// covers that direction.
     ///
     /// Inspects the mock server's recorded request directly, rather than a
     /// second mock matching on header presence: a mock that requires a
