@@ -6,7 +6,11 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ContainerAsync;
 
-async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
+/// Starts a fresh Postgres container and returns its connection URL, without
+/// opening an in-process connection. Used by tests that need to hand the
+/// URL to a *subprocess* (the `kubeclaw-store` binary) rather than to a
+/// `PgPool` in this process.
+async fn test_database_url() -> (String, ContainerAsync<Postgres>) {
     let container = Postgres::default()
         .start()
         .await
@@ -16,6 +20,11 @@ async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
         .await
         .expect("get mapped port");
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    (url, container)
+}
+
+async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
+    let (url, container) = test_database_url().await;
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&url)
@@ -395,5 +404,98 @@ async fn seed_admin_creates_a_working_local_admin_and_is_not_silently_repeatable
     assert!(
         second.is_err(),
         "seeding an existing username must fail, not silently reset the password"
+    );
+}
+
+#[test]
+fn seed_rejects_both_password_flags_at_once() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+        .args([
+            "--database-url",
+            "postgres://ignored/ignored",
+            "seed",
+            "--admin-username",
+            "admin",
+            "--admin-password",
+            "correct horse battery staple",
+            "--admin-password-stdin",
+        ])
+        .output()
+        .expect("run kubeclaw-store binary");
+
+    assert!(
+        !output.status.success(),
+        "seed must fail when both password flags are given, got exit status {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--admin-password") && stderr.contains("--admin-password-stdin"),
+        "clap must report the conflicting password flags, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn seed_admin_password_stdin_seeds_a_working_admin_without_touching_argv() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (url, _container) = test_database_url().await;
+
+    // The binary itself owns running migrations against a fresh database;
+    // here we only need a pool afterwards to inspect what it stored.
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+        .args([
+            "--database-url",
+            &url,
+            "seed",
+            "--admin-username",
+            "admin",
+            "--admin-password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kubeclaw-store");
+
+    child
+        .stdin
+        .take()
+        .expect("child stdin must be piped")
+        .write_all(b"correct horse battery staple\n")
+        .expect("write password to child stdin");
+
+    let output = child
+        .wait_with_output()
+        .expect("wait for kubeclaw-store to exit");
+    assert!(
+        output.status.success(),
+        "seed via --admin-password-stdin must succeed, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // this is the assertion that proves the leak-free path is real: the
+    // password piped over stdin actually made it into the stored hash,
+    // never having appeared in this process's argv.
+    let stored_hash: String =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE username = 'admin'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let parsed = argon2::password_hash::PasswordHash::new(&stored_hash)
+        .expect("stored hash must be a valid argon2 hash string");
+    assert!(
+        argon2::Argon2::default()
+            .verify_password(b"correct horse battery staple", &parsed)
+            .is_ok(),
+        "the stored hash must verify against the password piped via stdin"
     );
 }
