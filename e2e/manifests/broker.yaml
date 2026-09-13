@@ -69,26 +69,22 @@ spec:
       # Kubernetes API access at all — it reads credentials from mounted
       # Secret files, never from the apiserver.
       automountServiceAccountToken: false
+      # Kubernetes Secret volume files are always root-owned; there is no
+      # way to change that owning UID, only the *group*, via fsGroup. This
+      # is what lets the image's own `USER nonroot` (uid/gid 65532) read the
+      # signing-key file at all: fsGroup makes the mounted file's group
+      # 65532, and `KeyRing::load` (crates/broker/src/token.rs) accepts
+      # group-readable (0440) as of the 2026-09-12 fix - it originally
+      # rejected group-*or*-world-readable, which forced this container to
+      # run as root (the only UID that could ever satisfy 0400 on a
+      # root-owned file), strictly worse than the world-readable file the
+      # check existed to prevent. Verified directly against this cluster.
+      securityContext:
+        fsGroup: 65532
       containers:
         - name: broker
           image: kubeclaw-broker:e2e
           imagePullPolicy: Never
-          # crates/broker/src/token.rs's KeyRing::load deliberately refuses
-          # to read a keyring file that is anything but exactly mode 0400
-          # (owner-read-only) - it holds a plaintext private signing key.
-          # Kubernetes Secret volume files are always owned by root, and
-          # Kubernetes has no mechanism to change that owning UID (only the
-          # *group*, via fsGroup) - so a 0400 file from a Secret volume can
-          # only ever be read by a process running as root. This Dockerfile
-          # defaults to `USER nonroot`, mirroring reference/tool-http-get's
-          # hardening, but that default is incompatible with the broker's
-          # own strict permission check against a real Secret mount -
-          # verified directly against this cluster ("Permission denied"
-          # reading a correctly-0400 keyring as UID 65532). Overriding to
-          # root here is what makes those two already-shipped, individually
-          # correct pieces of code able to run together at all.
-          securityContext:
-            runAsUser: 0
           ports:
             - containerPort: 8443
           env:
@@ -146,15 +142,16 @@ spec:
             # this file from a later Secret update, so there's no path by
             # which a running broker's key could be swapped out from under it.
             secretName: broker-signing-key
-            # A Secret volume's default file mode is 0644 (group/world
-            # readable). `KeyRing::load` deliberately refuses to read a
-            # keyring file that isn't exactly 0400, since it holds a
-            # plaintext private signing key - verified against a real
-            # cluster, where the default mode made the broker crash-loop
-            # with "refusing to load keyring ... mode 644 is group- or
-            # world-readable". 0400 (octal, per Kubernetes' YAML convention
-            # for this field) matches what `load` requires.
-            defaultMode: 0400
+            # A Secret volume's default file mode is 0644 (group *and*
+            # world readable) - verified against a real cluster, where that
+            # default made the broker crash-loop with "refusing to load
+            # keyring ... mode 644 is world-readable". `KeyRing::load`
+            # rejects world-readable but permits group-readable (as of the
+            # 2026-09-12 fix), and combined with the pod's `fsGroup: 65532`
+            # above, 0440 (octal, per Kubernetes' YAML convention for this
+            # field) is exactly what lets the image's non-root `nonroot`
+            # user read this file without ever needing to run as root.
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service

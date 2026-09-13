@@ -133,9 +133,25 @@ impl KeyRing {
 
     /// Loads a ring from a file on disk — the only way the `kubeclaw-broker`
     /// binary ever obtains one; it never generates its own (Task 10).
-    /// Refuses to read a file that is group- or world-readable: this file
-    /// holds a plaintext private key, and a permissive mode is the cheapest,
-    /// most common way an operator's Secret mount goes wrong.
+    /// Refuses to read a file that is world-readable, but permits
+    /// group-readable: this file holds a plaintext private key, and the
+    /// threat model this check defends against is other users on a shared
+    /// host, or another container/pod entirely - `0o007` (reject any
+    /// "other" bit) still covers that. Group-read is not a meaningful
+    /// exposure here: a Kubernetes Secret volume is always root-owned, so
+    /// group-read plus `fsGroup` is the *only* way a non-root container can
+    /// ever read it, and the only processes sharing that group are other
+    /// containers in the same pod's own mount namespace - not a privilege
+    /// boundary this key needs to defend against.
+    ///
+    /// This was originally `mode & 0o077 != 0` (reject group- *or*
+    /// world-readable), which forces root: the sole permission combination
+    /// satisfying "group- and world-readable both forbidden" on a
+    /// root-owned Secret-volume file is 0400 read by root itself. That
+    /// made the one component holding every plaintext secret in the system
+    /// run as root - strictly worse than the world-readable file this check
+    /// was written to prevent. Relaxed after e2e testing against a real
+    /// Kubernetes Secret volume surfaced exactly that chain (Tasks 15/16).
     pub fn load(path: &std::path::Path) -> anyhow::Result<KeyRing> {
         #[cfg(unix)]
         {
@@ -144,10 +160,10 @@ impl KeyRing {
                 .map_err(|e| anyhow::anyhow!("statting keyring at {}: {e}", path.display()))?
                 .permissions()
                 .mode();
-            if mode & 0o077 != 0 {
+            if mode & 0o007 != 0 {
                 anyhow::bail!(
-                    "refusing to load keyring at {}: mode {:o} is group- or world-readable; it must be 0400 \
-                     because it contains a plaintext private signing key",
+                    "refusing to load keyring at {}: mode {:o} is world-readable; it must be at most \
+                     0440 (owner/group read only) because it contains a plaintext private signing key",
                     path.display(),
                     mode & 0o777
                 );
@@ -404,9 +420,31 @@ mod tests {
         std::fs::write(&path, ring.to_json().unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let err =
-            KeyRing::load(&path).expect_err("a group/world-readable keyring file must be refused");
-        assert!(err.to_string().contains("group- or world-readable"));
+        let err = KeyRing::load(&path).expect_err("a world-readable keyring file must be refused");
+        assert!(err.to_string().contains("world-readable"));
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn loading_a_group_readable_keyring_file_is_accepted() {
+        // Pins the property that stops someone reverting to the old
+        // `mode & 0o077 != 0` check and silently forcing the broker back
+        // onto root: a Kubernetes Secret volume is always root-owned, so
+        // group-read (via `fsGroup`) is the *only* way a non-root container
+        // can read this file at all. Rejecting it here would make non-root
+        // operation impossible again.
+        use std::os::unix::fs::PermissionsExt;
+
+        let ring = KeyRing::generate("k1");
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-keyring-test-group-readable-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, ring.to_json().unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
+
+        KeyRing::load(&path).expect("a group-readable (0440) keyring file must be accepted");
 
         std::fs::remove_file(&path).unwrap();
     }
