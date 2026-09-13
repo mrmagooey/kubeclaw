@@ -73,6 +73,22 @@ spec:
         - name: broker
           image: kubeclaw-broker:e2e
           imagePullPolicy: Never
+          # crates/broker/src/token.rs's KeyRing::load deliberately refuses
+          # to read a keyring file that is anything but exactly mode 0400
+          # (owner-read-only) - it holds a plaintext private signing key.
+          # Kubernetes Secret volume files are always owned by root, and
+          # Kubernetes has no mechanism to change that owning UID (only the
+          # *group*, via fsGroup) - so a 0400 file from a Secret volume can
+          # only ever be read by a process running as root. This Dockerfile
+          # defaults to `USER nonroot`, mirroring reference/tool-http-get's
+          # hardening, but that default is incompatible with the broker's
+          # own strict permission check against a real Secret mount -
+          # verified directly against this cluster ("Permission denied"
+          # reading a correctly-0400 keyring as UID 65532). Overriding to
+          # root here is what makes those two already-shipped, individually
+          # correct pieces of code able to run together at all.
+          securityContext:
+            runAsUser: 0
           ports:
             - containerPort: 8443
           env:
@@ -81,8 +97,18 @@ spec:
             - name: KUBECLAW_SECRETS_DIR
               value: /var/run/secrets/kubeclaw
           volumeMounts:
+            # Both catalog.json and keyring.json land in the same directory
+            # (/etc/kubeclaw) via subPath rather than mounting the ConfigMap
+            # as a whole directory there: a whole-directory volume mount at
+            # /etc/kubeclaw plus a second, subPath-mounted file nested inside
+            # it fails at the container-runtime level (`runc create failed:
+            # ... not a directory: Are you trying to mount a directory onto
+            # a file (or vice-versa)?`) - verified against this exact
+            # distroless base image. Two subPath mounts into an otherwise
+            # unmounted directory avoids the conflict entirely.
             - name: catalog
-              mountPath: /etc/kubeclaw
+              mountPath: /etc/kubeclaw/catalog.json
+              subPath: catalog.json
               readOnly: true
             - name: broker-credentials
               mountPath: /var/run/secrets/kubeclaw/broker-credentials
@@ -120,6 +146,15 @@ spec:
             # this file from a later Secret update, so there's no path by
             # which a running broker's key could be swapped out from under it.
             secretName: broker-signing-key
+            # A Secret volume's default file mode is 0644 (group/world
+            # readable). `KeyRing::load` deliberately refuses to read a
+            # keyring file that isn't exactly 0400, since it holds a
+            # plaintext private signing key - verified against a real
+            # cluster, where the default mode made the broker crash-loop
+            # with "refusing to load keyring ... mode 644 is group- or
+            # world-readable". 0400 (octal, per Kubernetes' YAML convention
+            # for this field) matches what `load` requires.
+            defaultMode: 0400
 ---
 apiVersion: v1
 kind: Service
