@@ -9,6 +9,7 @@ pub mod ids;
 pub mod jobs;
 pub mod llm;
 pub mod quota;
+pub mod schedule;
 pub mod turn;
 
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};

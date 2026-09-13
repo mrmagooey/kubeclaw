@@ -1,0 +1,580 @@
+use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::schedule::handle_schedule_turn;
+use kubeclaw_coordinator::turn::TurnContext;
+use kubeclaw_store::conversation::load_or_create_conversation;
+use kubeclaw_store::PrincipalId;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::PgPool;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+/// One Postgres container, shared by every test in this binary.
+///
+/// The original design started a fresh testcontainers Postgres per test.
+/// Under parallel `cargo test` (the default), 7-8 concurrent `docker run`s
+/// contend for something on the host and a random subset blow the
+/// testcontainers 60s startup timeout -- a different test fails on every
+/// run, the textbook signature of resource contention rather than a product
+/// defect (confirmed: `--test-threads=1` was consistently green). One
+/// container removes the contention.
+///
+/// Isolation is per-Postgres-*schema*, not just per-row unique keys: several
+/// queries this module exercises (`due_schedules` in particular) have no
+/// per-caller WHERE clause at all -- they scan every due row in the
+/// connection's search_path. Two tests sharing one schema could each fire
+/// the other's "due now" schedule out from under it. Giving every test its
+/// own schema (via `search_path`) makes that structurally impossible: each
+/// test's connection only ever sees its own tables, on the same shared
+/// container, so tests stay parallel-safe without becoming
+/// container-safe-by-luck.
+///
+/// ponytail: a `OnceCell` + one bootstrap `CREATE EXTENSION` is the whole
+/// fix; no need for a container-pool crate or a `#[ctor]`-style global
+/// fixture. Upgrade path: if a future test needs to see another test's
+/// rows on purpose, that test doesn't belong in this shared-container model
+/// and should get its own container back.
+static SHARED_PG: tokio::sync::OnceCell<(
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+    String,
+)> = tokio::sync::OnceCell::const_new();
+
+async fn shared_base_url() -> &'static str {
+    let (_container, url) = SHARED_PG
+        .get_or_init(|| async {
+            let container = Postgres::default()
+                .start()
+                .await
+                .expect("start postgres container");
+            let port = container
+                .get_host_port_ipv4(5432)
+                .await
+                .expect("mapped port");
+            let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+
+            // pgcrypto (for gen_random_uuid(), used throughout the schema
+            // migrations) is installed once, explicitly into `public`,
+            // regardless of which test's schema happens to run migrations
+            // first. Every test's search_path includes `public` as a
+            // fallback below, so this makes gen_random_uuid() visible to
+            // every schema without each one reinstalling the extension.
+            let bootstrap = PgPool::connect(&url)
+                .await
+                .expect("bootstrap-connect to test postgres");
+            sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public")
+                .execute(&bootstrap)
+                .await
+                .expect("create pgcrypto extension");
+            bootstrap.close().await;
+
+            (container, url)
+        })
+        .await;
+    url
+}
+
+/// A fresh, empty, fully-migrated schema on the shared container -- this
+/// test's private namespace. Each caller gets a distinct schema name, so
+/// concurrent tests never see each other's tables.
+async fn test_pool() -> PgPool {
+    let base_url = shared_base_url().await;
+    let schema = format!("test_{}", Uuid::new_v4().simple());
+
+    let bootstrap = PgPool::connect(base_url)
+        .await
+        .expect("bootstrap-connect to test postgres");
+    sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        .execute(&bootstrap)
+        .await
+        .expect("create test schema");
+    bootstrap.close().await;
+
+    let opts: PgConnectOptions = base_url
+        .parse::<PgConnectOptions>()
+        .expect("parse shared postgres url")
+        .options([("search_path", format!("{schema},public"))]);
+    let pool = PgPool::connect_with(opts)
+        .await
+        .expect("connect to test postgres schema");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    pool
+}
+
+async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(id)
+    .bind(username)
+    .bind(format!("{username}@example.com"))
+    .execute(pool)
+    .await
+    .expect("insert user");
+    PrincipalId(id)
+}
+
+/// Registers a channel type and instance in one call -- every test in this
+/// file needs a real `channel_instance` row (`channel_instance.type` FKs to
+/// `channel_manifest.type`; see crates/store/tests/migrations.rs for the
+/// same two-step insert).
+async fn insert_channel(pool: &PgPool, instance_id: &str) {
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('test-channel',
+                   'ghcr.io/kubeclaw/test-channel@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                   'brokered', true)
+           ON CONFLICT (type) DO NOTHING"#,
+    )
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ($1, 'test-channel', '{}'::jsonb)",
+    )
+    .bind(instance_id)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+#[tokio::test]
+async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context_not_arguments() {
+    let pool = test_pool().await;
+
+    let real_principal = insert_user(&pool, "real-user").await;
+    let attacker_principal = insert_user(&pool, "someone-else").await;
+    insert_channel(&pool, "the-real-channel").await;
+    let conversation = load_or_create_conversation(&pool, "the-real-channel", "the-real-conv")
+        .await
+        .expect("load_or_create_conversation");
+
+    let ctx = TurnContext {
+        conversation,
+        principal: real_principal,
+        channel_instance: "the-real-channel".to_string(),
+        conversation_ref: "the-real-conv".to_string(),
+        turn_id: TurnId("turn-1".to_string()),
+    };
+
+    // The model's tool-call arguments try to smuggle a different principal,
+    // conversation and channel through the very fields the tool schema
+    // exposes as free-form JSON. `at` is set to "now" so the resulting
+    // schedule is immediately due, which lets this test inspect it via
+    // `due_schedules` without depending on any cron-parsing behaviour.
+    let now = chrono::Utc::now();
+    let injected_args = serde_json::json!({
+        "payload": "check the fare",
+        "at": now.to_rfc3339(),
+        "principal": attacker_principal.0.to_string(),
+        "conversation_ref": "an-attacker-controlled-conversation",
+        "channel_instance": "an-attacker-controlled-channel",
+    });
+
+    let result = handle_schedule_turn(&pool, &ctx, injected_args)
+        .await
+        .expect("handle_schedule_turn must succeed despite the extra fields");
+    let schedule_id = result["schedule_id"]
+        .as_str()
+        .expect("result must carry a schedule_id");
+
+    let due = kubeclaw_store::schedule::due_schedules(&pool, now + chrono::Duration::seconds(1))
+        .await
+        .expect("due_schedules");
+    let row = due
+        .iter()
+        .find(|r| r.id.0.to_string() == schedule_id)
+        .expect("the created schedule must be due");
+
+    // This is the assertion the whole feature exists for: the row carries
+    // the TURN's identity, never the arguments'.
+    assert_eq!(
+        row.principal, real_principal,
+        "principal must be pinned from TurnContext, never taken from tool arguments"
+    );
+    assert_ne!(row.principal, attacker_principal);
+    assert_eq!(row.channel_instance, "the-real-channel");
+    assert_eq!(row.conversation_ref, "the-real-conv");
+    assert_eq!(row.payload, "check the fare");
+}
+
+use kubeclaw_coordinator::jobs::FakeJobRunner;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::schedule::{fire_due_schedules, FireOutcome};
+use kubeclaw_coordinator::turn::{OutboundSink, TurnDeps};
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::schedule::create_schedule;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A no-op `OutboundSink`. None of the fire-time tests below inspect what
+/// was sent to a channel -- they assert on `FireOutcome` and on database
+/// state (`authz_audit`, `schedule.failed_reason`) -- so this only needs to
+/// satisfy `TurnDeps`'s field, not record anything.
+#[derive(Default)]
+struct NoopSink;
+
+#[async_trait::async_trait]
+impl OutboundSink for NoopSink {
+    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, _text_delta: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _turn_id: &str,
+        _text: &str,
+        _error: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+async fn grant_role(
+    pool: &PgPool,
+    subject_kind: &str,
+    subject_id: &str,
+    verb: &str,
+    resource: &str,
+) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .expect("insert role_binding");
+}
+
+/// A `TurnDeps` wired for these tests: a real `SqlPolicyEngine` against the
+/// same test database (fire-time authorization must be real, per M2a §6.2),
+/// a `FakeLlm` scripted to answer exactly one turn, and a `FakeJobRunner`
+/// that need not run any tools for these tests.
+///
+/// Deviates from the brief's sample in two ways forced by the real,
+/// already-committed types (standing instruction: a real constraint
+/// outranks a fixture sample when they disagree):
+/// - `FakeJobRunner` has no `Default` impl (`crates/coordinator/src/jobs/fake.rs`
+///   only exposes `new(HashMap<String, JobResult>)`); `new(HashMap::new())`
+///   is the equivalent empty runner.
+/// - `TurnDeps` (`crates/coordinator/src/turn/mod.rs`) has four more fields
+///   than the brief's sample constructs -- `outbound`, `builtins`, `model`,
+///   `history_cap` -- because `run_turn` needs all of them. `outbound` gets
+///   the `NoopSink` above; `builtins` is empty (these tests never call
+///   `schedule_turn` mid-turn); `model`/`history_cap` are arbitrary but
+///   valid.
+fn test_deps(pool: PgPool) -> TurnDeps {
+    TurnDeps {
+        policy: Arc::new(SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(FakeLlm::scripted(vec![vec![
+            StreamEvent::TextDelta("the fare is unchanged".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]])),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: Arc::new(NoopSink),
+        builtins: vec![],
+        model: "test-model".to_string(),
+        history_cap: 100,
+        pool,
+    }
+}
+
+/// The resource string every fire-time `authorize()` call in `fire_one`
+/// checks. Exposed here so tests can grant/withhold exactly that resource.
+fn schedule_resource(id: kubeclaw_store::schedule::ScheduleId) -> String {
+    format!("schedule:{}", id.0)
+}
+
+async fn schedule_failed_reason(
+    pool: &PgPool,
+    id: kubeclaw_store::schedule::ScheduleId,
+) -> Option<String> {
+    sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .expect("schedule row must exist")
+}
+
+async fn deny_audit_row_exists(pool: &PgPool, principal: PrincipalId, resource: &str) -> bool {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource = $2 AND verdict = 'deny'",
+    )
+    .bind(principal.0)
+    .bind(resource)
+    .fetch_one(pool)
+    .await
+    .expect("query authz_audit");
+    count > 0
+}
+
+/// Baseline fixture shared by every fire-time test: an active principal
+/// holding `invoke` on the schedule's own resource, a channel instance whose
+/// ceiling also permits it, a conversation the schedule points at, and the
+/// schedule itself, due now. Returns everything a test needs to then break
+/// exactly one property.
+async fn due_schedule_fixture(
+    pool: &PgPool,
+) -> (PrincipalId, String, kubeclaw_store::schedule::ScheduleId) {
+    let principal = insert_user(pool, &format!("user-{}", Uuid::new_v4())).await;
+    let channel = format!("channel-{}", Uuid::new_v4());
+    insert_channel(pool, &channel).await;
+    load_or_create_conversation(pool, &channel, "watch-conv")
+        .await
+        .expect("load_or_create_conversation");
+
+    let schedule_id = create_schedule(
+        pool,
+        principal,
+        &channel,
+        "watch-conv",
+        "check the fare",
+        kubeclaw_store::schedule::Trigger::OneShot(chrono::Utc::now()),
+    )
+    .await
+    .expect("create_schedule");
+
+    let resource = schedule_resource(schedule_id);
+    grant_role(pool, "user", &principal.0.to_string(), "invoke", &resource).await;
+    grant_role(pool, "channel_instance", &channel, "invoke", &resource).await;
+
+    (principal, channel, schedule_id)
+}
+
+async fn fire_now(
+    deps: &TurnDeps,
+    schedule_id: kubeclaw_store::schedule::ScheduleId,
+) -> FireOutcome {
+    let results = fire_due_schedules(deps, chrono::Utc::now() + chrono::Duration::seconds(1))
+        .await
+        .expect("fire_due_schedules");
+    results
+        .into_iter()
+        .find(|(id, _)| *id == schedule_id)
+        .map(|(_, outcome)| outcome)
+        .expect("the fixture schedule must be due")
+}
+
+#[tokio::test]
+async fn a_due_schedule_with_no_pending_delivery_runs() {
+    // The positive control for `suppressed_while_a_prior_result_is_pending`
+    // below: without this test, a scheduler that suppressed EVERY firing
+    // (not just ones with a pending result) would still pass that test.
+    let pool = test_pool().await;
+    let (_principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert_eq!(outcome, FireOutcome::Ran);
+}
+
+#[tokio::test]
+async fn suppressed_while_a_prior_result_is_pending() {
+    let pool = test_pool().await;
+    let (principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
+    kubeclaw_store::schedule::set_pending_delivery(&pool, schedule_id, true)
+        .await
+        .expect("set_pending_delivery");
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert_eq!(outcome, FireOutcome::Suppressed);
+
+    // Suppression is not a deny: no audit row, and the schedule is not
+    // marked failed. It is an expected, routine outcome (M2a spec §6.3).
+    let resource = schedule_resource(schedule_id);
+    assert!(!deny_audit_row_exists(&pool, principal, &resource).await);
+    assert_eq!(schedule_failed_reason(&pool, schedule_id).await, None);
+}
+
+#[tokio::test]
+async fn deny_case_revoked_grant() {
+    let pool = test_pool().await;
+    let principal = insert_user(&pool, &format!("user-{}", Uuid::new_v4())).await;
+    let channel = format!("channel-{}", Uuid::new_v4());
+    insert_channel(&pool, &channel).await;
+    load_or_create_conversation(&pool, &channel, "watch-conv")
+        .await
+        .expect("load_or_create_conversation");
+    let schedule_id = create_schedule(
+        &pool,
+        principal,
+        &channel,
+        "watch-conv",
+        "check the fare",
+        kubeclaw_store::schedule::Trigger::OneShot(chrono::Utc::now()),
+    )
+    .await
+    .expect("create_schedule");
+    // Deliberately no grant at all for this principal: this is the "grant
+    // was revoked" case (indistinguishable, from `authorize()`'s point of
+    // view, from a grant that was never given -- both are "no matching
+    // role_permission row today", which is exactly the point: fire-time
+    // authorization checks CURRENT state, not a snapshot from creation time).
+    let resource = schedule_resource(schedule_id);
+    grant_role(&pool, "channel_instance", &channel, "invoke", &resource).await;
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert!(matches!(outcome, FireOutcome::Denied(_)));
+    assert!(deny_audit_row_exists(&pool, principal, &resource).await);
+    assert!(schedule_failed_reason(&pool, schedule_id).await.is_some());
+}
+
+#[tokio::test]
+async fn deny_case_narrowed_channel_ceiling() {
+    let pool = test_pool().await;
+    let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;
+    // Narrow the channel's ceiling out from under the already-granted
+    // principal: delete the channel_instance's role_binding rows without
+    // touching the principal's own grant.
+    sqlx::query(
+        "DELETE FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = $1",
+    )
+    .bind(&channel)
+    .execute(&pool)
+    .await
+    .expect("narrow the ceiling");
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert!(matches!(outcome, FireOutcome::Denied(_)));
+    let resource = schedule_resource(schedule_id);
+    assert!(deny_audit_row_exists(&pool, principal, &resource).await);
+    assert!(schedule_failed_reason(&pool, schedule_id).await.is_some());
+}
+
+#[tokio::test]
+async fn deny_case_deactivated_principal() {
+    let pool = test_pool().await;
+    let (principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(principal.0)
+        .execute(&pool)
+        .await
+        .expect("deactivate principal");
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert!(matches!(outcome, FireOutcome::Denied(_)));
+    let resource = schedule_resource(schedule_id);
+    assert!(deny_audit_row_exists(&pool, principal, &resource).await);
+    assert!(schedule_failed_reason(&pool, schedule_id).await.is_some());
+}
+
+#[tokio::test]
+async fn deny_case_deleted_channel_instance() {
+    let pool = test_pool().await;
+    let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;
+    // Delete the channel_instance row itself, leaving its role_binding
+    // ceiling rows in place. This is deliberate: role_binding.subject_id has
+    // no foreign key to channel_instance (crates/store/migrations/0002_rbac.sql),
+    // so the stale grant would make `authorize()` alone say Allow. This test
+    // exists specifically to catch a regression where the explicit
+    // channel-existence check in `fire_one` is removed as "redundant" with
+    // `authorize()` -- it is not redundant, and this is the proof.
+    //
+    // `schedule.channel_instance_id` is ALSO `REFERENCES channel_instance(id)
+    // ON DELETE CASCADE` (crates/store/migrations/0006_schedule.sql) -- a
+    // plain `DELETE FROM channel_instance` here would cascade-delete this
+    // very schedule row along with it, so there would be nothing left for
+    // `due_schedules` to find and this test would panic on "the fixture
+    // schedule must be due" before ever reaching `fire_one`. In real
+    // production use that FK means this deny case can never actually be
+    // reached for a schedule specifically (deleting a channel always takes
+    // its schedules with it) -- but the explicit check exists as
+    // belt-and-suspenders defense against exactly the role_binding
+    // orphaning `authorize()` alone can't see, and per M2a spec §6.2 a
+    // stale/unreachable-in-practice guard is still required to exist and be
+    // tested, not removed just because this schema's cascade currently
+    // makes it hard to trigger. `session_replication_role = replica`
+    // disables FK/trigger enforcement for this connection only, letting the
+    // test construct the state directly (channel_instance gone, schedule
+    // and its orphaned ceiling role_binding still present) instead of
+    // asserting on an impossible-to-reach path.
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut *conn)
+        .await
+        .expect("disable constraint enforcement for this connection");
+    sqlx::query("DELETE FROM channel_instance WHERE id = $1")
+        .bind(&channel)
+        .execute(&mut *conn)
+        .await
+        .expect("delete channel_instance without cascading");
+    sqlx::query("SET session_replication_role = DEFAULT")
+        .execute(&mut *conn)
+        .await
+        .expect("restore constraint enforcement");
+    drop(conn);
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert!(matches!(outcome, FireOutcome::Denied(_)));
+    let resource = schedule_resource(schedule_id);
+    assert!(deny_audit_row_exists(&pool, principal, &resource).await);
+    assert!(schedule_failed_reason(&pool, schedule_id).await.is_some());
+}
+
+#[tokio::test]
+async fn deny_case_deleted_conversation_never_silently_recreated() {
+    let pool = test_pool().await;
+    let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;
+    // Delete the conversation the schedule points at. If `fire_one` used
+    // `load_or_create_conversation` instead of `load_conversation`, this
+    // would silently succeed with a brand-new, history-free conversation --
+    // exactly the "premise lost" failure M2a spec §6.2 calls out. Deleting
+    // by (channel_instance, conversation_ref) rather than guessing an id
+    // column keeps this test independent of the conversation table's
+    // primary-key shape.
+    sqlx::query(
+        "DELETE FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(&channel)
+    .bind("watch-conv")
+    .execute(&pool)
+    .await
+    .expect("delete conversation");
+    let deps = test_deps(pool.clone());
+
+    let outcome = fire_now(&deps, schedule_id).await;
+    assert!(matches!(outcome, FireOutcome::Denied(_)));
+    let resource = schedule_resource(schedule_id);
+    assert!(deny_audit_row_exists(&pool, principal, &resource).await);
+    assert!(schedule_failed_reason(&pool, schedule_id).await.is_some());
+
+    // The positive control for "never silently recreated": no new
+    // conversation exists for this (channel_instance, conversation_ref)
+    // pair after the denied fire attempt.
+    let recreated: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(&channel)
+    .bind("watch-conv")
+    .fetch_optional(&pool)
+    .await
+    .expect("query conversation");
+    assert!(
+        recreated.is_none(),
+        "a denied fire must never recreate the conversation it was denied for"
+    );
+}

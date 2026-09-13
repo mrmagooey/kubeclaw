@@ -1,0 +1,278 @@
+//! `kubeclaw/schedule_turn`: the coordinator built-in that lets a turn
+//! originate a *future* turn with no user message on the wire (M2a spec §6).
+//!
+//! Two halves live in this file:
+//! - the built-in tool itself (`schedule_turn_tool_def`, `handle_schedule_turn`),
+//!   called mid-turn when the model invokes `kubeclaw/schedule_turn`;
+//! - the scheduler (`fire_due_schedules`), which fires due schedules with a
+//!   fresh, fire-time `authorize()` call and enforces at-most-one-undelivered-
+//!   result-per-schedule.
+//!
+//! `principal`, `conversation_ref` and `channel_instance` are pinned from the
+//! creating turn's `TurnContext` everywhere in this file. They are never read
+//! from model-supplied tool arguments. See the task write-up for why: making
+//! `principal` an argument "for flexibility" reopens the exact
+//! prompt-injection-to-impersonation hole three rounds of design review
+//! closed (M2a spec §6.1).
+
+use crate::turn::{TurnContext, TurnDeps};
+use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
+use kubeclaw_store::conversation::load_conversation;
+use kubeclaw_store::schedule::{ScheduleId, ScheduleRow, Trigger};
+use kubeclaw_store::ChannelInstanceId;
+use serde::Deserialize;
+
+pub const SCHEDULE_TURN_TOOL: &str = "kubeclaw/schedule_turn";
+
+/// The tool surfaced to the model via the `registry ∪ coordinator built-ins`
+/// union (architecture §7 step 6 amendment). Unlike the `kubeclaw/`-prefixed
+/// capability hooks, which are hidden from the model, this built-in is
+/// deliberately *offered* to it -- but it still passes through the same
+/// grants-and-ceiling intersection as any registry tool at creation time
+/// (`authorize(principal, invoke, tool:kubeclaw/schedule_turn)`, wired by
+/// Task 6) and again, per fired schedule, at fire time (`fire_one` below).
+///
+/// The schema deliberately does not set `additionalProperties: false`: the
+/// model may echo back parameter names it has seen elsewhere (some models
+/// habitually pad tool calls with fields the schema didn't ask for), and
+/// rejecting the call outright on an extra `principal` field would still
+/// leak the schema's presence to the caller. Silently ignoring unknown
+/// fields (see `ScheduleTurnArgs` below, which simply has no field for them
+/// to bind to) is quieter and just as safe, since those fields are never
+/// consulted.
+pub fn schedule_turn_tool_def() -> crate::llm::ToolDef {
+    crate::llm::ToolDef {
+        name: SCHEDULE_TURN_TOOL.to_string(),
+        description: "Schedule a future turn in THIS conversation, running as \
+                       yourself, either once at a specific time or on a cron \
+                       schedule. Provide `payload` (what the scheduled turn \
+                       should do) and exactly one of `cron` or `at`."
+            .to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "payload": { "type": "string" },
+                "cron": { "type": "string", "description": "A cron expression." },
+                "at": { "type": "string", "format": "date-time", "description": "An RFC3339 timestamp." }
+            },
+            "required": ["payload"]
+        }),
+    }
+}
+
+/// Deliberately has no `principal`, `conversation_ref` or `channel_instance`
+/// field. `serde_json::from_value` ignores unknown JSON keys by default, so
+/// if the model (or text injected into it) supplies them, there is no field
+/// for them to deserialize into -- they are dropped before this function's
+/// body even runs, not merely left unused by it.
+#[derive(Debug, Deserialize)]
+struct ScheduleTurnArgs {
+    payload: String,
+    cron: Option<String>,
+    at: Option<String>,
+}
+
+/// The step-9 handler for a `kubeclaw/schedule_turn` tool call. `ctx` is the
+/// CALLING turn's already-resolved, already-authorized context -- this is
+/// where the pin happens. `arguments` is the model-supplied JSON and
+/// contributes only `payload` and the trigger.
+pub async fn handle_schedule_turn(
+    pool: &sqlx::PgPool,
+    ctx: &TurnContext,
+    arguments: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let args: ScheduleTurnArgs = serde_json::from_value(arguments)
+        .map_err(|e| anyhow::anyhow!("{SCHEDULE_TURN_TOOL}: invalid arguments: {e}"))?;
+
+    let trigger = match (args.cron, args.at) {
+        (Some(cron), None) => Trigger::Cron(cron),
+        (None, Some(at)) => {
+            let at = chrono::DateTime::parse_from_rfc3339(&at)
+                .map_err(|e| anyhow::anyhow!("{SCHEDULE_TURN_TOOL}: invalid `at`: {e}"))?
+                .with_timezone(&chrono::Utc);
+            Trigger::OneShot(at)
+        }
+        (None, None) => {
+            anyhow::bail!("{SCHEDULE_TURN_TOOL}: one of `cron` or `at` is required")
+        }
+        (Some(_), Some(_)) => {
+            anyhow::bail!("{SCHEDULE_TURN_TOOL}: `cron` and `at` are mutually exclusive")
+        }
+    };
+
+    // The pin: principal, channel_instance and conversation_ref come from
+    // `ctx`, never from `args`. `args` contributed nothing but `payload` and
+    // the trigger above -- there was never an opportunity for the model's
+    // JSON to reach this call.
+    let id = kubeclaw_store::schedule::create_schedule(
+        pool,
+        ctx.principal,
+        &ctx.channel_instance,
+        &ctx.conversation_ref,
+        &args.payload,
+        trigger,
+    )
+    .await?;
+
+    Ok(serde_json::json!({ "schedule_id": id.0.to_string() }))
+}
+
+/// The outcome of one firing attempt. `PartialEq`/`Eq` so tests can assert
+/// on it directly rather than pattern-matching every time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FireOutcome {
+    /// The turn ran (architecture §7 steps 4-10, entered directly).
+    Ran,
+    /// A prior result for this schedule is still undelivered; this firing
+    /// was skipped. Not a deny: no audit row, schedule not marked failed
+    /// (M2a spec §6.3).
+    Suppressed,
+    /// Fire-time authorization (or an existence check that precedes it)
+    /// denied this firing. The schedule has been marked failed and an
+    /// audit row has been written -- by this function directly for the
+    /// three cases that never reach `authorize()`, or by `authorize()`
+    /// itself (`crates/policy/src/sql.rs`) for the two that do.
+    Denied(String),
+}
+
+/// Polls for due schedules and fires each one. This is the scheduler half of
+/// this module; the built-in tool above is how schedules get created in the
+/// first place. Intended to be called on an interval by the coordinator
+/// binary (Task 5/main-wiring); this task only implements the per-poll pass,
+/// not the interval-loop plumbing, since the per-poll pass is the unit that
+/// needs a fire-time-authorization test, not the `tokio::time::interval`
+/// wrapper around it.
+pub async fn fire_due_schedules(
+    deps: &TurnDeps,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<(ScheduleId, FireOutcome)>> {
+    let due = kubeclaw_store::schedule::due_schedules(&deps.pool, now).await?;
+    let mut results = Vec::with_capacity(due.len());
+    for row in due {
+        let id = row.id;
+        let outcome = fire_one(deps, &row).await?;
+        results.push((id, outcome));
+    }
+    Ok(results)
+}
+
+async fn fire_one(deps: &TurnDeps, row: &ScheduleRow) -> anyhow::Result<FireOutcome> {
+    // Property 5: at most one undelivered result per schedule. Checked
+    // first and returns early -- suppression short-circuits every other
+    // check, including authorization, because a suppressed firing never
+    // runs at all (it is not "denied", it is "not attempted this time").
+    if row.pending_delivery {
+        tracing::warn!(
+            schedule_id = %row.id.0,
+            "suppressing schedule firing: a prior result is still pending delivery"
+        );
+        return Ok(FireOutcome::Suppressed);
+    }
+
+    // Property 4: an originated turn has no wire payload -- there is no
+    // `Inbound`, so architecture §7 steps 2-3 (signature verification,
+    // identity resolution) are meaningless and are skipped entirely, not
+    // faked. The conversation is loaded, never created: for an originated
+    // turn it is the premise, and `load_conversation` (unlike
+    // `load_or_create_conversation`) returns `None` rather than silently
+    // manufacturing a fresh, history-free one (M2a spec §6.2).
+    let Some(conversation) =
+        load_conversation(&deps.pool, &row.channel_instance, &row.conversation_ref).await?
+    else {
+        return deny(deps, row, "conversation was deleted or garbage-collected").await;
+    };
+
+    // Deny case: deactivated principal. `authorize()` only evaluates
+    // grants, never `user.status` -- this task checks status explicitly
+    // because nothing else in the call graph does.
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(row.principal.0)
+            .fetch_optional(&deps.pool)
+            .await?;
+    match active {
+        Some(true) => {}
+        Some(false) => return deny(deps, row, "principal was deactivated").await,
+        None => return deny(deps, row, "principal no longer exists").await,
+    }
+
+    // Deny case: deleted channel instance. Must run BEFORE `authorize()`,
+    // not after: `role_binding` rows ceilinging a channel are not foreign-
+    // keyed to `channel_instance` (crates/store/migrations/0002_rbac.sql),
+    // so a deleted channel instance's stale ceiling grants would otherwise
+    // let `authorize()` say `Allow`.
+    let channel_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+            .bind(&row.channel_instance)
+            .fetch_one(&deps.pool)
+            .await?;
+    if !channel_exists {
+        return deny(deps, row, "channel instance was deleted").await;
+    }
+
+    // Property 2: a FRESH authorize() against current state -- never a
+    // decision captured when the schedule was created (M2a spec §6.2;
+    // architecture §7 step 9 sets this precedent for inline tool calls).
+    // Covers deny cases "revoked grant" and "narrowed ceiling" in one call;
+    // `SqlPolicyEngine` writes its own audit row for both allow and deny,
+    // so this task does not audit this branch itself.
+    let resource = format!("schedule:{}", row.id.0);
+    let decision = deps
+        .policy
+        .authorize(&AuthzRequest {
+            principal: row.principal,
+            verb: Verb::Invoke,
+            resource: ResourceRef(resource),
+            channel: Some(ChannelInstanceId(row.channel_instance.clone())),
+        })
+        .await?;
+    if let Decision::Deny { reason } = decision {
+        kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, &reason).await?;
+        return Ok(FireOutcome::Denied(reason));
+    }
+
+    // Property 4 (continued): the turn enters at architecture §7 step 4
+    // onward, built directly from the schedule row -- no `Inbound` is
+    // synthesized anywhere in this path.
+    let ctx = TurnContext {
+        conversation,
+        principal: row.principal,
+        channel_instance: row.channel_instance.clone(),
+        conversation_ref: row.conversation_ref.clone(),
+        turn_id: crate::ids::TurnId(uuid::Uuid::new_v4().to_string()),
+    };
+
+    // Marked pending BEFORE the turn runs, not after: the guarantee is "at
+    // most one undelivered result", and the result becomes undelivered the
+    // moment this turn starts producing one, not once it finishes.
+    kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, true).await?;
+    crate::turn::run_turn(deps, ctx, Some(row.payload.clone())).await?;
+    Ok(FireOutcome::Ran)
+}
+
+/// Writes an audit row directly into `authz_audit`
+/// (`crates/store/migrations/0004_audit_quota.sql`) and marks the schedule
+/// failed. Used only for the three deny cases that never call `authorize()`
+/// (deactivated principal, deleted channel instance, deleted conversation) --
+/// the two that do call `authorize()` get their audit row from
+/// `SqlPolicyEngine` itself and must not double-audit by also calling this.
+/// "Never a silent drop" (M2a spec §6.2) applies to every deny case equally;
+/// it would be a real gap if only the two `authorize()`-routed cases were
+/// audited and the other three no longer wrote anything the moment their
+/// checks moved out of the `authorize()` call path.
+async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Result<FireOutcome> {
+    sqlx::query(
+        r#"
+        INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
+        VALUES ($1, 'invoke', $2, 'deny', $3, now())
+        "#,
+    )
+    .bind(row.principal.0)
+    .bind(format!("schedule:{}", row.id.0))
+    .bind(reason)
+    .execute(&deps.pool)
+    .await?;
+
+    kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, reason).await?;
+    Ok(FireOutcome::Denied(reason.to_string()))
+}

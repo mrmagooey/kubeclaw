@@ -32,6 +32,12 @@ bytes = "1"
 kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls", "ws"] }
 k8s-openapi = { version = "0.23", features = ["latest"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "uuid", "macros"] }
+# Needed by src/schedule/mod.rs (Task 7) for `Trigger::OneShot`'s
+# `DateTime<Utc>` and the scheduler's `now: DateTime<Utc>` parameter --
+# not previously a coordinator dependency. Same version/features as
+# crates/store/Cargo.toml, which already speaks the same `chrono` types
+# across the `kubeclaw_store::schedule` boundary.
+chrono = { version = "0.4", features = ["clock"] }
 
 [dev-dependencies]
 wiremock = "0.6"
