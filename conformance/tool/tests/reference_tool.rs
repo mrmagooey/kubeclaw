@@ -67,7 +67,15 @@ async fn conforming_image_produces_valid_json_and_exits_zero() {
     unsafe { std::env::remove_var("HTTP_GET_BASE_URL") };
 
     match outcome {
-        ToolOutcome::Conformant(v) => assert_eq!(v["isError"], false),
+        ToolOutcome::Conformant(v) => {
+            assert_eq!(v["isError"], false);
+            // isError == false alone would also be satisfied by a
+            // successful-but-empty result — assert the echoed body content
+            // too, so the happy path proves the tool actually fetched
+            // something from the mock server, not just that it exited
+            // cleanly.
+            assert_eq!(v["content"][0]["text"], "ok");
+        }
         other => panic!("expected Conformant, got {other:?}"),
     }
 }
@@ -202,7 +210,15 @@ async fn image_exceeding_timeout_is_killed_and_reported() {
         image: "kubeclaw/fixture-slow:conformance-test".to_string(),
         invocation: sample_invocation(),
         token: None,
-        timeout: Duration::from_secs(2),
+        // The property under test is timeout ≪ sleep (this fires well
+        // before the fixture's 30s sleep completes), not "timeout is small
+        // in absolute terms." At 2s, docker spawn under post-compile/host
+        // load could blow the budget before the container even starts,
+        // making the start-marker assertion below fail for a reason
+        // unrelated to what this test is checking. 10s keeps a 3x margin
+        // under the 30s sleep — still unambiguously proving the kill path
+        // fires — while giving docker room to actually start under load.
+        timeout: Duration::from_secs(10),
     };
 
     let outcome = run_tool(&req).await.expect("run_tool failed");
