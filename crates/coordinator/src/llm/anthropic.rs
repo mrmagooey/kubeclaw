@@ -233,6 +233,28 @@ fn decode_sse_event(
     }
 }
 
+/// Caps how large the unterminated tail of the SSE buffer is allowed to
+/// grow. Anthropic's docs don't state a hard per-event size limit, but a
+/// real event (a text delta, a `content_block_start`/`_stop`, even an
+/// unusually large `input_json_delta` fragment for a big tool argument)
+/// stays in the tens-to-low-hundreds-of-bytes range — at most a few KB.
+/// 1 MiB is generous enough that no legitimate single event should ever
+/// approach it, while still bounding this long-running process's memory
+/// against a truncated or adversarial response that never sends the
+/// blank-line terminator at all: without a cap, `buf` grows without bound
+/// for as long as the connection stays open.
+const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
+
+fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
+    if buf.len() > MAX_SSE_BUFFER_BYTES {
+        anyhow::bail!(
+            "SSE buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes without a terminating blank \
+             line; aborting to bound memory"
+        );
+    }
+    Ok(())
+}
+
 /// Turns the raw byte stream of an SSE HTTP response into a `StreamEvent`
 /// stream: buffer bytes, split on the blank line that terminates each SSE
 /// event, hand each block to `decode_sse_event`.
@@ -246,6 +268,7 @@ fn sse_to_events(
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk.map_err(|e| anyhow::anyhow!("reading broker response stream: {e}"))?;
             buf.push_str(&String::from_utf8_lossy(&chunk));
+            check_buffer_within_cap(&buf)?;
             while let Some(pos) = buf.find("\n\n") {
                 let event_block: String = buf.drain(..pos + 2).collect();
                 if let Some(event) = decode_sse_event(&event_block, &mut tool_blocks)? {
@@ -413,6 +436,111 @@ mod tests {
         assert!(decode_sse_event(&message_start, &mut blocks)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_malformed_data_line_is_a_parse_error_not_a_silent_skip() {
+        let mut blocks = HashMap::new();
+        let block = "event: content_block_delta\ndata: not-json-at-all\n\n".to_string();
+        let err = decode_sse_event(&block, &mut blocks)
+            .expect_err("a non-JSON data line must be a parse error, not Ok(None)");
+        assert!(err.to_string().contains("malformed SSE data line"));
+    }
+
+    #[test]
+    fn a_tool_call_with_unparseable_arguments_is_a_parse_error_not_a_silent_skip() {
+        let mut blocks = HashMap::new();
+        let start = sse(
+            "content_block_start",
+            serde_json::json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": { "type": "tool_use", "id": "toolu_3", "name": "broken_tool" }
+            }),
+        );
+        decode_sse_event(&start, &mut blocks).unwrap();
+
+        let delta = sse(
+            "content_block_delta",
+            serde_json::json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": { "type": "input_json_delta", "partial_json": "{not valid json" }
+            }),
+        );
+        decode_sse_event(&delta, &mut blocks).unwrap();
+
+        let stop = sse(
+            "content_block_stop",
+            serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+        );
+        let err = decode_sse_event(&stop, &mut blocks).expect_err(
+            "an accumulated tool_use argument buffer that isn't valid JSON must be a parse \
+             error, not silently skipped",
+        );
+        assert!(err.to_string().contains("produced non-JSON arguments"));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::llm::StreamEvent;
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn an_unterminated_sse_stream_errors_instead_of_growing_without_bound() {
+        // One SSE event that never gets its terminating blank line —
+        // simulating a truncated or adversarial upstream response — sized
+        // comfortably past MAX_SSE_BUFFER_BYTES without ever completing.
+        let oversized = "event: content_block_delta\ndata: ".to_string()
+            + &"x".repeat(MAX_SSE_BUFFER_BYTES + 1);
+        let chunks = vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(oversized))];
+        let mut stream = Box::pin(sse_to_events(futures::stream::iter(chunks)));
+
+        let first = stream
+            .next()
+            .await
+            .expect("the stream must yield the cap error, not hang forever");
+        let err = first
+            .expect_err("an unbounded, unterminated SSE buffer must error, not succeed silently");
+        assert!(
+            err.to_string().contains("exceeded") && err.to_string().contains("bytes"),
+            "expected a buffer-cap error, got: {err}"
+        );
+        // The stream must end after reporting the error, not keep buffering.
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_parse_failure_surfaces_as_a_stream_item_not_a_silent_skip() {
+        let payload = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":",
+            "{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: not-json-at-all\n\n",
+        );
+        let chunks = vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(payload))];
+        let mut stream = Box::pin(sse_to_events(futures::stream::iter(chunks)));
+
+        let first = stream
+            .next()
+            .await
+            .expect("expected the valid text delta first")
+            .expect("the first event is well-formed");
+        assert_eq!(first, StreamEvent::TextDelta("hi".to_string()));
+
+        let second = stream.next().await.expect(
+            "expected the malformed event to surface as a stream item, not be silently dropped",
+        );
+        assert!(
+            second.is_err(),
+            "a malformed SSE event must surface as an Err stream item"
+        );
+
+        assert!(
+            stream.next().await.is_none(),
+            "the stream must end after surfacing the parse error, not keep going"
+        );
     }
 }
 
