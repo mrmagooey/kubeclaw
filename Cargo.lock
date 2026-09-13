@@ -1448,6 +1448,16 @@ version = "0.1.0"
 [[package]]
 name = "kubeclaw-policy"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "kubeclaw-store",
+ "sqlx",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "kubeclaw-proto"
