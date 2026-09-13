@@ -320,21 +320,59 @@ async fn post_message(
     let outbox_tx = state.outbox_tx.clone();
     let turns = state.turns.clone();
 
-    let stream = async_stream::stream! {
+    // The turn's bookkeeping (completing the idempotency cache, releasing the
+    // TurnBinder slot, sending the Ack) must happen regardless of whether the
+    // original HTTP client is still around to read the SSE response -- a
+    // client that disconnects early (a proxy timeout, an impatient caller)
+    // must not leave a *different*, concurrently pending request for the
+    // same idempotency_key waiting forever on a completion that never
+    // arrives. So this runs as its own task, decoupled from the response
+    // stream below: it owns `rx` and always drains it to completion, while
+    // forwarding renderable events to `render_rx` purely for display. If the
+    // HTTP response is dropped early, only `render_tx` stops being read;
+    // this task keeps going.
+    let (render_tx, mut render_rx) = mpsc::channel::<TurnEvent>(32);
+    tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            match ev {
+                TurnEvent::Chunk(delta) => {
+                    let _ = render_tx.send(TurnEvent::Chunk(delta)).await;
+                }
+                TurnEvent::Done {
+                    turn_id,
+                    text,
+                    error,
+                } => {
+                    let shown = error.unwrap_or(text);
+                    idem_cache.complete(&idem, shown.clone());
+                    turns.release(&turn_id);
+                    let _ = outbox_tx
+                        .send(Outbox::Ack(Ack {
+                            turn_id: turn_id.clone(),
+                            native_message_id: format!("http:{idem}"),
+                        }))
+                        .await;
+                    let _ = render_tx
+                        .send(TurnEvent::Done {
+                            turn_id,
+                            text: shown,
+                            error: None,
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let stream = async_stream::stream! {
+        while let Some(ev) = render_rx.recv().await {
             match ev {
                 TurnEvent::Chunk(delta) => {
                     yield Ok(Event::default().data(render_chunk(&delta).to_string()));
                 }
-                TurnEvent::Done { turn_id, text, error } => {
-                    let shown = error.unwrap_or(text);
-                    yield Ok(Event::default().data(render_done(&shown).to_string()));
-                    idem_cache.complete(&idem, shown);
-                    turns.release(&turn_id);
-                    let _ = outbox_tx.send(Outbox::Ack(Ack {
-                        turn_id,
-                        native_message_id: format!("http:{idem}"),
-                    })).await;
+                TurnEvent::Done { text, .. } => {
+                    yield Ok(Event::default().data(render_done(&text).to_string()));
                     break;
                 }
             }

@@ -1,0 +1,24 @@
+[package]
+name = "kubeclaw-conformance-channel"
+edition.workspace = true
+version = "0.1.0"
+
+[[bin]]
+name = "kubeclaw-conformance-channel"
+path = "src/main.rs"
+
+[dependencies]
+kubeclaw-proto = { path = "../../crates/proto" }
+tonic = "0.12"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# default-features off + rustls-tls: this environment has no system OpenSSL/
+# pkg-config, and reqwest's default TLS backend (native-tls) requires both.
+# Matches the existing convention in reference/tool-http-get/Cargo.toml.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+tempfile = "3"

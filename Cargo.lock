@@ -1724,6 +1724,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-conformance-channel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kubeclaw-proto",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "kubeclaw-conformance-tool"
 version = "0.1.0"
 dependencies = [

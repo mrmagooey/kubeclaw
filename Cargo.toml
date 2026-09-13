@@ -8,6 +8,7 @@ members = [
     "reference/tool-http-get",
     "conformance/tool",
     "reference/channel-http",
+    "conformance/channel",
 ]
 
 [workspace.package]
