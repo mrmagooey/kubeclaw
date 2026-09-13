@@ -10,6 +10,11 @@ kubeclaw-proto = { path = "../proto" }
 # edited a second time.
 kubeclaw-store = { path = "../store" }
 kubeclaw-broker = { path = "../broker" }
+# Not used by this task's own code -- added here for Task 5's turn loop,
+# which authorizes every turn/tool-invocation via kubeclaw-policy alongside
+# this task's quota check. Declared now so this manifest is not edited a
+# second time for a dependency Task 5 already knows it needs.
+kubeclaw-policy = { path = "../policy" }
 tonic = "0.12"
 tokio = { workspace = true }
 tokio-stream = "0.1"
@@ -26,6 +31,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 bytes = "1"
 kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls", "ws"] }
 k8s-openapi = { version = "0.23", features = ["latest"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "uuid", "macros"] }
 
 [dev-dependencies]
 wiremock = "0.6"
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["postgres"] }

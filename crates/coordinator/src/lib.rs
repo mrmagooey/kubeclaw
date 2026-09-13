@@ -8,6 +8,7 @@ pub mod config;
 pub mod ids;
 pub mod jobs;
 pub mod llm;
+pub mod quota;
 
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::ChannelServiceImpl;
