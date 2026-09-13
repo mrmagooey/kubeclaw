@@ -1,0 +1,137 @@
+# The catalog format here is JSON, matching the real
+# `crates/broker/src/catalog.rs` / `crates/proto/schemas/catalog.schema.json`
+# shape exactly — not the illustrative `routes:`/`upstream_host:` YAML this
+# manifest originally sketched, which never matched the shipped schema.
+# `id` doubles as both the URL routing prefix (`Catalog::route` splits
+# `/<id>/<rest>`) and the credential name a minted token must carry
+# (`claims.creds` is checked against `entry.id` directly, verbatim) — there
+# is no separate "credential id" concept.
+#
+# `scheme: http` on both entries is the field added in spec §5.1's
+# 2026-09-12 amendment: the broker used to hardcode `https://` for every
+# upstream, which made it structurally unable to reach an in-cluster,
+# non-TLS service like this echo upstream at all.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: broker-catalog
+  namespace: kubeclaw-e2e
+data:
+  catalog.json: |
+    {
+      "entries": [
+        {
+          "id": "echo-passthrough",
+          "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local",
+          "port": 8080,
+          "scheme": "http",
+          "position": "header",
+          "base_url_envs": {
+            "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-passthrough"
+          }
+        },
+        {
+          "id": "echo-credentialed",
+          "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local",
+          "port": 8080,
+          "scheme": "http",
+          "position": "header",
+          "base_url_envs": {
+            "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-credentialed"
+          },
+          "credential_ref": {
+            "kind": "Secret",
+            "name": "broker-credentials",
+            "key": "demo-secret-token"
+          }
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker
+  namespace: kubeclaw-e2e
+  labels:
+    app: broker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: broker
+  template:
+    metadata:
+      labels:
+        app: broker
+    spec:
+      # Matches spec §3: the broker holds every plaintext secret but has no
+      # Kubernetes API access at all — it reads credentials from mounted
+      # Secret files, never from the apiserver.
+      automountServiceAccountToken: false
+      containers:
+        - name: broker
+          image: kubeclaw-broker:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8443
+          env:
+            - name: KUBECLAW_CATALOG_PATH
+              value: /etc/kubeclaw/catalog.json
+            - name: KUBECLAW_SECRETS_DIR
+              value: /var/run/secrets/kubeclaw
+          volumeMounts:
+            - name: catalog
+              mountPath: /etc/kubeclaw
+              readOnly: true
+            - name: broker-credentials
+              mountPath: /var/run/secrets/kubeclaw/broker-credentials
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/kubeclaw/keyring.json
+              subPath: keyring.json
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: catalog
+          configMap:
+            name: broker-catalog
+        - name: broker-credentials
+          secret:
+            # Created imperatively by cluster-up.sh, not committed to git.
+            secretName: broker-credentials
+        - name: signing-key
+          secret:
+            # Created imperatively by Task 16's test setup (KeyRing::generate,
+            # serialised via KeyRing::to_json, seeded here) - not by
+            # cluster-up.sh. This Pod sits in ContainerCreating until that
+            # Secret exists; that ordering is deliberate (see Task 16 for why
+            # the key is never sent to the broker over the network). The
+            # subPath mount above also means kubelet never live-refreshes
+            # this file from a later Secret update, so there's no path by
+            # which a running broker's key could be swapped out from under it.
+            secretName: broker-signing-key
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker
+  namespace: kubeclaw-e2e
+  labels:
+    app: broker
+spec:
+  selector:
+    app: broker
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443

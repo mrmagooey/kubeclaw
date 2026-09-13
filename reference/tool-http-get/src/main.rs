@@ -42,6 +42,17 @@ fn read_token(path: &str) -> anyhow::Result<String> {
         .with_context(|| format!("reading capability token at {path}"))
 }
 
+/// The broker's capability-token header (must match
+/// `crates/broker/src/proxy.rs`'s `TOKEN_HEADER` exactly). Deliberately not
+/// `Authorization`: the broker strips `Authorization` unconditionally on
+/// every request, before it even decides whether a route is credentialled,
+/// so a workload's own `Authorization` header can never survive alongside —
+/// or instead of — the real secret the broker stamps there itself. Sending
+/// the capability token as `Authorization: Bearer` (as this tool did before
+/// this was caught by e2e testing) makes the broker see no token at all and
+/// reject every request with 401, valid or expired alike.
+const TOKEN_HEADER: &str = "x-kubeclaw-token";
+
 /// Upstream failures (4xx/5xx, connection errors) are reported as a normal
 /// `CallToolResult` with `isError: true`, not as a process failure — the
 /// GET happened, it just didn't succeed, and the model should see why.
@@ -54,7 +65,7 @@ async fn do_get(
     client: &reqwest::Client,
 ) -> CallToolResult {
     let url = format!("{base_url}{path}");
-    match client.get(&url).bearer_auth(token).send().await {
+    match client.get(&url).header(TOKEN_HEADER, token).send().await {
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -124,6 +135,55 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Contract-seam regression test: the broker (`crates/broker/src/proxy.rs`)
+    /// reads the capability token from `x-kubeclaw-token` and unconditionally
+    /// strips `Authorization` before ever looking at it. This tool used to
+    /// send the token via `.bearer_auth()` (i.e. `Authorization: Bearer`),
+    /// which the broker would silently discard, 401-ing every request
+    /// regardless of token validity — nothing in M1 caught this because
+    /// Task 12's conformance harness only ever ran this tool against a mock
+    /// upstream, never a real broker. Pin the wire contract here so a future
+    /// change can't reintroduce the mismatch without a fast, cluster-free
+    /// test catching it.
+    ///
+    /// Inspects the mock server's recorded request directly, rather than a
+    /// second mock matching on header presence: a mock that requires a
+    /// header to be *absent* can't be expressed as "does this mock match",
+    /// since a non-matching mock proves nothing about what was actually
+    /// sent — it could as easily mean the request just didn't fire.
+    #[tokio::test]
+    async fn token_is_sent_via_the_broker_header_not_authorization() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let result = do_get(&server.uri(), "/status", "the-token", &client).await;
+        assert!(!result.is_error, "request failed: {result:?}");
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        assert_eq!(requests.len(), 1, "expected exactly one upstream request");
+        let sent = &requests[0];
+        assert_eq!(
+            sent.headers.get(TOKEN_HEADER).map(|v| v.to_str().unwrap()),
+            Some("the-token"),
+            "capability token must be sent via the {TOKEN_HEADER} header"
+        );
+        assert!(
+            sent.headers.get("authorization").is_none(),
+            "the capability token must never be sent via Authorization - \
+             the broker strips that header unconditionally before it ever \
+             checks for a token, so a request shaped this way always 401s \
+             regardless of the token's validity"
+        );
+    }
 
     #[tokio::test]
     async fn successful_get_returns_non_error_result_with_body() {

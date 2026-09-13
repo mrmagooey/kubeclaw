@@ -1,0 +1,48 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-workload-egress
+  namespace: kubeclaw-e2e
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/workload: "true"
+  policyTypes:
+    - Egress
+    - Ingress
+  egress:
+    # broker + restricted DNS — every workload tier (T1, T2, T3).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - podSelector:
+            matchLabels:
+              app: restricted-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # coordinator gRPC + blob upload — T1 (channel) only. No coordinator pod
+    # exists in M1; this clause is real production policy that currently
+    # matches nothing, not a placeholder.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 9000
+        - protocol: TCP
+          port: 9001
+  ingress:
+    # coordinator dialling a capability — T2 only. Same M1 caveat as above.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
