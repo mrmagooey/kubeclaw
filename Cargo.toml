@@ -7,6 +7,7 @@ members = [
     "crates/broker",
     "reference/tool-http-get",
     "conformance/tool",
+    "reference/channel-http",
 ]
 
 [workspace.package]

@@ -1,0 +1,546 @@
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::sse::{Event, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use futures::stream::{self, BoxStream};
+use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, Notify};
+use tonic::metadata::MetadataValue;
+use tonic::transport::Channel as TonicChannel;
+use tonic::Request;
+
+use kubeclaw_proto::channel::{
+    channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, Ack, ChannelMsg,
+    CoordinatorMsg, Features, Inbound, Register,
+};
+
+const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
+
+// ---------- configuration ----------
+
+#[derive(Clone)]
+struct Config {
+    coordinator_addr: String,
+    instance_id: String,
+    credential_file: String,
+    http_bind: String,
+    max_message_bytes: u32,
+    declare_streaming: bool,
+}
+
+impl Config {
+    fn from_env() -> Self {
+        Config {
+            coordinator_addr: std::env::var("KUBECLAW_COORDINATOR_ADDR")
+                .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
+            instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
+                .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
+            credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
+                .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
+            http_bind: std::env::var("KUBECLAW_HTTP_BIND")
+                .unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
+            max_message_bytes: 65_536,
+            // Deployment knob, not a test-only backdoor: an operator behind a
+            // response-buffering gateway, or fronting a transport with no
+            // incremental-edit API, legitimately wants streaming: false. Only
+            // the exact value "false" turns it off; unset or any other value
+            // keeps the default of true.
+            declare_streaming: std::env::var("KUBECLAW_CHANNEL_DECLARE_STREAMING")
+                .map(|v| v != "false")
+                .unwrap_or(true),
+        }
+    }
+
+    fn register(&self) -> Register {
+        Register {
+            instance_id: self.instance_id.clone(),
+            channel_type: "http".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            features: Some(Features {
+                streaming: self.declare_streaming,
+                attachments: false,
+                threads: false,
+                reactions: false,
+                max_message_bytes: self.max_message_bytes,
+            }),
+        }
+    }
+}
+
+fn exceeds_limit(text: &str, max_message_bytes: u32) -> bool {
+    text.len() as u64 > max_message_bytes as u64
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// Builds the Inbound the coordinator will receive. native_identity is the
+/// raw platform id, never namespaced -- per spec S4.5 the coordinator alone
+/// applies the `channel:<instance_id>` prefix, so a compromised adapter can
+/// only ever misrepresent identities within its own namespace, never escape
+/// it. signed_payload is always empty: this reference adapter declares
+/// verified_identity: false (no provider signature to forward).
+fn build_inbound(conversation: &str, user: &str, text: &str, idempotency_key: &str) -> Inbound {
+    Inbound {
+        conversation_ref: conversation.to_string(),
+        native_identity: user.to_string(),
+        text: text.to_string(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: idempotency_key.to_string(),
+        ts: now_millis(),
+        signed_payload: Vec::new(),
+    }
+}
+
+// ---------- idempotency ----------
+
+enum IdemState {
+    New,
+    Pending(Arc<PendingResult>),
+    Done(String),
+}
+
+struct PendingResult {
+    result: Mutex<Option<String>>,
+    notify: Notify,
+}
+
+async fn await_pending(p: Arc<PendingResult>) -> String {
+    loop {
+        if let Some(t) = p.result.lock().unwrap().clone() {
+            return t;
+        }
+        p.notify.notified().await;
+    }
+}
+
+const IDEMPOTENCY_CACHE_CAP: usize = 1024;
+
+#[derive(Default)]
+struct IdempotencyCache {
+    pending: Mutex<HashMap<String, Arc<PendingResult>>>,
+    done: Mutex<HashMap<String, String>>,
+    order: Mutex<VecDeque<String>>,
+}
+
+impl IdempotencyCache {
+    /// New the first time a key is seen (caller sends Inbound); Pending if a
+    /// request for the same key is already in flight (caller awaits the
+    /// shared result instead of sending a second Inbound); Done(text) if the
+    /// key already completed (caller replays the cached text). This is what
+    /// keeps a retried POST /message from producing a second Inbound.
+    fn check_or_reserve(&self, key: &str) -> IdemState {
+        if let Some(text) = self.done.lock().unwrap().get(key) {
+            return IdemState::Done(text.clone());
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(p) = pending.get(key) {
+            return IdemState::Pending(p.clone());
+        }
+        pending.insert(
+            key.to_string(),
+            Arc::new(PendingResult {
+                result: Mutex::new(None),
+                notify: Notify::new(),
+            }),
+        );
+        IdemState::New
+    }
+
+    fn complete(&self, key: &str, text: String) {
+        // ponytail: bounded FIFO eviction, not a real LRU -- fine for a
+        // reference adapter's single-instance idempotency window.
+        let mut done = self.done.lock().unwrap();
+        done.insert(key.to_string(), text.clone());
+        let mut order = self.order.lock().unwrap();
+        order.push_back(key.to_string());
+        if order.len() > IDEMPOTENCY_CACHE_CAP {
+            if let Some(old) = order.pop_front() {
+                done.remove(&old);
+            }
+        }
+        drop(done);
+        drop(order);
+        if let Some(p) = self.pending.lock().unwrap().remove(key) {
+            *p.result.lock().unwrap() = Some(text);
+            p.notify.notify_waiters();
+        }
+    }
+}
+
+// ---------- turn correlation ----------
+
+enum TurnEvent {
+    Chunk(String),
+    Done {
+        turn_id: String,
+        text: String,
+        error: Option<String>,
+    },
+}
+
+/// Binds a coordinator turn_id to the HTTP request that triggered it. The
+/// coordinator may answer with OutboundStart -> N x OutboundChunk ->
+/// OutboundEnd, or with a bare OutboundEnd (S6.1: a non-streaming reply is
+/// one buffered OutboundEnd). Either way the *first* message carrying a given
+/// turn_id claims the oldest still-unbound waiter.
+// ponytail: single global FIFO queue assumes the coordinator answers turns
+// in the order Inbound was sent -- true for one bidi stream serving one
+// channel instance. Upgrade to conversation_ref-keyed binding if the
+// coordinator ever pipelines turns out of order.
+#[derive(Default)]
+struct TurnBinder {
+    waiting: Mutex<VecDeque<mpsc::Sender<TurnEvent>>>,
+    bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
+}
+
+impl TurnBinder {
+    fn register_waiter(&self, tx: mpsc::Sender<TurnEvent>) {
+        self.waiting.lock().unwrap().push_back(tx);
+    }
+
+    fn resolve(&self, turn_id: &str) -> Option<mpsc::Sender<TurnEvent>> {
+        let mut bound = self.bound.lock().unwrap();
+        if let Some(tx) = bound.get(turn_id) {
+            return Some(tx.clone());
+        }
+        let tx = self.waiting.lock().unwrap().pop_front()?;
+        bound.insert(turn_id.to_string(), tx.clone());
+        Some(tx)
+    }
+
+    fn release(&self, turn_id: &str) {
+        self.bound.lock().unwrap().remove(turn_id);
+    }
+}
+
+// ---------- HTTP surface ----------
+
+enum Outbox {
+    Inbound(Inbound),
+    Ack(Ack),
+}
+
+struct AppState {
+    cfg: Config,
+    outbox_tx: mpsc::Sender<Outbox>,
+    turns: Arc<TurnBinder>,
+    idempotency: Arc<IdempotencyCache>,
+}
+
+#[derive(Deserialize)]
+struct MessageRequest {
+    user: String,
+    conversation: String,
+    text: String,
+    idempotency_key: String,
+}
+
+type EventStream = BoxStream<'static, Result<Event, Infallible>>;
+
+/// The SSE payload for one streamed delta. Used whether or not this adapter
+/// declared `streaming: true` at Register -- a coordinator that ignores a
+/// declared `streaming: false` and sends chunks anyway still gets a correct
+/// rendering, since declaring a preference doesn't license mishandling the
+/// other shape.
+fn render_chunk(delta: &str) -> serde_json::Value {
+    serde_json::json!({ "delta": delta })
+}
+
+/// The SSE payload for the final message, whether it arrives after zero
+/// chunks (bare OutboundEnd -- the `streaming: false` shape) or after N
+/// chunks (OutboundStart -> N x OutboundChunk -> OutboundEnd).
+fn render_done(text: &str) -> serde_json::Value {
+    serde_json::json!({ "done": true, "text": text })
+}
+
+fn final_only_stream(text: String) -> Sse<EventStream> {
+    let event = Event::default().data(render_done(&text).to_string());
+    Sse::new(Box::pin(stream::once(async move { Ok(event) })))
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn post_message(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MessageRequest>,
+) -> Result<Sse<EventStream>, (StatusCode, String)> {
+    if exceeds_limit(&req.text, state.cfg.max_message_bytes) {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "text exceeds max_message_bytes={}",
+                state.cfg.max_message_bytes
+            ),
+        ));
+    }
+
+    match state.idempotency.check_or_reserve(&req.idempotency_key) {
+        IdemState::Done(text) => return Ok(final_only_stream(text)),
+        IdemState::Pending(p) => return Ok(final_only_stream(await_pending(p).await)),
+        IdemState::New => {}
+    }
+
+    let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
+    state.turns.register_waiter(tx);
+
+    let inbound = build_inbound(
+        &req.conversation,
+        &req.user,
+        &req.text,
+        &req.idempotency_key,
+    );
+    state
+        .outbox_tx
+        .send(Outbox::Inbound(inbound))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "coordinator link down".to_string(),
+            )
+        })?;
+
+    let idem = req.idempotency_key.clone();
+    let idem_cache = state.idempotency.clone();
+    let outbox_tx = state.outbox_tx.clone();
+    let turns = state.turns.clone();
+
+    let stream = async_stream::stream! {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                TurnEvent::Chunk(delta) => {
+                    yield Ok(Event::default().data(render_chunk(&delta).to_string()));
+                }
+                TurnEvent::Done { turn_id, text, error } => {
+                    let shown = error.unwrap_or(text);
+                    yield Ok(Event::default().data(render_done(&shown).to_string()));
+                    idem_cache.complete(&idem, shown);
+                    turns.release(&turn_id);
+                    let _ = outbox_tx.send(Outbox::Ack(Ack {
+                        turn_id,
+                        native_message_id: format!("http:{idem}"),
+                    })).await;
+                    break;
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(Box::pin(stream)))
+}
+
+// ---------- coordinator link ----------
+
+async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
+    match msg.payload {
+        Some(coordinator_msg::Payload::OutboundStart(s)) => {
+            turns.resolve(&s.turn_id);
+        }
+        Some(coordinator_msg::Payload::OutboundChunk(c)) => {
+            if let Some(tx) = turns.resolve(&c.turn_id) {
+                let _ = tx.send(TurnEvent::Chunk(c.text_delta)).await;
+            }
+        }
+        Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            if let Some(tx) = turns.resolve(&e.turn_id) {
+                let error = e.error.map(|err| format!("{err:?}"));
+                let _ = tx
+                    .send(TurnEvent::Done {
+                        turn_id: e.turn_id,
+                        text: e.text,
+                        error,
+                    })
+                    .await;
+            }
+        }
+        // Presence has no HTTP representation (no typing indicator on this
+        // surface); OutboundEnd.attachments is ignored -- this adapter
+        // declared attachments: false at Register.
+        Some(coordinator_msg::Payload::Presence(_)) | None => {}
+    }
+}
+
+// The outbound stream handed to tonic's `session` call must be `'static`
+// (it's boxed into the request body for the lifetime of the RPC), so the
+// shared receiver can't be borrowed `&mut` across a reconnect the way a
+// plain function parameter would suggest -- it has to be an owned handle
+// the stream generator can hold onto directly. An async Mutex around the
+// single mpsc::Receiver lets every reconnect attempt lock it, drain it
+// until the connection drops, then release it for the next attempt, while
+// AppState's outbox_tx (cloned into every HTTP handler) keeps working
+// across reconnects unchanged.
+type SharedOutboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Outbox>>>;
+
+async fn connect_once(
+    cfg: &Config,
+    outbox_rx: SharedOutboxRx,
+    turns: Arc<TurnBinder>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let credential = std::fs::read_to_string(&cfg.credential_file)?
+        .trim()
+        .to_string();
+
+    let channel = TonicChannel::from_shared(cfg.coordinator_addr.clone())?
+        .connect()
+        .await?;
+    let mut client = ChannelServiceClient::new(channel);
+
+    let register = cfg.register();
+    let outbound = async_stream::stream! {
+        // Register MUST be the first message on every (re)connect, before
+        // any Inbound -- it's the only way the coordinator learns our
+        // instance_id, channel_type and declared Features.
+        yield ChannelMsg { payload: Some(channel_msg::Payload::Register(register)) };
+        let mut rx = outbox_rx.lock().await;
+        while let Some(item) = rx.recv().await {
+            yield match item {
+                Outbox::Inbound(i) => ChannelMsg { payload: Some(channel_msg::Payload::Inbound(i)) },
+                Outbox::Ack(a) => ChannelMsg { payload: Some(channel_msg::Payload::Ack(a)) },
+            };
+        }
+    };
+
+    let mut req = Request::new(outbound);
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
+
+    let mut inbound = client.session(req).await?.into_inner();
+    while let Some(msg) = inbound.message().await? {
+        dispatch(msg, &turns).await;
+    }
+    Ok(())
+}
+
+/// Reconnects and re-registers on any stream failure instead of exiting --
+/// the coordinator dials nobody (S6.1: "the channel dials in"), so a dead
+/// process here means a permanently silent channel until an operator
+/// notices, not a coordinator-side retry.
+async fn run_channel_link(cfg: Config, outbox_rx: mpsc::Receiver<Outbox>, turns: Arc<TurnBinder>) {
+    let outbox_rx: SharedOutboxRx = Arc::new(tokio::sync::Mutex::new(outbox_rx));
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        match connect_once(&cfg, outbox_rx.clone(), turns.clone()).await {
+            Ok(()) => backoff = Duration::from_millis(500),
+            Err(e) => tracing::warn!(error = %e, "coordinator link dropped, reconnecting"),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = std::cmp::min(backoff * 2, Duration::from_secs(30));
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+    let cfg = Config::from_env();
+
+    let (outbox_tx, outbox_rx) = mpsc::channel::<Outbox>(256);
+    let turns = Arc::new(TurnBinder::default());
+
+    tokio::spawn(run_channel_link(cfg.clone(), outbox_rx, turns.clone()));
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        outbox_tx,
+        turns,
+        idempotency: Arc::new(IdempotencyCache::default()),
+    });
+
+    let app = Router::new()
+        .route("/message", post(post_message))
+        .route("/healthz", get(healthz))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&cfg.http_bind).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_message_is_rejected() {
+        assert!(!exceeds_limit("short", 65_536));
+        assert!(exceeds_limit(&"x".repeat(65_537), 65_536));
+        assert!(!exceeds_limit(&"x".repeat(65_536), 65_536));
+    }
+
+    #[test]
+    fn native_identity_is_never_namespaced() {
+        let inbound = build_inbound("C1", "U123", "hello", "k1");
+        assert_eq!(inbound.native_identity, "U123");
+        assert!(!inbound.native_identity.contains(':'));
+        assert!(inbound.signed_payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn idempotency_cache_dedupes_same_key() {
+        let cache = IdempotencyCache::default();
+        assert!(matches!(cache.check_or_reserve("k1"), IdemState::New));
+        assert!(matches!(
+            cache.check_or_reserve("k1"),
+            IdemState::Pending(_)
+        ));
+        cache.complete("k1", "final answer".to_string());
+        match cache.check_or_reserve("k1") {
+            IdemState::Done(text) => assert_eq!(text, "final answer"),
+            _ => panic!("expected Done after complete()"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_waiter_observes_completion() {
+        let cache = Arc::new(IdempotencyCache::default());
+        assert!(matches!(cache.check_or_reserve("k2"), IdemState::New));
+        let pending = match cache.check_or_reserve("k2") {
+            IdemState::Pending(p) => p,
+            _ => panic!("expected Pending"),
+        };
+        let cache2 = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cache2.complete("k2", "done later".to_string());
+        });
+        assert_eq!(await_pending(pending).await, "done later");
+    }
+
+    #[test]
+    fn turn_binder_binds_on_first_sight_regardless_of_message_kind() {
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
+        binder.register_waiter(tx);
+        // Simulates a coordinator that skips OutboundStart and sends only
+        // OutboundEnd: the first sighting of "turn-9" must still claim the
+        // sole registered waiter.
+        assert!(binder.resolve("turn-9").is_some());
+        assert!(binder.resolve("turn-9").is_some());
+        assert!(binder.resolve("turn-unrelated").is_none());
+    }
+
+    #[test]
+    fn done_with_no_preceding_chunk_renders_final_message_only() {
+        // Simulates a coordinator that honours a `streaming: false` Register
+        // by sending only OutboundEnd, no OutboundStart/OutboundChunk. The
+        // renderer must still produce exactly one correct final-message JSON
+        // object, with no dependency on any chunk having rendered first.
+        let rendered = render_done("final answer");
+        assert_eq!(rendered["done"], true);
+        assert_eq!(rendered["text"], "final answer");
+        assert!(rendered.get("delta").is_none());
+    }
+}
