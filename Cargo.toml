@@ -6,6 +6,7 @@ members = [
     "crates/policy",
     "crates/broker",
     "reference/tool-http-get",
+    "conformance/tool",
 ]
 
 [workspace.package]
