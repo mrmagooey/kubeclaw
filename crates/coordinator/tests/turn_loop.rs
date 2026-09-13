@@ -1,0 +1,566 @@
+use futures::stream;
+use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+use kubeclaw_coordinator::llm::{
+    CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
+};
+use kubeclaw_coordinator::turn::tools::BuiltinTool;
+use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_store::conversation::{append_message, load_or_create_conversation};
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(id)
+    .bind(username)
+    .bind(format!("{username}@example.com"))
+    .execute(pool)
+    .await
+    .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn grant_role(
+    pool: &PgPool,
+    subject_kind: &str,
+    subject_id: &str,
+    verb: &str,
+    resource: &str,
+) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .expect("insert role_binding");
+}
+
+async fn insert_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
+         VALUES ($1, $2, 'brokered', false, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ($1, $2, '{}'::jsonb, NULL, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+async fn insert_tool(pool: &PgPool, name: &str) {
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
+         VALUES ($1, $2, $3, '{}'::jsonb, '{}', '{}'::jsonb, 30, false)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("test tool {name}"))
+    .execute(pool).await.expect("insert tool_manifest");
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    chunks: Mutex<Vec<String>>,
+    ended: Mutex<Option<(String, Option<String>)>>,
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for RecordingSink {
+    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
+        self.chunks.lock().unwrap().push(text_delta.to_string());
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _turn_id: &str,
+        text: &str,
+        error: Option<String>,
+    ) -> anyhow::Result<()> {
+        *self.ended.lock().unwrap() = Some((text.to_string(), error));
+        Ok(())
+    }
+}
+
+/// Wraps a real `LlmProvider` and records the tool names each request
+/// carried, without needing `CompletionRequest` to be `Clone`.
+struct CapturingLlm<L> {
+    inner: L,
+    seen_tool_names: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl<L: LlmProvider + Send + Sync> LlmProvider for CapturingLlm<L> {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        let names = req.tools.iter().map(|t| t.name.clone()).collect();
+        self.seen_tool_names.lock().unwrap().push(names);
+        self.inner.complete(req).await
+    }
+}
+
+struct FakeBuiltin;
+
+#[async_trait::async_trait]
+impl BuiltinTool for FakeBuiltin {
+    fn name(&self) -> &'static str {
+        "kubeclaw/fake_builtin"
+    }
+    fn description(&self) -> &'static str {
+        "a fake coordinator built-in for tests"
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn call(
+        &self,
+        _ctx: &TurnContext,
+        _arguments: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "builtin ran"}], "isError": false}),
+        )
+    }
+}
+
+#[tokio::test]
+async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized_tools() {
+    let (pool, _container) = test_pool().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_tool(&pool, "echo_tool").await;
+    insert_tool(&pool, "secret_tool").await; // alice is never granted this one
+
+    // Alice may invoke echo_tool and the fake builtin; the channel ceiling
+    // matches her grant exactly (never wider than needed for this test).
+    grant_role(
+        &pool,
+        "user",
+        &alice.0.to_string(),
+        "invoke",
+        "tool:echo_tool",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "user",
+        &alice.0.to_string(),
+        "invoke",
+        "tool:kubeclaw/fake_builtin",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-a",
+        "invoke",
+        "tool:echo_tool",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-a",
+        "invoke",
+        "tool:kubeclaw/fake_builtin",
+    )
+    .await;
+
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .expect("load_or_create");
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "echo_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "echoed"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "echo_tool".to_string(),
+                arguments: serde_json::json!({"x": 1}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("hello ".to_string()),
+            StreamEvent::TextDelta("world".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+    let capturing = Arc::new(CapturingLlm {
+        inner: llm,
+        seen_tool_names: Mutex::new(Vec::new()),
+    });
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: capturing.clone(),
+        jobs,
+        outbound: sink.clone(),
+        builtins: vec![Arc::new(FakeBuiltin)],
+        model: "test-model".to_string(),
+        history_cap: 100,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: alice,
+        channel_instance: "chan-a".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-1".to_string()),
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hi".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+
+    // Positive + negative control on step 6: echo_tool and the builtin were
+    // offered to the model; secret_tool -- never granted -- was not.
+    {
+        let seen = capturing.seen_tool_names.lock().unwrap();
+        assert!(
+            seen[0].contains(&"echo_tool".to_string()),
+            "granted registry tool must be visible"
+        );
+        assert!(
+            seen[0].contains(&"kubeclaw/fake_builtin".to_string()),
+            "granted builtin must be visible alongside registry tools"
+        );
+        assert!(
+            !seen[0].contains(&"secret_tool".to_string()),
+            "ungranted tool must be invisible to the model"
+        );
+    }
+
+    let (final_text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(final_text, "hello world");
+    assert_eq!(error, None);
+    assert_eq!(sink.chunks.lock().unwrap().join(""), "hello world");
+
+    let history = kubeclaw_store::conversation::conversation_history(&pool, conv, 100)
+        .await
+        .expect("history");
+    assert!(
+        history.len() >= 3,
+        "user, assistant(tool_call), tool result, assistant(text) all persisted"
+    );
+}
+
+/// An `LlmProvider` that revokes a grant as a *side effect* of producing its
+/// first response, simulating "grants changed mid-conversation" without
+/// needing two real wall-clock turns. Proves step 9 re-authorizes rather
+/// than trusting step 6's already-computed visible list.
+// ponytail: `run_turn`'s agentic loop (correctly, per architecture spec §7
+// step 8-9) keeps calling the LLM until a response carries no tool calls --
+// the same discipline `FakeLlm::scripted` enforces with a bounded queue that
+// errors loudly once exhausted, rather than silently repeating the last
+// turn. A hand-rolled `LlmProvider` that ignores that discipline and always
+// returns the same `ToolCall` regardless of how many times it's called
+// makes the loop spin forever once the tool call starts being denied at
+// step 9 -- not a loop bug, a fixture bug. `fired` makes this fixture fire
+// exactly once (revoke + tool call), then terminate the turn on every
+// subsequent call, matching what a real model would do after seeing an
+// error tool result.
+struct RevokingLlm {
+    pool: PgPool,
+    revoke_role_id: Uuid,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for RevokingLlm {
+    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let events = vec![
+                Ok(StreamEvent::TextDelta("done".to_string())),
+                Ok(StreamEvent::End {
+                    stop_reason: "end_turn".to_string(),
+                }),
+            ];
+            return Ok(Box::pin(stream::iter(events)));
+        }
+        sqlx::query("DELETE FROM role_binding WHERE role_id = $1")
+            .bind(self.revoke_role_id)
+            .execute(&self.pool)
+            .await
+            .expect("revoke the grant mid-turn");
+        let events = vec![
+            Ok(StreamEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "echo_tool".to_string(),
+                arguments: serde_json::json!({}),
+            }),
+            Ok(StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            }),
+        ];
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
+    let (pool, _container) = test_pool().await;
+    let bob = insert_user(&pool, "bob").await;
+    insert_channel(&pool, "chan-b").await;
+    insert_tool(&pool, "echo_tool").await;
+
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'revocable')")
+        .bind(role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:echo_tool')").bind(role_id).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(bob.0.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-b",
+        "invoke",
+        "tool:echo_tool",
+    )
+    .await;
+
+    let conv = load_or_create_conversation(&pool, "chan-b", "thread-1")
+        .await
+        .unwrap();
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "echo_tool".to_string(),
+        JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(RevokingLlm {
+            pool: pool.clone(),
+            revoke_role_id: role_id,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        }),
+        jobs,
+        outbound: Arc::new(RecordingSink::default()),
+        builtins: vec![],
+        model: "test-model".to_string(),
+        history_cap: 100,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: bob,
+        channel_instance: "chan-b".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-2".to_string()),
+    };
+
+    // Sanity/positive control: at the moment the turn starts, bob really is
+    // authorized -- the interesting behaviour is that this stops being true
+    // partway through, not that he was never authorized at all.
+    assert!(kubeclaw_coordinator::turn::tools::authorize_tool(
+        deps.policy.as_ref(),
+        &ctx,
+        "echo_tool",
+    )
+    .await
+    .unwrap());
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("go".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+
+    let history = kubeclaw_store::conversation::conversation_history(&pool, conv, 100)
+        .await
+        .unwrap();
+    let tool_result = history
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .expect("a tool-result message was persisted");
+    let is_error = tool_result
+        .content
+        .get("result")
+        .and_then(|r| r.get("isError"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(
+        is_error,
+        "a tool revoked mid-turn must surface as isError, not run"
+    );
+
+    let deny_count: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource = 'tool:echo_tool' AND verdict = 'deny'")
+        .bind(bob.0).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        deny_count, 1,
+        "re-authorization at step 9 must write its own deny audit row"
+    );
+}
+
+#[tokio::test]
+async fn run_turn_surfaces_a_history_cap_overflow_as_a_turn_error_without_calling_the_llm() {
+    let (pool, _container) = test_pool().await;
+    let carol = insert_user(&pool, "carol").await;
+    insert_channel(&pool, "chan-c").await;
+    grant_role(&pool, "user", &carol.0.to_string(), "invoke", "tool:*").await;
+    grant_role(&pool, "channel_instance", "chan-c", "invoke", "tool:*").await;
+
+    let conv = load_or_create_conversation(&pool, "chan-c", "thread-1")
+        .await
+        .unwrap();
+    // Two messages already on record; a cap of 1 must overflow.
+    append_message(&pool, conv, "user", &serde_json::json!({"text": "one"}))
+        .await
+        .unwrap();
+    append_message(
+        &pool,
+        conv,
+        "assistant",
+        &serde_json::json!({"text": "two"}),
+    )
+    .await
+    .unwrap();
+
+    let llm = FakeLlm::scripted(vec![vec![
+        StreamEvent::TextDelta("unreachable".to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let capturing = Arc::new(CapturingLlm {
+        inner: llm,
+        seen_tool_names: Mutex::new(Vec::new()),
+    });
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: capturing.clone(),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink.clone(),
+        builtins: vec![],
+        model: "test-model".to_string(),
+        history_cap: 1, // already exceeded by the two messages above
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: carol,
+        channel_instance: "chan-c".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-3".to_string()),
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("three".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error");
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert!(
+        error.is_some(),
+        "a cap overflow must surface as a turn error"
+    );
+    // Positive control: the LLM was never called with a silently truncated
+    // history -- proves this returned early rather than proceeding.
+    assert!(
+        capturing.seen_tool_names.lock().unwrap().is_empty(),
+        "must not call the LLM once history exceeds the cap"
+    );
+}
