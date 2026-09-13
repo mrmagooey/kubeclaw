@@ -1,0 +1,185 @@
+# The coordinator is T0 but is not exempt from the egress model it enforces
+# (architecture §3.1, final line): it gets its own static egress policy
+# below — Postgres, the Kubernetes API, the broker, and capabilities —
+# instead of joining the shared kubeclaw-workload-egress policy that
+# T1/T2/T3 pods use (e2e/manifests/networkpolicy.yaml).
+#
+# Env var surface (KUBECLAW_GRPC_BIND, KUBECLAW_DATABASE_URL,
+# KUBECLAW_BLOB_BIND, KUBECLAW_NAMESPACE, KUBECLAW_CATALOG_PATH,
+# KUBECLAW_KEYRING_PATH, KUBECLAW_BROKER_ANTHROPIC_BASE_URL) matches
+# `CoordinatorConfig::from_env` (crates/coordinator/src/config.rs) as of
+# this task: KUBECLAW_GRPC_BIND and KUBECLAW_DATABASE_URL are read there
+# today; the other five are new surface this manifest stakes out for the
+# task that finishes wiring `main.rs` (turn loop + blob server + K8s Job
+# runner + LLM provider), the same "not built yet, and that's expected"
+# relationship this task's brief already calls out for
+# crates/coordinator/Dockerfile and the kubeclaw-coordinator:e2e image.
+# Deliberately absent: KUBECLAW_SIGNING_KID. KeyRing's serialised form
+# round-trips its own active kid, so the file is the single source of
+# truth and an env var could only disagree with it (the same reasoning
+# that removed this variable from the broker in M1).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+  namespace: kubeclaw-e2e
+  labels:
+    app: coordinator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: coordinator
+  template:
+    metadata:
+      labels:
+        app: coordinator
+    spec:
+      serviceAccountName: coordinator
+      # The one pod class in this system that legitimately needs Kubernetes
+      # API access at all (architecture §3 trust-tier table: "Jobs + pod
+      # status, own ns only"). Every other manifest in e2e/manifests/ sets
+      # this to false.
+      automountServiceAccountToken: true
+      # Same reasoning as broker.yaml: the Secret volume below is
+      # root-owned; fsGroup is what lets the image's own non-root USER read
+      # it via the 0440 group-readable mode, without ever running as root.
+      securityContext:
+        fsGroup: 65532
+      containers:
+        - name: coordinator
+          image: kubeclaw-coordinator:e2e
+          imagePullPolicy: Never
+          ports:
+            - name: grpc
+              containerPort: 9000
+            - name: blob
+              containerPort: 9001
+          env:
+            - name: KUBECLAW_GRPC_BIND
+              value: "0.0.0.0:9000"
+            - name: KUBECLAW_BLOB_BIND
+              value: "0.0.0.0:9001"
+            - name: KUBECLAW_NAMESPACE
+              value: kubeclaw-e2e
+            - name: KUBECLAW_CATALOG_PATH
+              value: /etc/kubeclaw/catalog.json
+            - name: KUBECLAW_KEYRING_PATH
+              value: /etc/kubeclaw/keyring.json
+            - name: KUBECLAW_BROKER_ANTHROPIC_BASE_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
+            - name: KUBECLAW_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: database-url
+          volumeMounts:
+            - name: catalog
+              mountPath: /etc/kubeclaw/catalog.json
+              subPath: catalog.json
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/kubeclaw/keyring.json
+              subPath: keyring.json
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 9000
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 9000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: catalog
+          configMap:
+            name: broker-catalog
+        - name: signing-key
+          secret:
+            secretName: broker-signing-key
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coordinator
+  namespace: kubeclaw-e2e
+  labels:
+    app: coordinator
+spec:
+  selector:
+    app: coordinator
+  ports:
+    - name: grpc
+      port: 9000
+      targetPort: 9000
+    - name: blob
+      port: 9001
+      targetPort: 9001
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coordinator-egress
+  namespace: kubeclaw-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app: coordinator
+  policyTypes:
+    - Egress
+  egress:
+    # Postgres: conversation, schedule and RBAC state.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # The Kubernetes API server. It is not a pod, so it can't be reached via
+    # podSelector — the standard technique is an ipBlock naming the
+    # `kubernetes.default` Service's ClusterIP, which is always the first
+    # address in the cluster's service CIDR. minikube's default service CIDR
+    # is 10.96.0.0/12, so that address is 10.96.0.1 — the same subnet
+    # e2e/manifests/restricted-dns.yaml already pins its own Service's
+    # ClusterIP into (10.96.0.53).
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # The broker — every LLM call and every capability-token-carrying Job
+    # this coordinator mints ultimately spends its credentials here.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 8443
+    # Capabilities (architecture §3: "T2 low | capability-<name> | ... |
+    # ingress ALLOW <- coordinator"). No capability pod exists until M2b —
+    # this clause is real production policy that currently matches nothing,
+    # not a placeholder, the same documented gap
+    # e2e/manifests/networkpolicy.yaml already carries for its own
+    # coordinator-shaped clauses.
+    - to:
+        - podSelector:
+            matchLabels:
+              kubeclaw.io/role: capability
+    # Restricted DNS: the coordinator is T0, so it does not inherit the
+    # shared kubeclaw-workload-egress policy's DNS clause — it needs its own
+    # to resolve postgres./broker.*.svc.cluster.local at all.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: restricted-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

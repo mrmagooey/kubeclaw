@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: coordinator
+  namespace: kubeclaw-e2e
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: coordinator-jobs
+  namespace: kubeclaw-e2e
+rules:
+  # Job lifecycle: create a tool invocation, await it, reap it (M2a spec §5).
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # Pod status: a Job's own status.succeeded/failed only tells the coordinator
+  # pass/fail, not *why* — reading the child Pod's phase and container
+  # termination state is what "awaits its result" (M2a spec §5) means in
+  # practice, and reading its log is what fills the stderr tail that
+  # architecture spec §7.2 requires on every tool error.
+  - apiGroups: [""]
+    resources: ["pods", "pods/status"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: coordinator-jobs
+  namespace: kubeclaw-e2e
+subjects:
+  - kind: ServiceAccount
+    name: coordinator
+    namespace: kubeclaw-e2e
+roleRef:
+  kind: Role
+  name: coordinator-jobs
+  apiGroup: rbac.authorization.k8s.io
