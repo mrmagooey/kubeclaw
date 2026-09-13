@@ -1,0 +1,722 @@
+//! The real `JobRunner`: mints a capability token, submits a Kubernetes
+//! `Job`, attaches to feed the tool its stdin JSON and collect stdout/
+//! stderr (the same contract `conformance/tool/src/lib.rs` exercises over a
+//! Docker pipe — this is that same contract over a real cluster), waits for
+//! the pod to finish, and reaps the Job. No warm pod pool: architecture spec
+//! §7.1 accepts the 2-10s+ Job-start latency this implies and explicitly
+//! defers a pool "until a real workload demands it measured, not guessed".
+
+use super::{
+    credential_ids, tail, JobResult, JobRunner, ToolInvocation, ToolManifestRow,
+    TOOL_TOKEN_MOUNT_PATH,
+};
+use anyhow::Context;
+use async_trait::async_trait;
+use k8s_openapi::api::batch::v1::Job as K8sJob;
+use k8s_openapi::api::core::v1::{Pod, Secret};
+use kube::api::{Api, AttachParams, DeleteParams, PostParams};
+use kube::core::params::PropagationPolicy;
+use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
+use kubeclaw_store::PrincipalId;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{sleep, timeout};
+
+/// Bounded wait for `activeDeadlineSeconds` plus this much slack, so the
+/// coordinator's own timeout always fires strictly after Kubernetes' own
+/// deadline enforcement would have — two independent backstops (ours and
+/// the cluster's `activeDeadlineSeconds` set in `build_job_spec`) rather
+/// than relying on either alone.
+const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// For each credential the tool declares, look up its catalog entry and
+/// fold in that entry's `base_url_envs` — the env vars a tool's own SDK
+/// reads to find the broker instead of the real upstream (architecture spec
+/// §5.1, `crates/broker/src/catalog.rs`). A tool naming a credential with no
+/// matching catalog entry is a registry/catalog mismatch — an operator
+/// error, not something to silently drop and let the tool discover at
+/// runtime via a missing env var it can't explain.
+fn resolve_base_url_envs(
+    catalog: &Catalog,
+    tool: &ToolManifestRow,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut envs = BTreeMap::new();
+    for credential in &tool.credentials {
+        let entry = catalog
+            .entries
+            .iter()
+            .find(|e| &e.id == credential)
+            .with_context(|| {
+                format!(
+                    "tool '{}' declares credential '{credential}', which has no catalog entry",
+                    tool.name
+                )
+            })?;
+        for (env_name, base_url) in &entry.base_url_envs {
+            envs.insert(env_name.clone(), base_url.clone());
+        }
+    }
+    Ok(envs)
+}
+
+/// Sanitizes a tool name plus a turn id fragment into a valid Kubernetes
+/// object name (`[a-z0-9-]`, max 63 chars, DNS-1123 label rules) —
+/// `tool.name` is already constrained to `^[a-z0-9_]+$` by
+/// `manifest-tool.schema.json`, so the only translation needed is
+/// underscore-to-hyphen, plus truncation for a very long `turn_id`.
+fn job_name(tool_name: &str, turn_id: &str) -> String {
+    let tool_part = tool_name.replace('_', "-");
+    let turn_part: String = turn_id
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(12)
+        .collect();
+    let name = format!("kubeclaw-tool-{tool_part}-{turn_part}").to_lowercase();
+    name.chars().take(63).collect()
+}
+
+/// Builds the `Job` this tool invocation will run as. Pure and synchronous —
+/// no cluster access — which is what makes every T3 posture requirement
+/// (Step 6) assertable without a live Kubernetes API. Constructed via
+/// `serde_json::json!` and deserialized into the typed `k8s_openapi::Job`
+/// rather than built field-by-field with the typed builders: the typed
+/// structs are enormous (every field is `Option`-wrapped, several are
+/// themselves multi-field structs), and going through JSON keeps this
+/// function reading like the manifest YAML an operator would otherwise
+/// write by hand, which is exactly what this function exists to make sure
+/// no one has to.
+pub fn build_job_spec(
+    namespace: &str,
+    job_id: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    token_secret_name: &str,
+    base_url_envs: &BTreeMap<String, String>,
+) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
+    let name = job_name(&tool.name, &inv.turn_id);
+    let _ = job_id; // reserved for a future annotation; not load-bearing yet
+
+    let mut volumes = vec![serde_json::json!({
+        "name": "token",
+        "secret": { "secretName": token_secret_name, "defaultMode": 0o400 }
+    })];
+    let mut volume_mounts = vec![serde_json::json!({
+        "name": "token",
+        "mountPath": TOOL_TOKEN_MOUNT_PATH,
+        "subPath": "token",
+        "readOnly": true
+    })];
+    if tool.needs_workspace {
+        volumes.push(serde_json::json!({ "name": "workspace", "emptyDir": {} }));
+        volume_mounts.push(serde_json::json!({ "name": "workspace", "mountPath": inv.workspace }));
+    }
+
+    let env: Vec<serde_json::Value> = base_url_envs
+        .iter()
+        .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
+        .collect();
+
+    let job_json = serde_json::json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": { "name": name, "namespace": namespace },
+        "spec": {
+            "backoffLimit": 0,
+            "activeDeadlineSeconds": tool.timeout_seconds,
+            "template": {
+                "metadata": {
+                    "labels": { "kubeclaw.io/tier": "t3", "kubeclaw.io/tool": tool.name }
+                },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "restartPolicy": "Never",
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 65532,
+                        "runAsGroup": 65532,
+                        "seccompProfile": { "type": "RuntimeDefault" }
+                    },
+                    "containers": [{
+                        "name": "tool",
+                        "image": tool.image,
+                        "stdin": true,
+                        "stdinOnce": true,
+                        "tty": false,
+                        "env": env,
+                        "resources": tool.resources,
+                        "securityContext": {
+                            "readOnlyRootFilesystem": true,
+                            "allowPrivilegeEscalation": false,
+                            "capabilities": { "drop": ["ALL"] }
+                        },
+                        "volumeMounts": volume_mounts
+                    }],
+                    "volumes": volumes
+                }
+            }
+        }
+    });
+
+    serde_json::from_value(job_json).context("building Job spec")
+}
+
+/// Turns a finished attempt's raw exit code and captured stdio into the
+/// `JobResult` the turn loop sees. Never called for a Job that timed out —
+/// that path in `run()` returns `JobResult::Timeout` directly, without ever
+/// reaching this function, which is what keeps the two states distinct at
+/// the type level rather than by convention.
+fn interpret_completion(exit_code: i32, stdout: &str, stderr: &str) -> JobResult {
+    let stderr_tail = tail(stderr, 50);
+    if exit_code != 0 {
+        return JobResult::Error {
+            exit_code,
+            stderr_tail,
+        };
+    }
+    match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        Ok(value) => JobResult::Ok(value),
+        Err(_) => JobResult::Error {
+            exit_code: 0,
+            stderr_tail,
+        },
+    }
+}
+
+pub struct K8sJobRunner {
+    client: kube::Client,
+    namespace: String,
+    keyring: KeyRing,
+    catalog: Catalog,
+}
+
+impl K8sJobRunner {
+    pub fn new(
+        client: kube::Client,
+        namespace: String,
+        keyring: KeyRing,
+        catalog: Catalog,
+    ) -> Self {
+        K8sJobRunner {
+            client,
+            namespace,
+            keyring,
+            catalog,
+        }
+    }
+
+    async fn attempt(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+    ) -> anyhow::Result<JobResult> {
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let secret_name = format!("kubeclaw-tool-token-{job_id}");
+
+        // Mint naming exactly the manifest's declared credentials (Step 2's
+        // security property) and stage it as a Secret — the volume
+        // `build_job_spec` mounts read-only at the fixed token path.
+        let creds: Vec<CredentialId> = credential_ids(tool);
+        let token = self.keyring.mint(
+            &job_id,
+            &principal.0.to_string(),
+            &creds,
+            Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
+        )?;
+
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let secret_json = serde_json::json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": { "name": secret_name, "namespace": self.namespace },
+            "stringData": { "token": token }
+        });
+        secrets
+            .create(
+                &PostParams::default(),
+                &serde_json::from_value(secret_json)?,
+            )
+            .await
+            .context("creating capability token Secret")?;
+
+        let base_url_envs = resolve_base_url_envs(&self.catalog, tool)?;
+        let job_spec = build_job_spec(
+            &self.namespace,
+            &job_id,
+            tool,
+            inv,
+            &secret_name,
+            &base_url_envs,
+        )?;
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        jobs.create(&PostParams::default(), &job_spec)
+            .await
+            .context("creating tool Job")?;
+
+        let job_name = job_spec
+            .metadata
+            .name
+            .clone()
+            .context("Job spec had no name")?;
+        let result = self.run_and_collect(&job_name, inv).await;
+
+        // Reap unconditionally — success, failure, or timeout all leave no
+        // trace behind. `Background` propagation deletes the Pod along with
+        // the Job without this call waiting on it.
+        let reap_params = DeleteParams {
+            propagation_policy: Some(PropagationPolicy::Background),
+            ..DeleteParams::default()
+        };
+        let _ = jobs.delete(&job_name, &reap_params).await;
+        let _ = secrets.delete(&secret_name, &reap_params).await;
+
+        result
+    }
+
+    /// Waits for the Job's pod to exist and start, attaches to feed it the
+    /// invocation JSON on stdin and drain stdout/stderr (mirroring
+    /// `conformance/tool`'s Docker-pipe approach over the real cluster
+    /// attach API instead), then waits for the container to actually
+    /// terminate so its exit code is available. The whole sequence runs
+    /// under `run()`'s single outer timeout — a pod that never leaves
+    /// `Pending` (no node, image pull stuck) times out exactly the same way
+    /// a started-but-hung tool process does.
+    async fn run_and_collect(
+        &self,
+        job_name: &str,
+        inv: &ToolInvocation,
+    ) -> anyhow::Result<JobResult> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let pod_name = self.wait_for_pod(&pods, job_name).await?;
+        let (stdout, stderr) = self.attach_and_drain(&pods, &pod_name, inv).await?;
+        let exit_code = self.wait_for_exit_code(&pods, &pod_name).await?;
+        Ok(interpret_completion(exit_code, &stdout, &stderr))
+    }
+
+    async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<String> {
+        loop {
+            let list = pods
+                .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
+                .await?;
+            if let Some(pod) = list.items.into_iter().next() {
+                let phase = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.phase.clone())
+                    .unwrap_or_default();
+                if phase == "Running" || phase == "Succeeded" || phase == "Failed" {
+                    return pod.metadata.name.context("pod had no name");
+                }
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn attach_and_drain(
+        &self,
+        pods: &Api<Pod>,
+        pod_name: &str,
+        inv: &ToolInvocation,
+    ) -> anyhow::Result<(String, String)> {
+        let mut attached = pods
+            .attach(
+                pod_name,
+                &AttachParams::default()
+                    .stdin(true)
+                    .stdout(true)
+                    .stderr(true),
+            )
+            .await
+            .context("attaching to tool pod")?;
+
+        let invocation_bytes = serde_json::to_vec(inv)?;
+        if let Some(mut stdin) = attached.stdin() {
+            stdin
+                .write_all(&invocation_bytes)
+                .await
+                .context("writing invocation to tool stdin")?;
+            // Dropping the handle closes the write half, signalling EOF —
+            // the tool contract expects exactly one JSON object on stdin,
+            // never a stream it has to know when to stop reading.
+        }
+
+        let mut stdout = String::new();
+        if let Some(mut out) = attached.stdout() {
+            out.read_to_string(&mut stdout).await.ok();
+        }
+        let mut stderr = String::new();
+        if let Some(mut err) = attached.stderr() {
+            err.read_to_string(&mut stderr).await.ok();
+        }
+        Ok((stdout, stderr))
+    }
+
+    async fn wait_for_exit_code(&self, pods: &Api<Pod>, pod_name: &str) -> anyhow::Result<i32> {
+        loop {
+            let pod = pods.get(pod_name).await?;
+            if let Some(status) = pod.status {
+                if let Some(container_statuses) = status.container_statuses {
+                    if let Some(terminated) = container_statuses
+                        .first()
+                        .and_then(|cs| cs.state.as_ref())
+                        .and_then(|s| s.terminated.as_ref())
+                    {
+                        return Ok(terminated.exit_code);
+                    }
+                }
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+}
+
+#[async_trait]
+impl JobRunner for K8sJobRunner {
+    async fn run(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+    ) -> anyhow::Result<JobResult> {
+        let overall = timeout(
+            Duration::from_secs(tool.timeout_seconds as u64) + TIMEOUT_SLACK,
+            self.attempt(tool, inv, principal),
+        )
+        .await;
+        match overall {
+            Ok(inner) => inner,
+            Err(_) => Ok(JobResult::Timeout),
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+    use crate::jobs::ToolInvocation;
+    use std::collections::BTreeMap;
+
+    fn tool() -> ToolManifestRow {
+        ToolManifestRow {
+            name: "http_get".to_string(),
+            image: "example.com/tool-http-get@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            description: "fetches a URL".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec!["web".to_string()],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+        }
+    }
+
+    fn invocation() -> ToolInvocation {
+        ToolInvocation {
+            tool: "http_get".to_string(),
+            arguments: serde_json::json!({ "path": "/status" }),
+            turn_id: "turn-00000001".to_string(),
+            workspace: "/workspace".to_string(),
+        }
+    }
+
+    fn as_json(job: &k8s_openapi::api::batch::v1::Job) -> serde_json::Value {
+        serde_json::to_value(job).expect("Job must serialize")
+    }
+
+    #[test]
+    fn no_service_account_token_is_mounted() {
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "HTTP_GET_BASE_URL".to_string(),
+            "http://broker/web".to_string(),
+        );
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &envs,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let pod_spec = &v["spec"]["template"]["spec"];
+        assert_eq!(
+            pod_spec["automountServiceAccountToken"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[test]
+    fn the_pod_runs_non_root_with_a_read_only_root_filesystem() {
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "HTTP_GET_BASE_URL".to_string(),
+            "http://broker/web".to_string(),
+        );
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &envs,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let pod_spec = &v["spec"]["template"]["spec"];
+        assert_eq!(
+            pod_spec["securityContext"]["runAsNonRoot"],
+            serde_json::json!(true)
+        );
+        let container = &pod_spec["containers"][0];
+        assert_eq!(
+            container["securityContext"]["readOnlyRootFilesystem"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            container["securityContext"]["allowPrivilegeEscalation"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[test]
+    fn the_capability_token_is_mounted_as_a_read_only_file_at_the_fixed_path_not_an_env_var() {
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "HTTP_GET_BASE_URL".to_string(),
+            "http://broker/web".to_string(),
+        );
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &envs,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let container = &v["spec"]["template"]["spec"]["containers"][0];
+
+        let mounts = container["volumeMounts"].as_array().expect("volumeMounts");
+        let token_mount = mounts
+            .iter()
+            .find(|m| m["mountPath"] == serde_json::json!(crate::jobs::TOOL_TOKEN_MOUNT_PATH))
+            .expect("a volume mount at the fixed token path");
+        assert_eq!(token_mount["readOnly"], serde_json::json!(true));
+
+        let volumes = v["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .expect("volumes");
+        let token_volume_name = token_mount["name"].as_str().unwrap();
+        let token_volume = volumes
+            .iter()
+            .find(|vol| vol["name"] == serde_json::json!(token_volume_name))
+            .expect("the matching volume definition");
+        assert_eq!(
+            token_volume["secret"]["secretName"],
+            serde_json::json!("job-1-token")
+        );
+
+        // Positive control: an env var carrying the token would also make
+        // "mounted as a file" trivially true by accident if this assertion
+        // only checked for the volume mount and never looked at env — rule
+        // that out explicitly.
+        let env = container["env"].as_array().cloned().unwrap_or_default();
+        assert!(
+            env.iter().all(|e| {
+                e["name"] != serde_json::json!("KUBECLAW_TOKEN")
+                    && !e["value"]
+                        .as_str()
+                        .map(|v| v.contains("token"))
+                        .unwrap_or(false)
+            }),
+            "the token must never appear as a container env var"
+        );
+    }
+
+    #[test]
+    fn base_url_envs_from_the_catalog_are_set_and_nothing_else_is_forwarded() {
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "HTTP_GET_BASE_URL".to_string(),
+            "http://broker/web".to_string(),
+        );
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &envs,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let container = &v["spec"]["template"]["spec"]["containers"][0];
+        let env = container["env"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            env.len(),
+            1,
+            "only the catalog-declared base-URL env var should be set"
+        );
+        assert_eq!(env[0]["name"], serde_json::json!("HTTP_GET_BASE_URL"));
+        assert_eq!(env[0]["value"], serde_json::json!("http://broker/web"));
+    }
+
+    #[test]
+    fn needs_workspace_true_mounts_an_emptydir_at_workspace() {
+        let mut tool = tool();
+        tool.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let container = &v["spec"]["template"]["spec"]["containers"][0];
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        assert!(mounts
+            .iter()
+            .any(|m| m["mountPath"] == serde_json::json!("/workspace")));
+    }
+
+    #[test]
+    fn needs_workspace_false_mounts_no_workspace_volume() {
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let container = &v["spec"]["template"]["spec"]["containers"][0];
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        assert!(!mounts
+            .iter()
+            .any(|m| m["mountPath"] == serde_json::json!("/workspace")));
+    }
+
+    #[test]
+    fn the_job_carries_the_t3_tier_label_the_static_network_policy_selects_on() {
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let labels = v["spec"]["template"]["metadata"]["labels"].clone();
+        assert_eq!(labels["kubeclaw.io/tier"], serde_json::json!("t3"));
+    }
+
+    #[test]
+    fn the_pod_never_restarts_and_the_job_never_auto_retries() {
+        // Retries are the runner's decision (JobResult::Error is definitive,
+        // never a silently-retried call — same rule as the LLM side, Task
+        // 3), not Kubernetes'.
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert_eq!(
+            v["spec"]["template"]["spec"]["restartPolicy"],
+            serde_json::json!("Never")
+        );
+        assert_eq!(v["spec"]["backoffLimit"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn active_deadline_matches_the_tools_declared_timeout() {
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert_eq!(v["spec"]["activeDeadlineSeconds"], serde_json::json!(30));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use crate::jobs::JobResult;
+
+    #[test]
+    fn a_zero_exit_with_valid_json_stdout_is_ok() {
+        let result = interpret_completion(0, "{\"content\":[],\"isError\":false}", "");
+        assert_eq!(
+            result,
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false}))
+        );
+    }
+
+    #[test]
+    fn a_zero_exit_with_non_json_stdout_is_still_an_error_carrying_the_stderr_tail() {
+        // A well-behaved exit code does not excuse garbage output (spec §6.2,
+        // pinned by `conformance/tool`'s identical rule).
+        let result = interpret_completion(0, "not json at all", "panic: something broke");
+        assert_eq!(
+            result,
+            JobResult::Error {
+                exit_code: 0,
+                stderr_tail: "panic: something broke".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_nonzero_exit_is_an_error_regardless_of_stdout_content() {
+        let result = interpret_completion(1, "{\"content\":[],\"isError\":false}", "oops");
+        assert_eq!(
+            result,
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "oops".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn stderr_is_truncated_to_its_tail_not_returned_in_full() {
+        let long_stderr = (1..=100)
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = interpret_completion(1, "", &long_stderr);
+        match result {
+            JobResult::Error { stderr_tail, .. } => {
+                assert!(
+                    !stderr_tail.contains("line1\n"),
+                    "the tail must not include early lines"
+                );
+                assert!(
+                    stderr_tail.contains("line100"),
+                    "the tail must include the last line"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+}

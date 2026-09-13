@@ -6,10 +6,14 @@
 pub mod channel;
 pub mod config;
 pub mod ids;
+pub mod jobs;
 pub mod llm;
 
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::ChannelServiceImpl;
 pub use config::CoordinatorConfig;
 pub use ids::{ConversationId, ScheduleId, TurnId};
+pub use jobs::{
+    FakeJobRunner, JobResult, JobRunner, K8sJobRunner, ToolInvocation, ToolManifestRow,
+};
 pub use llm::{AnthropicProvider, FakeLlm};
