@@ -1,0 +1,109 @@
+/// A resource is a `kind:name` string, e.g. `tool:web_search`, `tool:*`,
+/// `capability:rag`, `admin:users`. `*` is only meaningful as the whole
+/// name segment — it means "any name under this kind" and never crosses
+/// the `kind:` prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ResourceRef(pub String);
+
+impl ResourceRef {
+    /// Does this ResourceRef, used as a grant pattern, cover the given
+    /// concrete resource string?
+    pub fn matches(&self, resource: &str) -> bool {
+        matches_pattern(&self.0, resource)
+    }
+}
+
+fn split(s: &str) -> (&str, &str) {
+    s.split_once(':').unwrap_or((s, ""))
+}
+
+/// Free function version of `ResourceRef::matches`, exposed for use by
+/// `intersect` below and for direct unit testing of edge cases.
+pub fn matches_pattern(pattern: &str, resource: &str) -> bool {
+    let (pk, pn) = split(pattern);
+    let (rk, rn) = split(resource);
+    pk == rk && (pn == "*" || pn == rn)
+}
+
+/// The overlap of two resource patterns of the *same verb*, used by the
+/// ceiling rule to compute `effective`. Returns the most specific resource
+/// string that satisfies both patterns, or `None` if they don't overlap at
+/// all (different kind, or two different concrete names).
+///
+/// This is intersection, not union: `tool:*` ∩ `tool:web_search` is
+/// `tool:web_search` in *either* argument order. A future maintainer who
+/// "simplifies" this into picking whichever pattern is more permissive
+/// would turn the ceiling into a grantor and reopen the privilege
+/// escalation §4.2 exists to close.
+pub fn intersect(a: &str, b: &str) -> Option<String> {
+    let (ak, an) = split(a);
+    let (bk, bn) = split(b);
+    if ak != bk {
+        return None;
+    }
+    match (an == "*", bn == "*") {
+        (true, true) => Some(format!("{ak}:*")),
+        (true, false) => Some(b.to_string()),
+        (false, true) => Some(a.to_string()),
+        (false, false) if an == bn => Some(a.to_string()),
+        (false, false) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_matches_any_name_under_kind() {
+        assert!(matches_pattern("tool:*", "tool:web_search"));
+        assert!(matches_pattern("tool:*", "tool:file_write"));
+    }
+
+    #[test]
+    fn wildcard_does_not_cross_kind_prefix() {
+        assert!(!matches_pattern("tool:*", "capability:rag"));
+        assert!(!matches_pattern("capability:*", "tool:web_search"));
+    }
+
+    #[test]
+    fn concrete_pattern_matches_only_itself() {
+        assert!(matches_pattern("tool:web_search", "tool:web_search"));
+        assert!(!matches_pattern("tool:web_search", "tool:file_write"));
+    }
+
+    #[test]
+    fn intersect_is_symmetric_for_wildcard_and_concrete() {
+        assert_eq!(
+            intersect("tool:*", "tool:web_search"),
+            Some("tool:web_search".to_string())
+        );
+        assert_eq!(
+            intersect("tool:web_search", "tool:*"),
+            Some("tool:web_search".to_string())
+        );
+    }
+
+    #[test]
+    fn intersect_of_two_wildcards_is_wildcard() {
+        assert_eq!(intersect("tool:*", "tool:*"), Some("tool:*".to_string()));
+    }
+
+    #[test]
+    fn intersect_of_different_concrete_names_is_none() {
+        assert_eq!(intersect("tool:web_search", "tool:file_write"), None);
+    }
+
+    #[test]
+    fn intersect_never_crosses_kind_prefix() {
+        assert_eq!(intersect("tool:*", "capability:rag"), None);
+        assert_eq!(intersect("tool:*", "capability:*"), None);
+    }
+
+    #[test]
+    fn resource_ref_matches_delegates_to_free_function() {
+        let r = ResourceRef("tool:*".to_string());
+        assert!(r.matches("tool:web_search"));
+        assert!(!r.matches("capability:rag"));
+    }
+}
