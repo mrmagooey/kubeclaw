@@ -40,6 +40,26 @@ async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
     PrincipalId(id)
 }
 
+async fn insert_group(pool: &PgPool, name: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO "group" (id, name) VALUES ($1, $2)"#)
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .expect("insert group");
+    id
+}
+
+async fn add_group_member(pool: &PgPool, group_id: Uuid, user_id: Uuid) {
+    sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)")
+        .bind(group_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("insert group_member");
+}
+
 async fn grant_role(
     pool: &PgPool,
     subject_kind: &str,
@@ -162,4 +182,99 @@ async fn ceiling_narrows_but_never_widens_and_every_decision_is_audited() {
             .expect("count deny audit rows");
     assert_eq!(allow_count, 2);
     assert_eq!(deny_count, 2);
+}
+
+// Carol has no direct role_binding at all -- her only path to a grant is
+// membership in a group that itself holds a role_binding. This exercises
+// the `OR (subject_kind = 'group' ...)` half of
+// `load_user_and_group_grants`, which nothing else in this suite covers:
+// deleting that clause would leave every other test in this file green.
+// It also round-trips a `Uuid` through `to_string()` on the Rust side and
+// `::text` in the SQL `WITH user_groups` CTE -- if those two textual forms
+// ever disagreed, this would look exactly like "the user has no grants"
+// instead of failing loudly.
+#[tokio::test]
+async fn group_membership_grants_access_with_no_direct_grant() {
+    let (pool, _container) = test_pool().await;
+
+    let carol = insert_user(&pool, "carol").await;
+    let group_id = insert_group(&pool, "engineers").await;
+    add_group_member(&pool, group_id, carol.0).await;
+
+    // The grant is bound to the group, never to Carol directly.
+    grant_role(
+        &pool,
+        "group",
+        &group_id.to_string(),
+        "invoke",
+        "tool:web_search",
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+
+    let decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(carol.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:web_search".to_string()),
+            channel: None,
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(decision, Decision::Allow);
+
+    let allow_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'allow'",
+    )
+    .bind(carol.0)
+    .fetch_one(&pool)
+    .await
+    .expect("count allow audit rows for carol");
+    assert_eq!(allow_count, 1);
+}
+
+// "empty-channel" has zero role_binding rows of any kind. Per the doc
+// comment on `load_channel_ceiling`, an unbound channel must ceiling every
+// principal down to nothing -- fail closed, not "no restriction" -- even
+// though Dave holds the grant directly and would be allowed with no
+// channel context at all.
+#[tokio::test]
+async fn empty_channel_ceiling_denies_even_a_direct_grant() {
+    let (pool, _container) = test_pool().await;
+
+    let dave = insert_user(&pool, "dave").await;
+    grant_role(
+        &pool,
+        "user",
+        &dave.0.to_string(),
+        "invoke",
+        "tool:web_search",
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+
+    let decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(dave.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:web_search".to_string()),
+            channel: Some(ChannelInstanceId("empty-channel".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match decision {
+        Decision::Deny { .. } => {}
+        Decision::Allow => panic!("an unbound channel ceiling must deny, not allow"),
+    }
+
+    let deny_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny'",
+    )
+    .bind(dave.0)
+    .fetch_one(&pool)
+    .await
+    .expect("count deny audit rows for dave");
+    assert_eq!(deny_count, 1);
 }
