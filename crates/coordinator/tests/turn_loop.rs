@@ -564,3 +564,187 @@ async fn run_turn_surfaces_a_history_cap_overflow_as_a_turn_error_without_callin
         "must not call the LLM once history exceeds the cap"
     );
 }
+
+/// A model that *always* requests the same tool, no matter how many times
+/// it is called or what the tool result was. Simulates a runaway/adversarial
+/// model driving the agentic loop forever. Nothing else in `run_turn` would
+/// stop this -- quota is checked once per turn (step 5) and is opt-in per
+/// principal anyway, and a denied/errored tool result is just another
+/// message the model gets to react to at step 8 -- so this is what
+/// `MAX_TURN_ITERATIONS` exists to bound.
+struct LoopingLlm;
+
+#[async_trait::async_trait]
+impl LlmProvider for LoopingLlm {
+    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        let events = vec![
+            Ok(StreamEvent::ToolCall {
+                id: "call-loop".to_string(),
+                name: "loop_tool".to_string(),
+                arguments: serde_json::json!({}),
+            }),
+            Ok(StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            }),
+        ];
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
+    let (pool, _container) = test_pool().await;
+    let dana = insert_user(&pool, "dana").await;
+    insert_channel(&pool, "chan-d").await;
+    insert_tool(&pool, "loop_tool").await;
+    grant_role(
+        &pool,
+        "user",
+        &dana.0.to_string(),
+        "invoke",
+        "tool:loop_tool",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-d",
+        "invoke",
+        "tool:loop_tool",
+    )
+    .await;
+
+    let conv = load_or_create_conversation(&pool, "chan-d", "thread-1")
+        .await
+        .unwrap();
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "loop_tool".to_string(),
+        JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let capturing = Arc::new(CapturingLlm {
+        inner: LoopingLlm,
+        seen_tool_names: Mutex::new(Vec::new()),
+    });
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: capturing.clone(),
+        jobs,
+        outbound: sink.clone(),
+        builtins: vec![],
+        model: "test-model".to_string(),
+        history_cap: 1000,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: dana,
+        channel_instance: "chan-d".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-4".to_string()),
+    };
+
+    // The bound is what makes this test finish at all -- if it regresses
+    // back to unbounded, this either times out or hangs, not just fails an
+    // assertion.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_turn(&deps, ctx, Some("loop please".to_string())),
+    )
+    .await
+    .expect("run_turn must terminate, not hang, once the model never stops calling tools")
+    .expect("run_turn itself must not error -- the failure surfaces via send_end");
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("LLM/tool round trips")),
+        "an unbounded tool-call loop must surface as a turn error naming the round-trip bound, got {error:?}"
+    );
+
+    // Positive control: the loop actually ran up to the bound (not zero,
+    // not some unrelated early exit) before being cut off.
+    assert_eq!(
+        capturing.seen_tool_names.lock().unwrap().len(),
+        kubeclaw_coordinator::turn::MAX_TURN_ITERATIONS,
+        "must call the LLM exactly MAX_TURN_ITERATIONS times, no more and no fewer"
+    );
+}
+
+/// An `LlmProvider` that always fails, simulating an upstream LLM outage.
+struct FailingLlm;
+
+#[async_trait::async_trait]
+impl LlmProvider for FailingLlm {
+    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        Err(anyhow::anyhow!("upstream LLM unavailable (simulated 503)"))
+    }
+}
+
+#[tokio::test]
+async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails() {
+    let (pool, _container) = test_pool().await;
+    let erin = insert_user(&pool, "erin").await;
+    insert_channel(&pool, "chan-e").await;
+    grant_role(&pool, "user", &erin.0.to_string(), "invoke", "tool:*").await;
+    grant_role(&pool, "channel_instance", "chan-e", "invoke", "tool:*").await;
+
+    let conv = load_or_create_conversation(&pool, "chan-e", "thread-1")
+        .await
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(FailingLlm),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink.clone(),
+        builtins: vec![],
+        model: "test-model".to_string(),
+        history_cap: 100,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: erin,
+        channel_instance: "chan-e".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-5".to_string()),
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hello".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error -- the LLM failure surfaces via send_end, not `?`");
+
+    // Positive control alongside the negative: send_end really was called
+    // (not just "never panicked"), and it carries the LLM's own error text,
+    // not a generic/opaque message.
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end must be called even when the LLM call itself errors");
+    assert_eq!(text, "", "no partial text was ever produced");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("upstream LLM unavailable")),
+        "the terminal error must carry the LLM's own failure reason, got {error:?}"
+    );
+}

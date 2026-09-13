@@ -190,16 +190,30 @@ async fn run_one_tool_call(
     }
 }
 
-/// The single entry point both inbound and originated turns converge on
-/// (architecture §7 step 4 onward). `ctx.conversation` is already loaded --
-/// this function realises steps 5-10 only; step 4 (load-or-create for an
-/// inbound turn, load-or-deny for an originated one) is the caller's job,
-/// because the two entry points resolve it differently (M2a spec §6.2).
-pub async fn run_turn(
+/// Bounds how many LLM-call/tool-call round trips a single turn may make
+/// (architecture §7 steps 8-9). Without this, a model that keeps requesting
+/// a tool -- whether the tool succeeds, fails, or is denied at step 9 --
+/// drives an unbounded number of paid LLM calls and Kubernetes Job spawns:
+/// nothing else in the loop terminates it, since quota (step 5) is checked
+/// once per turn, a denial produces an `isError` *result* rather than
+/// stopping the turn, and a principal with no `quota_bucket` row is
+/// unrestricted by design (`quota.rs`'s own `ponytail:` note). Picked
+/// generously so a legitimate multi-step tool chain never hits it in
+/// practice; hitting it is a turn error to the channel, never a silent cutoff
+/// of the model's output.
+pub const MAX_TURN_ITERATIONS: usize = 25;
+
+/// The body of a turn (architecture §7 steps 5-10), returning the final
+/// assistant text on success. Every fallible step propagates via `?` --
+/// `run_turn` below is the *only* place that turns an `Err` here into a
+/// terminal message, so there is exactly one place that decides what the
+/// channel is told and a future edit to this function cannot forget to call
+/// `send_end` on some new error path.
+async fn run_turn_body(
     deps: &TurnDeps,
-    ctx: TurnContext,
+    ctx: &TurnContext,
     user_message: Option<String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     // Step 5: quota.
     if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
         &deps.pool,
@@ -209,16 +223,7 @@ pub async fn run_turn(
     )
     .await?
     {
-        deps.outbound
-            .send_end(
-                &ctx.turn_id.0,
-                "",
-                Some(format!(
-                    "quota exceeded for llm_turn; retry after {retry_after_secs}s"
-                )),
-            )
-            .await?;
-        return Ok(());
+        anyhow::bail!("quota exceeded for llm_turn; retry after {retry_after_secs}s");
     }
 
     if let Some(text) = &user_message {
@@ -232,27 +237,19 @@ pub async fn run_turn(
     }
 
     // Step 6: visible tool list.
-    let visible = visible_tool_list(&deps.pool, deps.policy.as_ref(), &ctx, &deps.builtins).await?;
+    let visible = visible_tool_list(&deps.pool, deps.policy.as_ref(), ctx, &deps.builtins).await?;
 
     // Step 7: hooks (M2b; no-op here).
     run_hooks_noop();
 
-    let history = match conversation_history(&deps.pool, ctx.conversation, deps.history_cap).await {
-        Ok(h) => h,
-        Err(e) => {
-            deps.outbound
-                .send_end(
-                    &ctx.turn_id.0,
-                    "",
-                    Some(format!(
-                        "conversation history exceeds the configured cap of {}: {e}",
-                        deps.history_cap
-                    )),
-                )
-                .await?;
-            return Ok(());
-        }
-    };
+    let history = conversation_history(&deps.pool, ctx.conversation, deps.history_cap)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "conversation history exceeds the configured cap of {}: {e}",
+                deps.history_cap
+            )
+        })?;
     let mut transcript = history_to_transcript(history);
 
     deps.outbound
@@ -269,7 +266,7 @@ pub async fn run_turn(
         .collect();
 
     let mut final_text = String::new();
-    loop {
+    for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
         // the broker inside the provider impl (Task 3); this loop never
         // sees a provider API key.
@@ -316,14 +313,14 @@ pub async fn run_turn(
         transcript.push((RoleTag::Assistant, assistant_content));
 
         if tool_calls.is_empty() {
-            break;
+            return Ok(final_text);
         }
 
         // Step 9: sequential within a turn (architecture spec §5) -- a
         // model emitting parallel tool calls is a stated but unbuilt
         // upgrade path, not something either JobRunner impl exercises yet.
         for (id, name, arguments) in tool_calls {
-            let result = run_one_tool_call(deps, &ctx, &visible, &name, arguments).await?;
+            let result = run_one_tool_call(deps, ctx, &visible, &name, arguments).await?;
             let tool_content =
                 serde_json::json!({"tool_call_id": id, "name": name, "result": result});
             append_message(
@@ -337,10 +334,37 @@ pub async fn run_turn(
         }
     }
 
-    // Step 10: stream deltas already happened above; persist already
-    // happened per-message; this is the final `OutboundEnd`.
-    deps.outbound
-        .send_end(&ctx.turn_id.0, &final_text, None)
-        .await?;
-    Ok(())
+    anyhow::bail!(
+        "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
+    )
+}
+
+/// The single entry point both inbound and originated turns converge on
+/// (architecture §7 step 4 onward). `ctx.conversation` is already loaded --
+/// this function realises steps 5-10 only; step 4 (load-or-create for an
+/// inbound turn, load-or-deny for an originated one) is the caller's job,
+/// because the two entry points resolve it differently (M2a spec §6.2).
+///
+/// Guarantees a terminal `OutboundEnd` on every exit path, success or
+/// failure (architecture §7.2: "a turn error to the channel", not silence).
+/// `run_turn_body` propagates every fallible step via `?`; this function is
+/// the one and only place that converts its `Result` into what the channel
+/// is told, so no future error path inside the body can bypass it.
+pub async fn run_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    user_message: Option<String>,
+) -> anyhow::Result<()> {
+    match run_turn_body(deps, &ctx, user_message).await {
+        Ok(final_text) => {
+            deps.outbound
+                .send_end(&ctx.turn_id.0, &final_text, None)
+                .await
+        }
+        Err(e) => {
+            deps.outbound
+                .send_end(&ctx.turn_id.0, "", Some(e.to_string()))
+                .await
+        }
+    }
 }
