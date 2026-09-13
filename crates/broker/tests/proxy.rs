@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
 use kubeclaw_broker::{
-    Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef,
+    Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef, UpstreamScheme,
 };
 use rcgen::CertifiedKey;
 
@@ -102,6 +102,7 @@ async fn spawn_broker(
                 id: "up".to_string(),
                 host: "localhost".to_string(),
                 port: upstream.port(),
+                scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
                 credential_ref: Some(SecretRef {
@@ -114,6 +115,7 @@ async fn spawn_broker(
                 id: "open".to_string(),
                 host: "localhost".to_string(),
                 port: upstream.port(),
+                scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
                 credential_ref: None,
@@ -126,6 +128,7 @@ async fn spawn_broker(
                 id: "bad-secret".to_string(),
                 host: "localhost".to_string(),
                 port: upstream.port(),
+                scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
                 credential_ref: Some(SecretRef {

@@ -21,6 +21,39 @@ pub enum CredentialPosition {
     Body,
 }
 
+/// The scheme the broker uses to originate the *upstream* leg of a request.
+/// Added 2026-09-12 (spec §5.1 amendment) after the e2e work found the
+/// broker could only ever reach publicly-CA-signed HTTPS hosts — the
+/// upstream URL was hardcoded to `https://`, which structurally ruled out
+/// fronting an in-cluster service (a RAG capability, an internal API) that
+/// is normally reached over plain HTTP on the cluster network rather than
+/// the public internet.
+///
+/// Defaults to `Https` via `Default` + `#[serde(default)]` on
+/// `CatalogEntry::scheme`, so every catalog that predates this field, and
+/// every existing test, keeps its exact prior behavior. This is deliberately
+/// *only* a scheme switch: it does not add custom CA trust or
+/// `danger_accept_invalid_certs` to the production client. A self-signed
+/// HTTPS upstream is still unsupported and stays deferred to M2 — `Http` is
+/// the escape hatch for an in-cluster upstream that has no TLS at all, not a
+/// way to skip certificate validation for one that does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamScheme {
+    Http,
+    #[default]
+    Https,
+}
+
+impl std::fmt::Display for UpstreamScheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpstreamScheme::Http => write!(f, "http"),
+            UpstreamScheme::Https => write!(f, "https"),
+        }
+    }
+}
+
 /// A pointer to where the real secret lives, never the secret itself.
 /// `kind` is always `"Secret"` in M1 (a Kubernetes Secret) — carried as a
 /// string rather than an enum so a future Vault/ESO backend is a new
@@ -41,6 +74,8 @@ pub struct CatalogEntry {
     pub id: String,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub scheme: UpstreamScheme,
     pub position: CredentialPosition,
     #[serde(default)]
     pub base_url_envs: BTreeMap<String, String>,
@@ -142,5 +177,39 @@ mod tests {
     fn from_json_rejects_a_catalog_missing_a_required_field() {
         let bad = json!({ "entries": [ { "id": "anthropic" } ] });
         assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn an_entry_omitting_scheme_defaults_to_https() {
+        // Backward compatibility guarantee: every catalog written before
+        // `scheme` existed, and every existing test fixture, must keep
+        // behaving exactly as before. If a later refactor ever flips the
+        // default, this is the test that must fail.
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        let anthropic = catalog
+            .entries
+            .iter()
+            .find(|e| e.id == "anthropic")
+            .unwrap();
+        assert_eq!(anthropic.scheme, UpstreamScheme::Https);
+    }
+
+    #[test]
+    fn an_entry_with_scheme_http_is_honoured() {
+        let json = json!({
+            "entries": [
+                {
+                    "id": "internal",
+                    "host": "internal-svc.cluster.local",
+                    "port": 8080,
+                    "scheme": "http",
+                    "position": "header",
+                    "base_url_envs": {}
+                }
+            ]
+        });
+        let catalog = Catalog::from_json(&json).expect("valid catalog should parse");
+        let internal = catalog.entries.iter().find(|e| e.id == "internal").unwrap();
+        assert_eq!(internal.scheme, UpstreamScheme::Http);
     }
 }

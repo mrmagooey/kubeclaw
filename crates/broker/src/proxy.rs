@@ -261,7 +261,10 @@ async fn proxy_handler(
     // past the segment check because it never becomes part of `upstream_path`,
     // and reqwest/url only apply dot-segment normalization to the path
     // component, never to the query that follows `?`.
-    let mut upstream_url = format!("https://{}:{}{}", entry.host, entry.port, upstream_path);
+    let mut upstream_url = format!(
+        "{}://{}:{}{}",
+        entry.scheme, entry.host, entry.port, upstream_path
+    );
     if let Some(query) = uri.query() {
         upstream_url.push('?');
         upstream_url.push_str(query);
