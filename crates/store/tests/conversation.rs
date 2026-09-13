@@ -148,3 +148,69 @@ async fn message_role_is_constrained_to_known_values() {
         "role must be constrained to user|assistant|tool"
     );
 }
+
+/// Regression test for the count-then-fetch race: `conversation_history`
+/// used to run `SELECT count(*)` and the row fetch as two separate
+/// queries, leaving a window in which a concurrent `append_message` (M2a
+/// Task 7: a fired schedule and an inbound message can both append to the
+/// same conversation) could land between them and slip more than `cap`
+/// rows back to the caller *without* an error -- the exact silent-overrun
+/// the cap exists to prevent.
+///
+/// A single race is inherently non-deterministic to force from outside, so
+/// this runs many trials of "append one more message" concurrently with
+/// "read history capped at `cap`" and asserts the invariant that must hold
+/// regardless of which side the database serializes first: any `Ok` result
+/// must never carry more than `cap` rows. Under the old two-query
+/// implementation this assertion was reachable to fail (a message landing
+/// between the count and the fetch would slip through as this exact
+/// success case); under the current single-query (`LIMIT cap + 1`,
+/// evaluated against one statement snapshot) implementation it cannot,
+/// because the returned rows and the count that would trigger the cap
+/// error always come from the same query.
+#[tokio::test]
+async fn conversation_history_never_returns_more_than_cap_rows_under_concurrent_append() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let cap = 3usize;
+
+    for i in 0..20 {
+        let conv = load_or_create_conversation(&pool, "chan-1", &format!("C-race-{i}"))
+            .await
+            .unwrap();
+        for j in 0..cap {
+            append_message(
+                &pool,
+                conv,
+                "user",
+                &serde_json::json!({"text": format!("seed {j}")}),
+            )
+            .await
+            .expect("seed message");
+        }
+
+        let append_pool = pool.clone();
+        let read_pool = pool.clone();
+        let append_fut = async move {
+            append_message(
+                &append_pool,
+                conv,
+                "user",
+                &serde_json::json!({"text": "the concurrent (cap+1)th message"}),
+            )
+            .await
+            .expect("concurrent append")
+        };
+        let read_fut = async move { conversation_history(&read_pool, conv, cap).await };
+
+        let (_, result) = tokio::join!(append_fut, read_fut);
+        if let Ok(rows) = result {
+            assert!(
+                rows.len() <= cap,
+                "iteration {i}: conversation_history returned {} rows against a cap of {cap} -- \
+                 a concurrent append slipped past the cap check unerrored",
+                rows.len()
+            );
+        }
+    }
+}

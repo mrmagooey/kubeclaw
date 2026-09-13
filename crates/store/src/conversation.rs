@@ -120,29 +120,39 @@ pub async fn append_message(
 /// history and fails loudly; it never silently truncates." A cap breach
 /// therefore has to surface as a turn error to the channel, not as a
 /// quietly shorter prompt to the LLM.
+///
+/// The cap is enforced by the fetch itself -- `LIMIT cap + 1` in one query
+/// -- rather than a separate `SELECT count(*)` followed by a second fetch.
+/// Two queries would leave a window between them for a concurrently
+/// appended message (M2a Task 7's scheduled-turn origination and an
+/// inbound message can both append to the same conversation) to slip an
+/// oversized, unerrored history past the cap check entirely -- exactly the
+/// silent-truncation-adjacent failure the cap exists to prevent. A single
+/// query has no such window: Postgres evaluates one statement against one
+/// snapshot, so the rows returned and the count implied by hitting the
+/// `cap + 1` limit are always consistent with each other.
 pub async fn conversation_history(
     pool: &PgPool,
     conv: ConversationId,
     cap: usize,
 ) -> anyhow::Result<Vec<Message>> {
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1")
-        .bind(conv.0)
-        .fetch_one(pool)
-        .await?;
-    if count as usize > cap {
+    let limit = cap as i64 + 1;
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT role, content FROM message WHERE conversation_id = $1 \
+         ORDER BY created_at ASC, id ASC LIMIT $2",
+    )
+    .bind(conv.0)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    if rows.len() > cap {
         anyhow::bail!(
-            "conversation {} history has {count} messages, exceeding cap {cap} -- \
+            "conversation {} history has more than {cap} messages -- \
              refusing to silently truncate (M2a spec §2)",
             conv.0
         );
     }
-
-    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT role, content FROM message WHERE conversation_id = $1 ORDER BY created_at ASC, id ASC",
-    )
-    .bind(conv.0)
-    .fetch_all(pool)
-    .await?;
 
     rows.into_iter()
         .map(|(role, content)| {
