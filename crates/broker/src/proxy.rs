@@ -54,8 +54,30 @@ pub struct FileSecretStore {
     pub base_dir: PathBuf,
 }
 
+/// True if `component` is safe to use as a single path segment joined onto
+/// a base directory: no separator of either flavor, and not a `.`/`..`
+/// segment. The catalog is operator-authored, not workload-controlled, so
+/// this isn't reachable from a request today — but rejecting (not
+/// sanitizing) here keeps the defense symmetric with the URL-path guard
+/// above, rather than leaving this side open for whenever catalog entries
+/// stop being static.
+fn is_safe_path_component(component: &str) -> bool {
+    !component.is_empty()
+        && !component.contains('/')
+        && !component.contains('\\')
+        && component != "."
+        && component != ".."
+}
+
 impl SecretStore for FileSecretStore {
     fn get(&self, r: &SecretRef) -> anyhow::Result<SecretValue> {
+        if !is_safe_path_component(&r.name) || !is_safe_path_component(&r.key) {
+            anyhow::bail!(
+                "secret ref name/key must be a single safe path segment, got name={:?} key={:?}",
+                r.name,
+                r.key
+            );
+        }
         let path = self.base_dir.join(&r.name).join(&r.key);
         let raw = std::fs::read_to_string(&path).map_err(|e| {
             anyhow::anyhow!(
@@ -94,6 +116,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// slash smuggling an extra segment past a naive per-segment check), is
 /// exactly `..`. A segment merely *containing* `..` (`/v1/a..b`) is fine;
 /// only an exact `..` segment means "go up a directory".
+///
+/// Decodes exactly once, deliberately — not in a loop until the output
+/// stops changing. A compliant upstream also decodes percent-encoding
+/// exactly once, so single-decoding here is what makes this check agree
+/// with what the upstream will actually see; decode-until-stable would
+/// reject doubly-encoded paths that are perfectly safe once the upstream
+/// applies its own single decode.
 fn has_dotdot_segment(path: &str) -> bool {
     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
     decoded.split('/').any(|segment| segment == "..")
@@ -146,16 +175,29 @@ async fn proxy_handler(
                 .into_response();
         }
 
-        let secret = match state.secrets.get(secret_ref) {
-            Ok(s) => s,
-            Err(e) => {
-                return (StatusCode::BAD_GATEWAY, format!("secret unavailable: {e}"))
-                    .into_response()
-            }
-        };
-
+        // Check what we'd do with the secret *before* reading it — a Body
+        // route is going to 501 regardless, so there's no reason to touch
+        // the secret store (and the plaintext it returns) for a route that
+        // was never going to use the result.
         match entry.position {
+            CredentialPosition::Body => {
+                // M1 scope: no catalog entry needs body-position stamping
+                // yet (rewriting a JSON field before forwarding). Build it
+                // against the first real one rather than guessing the shape.
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    "body-position credential stamping is not implemented in M1",
+                )
+                    .into_response();
+            }
             CredentialPosition::Header => {
+                let secret = match state.secrets.get(secret_ref) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return (StatusCode::BAD_GATEWAY, format!("secret unavailable: {e}"))
+                            .into_response()
+                    }
+                };
                 let value = match HeaderValue::from_str(&format!("Bearer {}", secret.0)) {
                     Ok(v) => v,
                     Err(_) => {
@@ -168,16 +210,6 @@ async fn proxy_handler(
                 };
                 out_headers.insert(header::AUTHORIZATION, value);
             }
-            CredentialPosition::Body => {
-                // M1 scope: no catalog entry needs body-position stamping
-                // yet (rewriting a JSON field before forwarding). Build it
-                // against the first real one rather than guessing the shape.
-                return (
-                    StatusCode::NOT_IMPLEMENTED,
-                    "body-position credential stamping is not implemented in M1",
-                )
-                    .into_response();
-            }
         }
     }
     // else: passthrough route. `credential_ref` is None — nothing was read
@@ -185,7 +217,17 @@ async fn proxy_handler(
     // Authorization. The broker forwards an opaque request it never needed
     // a secret to serve.
 
-    let upstream_url = format!("https://{}:{}{}", entry.host, entry.port, upstream_path);
+    // Reattach the query string (if any) verbatim. Routing and the
+    // traversal check above both operate on `uri.path()`/`upstream_path`
+    // only, never on the query — a `..` inside a query string can't smuggle
+    // past the segment check because it never becomes part of `upstream_path`,
+    // and reqwest/url only apply dot-segment normalization to the path
+    // component, never to the query that follows `?`.
+    let mut upstream_url = format!("https://{}:{}{}", entry.host, entry.port, upstream_path);
+    if let Some(query) = uri.query() {
+        upstream_url.push('?');
+        upstream_url.push_str(query);
+    }
     let upstream_req = state
         .http
         .request(method, upstream_url)
@@ -252,5 +294,50 @@ mod tests {
         assert!(!has_dotdot_segment("/v1/a..b"));
         assert!(!has_dotdot_segment("/v1/messages"));
         assert!(!has_dotdot_segment("/..."));
+    }
+
+    #[test]
+    fn file_secret_store_rejects_a_traversal_name_or_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSecretStore {
+            base_dir: dir.path().to_path_buf(),
+        };
+
+        let bad_name = SecretRef {
+            kind: "Secret".into(),
+            name: "..".into(),
+            key: "token".into(),
+        };
+        assert!(store.get(&bad_name).is_err());
+
+        let bad_key = SecretRef {
+            kind: "Secret".into(),
+            name: "creds".into(),
+            key: "../../etc/passwd".into(),
+        };
+        assert!(store.get(&bad_key).is_err());
+
+        let embedded_slash = SecretRef {
+            kind: "Secret".into(),
+            name: "creds/../../etc".into(),
+            key: "passwd".into(),
+        };
+        assert!(store.get(&embedded_slash).is_err());
+    }
+
+    #[test]
+    fn file_secret_store_reads_a_legitimate_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creds")).unwrap();
+        std::fs::write(dir.path().join("creds").join("token"), "s3cr3t").unwrap();
+        let store = FileSecretStore {
+            base_dir: dir.path().to_path_buf(),
+        };
+        let good = SecretRef {
+            kind: "Secret".into(),
+            name: "creds".into(),
+            key: "token".into(),
+        };
+        assert_eq!(store.get(&good).unwrap().0, "s3cr3t");
     }
 }

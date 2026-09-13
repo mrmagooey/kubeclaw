@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{body::Bytes, http::HeaderMap, response::Json};
+use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
 use kubeclaw_broker::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef,
@@ -31,7 +31,7 @@ fn ensure_crypto_provider() {
 
 /// A minimal upstream that reports exactly what it received, so tests
 /// assert on what the broker actually forwarded rather than trusting it.
-async fn echo_handler(headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
+async fn echo_handler(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -39,6 +39,7 @@ async fn echo_handler(headers: HeaderMap, body: Bytes) -> Json<serde_json::Value
     Json(serde_json::json!({
         "authorization": authorization,
         "body": String::from_utf8_lossy(&body).to_string(),
+        "query": uri.query(),
     }))
 }
 
@@ -68,11 +69,11 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_for_handler = hits.clone();
-    let app = axum::Router::new().fallback(move |headers: HeaderMap, body: Bytes| {
+    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
         let hits = hits_for_handler.clone();
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
-            echo_handler(headers, body).await
+            echo_handler(uri, headers, body).await
         }
     });
     tokio::spawn(async move {
@@ -185,6 +186,43 @@ async fn credentialled_route_stamps_the_real_secret_and_discards_client_auth() {
     let echoed: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(echoed["authorization"], "Bearer s3cr3t-upstream-key");
     assert_eq!(echoed["body"], "hello upstream");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// `Catalog::route` only ever sees `uri.path()`; nothing about it knows
+/// about a query string. That's fine as long as the query is still
+/// reattached when the upstream URL is built — otherwise every upstream
+/// API call using pagination, a version flag, or a streaming toggle breaks
+/// on its very first request. Assert on what the upstream actually
+/// received, not just that the broker returned 200.
+#[tokio::test]
+async fn query_string_is_forwarded_to_upstream_intact() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages?beta=true&limit=10"))
+        .header("x-kubeclaw-token", token)
+        .body("hello upstream")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["query"], "beta=true&limit=10");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
@@ -365,4 +403,14 @@ async fn path_traversal_is_rejected_without_dialing_upstream() {
     let status = raw_get_status(broker, "/up/v1/a..b", &token).await;
     assert_eq!(status, 200);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // A `..` inside the *query string* is not a path segment and must not
+    // trip the traversal guard — the check runs on `upstream_path` only,
+    // never on `uri.query()`. This proves the guard doesn't over-reject
+    // (and, together with `query_string_is_forwarded_to_upstream_intact`,
+    // that a query can't be used to sneak a traversal segment past it: the
+    // query is forwarded as opaque bytes, never parsed as part of the path).
+    let status = raw_get_status(broker, "/up/v1/messages?a=..&b=%2e%2e", &token).await;
+    assert_eq!(status, 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
