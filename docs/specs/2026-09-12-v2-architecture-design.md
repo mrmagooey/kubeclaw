@@ -417,9 +417,20 @@ with their conversation.
 3. Resolve `channel:<instance>/<native_id>` → principal, or `anonymous`.
 4. Load or create the conversation, keyed on `(instance_id, conversation_ref)`.
 5. Check quota (§4.4).
-6. Build the tool list: `registry ∩ principal grants ∩ channel ceiling`.
-   Unauthorised tools are **invisible** to the model, not denied — the model
-   doesn't burn turns on them and the tool inventory isn't leaked.
+6. Build the tool list: `(registry ∪ coordinator built-ins) ∩ principal grants
+   ∩ channel ceiling`. Unauthorised tools are **invisible** to the model, not
+   denied — the model doesn't burn turns on them and the tool inventory isn't
+   leaked.
+
+   **Amended 2026-09-12 (M2a).** The union with coordinator built-ins was
+   added when `kubeclaw/schedule_turn` was designed: a built-in needs
+   coordinator state, so it is deliberately never a `tool_manifest` row (that
+   schema rightly rejects `/` in names), yet the model must be able to call
+   it. Note this is the *opposite* of the other `kubeclaw/`-prefixed tools —
+   capability hooks are hidden from the model, built-ins are offered to it.
+   Both still pass through the grants-and-ceiling intersection unchanged, so
+   a built-in is no more reachable than any registry tool: invisibility and
+   re-authorisation at step 9 both still apply.
 7. Run `on_attachment`, then `on_turn_pre` hooks.
 8. LLM call via `LlmProvider`, credentials stamped by the broker.
 9. On a tool call: **re-authorize** (grants can change mid-conversation), then
