@@ -12,3 +12,13 @@ jsonwebtoken = "9"
 ed25519-dalek = { version = "2", features = ["alloc", "pkcs8", "rand_core"] }
 rand = "0.8"
 base64 = "0.22"
+axum = "0.7"
+tokio = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+percent-encoding = "2"
+
+[dev-dependencies]
+tempfile = "3"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rcgen = "0.13"
+rustls = "0.23"
