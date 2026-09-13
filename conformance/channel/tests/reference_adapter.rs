@@ -51,6 +51,24 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Parses an HTTP body in the exact SSE shape Task 13's adapter emits: each
+/// event is a single `data: <json>` line followed by a blank line, nothing
+/// else. Panics on anything that doesn't match, since a malformed event is
+/// itself a conformance defect this test should surface, not swallow.
+fn parse_sse_events(body: &str) -> Vec<serde_json::Value> {
+    body.split("\n\n")
+        .map(str::trim)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| {
+            let json = chunk
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("SSE line missing 'data: ' prefix: {chunk:?}"));
+            serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("SSE event body is not valid JSON: {chunk:?}: {e}"))
+        })
+        .collect()
+}
+
 async fn wait_for_healthy(client: &reqwest::Client, url: &str) {
     for _ in 0..50 {
         if let Ok(r) = client
@@ -126,6 +144,21 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
 
     // Turn 2: exercises native_identity namespacing (check 2) and feature
     // negotiation (check 3) on the now-reconnected, stable connection.
+    //
+    // The harness's own `feature_negotiation_honoured` check only proves it
+    // could still send its reply on the gRPC stream -- it says nothing about
+    // whether the adapter actually received, parsed, or rendered any of it
+    // (an adapter that silently drops every OutboundChunk would still pass
+    // that check). So this test reads and parses the real HTTP response
+    // body -- something only this test can do, since it alone knows this
+    // adapter's concrete HTTP contract -- and asserts its exact rendered
+    // shape against Task 13's contract for both feature-negotiation
+    // branches: `streaming: true` must render one-or-more `delta` events
+    // whose concatenation equals the final text, followed by exactly one
+    // `done` event; `streaming: false` must render *only* the `done` event,
+    // with no `delta` events at all (that absence is exactly the half of
+    // check 3 that would otherwise never be distinguished from "the adapter
+    // never tried").
     let resp = client
         .post(format!("http://127.0.0.1:{http_port}/message"))
         .json(&serde_json::json!({
@@ -141,6 +174,64 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
         "turn 2 should succeed: {}",
         resp.status()
     );
+    let body = resp.text().await.expect("turn 2 response body");
+    let events = parse_sse_events(&body);
+    let streaming = declare_streaming == "true";
+    const EXPECTED_FINAL_TEXT: &str = "echo: hello";
+    if streaming {
+        let (done, deltas) = events
+            .split_last()
+            .unwrap_or_else(|| panic!("turn 2 (streaming:true) produced no SSE events at all"));
+        assert!(
+            !deltas.is_empty(),
+            "turn 2 declared streaming:true but rendered zero delta events \
+             before the done event: {events:#?}"
+        );
+        let mut concatenated = String::new();
+        for delta_event in deltas {
+            assert!(
+                delta_event.get("done").is_none(),
+                "a delta event must not also carry done: {delta_event:#?}"
+            );
+            let delta = delta_event["delta"].as_str().unwrap_or_else(|| {
+                panic!("delta event missing string 'delta' field: {delta_event:#?}")
+            });
+            concatenated.push_str(delta);
+        }
+        assert_eq!(
+            done["done"], true,
+            "final event must be done:true: {done:#?}"
+        );
+        assert_eq!(
+            done["text"], EXPECTED_FINAL_TEXT,
+            "unexpected final rendered text: {done:#?}"
+        );
+        assert_eq!(
+            concatenated, EXPECTED_FINAL_TEXT,
+            "concatenated deltas {concatenated:?} must equal the final text \
+             {EXPECTED_FINAL_TEXT:?}"
+        );
+    } else {
+        assert_eq!(
+            events.len(),
+            1,
+            "turn 2 declared streaming:false, which must render exactly one \
+             event (no deltas) from a bare OutboundEnd, got: {events:#?}"
+        );
+        let done = &events[0];
+        assert!(
+            done.get("delta").is_none(),
+            "a streaming:false adapter must never emit a delta event: {done:#?}"
+        );
+        assert_eq!(
+            done["done"], true,
+            "the sole event must be done:true: {done:#?}"
+        );
+        assert_eq!(
+            done["text"], EXPECTED_FINAL_TEXT,
+            "unexpected final rendered text: {done:#?}"
+        );
+    }
 
     // Turns 3 and 4: the identical idempotency_key sent twice in a row must
     // reach the coordinator as a single Inbound (check 4).

@@ -7,6 +7,15 @@ version = "0.1.0"
 name = "kubeclaw-conformance-channel"
 path = "src/main.rs"
 
+# Deliberately non-conforming fixture: speaks only the gRPC wire protocol
+# (no HTTP surface, no other feature of a real adapter) and sends a
+# namespaced native_identity, which spec S4.5 forbids. Used by
+# tests/nonconforming_stub.rs to prove check 2 is a permanent guard rather
+# than something verified once by hand and left to rot.
+[[bin]]
+name = "nonconforming-identity-stub"
+path = "src/bin/nonconforming_identity_stub.rs"
+
 [dependencies]
 kubeclaw-proto = { path = "../../crates/proto" }
 tonic = "0.12"

@@ -64,13 +64,21 @@ impl ConformanceReport {
     }
 }
 
-const REGISTER_FIRST: &str = "register_first";
-const NATIVE_IDENTITY: &str = "native_identity_unnamespaced";
-const FEATURE_NEGOTIATION: &str = "feature_negotiation_honoured";
-const IDEMPOTENCY_DEDUP: &str = "idempotency_dedup";
-const RECONNECT_AFTER_DROP: &str = "reconnect_after_drop";
-const MAX_MESSAGE_BYTES: &str = "max_message_bytes_respected";
-const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
+// Public so external tests (e.g. tests/nonconforming_stub.rs) can assert
+// against a specific check name instead of duplicating these strings.
+pub const REGISTER_FIRST: &str = "register_first";
+pub const NATIVE_IDENTITY: &str = "native_identity_unnamespaced";
+/// NOTE: as recorded by this harness, this check only proves the harness's
+/// own reply could still be sent on the gRPC stream -- it is not proof the
+/// adapter rendered anything correctly. See the long comment at its one call
+/// site in `handle_inbound` for why, and
+/// `conformance/channel/tests/reference_adapter.rs` for where the real
+/// rendering proof (against a concrete adapter's own surface) lives.
+pub const FEATURE_NEGOTIATION: &str = "feature_negotiation_honoured";
+pub const IDEMPOTENCY_DEDUP: &str = "idempotency_dedup";
+pub const RECONNECT_AFTER_DROP: &str = "reconnect_after_drop";
+pub const MAX_MESSAGE_BYTES: &str = "max_message_bytes_respected";
+pub const MISSING_CREDENTIAL_REJECTED: &str = "missing_credential_rejected";
 
 const ALL_CHECKS: [&str; 7] = [
     REGISTER_FIRST,
@@ -398,6 +406,25 @@ async fn handle_inbound(
     // Check 3: reply exactly per the Features the adapter itself declared at
     // Register time. A non-streaming adapter gets one buffered OutboundEnd;
     // a streaming one gets Start -> N x Chunk -> End.
+    //
+    // IMPORTANT LIMIT: `ok` below only proves this harness's own mpsc send
+    // into the reply stream succeeded -- i.e. the gRPC connection was still
+    // alive when we tried to deliver these messages. An mpsc send with
+    // capacity 16 succeeds essentially unconditionally while the connection
+    // is up; this proves nothing about whether the adapter under test
+    // actually received, parsed, or correctly rendered any of
+    // OutboundStart/OutboundChunk/OutboundEnd. This harness deliberately
+    // does not speak the adapter's user-facing surface (HTTP here, but a
+    // third-party adapter may expose anything at all) to verify rendering
+    // from this side -- that would make the harness adapter-specific, which
+    // defeats the point of a protocol conformance suite. The actual
+    // rendering proof (deltas concatenate to the final text; a
+    // streaming:false declaration really produces zero delta events) lives
+    // in `conformance/channel/tests/reference_adapter.rs`, which reads and
+    // parses the real adapter's SSE body because it already knows that
+    // adapter's concrete HTTP contract. Treat `feature_negotiation_honoured`
+    // here as "the harness could still talk to the adapter", not as "the
+    // adapter rendered the reply correctly".
     let turn_id = uuid::Uuid::new_v4().to_string();
     let reply_text = format!("echo: {}", inb.text);
     let mut ok = true;
