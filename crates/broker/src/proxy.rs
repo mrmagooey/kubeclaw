@@ -34,6 +34,7 @@ use axum::{
 
 use crate::catalog::{Catalog, CredentialPosition, SecretRef};
 use crate::token::KeyRing;
+use kubeclaw_proto::TOKEN_HEADER;
 
 /// The plaintext value of a secret, once read from the store. Never
 /// serialized, never logged — it exists only long enough to be stamped onto
@@ -99,13 +100,6 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub http: reqwest::Client,
 }
-
-/// The header a workload presents its capability token in. Kept distinct
-/// from `Authorization`, which is reserved for the *upstream's* credential
-/// — that separation is what makes "strip, then maybe stamp" unconditional
-/// and simple: the broker never has to guess which Authorization header, if
-/// any, was the client's own.
-const TOKEN_HEADER: &str = "x-kubeclaw-token";
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new().fallback(proxy_handler).with_state(state)
