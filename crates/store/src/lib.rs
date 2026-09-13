@@ -1,6 +1,9 @@
 mod ids;
 mod seed;
 
+pub mod conversation;
+pub mod schedule;
+
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use seed::seed_admin;
 
