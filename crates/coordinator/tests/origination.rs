@@ -139,6 +139,22 @@ async fn insert_channel(pool: &PgPool, instance_id: &str) {
     .expect("insert channel_instance");
 }
 
+/// Inserts a principal-scoped `quota_bucket` row for `kind`, with no
+/// refill (`refill_per_second = 0.0`) so a test can drive it to exhaustion
+/// deterministically -- no accrued credit ever masks the deny.
+async fn insert_principal_bucket(pool: &PgPool, principal: Uuid, kind: &str, capacity: f64) {
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, $2, $3::float8::numeric, $3::float8::numeric, 0.0, now())",
+    )
+    .bind(principal)
+    .bind(kind)
+    .bind(capacity)
+    .execute(pool)
+    .await
+    .expect("insert principal quota_bucket");
+}
+
 #[tokio::test]
 async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context_not_arguments() {
     let pool = test_pool().await;
@@ -197,6 +213,58 @@ async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context
     assert_eq!(row.channel_instance, "the-real-channel");
     assert_eq!(row.conversation_ref, "the-real-conv");
     assert_eq!(row.payload, "check the fare");
+}
+
+/// Review fix 1: quota must gate schedule CREATION, not just firing.
+/// Positive control first (a call that succeeds while the bucket still has
+/// tokens), so this cannot pass against an implementation that denies
+/// everything -- only against one that denies once, and only once, quota is
+/// exhausted.
+#[tokio::test]
+async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_control() {
+    let pool = test_pool().await;
+    let principal = insert_user(&pool, "quota-create-user").await;
+    insert_channel(&pool, "quota-create-channel").await;
+    let conversation = load_or_create_conversation(&pool, "quota-create-channel", "quota-conv")
+        .await
+        .expect("load_or_create_conversation");
+    // Capacity 1, zero refill: exactly one schedule_create call is allowed,
+    // ever, for this principal.
+    insert_principal_bucket(&pool, principal.0, "schedule_create", 1.0).await;
+
+    let ctx = TurnContext {
+        conversation,
+        principal,
+        channel_instance: "quota-create-channel".to_string(),
+        conversation_ref: "quota-conv".to_string(),
+        turn_id: TurnId("turn-quota-create".to_string()),
+    };
+    let now = chrono::Utc::now();
+    let args = |payload: &str| serde_json::json!({ "payload": payload, "at": now.to_rfc3339() });
+
+    // Positive control: the bucket starts full, so the first call succeeds.
+    handle_schedule_turn(&pool, &ctx, args("first"))
+        .await
+        .expect("first schedule_turn call must succeed while quota remains");
+
+    // The bucket is now empty and never refills: the second call must be
+    // denied, as an error the model sees, and must not create a row.
+    let err = handle_schedule_turn(&pool, &ctx, args("second"))
+        .await
+        .expect_err("second schedule_turn call must be denied once quota is exhausted");
+    assert!(
+        err.to_string().contains("quota exceeded"),
+        "error must name quota, not fail for an unrelated reason: {err}"
+    );
+
+    let schedule_count: i64 = sqlx::query_scalar("SELECT count(*) FROM schedule")
+        .fetch_one(&pool)
+        .await
+        .expect("count schedule rows");
+    assert_eq!(
+        schedule_count, 1,
+        "the denied call must not have created a second schedule row"
+    );
 }
 
 use kubeclaw_coordinator::jobs::FakeJobRunner;
@@ -493,39 +561,21 @@ async fn deny_case_deleted_channel_instance() {
     // channel-existence check in `fire_one` is removed as "redundant" with
     // `authorize()` -- it is not redundant, and this is the proof.
     //
-    // `schedule.channel_instance_id` is ALSO `REFERENCES channel_instance(id)
-    // ON DELETE CASCADE` (crates/store/migrations/0006_schedule.sql) -- a
-    // plain `DELETE FROM channel_instance` here would cascade-delete this
-    // very schedule row along with it, so there would be nothing left for
-    // `due_schedules` to find and this test would panic on "the fixture
-    // schedule must be due" before ever reaching `fire_one`. In real
-    // production use that FK means this deny case can never actually be
-    // reached for a schedule specifically (deleting a channel always takes
-    // its schedules with it) -- but the explicit check exists as
-    // belt-and-suspenders defense against exactly the role_binding
-    // orphaning `authorize()` alone can't see, and per M2a spec §6.2 a
-    // stale/unreachable-in-practice guard is still required to exist and be
-    // tested, not removed just because this schema's cascade currently
-    // makes it hard to trigger. `session_replication_role = replica`
-    // disables FK/trigger enforcement for this connection only, letting the
-    // test construct the state directly (channel_instance gone, schedule
-    // and its orphaned ceiling role_binding still present) instead of
-    // asserting on an impossible-to-reach path.
-    let mut conn = pool.acquire().await.expect("acquire connection");
-    sqlx::query("SET session_replication_role = replica")
-        .execute(&mut *conn)
-        .await
-        .expect("disable constraint enforcement for this connection");
+    // A plain `DELETE FROM channel_instance` is enough to reach this state:
+    // `schedule.channel_instance_id` used to be `REFERENCES
+    // channel_instance(id) ON DELETE CASCADE` (0006_schedule.sql), which
+    // would have cascade-deleted this very schedule row -- silently, with
+    // no audit row, before `fire_one` ever ran, and before this test's own
+    // `fire_now` call. 0008_schedule_channel_fk_no_cascade.sql drops that FK
+    // entirely (mirroring role_binding.subject_id's own no-FK precedent), so
+    // the schedule row now survives its channel instance and this test
+    // exercises the real production deletion path, not a
+    // session_replication_role-manufactured stand-in for it.
     sqlx::query("DELETE FROM channel_instance WHERE id = $1")
         .bind(&channel)
-        .execute(&mut *conn)
+        .execute(&pool)
         .await
-        .expect("delete channel_instance without cascading");
-    sqlx::query("SET session_replication_role = DEFAULT")
-        .execute(&mut *conn)
-        .await
-        .expect("restore constraint enforcement");
-    drop(conn);
+        .expect("delete channel_instance");
     let deps = test_deps(pool.clone());
 
     let outcome = fire_now(&deps, schedule_id).await;
@@ -576,5 +626,184 @@ async fn deny_case_deleted_conversation_never_silently_recreated() {
     assert!(
         recreated.is_none(),
         "a denied fire must never recreate the conversation it was denied for"
+    );
+}
+
+/// Review fix 1: quota must gate schedule FIRING too. Two due schedules for
+/// the same principal, distinct `next_fire_at` so `due_schedules`' `ORDER
+/// BY next_fire_at ASC` makes processing order deterministic, and a
+/// principal bucket with capacity 1: the first firing is the positive
+/// control (it must run while a token remains), the second must be denied
+/// -- audited and marked failed, per §6.2's "never a silent drop", exactly
+/// like the other deny cases -- not silently dropped and not silently
+/// suppressed (suppression is `pending_delivery`-only, which this schedule
+/// never sets).
+#[tokio::test]
+async fn schedule_fire_is_denied_once_quota_is_exhausted_with_a_positive_control() {
+    let pool = test_pool().await;
+    let principal = insert_user(&pool, &format!("user-{}", Uuid::new_v4())).await;
+    let channel = format!("channel-{}", Uuid::new_v4());
+    insert_channel(&pool, &channel).await;
+    load_or_create_conversation(&pool, &channel, "watch-conv-1")
+        .await
+        .expect("load_or_create_conversation 1");
+    load_or_create_conversation(&pool, &channel, "watch-conv-2")
+        .await
+        .expect("load_or_create_conversation 2");
+
+    let now = chrono::Utc::now();
+    let schedule_1 = create_schedule(
+        &pool,
+        principal,
+        &channel,
+        "watch-conv-1",
+        "first",
+        kubeclaw_store::schedule::Trigger::OneShot(now),
+    )
+    .await
+    .expect("create_schedule 1");
+    let schedule_2 = create_schedule(
+        &pool,
+        principal,
+        &channel,
+        "watch-conv-2",
+        "second",
+        kubeclaw_store::schedule::Trigger::OneShot(now + chrono::Duration::milliseconds(1)),
+    )
+    .await
+    .expect("create_schedule 2");
+
+    for id in [schedule_1, schedule_2] {
+        let resource = schedule_resource(id);
+        grant_role(&pool, "user", &principal.0.to_string(), "invoke", &resource).await;
+        grant_role(&pool, "channel_instance", &channel, "invoke", &resource).await;
+    }
+
+    // Capacity 1, zero refill: exactly one schedule_fire call is allowed.
+    insert_principal_bucket(&pool, principal.0, "schedule_fire", 1.0).await;
+    let deps = test_deps(pool.clone());
+
+    let results = fire_due_schedules(&deps, now + chrono::Duration::seconds(1))
+        .await
+        .expect("fire_due_schedules");
+    let outcome_1 = results
+        .iter()
+        .find(|(id, _)| *id == schedule_1)
+        .map(|(_, outcome)| outcome.clone())
+        .expect("schedule_1 must be due");
+    let outcome_2 = results
+        .iter()
+        .find(|(id, _)| *id == schedule_2)
+        .map(|(_, outcome)| outcome.clone())
+        .expect("schedule_2 must be due");
+
+    assert_eq!(
+        outcome_1,
+        FireOutcome::Ran,
+        "positive control: the first firing must run while the bucket still has a token"
+    );
+    assert!(
+        matches!(outcome_2, FireOutcome::Denied(_)),
+        "the second firing must be denied once schedule_fire quota is exhausted, got {outcome_2:?}"
+    );
+
+    let resource_2 = schedule_resource(schedule_2);
+    assert!(
+        deny_audit_row_exists(&pool, principal, &resource_2).await,
+        "a quota-denied firing must write an audit row like every other deny case"
+    );
+    assert!(
+        schedule_failed_reason(&pool, schedule_2).await.is_some(),
+        "a quota-denied firing must mark the schedule failed, never a silent drop"
+    );
+}
+
+/// Review fix 3: `kubeclaw/schedule_turn` must be reachable through the
+/// same `BuiltinTool` seam (`TurnDeps.builtins`) every other coordinator
+/// built-in uses, not just callable as a free function nothing wires up.
+/// Positive-and-negative pair on the SAME builtins list and SAME policy
+/// state, differing only in which principal is asked about, so this cannot
+/// pass against an implementation that always shows (or always hides) the
+/// tool regardless of authorization.
+#[tokio::test]
+async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
+    let pool = test_pool().await;
+    let authorized = insert_user(&pool, "authorized").await;
+    let unauthorized = insert_user(&pool, "unauthorized").await;
+    insert_channel(&pool, "builtin-channel").await;
+    let conversation = load_or_create_conversation(&pool, "builtin-channel", "builtin-conv")
+        .await
+        .expect("load_or_create_conversation");
+
+    let resource = format!(
+        "tool:{}",
+        kubeclaw_coordinator::schedule::SCHEDULE_TURN_TOOL
+    );
+    grant_role(
+        &pool,
+        "user",
+        &authorized.0.to_string(),
+        "invoke",
+        &resource,
+    )
+    .await;
+    // The channel's own ceiling must also permit it -- effective access is
+    // grants ∩ ceiling, never the user grant alone (architecture §7 step 6).
+    grant_role(
+        &pool,
+        "channel_instance",
+        "builtin-channel",
+        "invoke",
+        &resource,
+    )
+    .await;
+
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![Arc::new(
+        kubeclaw_coordinator::schedule::ScheduleTurnBuiltin::new(pool.clone()),
+    )];
+
+    let authorized_ctx = TurnContext {
+        conversation,
+        principal: authorized,
+        channel_instance: "builtin-channel".to_string(),
+        conversation_ref: "builtin-conv".to_string(),
+        turn_id: TurnId("turn-authorized".to_string()),
+    };
+    let visible = kubeclaw_coordinator::turn::tools::visible_tool_list(
+        &pool,
+        &policy,
+        &authorized_ctx,
+        &builtins,
+    )
+    .await
+    .expect("visible_tool_list for authorized principal");
+    assert!(
+        visible
+            .iter()
+            .any(|t| t.name == kubeclaw_coordinator::schedule::SCHEDULE_TURN_TOOL),
+        "schedule_turn must be visible to an authorized principal"
+    );
+
+    let unauthorized_ctx = TurnContext {
+        conversation,
+        principal: unauthorized,
+        channel_instance: "builtin-channel".to_string(),
+        conversation_ref: "builtin-conv".to_string(),
+        turn_id: TurnId("turn-unauthorized".to_string()),
+    };
+    let visible = kubeclaw_coordinator::turn::tools::visible_tool_list(
+        &pool,
+        &policy,
+        &unauthorized_ctx,
+        &builtins,
+    )
+    .await
+    .expect("visible_tool_list for unauthorized principal");
+    assert!(
+        !visible
+            .iter()
+            .any(|t| t.name == kubeclaw_coordinator::schedule::SCHEDULE_TURN_TOOL),
+        "schedule_turn must be invisible to an unauthorized (never-granted) principal"
     );
 }

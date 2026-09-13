@@ -15,6 +15,7 @@
 //! prompt-injection-to-impersonation hole three rounds of design review
 //! closed (M2a spec §6.1).
 
+use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps};
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::conversation::load_conversation;
@@ -23,6 +24,12 @@ use kubeclaw_store::ChannelInstanceId;
 use serde::Deserialize;
 
 pub const SCHEDULE_TURN_TOOL: &str = "kubeclaw/schedule_turn";
+
+const SCHEDULE_TURN_DESCRIPTION: &str =
+    "Schedule a future turn in THIS conversation, running as yourself, \
+     either once at a specific time or on a cron schedule. Provide \
+     `payload` (what the scheduled turn should do) and exactly one of \
+     `cron` or `at`.";
 
 /// The tool surfaced to the model via the `registry ∪ coordinator built-ins`
 /// union (architecture §7 step 6 amendment). Unlike the `kubeclaw/`-prefixed
@@ -43,11 +50,7 @@ pub const SCHEDULE_TURN_TOOL: &str = "kubeclaw/schedule_turn";
 pub fn schedule_turn_tool_def() -> crate::llm::ToolDef {
     crate::llm::ToolDef {
         name: SCHEDULE_TURN_TOOL.to_string(),
-        description: "Schedule a future turn in THIS conversation, running as \
-                       yourself, either once at a specific time or on a cron \
-                       schedule. Provide `payload` (what the scheduled turn \
-                       should do) and exactly one of `cron` or `at`."
-            .to_string(),
+        description: SCHEDULE_TURN_DESCRIPTION.to_string(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -81,6 +84,23 @@ pub async fn handle_schedule_turn(
     ctx: &TurnContext,
     arguments: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
+    // M2a spec §7: quota also bounds schedule CREATION, not just firing --
+    // otherwise a model holding this tool could create unbounded recurring
+    // work at zero marginal cost to itself. Checked before anything else in
+    // this handler so a principal over quota never even gets a row written.
+    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+        pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::ScheduleCreate,
+    )
+    .await?
+    {
+        anyhow::bail!(
+            "{SCHEDULE_TURN_TOOL}: quota exceeded for schedule_create; retry after {retry_after_secs}s"
+        );
+    }
+
     let args: ScheduleTurnArgs = serde_json::from_value(arguments)
         .map_err(|e| anyhow::anyhow!("{SCHEDULE_TURN_TOOL}: invalid arguments: {e}"))?;
 
@@ -169,6 +189,36 @@ async fn fire_one(deps: &TurnDeps, row: &ScheduleRow) -> anyhow::Result<FireOutc
         return Ok(FireOutcome::Suppressed);
     }
 
+    // M2a spec §7: quota also bounds schedule FIRING -- this is the control
+    // that stops a recurring schedule from generating unbounded spend once
+    // it exists. Checked before conversation load/authorize, same position
+    // `run_turn_body` gives its own per-turn quota check. Unlike the deny
+    // cases below, a quota-exceeded firing never reaches `authorize()`, so
+    // it is audited directly here via `deny`, exactly like the other three
+    // deny cases that never call `authorize()`.
+    // M2a spec §7: quota also bounds schedule FIRING -- this is the control
+    // that stops a recurring schedule from generating unbounded spend once
+    // it exists. Checked before conversation load/authorize, same position
+    // `run_turn_body` gives its own per-turn quota check. Unlike the deny
+    // cases below, a quota-exceeded firing never reaches `authorize()`, so
+    // it is audited directly here via `deny`, exactly like the other three
+    // deny cases that never call `authorize()`.
+    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+        &deps.pool,
+        &row.principal,
+        Some(&row.channel_instance),
+        QuotaKind::ScheduleFire,
+    )
+    .await?
+    {
+        return deny(
+            deps,
+            row,
+            &format!("quota exceeded for schedule_fire; retry after {retry_after_secs}s"),
+        )
+        .await;
+    }
+
     // Property 4: an originated turn has no wire payload -- there is no
     // `Inbound`, so architecture §7 steps 2-3 (signature verification,
     // identity resolution) are meaningless and are skipped entirely, not
@@ -252,14 +302,15 @@ async fn fire_one(deps: &TurnDeps, row: &ScheduleRow) -> anyhow::Result<FireOutc
 
 /// Writes an audit row directly into `authz_audit`
 /// (`crates/store/migrations/0004_audit_quota.sql`) and marks the schedule
-/// failed. Used only for the three deny cases that never call `authorize()`
-/// (deactivated principal, deleted channel instance, deleted conversation) --
-/// the two that do call `authorize()` get their audit row from
-/// `SqlPolicyEngine` itself and must not double-audit by also calling this.
-/// "Never a silent drop" (M2a spec §6.2) applies to every deny case equally;
-/// it would be a real gap if only the two `authorize()`-routed cases were
-/// audited and the other three no longer wrote anything the moment their
-/// checks moved out of the `authorize()` call path.
+/// failed. Used only for the deny cases that never call `authorize()`
+/// (quota exceeded, deactivated principal, deleted channel instance, deleted
+/// conversation) -- the two that do call `authorize()` (revoked grant,
+/// narrowed ceiling) get their audit row from `SqlPolicyEngine` itself and
+/// must not double-audit by also calling this. "Never a silent drop" (M2a
+/// spec §6.2) applies to every deny case equally; it would be a real gap if
+/// only the `authorize()`-routed cases were audited and the rest no longer
+/// wrote anything the moment their checks moved out of the `authorize()`
+/// call path.
 async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Result<FireOutcome> {
     sqlx::query(
         r#"
@@ -275,4 +326,46 @@ async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Resul
 
     kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, reason).await?;
     Ok(FireOutcome::Denied(reason.to_string()))
+}
+
+/// The `BuiltinTool` adapter that makes `kubeclaw/schedule_turn` reachable
+/// from a running turn. Task 6 built `TurnDeps.builtins: Vec<Arc<dyn
+/// BuiltinTool>>` as the seam for exactly this; `schedule_turn_tool_def`/
+/// `handle_schedule_turn` above predate that seam and use a different
+/// signature (`&TurnContext` plus a raw `&PgPool`, not `&self`), so this
+/// type is the thin shim between the two rather than a rewrite of either --
+/// `call` just forwards to `handle_schedule_turn`, holding the pool the
+/// free function needs since `BuiltinTool::call` has no `deps` parameter to
+/// take it from.
+pub struct ScheduleTurnBuiltin {
+    pool: sqlx::PgPool,
+}
+
+impl ScheduleTurnBuiltin {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {
+    fn name(&self) -> &'static str {
+        SCHEDULE_TURN_TOOL
+    }
+
+    fn description(&self) -> &'static str {
+        SCHEDULE_TURN_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        schedule_turn_tool_def().input_schema
+    }
+
+    async fn call(
+        &self,
+        ctx: &TurnContext,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        handle_schedule_turn(&self.pool, ctx, arguments).await
+    }
 }
