@@ -61,19 +61,31 @@ fn resolve_base_url_envs(
     Ok(envs)
 }
 
-/// Sanitizes a tool name plus a turn id fragment into a valid Kubernetes
-/// object name (`[a-z0-9-]`, max 63 chars, DNS-1123 label rules) —
-/// `tool.name` is already constrained to `^[a-z0-9_]+$` by
-/// `manifest-tool.schema.json`, so the only translation needed is
+/// Sanitizes a tool name, a turn id fragment, and the per-attempt `job_id`
+/// into a valid Kubernetes object name (`[a-z0-9-]`, max 63 chars, DNS-1123
+/// label rules) — `tool.name` is already constrained to `^[a-z0-9_]+$` by
+/// `manifest-tool.schema.json`, so the only translation needed there is
 /// underscore-to-hyphen, plus truncation for a very long `turn_id`.
-fn job_name(tool_name: &str, turn_id: &str) -> String {
+///
+/// `job_id` must be folded in: the stated concurrency model runs a model's
+/// parallel tool-call batch concurrently (Task 4's "Interfaces" note), so
+/// two calls to the same tool within one turn are routine, not an edge
+/// case. A name derived from `tool_name` + `turn_id` alone is identical for
+/// both, and the second `jobs.create()` fails `AlreadyExists` — silently
+/// breaking one of the two calls.
+fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
     let tool_part = tool_name.replace('_', "-");
     let turn_part: String = turn_id
         .chars()
         .filter(|c| c.is_alphanumeric())
-        .take(12)
+        .take(8)
         .collect();
-    let name = format!("kubeclaw-tool-{tool_part}-{turn_part}").to_lowercase();
+    let job_part: String = job_id
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(8)
+        .collect();
+    let name = format!("kubeclaw-tool-{tool_part}-{turn_part}-{job_part}").to_lowercase();
     name.chars().take(63).collect()
 }
 
@@ -95,12 +107,18 @@ pub fn build_job_spec(
     token_secret_name: &str,
     base_url_envs: &BTreeMap<String, String>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
-    let name = job_name(&tool.name, &inv.turn_id);
-    let _ = job_id; // reserved for a future annotation; not load-bearing yet
+    let name = job_name(&tool.name, &inv.turn_id, job_id);
 
     let mut volumes = vec![serde_json::json!({
         "name": "token",
-        "secret": { "secretName": token_secret_name, "defaultMode": 0o400 }
+        // Kubernetes Secret volumes are always root:root-owned; there is no
+        // way to change the owning UID, only the *group*, via the pod's
+        // `fsGroup` below. 0440 (group-readable) plus `fsGroup: 65532`
+        // matching `runAsUser: 65532` is the exact combination the broker's
+        // own signing-key mount already proved works against a live cluster
+        // (e2e/manifests/broker.yaml) — `defaultMode: 0400` here would leave
+        // a non-root tool unable to read its own token at all.
+        "secret": { "secretName": token_secret_name, "defaultMode": 0o440 }
     })];
     let mut volume_mounts = vec![serde_json::json!({
         "name": "token",
@@ -127,7 +145,20 @@ pub fn build_job_spec(
             "activeDeadlineSeconds": tool.timeout_seconds,
             "template": {
                 "metadata": {
-                    "labels": { "kubeclaw.io/tier": "t3", "kubeclaw.io/tool": tool.name }
+                    // `kubeclaw.io/workload: "true"` is load-bearing, not
+                    // decorative: it is the exact podSelector the single
+                    // static NetworkPolicy (e2e/manifests/networkpolicy.yaml)
+                    // matches on. A pod selected by *no* NetworkPolicy has
+                    // unrestricted egress in Kubernetes — not blocked — so
+                    // omitting this label would leave the untrusted tier
+                    // with no egress restriction at all. `tier` and `tool`
+                    // are observability-only; if either file changes its
+                    // selector, the other must change too.
+                    "labels": {
+                        "kubeclaw.io/workload": "true",
+                        "kubeclaw.io/tier": "t3",
+                        "kubeclaw.io/tool": tool.name
+                    }
                 },
                 "spec": {
                     "automountServiceAccountToken": false,
@@ -136,6 +167,11 @@ pub fn build_job_spec(
                         "runAsNonRoot": true,
                         "runAsUser": 65532,
                         "runAsGroup": 65532,
+                        // Must equal runAsUser/runAsGroup: this is what
+                        // lets the non-root container actually read the
+                        // root:root-owned Secret volume mounted below (see
+                        // the token volume's comment).
+                        "fsGroup": 65532,
                         "seccompProfile": { "type": "RuntimeDefault" }
                     },
                     "containers": [{
@@ -181,6 +217,46 @@ fn interpret_completion(exit_code: i32, stdout: &str, stderr: &str) -> JobResult
             exit_code: 0,
             stderr_tail,
         },
+    }
+}
+
+/// Guarantees the Job and its token Secret are reaped no matter how
+/// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
+/// spec, a failed `create`), or the pod's whole future being dropped
+/// mid-flight when `run()`'s outer `timeout` elapses. A plain "reap at the
+/// end of the function" sequence only runs on the paths that reach it: an
+/// early return skips it, and a future that is cancelled by `tokio::time::
+/// timeout` is dropped without running anything sequenced after its next
+/// await point, so nothing "at the end" ever executes at all. `Drop` runs
+/// on every one of those paths, so it's the only place this can live.
+/// `Drop::drop` can't `.await`, so it hands the actual deletes to a
+/// detached task — best-effort, same as the reap this replaces (both
+/// discard the `Result`), but now unconditional rather than
+/// happy-path-only. Architecture spec §7.2 requires a timed-out attempt to
+/// end in "Job reaped"; this is what makes that true.
+struct JobCleanupGuard {
+    jobs: Api<K8sJob>,
+    secrets: Api<Secret>,
+    job_name: Option<String>,
+    secret_name: String,
+}
+
+impl Drop for JobCleanupGuard {
+    fn drop(&mut self) {
+        let reap_params = DeleteParams {
+            propagation_policy: Some(PropagationPolicy::Background),
+            ..DeleteParams::default()
+        };
+        let jobs = self.jobs.clone();
+        let secrets = self.secrets.clone();
+        let job_name = self.job_name.take();
+        let secret_name = self.secret_name.clone();
+        tokio::spawn(async move {
+            if let Some(job_name) = job_name {
+                let _ = jobs.delete(&job_name, &reap_params).await;
+            }
+            let _ = secrets.delete(&secret_name, &reap_params).await;
+        });
     }
 }
 
@@ -240,6 +316,20 @@ impl K8sJobRunner {
             .await
             .context("creating capability token Secret")?;
 
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        // The Secret now exists in the cluster. From here on, every exit
+        // path — an early `?` below, a normal return, or this whole future
+        // being dropped when `run()`'s outer timeout elapses — must reap
+        // it (and the Job, once created). `JobCleanupGuard::drop` is the
+        // only place that runs on all three, so it owns cleanup from here;
+        // there is no cleanup call left at the end of this function.
+        let mut guard = JobCleanupGuard {
+            jobs: jobs.clone(),
+            secrets: secrets.clone(),
+            job_name: None,
+            secret_name: secret_name.clone(),
+        };
+
         let base_url_envs = resolve_base_url_envs(&self.catalog, tool)?;
         let job_spec = build_job_spec(
             &self.namespace,
@@ -249,29 +339,17 @@ impl K8sJobRunner {
             &secret_name,
             &base_url_envs,
         )?;
-        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
-        jobs.create(&PostParams::default(), &job_spec)
-            .await
-            .context("creating tool Job")?;
-
         let job_name = job_spec
             .metadata
             .name
             .clone()
             .context("Job spec had no name")?;
-        let result = self.run_and_collect(&job_name, inv).await;
+        jobs.create(&PostParams::default(), &job_spec)
+            .await
+            .context("creating tool Job")?;
+        guard.job_name = Some(job_name.clone());
 
-        // Reap unconditionally — success, failure, or timeout all leave no
-        // trace behind. `Background` propagation deletes the Pod along with
-        // the Job without this call waiting on it.
-        let reap_params = DeleteParams {
-            propagation_policy: Some(PropagationPolicy::Background),
-            ..DeleteParams::default()
-        };
-        let _ = jobs.delete(&job_name, &reap_params).await;
-        let _ = secrets.delete(&secret_name, &reap_params).await;
-
-        result
+        self.run_and_collect(&job_name, inv).await
     }
 
     /// Waits for the Job's pod to exist and start, attaches to feed it the
@@ -481,6 +559,36 @@ mod spec_tests {
     }
 
     #[test]
+    fn fs_group_matches_run_as_user_so_the_non_root_container_can_read_the_secret_volume() {
+        // Kubernetes Secret volumes are always root:root-owned; `fsGroup`
+        // is the *only* way to make one group-readable by a non-root
+        // container. Without it, a container running as `runAsUser: 65532`
+        // matches neither the volume's owner nor its group, and reading
+        // the mounted token fails with permission denied for every
+        // credentialed tool — the same bug class the broker's own
+        // signing-key mount hit and fixed (e2e/manifests/broker.yaml).
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let pod_spec = &v["spec"]["template"]["spec"];
+        assert_eq!(
+            pod_spec["securityContext"]["fsGroup"],
+            serde_json::json!(65532)
+        );
+        assert_eq!(
+            pod_spec["securityContext"]["fsGroup"], pod_spec["securityContext"]["runAsUser"],
+            "fsGroup must match runAsUser or the container still can't read its own token"
+        );
+    }
+
+    #[test]
     fn the_capability_token_is_mounted_as_a_read_only_file_at_the_fixed_path_not_an_env_var() {
         let mut envs = BTreeMap::new();
         envs.insert(
@@ -517,6 +625,15 @@ mod spec_tests {
         assert_eq!(
             token_volume["secret"]["secretName"],
             serde_json::json!("job-1-token")
+        );
+        // 0440, not 0400: the mounted file is root:root-owned by
+        // Kubernetes, and 65532 (the container's runAsUser) matches
+        // neither "owner" nor "other" — only "group", via fsGroup (see
+        // `fs_group_matches_run_as_user_...` above). 0400 would make the
+        // token unreadable by the very container it's mounted for.
+        assert_eq!(
+            token_volume["secret"]["defaultMode"],
+            serde_json::json!(0o440)
         );
 
         // Positive control: an env var carrying the token would also make
@@ -605,7 +722,36 @@ mod spec_tests {
     }
 
     #[test]
-    fn the_job_carries_the_t3_tier_label_the_static_network_policy_selects_on() {
+    fn the_pod_carries_the_workload_label_the_static_networkpolicy_actually_selects_on() {
+        // Must match e2e/manifests/networkpolicy.yaml's podSelector exactly:
+        //   podSelector:
+        //     matchLabels:
+        //       kubeclaw.io/workload: "true"
+        // A pod matched by *no* NetworkPolicy has unrestricted egress in
+        // Kubernetes — not blocked — so this label, not `kubeclaw.io/tier`,
+        // is what actually puts a tool Job under any network restriction
+        // at all. If either this label or that file's selector changes,
+        // the other must change with it.
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let labels = v["spec"]["template"]["metadata"]["labels"].clone();
+        assert_eq!(labels["kubeclaw.io/workload"], serde_json::json!("true"));
+    }
+
+    #[test]
+    fn the_job_also_carries_the_t3_tier_and_tool_labels_for_observability() {
+        // Not selected on by any NetworkPolicy (see the workload-label test
+        // above for the one that is) — these two exist so an operator can
+        // find "every T3 pod" or "every pod running tool X" without
+        // depending on the security-relevant label.
         let job = build_job_spec(
             "kubeclaw",
             "job-1",
@@ -618,6 +764,7 @@ mod spec_tests {
         let v = as_json(&job);
         let labels = v["spec"]["template"]["metadata"]["labels"].clone();
         assert_eq!(labels["kubeclaw.io/tier"], serde_json::json!("t3"));
+        assert_eq!(labels["kubeclaw.io/tool"], serde_json::json!("http_get"));
     }
 
     #[test]
@@ -655,6 +802,38 @@ mod spec_tests {
         .expect("valid spec");
         let v = as_json(&job);
         assert_eq!(v["spec"]["activeDeadlineSeconds"], serde_json::json!(30));
+    }
+
+    #[test]
+    fn two_parallel_calls_to_the_same_tool_in_the_same_turn_get_different_job_names() {
+        // The concurrency model runs a model's parallel tool-call batch
+        // concurrently (Task 4's "Interfaces" note) — two `http_get` calls
+        // in one turn are routine, not an edge case. A name derived from
+        // `tool.name` + `turn_id` alone (ignoring the per-attempt `job_id`)
+        // is identical for both, so the second `jobs.create()` would fail
+        // `AlreadyExists` and silently break one of the two calls.
+        let job_a = build_job_spec(
+            "kubeclaw",
+            "job-aaaaaaaa-1111-1111-1111-111111111111",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let job_b = build_job_spec(
+            "kubeclaw",
+            "job-bbbbbbbb-2222-2222-2222-222222222222",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        assert_ne!(
+            job_a.metadata.name, job_b.metadata.name,
+            "two Jobs for the same tool and turn but different job_ids must not collide"
+        );
     }
 }
 
