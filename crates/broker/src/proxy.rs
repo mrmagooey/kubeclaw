@@ -128,6 +128,25 @@ fn has_dotdot_segment(path: &str) -> bool {
     decoded.split('/').any(|segment| segment == "..")
 }
 
+/// The rule for every error path in this handler, present and future:
+/// operator-useful detail — a wrapped error, a secret ref, a catalog id,
+/// a host — goes to the server log; the client gets only a fixed, generic
+/// `public_message` with nothing interpolated into it. The broker's whole
+/// purpose is to reveal nothing it holds to a party with no credentials of
+/// its own, and a distinctive error message ("no such secret", a JWT
+/// library's internal error text, an upstream DNS failure) is reconnaissance
+/// material about catalog topology even when it contains no secret value.
+/// Route every new fallible branch through this rather than formatting `e`
+/// straight into a response body.
+fn opaque_error(
+    status: StatusCode,
+    log_detail: impl std::fmt::Display,
+    public_message: &'static str,
+) -> Response {
+    eprintln!("kubeclaw-broker: {log_detail}");
+    (status, public_message).into_response()
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -162,17 +181,24 @@ async fn proxy_handler(
         let claims = match state.keyring.verify(token) {
             Ok(c) => c,
             Err(e) => {
-                return (StatusCode::UNAUTHORIZED, format!("invalid token: {e}")).into_response()
+                return opaque_error(
+                    StatusCode::UNAUTHORIZED,
+                    format!("token verification failed: {e}"),
+                    "invalid token",
+                )
             }
         };
         // Fail closed: a *valid* token is necessary but not sufficient — it
         // must specifically name this catalog entry's credential id.
         if !claims.creds.iter().any(|c| c == &entry.id) {
-            return (
+            return opaque_error(
                 StatusCode::FORBIDDEN,
-                format!("token does not authorize credential '{}'", entry.id),
-            )
-                .into_response();
+                format!(
+                    "token for workload '{}' does not authorize credential '{}'",
+                    claims.workload, entry.id
+                ),
+                "credential not authorized",
+            );
         }
 
         // Check what we'd do with the secret *before* reading it — a Body
@@ -194,18 +220,30 @@ async fn proxy_handler(
                 let secret = match state.secrets.get(secret_ref) {
                     Ok(s) => s,
                     Err(e) => {
-                        return (StatusCode::BAD_GATEWAY, format!("secret unavailable: {e}"))
-                            .into_response()
+                        // `e` may name the catalog's secret ref (e.g. an
+                        // `is_safe_path_component` rejection embeds
+                        // `secret_ref.name`/`.key`) — operator detail only,
+                        // never the client's business. No secret *value* is
+                        // in play here regardless: this branch only runs
+                        // when the read itself failed.
+                        return opaque_error(
+                            StatusCode::BAD_GATEWAY,
+                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                            "secret unavailable",
+                        );
                     }
                 };
                 let value = match HeaderValue::from_str(&format!("Bearer {}", secret.0)) {
                     Ok(v) => v,
                     Err(_) => {
-                        return (
+                        return opaque_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "secret is not a valid header value",
+                            format!(
+                                "secret for entry '{}' is not a valid header value",
+                                entry.id
+                            ),
+                            "secret unavailable",
                         )
-                            .into_response()
                     }
                 };
                 out_headers.insert(header::AUTHORIZATION, value);
@@ -256,11 +294,11 @@ async fn proxy_handler(
                 .body(Body::from_stream(resp.bytes_stream()))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(e) => (
+        Err(e) => opaque_error(
             StatusCode::BAD_GATEWAY,
-            format!("upstream request failed: {e}"),
-        )
-            .into_response(),
+            format!("upstream request to entry '{}' failed: {e}", entry.id),
+            "upstream request failed",
+        ),
     }
 }
 
@@ -323,6 +361,18 @@ mod tests {
             key: "passwd".into(),
         };
         assert!(store.get(&embedded_slash).is_err());
+
+        // A bare leading '/' (an absolute path as the name) is functionally
+        // covered by the `contains('/')` check above, but is worth pinning
+        // down explicitly: `PathBuf::join` treats an absolute-looking
+        // component specially on some platforms, so this is the case where
+        // "no separator" most directly prevents escaping `base_dir`.
+        let absolute_name = SecretRef {
+            kind: "Secret".into(),
+            name: "/etc/passwd".into(),
+            key: "token".into(),
+        };
+        assert!(store.get(&absolute_name).is_err());
     }
 
     #[test]

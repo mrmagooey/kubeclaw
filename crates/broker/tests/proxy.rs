@@ -118,6 +118,22 @@ async fn spawn_broker(
                 base_url_envs: Default::default(),
                 credential_ref: None,
             },
+            // A deliberately misconfigured entry: `credential_ref.name` is
+            // a traversal segment, so `FileSecretStore::get` rejects it
+            // before touching the filesystem. Exists only so a test can
+            // confirm the resulting error never reaches the client.
+            CatalogEntry {
+                id: "bad-secret".to_string(),
+                host: "localhost".to_string(),
+                port: upstream.port(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "..".to_string(),
+                    key: "token".to_string(),
+                }),
+            },
         ],
     };
     let state = Arc::new(AppState {
@@ -224,6 +240,82 @@ async fn query_string_is_forwarded_to_upstream_intact() {
     let echoed: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(echoed["query"], "beta=true&limit=10");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// The query is forwarded via a verbatim `push_str`, which is structurally
+/// byte-preserving — but assert it directly rather than relying on the
+/// mechanism: a future refactor to a URL-builder API (which re-encodes by
+/// design) would silently mangle already-percent-encoded query bytes, and
+/// `beta=true&limit=10` alone (no reserved/escaped bytes) wouldn't catch
+/// that regression.
+#[tokio::test]
+async fn percent_encoded_query_bytes_survive_verbatim() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let query = "q=hello%20world&path=a%2Fb";
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages?{query}"))
+        .header("x-kubeclaw-token", token)
+        .body("hello upstream")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["query"], query);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// A misconfigured catalog entry (secret ref name is a traversal segment)
+/// must fail with a generic body — the whole point of rejecting before the
+/// filesystem read is defeated if the rejection's own error message then
+/// hands the workload the secret ref it was never supposed to see. No
+/// secret *value* is ever in play here (the read never happens), but the
+/// ref name/key is reconnaissance material about the catalog.
+#[tokio::test]
+async fn misconfigured_secret_ref_does_not_leak_into_the_client_response() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("bad-secret".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/bad-secret/v1/messages"))
+        .header("x-kubeclaw-token", token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let body = resp.text().await.unwrap();
+    assert_eq!(body, "secret unavailable");
+    assert!(
+        !body.contains(".."),
+        "client-visible body must not contain the secret ref's name: {body:?}"
+    );
 }
 
 #[tokio::test]
