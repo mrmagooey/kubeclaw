@@ -1,6 +1,8 @@
 mod ids;
+mod seed;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
+pub use seed::seed_admin;
 
 use sqlx::PgPool;
 

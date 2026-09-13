@@ -1,3 +1,4 @@
+use argon2::password_hash::PasswordVerifier;
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -192,6 +193,30 @@ async fn registry_tables_enforce_digest_pinned_images() {
         rejected.is_err(),
         "a floating tag without @sha256 must be rejected"
     );
+
+    // capability_manifest and channel_manifest carry the identical
+    // image CHECK -- cover both, not just tool_manifest.
+    let capability_rejected = sqlx::query(
+        r#"INSERT INTO capability_manifest (name, image, endpoint)
+           VALUES ('bad_capability', 'ghcr.io/x:latest', 'https://example.com')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        capability_rejected.is_err(),
+        "capability_manifest must reject a floating tag without @sha256"
+    );
+
+    let channel_rejected = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('bad_channel', 'ghcr.io/x:latest', 'brokered', true)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        channel_rejected.is_err(),
+        "channel_manifest must reject a floating tag without @sha256"
+    );
 }
 
 #[tokio::test]
@@ -296,5 +321,79 @@ async fn quota_bucket_requires_a_principal_or_a_channel_instance() {
     assert!(
         rejected.is_err(),
         "a quota_bucket row scoped to neither a principal nor a channel instance is meaningless (spec §4.4)"
+    );
+}
+
+#[test]
+fn seed_refuses_to_run_without_explicit_admin_credential() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+        .args(["--database-url", "postgres://ignored/ignored", "seed"])
+        .output()
+        .expect("run kubeclaw-store binary");
+
+    assert!(
+        !output.status.success(),
+        "seed must fail when no admin credential is supplied, got exit status {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--admin-username") && stderr.contains("--admin-password"),
+        "clap must report both missing required admin-credential flags, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn seed_admin_creates_a_working_local_admin_and_is_not_silently_repeatable() {
+    let (pool, _container) = test_pool().await;
+
+    let principal = kubeclaw_store::seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .expect("seed_admin must succeed with an explicit credential");
+
+    // the password is stored hashed, never in plaintext
+    let stored_hash: String =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored_hash.contains("correct horse battery staple"));
+    let parsed = argon2::password_hash::PasswordHash::new(&stored_hash)
+        .expect("stored hash must be a valid argon2 hash string");
+    assert!(
+        argon2::Argon2::default()
+            .verify_password(b"correct horse battery staple", &parsed)
+            .is_ok(),
+        "the stored hash must verify against the seeded password"
+    );
+
+    // resolve_principal finds the seeded admin under the 'local' provider
+    let resolved = kubeclaw_store::resolve_principal(&pool, "local", "admin")
+        .await
+        .unwrap();
+    assert_eq!(resolved, Some(principal));
+
+    // the seeded admin actually holds admin:* -- an admin with zero grants
+    // would satisfy "an admin account exists" while still being useless
+    let grant_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT count(*) FROM role_permission rp
+        JOIN role_binding rb ON rb.role_id = rp.role_id
+        WHERE rb.subject_kind = 'user' AND rb.subject_id = $1
+          AND rp.verb = 'admin' AND rp.resource = 'admin:*'
+        "#,
+    )
+    .bind(principal.0.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grant_count, 1);
+
+    // re-seeding the same username does not silently overwrite the existing admin
+    let second = kubeclaw_store::seed_admin(&pool, "admin", "a different password").await;
+    assert!(
+        second.is_err(),
+        "seeding an existing username must fail, not silently reset the password"
     );
 }
