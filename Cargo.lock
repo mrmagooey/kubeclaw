@@ -1770,14 +1770,23 @@ name = "kubeclaw-coordinator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "futures",
+ "kubeclaw-broker",
  "kubeclaw-proto",
  "kubeclaw-store",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

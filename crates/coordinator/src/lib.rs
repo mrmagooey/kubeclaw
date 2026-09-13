@@ -6,8 +6,10 @@
 pub mod channel;
 pub mod config;
 pub mod ids;
+pub mod llm;
 
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::ChannelServiceImpl;
 pub use config::CoordinatorConfig;
 pub use ids::{ConversationId, ScheduleId, TurnId};
+pub use llm::{AnthropicProvider, FakeLlm};
