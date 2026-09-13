@@ -158,14 +158,14 @@ mod tests {
     /// change can't reintroduce the mismatch without a fast, cluster-free
     /// test catching it.
     ///
-    /// This is a different job from the broker/proto side's compile-time
-    /// share: `TOKEN_HEADER` here is a literal, not an import, so nothing
-    /// stops it being edited independently of the broker's copy. This test
-    /// is what makes that edit visible fast — it fails the moment the local
-    /// literal (the published wire value, as this tool sends it) no longer
-    /// matches what it's asserting against. It cannot catch the broker's
-    /// copy drifting the other way; only the e2e run against a real broker
-    /// covers that direction.
+    /// This test pins the published wire value by comparing against an
+    /// independently-written literal `"x-kubeclaw-token"`, rather than
+    /// re-reading the local `TOKEN_HEADER` constant. This catches drift in
+    /// this tool's constant — if the constant is edited independently of
+    /// the broker's copy, the test fails. It also verifies the token is
+    /// sent via the header and not via `Authorization`. Note: this catches
+    /// drift in this tool's direction only; the broker's copy drifting is
+    /// caught by e2e runs against a real broker.
     ///
     /// Inspects the mock server's recorded request directly, rather than a
     /// second mock matching on header presence: a mock that requires a
@@ -192,9 +192,11 @@ mod tests {
         assert_eq!(requests.len(), 1, "expected exactly one upstream request");
         let sent = &requests[0];
         assert_eq!(
-            sent.headers.get(TOKEN_HEADER).map(|v| v.to_str().unwrap()),
+            sent.headers
+                .get("x-kubeclaw-token")
+                .map(|v| v.to_str().unwrap()),
             Some("the-token"),
-            "capability token must be sent via the {TOKEN_HEADER} header"
+            "capability token must be sent via the x-kubeclaw-token header"
         );
         assert!(
             sent.headers.get("authorization").is_none(),
