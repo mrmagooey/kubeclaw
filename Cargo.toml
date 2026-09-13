@@ -10,6 +10,7 @@ members = [
     "conformance/tool",
     "reference/channel-http",
     "conformance/channel",
+    "reference/fake-llm",
 ]
 
 [workspace.package]
