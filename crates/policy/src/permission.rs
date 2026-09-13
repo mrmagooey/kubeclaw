@@ -19,7 +19,9 @@ pub struct PermissionSet(pub Vec<Grant>);
 impl PermissionSet {
     /// The ceiling rule (spec §4.2):
     ///
-    ///     effective = grants(user) ∪ grants(groups)   ∩   ceiling(channel)
+    /// ```text
+    /// effective = grants(user) ∪ grants(groups)   ∩   ceiling(channel)
+    /// ```
     ///
     /// `user` here is *already* the union of the principal's own grants and
     /// their groups' grants — that union happens in the caller (a later
@@ -177,5 +179,23 @@ mod tests {
         ]);
         let effective = PermissionSet::effective(&user, None);
         assert_eq!(effective, user);
+    }
+
+    // Guards the kind-boundary property end to end through `effective()`,
+    // not just in the `resource` helpers it calls. A user holding `tool:*`
+    // sitting in a channel ceilinged to `tool_admin:x` (a different kind
+    // that merely shares a string prefix with `tool`) must come out with
+    // nothing for that grant — if the matcher ever degraded to a
+    // `starts_with`/regex-style prefix check instead of exact kind
+    // equality, this is the level at which that privilege escalation would
+    // actually be exploitable, so it needs its own test here, not just at
+    // the `resource` module level.
+    #[test]
+    fn effective_does_not_cross_a_shared_string_prefix_between_kinds() {
+        let user = grants(&[(Verb::Invoke, "tool:*")]);
+        let ceiling = grants(&[(Verb::Invoke, "tool_admin:x")]);
+        let effective = PermissionSet::effective(&user, Some(&ceiling));
+        assert!(effective.0.is_empty());
+        assert!(!effective.allows(Verb::Invoke, "tool_admin:x"));
     }
 }

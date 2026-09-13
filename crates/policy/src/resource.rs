@@ -17,8 +17,10 @@ fn split(s: &str) -> (&str, &str) {
     s.split_once(':').unwrap_or((s, ""))
 }
 
-/// Free function version of `ResourceRef::matches`, exposed for use by
-/// `intersect` below and for direct unit testing of edge cases.
+/// Free function version of `ResourceRef::matches`. Shares the `split`
+/// helper with `intersect` below (each calls it independently on its own
+/// inputs), and is exposed on its own for direct unit testing of edge
+/// cases.
 pub fn matches_pattern(pattern: &str, resource: &str) -> bool {
     let (pk, pn) = split(pattern);
     let (rk, rn) = split(resource);
@@ -105,5 +107,27 @@ mod tests {
         let r = ResourceRef("tool:*".to_string());
         assert!(r.matches("tool:web_search"));
         assert!(!r.matches("capability:rag"));
+    }
+
+    // The tests above only exercise kind-boundary rejection with clearly
+    // disjoint kinds (`tool` vs `capability`). That leaves a gap: an
+    // implementation that matched kinds with `starts_with` instead of exact
+    // equality (or that lowered the glob to a `.*`-style regex) would still
+    // pass every one of them, while quietly letting `tool:*` reach into a
+    // same-prefixed but distinct kind like `tool_admin`. This test pins the
+    // exact-equality requirement using a kind that shares a string prefix
+    // with `tool`, so that kind of "optimisation" fails loudly.
+    #[test]
+    fn wildcard_does_not_match_a_kind_that_merely_shares_a_string_prefix() {
+        assert!(!matches_pattern("tool:*", "tool_admin:x"));
+    }
+
+    // Same gap, same fix, for `intersect`: a prefix-based or regex-based
+    // kind comparison could accidentally let `tool:*` overlap with
+    // `tool_admin:x` even though they are different kinds and must never
+    // intersect.
+    #[test]
+    fn intersect_does_not_cross_a_shared_string_prefix_between_kinds() {
+        assert_eq!(intersect("tool:*", "tool_admin:x"), None);
     }
 }
