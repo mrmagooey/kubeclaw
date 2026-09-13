@@ -65,7 +65,7 @@ fn resolve_base_url_envs(
 /// into a valid Kubernetes object name (`[a-z0-9-]`, max 63 chars, DNS-1123
 /// label rules) — `tool.name` is already constrained to `^[a-z0-9_]+$` by
 /// `manifest-tool.schema.json`, so the only translation needed there is
-/// underscore-to-hyphen, plus truncation for a very long `turn_id`.
+/// underscore-to-hyphen.
 ///
 /// `job_id` must be folded in: the stated concurrency model runs a model's
 /// parallel tool-call batch concurrently (Task 4's "Interfaces" note), so
@@ -73,8 +73,24 @@ fn resolve_base_url_envs(
 /// case. A name derived from `tool_name` + `turn_id` alone is identical for
 /// both, and the second `jobs.create()` fails `AlreadyExists` — silently
 /// breaking one of the two calls.
+///
+/// Uniqueness has to survive the 63-char truncation *by construction*, not
+/// by luck of tool-name length. `manifest-tool.schema.json`'s pattern
+/// (`^[a-z0-9_]+$`) sets no `maxLength`, so a long tool name is accepted by
+/// the registry today. A naive "format the whole thing, then truncate the
+/// tail" scheme cuts whatever's most recently appended first — here,
+/// `job_part`, the one thing that actually distinguishes two parallel
+/// calls to the same tool in the same turn — so a tool name of roughly
+/// `63 - len("kubeclaw-tool-") = 49` characters or more silently drops
+/// both `turn_part` and `job_part`, and the collision this function exists
+/// to prevent comes right back. Reserving `turn_part` and `job_part`'s
+/// budget first and truncating only `tool_part` to whatever's left makes
+/// that impossible: the suffix that guarantees uniqueness is never the
+/// part that gets cut.
 fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
-    let tool_part = tool_name.replace('_', "-");
+    const PREFIX: &str = "kubeclaw-tool-";
+    const MAX_LEN: usize = 63;
+
     let turn_part: String = turn_id
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -85,8 +101,24 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .take(8)
         .collect();
-    let name = format!("kubeclaw-tool-{tool_part}-{turn_part}-{job_part}").to_lowercase();
-    name.chars().take(63).collect()
+
+    // Two literal '-' separators plus the two fixed-budget parts above are
+    // reserved unconditionally; only `tool_part` gives up length.
+    let reserved = PREFIX.len() + 1 + turn_part.len() + 1 + job_part.len();
+    let tool_budget = MAX_LEN.saturating_sub(reserved);
+    let tool_part: String = tool_name
+        .replace('_', "-")
+        .chars()
+        .take(tool_budget)
+        .collect();
+
+    let name = format!("{PREFIX}{tool_part}-{turn_part}-{job_part}").to_lowercase();
+    debug_assert!(
+        name.len() <= MAX_LEN,
+        "job name must fit the 63-char DNS-1123 limit by construction: {name:?} ({} chars)",
+        name.len()
+    );
+    name
 }
 
 /// Builds the `Job` this tool invocation will run as. Pure and synchronous —
@@ -834,6 +866,66 @@ mod spec_tests {
             job_a.metadata.name, job_b.metadata.name,
             "two Jobs for the same tool and turn but different job_ids must not collide"
         );
+    }
+
+    #[test]
+    fn a_long_tool_name_still_produces_distinct_valid_job_names_for_different_job_ids() {
+        // `manifest-tool.schema.json`'s tool-name pattern (`^[a-z0-9_]+$`)
+        // has no `maxLength`, so a long tool name is accepted by the
+        // registry today. A tail-truncating job_name() cuts whatever's
+        // appended last first — here, job_part, the one thing that
+        // distinguishes two parallel calls — once "kubeclaw-tool-" (14
+        // chars) plus the tool name alone reaches the 63-char limit, i.e.
+        // a tool name of ~49 characters or more. This tool name is well
+        // past that threshold specifically to pin the case that regressed.
+        let mut long_named_tool = tool();
+        long_named_tool.name = "a".repeat(55);
+
+        let job_a = build_job_spec(
+            "kubeclaw",
+            "job-aaaaaaaa-1111-1111-1111-111111111111",
+            &long_named_tool,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+        let job_b = build_job_spec(
+            "kubeclaw",
+            "job-bbbbbbbb-2222-2222-2222-222222222222",
+            &long_named_tool,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+        )
+        .expect("valid spec");
+
+        let name_a = job_a.metadata.name.expect("job_a must have a name");
+        let name_b = job_b.metadata.name.expect("job_b must have a name");
+        assert_ne!(
+            name_a, name_b,
+            "a long tool name must not truncate away the job_id suffix that keeps parallel calls unique"
+        );
+
+        // Positive control: both names must still be valid Kubernetes
+        // object names, not just "different from each other" — an empty
+        // string and a one-character string are also "different".
+        for name in [&name_a, &name_b] {
+            assert!(
+                name.len() <= 63,
+                "job name {name:?} exceeds the 63-char DNS-1123 limit"
+            );
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "job name {name:?} contains characters outside [a-z0-9-]"
+            );
+            assert!(
+                name.chars().next().unwrap().is_ascii_alphanumeric()
+                    && name.chars().last().unwrap().is_ascii_alphanumeric(),
+                "job name {name:?} must start and end with an alphanumeric character"
+            );
+        }
     }
 }
 
