@@ -178,8 +178,24 @@ pub async fn fire_due_schedules(
     let mut results = Vec::with_capacity(due.len());
     for row in due {
         let id = row.id;
-        let outcome = fire_one(deps, &row, now).await?;
-        results.push((id, outcome));
+        // Task 10 fix: one bad row must never stop the rest of the batch.
+        // `due_schedules` orders by `next_fire_at ASC`, so a row that fails
+        // here -- before `advance_next_fire_at` has run for it -- is still
+        // first in the queue on the very next poll; propagating the error
+        // with `?` would abort every row ordered after it too, forever.
+        // Logged loudly (with `schedule_id`) rather than swallowed, per
+        // "never a silent drop" -- but the batch keeps going.
+        match fire_one(deps, &row, now).await {
+            Ok(outcome) => results.push((id, outcome)),
+            Err(e) => {
+                tracing::error!(
+                    schedule_id = %id.0,
+                    error = %e,
+                    "fire_one failed for this schedule; skipping it and continuing with the rest of the batch"
+                );
+                continue;
+            }
+        }
     }
     Ok(results)
 }
@@ -201,13 +217,6 @@ async fn fire_one(
         return Ok(FireOutcome::Suppressed);
     }
 
-    // M2a spec §7: quota also bounds schedule FIRING -- this is the control
-    // that stops a recurring schedule from generating unbounded spend once
-    // it exists. Checked before conversation load/authorize, same position
-    // `run_turn_body` gives its own per-turn quota check. Unlike the deny
-    // cases below, a quota-exceeded firing never reaches `authorize()`, so
-    // it is audited directly here via `deny`, exactly like the other three
-    // deny cases that never call `authorize()`.
     // M2a spec §7: quota also bounds schedule FIRING -- this is the control
     // that stops a recurring schedule from generating unbounded spend once
     // it exists. Checked before conversation load/authorize, same position

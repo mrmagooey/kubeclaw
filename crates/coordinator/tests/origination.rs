@@ -897,6 +897,96 @@ async fn schedule_fire_is_denied_once_quota_is_exhausted_with_a_positive_control
     );
 }
 
+/// Task 10 fix 1 (regression): `fire_due_schedules` used to propagate
+/// `fire_one`'s `Err` with `?`, aborting the whole poll. `due_schedules`
+/// orders by `next_fire_at ASC`, so a schedule that fails BEFORE
+/// `advance_next_fire_at` has run for it stays first in the queue on every
+/// subsequent poll too -- with the old `?`, every schedule ordered after it
+/// would never get an attempt, forever (the exact "scheduler wedged
+/// permanently" bug this task already fixed once by a different route).
+///
+/// The bad row is a `cron` schedule inserted directly via `sqlx::query`,
+/// bypassing `create_schedule`'s validation (which would reject this cron
+/// expression outright) -- the only way to get an invalid `cron_expr` into
+/// the table at all. It reaches `authorize()` (granted, same as the good
+/// schedule) and only then fails, inside `advance_next_fire_at`'s
+/// `next_cron_occurrence` call.
+#[tokio::test]
+async fn one_bad_schedule_does_not_abort_the_rest_of_the_batch() {
+    let pool = test_pool().await;
+
+    let poll_now = chrono::Utc::now();
+    let bad_next_fire_at = poll_now - chrono::Duration::seconds(60);
+    let good_next_fire_at = poll_now - chrono::Duration::seconds(30);
+
+    let (principal, channel, good_id) = due_schedule_fixture_with(
+        &pool,
+        kubeclaw_store::schedule::Trigger::OneShot(good_next_fire_at),
+    )
+    .await;
+
+    let bad_row_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO schedule
+            (principal, channel_instance_id, conversation_ref, payload, trigger_kind, cron_expr, run_at, next_fire_at)
+        VALUES ($1, $2, 'watch-conv', 'bad payload', 'cron', $3, NULL, $4)
+        RETURNING id
+        "#,
+    )
+    .bind(principal.0)
+    .bind(&channel)
+    .bind("not a valid cron expression")
+    .bind(bad_next_fire_at)
+    .fetch_one(&pool)
+    .await
+    .expect("insert an invalid-cron schedule row directly, bypassing create_schedule");
+    let bad_id = kubeclaw_store::schedule::ScheduleId(bad_row_id);
+
+    let bad_resource = schedule_resource(bad_id);
+    grant_role(
+        &pool,
+        "user",
+        &principal.0.to_string(),
+        "invoke",
+        &bad_resource,
+    )
+    .await;
+    grant_role(&pool, "channel_instance", &channel, "invoke", &bad_resource).await;
+
+    // Make the ordering assumption explicit and verify it holds, rather
+    // than trusting the chosen timestamps blindly: if the bad row sorted
+    // SECOND, this test would pass even against the unfixed `?`-based
+    // code, because the good row's outcome would already have been pushed
+    // to `results` before the bad row's error ever aborted the loop.
+    let due = kubeclaw_store::schedule::due_schedules(&pool, poll_now)
+        .await
+        .expect("due_schedules");
+    assert_eq!(
+        due.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![bad_id, good_id],
+        "the bad schedule must sort before the good one for this test to prove anything"
+    );
+
+    let deps = test_deps(pool.clone());
+    let results = fire_due_schedules(&deps, poll_now)
+        .await
+        .expect("fire_due_schedules must not abort the whole batch over one bad row");
+
+    assert!(
+        results.iter().all(|(id, _)| *id != bad_id),
+        "the bad schedule produced no outcome (Task 10 decision: no new FireOutcome variant, \
+         just absent from the Vec), but got {results:?}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .find(|(id, _)| *id == good_id)
+            .map(|(_, outcome)| outcome.clone()),
+        Some(FireOutcome::Ran),
+        "the good schedule, ordered strictly after the bad one, must still have run: {results:?}"
+    );
+}
+
 /// Review fix 3: `kubeclaw/schedule_turn` must be reachable through the
 /// same `BuiltinTool` seam (`TurnDeps.builtins`) every other coordinator
 /// built-in uses, not just callable as a free function nothing wires up.
