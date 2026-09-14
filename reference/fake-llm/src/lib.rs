@@ -62,16 +62,40 @@ pub fn extract_text(content: &Value) -> String {
     }
 }
 
-/// True if any message in the conversation carries a `tool_result` content
-/// block — the signal that this call is a follow-up after a tool ran, not
-/// the turn's opening call.
-pub fn contains_tool_result(messages: &[WireMessage]) -> bool {
-    messages.iter().any(|m| match &m.content {
-        Value::Array(blocks) => blocks
-            .iter()
-            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")),
-        _ => false,
-    })
+/// True if the conversation's LAST message carries a `tool_result` content
+/// block — the signal that this call is the follow-up the coordinator makes
+/// immediately after a tool ran, not the turn's opening call.
+///
+/// Scoped to the last message, never the whole history, because history
+/// persists across turns. A conversation that ran a tool in an *earlier*
+/// turn keeps that turn's `tool_result` block in its history forever, so a
+/// whole-history scan answers "did a tool ever run in this conversation" —
+/// a different question, and one that wedges every later turn onto rule 1:
+/// no `tool_use` is ever emitted again, so no tool Job is ever created.
+/// An originated turn hits this by construction, loading the creating
+/// turn's conversation by design (M2a spec §6.2) — and the creating turn
+/// is precisely the one that called `kubeclaw/schedule_turn`, leaving a
+/// `tool_result` behind. Scoping to the last message also matches the
+/// Anthropic contract this fake stands in for: the caller appends
+/// `tool_result` blocks as the final message before re-calling, so the
+/// final message is the only place a live `tool_result` can be.
+pub fn last_message_has_tool_result(messages: &[WireMessage]) -> bool {
+    tool_result_blocks(messages).next().is_some()
+}
+
+/// The last message's `tool_result` blocks, in order. Shared by
+/// `last_message_has_tool_result` and `first_tool_result_text` so the two
+/// can never disagree about which blocks count.
+fn tool_result_blocks<'a>(messages: &'a [WireMessage]) -> impl Iterator<Item = &'a Value> + 'a {
+    messages
+        .last()
+        .and_then(|m| match &m.content {
+            Value::Array(blocks) => Some(blocks.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(&[])
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
 }
 
 /// The first `tool_result` block's own content, for rule 1's summary. Falls
@@ -80,20 +104,14 @@ pub fn contains_tool_result(messages: &[WireMessage]) -> bool {
 /// this function runs on the request path of a process the e2e test depends
 /// on staying up.
 fn first_tool_result_text(messages: &[WireMessage]) -> String {
-    for m in messages {
-        if let Value::Array(blocks) = &m.content {
-            for b in blocks {
-                if b.get("type").and_then(Value::as_str) == Some("tool_result") {
-                    return match b.get("content") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => String::new(),
-                    };
-                }
-            }
-        }
+    match tool_result_blocks(messages)
+        .next()
+        .and_then(|b| b.get("content"))
+    {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
     }
-    String::new()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,7 +130,7 @@ const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
 /// synchronous, so it is covered directly by unit tests with no HTTP or
 /// async machinery in the way.
 pub fn decide_reply(messages: &[WireMessage]) -> Result<ScriptedReply, String> {
-    if contains_tool_result(messages) {
+    if last_message_has_tool_result(messages) {
         return Ok(ScriptedReply::Text(format!(
             "tool result received: {}",
             first_tool_result_text(messages)
@@ -171,10 +189,30 @@ fn non_streaming_body(model: &str, reply: &ScriptedReply, input_tokens: u32) -> 
     })
 }
 
+/// Splits a tool call's JSON-encoded arguments into two or more chunks by
+/// character (never byte) offset, so a multi-byte UTF-8 character in a
+/// string argument is never sliced apart mid-codepoint. Real providers
+/// stream a tool call's input as fragments, not as one blob -- see this
+/// function's only caller for why that shape matters to prove here rather
+/// than only in `AnthropicProvider`'s own unit tests.
+fn split_into_fragments(json: &str) -> Vec<String> {
+    let chars: Vec<char> = json.chars().collect();
+    if chars.len() < 2 {
+        // A degenerate case this fake never actually produces (every
+        // scripted tool call's `input` is a JSON object, at minimum "{}"),
+        // kept only so this never panics on an empty/one-char string.
+        return vec![json.to_string()];
+    }
+    let mid = chars.len() / 2;
+    vec![chars[..mid].iter().collect(), chars[mid..].iter().collect()]
+}
+
 /// Builds the full SSE event sequence for a streamed reply. The whole reply
-/// is known upfront (there is no real model generating tokens), so this
-/// emits it as one content_block_delta rather than faking token-by-token
-/// latency nobody needs.
+/// is known upfront (there is no real model generating tokens), so a text
+/// reply is still emitted as one content_block_delta -- there are no
+/// tokens to fragment meaningfully. A tool call's JSON arguments are the
+/// exception: they are always split via `split_into_fragments`, matching
+/// how a real provider actually streams `input_json_delta` events.
 fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Vec<Event> {
     let mut events = Vec::new();
     let mut push = |name: &'static str, data: Value| {
@@ -211,11 +249,21 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
                 json!({ "type": "content_block_start", "index": 0,
                         "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
             );
-            push(
-                "content_block_delta",
-                json!({ "type": "content_block_delta", "index": 0,
-                        "delta": { "type": "input_json_delta", "partial_json": input.to_string() } }),
-            );
+            // Split across >=2 `input_json_delta` events, never emitted
+            // whole: a real provider streams a tool call's JSON input as
+            // fragments, and `AnthropicProvider::decode_sse_event`
+            // reassembles them from `json_buf` before parsing (with its
+            // own unit test proving exactly that). Emitting the whole
+            // string in one event would let an e2e run pass while only
+            // ever exercising the trivial single-fragment case -- see
+            // `split_into_fragments` below.
+            for fragment in split_into_fragments(&input.to_string()) {
+                push(
+                    "content_block_delta",
+                    json!({ "type": "content_block_delta", "index": 0,
+                            "delta": { "type": "input_json_delta", "partial_json": fragment } }),
+                );
+            }
         }
     }
     push(
@@ -293,6 +341,39 @@ mod tests {
     }
 
     #[test]
+    fn split_into_fragments_produces_at_least_two_pieces_that_reassemble_exactly() {
+        let json = serde_json::json!({"path": "/get", "query": {"a": 1}}).to_string();
+        let fragments = split_into_fragments(&json);
+        assert!(
+            fragments.len() >= 2,
+            "must split into two or more fragments, got {fragments:?}"
+        );
+        assert_eq!(
+            fragments.concat(),
+            json,
+            "concatenating the fragments in order must reproduce the original JSON exactly"
+        );
+        // Positive control: neither fragment alone is the whole payload --
+        // a "split" that returns [whole_string, ""] would trivially satisfy
+        // both assertions above while still delivering the argument as one
+        // event as far as a consumer counting non-empty deltas is concerned.
+        assert!(fragments.iter().all(|f| f.len() < json.len()));
+    }
+
+    #[test]
+    fn split_into_fragments_never_slices_inside_a_multibyte_character() {
+        // A string tool argument containing a multi-byte UTF-8 character
+        // sitting right at the midpoint byte offset would panic a
+        // byte-based `str::split_at`; char-based splitting must not.
+        let json = serde_json::json!({"note": "héllo wörld"}).to_string();
+        let fragments = split_into_fragments(&json);
+        for f in &fragments {
+            assert!(std::str::from_utf8(f.as_bytes()).is_ok());
+        }
+        assert_eq!(fragments.concat(), json);
+    }
+
+    #[test]
     fn plain_message_echoes() {
         let messages = vec![msg("user", json!("hello there"))];
         assert_eq!(
@@ -324,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_in_history_produces_final_text() {
+    fn tool_result_as_the_last_message_produces_final_text() {
         let messages = vec![
             msg("user", json!("CALL_TOOL:http_get:{}")),
             msg(
@@ -339,6 +420,53 @@ mod tests {
         assert_eq!(
             decide_reply(&messages).unwrap(),
             ScriptedReply::Text("tool result received: 200 ok".into())
+        );
+    }
+
+    /// Regression, M2a Task 10: a `tool_result` left in history by an
+    /// EARLIER, already-finished turn must not suppress a new tool call.
+    ///
+    /// This is how the originated-turn e2e failed: `kubeclaw/schedule_turn`
+    /// leaves a `tool_result` in the conversation, the fired schedule loads
+    /// that same conversation by design (M2a spec §6.2), and a
+    /// whole-history scan then answered rule 1 forever — the turn ran, the
+    /// schedule retired correctly, and no tool Job was ever created.
+    #[test]
+    fn a_stale_tool_result_from_an_earlier_turn_does_not_suppress_a_new_tool_call() {
+        // Turn 1, complete: directive, tool_use, tool_result.
+        let history = vec![
+            msg("user", json!("CALL_TOOL:kubeclaw/schedule_turn:{}")),
+            msg(
+                "assistant",
+                json!([{"type":"tool_use","id":"toolu_fake_01","name":"kubeclaw/schedule_turn","input":{}}]),
+            ),
+            msg(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"scheduled"}]),
+            ),
+        ];
+
+        // Positive control: on that history alone, rule 1 DOES still fire.
+        // Without this the assertion below could pass simply because rule 1
+        // had stopped working altogether.
+        assert_eq!(
+            decide_reply(&history).unwrap(),
+            ScriptedReply::Text("tool result received: scheduled".into()),
+            "rule 1 must still fire when the tool_result really is the last message"
+        );
+
+        // Turn 2 opens on the same conversation with a fresh directive.
+        let mut turn_two = history;
+        turn_two.push(msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}")));
+        assert_eq!(
+            decide_reply(&turn_two).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/get"}),
+            },
+            "a tool_result from a finished earlier turn must not win over the \
+             new directive in the last message"
         );
     }
 
