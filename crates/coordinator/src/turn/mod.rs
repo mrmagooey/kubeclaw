@@ -472,9 +472,24 @@ pub async fn run_turn(
                 .await
         }
         Err(e) => {
+            // Never relay `e`'s text to the channel: `run_turn_body` errors
+            // can carry internal detail (catalog config, DB errors, job
+            // failures -- e.g. `resolve_base_url_envs`'s "which has no
+            // catalog entry" message) all the way up via `?`. Same rule
+            // `channel::mod`'s identity/conversation failure paths and
+            // `broker::proxy`'s `opaque_error` already enforce: full detail
+            // to the log, a fixed generic message on the wire.
+            tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
             deps.outbound
-                .send_end(&ctx.turn_id.0, "", Some(e.to_string()))
+                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
                 .await
         }
     }
 }
+
+/// The fixed, generic message `run_turn` puts on the wire for every
+/// `run_turn_body` error, in place of the error's own text -- same rule
+/// `channel::mod`'s identity/conversation failure paths and
+/// `broker::proxy`'s `opaque_error` already enforce. `pub` so tests can
+/// assert against this exact string rather than duplicating the literal.
+pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";

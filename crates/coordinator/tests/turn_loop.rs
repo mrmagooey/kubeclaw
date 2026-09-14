@@ -5,7 +5,9 @@ use kubeclaw_coordinator::llm::{
     CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
 };
 use kubeclaw_coordinator::turn::tools::BuiltinTool;
-use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::turn::{
+    run_turn, OutboundSink, TurnContext, TurnDeps, TURN_ERROR_MESSAGE,
+};
 use kubeclaw_coordinator::RouteOutcome;
 use kubeclaw_store::conversation::{append_message, load_or_create_conversation};
 use kubeclaw_store::PrincipalId;
@@ -674,11 +676,14 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         .unwrap()
         .clone()
         .expect("send_end was called");
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|e| e.contains("LLM/tool round trips")),
-        "an unbounded tool-call loop must surface as a turn error naming the round-trip bound, got {error:?}"
+    // Fix D: the wire only ever gets the fixed generic message, never the
+    // internal error text (which here would have named MAX_TURN_ITERATIONS
+    // and "LLM/tool round trips" -- internal detail with no business
+    // reaching an external channel).
+    assert_eq!(
+        error.as_deref(),
+        Some(TURN_ERROR_MESSAGE),
+        "an unbounded tool-call loop must surface as a turn error, but only the fixed generic message, got {error:?}"
     );
 
     // Positive control: the loop actually ran up to the bound (not zero,
@@ -740,8 +745,10 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
     .expect("run_turn itself must not error -- the LLM failure surfaces via send_end, not `?`");
 
     // Positive control alongside the negative: send_end really was called
-    // (not just "never panicked"), and it carries the LLM's own error text,
-    // not a generic/opaque message.
+    // (not just "never panicked"), and it carries the fixed generic
+    // message (Fix D) -- never the LLM's own error text ("upstream LLM
+    // unavailable (simulated 503)"), which is internal detail with no
+    // business reaching an external channel.
     let (text, error) = sink
         .ended
         .lock()
@@ -749,10 +756,9 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         .clone()
         .expect("send_end must be called even when the LLM call itself errors");
     assert_eq!(text, "", "no partial text was ever produced");
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|e| e.contains("upstream LLM unavailable")),
-        "the terminal error must carry the LLM's own failure reason, got {error:?}"
+    assert_eq!(
+        error.as_deref(),
+        Some(TURN_ERROR_MESSAGE),
+        "the terminal error must be the fixed generic message, not the LLM's own failure reason, got {error:?}"
     );
 }
