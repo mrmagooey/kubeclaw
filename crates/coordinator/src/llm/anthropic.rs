@@ -38,6 +38,25 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// amortize.
 const TOKEN_TTL: Duration = Duration::from_secs(300);
 
+/// Ceiling on a single `POST /v1/messages` round trip, streaming included.
+///
+/// `reqwest` applies NO request timeout by default, and nothing above this
+/// call imposes one either, so without this a provider that accepts the
+/// connection and then stalls hangs `run_turn` forever. That is not merely
+/// one slow turn: `fire_due_schedules` awaits each `fire_one` serially, so
+/// a single wedged originated turn stops EVERY schedule in the deployment
+/// from firing again for the life of the process, silently -- the poll loop
+/// logs nothing because it never comes back round. Observed directly during
+/// M2a Task 10, as four minutes of total scheduler silence on a starved
+/// cluster.
+///
+/// Generous on purpose: a long reply from a real model legitimately streams
+/// for minutes, so this is a deadlock breaker, not a latency budget. It must
+/// stay comfortably above the tool-Job ceiling in `jobs/k8s.rs` for the same
+/// reason -- expiring first would turn a slow-but-healthy tool result into a
+/// failed turn.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
 pub struct AnthropicProvider {
     broker_base_url: String,
     http: reqwest::Client,
@@ -48,7 +67,10 @@ impl AnthropicProvider {
     pub fn new(broker_base_url: String) -> Self {
         AnthropicProvider {
             broker_base_url,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .expect("reqwest client with only a timeout set cannot fail to build"),
             keyring: OnceLock::new(),
         }
     }
