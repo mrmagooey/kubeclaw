@@ -12,15 +12,11 @@
 //! negotiation) are exercised against a real adapter rather than only the
 //! streaming half.
 
-use std::{
-    net::{SocketAddr, TcpListener},
-    path::PathBuf,
-    process::Stdio,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
 
-use kubeclaw_conformance_channel::run_channel_suite;
-use tokio::process::Command;
+use kubeclaw_conformance_channel::run_channel_suite_on;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 
 /// Builds the real Task 13 binary explicitly (rather than relying on
 /// `CARGO_BIN_EXE_<name>`, which Cargo only sets for binaries owned by the
@@ -43,12 +39,28 @@ fn reference_adapter_binary() -> PathBuf {
     path
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .unwrap()
-        .port()
+/// Reads the reference adapter's first stdout line -- its own new startup
+/// contract (`reference/channel-http/src/main.rs`: `KUBECLAW_HTTP_BOUND=<addr>`,
+/// printed once, before it starts serving) -- to learn the real address it
+/// bound. The adapter is spawned with `KUBECLAW_HTTP_BIND=127.0.0.1:0` so the
+/// OS assigns the port; a child process has no other way to report it back
+/// across the process boundary with no bind/close/rebind-by-number race.
+/// Bounded by a timeout so a silently-broken adapter fails this test with a
+/// clear message instead of hanging the suite forever.
+async fn read_bound_addr(adapter: &mut Child) -> SocketAddr {
+    let stdout = adapter.stdout.take().expect("adapter stdout was piped");
+    let mut lines = BufReader::new(stdout).lines();
+    let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("reference adapter printed no KUBECLAW_HTTP_BOUND line within 5s")
+        .expect("reading reference adapter stdout failed")
+        .expect("reference adapter stdout closed before printing its bound address");
+    let addr = line
+        .strip_prefix("KUBECLAW_HTTP_BOUND=")
+        .unwrap_or_else(|| panic!("expected adapter's first stdout line to be KUBECLAW_HTTP_BOUND=<addr>, got {line:?}"));
+    addr.trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("adapter reported an unparseable bound address {addr:?}: {e}"))
 }
 
 /// Parses an HTTP body in the exact SSE shape Task 13's adapter emits: each
@@ -95,15 +107,26 @@ async fn wait_for_healthy(client: &reqwest::Client, url: &str) {
 async fn run_reference_adapter_conformance(declare_streaming: &str) {
     let adapter_bin = reference_adapter_binary();
 
-    let harness_addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let http_port = free_port();
+    // Bound once, here, and handed straight to the suite -- never closed
+    // and rebound by a discovered port number, so a concurrently running
+    // suite can never steal it in between.
+    let harness_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for the fake coordinator");
+    let harness_addr = harness_listener
+        .local_addr()
+        .expect("listener has a local addr");
 
     let cred_dir = tempfile::tempdir().expect("tempdir");
     let cred_path = cred_dir.path().join("credential");
     std::fs::write(&cred_path, "conformance-test-credential").unwrap();
 
-    let suite = tokio::spawn(run_channel_suite(harness_addr));
+    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
 
+    // The adapter binds its own ephemeral port (KUBECLAW_HTTP_BIND=...:0)
+    // and reports the real address on stdout -- the only way a *child
+    // process* can hand back a port it bound itself with no
+    // bind/close/rebind-by-number race (see read_bound_addr).
     let mut adapter = Command::new(&adapter_bin)
         .env(
             "KUBECLAW_COORDINATOR_ADDR",
@@ -111,16 +134,19 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
         )
         .env("KUBECLAW_CHANNEL_INSTANCE_ID", "http-local")
         .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &cred_path)
-        .env("KUBECLAW_HTTP_BIND", format!("127.0.0.1:{http_port}"))
+        .env("KUBECLAW_HTTP_BIND", "127.0.0.1:0")
         .env("KUBECLAW_CHANNEL_DECLARE_STREAMING", declare_streaming)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn reference adapter");
 
+    let http_addr = read_bound_addr(&mut adapter).await;
+    let http_port = http_addr.port();
+
     let client = reqwest::Client::new();
-    let health_url = format!("http://127.0.0.1:{http_port}/healthz");
+    let health_url = format!("http://{http_addr}/healthz");
     wait_for_healthy(&client, &health_url).await;
 
     // Turn 1: fire-and-forget. The fake coordinator deliberately drops the
@@ -270,8 +296,8 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
 
     let report = suite
         .await
-        .expect("run_channel_suite panicked")
-        .expect("run_channel_suite returned an error");
+        .expect("run_channel_suite_on panicked")
+        .expect("run_channel_suite_on returned an error");
 
     assert!(
         report.failed.is_empty(),
