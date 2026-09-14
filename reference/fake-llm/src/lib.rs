@@ -1,0 +1,478 @@
+//! fake-llm: an HTTP stand-in for Anthropic's Messages API (`POST /v1/messages`),
+//! speaking the same wire shape a real `AnthropicProvider` talks to through the
+//! broker. It has no model behind it — replies are decided by simple, documented
+//! rules on the conversation content (see this crate's module docs in the plan),
+//! so an e2e test can script a turn deterministically without a provider key.
+//! This is the fake LLM deferred from M1 §11 to M2a.
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event, Sse},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use futures::stream::{self, BoxStream};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+pub struct AppState {
+    /// The most recently received request's headers, exposed via
+    /// `GET /debug/headers` so an e2e test can confirm the broker actually
+    /// stamped a credential onto this request before it arrived here — the
+    /// same "observe what really happened" style as e2e/tests/egress.rs's
+    /// echo-upstream `/headers` check.
+    last_headers: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[derive(Deserialize)]
+pub struct WireMessage {
+    #[allow(dead_code)]
+    pub role: String,
+    pub content: Value,
+}
+
+#[derive(Deserialize)]
+pub struct MessagesRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub stream: bool,
+    pub messages: Vec<WireMessage>,
+}
+
+/// Extracts the human-readable text from an Anthropic-shaped `content` field
+/// — either a bare string, or an array of content blocks in which case the
+/// first `type: "text"` block wins.
+pub fn extract_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// True if the conversation's LAST message carries a `tool_result` content
+/// block — the signal that this call is the follow-up the coordinator makes
+/// immediately after a tool ran, not the turn's opening call.
+///
+/// Scoped to the last message, never the whole history, because history
+/// persists across turns. A conversation that ran a tool in an *earlier*
+/// turn keeps that turn's `tool_result` block in its history forever, so a
+/// whole-history scan answers "did a tool ever run in this conversation" —
+/// a different question, and one that wedges every later turn onto rule 1:
+/// no `tool_use` is ever emitted again, so no tool Job is ever created.
+/// An originated turn hits this by construction, loading the creating
+/// turn's conversation by design (M2a spec §6.2) — and the creating turn
+/// is precisely the one that called `kubeclaw/schedule_turn`, leaving a
+/// `tool_result` behind. Scoping to the last message also matches the
+/// Anthropic contract this fake stands in for: the caller appends
+/// `tool_result` blocks as the final message before re-calling, so the
+/// final message is the only place a live `tool_result` can be.
+pub fn last_message_has_tool_result(messages: &[WireMessage]) -> bool {
+    tool_result_blocks(messages).next().is_some()
+}
+
+/// The last message's `tool_result` blocks, in order. Shared by
+/// `last_message_has_tool_result` and `first_tool_result_text` so the two
+/// can never disagree about which blocks count.
+fn tool_result_blocks<'a>(messages: &'a [WireMessage]) -> impl Iterator<Item = &'a Value> + 'a {
+    messages
+        .last()
+        .and_then(|m| match &m.content {
+            Value::Array(blocks) => Some(blocks.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(&[])
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+}
+
+/// The first `tool_result` block's own content, for rule 1's summary. Falls
+/// back to an empty string on an unexpected shape — that produces an
+/// obviously-wrong-looking reply rather than a panic, which matters because
+/// this function runs on the request path of a process the e2e test depends
+/// on staying up.
+fn first_tool_result_text(messages: &[WireMessage]) -> String {
+    match tool_result_blocks(messages)
+        .next()
+        .and_then(|b| b.get("content"))
+    {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptedReply {
+    Text(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+}
+
+const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
+
+/// The three scripting rules documented at the top of this file. Pure and
+/// synchronous, so it is covered directly by unit tests with no HTTP or
+/// async machinery in the way.
+pub fn decide_reply(messages: &[WireMessage]) -> Result<ScriptedReply, String> {
+    if last_message_has_tool_result(messages) {
+        return Ok(ScriptedReply::Text(format!(
+            "tool result received: {}",
+            first_tool_result_text(messages)
+        )));
+    }
+    let last_text = messages
+        .last()
+        .map(|m| extract_text(&m.content))
+        .unwrap_or_default();
+    if let Some(rest) = last_text.strip_prefix(TOOL_TRIGGER_PREFIX) {
+        let mut parts = rest.splitn(2, ':');
+        let name = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+            format!("malformed {TOOL_TRIGGER_PREFIX} directive, missing tool name: {rest:?}")
+        })?;
+        let args_json = parts.next().ok_or_else(|| {
+            format!("malformed {TOOL_TRIGGER_PREFIX} directive, missing JSON arguments: {rest:?}")
+        })?;
+        let input: Value = serde_json::from_str(args_json).map_err(|e| {
+            format!("{TOOL_TRIGGER_PREFIX} arguments are not valid JSON: {args_json:?}: {e}")
+        })?;
+        return Ok(ScriptedReply::ToolUse {
+            id: "toolu_fake_01".to_string(),
+            name: name.to_string(),
+            input,
+        });
+    }
+    Ok(ScriptedReply::Text(format!("echo: {last_text}")))
+}
+
+fn content_block(reply: &ScriptedReply) -> Value {
+    match reply {
+        ScriptedReply::Text(t) => json!({ "type": "text", "text": t }),
+        ScriptedReply::ToolUse { id, name, input } => {
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+        }
+    }
+}
+
+fn stop_reason(reply: &ScriptedReply) -> &'static str {
+    match reply {
+        ScriptedReply::Text(_) => "end_turn",
+        ScriptedReply::ToolUse { .. } => "tool_use",
+    }
+}
+
+fn non_streaming_body(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Value {
+    json!({
+        "id": "msg_fake_001",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [content_block(reply)],
+        "stop_reason": stop_reason(reply),
+        "stop_sequence": Value::Null,
+        "usage": { "input_tokens": input_tokens, "output_tokens": 1 },
+    })
+}
+
+/// Splits a tool call's JSON-encoded arguments into two or more chunks by
+/// character (never byte) offset, so a multi-byte UTF-8 character in a
+/// string argument is never sliced apart mid-codepoint. Real providers
+/// stream a tool call's input as fragments, not as one blob -- see this
+/// function's only caller for why that shape matters to prove here rather
+/// than only in `AnthropicProvider`'s own unit tests.
+fn split_into_fragments(json: &str) -> Vec<String> {
+    let chars: Vec<char> = json.chars().collect();
+    if chars.len() < 2 {
+        // A degenerate case this fake never actually produces (every
+        // scripted tool call's `input` is a JSON object, at minimum "{}"),
+        // kept only so this never panics on an empty/one-char string.
+        return vec![json.to_string()];
+    }
+    let mid = chars.len() / 2;
+    vec![chars[..mid].iter().collect(), chars[mid..].iter().collect()]
+}
+
+/// Builds the full SSE event sequence for a streamed reply. The whole reply
+/// is known upfront (there is no real model generating tokens), so a text
+/// reply is still emitted as one content_block_delta -- there are no
+/// tokens to fragment meaningfully. A tool call's JSON arguments are the
+/// exception: they are always split via `split_into_fragments`, matching
+/// how a real provider actually streams `input_json_delta` events.
+fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut push = |name: &'static str, data: Value| {
+        events.push(Event::default().event(name).data(data.to_string()));
+    };
+    push(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_fake_001", "type": "message", "role": "assistant",
+                "model": model, "content": [], "stop_reason": Value::Null,
+                "stop_sequence": Value::Null,
+                "usage": { "input_tokens": input_tokens, "output_tokens": 0 },
+            }
+        }),
+    );
+    match reply {
+        ScriptedReply::Text(t) => {
+            push(
+                "content_block_start",
+                json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } }),
+            );
+            push(
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": t } }),
+            );
+        }
+        ScriptedReply::ToolUse { id, name, input } => {
+            push(
+                "content_block_start",
+                json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
+            );
+            // Split across >=2 `input_json_delta` events, never emitted
+            // whole: a real provider streams a tool call's JSON input as
+            // fragments, and `AnthropicProvider::decode_sse_event`
+            // reassembles them from `json_buf` before parsing (with its
+            // own unit test proving exactly that). Emitting the whole
+            // string in one event would let an e2e run pass while only
+            // ever exercising the trivial single-fragment case -- see
+            // `split_into_fragments` below.
+            for fragment in split_into_fragments(&input.to_string()) {
+                push(
+                    "content_block_delta",
+                    json!({ "type": "content_block_delta", "index": 0,
+                            "delta": { "type": "input_json_delta", "partial_json": fragment } }),
+                );
+            }
+        }
+    }
+    push(
+        "content_block_stop",
+        json!({ "type": "content_block_stop", "index": 0 }),
+    );
+    push(
+        "message_delta",
+        json!({ "type": "message_delta",
+                "delta": { "stop_reason": stop_reason(reply), "stop_sequence": Value::Null },
+                "usage": { "output_tokens": 1 } }),
+    );
+    push("message_stop", json!({ "type": "message_stop" }));
+    events
+}
+
+type EventStream = BoxStream<'static, Result<Event, Infallible>>;
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn debug_headers(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "headers": state.last_headers.lock().unwrap().clone() }))
+}
+
+async fn messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MessagesRequest>,
+) -> Response {
+    *state.last_headers.lock().unwrap() = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                v.to_str().unwrap_or("<non-utf8>").to_string(),
+            )
+        })
+        .collect();
+
+    let model = req.model.clone().unwrap_or_else(|| "fake-llm".to_string());
+    let input_tokens = req.messages.len() as u32;
+    let reply = match decide_reply(&req.messages) {
+        Ok(r) => r,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    if req.stream {
+        let events = streaming_events(&model, &reply, input_tokens);
+        let stream: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
+        Sse::new(stream).into_response()
+    } else {
+        Json(non_streaming_body(&model, &reply, input_tokens)).into_response()
+    }
+}
+
+pub fn app() -> Router {
+    Router::new()
+        .route("/v1/messages", post(messages))
+        .route("/healthz", get(healthz))
+        .route("/debug/headers", get(debug_headers))
+        .with_state(AppState::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: Value) -> WireMessage {
+        WireMessage {
+            role: role.to_string(),
+            content,
+        }
+    }
+
+    #[test]
+    fn split_into_fragments_produces_at_least_two_pieces_that_reassemble_exactly() {
+        let json = serde_json::json!({"path": "/get", "query": {"a": 1}}).to_string();
+        let fragments = split_into_fragments(&json);
+        assert!(
+            fragments.len() >= 2,
+            "must split into two or more fragments, got {fragments:?}"
+        );
+        assert_eq!(
+            fragments.concat(),
+            json,
+            "concatenating the fragments in order must reproduce the original JSON exactly"
+        );
+        // Positive control: neither fragment alone is the whole payload --
+        // a "split" that returns [whole_string, ""] would trivially satisfy
+        // both assertions above while still delivering the argument as one
+        // event as far as a consumer counting non-empty deltas is concerned.
+        assert!(fragments.iter().all(|f| f.len() < json.len()));
+    }
+
+    #[test]
+    fn split_into_fragments_never_slices_inside_a_multibyte_character() {
+        // A string tool argument containing a multi-byte UTF-8 character
+        // sitting right at the midpoint byte offset would panic a
+        // byte-based `str::split_at`; char-based splitting must not.
+        let json = serde_json::json!({"note": "héllo wörld"}).to_string();
+        let fragments = split_into_fragments(&json);
+        for f in &fragments {
+            assert!(std::str::from_utf8(f.as_bytes()).is_ok());
+        }
+        assert_eq!(fragments.concat(), json);
+    }
+
+    #[test]
+    fn plain_message_echoes() {
+        let messages = vec![msg("user", json!("hello there"))];
+        assert_eq!(
+            decide_reply(&messages).unwrap(),
+            ScriptedReply::Text("echo: hello there".into())
+        );
+    }
+
+    #[test]
+    fn call_tool_directive_produces_tool_use() {
+        let messages = vec![msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}"))];
+        assert_eq!(
+            decide_reply(&messages).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/get"}),
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_call_tool_directive_is_an_error_not_a_silent_echo() {
+        // Missing the ':<json>' half entirely -- a fixture bug, not a valid
+        // trigger. Must fail loudly (rule 2), never fall through to rule 3's
+        // echo, which would make a broken test fixture look like a pass.
+        let messages = vec![msg("user", json!("CALL_TOOL:onlyname"))];
+        assert!(decide_reply(&messages).is_err());
+    }
+
+    #[test]
+    fn tool_result_as_the_last_message_produces_final_text() {
+        let messages = vec![
+            msg("user", json!("CALL_TOOL:http_get:{}")),
+            msg(
+                "assistant",
+                json!([{"type":"tool_use","id":"toolu_fake_01","name":"http_get","input":{}}]),
+            ),
+            msg(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"200 ok"}]),
+            ),
+        ];
+        assert_eq!(
+            decide_reply(&messages).unwrap(),
+            ScriptedReply::Text("tool result received: 200 ok".into())
+        );
+    }
+
+    /// Regression, M2a Task 10: a `tool_result` left in history by an
+    /// EARLIER, already-finished turn must not suppress a new tool call.
+    ///
+    /// This is how the originated-turn e2e failed: `kubeclaw/schedule_turn`
+    /// leaves a `tool_result` in the conversation, the fired schedule loads
+    /// that same conversation by design (M2a spec §6.2), and a
+    /// whole-history scan then answered rule 1 forever — the turn ran, the
+    /// schedule retired correctly, and no tool Job was ever created.
+    #[test]
+    fn a_stale_tool_result_from_an_earlier_turn_does_not_suppress_a_new_tool_call() {
+        // Turn 1, complete: directive, tool_use, tool_result.
+        let history = vec![
+            msg("user", json!("CALL_TOOL:kubeclaw/schedule_turn:{}")),
+            msg(
+                "assistant",
+                json!([{"type":"tool_use","id":"toolu_fake_01","name":"kubeclaw/schedule_turn","input":{}}]),
+            ),
+            msg(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"scheduled"}]),
+            ),
+        ];
+
+        // Positive control: on that history alone, rule 1 DOES still fire.
+        // Without this the assertion below could pass simply because rule 1
+        // had stopped working altogether.
+        assert_eq!(
+            decide_reply(&history).unwrap(),
+            ScriptedReply::Text("tool result received: scheduled".into()),
+            "rule 1 must still fire when the tool_result really is the last message"
+        );
+
+        // Turn 2 opens on the same conversation with a fresh directive.
+        let mut turn_two = history;
+        turn_two.push(msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}")));
+        assert_eq!(
+            decide_reply(&turn_two).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/get"}),
+            },
+            "a tool_result from a finished earlier turn must not win over the \
+             new directive in the last message"
+        );
+    }
+
+    #[test]
+    fn extract_text_prefers_first_text_block_in_an_array() {
+        let content = json!([{"type":"tool_use","id":"x"},{"type":"text","text":"hi"}]);
+        assert_eq!(extract_text(&content), "hi");
+    }
+}

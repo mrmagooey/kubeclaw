@@ -1,0 +1,233 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+/// Coordinator configuration, read once at startup from the environment --
+/// no config file, matching the pattern `reference/channel-http`'s own
+/// `Config::from_env` already uses.
+///
+/// Task 10 review note: Task 1 declared only `grpc_bind`/`database_url`
+/// here (what Task 1 itself needed) even though
+/// `e2e/manifests/coordinator.yaml` already staked out five more env vars
+/// for the turn loop, blob server and Job runner this task finishes
+/// wiring. This struct now reads the full surface that manifest sets.
+#[derive(Clone)]
+pub struct CoordinatorConfig {
+    pub grpc_bind: SocketAddr,
+    pub database_url: String,
+    /// Bind address for the attachment blob server (architecture spec
+    /// §7's attachment path). No blob server exists yet in M2a's turn
+    /// loop -- this is read now so the manifest's env surface and this
+    /// struct never drift, matching the coordinator.yaml comment's own
+    /// "staked out, not built yet" note for the other four vars below.
+    pub blob_bind: SocketAddr,
+    /// The Kubernetes namespace the coordinator itself runs in and spawns
+    /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument).
+    pub namespace: String,
+    /// Path to the operator-authored broker catalog JSON -- the same
+    /// ConfigMap-mounted file the broker itself reads, so the coordinator
+    /// can resolve a tool's declared credential id to the `base_url_envs`
+    /// it must set on the Job it spawns (`K8sJobRunner`'s own doc comment).
+    pub catalog_path: PathBuf,
+    /// Path to the shared signing `KeyRing` JSON (the same Secret-mounted
+    /// file the broker loads) -- the coordinator mints its own workload
+    /// tokens (LLM calls, tool Jobs) against this, never a live RPC to the
+    /// broker to ask for one.
+    pub keyring_path: PathBuf,
+    /// The broker's own base URL, scoped to the `anthropic` catalog
+    /// entry (e.g. `http://broker.<ns>.svc:8443/anthropic`) -- NOT the
+    /// bare broker origin. `AnthropicProvider` hardcodes the
+    /// `/anthropic/v1/messages` suffix that matches its own
+    /// `ANTHROPIC_CREDENTIAL` constant, so callers of `AnthropicProvider::
+    /// new` must strip this field's trailing `/anthropic` before handing
+    /// it over -- see `kubeclaw-coordinator`'s `main.rs`, which is the one
+    /// place that seam is bridged.
+    pub broker_anthropic_base_url: String,
+    /// The restricted-DNS Service's ClusterIP (`e2e/manifests/
+    /// restricted-dns.yaml` pins one for exactly this reason). Every tool
+    /// Job `K8sJobRunner` spawns needs this pinned, not discovered: the
+    /// shared workload NetworkPolicy only permits DNS egress to this one
+    /// address, never to the cluster's default kube-dns, so a Job with no
+    /// explicit `dnsConfig` can never resolve `TOOL_BASE_URL`'s hostname at
+    /// all (Task 10 review fix -- see `build_job_spec`'s `dns_ip` doc
+    /// comment).
+    pub restricted_dns_ip: String,
+}
+
+/// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
+/// normally carries a password (Task 10 fix). No call site logs this via
+/// `{:?}` today, but a derived `Debug` would silently start leaking it the
+/// moment one did -- insurance now is cheaper than an incident later.
+impl std::fmt::Debug for CoordinatorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoordinatorConfig")
+            .field("grpc_bind", &self.grpc_bind)
+            .field("database_url", &"<redacted>")
+            .field("blob_bind", &self.blob_bind)
+            .field("namespace", &self.namespace)
+            .field("catalog_path", &self.catalog_path)
+            .field("keyring_path", &self.keyring_path)
+            .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
+            .field("restricted_dns_ip", &self.restricted_dns_ip)
+            .finish()
+    }
+}
+
+impl CoordinatorConfig {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let grpc_bind = std::env::var("KUBECLAW_GRPC_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:9000".to_string())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("KUBECLAW_GRPC_BIND must be a socket address: {e}"))?;
+        let database_url = std::env::var("KUBECLAW_DATABASE_URL")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_DATABASE_URL must be set"))?;
+        let blob_bind = std::env::var("KUBECLAW_BLOB_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:9001".to_string())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("KUBECLAW_BLOB_BIND must be a socket address: {e}"))?;
+        let namespace = std::env::var("KUBECLAW_NAMESPACE")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_NAMESPACE must be set"))?;
+        let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_CATALOG_PATH must be set"))?
+            .into();
+        let keyring_path = std::env::var("KUBECLAW_KEYRING_PATH")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_KEYRING_PATH must be set"))?
+            .into();
+        let broker_anthropic_base_url = std::env::var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
+        let restricted_dns_ip = std::env::var("KUBECLAW_RESTRICTED_DNS_IP")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_RESTRICTED_DNS_IP must be set"))?;
+        Ok(CoordinatorConfig {
+            grpc_bind,
+            database_url,
+            blob_bind,
+            namespace,
+            catalog_path,
+            keyring_path,
+            broker_anthropic_base_url,
+            restricted_dns_ip,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Env vars are process-global, so every test in this module clears
+    /// the full surface first and clears it again on the way out -- the
+    /// existing `from_env_requires_database_url` test predates the other
+    /// five vars and would otherwise leak state into this one (or vice
+    /// versa) depending on test execution order.
+    const ALL_VARS: &[&str] = &[
+        "KUBECLAW_GRPC_BIND",
+        "KUBECLAW_DATABASE_URL",
+        "KUBECLAW_BLOB_BIND",
+        "KUBECLAW_NAMESPACE",
+        "KUBECLAW_CATALOG_PATH",
+        "KUBECLAW_KEYRING_PATH",
+        "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+        "KUBECLAW_RESTRICTED_DNS_IP",
+    ];
+
+    fn clear_all() {
+        for v in ALL_VARS {
+            std::env::remove_var(v);
+        }
+    }
+
+    /// `std::env::set_var`/`remove_var` are process-global, and Rust runs
+    /// `#[test]`s in this module concurrently by default -- without this,
+    /// two of these tests race on the same variables and fail
+    /// nondeterministically depending on interleaving, not on any real
+    /// defect in `from_env`. Every test below takes this lock for its
+    /// entire body before touching an env var.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn from_env_requires_database_url() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_GRPC_BIND", "127.0.0.1:19000");
+        let err =
+            CoordinatorConfig::from_env().expect_err("must fail without KUBECLAW_DATABASE_URL");
+        assert!(err.to_string().contains("KUBECLAW_DATABASE_URL"));
+        clear_all();
+    }
+
+    #[test]
+    fn from_env_reads_the_full_manifest_env_surface() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_GRPC_BIND", "0.0.0.0:9000");
+        std::env::set_var(
+            "KUBECLAW_DATABASE_URL",
+            "postgres://u:p@postgres:5432/kubeclaw",
+        );
+        std::env::set_var("KUBECLAW_BLOB_BIND", "0.0.0.0:9001");
+        std::env::set_var("KUBECLAW_NAMESPACE", "kubeclaw-e2e");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/etc/kubeclaw/catalog.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/etc/kubeclaw/keyring.json");
+        std::env::set_var(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
+        );
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+
+        let config = CoordinatorConfig::from_env().expect("every required var is set");
+        assert_eq!(config.namespace, "kubeclaw-e2e");
+        assert_eq!(
+            config.catalog_path,
+            std::path::PathBuf::from("/etc/kubeclaw/catalog.json")
+        );
+        assert_eq!(
+            config.keyring_path,
+            std::path::PathBuf::from("/etc/kubeclaw/keyring.json")
+        );
+        assert_eq!(
+            config.broker_anthropic_base_url,
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
+        );
+        assert_eq!(config.blob_bind, "0.0.0.0:9001".parse().unwrap());
+        assert_eq!(config.restricted_dns_ip, "10.96.0.53");
+        clear_all();
+    }
+
+    #[test]
+    fn debug_redacts_the_database_url_but_still_prints_other_fields() {
+        let config = CoordinatorConfig {
+            grpc_bind: "0.0.0.0:9000".parse().unwrap(),
+            database_url: "postgres://u:super-secret-password@postgres:5432/kubeclaw".to_string(),
+            blob_bind: "0.0.0.0:9001".parse().unwrap(),
+            namespace: "kubeclaw-e2e-namespace-marker".to_string(),
+            catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
+            keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
+            broker_anthropic_base_url: "http://broker/anthropic".to_string(),
+            restricted_dns_ip: "10.96.0.53".to_string(),
+        };
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("super-secret-password"),
+            "the DSN's password must never appear in Debug output: {debug}"
+        );
+        // Positive control: without this, a `Debug` impl that printed
+        // nothing at all (or panicked and got caught elsewhere) would also
+        // satisfy the assertion above for the wrong reason.
+        assert!(
+            debug.contains("kubeclaw-e2e-namespace-marker"),
+            "an unrelated field must still print normally: {debug}"
+        );
+    }
+
+    #[test]
+    fn from_env_requires_namespace() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var(
+            "KUBECLAW_DATABASE_URL",
+            "postgres://u:p@postgres:5432/kubeclaw",
+        );
+        let err = CoordinatorConfig::from_env().expect_err("must fail without KUBECLAW_NAMESPACE");
+        assert!(err.to_string().contains("KUBECLAW_NAMESPACE"));
+        clear_all();
+    }
+}

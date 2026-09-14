@@ -1,0 +1,76 @@
+# e2e/manifests/postgres.yaml
+#
+# Ephemeral by design (emptyDir, no PersistentVolumeClaim) - cluster-up.sh
+# tears the whole profile down and rebuilds it from zero on every run (its
+# own header comment), so nothing here needs to survive a restart.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: kubeclaw-e2e
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          # The official image's own entrypoint already runs as the
+          # non-root `postgres` user and initialises PGDATA itself; there is
+          # no fsGroup/defaultMode dance here because nothing is mounted
+          # from a Kubernetes Secret volume - the password arrives as a
+          # plain env var from postgres-credentials, which this pod is
+          # already trusted to read (it's what defines the password).
+          env:
+            - name: POSTGRES_USER
+              value: kubeclaw
+            - name: POSTGRES_DB
+              value: kubeclaw
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "kubeclaw"]
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "kubeclaw"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: kubeclaw-e2e
+  labels:
+    app: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

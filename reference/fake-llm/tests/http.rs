@@ -1,0 +1,178 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use fake_llm::app;
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn plain_turn_streams_echo_over_sse() {
+    let body = serde_json::json!({
+        "model": "test-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hello there"}]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        text.contains("event: content_block_delta"),
+        "not a real SSE stream: {text}"
+    );
+    assert!(
+        text.contains("\"text\":\"echo: hello there\""),
+        "delta didn't carry the expected echoed text: {text}"
+    );
+    assert!(
+        text.contains("event: message_stop"),
+        "stream never terminated with message_stop: {text}"
+    );
+}
+
+#[tokio::test]
+async fn tool_trigger_returns_tool_use_block_non_streaming() {
+    let body = serde_json::json!({
+        "stream": false,
+        "messages": [{"role": "user", "content": "CALL_TOOL:http_get:{\"path\":\"/get\"}"}]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["stop_reason"], "tool_use");
+    assert_eq!(v["content"][0]["type"], "tool_use");
+    assert_eq!(v["content"][0]["name"], "http_get");
+}
+
+/// Extracts every SSE `data:` payload for `content_block_delta` events
+/// whose `delta.type` is `input_json_delta`, in order -- the fragments an
+/// `AnthropicProvider`-shaped consumer would accumulate into `json_buf`
+/// before parsing at `content_block_stop`.
+fn input_json_delta_fragments(sse_text: &str) -> Vec<String> {
+    sse_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .filter(|v| v["type"] == "content_block_delta" && v["delta"]["type"] == "input_json_delta")
+        .map(|v| {
+            v["delta"]["partial_json"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_tool_call_fragments_its_arguments_across_multiple_events() {
+    // Task 10 review fix: the fake previously emitted a tool call's whole
+    // JSON `input` as a single `input_json_delta`, so nothing exercised
+    // `AnthropicProvider`'s multi-fragment reassembly path end-to-end --
+    // only its own unit test (with hand-built fragments) proved that logic
+    // worked at all. This asserts the fake genuinely drives that shape.
+    let body = serde_json::json!({
+        "stream": true,
+        "messages": [{"role": "user", "content": "CALL_TOOL:http_get:{\"path\":\"/get\",\"query\":{\"a\":1}}"}]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+
+    let fragments = input_json_delta_fragments(&text);
+    assert!(
+        fragments.len() >= 2,
+        "expected the tool call's arguments split across >=2 input_json_delta events, got {}: {text}",
+        fragments.len()
+    );
+    // Positive control: naively wrapping the same whole blob in two events
+    // (e.g. [whole, ""]) would also pass a bare length check -- so also
+    // confirm no single fragment already carries the complete JSON on its
+    // own, and that the fragments really do reassemble into it.
+    let whole = fragments.concat();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&whole).expect("reassembled fragments must be valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({"path": "/get", "query": {"a": 1}})
+    );
+    assert!(
+        fragments.iter().all(|f| f != &whole),
+        "no single fragment may already be the complete arguments blob: {fragments:?}"
+    );
+}
+
+#[tokio::test]
+async fn debug_headers_echoes_the_last_messages_request_headers() {
+    let router = app();
+    let body = serde_json::json!({
+        "stream": false,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header("x-kubeclaw-token", "a-fake-capability-token")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let debug_req = Request::builder()
+        .method("GET")
+        .uri("/debug/headers")
+        .body(Body::empty())
+        .unwrap();
+    let debug_resp = router.oneshot(debug_req).await.unwrap();
+    assert_eq!(debug_resp.status(), StatusCode::OK);
+    let bytes = debug_resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let headers = v["headers"]
+        .as_array()
+        .expect("headers field must be an array");
+    assert!(
+        headers
+            .iter()
+            .any(|h| h[0] == "x-kubeclaw-token" && h[1] == "a-fake-capability-token"),
+        "expected the credential header from the /v1/messages call to be echoed back, got: {v}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_tool_directive_is_rejected_with_400() {
+    let body = serde_json::json!({
+        "stream": false,
+        "messages": [{"role": "user", "content": "CALL_TOOL:noargs"}]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app().oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "a malformed CALL_TOOL directive must fail loudly, not silently echo"
+    );
+}

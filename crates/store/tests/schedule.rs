@@ -1,0 +1,341 @@
+use chrono::{SubsecRound, TimeZone, Utc};
+use kubeclaw_store::schedule::{
+    create_schedule, due_schedules, mark_schedule_failed, set_pending_delivery, Trigger,
+};
+use kubeclaw_store::{run_migrations, seed_admin};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::ContainerAsync;
+
+async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("get mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    (pool, container)
+}
+
+async fn seed_channel_instance(pool: &PgPool, instance_id: &str) {
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('test-channel',
+                   'ghcr.io/kubeclaw/test@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+                   'brokered', false)
+           ON CONFLICT DO NOTHING"#,
+    )
+    .execute(pool)
+    .await
+    .expect("seed channel_manifest");
+
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ($1, 'test-channel', '{}'::jsonb) ON CONFLICT DO NOTHING",
+    )
+    .bind(instance_id)
+    .execute(pool)
+    .await
+    .expect("seed channel_instance");
+}
+
+#[tokio::test]
+async fn one_shot_schedule_round_trips_pinned_context_and_becomes_due() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    // Truncated to microseconds: Postgres TIMESTAMPTZ has microsecond
+    // precision, so a nanosecond-precision `Utc::now()` would never compare
+    // equal to what comes back from `due_schedules` after the round trip.
+    let at = (Utc::now() - chrono::Duration::seconds(1)).trunc_subsecs(6); // already due
+    let id = create_schedule(
+        &pool,
+        principal,
+        "chan-1",
+        "C-1",
+        "check the fare",
+        Trigger::OneShot(at),
+    )
+    .await
+    .expect("create one-shot schedule");
+
+    let due = due_schedules(&pool, Utc::now())
+        .await
+        .expect("query due schedules");
+    let row = due
+        .iter()
+        .find(|r| r.id == id)
+        .expect("the schedule must be due");
+    assert_eq!(
+        row.principal, principal,
+        "principal must be exactly what was pinned at creation"
+    );
+    assert_eq!(row.channel_instance, "chan-1");
+    assert_eq!(row.conversation_ref, "C-1");
+    assert_eq!(row.payload, "check the fare");
+    assert_eq!(row.trigger, Trigger::OneShot(at));
+    assert!(!row.pending_delivery);
+    assert!(row.failed_reason.is_none());
+}
+
+#[tokio::test]
+async fn a_cron_schedule_computes_a_future_next_fire_at() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let before = Utc::now();
+    let id = create_schedule(
+        &pool,
+        principal,
+        "chan-1",
+        "C-1",
+        "hourly check",
+        Trigger::Cron("0 0 * * * *".to_string()),
+    )
+    .await
+    .expect("create cron schedule");
+
+    // An hourly cron's next occurrence is always in the future relative to
+    // creation time, so it must not show up as due yet.
+    let due_now = due_schedules(&pool, before).await.unwrap();
+    assert!(
+        !due_now.iter().any(|r| r.id == id),
+        "a freshly created hourly cron must not be immediately due"
+    );
+}
+
+#[tokio::test]
+async fn a_far_future_one_shot_schedule_is_not_due_yet() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let far_future = Utc.with_ymd_and_hms(2099, 1, 1, 0, 0, 0).unwrap();
+    create_schedule(
+        &pool,
+        principal,
+        "chan-1",
+        "C-1",
+        "p",
+        Trigger::OneShot(far_future),
+    )
+    .await
+    .unwrap();
+
+    let due = due_schedules(&pool, Utc::now()).await.unwrap();
+    assert!(
+        due.is_empty(),
+        "a schedule due in 2099 must not be reported due now"
+    );
+}
+
+#[tokio::test]
+async fn mark_schedule_failed_permanently_removes_it_from_due_schedules() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+    let at = Utc::now() - chrono::Duration::seconds(1);
+    let id = create_schedule(&pool, principal, "chan-1", "C-1", "p", Trigger::OneShot(at))
+        .await
+        .unwrap();
+    set_pending_delivery(&pool, id, true).await.unwrap();
+
+    mark_schedule_failed(&pool, id, "conversation was deleted")
+        .await
+        .expect("mark failed");
+
+    let due = due_schedules(&pool, Utc::now()).await.unwrap();
+    assert!(
+        !due.iter().any(|r| r.id == id),
+        "a failed schedule must never be reported due again"
+    );
+
+    // Positive control: failed_reason and the pending_delivery reset are
+    // both visible via raw SQL, proving mark_schedule_failed actually wrote
+    // them rather than due_schedules' filter merely hiding a stale row.
+    let (reason, pending): (Option<String>, bool) =
+        sqlx::query_as("SELECT failed_reason, pending_delivery FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("conversation was deleted"));
+    assert!(!pending, "a failed schedule has nothing left to deliver");
+}
+
+#[tokio::test]
+async fn set_pending_delivery_round_trips_the_at_most_one_undelivered_flag() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+    let at = Utc::now() - chrono::Duration::seconds(1);
+    let id = create_schedule(&pool, principal, "chan-1", "C-1", "p", Trigger::OneShot(at))
+        .await
+        .unwrap();
+
+    set_pending_delivery(&pool, id, true).await.unwrap();
+    let due = due_schedules(&pool, Utc::now()).await.unwrap();
+    assert!(due.iter().find(|r| r.id == id).unwrap().pending_delivery);
+
+    set_pending_delivery(&pool, id, false).await.unwrap();
+    let due = due_schedules(&pool, Utc::now()).await.unwrap();
+    assert!(!due.iter().find(|r| r.id == id).unwrap().pending_delivery);
+}
+
+/// Regression test for Task 10's second defect: `next_fire_at` was never
+/// advanced anywhere in the codebase, so a fired schedule stayed "due"
+/// forever and `due_schedules` kept returning it on every single poll.
+#[tokio::test]
+async fn advance_next_fire_at_moves_a_cron_schedule_to_its_next_occurrence() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let trigger = Trigger::Cron("0 0 * * * *".to_string()); // hourly, on the hour
+    let id = create_schedule(&pool, principal, "chan-1", "C-1", "p", trigger.clone())
+        .await
+        .unwrap();
+
+    // Force it due right now, exactly as `fire_one` would find it mid-hour.
+    sqlx::query("UPDATE schedule SET next_fire_at = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    assert!(
+        due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "the fixture must be due before advancing"
+    );
+
+    kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
+        .await
+        .expect("advance_next_fire_at");
+
+    // An hourly cron's next occurrence after `now` is always in the future,
+    // so the schedule must no longer be due at `now` -- the exact property
+    // that was missing before this task: nothing ever moved it forward.
+    assert!(
+        !due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "advancing to the cron's next occurrence must take it out of due_schedules"
+    );
+}
+
+#[tokio::test]
+async fn advance_next_fire_at_retires_a_one_shot_schedule_permanently() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let trigger = Trigger::OneShot(Utc::now() - chrono::Duration::seconds(1));
+    let id = create_schedule(&pool, principal, "chan-1", "C-1", "p", trigger.clone())
+        .await
+        .unwrap();
+    let now = Utc::now();
+    assert!(
+        due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "the fixture must be due before advancing"
+    );
+
+    kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
+        .await
+        .expect("advance_next_fire_at");
+
+    // Decades in the future, not just "later than now" -- proves this is a
+    // genuine, permanent retirement (`next_fire_at` = Postgres `infinity`),
+    // not merely a next-occurrence value that happens to be far off.
+    let far_future = now + chrono::Duration::days(365 * 50);
+    assert!(
+        !due_schedules(&pool, far_future)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "a retired one-shot schedule must never become due again"
+    );
+
+    // Retirement is success, not failure: `mark_schedule_failed` is a
+    // distinct, deny-only path that this function must never touch.
+    let failed_reason: Option<String> =
+        sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        failed_reason, None,
+        "retiring a one-shot must not touch failed_reason -- that column means a fire-time deny"
+    );
+}
+
+#[tokio::test]
+async fn schedule_trigger_kind_must_match_its_populated_columns() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let bad_cron = sqlx::query(
+        r#"INSERT INTO schedule (principal, channel_instance_id, conversation_ref, payload, trigger_kind, cron_expr, run_at, next_fire_at)
+           VALUES ($1, 'chan-1', 'C-1', 'p', 'cron', NULL, NULL, now())"#,
+    )
+    .bind(principal.0)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_cron.is_err(),
+        "trigger_kind='cron' with no cron_expr must violate the CHECK constraint"
+    );
+
+    let bad_one_shot = sqlx::query(
+        r#"INSERT INTO schedule (principal, channel_instance_id, conversation_ref, payload, trigger_kind, cron_expr, run_at, next_fire_at)
+           VALUES ($1, 'chan-1', 'C-1', 'p', 'one_shot', '0 0 * * * *', NULL, now())"#,
+    )
+    .bind(principal.0)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_one_shot.is_err(),
+        "trigger_kind='one_shot' must carry run_at, not cron_expr, per the CHECK constraint"
+    );
+}

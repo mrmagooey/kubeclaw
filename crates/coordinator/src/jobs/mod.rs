@@ -1,0 +1,181 @@
+//! `JobRunner`: mints a capability token naming exactly the credentials a
+//! tool manifest declares, runs the tool as a Kubernetes `Job`, and turns
+//! whatever came back into a `JobResult` the turn loop can hand to the
+//! model. `k8s.rs` is the real implementation; `fake.rs` is what
+//! integration tests use instead of a live cluster.
+
+use async_trait::async_trait;
+use kubeclaw_broker::CredentialId;
+use kubeclaw_store::PrincipalId;
+use serde::{Deserialize, Serialize};
+
+pub mod fake;
+pub mod k8s;
+
+pub use fake::FakeJobRunner;
+pub use k8s::K8sJobRunner;
+
+/// Mirrors the `tool_manifest` row (`crates/store/migrations/0003_registry.sql`)
+/// and the shape it's validated against (`crates/proto/schemas/manifest-tool.schema.json`).
+/// Field names and types must stay in lockstep with both — `credentials` in
+/// particular is what `credential_ids` below turns into the exact token
+/// scope, so a drift here silently widens or narrows what a tool can spend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolManifestRow {
+    pub name: String,
+    pub image: String,
+    pub description: String,
+    pub args_json_schema: serde_json::Value,
+    pub credentials: Vec<String>,
+    pub resources: serde_json::Value,
+    pub timeout_seconds: i32,
+    pub needs_workspace: bool,
+}
+
+/// The JSON piped to the tool's stdin — same shape as
+/// `crates/proto/schemas/tool-invocation.schema.json`, which
+/// `reference/tool-http-get` and `conformance/tool` already speak against.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInvocation {
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub turn_id: String,
+    pub workspace: String,
+}
+
+/// `Timeout` and `Error` are deliberately separate variants, not
+/// `Error { exit_code: Option<i32>, .. }` with `None` meaning "never
+/// started". M1 shipped that collapse once already — a Job that ran, failed,
+/// and exited non-zero, and a Job that never got scheduled at all, both
+/// became indistinguishable "it didn't work" states to whatever consumed
+/// the result, which is precisely the ambiguity this enum exists to rule
+/// out at the type level: a `match` that doesn't handle `Timeout`
+/// separately from `Error` fails to compile, it doesn't just fail to fire.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobResult {
+    Ok(serde_json::Value),
+    Error { exit_code: i32, stderr_tail: String },
+    Timeout,
+}
+
+#[async_trait]
+pub trait JobRunner: Send + Sync {
+    /// A plain `async fn`, not something that reserves a thread: the
+    /// architecture spec's concurrency model (§5 here, §7.1 of the
+    /// architecture spec) is sequential tool calls within a turn but
+    /// parallel across a model's parallel tool-call batch, achieved by
+    /// whichever caller in `turn/mod.rs` awaits multiple `run()` futures
+    /// concurrently (e.g. `futures::future::join_all`) rather than anything
+    /// in this trait managing a pool.
+    async fn run(
+        &self,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        principal: &PrincipalId,
+    ) -> anyhow::Result<JobResult>;
+}
+
+/// Where the tool contract says the capability token lives inside the
+/// container (architecture spec §6.2) — a file, never an env var.
+pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
+
+/// The credential set a minted token must name for this tool: exactly
+/// `tool.credentials`, converted to the broker's `CredentialId` newtype,
+/// no more. This is the one function standing between "the registry row
+/// says what a tool may spend" and "the token actually says that" — every
+/// caller of `KeyRing::mint` for a tool Job must build its `creds` argument
+/// through this, not by hand, so there's a single place that could ever
+/// smuggle in an extra credential.
+pub(crate) fn credential_ids(tool: &ToolManifestRow) -> Vec<CredentialId> {
+    tool.credentials.iter().cloned().map(CredentialId).collect()
+}
+
+/// Keep only the last `max_lines` lines. A misbehaving tool can log
+/// forever; the model only ever sees a bounded stderr tail (architecture
+/// spec §7.2). Mirrors `conformance/tool`'s `tail` — not shared as a
+/// dependency because that crate is a test harness, not a library this
+/// production code should depend on.
+pub(crate) fn tail(s: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::tail;
+
+    #[test]
+    fn tail_keeps_only_the_last_n_lines_in_order() {
+        assert_eq!(tail("a\nb\nc\nd", 2), "c\nd");
+    }
+
+    #[test]
+    fn tail_returns_everything_when_shorter_than_the_limit() {
+        assert_eq!(tail("a\nb", 10), "a\nb");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kubeclaw_broker::KeyRing;
+    use std::time::Duration;
+
+    fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
+        ToolManifestRow {
+            name: name.to_string(),
+            image: "example.com/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            description: "test tool".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: credentials.into_iter().map(str::to_string).collect(),
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+        }
+    }
+
+    #[test]
+    fn a_minted_token_names_exactly_the_manifest_declared_credentials() {
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("web_search", vec!["brave_search"]);
+        let creds = credential_ids(&tool);
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .expect("mint should succeed");
+        let claims = ring.verify(&token).expect("freshly minted token verifies");
+        assert_eq!(claims.creds, vec!["brave_search".to_string()]);
+    }
+
+    #[test]
+    fn a_tool_declaring_two_credentials_gets_a_token_naming_both_and_nothing_else() {
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("multi", vec!["brave_search", "internal_rag"]);
+        let creds = credential_ids(&tool);
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        let claims = ring.verify(&token).unwrap();
+        let mut got = claims.creds.clone();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["brave_search".to_string(), "internal_rag".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_tool_declaring_no_credentials_still_gets_a_valid_empty_scoped_token() {
+        // The token file is always present at the fixed mount path (spec
+        // §6.2) — a credential-less tool is not a special case that skips
+        // minting; it's a token whose `creds` list happens to be empty.
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("no_creds_tool", vec![]);
+        let creds = credential_ids(&tool);
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        let claims = ring.verify(&token).unwrap();
+        assert!(claims.creds.is_empty());
+    }
+}

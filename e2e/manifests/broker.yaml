@@ -11,6 +11,18 @@
 # 2026-09-12 amendment: the broker used to hardcode `https://` for every
 # upstream, which made it structurally unable to reach an in-cluster,
 # non-TLS service like this echo upstream at all.
+#
+# Task 10 fix, found by actually running a real coordinator-driven turn
+# (not just `egress.rs`'s own hand-built Job manifests, which hardcode the
+# right env var directly): `base_url_envs`' key is what `K8sJobRunner` sets
+# verbatim as an env var on the tool container, and the shipped
+# `tool-http-get` binary (`reference/tool-http-get/src/main.rs`'s
+# `BASE_URL_ENV`) reads `HTTP_GET_BASE_URL`, not `TOOL_BASE_URL` -- the
+# latter was this manifest's original placeholder name from before the
+# tool existed, never reconciled against what it actually shipped with.
+# With the old name, every coordinator-issued `http_get`/`http_get_stuck`
+# Job exited 1 with `HTTP_GET_BASE_URL not set`, invisible until `turn.rs`
+# routed a real tool call through the catalog for the first time.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,7 +39,7 @@ data:
           "scheme": "http",
           "position": "header",
           "base_url_envs": {
-            "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-passthrough"
+            "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-passthrough"
           }
         },
         {
@@ -37,12 +49,27 @@ data:
           "scheme": "http",
           "position": "header",
           "base_url_envs": {
-            "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-credentialed"
+            "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-credentialed"
           },
           "credential_ref": {
             "kind": "Secret",
             "name": "broker-credentials",
             "key": "demo-secret-token"
+          }
+        },
+        {
+          "id": "anthropic",
+          "host": "fake-llm.kubeclaw-e2e.svc.cluster.local",
+          "port": 8080,
+          "scheme": "http",
+          "position": "header",
+          "base_url_envs": {
+            "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
+          },
+          "credential_ref": {
+            "kind": "Secret",
+            "name": "broker-credentials",
+            "key": "anthropic-fake-key"
           }
         }
       ]
@@ -69,6 +96,17 @@ spec:
       # Kubernetes API access at all — it reads credentials from mounted
       # Secret files, never from the apiserver.
       automountServiceAccountToken: false
+      # Final-review Fix C: `broker-egress` (e2e/manifests/networkpolicy.yaml)
+      # now restricts this pod's egress to its catalogued upstreams plus
+      # restricted-dns -- never the cluster's default kube-dns. Same fix,
+      # same pinned IP, same reasoning as coordinator.yaml's own
+      # dnsPolicy/dnsConfig override: with no override here, this pod's DNS
+      # queries would go to kube-dns, which `broker-egress` grants no path
+      # to, and every catalog upstream lookup (echo-upstream, fake-llm)
+      # would fail before the first proxied request ever left this pod.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
       # Kubernetes Secret volume files are always root-owned; there is no
       # way to change that owning UID, only the *group*, via fsGroup. This
       # is what lets the image's own `USER nonroot` (uid/gid 65532) read the

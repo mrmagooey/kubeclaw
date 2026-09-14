@@ -1,0 +1,504 @@
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_coordinator::channel::ChannelServiceImpl;
+use kubeclaw_coordinator::{
+    AnthropicProvider, ConnectionRegistry, CoordinatorConfig, JobRunner, K8sJobRunner, LlmProvider,
+    RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+};
+use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
+use sqlx::postgres::PgPoolOptions;
+use tonic::transport::Server;
+use uuid::Uuid;
+
+/// Hard cap on conversation history length (M2a spec §2). Not part of the
+/// manifest's env surface -- unlike everything `CoordinatorConfig` reads,
+/// this has never needed to vary between installs, so it stays a constant
+/// rather than a config knob for a value that never changes.
+const HISTORY_CAP: usize = 500;
+
+const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
+
+/// The explicit opt-in gate for `seed-e2e-fixture` (Task 10 fix). A plain
+/// function, not inlined into `main`, so the exact-match condition (not
+/// merely "some truthy string") has a unit test.
+fn seed_fixture_allowed() -> bool {
+    std::env::var("KUBECLAW_ALLOW_SEED_FIXTURE").as_deref() == Ok("1")
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+
+    // `kubeclaw-coordinator seed-e2e-fixture ...` is test-only surface
+    // (Task 10) -- dispatched manually, the same way
+    // `kubeclaw-broker init-keyring` is, rather than making the whole
+    // binary a clap `Subcommand` tree the normal server-mode entrypoint
+    // (invoked with no args at all, per e2e/manifests/coordinator.yaml)
+    // would then have to route through too.
+    let mut argv = std::env::args();
+    let _prog = argv.next();
+    if let Some(cmd) = argv.next() {
+        if cmd == "seed-e2e-fixture" {
+            // Task 10 fix: this subcommand inserts role/role_permission/
+            // role_binding rows granting `invoke` on any resource to any
+            // principal, bypassing the coordinator's own authz path
+            // entirely, and its `DELETE FROM "user"` is scoped only by a
+            // CLI flag with no confirmation. The release Dockerfile builds
+            // this exact binary with no feature exclusion, so the only
+            // thing standing between a real production database and this
+            // surface is this explicit opt-in env var -- checked before
+            // any argument parsing that could have side effects.
+            if !seed_fixture_allowed() {
+                anyhow::bail!(
+                    "seed-e2e-fixture is test-only surface and must never be pointed at a real \
+                     database; set KUBECLAW_ALLOW_SEED_FIXTURE=1 to run it (the e2e harness sets \
+                     this itself)"
+                );
+            }
+            let args = SeedFixtureArgs::parse_from(
+                std::iter::once("kubeclaw-coordinator seed-e2e-fixture".to_string()).chain(argv),
+            );
+            return run_seed_e2e_fixture(args).await;
+        }
+        anyhow::bail!("unknown subcommand: {cmd}");
+    }
+
+    run_server().await
+}
+
+async fn run_server() -> anyhow::Result<()> {
+    let config = CoordinatorConfig::from_env()?;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(&config.database_url)
+        .await
+        .context("connecting to Postgres")?;
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .context("running database migrations")?;
+
+    let catalog_raw = std::fs::read_to_string(&config.catalog_path)
+        .with_context(|| format!("reading catalog at {}", config.catalog_path.display()))?;
+    let catalog_json: serde_json::Value =
+        serde_json::from_str(&catalog_raw).context("catalog file was not valid JSON")?;
+    let catalog = Catalog::from_json(&catalog_json).context("validating catalog")?;
+
+    // Load, never generate -- this process shares the broker's own signing
+    // key material (architecture spec §5.1); minting a fresh one here would
+    // produce tokens the broker can never verify.
+    let keyring = KeyRing::load(&config.keyring_path).with_context(|| {
+        format!(
+            "loading keyring at {} -- it must be the same file the broker loads",
+            config.keyring_path.display()
+        )
+    })?;
+
+    let kube_client = kube::Client::try_default()
+        .await
+        .context("building an in-cluster Kubernetes client")?;
+    let jobs: Arc<dyn JobRunner> = Arc::new(K8sJobRunner::new(
+        kube_client,
+        config.namespace.clone(),
+        keyring.clone(),
+        catalog.clone(),
+        config.restricted_dns_ip.clone(),
+    ));
+
+    // `AnthropicProvider` hardcodes the `/anthropic/v1/messages` suffix
+    // that matches its own `ANTHROPIC_CREDENTIAL` constant ("anthropic"),
+    // so it wants the *bare* broker origin -- but
+    // `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` (the same shape every catalog
+    // consumer, e.g. a tool Job's `base_url_envs`, gets: `<broker>/
+    // <catalog-entry-id>`) already carries that `/anthropic` suffix. This
+    // strip is the one place that seam is bridged; see
+    // `CoordinatorConfig::broker_anthropic_base_url`'s doc comment.
+    let broker_bare_base_url = config
+        .broker_anthropic_base_url
+        .strip_suffix("/anthropic")
+        .unwrap_or(&config.broker_anthropic_base_url)
+        .to_string();
+    let llm: Arc<dyn LlmProvider> =
+        Arc::new(AnthropicProvider::new(broker_bare_base_url).with_keyring(keyring.clone()));
+
+    let registry = Arc::new(ConnectionRegistry::new());
+
+    // Fix A (final review round): wires `ConnectionRegistry`'s redelivery
+    // observer to the store so a buffered schedule result that actually
+    // reaches its channel on reconnect clears `pending_delivery` -- the
+    // transition `fire_one`'s own `RouteOutcome::Delivered` check can only
+    // ever catch for a connection that was already live *when the schedule
+    // fired*. The hook itself must not block `attach` (a synchronous,
+    // lock-holding call), so it only ever spawns the async DB write and
+    // returns immediately.
+    {
+        let hook_pool = pool.clone();
+        registry.set_on_redelivered(Arc::new(move |turn_id: &str| {
+            let pool = hook_pool.clone();
+            let turn_id = turn_id.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = kubeclaw_store::schedule::clear_pending_delivery_by_last_turn_id(
+                    &pool, &turn_id,
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        turn_id = %turn_id,
+                        "failed to clear pending_delivery after a redelivered schedule result"
+                    );
+                }
+            });
+        }));
+    }
+
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+
+    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> =
+        vec![Arc::new(ScheduleTurnBuiltin::new(pool.clone()))];
+
+    let deps = Arc::new(TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm,
+        jobs,
+        outbound: sink.clone(),
+        builtins,
+        model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
+        history_cap: HISTORY_CAP,
+    });
+
+    let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
+
+    tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
+
+    tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
+    Server::builder()
+        .add_service(ChannelServiceServer::new(service))
+        .serve(config.grpc_bind)
+        .await?;
+    Ok(())
+}
+
+// ---------- seed-e2e-fixture ----------
+
+/// Test-only surface (Task 10) -- never used by a real install. Creates the
+/// minimal identity/RBAC/registry state a turn needs: a channel instance
+/// with a fresh credential, a principal linked to it, grants on the named
+/// tools (and the credentials they declare), and the tool_manifest rows
+/// themselves.
+#[derive(Parser, Debug)]
+struct SeedFixtureArgs {
+    #[arg(long)]
+    database_url: String,
+    #[arg(long)]
+    channel_instance_id: String,
+    #[arg(long)]
+    channel_type: String,
+    #[arg(long)]
+    principal_username: String,
+    /// May be repeated; each names a tool_manifest.name or a coordinator
+    /// built-in tool name (e.g. `kubeclaw/schedule_turn`) to grant `invoke`
+    /// on, to both the principal and the channel instance's ceiling.
+    #[arg(long = "grant-tool")]
+    grant_tool: Vec<String>,
+    /// `<name>:<image ref>:<catalog credential id>`, repeatable. `name`
+    /// never contains ':' (tool_manifest's own naming rule); `image ref`
+    /// may (a tag, e.g. `tool-http-get:e2e`), so this is parsed by taking
+    /// the first ':' as the name/rest split and the *last* ':' in the rest
+    /// as the image/credential-id split.
+    #[arg(long = "register-tool")]
+    register_tool: Vec<String>,
+}
+
+struct ParsedTool {
+    name: String,
+    image: String,
+    credential_id: String,
+}
+
+fn parse_register_tool(spec: &str) -> anyhow::Result<ParsedTool> {
+    let (name, rest) = spec.split_once(':').with_context(|| {
+        format!("--register-tool must be name:image:credential_id, got {spec:?}")
+    })?;
+    let (image, credential_id) = rest.rsplit_once(':').with_context(|| {
+        format!("--register-tool must be name:image:credential_id, got {spec:?}")
+    })?;
+    Ok(ParsedTool {
+        name: name.to_string(),
+        image: image.to_string(),
+        credential_id: credential_id.to_string(),
+    })
+}
+
+async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
+    let register_tools = args
+        .register_tool
+        .iter()
+        .map(|s| parse_register_tool(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&args.database_url)
+        .await
+        .context("connecting to Postgres")?;
+
+    // High-entropy, machine-generated bearer credential -- see
+    // `channel::auth::verify_channel_credential`'s doc comment for why this
+    // is compared (not stored) as plaintext.
+    let credential = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+
+    let mut tx = pool
+        .begin()
+        .await
+        .context("beginning seed-e2e-fixture transaction")?;
+
+    // Idempotent re-seed: this command is re-run against the same database
+    // by every e2e suite invocation (not just once against a fresh one), so
+    // a prior run's rows for this exact channel_instance_id/
+    // principal_username must be torn down first, or the channel_instance
+    // insert below hits its primary key. Scoped narrowly to what THIS
+    // fixture created:
+    //   - `role` rows via their `role_binding` to this channel_instance
+    //     (every role `grant_resource` creates is bound to both the
+    //     channel_instance and the user, per its own doc comment), which
+    //     cascades their `role_permission` and `role_binding` rows too.
+    //   - the `user` row, which cascades its `identity` row.
+    //   - the `channel_instance` row itself -- nothing holds a real FK to
+    //     it any more (migration 0008 dropped schedule's), so this is safe
+    //     on its own.
+    // `tool_manifest` rows are left to their existing `ON CONFLICT DO
+    // NOTHING` below: this fixture never changes a tool's definition
+    // between runs, so there is nothing to reconcile there.
+    sqlx::query(
+        "DELETE FROM role WHERE id IN ( \
+             SELECT role_id FROM role_binding \
+             WHERE subject_kind = 'channel_instance' AND subject_id = $1 \
+         )",
+    )
+    .bind(&args.channel_instance_id)
+    .execute(&mut *tx)
+    .await
+    .context("clearing prior e2e-fixture roles for this channel_instance")?;
+
+    sqlx::query(r#"DELETE FROM "user" WHERE username = $1"#)
+        .bind(&args.principal_username)
+        .execute(&mut *tx)
+        .await
+        .context("clearing prior e2e-fixture user")?;
+
+    sqlx::query("DELETE FROM channel_instance WHERE id = $1")
+        .bind(&args.channel_instance_id)
+        .execute(&mut *tx)
+        .await
+        .context("clearing prior e2e-fixture channel_instance")?;
+
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
+         VALUES ($1, $2, 'brokered', false, '{}'::jsonb) \
+         ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(&args.channel_type)
+    .bind(format!(
+        "registry.example/kubeclaw-channel-{}@sha256:{}",
+        args.channel_type,
+        "0".repeat(64)
+    ))
+    .execute(&mut *tx)
+    .await
+    .context("inserting channel_manifest")?;
+
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+    )
+    .bind(&args.channel_instance_id)
+    .bind(&args.channel_type)
+    .bind(&credential)
+    .execute(&mut *tx)
+    .await
+    .with_context(|| {
+        format!(
+            "inserting channel_instance '{}' -- does it already exist?",
+            args.channel_instance_id
+        )
+    })?;
+
+    // Native identity is fixed, not a CLI argument: `resolve_principal`
+    // (crates/store/src/lib.rs) looks up ('channel:<instance_id>',
+    // native_identity), and every test-fixture channel instance created by
+    // this command carries exactly one linked identity, so there is
+    // nothing for a second, differently-named identity to disambiguate.
+    // e2e/tests/support::seed_e2e_fixture and turn.rs's POST bodies both
+    // hardcode the matching "user": "e2e-user" for this same reason.
+    const FIXED_NATIVE_IDENTITY: &str = "e2e-user";
+
+    let user_id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ($1, 'active') RETURNING id"#,
+    )
+    .bind(&args.principal_username)
+    .fetch_one(&mut *tx)
+    .await
+    .with_context(|| {
+        format!(
+            "inserting user '{}' -- does it already exist?",
+            args.principal_username
+        )
+    })?;
+
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(format!("channel:{}", args.channel_instance_id))
+        .bind(FIXED_NATIVE_IDENTITY)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .context("inserting identity")?;
+
+    for tool in &register_tools {
+        sqlx::query(
+            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, '{}'::jsonb, 30, false) \
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(&tool.name)
+        .bind(&tool.image)
+        .bind(format!("e2e fixture tool {}", tool.name))
+        .bind(vec![tool.credential_id.clone()])
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
+    }
+
+    for tool_name in &args.grant_tool {
+        grant_resource(
+            &mut tx,
+            &args.channel_instance_id,
+            user_id,
+            &format!("tool:{tool_name}"),
+        )
+        .await?;
+    }
+    // One hop: `invoke` on `credential:<id>` for every credential a
+    // GRANTED tool's matching --register-tool declares (M2a spec §5.4's
+    // stated equivalence between "who can use the tool" and "who can
+    // spend the credential it needs").
+    for tool in &register_tools {
+        if args.grant_tool.iter().any(|t| t == &tool.name) {
+            grant_resource(
+                &mut tx,
+                &args.channel_instance_id,
+                user_id,
+                &format!("credential:{}", tool.credential_id),
+            )
+            .await?;
+        }
+    }
+
+    tx.commit()
+        .await
+        .context("committing seed-e2e-fixture transaction")?;
+
+    println!("CHANNEL_CREDENTIAL={credential}");
+    Ok(())
+}
+
+/// Grants `invoke` on `resource` to both `user_id` (the principal's own
+/// grant) and `channel_instance_id` (the channel's ceiling) via one fresh
+/// role bound to both subjects -- `SqlPolicyEngine::authorize`
+/// (crates/policy/src/sql.rs) requires the *intersection* of a principal's
+/// grants and its channel's ceiling, so a resource granted to only one of
+/// the two is invisible to every turn on this channel instance.
+async fn grant_resource(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    channel_instance_id: &str,
+    user_id: Uuid,
+    resource: &str,
+) -> anyhow::Result<()> {
+    let role_id: Uuid = sqlx::query_scalar("INSERT INTO role (name) VALUES ($1) RETURNING id")
+        .bind(format!("e2e-fixture-{resource}-{}", Uuid::new_v4()))
+        .fetch_one(&mut **tx)
+        .await
+        .context("inserting role")?;
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2)")
+        .bind(role_id)
+        .bind(resource)
+        .execute(&mut **tx)
+        .await
+        .context("inserting role_permission")?;
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(user_id.to_string())
+    .execute(&mut **tx)
+    .await
+    .context("inserting role_binding for the user")?;
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', $2)",
+    )
+    .bind(role_id)
+    .bind(channel_instance_id)
+    .execute(&mut **tx)
+    .await
+    .context("inserting role_binding for the channel ceiling")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_register_tool_splits_name_first_and_credential_id_last() {
+        let parsed =
+            parse_register_tool("http_get:tool-http-get:e2e:echo-passthrough").expect("valid spec");
+        assert_eq!(parsed.name, "http_get");
+        assert_eq!(parsed.image, "tool-http-get:e2e");
+        assert_eq!(parsed.credential_id, "echo-passthrough");
+    }
+
+    #[test]
+    fn parse_register_tool_handles_an_image_with_no_colon_at_all() {
+        let parsed =
+            parse_register_tool("web:example.com/web@sha256:abc:cred").expect("valid spec");
+        assert_eq!(parsed.name, "web");
+        assert_eq!(parsed.image, "example.com/web@sha256:abc");
+        assert_eq!(parsed.credential_id, "cred");
+    }
+
+    #[test]
+    fn parse_register_tool_rejects_a_spec_with_too_few_colons() {
+        assert!(parse_register_tool("only-one-part").is_err());
+        assert!(parse_register_tool("name:image-no-credential").is_err());
+    }
+
+    /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in
+    /// this binary touches it, so this is safe without a lock (unlike
+    /// `config.rs`'s tests, which share eight vars across several tests).
+    #[test]
+    fn seed_fixture_allowed_requires_exactly_the_opt_in_value() {
+        std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
+        assert!(
+            !seed_fixture_allowed(),
+            "must default to disallowed when the var is unset"
+        );
+
+        std::env::set_var("KUBECLAW_ALLOW_SEED_FIXTURE", "true");
+        assert!(
+            !seed_fixture_allowed(),
+            "must reject a truthy-looking value that isn't exactly \"1\""
+        );
+
+        std::env::set_var("KUBECLAW_ALLOW_SEED_FIXTURE", "1");
+        assert!(
+            seed_fixture_allowed(),
+            "must allow the documented exact opt-in value"
+        );
+
+        std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
+    }
+}

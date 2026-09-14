@@ -1,0 +1,33 @@
+[package]
+name = "fake-llm"
+# Literal, not `.workspace = true` (Task 10 fix): this crate's own
+# Dockerfile deliberately builds with a *scoped* context
+# (`reference/fake-llm`, not the repo root — see that file's own comment),
+# so there is no workspace root for `cargo` to inherit `edition` from
+# inside the build container. `reference/tool-http-get/Cargo.toml` already
+# uses this exact literal form for the identical reason; this crate had
+# simply never actually been built via its own Dockerfile before Task 10
+# (deferred from M1), so the mismatch went unnoticed until now.
+edition = "2021"
+version = "0.1.0"
+
+[lib]
+name = "fake_llm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fake-llm"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

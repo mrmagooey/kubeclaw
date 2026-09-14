@@ -1,0 +1,495 @@
+//! The turn loop (architecture spec §7, steps 4-10) -- the single entry
+//! point both inbound and originated turns converge on. Step 4 (loading or
+//! creating/denying the conversation) is the caller's job; this module
+//! takes an already-resolved `TurnContext` and never sees a wire message.
+
+pub mod tools;
+
+use crate::ids::{ConversationId, TurnId};
+use crate::jobs::{JobResult, JobRunner, ToolInvocation};
+use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::RouteOutcome;
+use futures::StreamExt;
+use kubeclaw_policy::PolicyEngine;
+use kubeclaw_store::conversation::{
+    append_message, conversation_history, Message as StoreMessage, Role as StoreRole,
+};
+use kubeclaw_store::PrincipalId;
+use std::sync::Arc;
+use tools::{authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool};
+
+/// An already-resolved turn: `conversation`, `principal`, `channel_instance`
+/// and `conversation_ref` are pinned before `run_turn` is ever called.
+/// Inbound turns resolve these from the wire message (architecture §7 steps
+/// 1-4); originated turns (Task 7) resolve them from a `ScheduleRow`. Either
+/// way `run_turn` itself never sees a wire message.
+pub struct TurnContext {
+    pub conversation: ConversationId,
+    pub principal: PrincipalId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub turn_id: TurnId,
+}
+
+/// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
+/// conversation's channel actually is. Task 1's live gRPC connection
+/// registry implements this over the real `ChannelService` stream; the
+/// turn loop itself never touches gRPC, tonic, or a wire message.
+#[async_trait::async_trait]
+pub trait OutboundSink: Send + Sync {
+    /// Records that `turn_id` belongs to `instance_id`, before this turn's
+    /// first `send_*` call. An inbound turn resolves this from the wire
+    /// connection it arrived on (`channel::mod`'s `handle_inbound`); an
+    /// originated turn (Task 7) never had a wire connection at all, so
+    /// `schedule::fire_one` (Task 10 fix) is the other, equally required
+    /// caller -- without it, `send_end` below has no `instance_id` to route
+    /// through and can never report `RouteOutcome::Delivered`, which is
+    /// exactly the signal `fire_one` needs to clear `pending_delivery`.
+    fn bind_turn(&self, turn_id: &str, instance_id: &str);
+    async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
+    async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
+    /// Returns the `RouteOutcome` of routing the turn's terminal message --
+    /// `Delivered` means a live channel connection actually received it;
+    /// anything else (`Buffered`, `Deduped`, `UnknownInstance`) means it did
+    /// not. Callers that care whether a result truly reached its channel
+    /// (currently only `schedule::fire_one`) read this instead of inventing
+    /// a second delivery-tracking mechanism.
+    async fn send_end(
+        &self,
+        turn_id: &str,
+        text: &str,
+        error: Option<String>,
+    ) -> anyhow::Result<RouteOutcome>;
+}
+
+pub struct TurnDeps {
+    pub pool: sqlx::PgPool,
+    pub policy: Arc<dyn PolicyEngine + Send + Sync>,
+    pub llm: Arc<dyn LlmProvider>,
+    pub jobs: Arc<dyn JobRunner>,
+    pub outbound: Arc<dyn OutboundSink>,
+    /// Coordinator built-ins (e.g. `kubeclaw/schedule_turn`, registered by
+    /// Task 7). Empty is valid -- a coordinator with no built-ins wired in
+    /// still runs a plain tool-calling turn.
+    pub builtins: Vec<Arc<dyn BuiltinTool>>,
+    pub model: String,
+    /// Hard cap on conversation history length. Exceeding it is a turn
+    /// error, never a silent truncation (M2a spec §2).
+    pub history_cap: usize,
+}
+
+#[derive(Clone, Copy)]
+enum RoleTag {
+    User,
+    Assistant,
+    Tool,
+}
+
+fn history_to_transcript(history: Vec<StoreMessage>) -> Vec<(RoleTag, serde_json::Value)> {
+    history
+        .into_iter()
+        .map(|m| {
+            let tag = match m.role {
+                StoreRole::User => RoleTag::User,
+                StoreRole::Assistant => RoleTag::Assistant,
+                StoreRole::Tool => RoleTag::Tool,
+            };
+            (tag, m.content)
+        })
+        .collect()
+}
+
+fn build_messages(transcript: &[(RoleTag, serde_json::Value)]) -> Vec<Message> {
+    transcript
+        .iter()
+        .map(|(tag, content)| Message {
+            role: match tag {
+                RoleTag::User => Role::User,
+                RoleTag::Assistant => Role::Assistant,
+                RoleTag::Tool => Role::Tool,
+            },
+            content: content.clone(),
+        })
+        .collect()
+}
+
+fn role_str(tag: RoleTag) -> &'static str {
+    match tag {
+        RoleTag::User => "user",
+        RoleTag::Assistant => "assistant",
+        RoleTag::Tool => "tool",
+    }
+}
+
+/// Architecture spec §7 step 7: `on_attachment` then `on_turn_pre`. A no-op
+/// in M2a -- there is no MCP hook client yet (M2b). Named and called from
+/// the exact point step 7 belongs, so M2b's real implementation slots in
+/// here without moving anything around it.
+fn run_hooks_noop() {}
+
+fn job_result_to_content(result: JobResult) -> serde_json::Value {
+    match result {
+        JobResult::Ok(v) => v,
+        JobResult::Error {
+            exit_code,
+            stderr_tail,
+        } => serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool exited {exit_code}: {stderr_tail}")}],
+            "isError": true,
+        }),
+        JobResult::Timeout => serde_json::json!({
+            "content": [{"type": "text", "text": "tool timed out"}],
+            "isError": true,
+        }),
+    }
+}
+
+/// Builds one Anthropic `tool_result` content block from `result` --
+/// `run_one_tool_call`'s return value, which is always the MCP
+/// `CallToolResult` shape (`{"content": [...], "isError": bool}`), whether
+/// it came from `job_result_to_content`, a builtin's own `Ok`/`Err`, or one
+/// of the deny-path literals in `run_one_tool_call` itself. Every one of
+/// those producers emits exactly one `{"type": "text", "text": ...}`
+/// content block in practice, so this extracts that single string for the
+/// wire's `content` field -- Anthropic accepts a plain string here just as
+/// well as a nested block array, and a plain string is what `reference/
+/// fake-llm`'s `first_tool_result_text` (and a real model) can read
+/// directly, rather than a re-serialized JSON blob. Falls back to
+/// stringifying the whole `content` array for any other shape, so an
+/// unexpected result still round-trips as *something* rather than being
+/// silently dropped.
+fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_json::Value {
+    let content = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .and_then(|blocks| blocks.first())
+        .and_then(|block| block.get("text"))
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            result
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+                .to_string()
+        });
+    let is_error = result
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    serde_json::json!({
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "content": content,
+        "is_error": is_error,
+    })
+}
+
+async fn run_one_tool_call(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    visible: &[VisibleTool],
+    name: &str,
+    arguments: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::ToolInvocation,
+    )
+    .await?
+    {
+        return Ok(serde_json::json!({
+            "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+            "isError": true,
+        }));
+    }
+
+    // Step 9: re-authorize. Grants can change mid-conversation; step 6
+    // having shown this tool to the model does not make it still allowed.
+    if !authorize_tool(deps.policy.as_ref(), ctx, name).await? {
+        return Ok(serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+            "isError": true,
+        }));
+    }
+
+    let Some(tool) = visible.iter().find(|t| t.name == name) else {
+        // Reachable only if the model hallucinates a name it was never
+        // shown -- `authorize_tool` just passed, but nothing in `visible`
+        // (built from the very same check at step 6) matches.
+        return Ok(serde_json::json!({
+            "content": [{"type": "text", "text": format!("unknown tool {name}")}],
+            "isError": true,
+        }));
+    };
+
+    match &tool.source {
+        ToolSource::Builtin(b) => match b.call(ctx, arguments).await {
+            Ok(v) => Ok(v),
+            Err(e) => Ok(serde_json::json!({
+                "content": [{"type": "text", "text": format!("{e}")}],
+                "isError": true,
+            })),
+        },
+        ToolSource::Registry(manifest) => {
+            let invocation = ToolInvocation {
+                tool: name.to_string(),
+                arguments,
+                turn_id: ctx.turn_id.0.clone(),
+                workspace: format!("/workspace/{}", ctx.turn_id.0),
+            };
+            // Logged here, not just propagated: an unexpected JobRunner
+            // error (as opposed to a JobResult::Error/Timeout, both handled
+            // above) ends the whole turn via `?`, and `anyhow::Error`'s
+            // `Display` (what the channel and `send_end` ultimately see)
+            // only shows the outermost `.context(...)` message, dropping
+            // the underlying cause. This is the one place that cause is
+            // still available, so it goes to the server log before it's
+            // lost -- exactly what made a real cluster failure here
+            // (Task 10) take multiple rebuild cycles to diagnose.
+            let result = deps
+                .jobs
+                .run(manifest, &invocation, &ctx.principal)
+                .await
+                .inspect_err(|e| {
+                    tracing::error!(error = ?e, tool = name, "tool Job run failed");
+                })?;
+            Ok(job_result_to_content(result))
+        }
+    }
+}
+
+/// Bounds how many LLM-call/tool-call round trips a single turn may make
+/// (architecture §7 steps 8-9). Without this, a model that keeps requesting
+/// a tool -- whether the tool succeeds, fails, or is denied at step 9 --
+/// drives an unbounded number of paid LLM calls and Kubernetes Job spawns:
+/// nothing else in the loop terminates it, since quota (step 5) is checked
+/// once per turn, a denial produces an `isError` *result* rather than
+/// stopping the turn, and a principal with no `quota_bucket` row is
+/// unrestricted by design (`quota.rs`'s own `ponytail:` note). Picked
+/// generously so a legitimate multi-step tool chain never hits it in
+/// practice; hitting it is a turn error to the channel, never a silent cutoff
+/// of the model's output.
+pub const MAX_TURN_ITERATIONS: usize = 25;
+
+/// The body of a turn (architecture §7 steps 5-10), returning the final
+/// assistant text on success. Every fallible step propagates via `?` --
+/// `run_turn` below is the *only* place that turns an `Err` here into a
+/// terminal message, so there is exactly one place that decides what the
+/// channel is told and a future edit to this function cannot forget to call
+/// `send_end` on some new error path.
+async fn run_turn_body(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    user_message: Option<String>,
+) -> anyhow::Result<String> {
+    // Step 5: quota.
+    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::LlmTurn,
+    )
+    .await?
+    {
+        anyhow::bail!("quota exceeded for llm_turn; retry after {retry_after_secs}s");
+    }
+
+    if let Some(text) = &user_message {
+        // Bare string, not `{"text": text}` (Task 10 fix): `Message.content`
+        // is documented (crates/coordinator/src/llm/mod.rs) as "exactly
+        // the JSON shape that has to go out over HTTP" -- `AnthropicProvider`
+        // forwards it verbatim as the wire `content` field, and Anthropic's
+        // Messages API takes a plain string or an array of content blocks
+        // for user turns, never an arbitrary object. `FakeLlm` (used by
+        // this crate's own integration tests) never inspects request
+        // content at all, so this only ever surfaced once a shape-checking
+        // fake (this task's `reference/fake-llm`) sat on the other end of
+        // a real `AnthropicProvider` call.
+        append_message(
+            &deps.pool,
+            ctx.conversation,
+            "user",
+            &serde_json::json!(text),
+        )
+        .await?;
+    }
+
+    // Step 6: visible tool list.
+    let visible = visible_tool_list(&deps.pool, deps.policy.as_ref(), ctx, &deps.builtins).await?;
+
+    // Step 7: hooks (M2b; no-op here).
+    run_hooks_noop();
+
+    let history = conversation_history(&deps.pool, ctx.conversation, deps.history_cap)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "conversation history exceeds the configured cap of {}: {e}",
+                deps.history_cap
+            )
+        })?;
+    let mut transcript = history_to_transcript(history);
+
+    deps.outbound
+        .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
+        .await?;
+
+    let tool_defs: Vec<ToolDef> = visible
+        .iter()
+        .map(|t| ToolDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+        })
+        .collect();
+
+    let mut final_text = String::new();
+    for _ in 0..MAX_TURN_ITERATIONS {
+        // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
+        // the broker inside the provider impl (Task 3); this loop never
+        // sees a provider API key.
+        let req = CompletionRequest {
+            model: deps.model.clone(),
+            system: None,
+            messages: build_messages(&transcript),
+            tools: tool_defs.clone(),
+            max_tokens: 4096,
+        };
+        let mut stream = deps.llm.complete(req).await?;
+
+        let mut turn_text = String::new();
+        let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event? {
+                StreamEvent::TextDelta(delta) => {
+                    turn_text.push_str(&delta);
+                    deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                }
+                StreamEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    tool_calls.push((id, name, arguments));
+                }
+                StreamEvent::End { .. } => {}
+            }
+        }
+        final_text.push_str(&turn_text);
+
+        // Anthropic's real content-block array for an assistant turn (Task
+        // 10 fix, same reasoning as the user message above): a `text`
+        // block (only if the model actually said something) followed by
+        // one `tool_use` block per call, never the ad-hoc
+        // `{"text":..., "tool_calls":[...]}` object this used to build --
+        // that shape is not valid `content` for a `role: "assistant"`
+        // message on the wire, and a real (or realistic fake) provider
+        // reading this back as history would see no text and no tool use
+        // at all.
+        let mut assistant_blocks: Vec<serde_json::Value> = Vec::new();
+        if !turn_text.is_empty() {
+            assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
+        }
+        for (id, name, args) in &tool_calls {
+            assistant_blocks.push(
+                serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
+            );
+        }
+        let assistant_content = serde_json::json!(assistant_blocks);
+        append_message(
+            &deps.pool,
+            ctx.conversation,
+            role_str(RoleTag::Assistant),
+            &assistant_content,
+        )
+        .await?;
+        transcript.push((RoleTag::Assistant, assistant_content));
+
+        if tool_calls.is_empty() {
+            return Ok(final_text);
+        }
+
+        // Step 9: sequential within a turn (architecture spec §5) -- a
+        // model emitting parallel tool calls is a stated but unbuilt
+        // upgrade path, not something either JobRunner impl exercises yet.
+        for (id, name, arguments) in tool_calls {
+            let result = run_one_tool_call(deps, ctx, &visible, &name, arguments).await?;
+            // Anthropic's real content-block array for a tool result (Task
+            // 10 fix): a `tool_result` block naming the `tool_use_id` it
+            // answers, never the ad-hoc `{"tool_call_id":..., "name":...,
+            // "result":...}` object this used to build. `wire_role`
+            // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
+            // on the wire, matching Anthropic's convention that a tool
+            // result is itself sent as a user-role message.
+            let tool_content = serde_json::json!([tool_result_block(&id, &result)]);
+            append_message(
+                &deps.pool,
+                ctx.conversation,
+                role_str(RoleTag::Tool),
+                &tool_content,
+            )
+            .await?;
+            transcript.push((RoleTag::Tool, tool_content));
+        }
+    }
+
+    anyhow::bail!(
+        "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
+    )
+}
+
+/// The single entry point both inbound and originated turns converge on
+/// (architecture §7 step 4 onward). `ctx.conversation` is already loaded --
+/// this function realises steps 5-10 only; step 4 (load-or-create for an
+/// inbound turn, load-or-deny for an originated one) is the caller's job,
+/// because the two entry points resolve it differently (M2a spec §6.2).
+///
+/// Guarantees a terminal `OutboundEnd` on every exit path, success or
+/// failure (architecture §7.2: "a turn error to the channel", not silence).
+/// `run_turn_body` propagates every fallible step via `?`; this function is
+/// the one and only place that converts its `Result` into what the channel
+/// is told, so no future error path inside the body can bypass it.
+///
+/// Returns the terminal message's `RouteOutcome` (Task 10 fix) -- on
+/// *either* branch below, success or a turn error, since `fire_one` needs
+/// to know whether a failed turn's error message actually reached the
+/// channel just as much as it needs to know that for a successful one. A
+/// schedule that wedges on its first failed turn is the same bug in a
+/// different coat.
+pub async fn run_turn(
+    deps: &TurnDeps,
+    ctx: TurnContext,
+    user_message: Option<String>,
+) -> anyhow::Result<RouteOutcome> {
+    match run_turn_body(deps, &ctx, user_message).await {
+        Ok(final_text) => {
+            deps.outbound
+                .send_end(&ctx.turn_id.0, &final_text, None)
+                .await
+        }
+        Err(e) => {
+            // Never relay `e`'s text to the channel: `run_turn_body` errors
+            // can carry internal detail (catalog config, DB errors, job
+            // failures -- e.g. `resolve_base_url_envs`'s "which has no
+            // catalog entry" message) all the way up via `?`. Same rule
+            // `channel::mod`'s identity/conversation failure paths and
+            // `broker::proxy`'s `opaque_error` already enforce: full detail
+            // to the log, a fixed generic message on the wire.
+            tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
+            deps.outbound
+                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
+                .await
+        }
+    }
+}
+
+/// The fixed, generic message `run_turn` puts on the wire for every
+/// `run_turn_body` error, in place of the error's own text -- same rule
+/// `channel::mod`'s identity/conversation failure paths and
+/// `broker::proxy`'s `opaque_error` already enforce. `pub` so tests can
+/// assert against this exact string rather than duplicating the literal.
+pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";

@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: coordinator
+  namespace: kubeclaw-e2e
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: coordinator-jobs
+  namespace: kubeclaw-e2e
+rules:
+  # Job lifecycle: create a tool invocation, await it, reap it (M2a spec §5).
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # Pod status: a Job's own status.succeeded/failed only tells the coordinator
+  # pass/fail, not *why* — reading the child Pod's phase and container
+  # termination state is what "awaits its result" (M2a spec §5) means in
+  # practice, and reading its log is what fills the stderr tail that
+  # architecture spec §7.2 requires on every tool error.
+  - apiGroups: [""]
+    resources: ["pods", "pods/status"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # Task 10 fix: this Role predates K8sJobRunner (crates/coordinator/src/
+  # jobs/k8s.rs) and was missing two permissions that code needs on every
+  # single tool call, not just some — a gap that could only ever surface by
+  # actually running a real turn against a real cluster, which is exactly
+  # what this task is the first to do.
+  #
+  # Capability token lifecycle: mint-then-stage-as-Secret before the Job
+  # exists, then reap it (JobCleanupGuard) once the attempt ends, success,
+  # error or timeout alike.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete"]
+  # `kube::Api::attach` (feeding a tool its stdin JSON and draining stdout/
+  # stderr) hits the `pods/attach` subresource, which is authorized
+  # separately from plain pod reads above — without this, every tool
+  # invocation fails at the same step `e2e/tests/egress.rs`'s own
+  # `feed_stdin` performs by hand via `kubectl attach`.
+  #
+  # Task 10 fix, found by actually running this against a live cluster:
+  # `kube-core`'s `Request::attach` (only compiled in with the "ws"
+  # feature, which crates/coordinator/Cargo.toml enables) builds the
+  # attach subresource call as a plain `http::Request::get(..)`, which the
+  # apiserver's RBAC authorizer maps to the `get` verb -- `kubectl
+  # attach`/`exec` instead issue a POST, needing `create`. `create` alone
+  # 403'd with "cannot get resource pods/attach" (SubjectAccessReview
+  # confirmed `get` was the missing verb); granting only `get` in its
+  # place still 403'd on the live streaming path even though a matching
+  # SubjectAccessReview reported `allowed: true` for it -- verified
+  # directly against the apiserver with the coordinator's own token, both
+  # ways. Both verbs granted together is the combination that actually
+  # works end to end.
+  - apiGroups: [""]
+    resources: ["pods/attach"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: coordinator-jobs
+  namespace: kubeclaw-e2e
+subjects:
+  - kind: ServiceAccount
+    name: coordinator
+    namespace: kubeclaw-e2e
+roleRef:
+  kind: Role
+  name: coordinator-jobs
+  apiGroup: rbac.authorization.k8s.io

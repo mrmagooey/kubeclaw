@@ -499,3 +499,53 @@ async fn seed_admin_password_stdin_seeds_a_working_admin_without_touching_argv()
         "the stored hash must verify against the password piped via stdin"
     );
 }
+
+#[tokio::test]
+async fn tool_manifest_requires_a_real_digest_and_rejects_every_floating_tag() {
+    // 0003_registry.sql's supply-chain control: a registered tool image must
+    // name a real `@sha256:` digest, so what a Job actually runs cannot be
+    // swapped underneath a manifest by re-pushing a tag.
+    //
+    // Task 10 originally widened this CHECK, in a migration, to also accept
+    // the `:e2e` suffix, because `seed-e2e-fixture` registers locally-built
+    // digest-less images. That was the wrong trade: it put a permanent hole
+    // in EVERY real install -- anything tagged `:e2e` bypasses the digest
+    // requirement -- to spare a test fixture. The widening now lives in the
+    // e2e harness (`relax_tool_image_check_for_local_images` in
+    // e2e/tests/support/mod.rs), applied to the throwaway e2e database
+    // alone, and the shipped constraint stays strict. This test is what
+    // holds that line.
+    let (pool, _container) = test_pool().await;
+
+    // Positive control first: a genuine digest is accepted, so the
+    // rejections below cannot pass merely because the table rejects
+    // everything.
+    let digest_ok = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('http_get', 'ghcr.io/kubeclaw/http-get@sha256:abc123', 'fetches a URL', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        digest_ok.is_ok(),
+        "a digest-pinned image must be accepted: {digest_ok:?}"
+    );
+
+    for image in [
+        "tool-http-get:e2e",
+        "ghcr.io/kubeclaw/other:latest",
+        "ghcr.io/kubeclaw/other",
+    ] {
+        let rejected = sqlx::query(
+            r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+               VALUES ('other_tool', $1, 'no digest', '{}'::jsonb, 30)"#,
+        )
+        .bind(image)
+        .execute(&pool)
+        .await;
+        assert!(
+            rejected.is_err(),
+            "a digest-less image must be rejected by the shipped constraint: {image:?}"
+        );
+    }
+}

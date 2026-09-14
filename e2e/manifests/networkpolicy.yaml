@@ -28,9 +28,53 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # coordinator gRPC + blob upload — T1 (channel) only. No coordinator pod
-    # exists in M1; this clause is real production policy that currently
-    # matches nothing, not a placeholder.
+    # Final-review Fix B: the coordinator gRPC + blob-upload clause that used
+    # to live here (selected by `kubeclaw.io/workload: "true"` alone) is now
+    # its own policy below (`kubeclaw-workload-t1-egress`), gated on
+    # `kubeclaw.io/tier: "t1"`. `build_job_spec`
+    # (crates/coordinator/src/jobs/k8s.rs) puts `kubeclaw.io/workload: "true"`
+    # on EVERY tool Job pod, T3 included -- so as long as that clause lived
+    # on this selector, T3 (trust-tier table: egress broker-only) had a
+    # network path to the coordinator, the exact tier the architecture spec
+    # excludes. See the new policy below for the rest of this reasoning.
+  ingress:
+    # coordinator dialling a capability — T2 only. No capability pod exists
+    # in M1; this clause is real production policy that currently matches
+    # nothing, not a placeholder.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-workload-t1-egress
+  namespace: kubeclaw-e2e
+spec:
+  # Final-review Fix B: split out of `kubeclaw-workload-egress` above. That
+  # policy's coordinator-egress clause is documented as "T1 (channel) only",
+  # but it was selected by `kubeclaw.io/workload: "true"` alone -- the same
+  # label `build_job_spec` sets on every T3 tool Job pod (alongside
+  # `kubeclaw.io/tier: "t3"`, never `"t1"`). So the only pods that clause
+  # actually matched were exactly the tier the architecture spec's
+  # trust-tier table excludes (T3 egress is broker-only,
+  # docs/specs/2026-09-12-v2-architecture-design.md). Gating this policy on
+  # `kubeclaw.io/tier: "t1"` -- a label T3 Jobs do not carry -- fixes that
+  # without touching the broker/DNS clause every tier still needs, which
+  # stays on the broad `kubeclaw-workload-egress` selector above.
+  #
+  # There is no T1 pod in this repo today (channels are external runtime
+  # adapters, per the channel-migration decision) -- this clause is real
+  # production policy that currently matches nothing, not a placeholder,
+  # the same documented gap the clause it replaces already carried.
+  podSelector:
+    matchLabels:
+      kubeclaw.io/workload: "true"
+      kubeclaw.io/tier: "t1"
+  policyTypes:
+    - Egress
+  egress:
     - to:
         - podSelector:
             matchLabels:
@@ -40,9 +84,85 @@ spec:
           port: 9000
         - protocol: TCP
           port: 9001
-  ingress:
-    # coordinator dialling a capability — T2 only. Same M1 caveat as above.
-    - from:
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-egress
+  namespace: kubeclaw-e2e
+spec:
+  # Final-review Fix C: postgres was matched by no `podSelector` in this
+  # repo's NetworkPolicies at all -- in Kubernetes, no matching policy means
+  # allow-all, so postgres (architecture spec trust-tier table: egress
+  # "none") had unrestricted egress. Postgres never dials anything itself --
+  # its own health checks (postgres.yaml's `pg_isready` probes) are a local
+  # `exec`, not network calls, and it has no `dnsPolicy`/`dnsConfig`
+  # override needing DNS egress the way coordinator/tool-job pods do -- so
+  # this is a plain deny-all, no exceptions needed to keep it working.
+  # `policyTypes: [Egress]` only, deliberately: this must not also gate
+  # Ingress, which stays exactly as it is today (unrestricted, i.e. still
+  # reachable from the coordinator on 5432 via the coordinator's own
+  # `coordinator-egress` policy in e2e/manifests/coordinator.yaml) -- adding
+  # an Ingress restriction here was not asked for and risks breaking that
+  # path for no stated benefit.
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+    - Egress
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress
+  namespace: kubeclaw-e2e
+spec:
+  # Final-review Fix C: the broker was matched by no `podSelector` in this
+  # repo's NetworkPolicies at all -- in Kubernetes, no matching policy means
+  # allow-all, so the broker, which holds the Ed25519 signing key and every
+  # plaintext secret this cluster has, had unrestricted egress. The
+  # architecture spec's trust-tier table assigns it "catalogued upstreams
+  # only"; in this e2e cluster the catalogue (e2e/manifests/broker.yaml's
+  # `broker-catalog` ConfigMap) names exactly two in-cluster upstreams --
+  # echo-upstream (both the passthrough and credentialed routes) and
+  # fake-llm (the "anthropic" entry) -- plus DNS to resolve them.
+  #
+  # Unlike coordinator/tool-job pods, the broker Deployment had no
+  # `dnsPolicy`/`dnsConfig` override before this fix, so it resolved via the
+  # cluster's default kube-dns -- a hostname this policy's restricted-dns
+  # clause cannot reach (no podSelector rule here grants egress to
+  # kube-system). Pointing it at restricted-dns instead (same pinned
+  # 10.96.0.53 every other constrained pod in this namespace already uses)
+  # keeps this a same-namespace podSelector policy, consistent with
+  # coordinator.yaml's identical fix for the identical reason; see
+  # broker.yaml's own dnsPolicy/dnsConfig for the other half of this.
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
         - podSelector:
             matchLabels:
-              app: coordinator
+              app: echo-upstream
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: fake-llm
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: restricted-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

@@ -5,10 +5,12 @@ members = [
     "crates/store",
     "crates/policy",
     "crates/broker",
+    "crates/coordinator",
     "reference/tool-http-get",
     "conformance/tool",
     "reference/channel-http",
     "conformance/channel",
+    "reference/fake-llm",
 ]
 
 [workspace.package]
