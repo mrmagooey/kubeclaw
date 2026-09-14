@@ -6,6 +6,7 @@ use kubeclaw_coordinator::llm::{
 };
 use kubeclaw_coordinator::turn::tools::BuiltinTool;
 use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::RouteOutcome;
 use kubeclaw_store::conversation::{append_message, load_or_create_conversation};
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
@@ -121,6 +122,7 @@ struct RecordingSink {
 
 #[async_trait::async_trait]
 impl OutboundSink for RecordingSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
     async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
         Ok(())
     }
@@ -133,9 +135,12 @@ impl OutboundSink for RecordingSink {
         _turn_id: &str,
         text: &str,
         error: Option<String>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RouteOutcome> {
         *self.ended.lock().unwrap() = Some((text.to_string(), error));
-        Ok(())
+        // Simulates a live, connected channel -- these tests assert on what
+        // was recorded, not on routing, so `Delivered` is the simplest
+        // outcome that keeps this a faithful stand-in.
+        Ok(RouteOutcome::Delivered)
     }
 }
 
@@ -466,10 +471,13 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         .rev()
         .find(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
         .expect("a tool-result message was persisted");
+    // Anthropic wire shape (Task 10 fix): tool_result content is a
+    // single-element array `[{"type":"tool_result", ..., "is_error":...}]`,
+    // not the old ad-hoc `{"result": {"isError": ...}}` object.
     let is_error = tool_result
         .content
-        .get("result")
-        .and_then(|r| r.get("isError"))
+        .get(0)
+        .and_then(|b| b.get("is_error"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     assert!(

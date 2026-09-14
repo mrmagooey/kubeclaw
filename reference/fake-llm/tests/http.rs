@@ -56,6 +56,70 @@ async fn tool_trigger_returns_tool_use_block_non_streaming() {
     assert_eq!(v["content"][0]["name"], "http_get");
 }
 
+/// Extracts every SSE `data:` payload for `content_block_delta` events
+/// whose `delta.type` is `input_json_delta`, in order -- the fragments an
+/// `AnthropicProvider`-shaped consumer would accumulate into `json_buf`
+/// before parsing at `content_block_stop`.
+fn input_json_delta_fragments(sse_text: &str) -> Vec<String> {
+    sse_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .filter(|v| v["type"] == "content_block_delta" && v["delta"]["type"] == "input_json_delta")
+        .map(|v| {
+            v["delta"]["partial_json"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_tool_call_fragments_its_arguments_across_multiple_events() {
+    // Task 10 review fix: the fake previously emitted a tool call's whole
+    // JSON `input` as a single `input_json_delta`, so nothing exercised
+    // `AnthropicProvider`'s multi-fragment reassembly path end-to-end --
+    // only its own unit test (with hand-built fragments) proved that logic
+    // worked at all. This asserts the fake genuinely drives that shape.
+    let body = serde_json::json!({
+        "stream": true,
+        "messages": [{"role": "user", "content": "CALL_TOOL:http_get:{\"path\":\"/get\",\"query\":{\"a\":1}}"}]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+
+    let fragments = input_json_delta_fragments(&text);
+    assert!(
+        fragments.len() >= 2,
+        "expected the tool call's arguments split across >=2 input_json_delta events, got {}: {text}",
+        fragments.len()
+    );
+    // Positive control: naively wrapping the same whole blob in two events
+    // (e.g. [whole, ""]) would also pass a bare length check -- so also
+    // confirm no single fragment already carries the complete JSON on its
+    // own, and that the fragments really do reassemble into it.
+    let whole = fragments.concat();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&whole).expect("reassembled fragments must be valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({"path": "/get", "query": {"a": 1}})
+    );
+    assert!(
+        fragments.iter().all(|f| f != &whole),
+        "no single fragment may already be the complete arguments blob: {fragments:?}"
+    );
+}
+
 #[tokio::test]
 async fn debug_headers_echoes_the_last_messages_request_headers() {
     let router = app();

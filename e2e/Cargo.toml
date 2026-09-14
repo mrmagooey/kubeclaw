@@ -15,3 +15,11 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 kubeclaw-broker = { path = "../crates/broker" }
+# blocking, not async: turn.rs stays in the same fully-synchronous style as
+# egress.rs (plain std::process::Command, no tokio runtime anywhere in this
+# crate) - there is no async work here that benefits from one.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+# Only for formatting the one-shot schedule's `at` RFC3339 timestamp in
+# turn.rs - the same `chrono::DateTime<Utc>` type the Interface Contract
+# already uses for `Trigger::OneShot`.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

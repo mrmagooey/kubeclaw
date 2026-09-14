@@ -1,0 +1,547 @@
+// e2e/tests/support/mod.rs
+//
+// `#![allow(dead_code)]`: this module is a shared helper surface for any
+// *future* e2e test binary (its own doc comment below), not only for
+// `turn.rs`, the sole binary that `mod`s it in today. A brand-new
+// `tests/*.rs` file is free to add `mod support;` and use
+// `wait_for_deployment`/`mint`/`kubectl_apply`/`RolloutOutcome` without
+// this module growing a second copy of them -- but until that binary
+// exists, rustc (and `cargo clippy -- -D warnings`, Step 11) sees them as
+// unused from `turn.rs`'s point of view and denies the build on a lint
+// this module's own stated purpose makes a false positive.
+#![allow(dead_code)]
+
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use kubeclaw_broker::{CredentialId, KeyRing};
+
+pub const NAMESPACE: &str = "kubeclaw-e2e";
+// The active kid lives inside the keyring the test generates and seeds into the
+// `broker-signing-key` Secret -- it is NOT configured by env var on either the
+// broker or the coordinator (M1 removed that variable deliberately; the file is
+// the single source of truth). `KeyRing::generate(kid)` below fixes it.
+pub const SIGNING_KID: &str = "e2e-kid-1";
+
+pub fn kubectl(args: &[&str]) -> Result<String> {
+    let out = Command::new("kubectl")
+        .args(args)
+        .output()
+        .context("failed to spawn kubectl - is it on PATH?")?;
+    if !out.status.success() {
+        bail!(
+            "kubectl {:?} failed ({}): {}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn kubectl_apply(yaml: &str) -> Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("kubectl")
+        .args(["apply", "-n", NAMESPACE, "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn kubectl apply")?;
+    child
+        .stdin
+        .take()
+        .expect("stdin was piped")
+        .write_all(yaml.as_bytes())
+        .context("failed to write manifest to kubectl stdin")?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "kubectl apply failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Result<()> {
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "secret",
+            secret_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+        ])
+        .output();
+    let path = std::env::temp_dir().join(format!("kubeclaw-e2e-turn-{}-{key}", std::process::id()));
+    std::fs::write(&path, bytes).context("failed to write temp file for kubectl create secret")?;
+    let status = Command::new("kubectl")
+        .args([
+            "create",
+            "secret",
+            "generic",
+            secret_name,
+            "-n",
+            NAMESPACE,
+            "--from-file",
+            &format!("{key}={}", path.display()),
+        ])
+        .status()
+        .context("failed to spawn kubectl create secret")?;
+    let _ = std::fs::remove_file(&path);
+    if !status.success() {
+        bail!("kubectl create secret {secret_name} failed");
+    }
+    Ok(())
+}
+
+/// Generates a fresh KeyRing, seeds it as `broker-signing-key`, and waits for
+/// both the broker and coordinator Deployments to roll out -- they mount the
+/// identical Secret (see e2e/manifests/coordinator.yaml's comment on why one
+/// shared keyring, not two independently generated ones).
+///
+/// Task 10 fix, found by actually running this against a live cluster: a
+/// Secret mounted via `subPath` (both broker.yaml and coordinator.yaml use
+/// this, and document why: kubelet never live-refreshes a subPath mount
+/// for an already-running pod) does NOT trigger a Deployment rollout on its
+/// own. This function's original form recreated the Secret and then merely
+/// *waited* for `rollout status` -- which is a no-op success against pods
+/// that were already Ready, so it silently returned `Ok` without the
+/// running broker or coordinator ever actually picking up the new key.
+/// That is invisible the first time this runs against a freshly created,
+/// not-yet-started Deployment (cluster-up.sh deliberately leaves both
+/// Pods in `ContainerCreating`, so the *first* rollout is real) -- but
+/// egress.rs's own equivalent (`bring_up_broker`) already brings the
+/// broker up with ITS OWN generated key before this ever runs (cargo runs
+/// `tests/*.rs` binaries one after another in the same `cargo test`
+/// invocation), so by the time this function seeds a second, different
+/// key, the broker Pod is already Ready and never remounts it -- broker
+/// and coordinator end up signing/verifying against two different keys,
+/// which surfaces downstream as every capability token failing
+/// verification with `InvalidSignature`. `rollout restart` forces an
+/// actual new Pod for both Deployments every time, so the Secret just
+/// written is always what gets mounted, regardless of prior state.
+/// Widens `tool_manifest`'s image CHECK, in the e2e database only, to also
+/// accept the locally-built `:e2e` images `cluster-up.sh` produces.
+///
+/// The shipped constraint (0003_registry.sql) requires a real `@sha256:`
+/// digest on every registered tool image -- a supply-chain control, so that
+/// what a Job runs cannot be swapped underneath its manifest by re-pushing
+/// a tag. `cluster-up.sh` builds its images straight into minikube's docker
+/// daemon, where they have no registry digest to name, so the e2e fixtures
+/// genuinely cannot satisfy it.
+///
+/// This was briefly a migration (`0009_tool_manifest_allow_e2e_tag.sql`),
+/// which was the wrong trade: it put a permanent hole in EVERY real install
+/// -- anything tagged `:e2e` bypassing the digest requirement -- to spare a
+/// test fixture. Applying it here instead confines the relaxation to this
+/// throwaway database, and
+/// `tool_manifest_requires_a_real_digest_and_rejects_every_floating_tag`
+/// (crates/store/tests/migrations.rs) holds the shipped constraint strict.
+///
+/// Idempotent: every test binary calls this once at start-up, against a
+/// database the previous run may already have altered.
+fn relax_tool_image_check_for_local_images() -> Result<()> {
+    psql_scalar(
+        "ALTER TABLE tool_manifest DROP CONSTRAINT IF EXISTS tool_manifest_image_check; \
+         ALTER TABLE tool_manifest ADD CONSTRAINT tool_manifest_image_check \
+         CHECK (image LIKE '%@sha256:%' OR image LIKE '%:e2e')",
+    )
+    .context("failed to widen tool_manifest's image CHECK for locally-built e2e images")?;
+    Ok(())
+}
+
+pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
+    let keyring = KeyRing::generate(SIGNING_KID);
+    let json = keyring
+        .to_json()
+        .context("failed to serialise the freshly generated KeyRing")?;
+    create_binary_secret("broker-signing-key", "keyring.json", json.as_bytes())?;
+    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
+        .context("failed to restart the broker Deployment after reseeding its signing key")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/coordinator",
+    ])
+    .context("failed to restart the coordinator Deployment after reseeding its signing key")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/broker",
+        "--timeout=120s",
+    ])
+    .context("broker never became ready after its signing-key Secret was seeded")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/coordinator",
+        "--timeout=180s",
+    ])
+    .context("coordinator never became ready after its signing-key Secret was seeded")?;
+
+    // After the coordinator is up, since it is what runs the migrations
+    // this statement then alters, and before any test seeds a fixture.
+    relax_tool_image_check_for_local_images()?;
+    Ok(keyring)
+}
+
+pub fn mint(
+    keyring: &KeyRing,
+    workload: &str,
+    principal: &str,
+    credentials: &[&str],
+    ttl_secs: u64,
+) -> Result<String> {
+    let creds: Vec<CredentialId> = credentials
+        .iter()
+        .map(|c| CredentialId(c.to_string()))
+        .collect();
+    keyring.mint(workload, principal, &creds, Duration::from_secs(ttl_secs))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RolloutOutcome {
+    Ready,
+    TimedOut,
+}
+
+pub fn wait_for_deployment(name: &str, timeout: Duration) -> RolloutOutcome {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ok = Command::new("kubectl")
+            .args([
+                "-n",
+                NAMESPACE,
+                "rollout",
+                "status",
+                &format!("deployment/{name}"),
+                "--timeout=1s",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return RolloutOutcome::Ready;
+        }
+        if Instant::now() >= deadline {
+            return RolloutOutcome::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Names of every Job currently in the namespace, succeeded or not. Test 2
+/// diffs two snapshots of this rather than filtering by a label the
+/// coordinator's Job-naming scheme isn't specified anywhere in this plan --
+/// "a new Job showed up" is the only assumption-free signal available.
+pub fn job_names() -> Result<Vec<String>> {
+    let json = kubectl(&["get", "jobs", "-n", NAMESPACE, "-o", "json"])?;
+    let v: serde_json::Value = serde_json::from_str(&json)
+        .context("job list was not valid JSON - kubectl/apiserver problem, not a test result")?;
+    Ok(v["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| item["metadata"]["name"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// Runs a single-value query against the e2e Postgres through `kubectl
+/// exec`, returning the scalar as a trimmed string (`-tAc`: tuple-only,
+/// unaligned, one command).
+///
+/// Exists because some turn outcomes have no durable *Kubernetes* object to
+/// assert on. A tool Job is deleted by the coordinator's own
+/// `JobCleanupGuard` the moment its turn finishes, so any assertion phrased
+/// as `kubectl get job` is racing the product's reaper and loses that race
+/// on a healthy cluster — failing while the product is entirely correct.
+/// The conversation row the turn writes is permanent, so assertions belong
+/// there instead.
+pub fn psql_scalar(sql: &str) -> Result<String> {
+    let pod = kubectl(&[
+        "get",
+        "pod",
+        "-n",
+        NAMESPACE,
+        "-l",
+        "app=postgres",
+        "-o",
+        "jsonpath={.items[0].metadata.name}",
+    ])?;
+    let pod = pod.trim().to_string();
+    if pod.is_empty() {
+        bail!("no postgres pod found in {NAMESPACE} - cluster problem, not a test result");
+    }
+    let out = kubectl(&[
+        "exec", "-n", NAMESPACE, &pod, "--", "psql", "-U", "kubeclaw", "-d", "kubeclaw", "-tAc",
+        sql,
+    ])?;
+    Ok(out.trim().to_string())
+}
+
+pub fn job_succeeded(name: &str) -> Result<bool> {
+    let json = kubectl(&["get", "job", name, "-n", NAMESPACE, "-o", "json"])?;
+    let v: serde_json::Value = serde_json::from_str(&json)
+        .context("job status was not valid JSON - kubectl/apiserver problem, not a test result")?;
+    Ok(v["status"]["succeeded"].as_i64().unwrap_or(0) >= 1)
+}
+
+/// Names of every Secret currently in the namespace. Added for the
+/// timed-out-Job cleanup assertion (turn.rs) -- the same "diff two
+/// snapshots" approach `job_names` already uses, since the capability
+/// token Secret's name is a random `kubeclaw-tool-token-<job_id>` this test
+/// never gets to see chosen.
+pub fn secret_names() -> Result<Vec<String>> {
+    let json = kubectl(&["get", "secrets", "-n", NAMESPACE, "-o", "json"])?;
+    let v: serde_json::Value = serde_json::from_str(&json)
+        .context("secret list was not valid JSON - kubectl/apiserver problem, not a test result")?;
+    Ok(v["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| item["metadata"]["name"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// Runs `kubeclaw-coordinator seed-e2e-fixture` as a one-shot Pod against
+/// the e2e Postgres, using the identical `kubeclaw-coordinator:e2e` image
+/// the coordinator Deployment itself runs, and returns the printed channel
+/// credential. `kubectl run --rm -i --restart=Never` waits for the Pod's
+/// exit and streams its stdout back to us before deleting it.
+pub fn seed_e2e_fixture(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str)],
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "http".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    for t in grant_tools {
+        args.push("--grant-tool".into());
+        args.push((*t).into());
+    }
+    for (name, image, credential_id) in register_tools {
+        args.push("--register-tool".into());
+        args.push(format!("{name}:{image}:{credential_id}"));
+    }
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
+/// The same SSE-parsing pattern as
+/// conformance/channel/tests/reference_adapter.rs's `parse_sse_events` --
+/// duplicated rather than imported because that file belongs to a
+/// different crate (`kubeclaw-conformance-channel`) with no shared library
+/// target this test could depend on.
+pub fn parse_sse_events(body: &str) -> Vec<serde_json::Value> {
+    body.split("\n\n")
+        .map(str::trim)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| {
+            let json = chunk
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("SSE line missing 'data: ' prefix: {chunk:?}"));
+            serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("SSE event body is not valid JSON: {chunk:?}: {e}"))
+        })
+        .collect()
+}
+
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A `kubectl port-forward` to a Service, kept alive for the life of the
+/// guard and killed on drop. Blocks in its constructor until the local port
+/// actually accepts a connection, so callers never race port-forward's own
+/// startup lag.
+pub struct PortForward {
+    child: std::process::Child,
+    pub local_port: u16,
+}
+
+impl PortForward {
+    pub fn start(service: &str, remote_port: u16) -> Result<PortForward> {
+        let local_port = free_port();
+        let child = Command::new("kubectl")
+            .args([
+                "port-forward",
+                "-n",
+                NAMESPACE,
+                &format!("svc/{service}"),
+                &format!("{local_port}:{remote_port}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn kubectl port-forward")?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", local_port)).is_ok() {
+                return Ok(PortForward { child, local_port });
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "HARNESS_BROKEN: kubectl port-forward to svc/{service}:{remote_port} never \
+                     accepted a local connection on 127.0.0.1:{local_port}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for PortForward {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Builds `reference/channel-http` for local (non-cluster) execution and
+/// returns the path to the compiled binary. e2e is a *detached* workspace
+/// (its own empty `[workspace]` table), so this must build against the
+/// repo root's workspace explicitly via `--manifest-path` -- a bare
+/// `cargo build -p kubeclaw-channel-http` run from inside e2e/ would fail,
+/// since that package isn't a member of e2e's own (empty) workspace.
+pub fn channel_http_binary() -> Result<std::path::PathBuf> {
+    let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    repo_root.pop(); // e2e/ -> repo root
+    let manifest_path = repo_root.join("Cargo.toml");
+    let status = Command::new(env!("CARGO"))
+        .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
+        .args(["build", "-p", "kubeclaw-channel-http", "--manifest-path"])
+        .arg(&manifest_path)
+        .status()
+        .context("failed to invoke `cargo build -p kubeclaw-channel-http`")?;
+    if !status.success() {
+        bail!("building reference/channel-http failed");
+    }
+    let bin = repo_root.join("target/debug/kubeclaw-channel-http");
+    if !bin.exists() {
+        bail!("expected reference adapter binary at {bin:?} - did the package name change?");
+    }
+    Ok(bin)
+}
+
+/// A locally-run `reference/channel-http` process, killed on drop. Waits on
+/// its `/healthz` before returning, exactly like
+/// conformance/channel/tests/reference_adapter.rs's own `wait_for_healthy`.
+pub struct ChannelHttpProcess {
+    child: std::process::Child,
+    pub http_addr: String,
+}
+
+impl ChannelHttpProcess {
+    pub fn start(
+        binary: &std::path::Path,
+        coordinator_addr: &str,
+        instance_id: &str,
+        credential_file: &std::path::Path,
+    ) -> Result<ChannelHttpProcess> {
+        let http_port = free_port();
+        let http_addr = format!("127.0.0.1:{http_port}");
+        let child = Command::new(binary)
+            .env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
+            .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
+            .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
+            .env("KUBECLAW_HTTP_BIND", &http_addr)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn reference channel-http adapter")?;
+        let client = reqwest::blocking::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(r) = client
+                .get(format!("http://{http_addr}/healthz"))
+                .timeout(Duration::from_millis(500))
+                .send()
+            {
+                if r.status().is_success() {
+                    return Ok(ChannelHttpProcess { child, http_addr });
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("HARNESS_BROKEN: reference channel-http adapter never became healthy at {http_addr}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for ChannelHttpProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

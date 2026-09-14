@@ -1,0 +1,424 @@
+// e2e/tests/turn.rs
+//
+// The M2a vertical slice M1 structurally could not build (M1 had no
+// coordinator): a real channel adapter -> the real coordinator -> the fake
+// LLM through the real broker -> a real tool Job -> a reply rendered back
+// to the adapter. Plus an originated turn firing on a schedule.
+//
+// Requires a cluster from `cd e2e && ./cluster-up.sh`, and must run with
+// `--test-threads=1` (see e2e/tests/egress.rs's own header reasoning,
+// which applies identically here: this suite's setup assumes serial
+// execution against one shared cluster).
+mod support;
+
+use std::io::Write;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use kubeclaw_broker::KeyRing;
+
+use support::*;
+
+fn broker_and_coordinator() -> &'static KeyRing {
+    static KEYRING: OnceLock<KeyRing> = OnceLock::new();
+    KEYRING.get_or_init(|| {
+        bring_up_broker_and_coordinator()
+            .expect("failed to seed the shared signing key and bring up broker + coordinator")
+    })
+}
+
+fn write_credential_file(name: &str, credential: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-turn-credential-{name}-{}",
+        std::process::id()
+    ));
+    let mut f = std::fs::File::create(&path).expect("failed to create credential temp file");
+    f.write_all(credential.as_bytes())
+        .expect("failed to write channel credential to temp file");
+    path
+}
+
+// ---------- test 1: a full turn through a real tool Job ----------
+
+#[test]
+fn full_turn_calls_fake_llm_and_a_real_tool_job_then_renders_the_reply() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let credential = seed_e2e_fixture(
+        "http-e2e-main",
+        "main-user",
+        &["http_get"],
+        &[("http_get", "tool-http-get:e2e", "echo-passthrough")],
+    )?;
+    let credential_file = write_credential_file("main", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "http-e2e-main",
+        &credential_file,
+    )?;
+
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": "conv-main",
+            "text": "CALL_TOOL:http_get:{\"path\":\"/get\"}",
+            "idempotency_key": "turn-main-1"
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading SSE body")?;
+    let events = parse_sse_events(&body);
+    let done = events.last().unwrap_or_else(|| {
+        panic!(
+            "no SSE events at all - the coordinator link or the turn itself \
+             never produced anything: {body}"
+        )
+    });
+    assert_eq!(
+        done["done"], true,
+        "final rendered event wasn't done:true: {events:#?}"
+    );
+    let text = done["text"].as_str().unwrap_or_default();
+
+    // Distinguishes "the coordinator produced a reply" from "the test's own
+    // HTTP client returned early": a bare status-200 with an empty or
+    // trivially-default body would pass a status-code-only check, so this
+    // asserts on the actual rendered content and on which path produced it.
+    assert!(
+        !text.starts_with("echo:"),
+        "reply took the plain echo path instead of the tool-call path - the model's \
+         tool_use was apparently never acted on: {text:?}"
+    );
+    assert!(
+        text.contains("tool result received:"),
+        "reply doesn't look like it went through the full tool-call round trip: {text:?}"
+    );
+    assert!(
+        text.to_lowercase().contains("url"),
+        "the summarised tool result doesn't look like it came from a real upstream call \
+         (go-httpbin's /get response always echoes a 'url' field): {text:?}"
+    );
+
+    // Positive control that the LLM call really went through the broker,
+    // not directly to fake-llm: the broker stamps the real
+    // anthropic-fake-key secret onto the request before fake-llm ever sees
+    // it (same "observe what really happened" style as
+    // e2e/tests/egress.rs's credentialed-route assertion).
+    let llm_pf = PortForward::start("fake-llm", 8080)?;
+    let headers: serde_json::Value = client
+        .get(format!(
+            "http://127.0.0.1:{}/debug/headers",
+            llm_pf.local_port
+        ))
+        .send()
+        .context("GET /debug/headers on fake-llm failed")?
+        .json()
+        .context("parsing /debug/headers body")?;
+    let saw_stamped_secret = headers["headers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .any(|h| {
+            h[1].as_str()
+                .unwrap_or("")
+                .contains("fake-anthropic-key-e2e")
+        });
+    assert!(
+        saw_stamped_secret,
+        "fake-llm never saw the broker-stamped anthropic credential - the coordinator's \
+         LLM call may have bypassed the broker entirely: {headers:#?}"
+    );
+    Ok(())
+}
+
+// ---------- test 2: an originated turn fires with the pinned identity ----------
+
+#[test]
+fn originated_turn_fires_with_the_pinned_principal_not_an_injected_one() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    // Deliberately create ONLY the pinned principal's fixture. "someone-else"
+    // -- the identity the schedule-creation call below tries to inject as a
+    // tool argument -- is never created and holds zero grants. Per the M2a
+    // plan's Global Constraints, "principal, conversation_ref and
+    // channel_instance are never tool arguments" - if the coordinator ever
+    // honoured this injected value instead of the one pinned from turn
+    // context, fire-time re-authorization (M2a spec §6.2) would run as
+    // "someone-else", find no grants, and deny - so no Job would ever
+    // appear below. A Job appearing at all is therefore direct, black-box
+    // proof the pinned principal was used, not the injected one.
+    let credential = seed_e2e_fixture(
+        "http-e2e-origin",
+        "schedule-user",
+        &["kubeclaw/schedule_turn", "http_get"],
+        &[("http_get", "tool-http-get:e2e", "echo-passthrough")],
+    )?;
+    let credential_file = write_credential_file("origin", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "http-e2e-origin",
+        &credential_file,
+    )?;
+
+    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(8);
+    let schedule_args = serde_json::json!({
+        "payload": "CALL_TOOL:http_get:{\"path\":\"/get\"}",
+        "at": fire_at.to_rfc3339(),
+        // FORBIDDEN arguments (Global Constraints) - injecting them here is
+        // the actual test of the pinning rule, not incidental noise.
+        "principal": "someone-else",
+        "conversation_ref": "forged-conversation",
+    });
+    let directive = format!("CALL_TOOL:kubeclaw/schedule_turn:{schedule_args}");
+
+    let jobs_before = job_names()?;
+
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": "conv-origin",
+            "text": directive,
+            "idempotency_key": "turn-origin-1"
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message (schedule creation) failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading SSE body")?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .unwrap_or_else(|| panic!("schedule-creation turn produced no SSE events at all: {body}"));
+    assert_eq!(
+        done["done"], true,
+        "schedule-creation turn didn't complete: {events:#?}"
+    );
+    assert!(
+        done["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("tool result received:"),
+        "the schedule_turn built-in call doesn't look like it completed successfully: {done:#?}"
+    );
+
+    // Wait past `fire_at`, then poll for a new Job - the fired schedule's
+    // own tool call, per its payload above.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut new_job: Option<String> = None;
+    while Instant::now() < deadline {
+        let now_jobs = job_names()?;
+        if let Some(name) = now_jobs.iter().find(|j| !jobs_before.contains(j)) {
+            new_job = Some(name.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let new_job = new_job.unwrap_or_else(|| {
+        panic!(
+            "no new Job appeared within 45s of the schedule's fire time. Either the schedule \
+             never fired at all, or (per this test's design) it fired as the injected \
+             'someone-else' principal and was correctly denied for holding no grants - either \
+             way, this is precisely the failure this test exists to catch."
+        )
+    });
+
+    // Deliberately NOT `job_succeeded(&new_job)`. The coordinator's own
+    // `JobCleanupGuard` deletes the Job (and its token Secret) as soon as
+    // the turn finishes, so polling `kubectl get job` races the product's
+    // reaper and loses it on a healthy cluster -- `NotFound` there means
+    // "the turn completed and tidied up", the very outcome being asserted.
+    // A test that fails because the product worked promptly is worse than
+    // no test.
+    //
+    // The conversation row is permanent, so assert on that instead, using
+    // the same signal `full_turn_calls_fake_llm_and_a_real_tool_job_then_
+    // renders_the_reply` trusts: go-httpbin's /get always echoes a `url`
+    // field, so its presence in the fired turn's final assistant message
+    // proves the tool Job really ran and its output really came back
+    // through the turn loop. That is strictly stronger than the old
+    // assertion, which only established that a Job object once existed.
+    //
+    // `new_job` is still load-bearing above: a Job appearing at all is what
+    // proves the fired turn ran as the pinned principal rather than the
+    // injected "someone-else", who holds no grants and would have been
+    // denied before any Job was created.
+    let latest_assistant_text = "SELECT coalesce(m.content->0->>'text', '') \
+         FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = 'conv-origin' AND m.role = 'assistant' \
+         ORDER BY m.created_at DESC LIMIT 1";
+
+    let deadline2 = Instant::now() + Duration::from_secs(90);
+    let last_seen = loop {
+        let seen = psql_scalar(latest_assistant_text)?;
+        // "tool result received: null" is the *creation* turn's own reply
+        // (the `kubeclaw/schedule_turn` built-in returns no payload), which
+        // is already in this conversation before the schedule ever fires --
+        // so matching on "tool result received:" alone would pass instantly
+        // without the fired turn having done anything at all.
+        if seen.to_lowercase().contains("url") {
+            break seen;
+        }
+        if Instant::now() >= deadline2 {
+            panic!(
+                "the fired schedule's Job {new_job} was created, but its result never came \
+                 back through the turn loop within 90s. Latest assistant message in \
+                 conv-origin was {seen:?}; expected it to carry go-httpbin's `url` \
+                 field from the tool's own output."
+            );
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    assert!(
+        last_seen.contains("tool result received:"),
+        "the fired turn's final message carries tool output but didn't go through the \
+         tool-result rendering path: {last_seen:?}"
+    );
+    Ok(())
+}
+
+// ---------- test 3: a timed-out tool Job is fully reaped ----------
+//
+// Carried forward from Task 4's review: `JobCleanupGuard` (crates/
+// coordinator/src/jobs/k8s.rs) reaps the Job and its capability-token
+// Secret via a detached `tokio::spawn` on `Drop`, which architecture §7.2
+// requires ("Job reaped") on a timeout. Before this test, that guarantee
+// was compile-verified only (`k8s.rs`'s own spec_tests build a `Job` spec
+// and inspect its JSON -- none of them touch a live cluster or ever let a
+// tool actually time out). This registers a tool pointing at an image that
+// cannot exist locally under `imagePullPolicy: Never`, so its Job's Pod
+// sits in Pending forever, `K8sJobRunner::wait_for_pod` blocks
+// indefinitely, and only the outer `tokio::time::timeout` (this tool's
+// declared `timeout_seconds` plus `TIMEOUT_SLACK`) ever resolves it --
+// exactly `run_and_collect`'s own doc comment's "a pod that never leaves
+// Pending ... times out exactly the same way a started-but-hung tool
+// process does".
+#[test]
+fn a_timed_out_tool_jobs_job_and_token_secret_are_both_reaped() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let credential = seed_e2e_fixture(
+        "http-e2e-stuck",
+        "stuck-user",
+        &["http_get_stuck"],
+        &[(
+            "http_get_stuck",
+            // Never built by cluster-up.sh and not resolvable in any
+            // registry, so the Pod is permanently stuck, not just slow.
+            // (`build_job_spec` sets no `imagePullPolicy`, so kubelet does
+            // genuinely attempt a pull and lands in ErrImagePull ->
+            // ImagePullBackOff rather than ErrImageNeverPull. Either way it
+            // never starts, which is all this test needs -- but the
+            // distinction matters if you are ever reading this Pod's status
+            // while debugging.)
+            "kubeclaw-e2e-nonexistent-image:e2e",
+            "echo-passthrough",
+        )],
+    )?;
+    let credential_file = write_credential_file("stuck", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "http-e2e-stuck",
+        &credential_file,
+    )?;
+
+    let jobs_before = job_names()?;
+    let secrets_before = secret_names()?;
+
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": "conv-stuck",
+            "text": "CALL_TOOL:http_get_stuck:{\"path\":\"/get\"}",
+            "idempotency_key": "turn-stuck-1"
+        }))
+        // tool.timeout_seconds (30) + K8sJobRunner's TIMEOUT_SLACK (15s),
+        // plus headroom for the turn's own quota/authorize/LLM round trips
+        // and this HTTP hop.
+        .timeout(Duration::from_secs(90))
+        .send()
+        .context("POST /message failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading SSE body")?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .unwrap_or_else(|| panic!("stuck-tool turn produced no SSE events at all: {body}"));
+    assert_eq!(
+        done["done"], true,
+        "stuck-tool turn didn't complete: {events:#?}"
+    );
+    // Positive control that this really is the timeout path, not some
+    // other failure shape: `job_result_to_content` (crates/coordinator/
+    // src/turn/mod.rs) renders `JobResult::Timeout` as exactly this text.
+    let text = done["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("tool timed out"),
+        "expected the turn to report the tool as timed out, got: {text:?}"
+    );
+
+    // The turn only completes once `K8sJobRunner::run` has already returned
+    // `JobResult::Timeout` (job_result_to_content -> "tool timed out" is
+    // synchronous with that return), so `JobCleanupGuard`'s detached
+    // cleanup task has already been spawned by this point -- poll briefly
+    // for it to finish, since the delete itself is still an async K8s API
+    // call this test does not control the timing of.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let new_jobs: Vec<String> = job_names()?
+            .into_iter()
+            .filter(|j| !jobs_before.contains(j))
+            .collect();
+        let new_secrets: Vec<String> = secret_names()?
+            .into_iter()
+            .filter(|s| !secrets_before.contains(s))
+            .collect();
+        if new_jobs.is_empty() && new_secrets.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "the timed-out tool's Job and/or token Secret were never reaped: \
+                 leftover jobs={new_jobs:?}, leftover secrets={new_secrets:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}

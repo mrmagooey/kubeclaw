@@ -368,6 +368,18 @@ fn bring_up_broker() -> Result<KeyRing> {
         "keyring.json",
         keyring_json.as_bytes(),
     )?;
+    // Task 10 fix (same root cause as `support::bring_up_broker_and_coordinator`,
+    // whose doc comment explains it in full): the Secret above is mounted via
+    // `subPath`, which kubelet never live-refreshes for an already-Running
+    // Pod, so merely waiting on `rollout status` is a no-op success against a
+    // broker that never re-reads the new key -- it keeps verifying tokens
+    // against its old one and every mint from this fresh `keyring` fails with
+    // `InvalidSignature`. This was invisible only when this function ran
+    // against a truly fresh `cluster-up.sh` cluster, whose broker Pod is
+    // still `ContainerCreating` the first time this runs. `rollout restart`
+    // forces an actual new Pod every time, regardless of prior state.
+    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
+        .context("failed to restart the broker Deployment after reseeding its signing key")?;
     kubectl(&[
         "-n",
         NAMESPACE,

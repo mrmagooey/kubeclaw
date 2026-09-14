@@ -1,0 +1,51 @@
+# e2e/manifests/fake-llm.yaml
+#
+# Sits behind the broker as a simulated upstream, exactly like
+# echo-upstream.yaml - no kubeclaw.io/workload label and no NetworkPolicy
+# of its own, since (per architecture §3.1) the broker's destination
+# allow-list is enforced by the broker's own catalog matching, not by a K8s
+# NetworkPolicy on the upstream side.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-llm
+  namespace: kubeclaw-e2e
+  labels:
+    app: fake-llm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fake-llm
+  template:
+    metadata:
+      labels:
+        app: fake-llm
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: fake-llm
+          image: fake-llm:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-llm
+  namespace: kubeclaw-e2e
+  labels:
+    app: fake-llm
+spec:
+  selector:
+    app: fake-llm
+  ports:
+    - port: 8080
+      targetPort: 8080

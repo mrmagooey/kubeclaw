@@ -6,18 +6,21 @@
 #
 # Env var surface (KUBECLAW_GRPC_BIND, KUBECLAW_DATABASE_URL,
 # KUBECLAW_BLOB_BIND, KUBECLAW_NAMESPACE, KUBECLAW_CATALOG_PATH,
-# KUBECLAW_KEYRING_PATH, KUBECLAW_BROKER_ANTHROPIC_BASE_URL) matches
-# `CoordinatorConfig::from_env` (crates/coordinator/src/config.rs) as of
-# this task: KUBECLAW_GRPC_BIND and KUBECLAW_DATABASE_URL are read there
-# today; the other five are new surface this manifest stakes out for the
-# task that finishes wiring `main.rs` (turn loop + blob server + K8s Job
-# runner + LLM provider), the same "not built yet, and that's expected"
-# relationship this task's brief already calls out for
-# crates/coordinator/Dockerfile and the kubeclaw-coordinator:e2e image.
+# KUBECLAW_KEYRING_PATH, KUBECLAW_BROKER_ANTHROPIC_BASE_URL,
+# KUBECLAW_RESTRICTED_DNS_IP) matches `CoordinatorConfig::from_env`
+# (crates/coordinator/src/config.rs), fully wired by Task 10.
 # Deliberately absent: KUBECLAW_SIGNING_KID. KeyRing's serialised form
 # round-trips its own active kid, so the file is the single source of
 # truth and an env var could only disagree with it (the same reasoning
 # that removed this variable from the broker in M1).
+#
+# KUBECLAW_RESTRICTED_DNS_IP (added by Task 10's review): every tool Job
+# K8sJobRunner spawns needs the restricted-dns Service's ClusterIP pinned
+# into its own dnsConfig (build_job_spec) -- the shared workload
+# NetworkPolicy (networkpolicy.yaml) permits DNS egress only to that one
+# address, never to the cluster's default kube-dns, so a Job with no
+# explicit dnsConfig could never resolve TOOL_BASE_URL's hostname at all.
+# 10.96.0.53 matches restricted-dns.yaml's own pinned clusterIP.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,6 +39,18 @@ spec:
         app: coordinator
     spec:
       serviceAccountName: coordinator
+      # Task 10 fix: this pod's own NetworkPolicy below (coordinator-egress)
+      # permits DNS egress only to restricted-dns, never to the cluster's
+      # default kube-dns -- with no dnsPolicy/dnsConfig override, the
+      # coordinator used the default "ClusterFirst" policy (kube-dns) and
+      # could not resolve `postgres.kubeclaw-e2e.svc.cluster.local` at all
+      # (observed directly against this cluster: "failed to lookup address
+      # information: Try again", the container crash-looping before ever
+      # reaching KUBECLAW_DATABASE_URL). Same fix and same pinned IP as
+      # e2e/manifests/tool-job.yaml and K8sJobRunner's own build_job_spec.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
       # The one pod class in this system that legitimately needs Kubernetes
       # API access at all (architecture §3 trust-tier table: "Jobs + pod
       # status, own ns only"). Every other manifest in e2e/manifests/ sets
@@ -68,6 +83,8 @@ spec:
               value: /etc/kubeclaw/keyring.json
             - name: KUBECLAW_BROKER_ANTHROPIC_BASE_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
+            - name: KUBECLAW_RESTRICTED_DNS_IP
+              value: "10.96.0.53"
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -146,6 +163,18 @@ spec:
     # is 10.96.0.0/12, so that address is 10.96.0.1 — the same subnet
     # e2e/manifests/restricted-dns.yaml already pins its own Service's
     # ClusterIP into (10.96.0.53).
+    #
+    # Task 10 finding: this ipBlock rule alone does NOT work under Cilium
+    # (verified directly against this cluster — a pod carrying only this
+    # rule got curl exit 28, Cilium's silent-default-deny signature, on
+    # both the ClusterIP and the apiserver's real backend IP, while an
+    # otherwise-identical pod selected by no NetworkPolicy at all reached
+    # both instantly). Cilium treats the API server as its own reserved
+    # `kube-apiserver` identity — a plain CIDR/ipBlock match against it is
+    # not enough, matching Cilium's own documented requirement to use
+    # `toEntities: kube-apiserver` instead. Kept here anyway (harmless) for
+    # portability to a non-Cilium CNI; the `CiliumNetworkPolicy` below is
+    # what actually grants this access on the cluster this e2e runs on.
     - to:
         - ipBlock:
             cidr: 10.96.0.1/32
@@ -183,3 +212,23 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# Task 10 addition: grants the same "reach the Kubernetes API server"
+# access the plain NetworkPolicy above already states as intent, in the
+# form this cluster's actual CNI (Cilium) needs to honour it — see the
+# ipBlock rule's own comment above for how this was diagnosed. Adds
+# egress, never removes or replaces anything the plain NetworkPolicy
+# grants: Cilium unions every applicable policy's allow rules, so this is
+# strictly additive.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: coordinator-egress-apiserver
+  namespace: kubeclaw-e2e
+spec:
+  endpointSelector:
+    matchLabels:
+      app: coordinator
+  egress:
+    - toEntities:
+        - kube-apiserver

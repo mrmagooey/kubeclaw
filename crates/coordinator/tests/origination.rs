@@ -457,7 +457,12 @@ async fn fire_now(
     deps: &TurnDeps,
     schedule_id: kubeclaw_store::schedule::ScheduleId,
 ) -> FireOutcome {
-    fire_at(deps, schedule_id, chrono::Utc::now() + chrono::Duration::seconds(1)).await
+    fire_at(
+        deps,
+        schedule_id,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+    )
+    .await
 }
 
 /// `fire_now` with the poll's notion of "now" chosen by the caller.

@@ -46,7 +46,10 @@ fn container_has_really_run(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
         .and_then(|cs| cs.first())
         .and_then(|cs| cs.state.as_ref())
         .is_some_and(|s| {
-            s.running.is_some() || s.terminated.as_ref().is_some_and(|t| t.started_at.is_some())
+            s.running.is_some()
+                || s.terminated
+                    .as_ref()
+                    .is_some_and(|t| t.started_at.is_some())
         })
 }
 

@@ -204,6 +204,109 @@ async fn set_pending_delivery_round_trips_the_at_most_one_undelivered_flag() {
     assert!(!due.iter().find(|r| r.id == id).unwrap().pending_delivery);
 }
 
+/// Regression test for Task 10's second defect: `next_fire_at` was never
+/// advanced anywhere in the codebase, so a fired schedule stayed "due"
+/// forever and `due_schedules` kept returning it on every single poll.
+#[tokio::test]
+async fn advance_next_fire_at_moves_a_cron_schedule_to_its_next_occurrence() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let trigger = Trigger::Cron("0 0 * * * *".to_string()); // hourly, on the hour
+    let id = create_schedule(&pool, principal, "chan-1", "C-1", "p", trigger.clone())
+        .await
+        .unwrap();
+
+    // Force it due right now, exactly as `fire_one` would find it mid-hour.
+    sqlx::query("UPDATE schedule SET next_fire_at = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(Utc::now() - chrono::Duration::seconds(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    assert!(
+        due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "the fixture must be due before advancing"
+    );
+
+    kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
+        .await
+        .expect("advance_next_fire_at");
+
+    // An hourly cron's next occurrence after `now` is always in the future,
+    // so the schedule must no longer be due at `now` -- the exact property
+    // that was missing before this task: nothing ever moved it forward.
+    assert!(
+        !due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "advancing to the cron's next occurrence must take it out of due_schedules"
+    );
+}
+
+#[tokio::test]
+async fn advance_next_fire_at_retires_a_one_shot_schedule_permanently() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-1").await;
+    let principal = seed_admin(&pool, "admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    let trigger = Trigger::OneShot(Utc::now() - chrono::Duration::seconds(1));
+    let id = create_schedule(&pool, principal, "chan-1", "C-1", "p", trigger.clone())
+        .await
+        .unwrap();
+    let now = Utc::now();
+    assert!(
+        due_schedules(&pool, now)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "the fixture must be due before advancing"
+    );
+
+    kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
+        .await
+        .expect("advance_next_fire_at");
+
+    // Decades in the future, not just "later than now" -- proves this is a
+    // genuine, permanent retirement (`next_fire_at` = Postgres `infinity`),
+    // not merely a next-occurrence value that happens to be far off.
+    let far_future = now + chrono::Duration::days(365 * 50);
+    assert!(
+        !due_schedules(&pool, far_future)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.id == id),
+        "a retired one-shot schedule must never become due again"
+    );
+
+    // Retirement is success, not failure: `mark_schedule_failed` is a
+    // distinct, deny-only path that this function must never touch.
+    let failed_reason: Option<String> =
+        sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        failed_reason, None,
+        "retiring a one-shot must not touch failed_reason -- that column means a fire-time deny"
+    );
+}
+
 #[tokio::test]
 async fn schedule_trigger_kind_must_match_its_populated_columns() {
     let (pool, _container) = test_pool().await;

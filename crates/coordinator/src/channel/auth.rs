@@ -21,9 +21,69 @@ pub fn require_credential<T>(request: &tonic::Request<T>) -> Result<String, toni
     })
 }
 
+/// Constant-time byte comparison, so a bad credential guess can't be
+/// narrowed down one byte at a time by timing the mismatch. No new
+/// dependency: this is a few lines of stdlib, not something that needs
+/// `subtle` pulled in for one comparison.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Verifies a connection's presented credential against the
+/// `channel_instance` row's own bearer secret in Postgres -- the "value"
+/// half of the check `require_credential` above deliberately left for a
+/// later task. Fails closed: a channel instance that doesn't exist, or one
+/// seeded with no credential at all (`credential_ref IS NULL`), is treated
+/// identically to a wrong credential -- never as "no check configured, let
+/// it through".
+///
+/// ponytail: `credential_ref` is compared in plaintext, not hashed. It is a
+/// high-entropy, machine-generated bearer secret (never a human-chosen
+/// password), and the only thing that ever reads this column is this
+/// query. Upgrade path: hash it at `seed-e2e-fixture`/instance-creation
+/// time and compare hashes here, if this Postgres database ever sits
+/// behind a weaker trust boundary than the coordinator process itself.
+pub async fn verify_channel_credential(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+    presented: &str,
+) -> anyhow::Result<bool> {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = $1")
+            .bind(instance_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(match stored.flatten() {
+        Some(expected) => constant_time_eq(expected.as_bytes(), presented.as_bytes()),
+        None => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_time_eq_matches_identical_bytes() {
+        assert!(constant_time_eq(b"same-secret", b"same-secret"));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_different_bytes_of_the_same_length() {
+        assert!(!constant_time_eq(b"secret-aaaa", b"secret-bbbb"));
+    }
+
+    #[test]
+    fn constant_time_eq_rejects_different_lengths_without_panicking() {
+        assert!(!constant_time_eq(b"short", b"a much longer value"));
+    }
 
     #[test]
     fn require_credential_extracts_the_header_value() {

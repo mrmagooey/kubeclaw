@@ -70,20 +70,27 @@ impl TryFrom<ScheduleRowRaw> for ScheduleRow {
     }
 }
 
+/// The next occurrence of `expr` strictly after `after`. Shared by
+/// `initial_next_fire_at` (a schedule's first `next_fire_at`, computed
+/// relative to creation time) and `advance_next_fire_at` (every occurrence
+/// after that, computed relative to fire time) so the two never drift into
+/// two different notions of "next".
+fn next_cron_occurrence(expr: &str, after: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
+    let schedule = cron::Schedule::from_str(expr)
+        .map_err(|e| anyhow::anyhow!("invalid cron expression {expr:?}: {e}"))?;
+    schedule
+        .after(&after)
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("cron expression {expr:?} has no future occurrence"))
+}
+
 /// Computes the trigger's first `next_fire_at`: the instant itself for a
 /// one-shot, or the next occurrence strictly after now for a cron
 /// expression.
 fn initial_next_fire_at(trigger: &Trigger) -> anyhow::Result<DateTime<Utc>> {
     match trigger {
         Trigger::OneShot(at) => Ok(*at),
-        Trigger::Cron(expr) => {
-            let schedule = cron::Schedule::from_str(expr)
-                .map_err(|e| anyhow::anyhow!("invalid cron expression {expr:?}: {e}"))?;
-            schedule
-                .after(&Utc::now())
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("cron expression {expr:?} has no future occurrence"))
-        }
+        Trigger::Cron(expr) => next_cron_occurrence(expr, Utc::now()),
     }
 }
 
@@ -128,6 +135,57 @@ pub async fn create_schedule(
     .await?;
 
     Ok(ScheduleId(id))
+}
+
+/// Grants the creating principal, and its channel's ceiling, `invoke` on
+/// the schedule's own resource (`schedule:<id>`) — the exact resource
+/// `fire_one`'s fire-time `authorize()` call checks (crates/coordinator/
+/// src/schedule/mod.rs). `schedule:<id>` cannot exist as a grantable
+/// resource before this row does, so nothing can pre-authorize it; without
+/// this call, every schedule ever created through the real
+/// `kubeclaw/schedule_turn` path would be denied the instant it fires,
+/// `SqlPolicyEngine::authorize` requiring the intersection of the
+/// principal's own grants and the channel's ceiling grants, and neither
+/// exists yet for a brand-new resource name. Mirrors the identical
+/// two-binding pattern `kubeclaw-coordinator seed-e2e-fixture`'s own
+/// `grant_resource` and this crate's test suites already use for every
+/// other resource kind — a role bound to both subjects at once, since a
+/// grant on only one of the two is invisible to `authorize()`.
+pub async fn grant_schedule_invoke(
+    pool: &PgPool,
+    schedule_id: ScheduleId,
+    principal: PrincipalId,
+    channel_instance: &str,
+) -> anyhow::Result<()> {
+    let resource = format!("schedule:{}", schedule_id.0);
+    let mut tx = pool.begin().await?;
+    for (subject_kind, subject_id) in [
+        ("user", principal.0.to_string()),
+        ("channel_instance", channel_instance.to_string()),
+    ] {
+        let role_id: uuid::Uuid =
+            sqlx::query_scalar("INSERT INTO role (name) VALUES ($1) RETURNING id")
+                .bind(format!("schedule-invoke-{}-{subject_kind}", schedule_id.0))
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query(
+            "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2)",
+        )
+        .bind(role_id)
+        .bind(&resource)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)",
+        )
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(&subject_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Schedules due to fire: `next_fire_at <= now`, excluding any schedule
@@ -184,5 +242,50 @@ pub async fn set_pending_delivery(
         .bind(pending)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// Moves `next_fire_at` past `now` once a schedule has actually fired
+/// (Task 10's second defect: nothing anywhere ever did this, so
+/// `due_schedules` kept finding the same row due on every single poll,
+/// forever, cron or one-shot alike -- a fired schedule never stopped being
+/// "due").
+///
+/// - `Trigger::Cron`: recomputed to the next occurrence strictly after
+///   `now`, via the same `next_cron_occurrence` helper `create_schedule`
+///   uses for a schedule's very first `next_fire_at`.
+/// - `Trigger::OneShot`: retired outright by setting `next_fire_at` to
+///   Postgres's `infinity` -- structurally never `<= now()` again, so
+///   `due_schedules` excludes it permanently. ponytail: reusing the
+///   existing `NOT NULL next_fire_at` column this way is the smallest fix
+///   that stays unambiguous to `due_schedules` and doesn't collide with
+///   `failed_reason` (which means something different: a fire-time deny,
+///   not "ran to completion" -- retiring a one-shot must NOT set it, or a
+///   schedule that succeeded would look denied). A dedicated
+///   `completed_at` column is the upgrade path if something other than
+///   `due_schedules` ever needs to ask "did this one-shot already run"
+///   directly.
+pub async fn advance_next_fire_at(
+    pool: &PgPool,
+    id: ScheduleId,
+    trigger: &Trigger,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    match trigger {
+        Trigger::Cron(expr) => {
+            let next = next_cron_occurrence(expr, now)?;
+            sqlx::query("UPDATE schedule SET next_fire_at = $2 WHERE id = $1")
+                .bind(id.0)
+                .bind(next)
+                .execute(pool)
+                .await?;
+        }
+        Trigger::OneShot(_) => {
+            sqlx::query("UPDATE schedule SET next_fire_at = 'infinity'::timestamptz WHERE id = $1")
+                .bind(id.0)
+                .execute(pool)
+                .await?;
+        }
+    }
     Ok(())
 }

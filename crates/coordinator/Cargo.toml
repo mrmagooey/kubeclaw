@@ -38,6 +38,10 @@ sqlx = { version = "0.8", default-features = false, features = ["postgres", "run
 # crates/store/Cargo.toml, which already speaks the same `chrono` types
 # across the `kubeclaw_store::schedule` boundary.
 chrono = { version = "0.4", features = ["clock"] }
+# Only used by src/bin/kubeclaw-coordinator.rs's `seed-e2e-fixture`
+# subcommand (Task 10) -- the same crate/feature set
+# crates/store/Cargo.toml already uses for its own admin-seeding CLI.
+clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]
 wiremock = "0.6"

@@ -5,7 +5,9 @@ set -euo pipefail
 PROFILE="kubeclaw-v2"
 NAMESPACE="kubeclaw-e2e"
 BROKER_CRATE_DIR="crates/broker"
+COORDINATOR_CRATE_DIR="crates/coordinator"
 TOOL_CRATE_DIR="reference/tool-http-get"
+FAKE_LLM_CRATE_DIR="reference/fake-llm"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -27,38 +29,57 @@ kubectl config use-context "${PROFILE}"
 echo "== waiting for Cilium to be ready =="
 kubectl -n kube-system rollout status daemonset/cilium --timeout=180s
 
-echo "== building broker and reference-tool images directly into minikube's docker daemon =="
+echo "== building broker, coordinator and reference images directly into minikube's docker daemon =="
 eval "$(minikube -p "${PROFILE}" docker-env)"
-# kubeclaw-broker path-depends on kubeclaw-proto (a workspace sibling), so it
-# must build with the repo root as context. reference/tool-http-get is a
-# standalone crate (Task 11) whose Dockerfile COPYs paths relative to its own
-# directory, so it keeps the scoped context it was built and verified with.
+# kubeclaw-broker and kubeclaw-coordinator both path-depend on kubeclaw-proto
+# (a workspace sibling), so both must build with the repo root as context.
+# reference/tool-http-get and reference/fake-llm are standalone crates
+# (no workspace path deps) whose Dockerfiles COPY paths relative to their
+# own directory, so they keep the scoped context they were built and
+# verified with.
 docker build -t kubeclaw-broker:e2e -f "${REPO_ROOT}/${BROKER_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+docker build -t kubeclaw-coordinator:e2e -f "${REPO_ROOT}/${COORDINATOR_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 docker build -t tool-http-get:e2e -f "${REPO_ROOT}/${TOOL_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_CRATE_DIR}"
+docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
 
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
 
-echo "== seeding the upstream credential the broker will stamp (test fixture, not committed to git) =="
+echo "== seeding the upstream credentials the broker will stamp (test fixtures, not committed to git) =="
 kubectl create secret generic broker-credentials \
   -n "${NAMESPACE}" \
   --from-literal=demo-secret-token=upstream-secret-abc123 \
+  --from-literal=anthropic-fake-key=fake-anthropic-key-e2e \
   --dry-run=client -o yaml | kubectl apply -f -
 
-echo "== applying restricted DNS, echo upstream, broker, network policy =="
+echo "== seeding the e2e Postgres password (test fixture, not committed to git) =="
+kubectl create secret generic postgres-credentials \
+  -n "${NAMESPACE}" \
+  --from-literal=password=kubeclaw-e2e-password \
+  --from-literal=database-url="postgres://kubeclaw:kubeclaw-e2e-password@postgres.${NAMESPACE}.svc.cluster.local:5432/kubeclaw" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, network policy =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/echo-upstream.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/broker.yaml"
+kubectl apply -f "${SCRIPT_DIR}/manifests/postgres.yaml"
+kubectl apply -f "${SCRIPT_DIR}/manifests/fake-llm.yaml"
+kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator-rbac.yaml"
+kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/networkpolicy.yaml"
 
 echo "== waiting for workloads to come up =="
 kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/echo-upstream --timeout=120s
-# NOT waiting on deployment/broker here: its Pod mounts the
-# broker-signing-key Secret, which doesn't exist yet. Task 16's test setup
-# creates that Secret (from a KeyRing it generates in-process) and only then
-# waits for the broker's rollout - see Task 16 for why the key is seeded
-# this way instead of the broker minting tokens for the test over HTTP.
+kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s
+# NOT waiting on deployment/broker or deployment/coordinator here: both mount
+# the broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/
+# mod.rs's bring_up_broker() (turn.rs) or egress.rs's own copy creates that
+# Secret (from a KeyRing generated in-process) and only then waits for their
+# rollouts. See that module for why the key is seeded this way instead of
+# either process minting its own independently.
 
-echo "== cluster is up (broker Pod pending on its signing-key Secret)."
+echo "== cluster is up (broker and coordinator Pods pending on the signing-key Secret)."
 echo "== Run 'cd e2e && cargo test -- --test-threads=1' next - the first test to touch the broker finishes bringing it up. =="

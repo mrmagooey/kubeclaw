@@ -1941,6 +1941,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "clap",
  "futures",
  "k8s-openapi",
  "kube",

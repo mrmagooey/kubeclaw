@@ -33,7 +33,14 @@ pub struct Claims {
 /// written only to a Kubernetes Secret mounted at mode 0400, and the file
 /// must never be logged. `load` refuses to read a file that is group- or
 /// world-readable, which catches the most common way that mount goes wrong.
-#[derive(Debug)]
+/// `Clone` (Task 10 M2a review fix): the coordinator loads one `KeyRing`
+/// at startup and hands independent copies to `K8sJobRunner` and
+/// `AnthropicProvider` alike (both mint their own tokens against it) --
+/// needed the moment a second consumer of the same loaded ring showed up,
+/// which nothing before Task 10 exercised. Cloning key material in memory
+/// is fine; the sensitive operation this type already guards against is
+/// writing it to disk or a wire, which `Clone` has no bearing on.
+#[derive(Debug, Clone)]
 pub struct KeyRing {
     active_kid: String,
     active_signing_key: SigningKey,

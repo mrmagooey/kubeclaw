@@ -17,6 +17,7 @@
 
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{TurnContext, TurnDeps};
+use crate::RouteOutcome;
 use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::conversation::load_conversation;
 use kubeclaw_store::schedule::{ScheduleId, ScheduleRow, Trigger};
@@ -134,6 +135,13 @@ pub async fn handle_schedule_turn(
     )
     .await?;
 
+    // Without this, `fire_one`'s fire-time `authorize()` call (below) would
+    // deny every schedule the instant it fires: `schedule:<id>` is a brand
+    // new resource that nothing could have pre-granted before this row
+    // existed. See `grant_schedule_invoke`'s own doc comment.
+    kubeclaw_store::schedule::grant_schedule_invoke(pool, id, ctx.principal, &ctx.channel_instance)
+        .await?;
+
     Ok(serde_json::json!({ "schedule_id": id.0.to_string() }))
 }
 
@@ -170,13 +178,17 @@ pub async fn fire_due_schedules(
     let mut results = Vec::with_capacity(due.len());
     for row in due {
         let id = row.id;
-        let outcome = fire_one(deps, &row).await?;
+        let outcome = fire_one(deps, &row, now).await?;
         results.push((id, outcome));
     }
     Ok(results)
 }
 
-async fn fire_one(deps: &TurnDeps, row: &ScheduleRow) -> anyhow::Result<FireOutcome> {
+async fn fire_one(
+    deps: &TurnDeps,
+    row: &ScheduleRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<FireOutcome> {
     // Property 5: at most one undelivered result per schedule. Checked
     // first and returns early -- suppression short-circuits every other
     // check, including authorization, because a suppressed firing never
@@ -292,11 +304,47 @@ async fn fire_one(deps: &TurnDeps, row: &ScheduleRow) -> anyhow::Result<FireOutc
         turn_id: crate::ids::TurnId(uuid::Uuid::new_v4().to_string()),
     };
 
+    // Bind before `run_turn`'s first `send_*`: an originated turn never
+    // passes through `channel::mod`'s `handle_inbound` (the only other
+    // `bind_turn` caller), so without this call `send_end` below has no
+    // `instance_id` to route through, `RouteOutcome::Delivered` could never
+    // happen for a fired schedule, and `pending_delivery` would wedge
+    // forever by a different path than the one this task fixes.
+    deps.outbound
+        .bind_turn(&ctx.turn_id.0, &row.channel_instance);
+
+    // Advanced BEFORE the turn runs, not after (Task 10's second fix, same
+    // reasoning as `pending_delivery` immediately below): the guarantee is
+    // "at most one attempt per due occurrence", and this occurrence stops
+    // being due the moment this turn starts, not once it finishes.
+    // Advancing only on success would mean a schedule whose turn keeps
+    // hitting an internal error (not a *deny* -- every deny case above
+    // already returned) re-fires on every single poll forever, which is
+    // this very task's original wedge bug wearing a different coat. The
+    // tradeoff: a crash between this line and `run_turn` completing loses
+    // that one firing. Accepted -- the alternative is an unbounded retry
+    // storm of paid LLM/Job cost, which is strictly worse than skipping one
+    // occurrence.
+    kubeclaw_store::schedule::advance_next_fire_at(&deps.pool, row.id, &row.trigger, now).await?;
+
     // Marked pending BEFORE the turn runs, not after: the guarantee is "at
     // most one undelivered result", and the result becomes undelivered the
     // moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, true).await?;
-    crate::turn::run_turn(deps, ctx, Some(row.payload.clone())).await?;
+    let route_outcome = crate::turn::run_turn(deps, ctx, Some(row.payload.clone())).await?;
+
+    // Cleared only on genuine delivery (M2a spec §6.3): `Buffered`,
+    // `Deduped` and `UnknownInstance` all mean the terminal message has NOT
+    // reached the channel yet, so the next firing must stay suppressed --
+    // that suppression is exactly what stops a disconnected channel from
+    // accruing LLM and Job cost nobody receives. This covers the failure
+    // paths too: `run_turn` calls `send_end` on *every* exit, including a
+    // turn that ended in error, so an errored turn that genuinely reached
+    // the channel still clears the flag, and one that didn't still leaves
+    // it set for the next poll to retry delivery against.
+    if route_outcome == RouteOutcome::Delivered {
+        kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, false).await?;
+    }
     Ok(FireOutcome::Ran)
 }
 

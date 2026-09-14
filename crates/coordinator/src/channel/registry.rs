@@ -36,11 +36,24 @@ pub enum RouteOutcome {
     Dropped,
 }
 
+/// Dedup/buffer key: `turn_id` alone is not enough, because `OutboundStart`
+/// and `OutboundEnd` for the *same* turn are two distinct messages, not a
+/// redelivery of each other. Keying on `(turn_id, kind)` instead (Task 10
+/// fix) is what stops a delivered `OutboundStart` from making the turn's
+/// own later `OutboundEnd` look like a duplicate and get silently dropped
+/// -- a bug nothing caught before Task 10 because no earlier test ever
+/// routed both message kinds for one turn through a live `ConnectionRegistry`
+/// in the same test.
+type MsgKey = (String, &'static str);
+
+const START_KIND: &str = "start";
+const END_KIND: &str = "end";
+
 struct InstanceState {
     sender: Option<mpsc::Sender<Reply>>,
     features: Features,
-    pending: VecDeque<(String, CoordinatorMsg)>,
-    delivered: HashSet<String>,
+    pending: VecDeque<(MsgKey, CoordinatorMsg)>,
+    delivered: HashSet<MsgKey>,
 }
 
 impl InstanceState {
@@ -89,13 +102,13 @@ impl ConnectionRegistry {
         state.features = features;
         state.sender = Some(sender.clone());
 
-        while let Some((turn_id, msg)) = state.pending.pop_front() {
+        while let Some((key, msg)) = state.pending.pop_front() {
             // best-effort: try_send rather than an async send while holding
             // the lock. A full channel here means the brand-new connection
             // is already overwhelmed; the message stays dropped rather than
             // this call blocking every other instance's routing.
             if sender.try_send(Ok(msg)).is_ok() {
-                state.delivered.insert(turn_id);
+                state.delivered.insert(key);
             }
         }
     }
@@ -122,7 +135,7 @@ impl ConnectionRegistry {
         let turn_id = msg.turn_id.clone();
         self.route(
             instance_id,
-            &turn_id,
+            (turn_id, START_KIND),
             CoordinatorMsg {
                 payload: Some(CoordinatorPayload::OutboundStart(msg)),
             },
@@ -133,7 +146,7 @@ impl ConnectionRegistry {
         let turn_id = msg.turn_id.clone();
         self.route(
             instance_id,
-            &turn_id,
+            (turn_id, END_KIND),
             CoordinatorMsg {
                 payload: Some(CoordinatorPayload::OutboundEnd(msg)),
             },
@@ -167,24 +180,24 @@ impl ConnectionRegistry {
         }
     }
 
-    fn route(&self, instance_id: &str, turn_id: &str, msg: CoordinatorMsg) -> RouteOutcome {
+    fn route(&self, instance_id: &str, key: MsgKey, msg: CoordinatorMsg) -> RouteOutcome {
         let mut instances = self.instances.lock().unwrap();
         let Some(state) = instances.get_mut(instance_id) else {
             return RouteOutcome::UnknownInstance;
         };
-        if state.delivered.contains(turn_id) || state.pending.iter().any(|(t, _)| t == turn_id) {
+        if state.delivered.contains(&key) || state.pending.iter().any(|(k, _)| k == &key) {
             return RouteOutcome::Deduped;
         }
         if let Some(sender) = &state.sender {
             if sender.try_send(Ok(msg.clone())).is_ok() {
-                state.delivered.insert(turn_id.to_string());
+                state.delivered.insert(key);
                 return RouteOutcome::Delivered;
             }
         }
         if state.pending.len() >= MAX_PENDING_PER_INSTANCE {
             state.pending.pop_front();
         }
-        state.pending.push_back((turn_id.to_string(), msg));
+        state.pending.push_back((key, msg));
         RouteOutcome::Buffered
     }
 }
@@ -237,6 +250,44 @@ mod tests {
         match msg.unwrap().payload {
             Some(CoordinatorPayload::OutboundEnd(e)) => assert_eq!(e.turn_id, "t1"),
             other => panic!("expected OutboundEnd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_start_then_an_end_for_the_same_turn_id_are_both_delivered_not_deduped() {
+        // Regression test (Task 10): `route_start` and `route_end` used to
+        // share one dedup key ("turn_id" alone), so a delivered
+        // OutboundStart made the turn's own later OutboundEnd for the
+        // identical turn_id look like a duplicate and get silently
+        // swallowed -- every real turn calls both for one turn_id, so this
+        // broke every turn that ever reached a live connection.
+        let registry = ConnectionRegistry::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        registry.attach("chan-1".to_string(), features(), tx);
+
+        let start_outcome = registry.route_start(
+            "chan-1",
+            OutboundStart {
+                turn_id: "t1".to_string(),
+                conversation_ref: "conv-1".to_string(),
+            },
+        );
+        assert_eq!(start_outcome, RouteOutcome::Delivered);
+
+        let end_outcome = registry.route_end("chan-1", end("t1"));
+        assert_eq!(
+            end_outcome,
+            RouteOutcome::Delivered,
+            "OutboundEnd must not be deduped against the OutboundStart for the same turn_id"
+        );
+
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::OutboundStart(s)) => assert_eq!(s.turn_id, "t1"),
+            other => panic!("expected OutboundStart first, got {other:?}"),
+        }
+        match rx.try_recv().unwrap().unwrap().payload {
+            Some(CoordinatorPayload::OutboundEnd(e)) => assert_eq!(e.turn_id, "t1"),
+            other => panic!("expected OutboundEnd second, got {other:?}"),
         }
     }
 
