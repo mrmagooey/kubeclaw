@@ -18,6 +18,12 @@ use anyhow::{bail, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
+// Every e2e run shares this one namespace on the live cluster, so two
+// runs launched at once still corrupt each other -- namespace-per-run
+// would fix that but is out of scope for M2b task 1. `scripts/test.sh`'s
+// flock guard (repo root) only serialises `cargo test` invocations on one
+// machine; it does not, and cannot, fix concurrent e2e runs against a
+// shared cluster.
 // The active kid lives inside the keyring the test generates and seeds into the
 // `broker-signing-key` Secret -- it is NOT configured by env var on either the
 // broker or the coordinator (M1 removed that variable deliberately; the file is
