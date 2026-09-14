@@ -154,42 +154,30 @@ async fn link_identity_with_grants(
     user_id
 }
 
-/// Polls a TCP connect until the server is actually accepting, so tests
-/// never race the `tokio::spawn` that starts it. Mirrors the identical
-/// helper in `conformance/channel/src/lib.rs` -- duplicated here rather
-/// than shared, matching this codebase's existing convention of each
-/// independent test/fixture binary carrying its own tiny copy (see also
-/// `CRED_HEADER`, independently defined in `reference/channel-http` and
-/// `conformance/channel`).
-async fn wait_for_port(addr: SocketAddr) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("nothing listening on {addr} after 5s");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Starts a real coordinator gRPC server on a fixed loopback port, wired
-/// with a real `TurnDeps` (real Postgres, a scripted `FakeLlm`, a canned
-/// `FakeJobRunner`) so `Inbound` frames drive a real `run_turn`, not just
-/// registration/routing. Returns the `ConnectionRegistry` for white-box
-/// assertions and the `PgPool` so a test can seed identities/grants.
+/// Starts a real coordinator gRPC server on an ephemeral port it binds
+/// itself, wired with a real `TurnDeps` (real Postgres, a scripted
+/// `FakeLlm`, a canned `FakeJobRunner`) so `Inbound` frames drive a real
+/// `run_turn`, not just registration/routing. Returns the
+/// `ConnectionRegistry` for white-box assertions and the bound
+/// `SocketAddr` for the caller to dial.
+///
+/// The listener is bound here, once, on `127.0.0.1:0` and served directly
+/// via `serve_with_incoming` -- it is never closed and re-bound by a
+/// discovered port number, so two suites started at the same instant can
+/// never race each other for the same port the way hardcoded literals
+/// (or a bind-then-close-then-rebind `free_port()` helper) would. The
+/// listener is already accepting connections before this function
+/// returns, so callers need no separate "wait for the port" step.
 ///
 /// Generic over `LlmProvider`, not hardcoded to `FakeLlm`: every existing
 /// call site passes a `FakeLlm` and keeps compiling unchanged, but Task
 /// 10's panic-recovery test below needs a provider that panics instead of
 /// answering, which `FakeLlm` cannot do.
 async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
-    bind: SocketAddr,
     pool: PgPool,
     llm: L,
     canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
-) -> Arc<ConnectionRegistry> {
+) -> (Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
@@ -203,15 +191,20 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         history_cap: 100,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
     tokio::spawn(async move {
         Server::builder()
             .add_service(ChannelServiceServer::new(service))
-            .serve(bind)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .unwrap();
     });
-    wait_for_port(bind).await;
-    registry
+    (registry, addr)
 }
 
 fn register_msg(instance_id: &str) -> ChannelMsg {
@@ -234,8 +227,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
 #[tokio::test]
 async fn session_without_credential_metadata_is_rejected() {
     let (pool, _container) = test_pool().await;
-    let addr: SocketAddr = "127.0.0.1:19101".parse().unwrap();
-    spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (_registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -255,8 +247,7 @@ async fn session_without_credential_metadata_is_rejected() {
 async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right_one_is_not() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-cred", "the-real-credential").await;
-    let addr: SocketAddr = "127.0.0.1:19105".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     // Negative: wrong credential for an instance that DOES exist.
     {
@@ -329,8 +320,7 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
 async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-1", "cred").await;
-    let addr: SocketAddr = "127.0.0.1:19102".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     // First connection registers "chan-1" then is dropped without the
     // coordinator ever managing to deliver a turn result.
@@ -393,7 +383,6 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
     insert_channel(&pool, "chan-turn", "cred").await;
     link_identity_with_grants(&pool, "chan-turn", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19106".parse().unwrap();
     let llm = FakeLlm::scripted(vec![vec![
         kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello ".to_string()),
         kubeclaw_coordinator::llm::StreamEvent::TextDelta("alice".to_string()),
@@ -401,7 +390,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let registry = spawn_server(addr, pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -474,8 +463,7 @@ async fn an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dro
     insert_channel(&pool, "chan-noid", "cred").await;
     // Deliberately no identity linked for "ghost" on this channel instance.
 
-    let addr: SocketAddr = "127.0.0.1:19107".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -561,8 +549,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
     insert_channel(&pool, "chan-panic", "cred").await;
     link_identity_with_grants(&pool, "chan-panic", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19108".parse().unwrap();
-    let registry = spawn_server(addr, pool, PanickingLlm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, PanickingLlm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -631,8 +618,7 @@ async fn a_channel_demanding_verified_identity_is_refused_because_verification_i
     // identity lookup.
     link_identity_with_grants(&pool, "chan-verified", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19112".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -703,7 +689,6 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
     insert_channel(&pool, "chan-unverified", "cred").await;
     link_identity_with_grants(&pool, "chan-unverified", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19113".parse().unwrap();
     // A real scripted reply, so this control proves the turn RAN to
     // completion -- an empty script errors out, which would make the
     // control fail for a reason unrelated to the guard under test.
@@ -713,7 +698,7 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let registry = spawn_server(addr, pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
