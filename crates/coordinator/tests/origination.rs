@@ -279,12 +279,17 @@ use std::sync::Arc;
 /// A no-op `OutboundSink`. None of the fire-time tests below inspect what
 /// was sent to a channel -- they assert on `FireOutcome` and on database
 /// state (`authz_audit`, `schedule.failed_reason`) -- so this only needs to
-/// satisfy `TurnDeps`'s field, not record anything.
+/// satisfy `TurnDeps`'s field, not record anything. `bind_turn` is
+/// deliberately also a no-op: `send_end` below always answers
+/// `UnknownInstance`, the honest answer for a sink that never tracked any
+/// binding, matching a channel this test fixture never claims is
+/// connected.
 #[derive(Default)]
 struct NoopSink;
 
 #[async_trait::async_trait]
 impl OutboundSink for NoopSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
     async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
         Ok(())
     }
@@ -296,8 +301,8 @@ impl OutboundSink for NoopSink {
         _turn_id: &str,
         _text: &str,
         _error: Option<String>,
-    ) -> anyhow::Result<()> {
-        Ok(())
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        Ok(kubeclaw_coordinator::RouteOutcome::UnknownInstance)
     }
 }
 
@@ -403,6 +408,26 @@ async fn deny_audit_row_exists(pool: &PgPool, principal: PrincipalId, resource: 
 async fn due_schedule_fixture(
     pool: &PgPool,
 ) -> (PrincipalId, String, kubeclaw_store::schedule::ScheduleId) {
+    due_schedule_fixture_with(
+        pool,
+        kubeclaw_store::schedule::Trigger::OneShot(chrono::Utc::now()),
+    )
+    .await
+}
+
+/// `due_schedule_fixture` with the trigger chosen by the caller.
+///
+/// Exists for the two tests that must fire the same schedule TWICE. A
+/// one-shot cannot do that and must not be made to: `advance_next_fire_at`
+/// retires it to `infinity` the moment it fires, which is the correct
+/// behaviour and the point of one half of Task 10's fix. Those tests are
+/// about `pending_delivery` across consecutive firings, not about trigger
+/// kinds, so they take a cron trigger -- the only trigger for which a
+/// second occurrence exists at all.
+async fn due_schedule_fixture_with(
+    pool: &PgPool,
+    trigger: kubeclaw_store::schedule::Trigger,
+) -> (PrincipalId, String, kubeclaw_store::schedule::ScheduleId) {
     let principal = insert_user(pool, &format!("user-{}", Uuid::new_v4())).await;
     let channel = format!("channel-{}", Uuid::new_v4());
     insert_channel(pool, &channel).await;
@@ -416,7 +441,7 @@ async fn due_schedule_fixture(
         &channel,
         "watch-conv",
         "check the fare",
-        kubeclaw_store::schedule::Trigger::OneShot(chrono::Utc::now()),
+        trigger,
     )
     .await
     .expect("create_schedule");
@@ -432,7 +457,25 @@ async fn fire_now(
     deps: &TurnDeps,
     schedule_id: kubeclaw_store::schedule::ScheduleId,
 ) -> FireOutcome {
-    let results = fire_due_schedules(deps, chrono::Utc::now() + chrono::Duration::seconds(1))
+    fire_at(deps, schedule_id, chrono::Utc::now() + chrono::Duration::seconds(1)).await
+}
+
+/// `fire_now` with the poll's notion of "now" chosen by the caller.
+///
+/// Needed by the two tests that fire the same cron schedule twice.
+/// `fire_one` advances `next_fire_at` to the first occurrence strictly
+/// AFTER the instant it was polled at, so firing twice against two clock
+/// readings taken microseconds apart finds nothing due the second time --
+/// the schedule is correctly armed for the next second, which simply has
+/// not arrived. Passing explicit, well-separated instants tests the
+/// `pending_delivery` behaviour those tests are actually about without
+/// making them sleep in real time.
+async fn fire_at(
+    deps: &TurnDeps,
+    schedule_id: kubeclaw_store::schedule::ScheduleId,
+    when: chrono::DateTime<chrono::Utc>,
+) -> FireOutcome {
+    let results = fire_due_schedules(deps, when)
         .await
         .expect("fire_due_schedules");
     results
@@ -472,6 +515,137 @@ async fn suppressed_while_a_prior_result_is_pending() {
     let resource = schedule_resource(schedule_id);
     assert!(!deny_audit_row_exists(&pool, principal, &resource).await);
     assert_eq!(schedule_failed_reason(&pool, schedule_id).await, None);
+}
+
+/// Reads `pending_delivery` straight from the row -- the fixtures above only
+/// ever assert on `FireOutcome`, never on this column directly, which is
+/// exactly how the wedge bug (Task 10) reached a live cluster undetected.
+async fn pending_delivery(pool: &PgPool, id: kubeclaw_store::schedule::ScheduleId) -> bool {
+    sqlx::query_scalar("SELECT pending_delivery FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .expect("schedule row must exist")
+}
+
+fn test_features() -> kubeclaw_proto::channel::Features {
+    kubeclaw_proto::channel::Features {
+        streaming: true,
+        attachments: false,
+        threads: false,
+        reactions: false,
+        max_message_bytes: 65_536,
+    }
+}
+
+/// Regression test for the Task 10 defect: `set_pending_delivery(.., true)`
+/// was called at exactly one production site (just above, in `fire_one`)
+/// and `set_pending_delivery(.., false)` was called nowhere in production
+/// code -- so a schedule fired once and every poll after that logged
+/// "suppressed" forever, permanently. `suppressed_while_a_prior_result_is_
+/// pending` above only ever exercises the suppression half by setting the
+/// flag manually; it would still pass against the broken build, which is
+/// exactly why the bug reached a live cluster undetected. This test
+/// exercises the other half: a schedule that actually fires, whose result
+/// is actually delivered to a live channel connection (the real
+/// `ConnectionRegistry`/`RegistryOutboundSink` production stack, not a
+/// fake that always claims success), and then fires again.
+#[tokio::test]
+async fn a_delivered_result_clears_pending_delivery_and_the_schedule_fires_again() {
+    let pool = test_pool().await;
+    let (_principal, channel, schedule_id) = due_schedule_fixture_with(
+        &pool,
+        // Every second: a recurring trigger, so a second occurrence exists
+        // to fire at all. See `due_schedule_fixture_with`.
+        kubeclaw_store::schedule::Trigger::Cron("* * * * * *".to_string()),
+    )
+    .await;
+
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    registry.attach(channel.clone(), test_features(), tx);
+    let sink: Arc<dyn OutboundSink> =
+        Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry));
+
+    let mut deps = test_deps(pool.clone());
+    deps.outbound = sink;
+
+    let now = chrono::Utc::now();
+    let first = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
+    assert_eq!(first, FireOutcome::Ran);
+    assert!(
+        !pending_delivery(&pool, schedule_id).await,
+        "a result actually delivered to a live connection must clear pending_delivery, \
+         not leave the schedule wedged"
+    );
+    // The live connection really did receive the OutboundEnd -- not just a
+    // fake claiming it did.
+    let mut saw_end = false;
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(_)) =
+            msg.unwrap().payload
+        {
+            saw_end = true;
+        }
+    }
+    assert!(
+        saw_end,
+        "the fixture's own channel connection must have received an OutboundEnd"
+    );
+
+    // The wedge bug's signature: this second call would return `Suppressed`
+    // forever on the broken build, because nothing ever cleared the flag
+    // the first fire set.
+    let second = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(30)).await;
+    assert_eq!(
+        second,
+        FireOutcome::Ran,
+        "once the prior result was genuinely delivered, the schedule must be able to fire again"
+    );
+}
+
+/// The other half of "suppress, never supersede": a result that is only
+/// `Buffered` (channel genuinely disconnected) must leave `pending_delivery`
+/// set, so a disconnected channel cannot accrue unbounded LLM/Job cost from
+/// a schedule that keeps firing into the void.
+#[tokio::test]
+async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
+    let pool = test_pool().await;
+    let (_principal, channel, schedule_id) = due_schedule_fixture_with(
+        &pool,
+        // Every second: a recurring trigger, so a second occurrence exists
+        // to fire at all. See `due_schedule_fixture_with`.
+        kubeclaw_store::schedule::Trigger::Cron("* * * * * *".to_string()),
+    )
+    .await;
+
+    // A channel that was connected once, then went down -- `route_end` now
+    // answers `Buffered`, never `Delivered`, exactly the "genuinely
+    // disconnected" case this test exists to protect.
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    registry.attach(channel.clone(), test_features(), tx);
+    registry.disconnect(&channel);
+    drop(rx);
+    let sink: Arc<dyn OutboundSink> =
+        Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry));
+    let mut deps = test_deps(pool.clone());
+    deps.outbound = sink;
+
+    let now = chrono::Utc::now();
+    let outcome = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
+    assert_eq!(outcome, FireOutcome::Ran);
+    assert!(
+        pending_delivery(&pool, schedule_id).await,
+        "an undelivered (never-connected) result must leave pending_delivery set"
+    );
+
+    let second = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(30)).await;
+    assert_eq!(
+        second,
+        FireOutcome::Suppressed,
+        "a schedule whose only result was never delivered must stay suppressed"
+    );
 }
 
 #[tokio::test]
