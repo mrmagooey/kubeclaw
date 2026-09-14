@@ -2,9 +2,12 @@ pub mod auth;
 pub mod registry;
 pub mod sink;
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures::FutureExt;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload, channel_service_server::ChannelService, ChannelMsg,
     CoordinatorMsg, Error as WireError, Inbound, OutboundEnd,
@@ -80,7 +83,37 @@ impl ChannelService for ChannelServiceImpl {
 /// `Inbound` frame to its own turn (architecture §7 steps 1-4 resolve here;
 /// steps 5-10 are `run_turn`'s). `Ack`/`Error` frames are read and
 /// discarded -- there is no coordinator-side reaction to either in M2a.
+///
+/// Task 10 fix: this is one of three `tokio::spawn` sites with no panic
+/// handling. A panic here would otherwise silently end this connection's
+/// read loop while the gRPC port stays up (a k8s liveness probe would keep
+/// reporting healthy) with no log line explaining why. There is no turn
+/// bound to any `OutboundSink` at this level -- that only happens inside
+/// `handle_inbound` below -- so recovering and logging loudly is the whole
+/// fix; there is nothing else to release.
 async fn handle_connection(
+    registry: Arc<ConnectionRegistry>,
+    deps: Arc<TurnDeps>,
+    sink: Arc<RegistryOutboundSink>,
+    credential: String,
+    inbound: Streaming<ChannelMsg>,
+    tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
+) {
+    if let Err(panic) = AssertUnwindSafe(handle_connection_body(
+        registry, deps, sink, credential, inbound, tx,
+    ))
+    .catch_unwind()
+    .await
+    {
+        tracing::error!(
+            panic = %crate::panic_message(&*panic),
+            "PANIC in handle_connection -- recovered; connection dropped. \
+             This is an operational emergency: investigate the root cause."
+        );
+    }
+}
+
+async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
     sink: Arc<RegistryOutboundSink>,
@@ -146,6 +179,15 @@ async fn handle_connection(
 /// neither ever reaches `run_turn` (there is no `TurnContext` to give it
 /// yet), so both are reported directly through the registry instead of
 /// through `sink`.
+///
+/// Task 10 fix: wrapped in `catch_unwind`. If a panic happens after
+/// `sink.bind_turn` but before `run_turn` sends its `OutboundEnd`, the
+/// adapter would otherwise get no `OutboundStart`, no `OutboundEnd` and no
+/// error -- it would simply wait forever, which is exactly the "silent
+/// drop" this codebase's design forbids. `bound` records whether
+/// `bind_turn` was reached before the panic; if so, this releases the
+/// adapter with a terminal error itself, in the same
+/// `turn_error`/`turn_setup_failed` wire shape `sink.rs` already uses.
 async fn handle_inbound(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -154,35 +196,81 @@ async fn handle_inbound(
     inbound: Inbound,
 ) {
     let turn_id = uuid::Uuid::new_v4().to_string();
+    let bound = Arc::new(AtomicBool::new(false));
 
+    let result = AssertUnwindSafe(handle_inbound_body(
+        registry,
+        deps,
+        sink.clone(),
+        instance_id.clone(),
+        inbound,
+        turn_id.clone(),
+        bound.clone(),
+    ))
+    .catch_unwind()
+    .await;
+
+    if let Err(panic) = result {
+        let message = crate::panic_message(&*panic);
+        tracing::error!(
+            turn_id = %turn_id,
+            instance_id = %instance_id,
+            panic = %message,
+            "PANIC in handle_inbound -- recovered; this is an operational emergency: investigate the root cause."
+        );
+        if bound.load(Ordering::SeqCst) {
+            let _ = sink
+                .send_end(&turn_id, "", Some(format!("internal error: {message}")))
+                .await;
+        }
+    }
+}
+
+async fn handle_inbound_body(
+    registry: Arc<ConnectionRegistry>,
+    deps: Arc<TurnDeps>,
+    sink: Arc<RegistryOutboundSink>,
+    instance_id: String,
+    inbound: Inbound,
+    turn_id: String,
+    bound: Arc<AtomicBool>,
+) {
     let provider = format!("channel:{instance_id}");
-    let principal =
-        match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
-            .await
-        {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                reject(
-                    &registry,
-                    &instance_id,
-                    &turn_id,
-                    &format!(
-                        "no identity is linked for '{}' on this channel instance",
-                        inbound.native_identity
-                    ),
-                );
-                return;
-            }
-            Err(e) => {
-                reject(
-                    &registry,
-                    &instance_id,
-                    &turn_id,
-                    &format!("looking up identity: {e}"),
-                );
-                return;
-            }
-        };
+    let principal = match kubeclaw_store::resolve_principal(
+        &deps.pool,
+        &provider,
+        &inbound.native_identity,
+    )
+    .await
+    {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                &format!(
+                    "no identity is linked for '{}' on this channel instance",
+                    inbound.native_identity
+                ),
+            );
+            return;
+        }
+        Err(e) => {
+            // Task 10 fix: log the real error (may contain query/schema
+            // fragments) but never put it on the wire to a party
+            // outside the coordinator -- send a generic, stable message
+            // instead.
+            tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                "looking up identity failed",
+            );
+            return;
+        }
+    };
 
     let conversation = match kubeclaw_store::conversation::load_or_create_conversation(
         &deps.pool,
@@ -193,11 +281,14 @@ async fn handle_inbound(
     {
         Ok(c) => c,
         Err(e) => {
+            // Same reasoning as the identity-lookup error above: full
+            // detail to the log, a generic message on the wire.
+            tracing::error!(error = %e, instance_id = %instance_id, "loading conversation failed");
             reject(
                 &registry,
                 &instance_id,
                 &turn_id,
-                &format!("loading conversation: {e}"),
+                "loading conversation failed",
             );
             return;
         }
@@ -205,8 +296,11 @@ async fn handle_inbound(
 
     // Only from here on does this turn_id exist as far as `sink` is
     // concerned -- bound immediately before the only call that can ever
-    // produce a `send_start`/`send_chunk`/`send_end` for it.
+    // produce a `send_start`/`send_chunk`/`send_end` for it. `bound` is
+    // set in lockstep so `handle_inbound`'s panic handler above knows
+    // whether it needs to release this turn itself.
     sink.bind_turn(&turn_id, &instance_id);
+    bound.store(true, Ordering::SeqCst);
     let ctx = TurnContext {
         conversation,
         principal,

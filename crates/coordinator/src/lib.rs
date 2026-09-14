@@ -23,3 +23,19 @@ pub use jobs::{
 pub use llm::{AnthropicProvider, FakeLlm, LlmProvider};
 pub use schedule::ScheduleTurnBuiltin;
 pub use turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
+
+/// Renders a caught panic payload as a short string for logging (Task 10
+/// fix: every spawned task that now recovers from a panic needs to log
+/// what it was). Handles the two payload shapes `panic!`/`.unwrap()`
+/// actually produce -- `&'static str` for a string-literal panic, `String`
+/// for a formatted one -- and falls back to a fixed label for anything
+/// else rather than failing to log at all.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}

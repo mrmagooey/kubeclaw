@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
+use futures::FutureExt;
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::{
@@ -137,17 +138,36 @@ async fn run_server() -> anyhow::Result<()> {
 /// the life of the process. A single failed poll is logged and retried on
 /// the next tick, never a reason to bring the whole coordinator down --
 /// the gRPC server serving live turns is this process's primary job.
+///
+/// Task 10 fix: each tick's body is wrapped in `catch_unwind`. This is
+/// `tokio::spawn`ed with no `JoinHandle` kept (see `run_server` below), so
+/// an unrecovered panic here would silently end scheduling for the rest of
+/// the process's life while the gRPC port stays up reporting healthy --
+/// every schedule in the deployment dead with nothing saying so. The loop
+/// already tolerates an `Err` from `fire_due_schedules`; a panic is logged
+/// just as loudly and treated the same way, not more fatally.
 async fn run_scheduler(deps: Arc<TurnDeps>) {
     let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
     loop {
         interval.tick().await;
-        match kubeclaw_coordinator::schedule::fire_due_schedules(&deps, chrono::Utc::now()).await {
-            Ok(outcomes) => {
+        let tick = std::panic::AssertUnwindSafe(
+            kubeclaw_coordinator::schedule::fire_due_schedules(&deps, chrono::Utc::now()),
+        )
+        .catch_unwind()
+        .await;
+        match tick {
+            Ok(Ok(outcomes)) => {
                 for (id, outcome) in outcomes {
                     tracing::info!(schedule_id = %id.0, outcome = ?outcome, "schedule poll fired");
                 }
             }
-            Err(e) => tracing::error!(error = %e, "fire_due_schedules failed"),
+            Ok(Err(e)) => tracing::error!(error = %e, "fire_due_schedules failed"),
+            Err(panic) => tracing::error!(
+                panic = %kubeclaw_coordinator::panic_message(&*panic),
+                "PANIC in scheduler tick -- recovered, scheduler continuing to the next tick. \
+                 This is an operational emergency: every schedule in this deployment was at \
+                 risk of silently going dead. Investigate the root cause."
+            ),
         }
     }
 }

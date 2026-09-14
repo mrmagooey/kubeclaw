@@ -153,10 +153,15 @@ async fn wait_for_port(addr: SocketAddr) {
 /// `FakeJobRunner`) so `Inbound` frames drive a real `run_turn`, not just
 /// registration/routing. Returns the `ConnectionRegistry` for white-box
 /// assertions and the `PgPool` so a test can seed identities/grants.
-async fn spawn_server(
+///
+/// Generic over `LlmProvider`, not hardcoded to `FakeLlm`: every existing
+/// call site passes a `FakeLlm` and keeps compiling unchanged, but Task
+/// 10's panic-recovery test below needs a provider that panics instead of
+/// answering, which `FakeLlm` cannot do.
+async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
     bind: SocketAddr,
     pool: PgPool,
-    llm: FakeLlm,
+    llm: L,
     canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
 ) -> Arc<ConnectionRegistry> {
     let registry = Arc::new(ConnectionRegistry::new());
@@ -489,6 +494,93 @@ async fn an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dro
     assert!(
         end.error.is_some(),
         "an unlinked identity must surface as a turn error, not a normal reply"
+    );
+    let _ = registry; // keep the registry alive for the duration of the test
+    drop(tx);
+}
+
+/// An `LlmProvider` that panics instead of answering -- the only way to
+/// exercise Task 10's `handle_inbound` panic-recovery fix without an
+/// actual bug in `run_turn`'s own call graph. `FakeLlm` (used by every
+/// other test in this file) has no way to do this, which is why
+/// `spawn_server` above was made generic rather than adding a panic mode
+/// to `FakeLlm` itself -- this is test-only behavior with exactly one
+/// caller.
+struct PanickingLlm;
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::LlmProvider for PanickingLlm {
+    async fn complete(
+        &self,
+        _req: kubeclaw_coordinator::llm::CompletionRequest,
+    ) -> anyhow::Result<kubeclaw_coordinator::llm::CompletionStream> {
+        panic!("PanickingLlm: injected panic for Task 10's handle_inbound recovery test");
+    }
+}
+
+/// Task 10 fix 2b (regression): before this fix, a panic inside
+/// `handle_inbound` after `sink.bind_turn` -- here, triggered by the LLM
+/// call `run_turn_body` makes mid-turn -- left the adapter with no
+/// `OutboundEnd` at all: it would wait on `inbound_stream.message()`
+/// forever, which is exactly the "silent drop" this codebase's design
+/// forbids. `handle_inbound`'s `catch_unwind` plus its `bound` flag must
+/// now release the adapter itself with a terminal error.
+///
+/// Without the fix, this test would hang until the `tokio::time::timeout`
+/// below elapses and then fail with "must receive a terminal message
+/// instead of hanging" -- a real failure, not a test that cannot fail.
+#[tokio::test]
+async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-panic", "cred").await;
+    link_identity_with_grants(&pool, "chan-panic", "alice-native", &[]).await;
+
+    let addr: SocketAddr = "127.0.0.1:19108".parse().unwrap();
+    let registry = spawn_server(addr, pool, PanickingLlm, HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg("chan-panic")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("a panicking turn must receive a terminal message instead of hanging");
+
+    assert!(
+        end.error.is_some(),
+        "a panic recovered mid-turn must surface as a turn error, not a normal reply"
     );
     let _ = registry; // keep the registry alive for the duration of the test
     drop(tx);
