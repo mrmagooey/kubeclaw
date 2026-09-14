@@ -654,6 +654,115 @@ async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
     );
 }
 
+/// Fix A (final review round): a schedule's buffered result that is later
+/// genuinely *redelivered* on reconnect must clear `pending_delivery` too
+/// -- not just the immediate-delivery path
+/// `a_delivered_result_clears_pending_delivery_and_the_schedule_fires_again`
+/// above already covers. Before this fix, `ConnectionRegistry::attach`'s
+/// redelivery of a buffered `OutboundEnd` was purely in-memory and never
+/// reached this column: a schedule that fired once while its channel was
+/// disconnected stayed `pending_delivery = true` forever, even after the
+/// user genuinely received the message on reconnect -- every later
+/// occurrence silently `Suppressed`, with `failed_reason` still NULL so
+/// the row looked healthy and due.
+#[tokio::test]
+async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_again() {
+    let pool = test_pool().await;
+    let (_principal, channel, schedule_id) = due_schedule_fixture_with(
+        &pool,
+        // Every second: a recurring trigger, so a second occurrence exists
+        // to fire at all. See `due_schedule_fixture_with`.
+        kubeclaw_store::schedule::Trigger::Cron("* * * * * *".to_string()),
+    )
+    .await;
+
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+
+    // Wire the exact hook `kubeclaw-coordinator`'s `run_server` wires in
+    // production (Fix A): clear `pending_delivery` for whichever
+    // schedule's `last_turn_id` names the redelivered turn.
+    let hook_pool = pool.clone();
+    registry.set_on_redelivered(Arc::new(move |turn_id: &str| {
+        let pool = hook_pool.clone();
+        let turn_id = turn_id.to_string();
+        tokio::spawn(async move {
+            kubeclaw_store::schedule::clear_pending_delivery_by_last_turn_id(&pool, &turn_id)
+                .await
+                .expect("clear_pending_delivery_by_last_turn_id");
+        });
+    }));
+
+    // Attach once, then disconnect -- the channel is genuinely down when
+    // the schedule fires below, so `route_end` (inside `fire_one`) answers
+    // `Buffered`, never `Delivered`.
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    registry.attach(channel.clone(), test_features(), tx);
+    registry.disconnect(&channel);
+    drop(rx);
+
+    let sink: Arc<dyn OutboundSink> = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(
+        registry.clone(),
+    ));
+    let mut deps = test_deps(pool.clone());
+    deps.outbound = sink;
+
+    let now = chrono::Utc::now();
+    let first = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(5)).await;
+    assert_eq!(first, FireOutcome::Ran);
+    assert!(
+        pending_delivery(&pool, schedule_id).await,
+        "an undelivered (disconnected) result must leave pending_delivery set"
+    );
+
+    // Reconnect: a fresh sender for the same instance_id. `attach`'s drain
+    // loop redelivers the buffered OutboundEnd and, per Fix A, fires the
+    // hook registered above.
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+    registry.attach(channel.clone(), test_features(), tx2);
+
+    // Positive control: the reconnected channel really did receive the
+    // buffered OutboundEnd -- not just a fake claiming it did.
+    let mut saw_end = false;
+    while let Ok(msg) = rx2.try_recv() {
+        if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(_)) =
+            msg.unwrap().payload
+        {
+            saw_end = true;
+        }
+    }
+    assert!(
+        saw_end,
+        "the reconnected channel must actually receive the buffered OutboundEnd"
+    );
+
+    // The hook runs on a spawned task, not inline inside `attach` (a
+    // synchronous, lock-holding call) -- give it a bounded number of
+    // chances to run before concluding it never cleared the flag.
+    let mut cleared = false;
+    for _ in 0..50 {
+        if !pending_delivery(&pool, schedule_id).await {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        cleared,
+        "a result genuinely redelivered on reconnect must clear pending_delivery, \
+         not leave the schedule wedged forever (Fix A)"
+    );
+
+    // Fix A's whole point: the schedule can fire again now that its prior
+    // result has genuinely reached the channel, via redelivery rather than
+    // immediate delivery.
+    let second = fire_at(&deps, schedule_id, now + chrono::Duration::seconds(30)).await;
+    assert_eq!(
+        second,
+        FireOutcome::Ran,
+        "once the buffered result was genuinely redelivered, the schedule must be able to fire again"
+    );
+}
+
 #[tokio::test]
 async fn deny_case_revoked_grant() {
     let pool = test_pool().await;

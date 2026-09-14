@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, CoordinatorMsg, Features, OutboundChunk,
@@ -49,6 +49,11 @@ type MsgKey = (String, &'static str);
 const START_KIND: &str = "start";
 const END_KIND: &str = "end";
 
+/// The redelivery observer's type -- factored out purely so
+/// `ConnectionRegistry`'s own field declaration doesn't trip clippy's
+/// `type_complexity` lint.
+type RedeliveredHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct InstanceState {
     sender: Option<mpsc::Sender<Reply>>,
     features: Features,
@@ -75,6 +80,16 @@ impl InstanceState {
 /// task) reach a channel it did not itself accept the connection for.
 pub struct ConnectionRegistry {
     instances: Mutex<HashMap<String, InstanceState>>,
+    /// Fix A (final review round): fired from `attach`'s drain loop when it
+    /// successfully redelivers a buffered *terminal* (`OutboundEnd`)
+    /// message on reconnect -- never on the immediate-delivery path, which
+    /// `fire_one`'s own `RouteOutcome::Delivered` check already handles.
+    /// `attach` is a plain, synchronous, lock-holding call, so the hook
+    /// itself must return immediately (e.g. by `tokio::spawn`ing whatever
+    /// async DB work it needs) rather than doing that work inline. `None`
+    /// by default -- a registry with nothing wired in (every test in this
+    /// module) just skips the call.
+    on_redelivered: Mutex<Option<RedeliveredHook>>,
 }
 
 impl Default for ConnectionRegistry {
@@ -87,7 +102,20 @@ impl ConnectionRegistry {
     pub fn new() -> Self {
         ConnectionRegistry {
             instances: Mutex::new(HashMap::new()),
+            on_redelivered: Mutex::new(None),
         }
+    }
+
+    /// Registers the observer `attach` calls on every successful
+    /// redelivery of a buffered `OutboundEnd`. Wired once, at process
+    /// startup (`kubeclaw-coordinator`'s `run_server`), to clear
+    /// `pending_delivery` for whichever schedule's `last_turn_id` names the
+    /// redelivered turn -- see `kubeclaw_store::schedule::
+    /// clear_pending_delivery_by_last_turn_id`. A later call replaces
+    /// rather than combines with an earlier one; production wires exactly
+    /// one.
+    pub fn set_on_redelivered(&self, hook: RedeliveredHook) {
+        *self.on_redelivered.lock().unwrap() = Some(hook);
     }
 
     /// Called when a `Session` stream's first message (`Register`) arrives.
@@ -108,7 +136,20 @@ impl ConnectionRegistry {
             // is already overwhelmed; the message stays dropped rather than
             // this call blocking every other instance's routing.
             if sender.try_send(Ok(msg)).is_ok() {
+                // Fix A: this is *redelivery* of a message this instance
+                // was already disconnected for -- the immediate-delivery
+                // path in `route`/`route_end` never reaches this loop at
+                // all. Only the terminal kind matters: `pending_delivery`
+                // (the thing the hook clears) is keyed on a turn's
+                // OutboundEnd, never its OutboundStart.
+                let is_redelivered_end = key.1 == END_KIND;
+                let turn_id = key.0.clone();
                 state.delivered.insert(key);
+                if is_redelivered_end {
+                    if let Some(hook) = self.on_redelivered.lock().unwrap().as_ref() {
+                        hook(&turn_id);
+                    }
+                }
             }
         }
     }

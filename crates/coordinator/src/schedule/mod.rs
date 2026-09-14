@@ -370,6 +370,15 @@ async fn fire_one(
     deps.outbound
         .bind_turn(&ctx.turn_id.0, &row.channel_instance);
 
+    // Fix A (final review round): records the turn_id -> schedule mapping
+    // that `ConnectionRegistry`'s redelivery hook (wired in
+    // `kubeclaw-coordinator`'s `run_server`) needs to clear
+    // `pending_delivery` when a buffered result set below is later
+    // redelivered on reconnect -- a transition the immediate
+    // `RouteOutcome::Delivered` check further down can only ever catch for
+    // a connection that was already live when this turn ran.
+    kubeclaw_store::schedule::set_last_turn_id(&deps.pool, row.id, &ctx.turn_id.0).await?;
+
     // Advanced BEFORE the turn runs, not after (Task 10's second fix, same
     // reasoning as `pending_delivery` immediately below): the guarantee is
     // "at most one attempt per due occurrence", and this occurrence stops

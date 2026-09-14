@@ -125,6 +125,36 @@ async fn run_server() -> anyhow::Result<()> {
         Arc::new(AnthropicProvider::new(broker_bare_base_url).with_keyring(keyring.clone()));
 
     let registry = Arc::new(ConnectionRegistry::new());
+
+    // Fix A (final review round): wires `ConnectionRegistry`'s redelivery
+    // observer to the store so a buffered schedule result that actually
+    // reaches its channel on reconnect clears `pending_delivery` -- the
+    // transition `fire_one`'s own `RouteOutcome::Delivered` check can only
+    // ever catch for a connection that was already live *when the schedule
+    // fired*. The hook itself must not block `attach` (a synchronous,
+    // lock-holding call), so it only ever spawns the async DB write and
+    // returns immediately.
+    {
+        let hook_pool = pool.clone();
+        registry.set_on_redelivered(Arc::new(move |turn_id: &str| {
+            let pool = hook_pool.clone();
+            let turn_id = turn_id.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = kubeclaw_store::schedule::clear_pending_delivery_by_last_turn_id(
+                    &pool, &turn_id,
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        turn_id = %turn_id,
+                        "failed to clear pending_delivery after a redelivered schedule result"
+                    );
+                }
+            });
+        }));
+    }
+
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
 
     let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> =

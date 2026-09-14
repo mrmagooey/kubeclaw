@@ -245,6 +245,48 @@ pub async fn set_pending_delivery(
     Ok(())
 }
 
+/// Records which turn a schedule's most recent firing produced. Written by
+/// `fire_one` (crates/coordinator/src/schedule/mod.rs) the moment it binds
+/// the turn -- this is the turn_id -> schedule mapping
+/// `clear_pending_delivery_by_last_turn_id` below reads back from the
+/// other direction, so that a redelivery `ConnectionRegistry::attach`
+/// observes (which only ever carries a bare `turn_id`, never a schedule
+/// id) can be traced back to the schedule that must have its
+/// `pending_delivery` cleared (Fix A, final review round).
+pub async fn set_last_turn_id(pool: &PgPool, id: ScheduleId, turn_id: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE schedule SET last_turn_id = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(turn_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Fix A (final review round): `ConnectionRegistry::attach`'s redelivery of
+/// a buffered terminal (`OutboundEnd`) message is purely in-memory and
+/// never otherwise reaches this table -- without this call, a schedule
+/// that fired while its channel was disconnected stays
+/// `pending_delivery = true` forever even after the user genuinely
+/// receives the message on reconnect, silently suppressing every later
+/// occurrence with `failed_reason` still NULL so the row looks healthy and
+/// due. Looked up by `last_turn_id` (set by `set_last_turn_id` above), the
+/// only mapping from a bare `turn_id` back to its owning schedule. A no-op
+/// if no schedule's `last_turn_id` matches, or it is already `false` --
+/// this is a hook fired on every redelivered `OutboundEnd`, not just the
+/// ones that happen to be schedule-originated turns.
+pub async fn clear_pending_delivery_by_last_turn_id(
+    pool: &PgPool,
+    turn_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE schedule SET pending_delivery = false WHERE last_turn_id = $1 AND pending_delivery = true",
+    )
+    .bind(turn_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Moves `next_fire_at` past `now` once a schedule has actually fired
 /// (Task 10's second defect: nothing anywhere ever did this, so
 /// `due_schedules` kept finding the same row due on every single poll,

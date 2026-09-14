@@ -1,0 +1,22 @@
+-- crates/store/migrations/0009_schedule_last_turn_id.sql
+
+-- Final-review Fix A: `ConnectionRegistry::attach` (crates/coordinator/
+-- src/channel/registry.rs) really does redeliver a buffered terminal
+-- message on reconnect, but that redelivery is purely in-memory -- it
+-- never touches this table. The only production clear of
+-- `pending_delivery` was the immediate-delivery path in `fire_one`
+-- (crates/coordinator/src/schedule/mod.rs), gated on
+-- `RouteOutcome::Delivered` from the send made *while `fire_one` itself
+-- ran*. A schedule that fires while its channel is disconnected sets
+-- `pending_delivery = true` (correctly, per M2a spec §6.3) and gets
+-- `Buffered` back -- but once the channel reconnects and the buffered
+-- result is redelivered, nothing clears the flag: every later occurrence
+-- of that schedule is silently `Suppressed` forever, with `failed_reason`
+-- still NULL so the row looks healthy and due.
+--
+-- `last_turn_id` is the turn_id -> schedule mapping that did not exist
+-- before this. `fire_one` writes it the moment it binds the turn; the
+-- redelivery hook wired in `kubeclaw-coordinator`'s `run_server` reads it
+-- back to know which schedule's `pending_delivery` to clear. Nullable: a
+-- schedule that has never fired has no turn to point at yet.
+ALTER TABLE schedule ADD COLUMN last_turn_id TEXT;
