@@ -268,9 +268,10 @@ async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_contr
 }
 
 use kubeclaw_coordinator::jobs::FakeJobRunner;
-use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::schedule::{fire_due_schedules, FireOutcome};
+use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
+use kubeclaw_coordinator::schedule::{fire_due_schedules, run_scheduler, FireOutcome};
 use kubeclaw_coordinator::turn::{OutboundSink, TurnDeps};
+use kubeclaw_coordinator::LlmProvider;
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::schedule::create_schedule;
 use std::collections::HashMap;
@@ -1075,4 +1076,100 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
             .any(|t| t.name == kubeclaw_coordinator::schedule::SCHEDULE_TURN_TOOL),
         "schedule_turn must be invisible to an unauthorized (never-granted) principal"
     );
+}
+
+/// An `LlmProvider` that panics instead of answering. Same shape as
+/// `channel_service.rs`'s `PanickingLlm` -- the only way to drive a real
+/// panic through `fire_one` -> `run_turn` without an actual bug in
+/// `run_turn`'s own call graph -- duplicated rather than imported because
+/// each file under `tests/` compiles as its own crate and this repo has no
+/// shared `tests/support` module for the two to import a common type from.
+struct PanickingLlm;
+
+#[async_trait::async_trait]
+impl LlmProvider for PanickingLlm {
+    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        panic!("PanickingLlm: injected panic for run_scheduler's panic-recovery regression test");
+    }
+}
+
+/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
+/// lines into a shared buffer instead of stdout. Used only by the
+/// regression test below, so it can assert on the exact "PANIC in
+/// scheduler tick" line rather than on timing alone -- the loop merely not
+/// having reached a second tick yet would look identical to a real
+/// recovery if all this test checked was `!handle.is_finished()`.
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Task 10 fix-round-2 regression test for the highest-consequence of the
+/// three Task 10 panic-recovery sites: `run_scheduler`'s `catch_unwind`
+/// wrapping each poll tick. Before that fix, a panic mid-tick would unwind
+/// straight through the `tokio::spawn`ed task with no `JoinHandle` kept by
+/// `run_server`, silently ending scheduling for the rest of the process's
+/// life while the gRPC port stayed up reporting healthy -- every schedule
+/// in the deployment dead with nothing saying so.
+///
+/// `run_scheduler` moved from the `kubeclaw-coordinator` binary into this
+/// library crate (see its doc comment in `src/schedule/mod.rs`) precisely
+/// so this test, living in `tests/` and therefore only able to see the
+/// library crate's public API, could call it directly -- a `src/bin/`
+/// binary's private functions are otherwise unreachable from here.
+///
+/// Reuses `due_schedule_fixture` and `test_deps` from the rest of this
+/// file, swapping in `PanickingLlm` for `llm` -- the same fixtures every
+/// other `fire_one`/`fire_due_schedules` test in this file already uses.
+#[tokio::test]
+async fn run_scheduler_survives_a_panicking_tick_and_keeps_polling() {
+    let log_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturingWriter(log_buf.clone()))
+        .with_ansi(false)
+        .finish();
+    let _tracing_guard = tracing::subscriber::set_default(subscriber);
+
+    let pool = test_pool().await;
+    let (_principal, _channel, _schedule_id) = due_schedule_fixture(&pool).await;
+    let mut deps = test_deps(pool.clone());
+    deps.llm = Arc::new(PanickingLlm);
+    let deps = Arc::new(deps);
+
+    let handle = tokio::spawn(run_scheduler(deps));
+
+    // `SCHEDULE_POLL_INTERVAL` is 5s and `run_scheduler`'s
+    // `tokio::time::interval` runs on the real clock (nothing to
+    // fast-forward with a paused-time runtime here) -- 7s comfortably
+    // clears one full tick plus the panicking turn and the log write.
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+
+    assert!(
+        !handle.is_finished(),
+        "run_scheduler must still be running after a panicking tick -- a panic that escaped \
+         its catch_unwind would permanently kill scheduling while the gRPC port stayed up"
+    );
+
+    let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    assert!(
+        log.contains("PANIC in scheduler tick"),
+        "the recovered panic must be logged as the operational emergency it is; got: {log}"
+    );
+
+    handle.abort();
 }
