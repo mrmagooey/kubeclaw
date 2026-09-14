@@ -367,6 +367,13 @@ pub fn seed_e2e_fixture(
         "-i",
         "--image=kubeclaw-coordinator:e2e",
         "--image-pull-policy=Never",
+        // `seed-e2e-fixture` refuses to run at all without this (Task 10
+        // fix): it is test-only surface that bypasses the coordinator's
+        // own authz path, and the release binary ships it with no feature
+        // exclusion, so an explicit opt-in env var is the only thing that
+        // keeps it from ever being pointed at a real database. Only the
+        // e2e harness -- here -- sets it.
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
         "--command",
         "--",
         "kubeclaw-coordinator",

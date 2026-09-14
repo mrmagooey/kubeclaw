@@ -25,6 +25,13 @@ const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_se
 
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
 
+/// The explicit opt-in gate for `seed-e2e-fixture` (Task 10 fix). A plain
+/// function, not inlined into `main`, so the exact-match condition (not
+/// merely "some truthy string") has a unit test.
+fn seed_fixture_allowed() -> bool {
+    std::env::var("KUBECLAW_ALLOW_SEED_FIXTURE").as_deref() == Ok("1")
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
@@ -39,6 +46,22 @@ async fn main() -> anyhow::Result<()> {
     let _prog = argv.next();
     if let Some(cmd) = argv.next() {
         if cmd == "seed-e2e-fixture" {
+            // Task 10 fix: this subcommand inserts role/role_permission/
+            // role_binding rows granting `invoke` on any resource to any
+            // principal, bypassing the coordinator's own authz path
+            // entirely, and its `DELETE FROM "user"` is scoped only by a
+            // CLI flag with no confirmation. The release Dockerfile builds
+            // this exact binary with no feature exclusion, so the only
+            // thing standing between a real production database and this
+            // surface is this explicit opt-in env var -- checked before
+            // any argument parsing that could have side effects.
+            if !seed_fixture_allowed() {
+                anyhow::bail!(
+                    "seed-e2e-fixture is test-only surface and must never be pointed at a real \
+                     database; set KUBECLAW_ALLOW_SEED_FIXTURE=1 to run it (the e2e harness sets \
+                     this itself)"
+                );
+            }
             let args = SeedFixtureArgs::parse_from(
                 std::iter::once("kubeclaw-coordinator seed-e2e-fixture".to_string()).chain(argv),
             );
@@ -463,5 +486,31 @@ mod tests {
     fn parse_register_tool_rejects_a_spec_with_too_few_colons() {
         assert!(parse_register_tool("only-one-part").is_err());
         assert!(parse_register_tool("name:image-no-credential").is_err());
+    }
+
+    /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in
+    /// this binary touches it, so this is safe without a lock (unlike
+    /// `config.rs`'s tests, which share eight vars across several tests).
+    #[test]
+    fn seed_fixture_allowed_requires_exactly_the_opt_in_value() {
+        std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
+        assert!(
+            !seed_fixture_allowed(),
+            "must default to disallowed when the var is unset"
+        );
+
+        std::env::set_var("KUBECLAW_ALLOW_SEED_FIXTURE", "true");
+        assert!(
+            !seed_fixture_allowed(),
+            "must reject a truthy-looking value that isn't exactly \"1\""
+        );
+
+        std::env::set_var("KUBECLAW_ALLOW_SEED_FIXTURE", "1");
+        assert!(
+            seed_fixture_allowed(),
+            "must allow the documented exact opt-in value"
+        );
+
+        std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
     }
 }

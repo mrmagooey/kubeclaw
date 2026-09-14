@@ -10,7 +10,7 @@ use std::path::PathBuf;
 /// `e2e/manifests/coordinator.yaml` already staked out five more env vars
 /// for the turn loop, blob server and Job runner this task finishes
 /// wiring. This struct now reads the full surface that manifest sets.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CoordinatorConfig {
     pub grpc_bind: SocketAddr,
     pub database_url: String,
@@ -51,6 +51,25 @@ pub struct CoordinatorConfig {
     /// all (Task 10 review fix -- see `build_job_spec`'s `dns_ip` doc
     /// comment).
     pub restricted_dns_ip: String,
+}
+
+/// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
+/// normally carries a password (Task 10 fix). No call site logs this via
+/// `{:?}` today, but a derived `Debug` would silently start leaking it the
+/// moment one did -- insurance now is cheaper than an incident later.
+impl std::fmt::Debug for CoordinatorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoordinatorConfig")
+            .field("grpc_bind", &self.grpc_bind)
+            .field("database_url", &"<redacted>")
+            .field("blob_bind", &self.blob_bind)
+            .field("namespace", &self.namespace)
+            .field("catalog_path", &self.catalog_path)
+            .field("keyring_path", &self.keyring_path)
+            .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
+            .field("restricted_dns_ip", &self.restricted_dns_ip)
+            .finish()
+    }
 }
 
 impl CoordinatorConfig {
@@ -171,6 +190,32 @@ mod tests {
         assert_eq!(config.blob_bind, "0.0.0.0:9001".parse().unwrap());
         assert_eq!(config.restricted_dns_ip, "10.96.0.53");
         clear_all();
+    }
+
+    #[test]
+    fn debug_redacts_the_database_url_but_still_prints_other_fields() {
+        let config = CoordinatorConfig {
+            grpc_bind: "0.0.0.0:9000".parse().unwrap(),
+            database_url: "postgres://u:super-secret-password@postgres:5432/kubeclaw".to_string(),
+            blob_bind: "0.0.0.0:9001".parse().unwrap(),
+            namespace: "kubeclaw-e2e-namespace-marker".to_string(),
+            catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
+            keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
+            broker_anthropic_base_url: "http://broker/anthropic".to_string(),
+            restricted_dns_ip: "10.96.0.53".to_string(),
+        };
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("super-secret-password"),
+            "the DSN's password must never appear in Debug output: {debug}"
+        );
+        // Positive control: without this, a `Debug` impl that printed
+        // nothing at all (or panicked and got caught elsewhere) would also
+        // satisfy the assertion above for the wrong reason.
+        assert!(
+            debug.contains("kubeclaw-e2e-namespace-marker"),
+            "an unrelated field must still print normally: {debug}"
+        );
     }
 
     #[test]
