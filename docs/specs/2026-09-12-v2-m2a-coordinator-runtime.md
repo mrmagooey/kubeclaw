@@ -236,6 +236,31 @@ as the top inheritance risk.
 3. **No explicit per-principal schedule count cap.** Quota bounds the *rate* of
    creation and firing, which bounds cost. A count cap is cheap to add if the
    rate bound proves insufficient.
+4. **Signature verification is not implemented.** `signed_payload` is never
+   verified; `channel_manifest.verified_identity` is never read except by the
+   fail-closed guard added in the M2a closeout. Any channel needing verified
+   end-user identity must wait for M2c, when Slack and Signal bring real
+   signing schemes to validate against. Consequence today: a channel adapter
+   that is authenticated can assert any `native_identity` linked to its own
+   channel instance — bounded by that channel's RBAC ceiling, but unverified
+   within it. Mitigated by the closeout guard, which refuses turns outright on
+   any channel whose manifest demands verification.
+5. **The anonymous-principal fallback is not implemented.** Architecture spec
+   §4.2 and §7 step 3 require an unresolved identity to become the built-in
+   `anonymous` principal with a conversation and zero tools. The coordinator
+   rejects the turn instead. No `anonymous` principal row or sentinel exists
+   (see the doc comment on `resolve_principal` in `crates/store/src/lib.rs`,
+   which names the coordinator as the owner of this fallback). Deferred to
+   M2b. Consequence: an unlinked user gets an error rather than a degraded,
+   tool-less session.
+6. **Feature negotiation is inert.** Architecture spec §6.1 requires that a
+   channel declaring `streaming: false` receive one buffered `OutboundEnd`
+   rather than each adapter faking it. `ConnectionRegistry::features()` is
+   called only by its own unit test; production streams unconditionally.
+   Deferred to M2b. Consequence: a non-streaming adapter must discard chunk
+   messages itself, which the M1 reference HTTP adapter already does — so no
+   adapter is broken today, but the contract is not enforced by the
+   coordinator.
 
 ## 10. Testing
 
