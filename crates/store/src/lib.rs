@@ -36,3 +36,27 @@ pub async fn resolve_principal(
             .await?;
     Ok(row.map(PrincipalId))
 }
+
+/// Whether this channel instance's manifest demands verified end-user
+/// identity (`channel_manifest.verified_identity`, joined through
+/// `channel_instance.type`).
+///
+/// Returns `false` when the instance has no row at all: an instance that
+/// does not exist cannot demand verification, and the caller's own
+/// identity lookup will fail for it moments later anyway. Note this is
+/// NOT a fail-open default for a *known* channel -- the column is
+/// `NOT NULL`, so a real instance always yields its manifest's real value.
+pub async fn channel_requires_verified_identity(
+    pool: &PgPool,
+    channel_instance_id: &str,
+) -> anyhow::Result<bool> {
+    let row: Option<bool> = sqlx::query_scalar(
+        "SELECT m.verified_identity \
+         FROM channel_instance i JOIN channel_manifest m ON m.type = i.type \
+         WHERE i.id = $1",
+    )
+    .bind(channel_instance_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or(false))
+}

@@ -69,6 +69,32 @@ async fn insert_channel(pool: &PgPool, id: &str, credential: &str) {
     .expect("insert channel_instance");
 }
 
+/// `insert_channel`, but with the manifest's `verified_identity` set to
+/// `true` -- a channel that demands its end-user identity claims be
+/// cryptographically verified.
+async fn insert_channel_requiring_verified_identity(pool: &PgPool, id: &str, credential: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
+         VALUES ($1, $2, 'brokered', true, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .bind(credential)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
 /// Links a channel-native identity to a fresh, fully-granted principal:
 /// `resolve_principal` will find it, and every tool named in `tool_names`
 /// is both granted to the user and ceilinged in by the channel instance
@@ -583,5 +609,161 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
         "a panic recovered mid-turn must surface as a turn error, not a normal reply"
     );
     let _ = registry; // keep the registry alive for the duration of the test
+    drop(tx);
+}
+
+/// The fail-closed guard for unimplemented signature verification
+/// (architecture spec §7 step 2; M2a accepted risk, deferred to M2c).
+///
+/// A channel whose manifest sets `verified_identity = true` is asserting
+/// "trust my claim about which user this is, I have signed it". The
+/// coordinator cannot check that signature -- `signed_payload` is verified
+/// nowhere -- so it must refuse the turn rather than silently trust an
+/// unverified claim. Before the guard existed, `verified_identity` was read
+/// by nothing at all, so an operator who set it got exactly no verification
+/// while believing identities were checked.
+#[tokio::test]
+async fn a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_verified_identity(&pool, "chan-verified", "cred").await;
+    // The identity IS linked and fully resolvable -- so a refusal here can
+    // only come from the verified_identity guard, never from a failed
+    // identity lookup.
+    link_identity_with_grants(&pool, "chan-verified", "alice-native", &[]).await;
+
+    let addr: SocketAddr = "127.0.0.1:19112".parse().unwrap();
+    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg("chan-verified")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            // Even a non-empty signed_payload must not help: nothing
+            // verifies it, which is the entire point of the guard.
+            signed_payload: vec![1, 2, 3],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("a refused turn must still receive a terminal message instead of hanging");
+
+    let err = end
+        .error
+        .expect("a channel demanding verified identity must be refused, not answered");
+    assert!(
+        err.message.contains("verified identity"),
+        "the refusal should name the reason: {err:?}"
+    );
+    assert!(
+        end.text.is_empty(),
+        "the turn must never have run -- any reply text means the guard let it through: {:?}",
+        end.text
+    );
+    let _ = registry;
+    drop(tx);
+}
+
+/// Positive control for the test above, and the reason it cannot pass
+/// vacuously: an otherwise-identical channel with `verified_identity =
+/// false` must still complete a turn normally. Without this, the refusal
+/// test would also pass if the coordinator had simply stopped processing
+/// every inbound message.
+#[tokio::test]
+async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-unverified", "cred").await;
+    link_identity_with_grants(&pool, "chan-unverified", "alice-native", &[]).await;
+
+    let addr: SocketAddr = "127.0.0.1:19113".parse().unwrap();
+    // A real scripted reply, so this control proves the turn RAN to
+    // completion -- an empty script errors out, which would make the
+    // control fail for a reason unrelated to the guard under test.
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello alice".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let registry = spawn_server(addr, pool, llm, HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg("chan-unverified")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("an ordinary channel must complete its turn");
+
+    assert!(
+        end.error.is_none(),
+        "a channel that does not demand verified identity must not be refused: {:?}",
+        end.error
+    );
+    assert_eq!(
+        end.text, "hello alice",
+        "the control must show the turn ran to completion, not merely that it wasn't refused"
+    );
+    let _ = registry;
     drop(tx);
 }

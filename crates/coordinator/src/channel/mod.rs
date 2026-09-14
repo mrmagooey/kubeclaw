@@ -219,8 +219,15 @@ async fn handle_inbound(
             "PANIC in handle_inbound -- recovered; this is an operational emergency: investigate the root cause."
         );
         if bound.load(Ordering::SeqCst) {
+            // Generic on the wire, detail in the log above -- the same rule
+            // `run_turn` and the identity/conversation failure paths follow,
+            // and that `broker::proxy`'s `opaque_error` enforces. A panic
+            // payload is arbitrary internal text (file paths, struct
+            // contents, assertion messages) and is exactly the kind of
+            // reconnaissance material that must not reach a party outside
+            // the coordinator.
             let _ = sink
-                .send_end(&turn_id, "", Some(format!("internal error: {message}")))
+                .send_end(&turn_id, "", Some("internal error".to_string()))
                 .await;
         }
     }
@@ -235,6 +242,67 @@ async fn handle_inbound_body(
     turn_id: String,
     bound: Arc<AtomicBool>,
 ) {
+    // FAIL-CLOSED PLACEHOLDER for unimplemented signature verification.
+    //
+    // Architecture spec §7 step 2 requires that when a channel's manifest
+    // sets `verified_identity`, the coordinator verify the `Inbound`'s
+    // `signed_payload` before trusting `native_identity`. That verification
+    // DOES NOT EXIST: `signed_payload` is read nowhere in this crate, and
+    // until this guard `verified_identity` was read nowhere either -- it was
+    // written by the fixture seeder and consulted by nothing. An operator who
+    // set it would therefore have got exactly no verification, silently,
+    // while believing identities were being checked.
+    //
+    // Refusing the turn is the only honest behaviour available: the channel
+    // is asserting "trust my claim about which user this is, I have signed
+    // it", and the coordinator cannot check that signature. Accepting it
+    // would let an authenticated adapter assert any `native_identity` linked
+    // to its instance -- bounded by the channel's RBAC ceiling, but
+    // unverified within it.
+    //
+    // The correct fix is to implement the verification, deferred to M2c when
+    // Slack and Signal bring real signing schemes to validate against. See
+    // the accepted-risks section of the M2a spec. Remove this guard as part
+    // of that work -- not before.
+    match kubeclaw_store::channel_requires_verified_identity(&deps.pool, &instance_id).await {
+        Ok(true) => {
+            tracing::error!(
+                instance_id = %instance_id,
+                "REFUSING TURN: this channel's manifest sets verified_identity=true, but \
+                 signed_payload verification is NOT IMPLEMENTED (M2a accepted risk, deferred \
+                 to M2c). This turn is being refused deliberately, fail-closed -- it is not a \
+                 transient error. Either implement verification or set verified_identity=false \
+                 for this channel type, understanding that its identity claims are then \
+                 unverified."
+            );
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                "this channel requires verified identity, which is not available",
+            );
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            // Fail closed here too: if we cannot determine whether this
+            // channel demands verification, we must not assume it doesn't.
+            tracing::error!(
+                error = %e,
+                instance_id = %instance_id,
+                "could not determine whether this channel requires verified identity; \
+                 refusing the turn rather than assuming it does not"
+            );
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                "this channel requires verified identity, which is not available",
+            );
+            return;
+        }
+    }
+
     let provider = format!("channel:{instance_id}");
     let principal = match kubeclaw_store::resolve_principal(
         &deps.pool,
