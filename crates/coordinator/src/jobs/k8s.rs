@@ -1,10 +1,11 @@
 //! The real `JobRunner`: mints a capability token, submits a Kubernetes
-//! `Job`, attaches to feed the tool its stdin JSON and collect stdout/
-//! stderr (the same contract `conformance/tool/src/lib.rs` exercises over a
-//! Docker pipe — this is that same contract over a real cluster), waits for
-//! the pod to finish, and reaps the Job. No warm pod pool: architecture spec
-//! §7.1 accepts the 2-10s+ Job-start latency this implies and explicitly
-//! defers a pool "until a real workload demands it measured, not guessed".
+//! `Job`, attaches to feed the tool its stdin JSON (the same contract
+//! `conformance/tool/src/lib.rs` exercises over a Docker pipe — this is
+//! that same contract over a real cluster), waits for the pod to finish,
+//! reads its output back via `pods/log`, and reaps the Job. No warm pod
+//! pool: architecture spec §7.1 accepts the 2-10s+ Job-start latency this
+//! implies and explicitly defers a pool "until a real workload demands it
+//! measured, not guessed".
 
 use super::{
     credential_ids, tail, JobResult, JobRunner, ToolInvocation, ToolManifestRow,
@@ -14,13 +15,13 @@ use anyhow::Context;
 use async_trait::async_trait;
 use k8s_openapi::api::batch::v1::Job as K8sJob;
 use k8s_openapi::api::core::v1::{Pod, Secret};
-use kube::api::{Api, AttachParams, DeleteParams, PostParams};
+use kube::api::{Api, AttachParams, DeleteParams, LogParams, PostParams};
 use kube::core::params::PropagationPolicy;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_store::PrincipalId;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::time::{sleep, timeout};
 
 /// Bounded wait for `activeDeadlineSeconds` plus this much slack, so the
@@ -30,6 +31,24 @@ use tokio::time::{sleep, timeout};
 /// than relying on either alone.
 const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Whether this Pod's tool container has genuinely started running (or ran
+/// and finished), as opposed to never having started at all.
+///
+/// Split out of `wait_for_pod` purely so it can be unit-tested against the
+/// exact Pod JSON a live cluster produces -- the distinguishing case is a
+/// sub-second transient that is impractical to reproduce in a test any
+/// other way. See `wait_for_pod` for why the distinction matters.
+fn container_has_really_run(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|cs| cs.first())
+        .and_then(|cs| cs.state.as_ref())
+        .is_some_and(|s| {
+            s.running.is_some() || s.terminated.as_ref().is_some_and(|t| t.started_at.is_some())
+        })
+}
 
 /// For each credential the tool declares, look up its catalog entry and
 /// fold in that entry's `base_url_envs` — the env vars a tool's own SDK
@@ -138,6 +157,24 @@ pub fn build_job_spec(
     inv: &ToolInvocation,
     token_secret_name: &str,
     base_url_envs: &BTreeMap<String, String>,
+    // Task 10 fix: `dnsPolicy`/`dnsConfig` were entirely absent from this
+    // spec, which meant every tool Job used Kubernetes' default
+    // `ClusterFirst` policy -- resolving hostnames via kube-system's
+    // kube-dns. `e2e/manifests/networkpolicy.yaml`'s egress allow-list
+    // (matched by `kubeclaw.io/workload: "true"`, set below) only permits
+    // DNS to the `restricted-dns` Pod, never to kube-dns, so every tool's
+    // attempt to resolve `TOOL_BASE_URL`'s hostname would silently time
+    // out -- a gap invisible to `spec_tests` below (they never run a real
+    // pod) and only surfaced by actually driving a tool call through a
+    // real cluster (this task). `dns_ip` is the restricted-dns Service's
+    // ClusterIP, pinned by the operator's install (e2e/manifests/
+    // restricted-dns.yaml pins it to 10.96.0.53 for minikube's default
+    // service CIDR) -- exactly the same pinned-IP escape hatch
+    // e2e/manifests/coordinator.yaml's own NetworkPolicy already uses for
+    // the Kubernetes API server, for the identical reason: a pod that
+    // cannot resolve names via kube-dns cannot discover this address any
+    // other way.
+    dns_ip: &str,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = job_name(&tool.name, &inv.turn_id, job_id);
 
@@ -195,6 +232,8 @@ pub fn build_job_spec(
                 "spec": {
                     "automountServiceAccountToken": false,
                     "restartPolicy": "Never",
+                    "dnsPolicy": "None",
+                    "dnsConfig": { "nameservers": [dns_ip] },
                     "securityContext": {
                         "runAsNonRoot": true,
                         "runAsUser": 65532,
@@ -297,6 +336,10 @@ pub struct K8sJobRunner {
     namespace: String,
     keyring: KeyRing,
     catalog: Catalog,
+    /// The restricted-DNS Service's ClusterIP -- see `build_job_spec`'s
+    /// `dns_ip` parameter doc comment for why every tool Job needs this
+    /// pinned rather than discovered.
+    dns_ip: String,
 }
 
 impl K8sJobRunner {
@@ -305,12 +348,14 @@ impl K8sJobRunner {
         namespace: String,
         keyring: KeyRing,
         catalog: Catalog,
+        dns_ip: String,
     ) -> Self {
         K8sJobRunner {
             client,
             namespace,
             keyring,
             catalog,
+            dns_ip,
         }
     }
 
@@ -370,6 +415,7 @@ impl K8sJobRunner {
             inv,
             &secret_name,
             &base_url_envs,
+            &self.dns_ip,
         )?;
         let job_name = job_spec
             .metadata
@@ -385,13 +431,13 @@ impl K8sJobRunner {
     }
 
     /// Waits for the Job's pod to exist and start, attaches to feed it the
-    /// invocation JSON on stdin and drain stdout/stderr (mirroring
-    /// `conformance/tool`'s Docker-pipe approach over the real cluster
-    /// attach API instead), then waits for the container to actually
-    /// terminate so its exit code is available. The whole sequence runs
-    /// under `run()`'s single outer timeout — a pod that never leaves
-    /// `Pending` (no node, image pull stuck) times out exactly the same way
-    /// a started-but-hung tool process does.
+    /// invocation JSON on stdin (mirroring `conformance/tool`'s Docker-pipe
+    /// approach over the real cluster attach API instead), waits for the
+    /// container to actually terminate so its exit code is available, then
+    /// reads its output back via `pods/log`. The whole sequence runs under
+    /// `run()`'s single outer timeout — a pod that never leaves `Pending`
+    /// (no node, image pull stuck) times out exactly the same way a
+    /// started-but-hung tool process does.
     async fn run_and_collect(
         &self,
         job_name: &str,
@@ -399,9 +445,10 @@ impl K8sJobRunner {
     ) -> anyhow::Result<JobResult> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
         let pod_name = self.wait_for_pod(&pods, job_name).await?;
-        let (stdout, stderr) = self.attach_and_drain(&pods, &pod_name, inv).await?;
+        self.attach_and_feed_stdin(&pods, &pod_name, inv).await?;
         let exit_code = self.wait_for_exit_code(&pods, &pod_name).await?;
-        Ok(interpret_completion(exit_code, &stdout, &stderr))
+        let output = self.fetch_output(&pods, &pod_name).await;
+        Ok(interpret_completion(exit_code, &output, &output))
     }
 
     async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<String> {
@@ -415,7 +462,46 @@ impl K8sJobRunner {
                     .as_ref()
                     .and_then(|s| s.phase.clone())
                     .unwrap_or_default();
-                if phase == "Running" || phase == "Succeeded" || phase == "Failed" {
+                // Task 10 fix, found by actually running this against a live
+                // cluster: a Pod stuck `Pending` on a stuck image pull
+                // doesn't always stay `Pending` until this runner's own
+                // outer timeout -- Kubernetes' own `activeDeadlineSeconds`
+                // (set in `build_job_spec`, deliberately shorter than this
+                // runner's outer timeout; see `TIMEOUT_SLACK`'s doc comment)
+                // kills the Job first, flipping the Pod straight to `Failed`
+                // with no container ever having run. This runner would then
+                // attach to a Pod with nothing to attach to, and the
+                // apiserver answers the WebSocket upgrade with a bare
+                // `500 Internal Server Error` -- surfacing as an ordinary
+                // attach failure instead of the `Timeout` this scenario
+                // actually is.
+                //
+                // The subtlety, observed directly on a live cluster: a
+                // container killed before it ever started still gets a
+                // SYNTHETIC `terminated` state, so testing `terminated
+                // .is_some()` does not exclude it. The real transition is
+                //
+                //     phase=Failed started=false state={"terminated":{
+                //       "exitCode":137,"finishedAt":null,"startedAt":null,
+                //       "reason":"ContainerStatusUnknown",
+                //       "message":"The container could not be located when
+                //                  the pod was terminated"}}
+                //
+                // visible for well under a second before the Pod is deleted
+                // outright, which is why a slow poll never sees it and this
+                // failed intermittently. `started_at` is the honest
+                // discriminator and the one used here: a container that
+                // genuinely ran always carries one, and a container killed
+                // before it started never does. Preferred over matching
+                // `reason == "ContainerStatusUnknown"`, which is a
+                // Kubernetes implementation detail rather than a contract.
+                //
+                // Keeping a killed-before-it-ever-ran Pod indistinguishable
+                // from one still stuck `Pending` means both fall through to
+                // `run()`'s own outer `tokio::time::timeout`, exactly as
+                // `run_and_collect`'s doc comment already promises.
+                let container_ran = container_has_really_run(&pod);
+                if phase == "Running" || container_ran {
                     return pod.metadata.name.context("pod had no name");
                 }
             }
@@ -423,20 +509,18 @@ impl K8sJobRunner {
         }
     }
 
-    async fn attach_and_drain(
+    /// Feeds the invocation JSON to the tool over its Job pod's stdin via
+    /// `Api::attach` — the only Kubernetes primitive that can write to a
+    /// running container's stdin at all. Does not read the attach stream's
+    /// own stdout/stderr back; see `fetch_output`'s doc comment for why.
+    async fn attach_and_feed_stdin(
         &self,
         pods: &Api<Pod>,
         pod_name: &str,
         inv: &ToolInvocation,
-    ) -> anyhow::Result<(String, String)> {
+    ) -> anyhow::Result<()> {
         let mut attached = pods
-            .attach(
-                pod_name,
-                &AttachParams::default()
-                    .stdin(true)
-                    .stdout(true)
-                    .stderr(true),
-            )
+            .attach(pod_name, &AttachParams::default().stdin(true))
             .await
             .context("attaching to tool pod")?;
 
@@ -450,16 +534,28 @@ impl K8sJobRunner {
             // the tool contract expects exactly one JSON object on stdin,
             // never a stream it has to know when to stop reading.
         }
+        Ok(())
+    }
 
-        let mut stdout = String::new();
-        if let Some(mut out) = attached.stdout() {
-            out.read_to_string(&mut stdout).await.ok();
-        }
-        let mut stderr = String::new();
-        if let Some(mut err) = attached.stderr() {
-            err.read_to_string(&mut stderr).await.ok();
-        }
-        Ok((stdout, stderr))
+    /// Reads the tool's output back via `pods/log` (Task 10 fix, found by
+    /// actually running this against a live cluster) instead of draining
+    /// the attach stream's own stdout/stderr handles the way this function
+    /// originally did: `tool-http-get` is a single HTTP round trip, fast
+    /// enough that the container can write its output and exit before
+    /// `Api::attach`'s websocket handshake even finishes — at which point
+    /// there is no "live" stream left for that connection to capture, and
+    /// every invocation silently came back as an empty result.
+    /// `e2e/tests/egress.rs`'s own `job_logs` already reads output this
+    /// same way, for the same reason (its `feed_stdin` discards the attach
+    /// stream's stdout/stderr entirely). `pods/log` has no separate
+    /// stdout/stderr channels — the container runtime interleaves them
+    /// into one log — so `run_and_collect` passes this same text as both
+    /// of `interpret_completion`'s parameters: the JSON result the tool
+    /// contract requires on success, or its diagnostic output on failure.
+    async fn fetch_output(&self, pods: &Api<Pod>, pod_name: &str) -> String {
+        pods.logs(pod_name, &LogParams::default())
+            .await
+            .unwrap_or_default()
     }
 
     async fn wait_for_exit_code(&self, pods: &Api<Pod>, pod_name: &str) -> anyhow::Result<i32> {
@@ -547,6 +643,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &envs,
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -571,6 +668,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &envs,
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -606,6 +704,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -634,6 +733,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &envs,
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -699,6 +799,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &envs,
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -724,6 +825,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -743,6 +845,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -751,6 +854,36 @@ mod spec_tests {
         assert!(!mounts
             .iter()
             .any(|m| m["mountPath"] == serde_json::json!("/workspace")));
+    }
+
+    #[test]
+    fn the_pod_pins_the_restricted_dns_ip_instead_of_using_cluster_default_dns() {
+        // Regression test (Task 10): the shared workload NetworkPolicy
+        // (e2e/manifests/networkpolicy.yaml) only permits DNS egress to
+        // the restricted-dns Pod, never to kube-system's kube-dns -- a Job
+        // spec with no dnsPolicy/dnsConfig defaults to "ClusterFirst"
+        // (kube-dns), so every tool would silently fail to resolve its own
+        // TOOL_BASE_URL hostname. Nothing in this file's other spec_tests
+        // (none of which touch a live cluster) could ever have caught
+        // that; it only showed up once a real turn tried to call a real
+        // tool through a real NetworkPolicy.
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &tool(),
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let pod_spec = &v["spec"]["template"]["spec"];
+        assert_eq!(pod_spec["dnsPolicy"], serde_json::json!("None"));
+        assert_eq!(
+            pod_spec["dnsConfig"]["nameservers"],
+            serde_json::json!(["10.96.0.53"])
+        );
     }
 
     #[test]
@@ -771,6 +904,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -791,6 +925,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -811,6 +946,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -819,6 +955,114 @@ mod spec_tests {
             serde_json::json!("Never")
         );
         assert_eq!(v["spec"]["backoffLimit"], serde_json::json!(0));
+    }
+
+    /// The exact Pod status a live cluster emits when `activeDeadlineSeconds`
+    /// kills a Job whose container never started (image pull stuck). Captured
+    /// verbatim from a minikube run: Kubernetes synthesises a `terminated`
+    /// state with `startedAt: null`, so any check of the form
+    /// `terminated.is_some()` wrongly concludes the container ran, and
+    /// `wait_for_pod` then attaches to a Pod with nothing to attach to --
+    /// the apiserver answers the WebSocket upgrade with a 500 and a genuine
+    /// tool timeout is misreported as an attach failure.
+    #[test]
+    fn a_container_killed_before_it_ever_started_has_not_really_run() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "kubeclaw-e2e-nonexistent-image:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 137,
+                        "finishedAt": null,
+                        "startedAt": null,
+                        "reason": "ContainerStatusUnknown",
+                        "message": "The container could not be located when the pod was terminated"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(
+            !container_has_really_run(&pod),
+            "a terminated state with startedAt: null means the container never ran"
+        );
+    }
+
+    /// Positive control for the test above: without this, that assertion
+    /// would also pass if `container_has_really_run` had simply stopped
+    /// returning true for anything at all.
+    #[test]
+    fn a_container_that_genuinely_ran_and_exited_has_really_run() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Succeeded",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "docker://sha256:abc",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 0,
+                        "startedAt": "2026-09-14T10:00:00Z",
+                        "finishedAt": "2026-09-14T10:00:02Z",
+                        "reason": "Completed"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(container_has_really_run(&pod));
+    }
+
+    /// A still-Pending Pod (the common case this loop waits through) must
+    /// not be mistaken for one whose container is up.
+    #[test]
+    fn a_pending_container_waiting_on_an_image_pull_has_not_really_run() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "kubeclaw-e2e-nonexistent-image:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"waiting": {"reason": "ImagePullBackOff"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!container_has_really_run(&pod));
+    }
+
+    /// A running container is the ordinary success path.
+    #[test]
+    fn a_running_container_has_really_run() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "docker://sha256:abc",
+                    "ready": true,
+                    "restartCount": 0,
+                    "started": true,
+                    "state": {"running": {"startedAt": "2026-09-14T10:00:00Z"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(container_has_really_run(&pod));
     }
 
     #[test]
@@ -830,6 +1074,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -851,6 +1096,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -860,6 +1106,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         assert_ne!(
@@ -888,6 +1135,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -897,6 +1145,7 @@ mod spec_tests {
             &invocation(),
             "job-1-token",
             &BTreeMap::new(),
+            "10.96.0.53",
         )
         .expect("valid spec");
 
