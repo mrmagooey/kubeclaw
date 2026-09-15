@@ -220,7 +220,14 @@ async fn capability_tools_appear_qualified_and_hooks_are_hidden() {
         "capability tools are qualified: {names:?}"
     );
     assert!(
-        !names.iter().any(|n| n.starts_with("kubeclaw/")),
+        // `contains`, NOT `starts_with`. A hook that slipped past the filter
+        // is QUALIFIED like any other capability tool, so it arrives as
+        // `rag__kubeclaw/on_turn_pre` -- which does not start with
+        // `kubeclaw/`. Asserting on the prefix therefore passed happily with
+        // the filter removed, proven by mutation: the model would have been
+        // offered the hook under its qualified name and could have invoked
+        // it directly, with nothing to notice.
+        !names.iter().any(|n| n.contains("kubeclaw/")),
         "hooks must be hidden from the model: {names:?}"
     );
 }

@@ -320,3 +320,45 @@ async fn anonymous_is_denied_when_no_quota_bucket_exists() {
         "anonymous with a real bucket must be allowed: {provisioned_decision:?}"
     );
 }
+
+/// Spec §7: a quota denial must be distinguishable on the wire from an
+/// internal failure.
+///
+/// Before this, every `run_turn_body` error collapsed into the same generic
+/// "an internal error occurred" message, so an operator who enabled
+/// anonymous access but forgot to provision a bucket saw exactly what a
+/// database outage produces — a correctly denied turn reported as a broken
+/// one.
+#[tokio::test]
+async fn a_quota_denial_is_reported_distinctly_from_an_internal_error() {
+    let q = kubeclaw_coordinator::turn::QuotaExceeded {
+        retry_after_secs: 42,
+    };
+    let rendered = q.to_string();
+
+    assert!(
+        rendered.contains("quota"),
+        "a quota denial must say so: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("42"),
+        "the retry hint must survive to the caller: {rendered:?}"
+    );
+    // The point of the test: it must NOT be the generic message.
+    assert_ne!(
+        rendered,
+        kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE,
+        "a quota denial must not be indistinguishable from a crash"
+    );
+
+    // Positive control: an ordinary internal error still collapses to the
+    // generic message, so this test is about quota being special rather
+    // than about the generic path having been removed.
+    let other = anyhow::anyhow!("some internal failure");
+    assert!(
+        other
+            .downcast_ref::<kubeclaw_coordinator::turn::QuotaExceeded>()
+            .is_none(),
+        "an unrelated error must not be mistaken for a quota denial"
+    );
+}

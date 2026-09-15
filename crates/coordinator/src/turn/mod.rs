@@ -372,7 +372,7 @@ async fn run_turn_body(
     )
     .await?
     {
-        anyhow::bail!("quota exceeded for llm_turn; retry after {retry_after_secs}s");
+        return Err(QuotaExceeded { retry_after_secs }.into());
     }
 
     if let Some(text) = &user_message {
@@ -588,9 +588,15 @@ pub async fn run_turn(
             // `broker::proxy`'s `opaque_error` already enforce: full detail
             // to the log, a fixed generic message on the wire.
             tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
-            deps.outbound
-                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
-                .await
+            // A quota denial is the caller's own state, not internal detail,
+            // and spec §7 requires it be distinguishable from a crash --
+            // otherwise "anonymous has no bucket provisioned" is reported
+            // identically to "the database is down".
+            let wire = match e.downcast_ref::<QuotaExceeded>() {
+                Some(q) => q.to_string(),
+                None => TURN_ERROR_MESSAGE.to_string(),
+            };
+            deps.outbound.send_end(&ctx.turn_id.0, "", Some(wire)).await
         }
     };
 
@@ -617,4 +623,30 @@ pub async fn run_turn(
 /// `channel::mod`'s identity/conversation failure paths and
 /// `broker::proxy`'s `opaque_error` already enforce. `pub` so tests can
 /// assert against this exact string rather than duplicating the literal.
+/// A quota denial, as a distinct type so `run_turn` can tell it apart from
+/// an internal failure without string-matching an error message.
+///
+/// Spec §7 requires quota denials be distinguishable on the wire. They were
+/// not: every `run_turn_body` error collapsed into `TURN_ERROR_MESSAGE`, so
+/// an operator who enabled anonymous access but forgot to provision a bucket
+/// saw exactly what a database outage produces. That makes a correctly
+/// denied turn look like a broken one, and sends them debugging the wrong
+/// thing.
+///
+/// Unlike the internal errors `TURN_ERROR_MESSAGE` exists to withhold, this
+/// one is safe to surface: it describes the caller's own quota state and
+/// leaks no catalog, schema or infrastructure detail.
+#[derive(Debug)]
+pub struct QuotaExceeded {
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for QuotaExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "quota exceeded; retry after {}s", self.retry_after_secs)
+    }
+}
+
+impl std::error::Error for QuotaExceeded {}
+
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";

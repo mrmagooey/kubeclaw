@@ -154,6 +154,21 @@ nowhere to carry one, and the architecture spec pins these as defaults of the
 hook *kind*. An override would require a schema migration for no requirement
 anyone has stated.
 
+**`on_attachment` is implemented but not yet reachable.** It is built,
+unit-tested, and fail-closed exactly as this table says — but no production
+call site invokes it, because attachment payloads are never threaded into
+`TurnContext`. That is not an oversight in this milestone: attachments arrive
+via a coordinator blob endpoint that **does not exist** (M2a's final review
+found the declared port 9001 has no listener and its Service is a facade).
+A hook cannot be wired to a pipeline that has not been built.
+
+So the honest statement is: `on_attachment` is ready for the attachment
+pipeline, and will start firing the moment one lands. Until then, step 7 runs
+`on_turn_pre` only. Whoever builds the blob path owns threading the payload
+through and deleting this paragraph — and should check the fail-closed
+behaviour end to end at that point, since today it is proven only against a
+fake.
+
 Hooks are discovered at `tools/list` — any `kubeclaw/`-prefixed tool a
 capability reports becomes a hook and is hidden from the model — and the whole
 `kubeclaw/` prefix stays reserved at registration so a capability cannot smuggle
@@ -245,6 +260,9 @@ test**.
    off-the-shelf server up front.
 5. **M2b ships no RAG or transcription capability image** — only the client and
    hooks that make them possible.
+6. **`on_attachment` never fires in a real turn**, because attachments cannot
+   arrive — the blob endpoint it depends on does not exist. Implemented,
+   tested against a fake, and dormant. See §6.
 6. **The §2 bail-out gate passed once, and is not reproducible from this
    repo.** The hand-rolled `HttpMcpClient` was proven against the MCP
    project's own "Everything" conformance server (`modelcontextprotocol/

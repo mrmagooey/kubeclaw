@@ -21,6 +21,12 @@ use kubeclaw_store::capability::load_all_capability_manifests;
 /// Ceiling on bytes the coordinator will inline into an MCP call. Distinct
 /// from `Features.max_message_bytes`, which caps a channel's INBOUND wire
 /// message and says nothing about outbound inlining.
+/// Ceiling on a whole hook phase, across every capability declaring that
+/// hook. Distinct from the per-request timeout inside `CapabilityClient`:
+/// that bounds one call, this bounds the phase, so adding capabilities
+/// cannot lengthen a turn without limit.
+const HOOK_PHASE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub const MAX_INLINE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,53 +81,88 @@ pub async fn run_hooks(
         .len();
 
     let mut injected = Vec::new();
+    // Authorize and mint FIRST, serially: both are local (a policy query and
+    // an EdDSA signature), and a capability the principal cannot reach must
+    // never be dialled at all. Hooks are hidden from the model but NOT
+    // outside RBAC -- and because they are invisible, an authorization gap
+    // here would leave no trace in anything the model or user ever sees.
+    let mut to_call: Vec<(kubeclaw_store::capability::CapabilityRow, String)> = Vec::new();
     for row in rows {
         if !row.hooks.iter().any(|h| h == kind.reserved_name()) {
             continue;
         }
-        // Hooks are hidden from the model but NOT outside RBAC: a
-        // capability the principal cannot reach must not have its hooks
-        // run, even though the model never sees them run.
         if !authorize_capability(deps.policy.as_ref(), ctx, &row.name).await? {
             continue;
         }
+        let token = keyring.mint_identity(
+            &ctx.principal.0.to_string(),
+            &ctx.channel_instance,
+            &ctx.conversation_ref,
+            &row.name,
+            deps.capability_token_ttl,
+        )?;
+        to_call.push((row, token));
+    }
 
-        let outcome: anyhow::Result<serde_json::Value> = async {
-            if payload_bytes > MAX_INLINE_CONTENT_BYTES {
-                anyhow::bail!(
-                    "payload of {payload_bytes} bytes is too large to inline \
-                     (ceiling {MAX_INLINE_CONTENT_BYTES} bytes)"
-                );
+    // Checked once, before any call: the payload is the same for every hook
+    // of this kind, so an over-ceiling payload fails the whole phase rather
+    // than being re-detected per capability.
+    if payload_bytes > MAX_INLINE_CONTENT_BYTES && !to_call.is_empty() {
+        let err = anyhow::anyhow!(
+            "hook {} payload of {payload_bytes} bytes is too large to inline \
+             (ceiling {MAX_INLINE_CONTENT_BYTES} bytes)",
+            kind.reserved_name()
+        );
+        if kind.fails_closed() {
+            return Err(err);
+        }
+        tracing::warn!(error = %err, "fail-open hook payload over ceiling; skipping this phase");
+        return Ok(Vec::new());
+    }
+
+    // CONCURRENTLY, under one phase budget -- the same discipline
+    // `visible_capability_tools` uses, and for the same reason. A serial
+    // loop here adds every hook-declaring capability's latency to every
+    // turn: N capabilities each allowed the per-request timeout costs N x
+    // that timeout at step 7, before the LLM is reached. That is the
+    // unbounded-turn-cost class of 9d1acd0 multiplied by capability count,
+    // and it was fixed on the tool-listing path one task earlier; leaving
+    // the sibling path serial would reintroduce it by a different door.
+    let calls = futures::future::join_all(to_call.iter().map(|(row, token)| {
+        deps.capabilities
+            .call_tool(&row.endpoint, token, kind.reserved_name(), payload.clone())
+    }));
+    let results = match tokio::time::timeout(HOOK_PHASE_BUDGET, calls).await {
+        Ok(results) => results,
+        Err(_) => {
+            let err = anyhow::anyhow!(
+                "hook {} phase exceeded its {}s budget across {} capabilities",
+                kind.reserved_name(),
+                HOOK_PHASE_BUDGET.as_secs(),
+                to_call.len()
+            );
+            if kind.fails_closed() {
+                return Err(err);
             }
+            tracing::warn!(error = %err, "fail-open hook phase timed out; continuing without contributions");
+            return Ok(Vec::new());
+        }
+    };
 
-            // Identity per call, from the pinned `TurnContext` -- never
-            // from arguments -- and audience-bound to this one capability.
-            let token = keyring.mint_identity(
-                &ctx.principal.0.to_string(),
-                &ctx.channel_instance,
-                &ctx.conversation_ref,
-                &row.name,
-                deps.capability_token_ttl,
-            )?;
-
-            let call = deps
-                .capabilities
-                .call_tool(&row.endpoint, &token, kind.reserved_name(), payload.clone())
-                .await?;
+    for ((row, _token), result) in to_call.into_iter().zip(results) {
+        let outcome = result.and_then(|call| {
             if call.is_error {
                 anyhow::bail!("capability returned isError: true");
             }
             Ok(call.content)
-        }
-        .await;
-
+        });
         match outcome {
             Ok(content) => injected.push(content),
             Err(e) => {
                 // Named error, not a nested `anyhow` context: `anyhow::Error`'s
                 // `Display` shows only the outermost message, so the specific
-                // failure (ceiling, transport, isError) is folded into this
-                // one message rather than a cause `to_string()` would drop.
+                // failure (transport, isError) is folded into this one message
+                // rather than a cause `to_string()` would drop.
                 let err = anyhow::anyhow!(
                     "hook {} on capability '{}' failed: {e}",
                     kind.reserved_name(),
