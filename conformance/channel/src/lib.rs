@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload,
     channel_service_client::ChannelServiceClient,
@@ -468,19 +468,6 @@ async fn handle_inbound(
     false
 }
 
-async fn wait_for_port(addr: SocketAddr, timeout: Duration) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!("nothing listening on {addr} after {timeout:?}"));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 /// Spec §3.3 self-check: a Session call with no credential metadata at all
 /// must be rejected. This does not depend on the adapter under test — the
 /// harness dials its own listener to prove its own enforcement holds.
@@ -521,14 +508,38 @@ async fn check_missing_credential_rejected(state: &Arc<Mutex<SessionState>>, add
     }
 }
 
-/// Starts a fake coordinator on an ephemeral port, runs the suite against
-/// whatever adapter connects, and returns the report.
+/// Binds an ephemeral port itself and delegates to `run_channel_suite_on`.
+///
+/// Kept as the published entry point (third-party adapter authors call
+/// this) with its `SocketAddr` signature intact. Callers who need to learn
+/// the real port with no bind/close/rebind-by-number race -- e.g. a test
+/// that must pass the port to a child process -- should bind their own
+/// `TcpListener` on `127.0.0.1:0` and call `run_channel_suite_on` directly.
+pub async fn run_channel_suite(bind: SocketAddr) -> Result<ConformanceReport> {
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("fake coordinator failed to bind {bind}"))?;
+    run_channel_suite_on(listener).await
+}
+
+/// Starts a fake coordinator on an already-bound listener, runs the suite
+/// against whatever adapter connects, and returns the report.
+///
+/// Takes ownership of the listener rather than a `SocketAddr` to bind
+/// itself: the listener is never closed and rebound by a discovered port
+/// number, so there is no window between "bind to learn the port" and
+/// "bind again to actually serve" for a concurrently running suite to
+/// steal it. `run_channel_suite` above is the sugar over this for callers
+/// who don't care which port they get.
 ///
 /// A harness that cannot determine an answer must report failure, not
 /// success: at the end of the fixed session window, any of the seven checks
 /// that never saw enough traffic to be decided is recorded as a failure
 /// naming the timeout, not silently omitted and not counted as a pass.
-pub async fn run_channel_suite(bind: SocketAddr) -> Result<ConformanceReport> {
+pub async fn run_channel_suite_on(listener: tokio::net::TcpListener) -> Result<ConformanceReport> {
+    let addr = listener
+        .local_addr()
+        .context("bound listener has no local addr")?;
     let state = Arc::new(Mutex::new(SessionState::default()));
     let svc = FakeCoordinator {
         state: state.clone(),
@@ -537,14 +548,10 @@ pub async fn run_channel_suite(bind: SocketAddr) -> Result<ConformanceReport> {
     let server = tokio::spawn(
         Server::builder()
             .add_service(ChannelServiceServer::new(svc))
-            .serve(bind),
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
 
-    wait_for_port(bind, Duration::from_secs(5))
-        .await
-        .context("fake coordinator never started listening")?;
-
-    check_missing_credential_rejected(&state, bind).await;
+    check_missing_credential_rejected(&state, addr).await;
 
     tokio::time::sleep(SESSION_TIMEOUT).await;
     server.abort();

@@ -38,9 +38,10 @@ spec:
     # network path to the coordinator, the exact tier the architecture spec
     # excludes. See the new policy below for the rest of this reasoning.
   ingress:
-    # coordinator dialling a capability — T2 only. No capability pod exists
-    # in M1; this clause is real production policy that currently matches
-    # nothing, not a placeholder.
+    # coordinator dialling a capability — T2 only. As of M2b,
+    # e2e/manifests/capability-echo.yaml carries `kubeclaw.io/workload:
+    # "true"` (this policy's selector) and is what this clause now
+    # actually matches — not a placeholder any more.
     - from:
         - podSelector:
             matchLabels:

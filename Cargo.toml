@@ -11,6 +11,7 @@ members = [
     "reference/channel-http",
     "conformance/channel",
     "reference/fake-llm",
+    "reference/capability-echo",
 ]
 
 [workspace.package]

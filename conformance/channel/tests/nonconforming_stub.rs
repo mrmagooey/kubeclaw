@@ -7,14 +7,9 @@
 //! none -- against the real harness and asserts the exact Finding comes
 //! back.
 
-use std::{
-    net::{SocketAddr, TcpListener},
-    path::PathBuf,
-    process::Stdio,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 
-use kubeclaw_conformance_channel::{run_channel_suite, NATIVE_IDENTITY};
+use kubeclaw_conformance_channel::{run_channel_suite_on, NATIVE_IDENTITY};
 use tokio::process::Command;
 
 fn stub_binary() -> PathBuf {
@@ -41,24 +36,24 @@ fn stub_binary() -> PathBuf {
     path
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn nonconforming_native_identity_is_reported() {
     let stub_bin = stub_binary();
-    let harness_addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    // Bound once, here, and handed straight to the suite -- never closed
+    // and rebound by a discovered port number, so a concurrently running
+    // suite can never steal it in between.
+    let harness_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for the fake coordinator");
+    let harness_addr = harness_listener
+        .local_addr()
+        .expect("listener has a local addr");
 
-    let suite = tokio::spawn(run_channel_suite(harness_addr));
+    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
 
     // Give the harness a moment to bind before the stub dials it. The
     // harness's own SESSION_TIMEOUT dominates this test's runtime regardless
-    // (run_channel_suite always runs its full fixed window), so this is not
+    // (run_channel_suite_on always runs its full fixed window), so this is not
     // a race against a tight deadline.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -72,8 +67,8 @@ async fn nonconforming_native_identity_is_reported() {
 
     let report = suite
         .await
-        .expect("run_channel_suite panicked")
-        .expect("run_channel_suite returned an error");
+        .expect("run_channel_suite_on panicked")
+        .expect("run_channel_suite_on returned an error");
 
     let _ = stub.kill().await;
 

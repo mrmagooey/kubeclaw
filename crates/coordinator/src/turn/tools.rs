@@ -5,9 +5,14 @@
 //! row.
 
 use super::TurnContext;
+use crate::capability::CapabilityClient;
+use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
+use kubeclaw_store::capability::CapabilityRow;
 use kubeclaw_store::ChannelInstanceId;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 // `ToolManifestRow` is DEFINED IN `crate::jobs` (Task 4), not here.
 //
@@ -42,6 +47,24 @@ pub trait BuiltinTool: Send + Sync {
 pub enum ToolSource {
     Registry(ToolManifestRow),
     Builtin(Arc<dyn BuiltinTool>),
+    /// A tool offered by a long-running MCP capability server. `capability`
+    /// carries the row (name + endpoint) and `raw_tool_name` the
+    /// capability's OWN unqualified tool name -- the pair dispatch needs to
+    /// call it. `VisibleTool.name` (the map key the model sees and the turn
+    /// loop looks up by) is the *qualified* `<capability>__<tool>` string;
+    /// nothing ever parses that qualified name back apart to recover this
+    /// pair, because it's carried here instead.
+    Capability {
+        capability: CapabilityRow,
+        raw_tool_name: String,
+    },
+}
+
+/// `format!("{capability}__{tool}")` -- the one and only place a qualified
+/// tool name is constructed. There is no inverse: see `ToolSource::Capability`
+/// for why nothing ever needs to split it back apart.
+pub fn qualify(capability: &str, tool: &str) -> String {
+    format!("{capability}__{tool}")
 }
 
 pub struct VisibleTool {
@@ -61,11 +84,33 @@ pub async fn authorize_tool(
     ctx: &TurnContext,
     tool_name: &str,
 ) -> anyhow::Result<bool> {
+    authorize_resource(policy, ctx, format!("tool:{tool_name}")).await
+}
+
+/// Same check as `authorize_tool`, but scoped to the CAPABILITY as a whole
+/// (`capability:<name>`), never to an individual capability-tool. A
+/// principal is granted a capability, not a per-tool slice of it -- so this
+/// is what both step 6 (visibility, one check per capability regardless of
+/// how many tools it offers) and step 9 (re-authorize before dispatch) call
+/// for a `ToolSource::Capability`.
+pub async fn authorize_capability(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    capability_name: &str,
+) -> anyhow::Result<bool> {
+    authorize_resource(policy, ctx, format!("capability:{capability_name}")).await
+}
+
+async fn authorize_resource(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    resource: String,
+) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal: ctx.principal,
             verb: Verb::Invoke,
-            resource: ResourceRef(format!("tool:{tool_name}")),
+            resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
         })
         .await?;
@@ -123,15 +168,25 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
         .collect()
 }
 
-/// Architecture spec §7 step 6: `(registry ∪ coordinator built-ins) ∩
-/// principal grants ∩ channel ceiling`. Unauthorized tools are simply
-/// absent from the returned list -- invisible to the model, never
-/// surfaced as a denial.
+/// Architecture spec §7 step 6: `(registry ∪ coordinator built-ins ∪
+/// capability tools) ∩ principal grants ∩ channel ceiling`. Unauthorized
+/// tools are simply absent from the returned list -- invisible to the
+/// model, never surfaced as a denial.
+///
+/// `keyring: None` means this coordinator cannot mint an identity token, so
+/// capability tools are not listed at all (binding constraint, M2b Task 4)
+/// -- a coordinator that cannot prove who it's calling on behalf of must
+/// not call a capability anonymously. Registry and builtin tools are
+/// unaffected either way.
+#[allow(clippy::too_many_arguments)]
 pub async fn visible_tool_list(
     pool: &sqlx::PgPool,
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
     builtins: &[Arc<dyn BuiltinTool>],
+    capabilities: &dyn CapabilityClient,
+    keyring: Option<&KeyRing>,
+    capability_token_ttl: Duration,
 ) -> anyhow::Result<Vec<VisibleTool>> {
     let mut visible = Vec::new();
 
@@ -157,5 +212,172 @@ pub async fn visible_tool_list(
         }
     }
 
+    if let Some(keyring) = keyring {
+        visible.extend(
+            visible_capability_tools(
+                pool,
+                policy,
+                ctx,
+                capabilities,
+                keyring,
+                capability_token_ttl,
+            )
+            .await?,
+        );
+    }
+
     Ok(visible)
+}
+
+/// Pass 1 of step 6's capability handling: for every `capability_manifest`
+/// row the principal is authorized for (`capability:<name>`, never a
+/// per-tool grant), list its tools and qualify each name
+/// (`<capability>__<tool>`). An unreachable or erroring capability is
+/// logged and skipped -- fail open, per architecture §7.2; it must not fail
+/// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
+/// (Task 5's job), hidden from the model here exactly as they are for the
+/// registry.
+/// Ceiling on the whole per-turn capability-listing phase, across all
+/// capabilities at once.
+///
+/// Distinct from the per-request timeout inside `CapabilityClient`, which
+/// bounds one call. This bounds the phase, so N capabilities cannot make a
+/// turn N times slower before the LLM is even reached.
+const CAPABILITY_LISTING_BUDGET: Duration = Duration::from_secs(10);
+
+async fn visible_capability_tools(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    capabilities: &dyn CapabilityClient,
+    keyring: &KeyRing,
+    capability_token_ttl: Duration,
+) -> anyhow::Result<Vec<VisibleTool>> {
+    // qualified name -> every (capability, raw tool name, tool) that
+    // produced it. Collected in full before any decision is made, so
+    // collision detection cannot be defeated by insert order (last-writer-
+    // wins would silently offer one of the two colliding tools).
+    // qualified name -> every (capability, raw tool name, tool) that
+    // produced it. Collected in full before any decision is made, so
+    // collision detection cannot be defeated by insert order (last-writer-
+    // wins would silently offer one of the two colliding tools).
+    let mut producers: HashMap<String, Vec<(CapabilityRow, String, McpToolInfo)>> = HashMap::new();
+
+    // Authorize and mint FIRST, serially: both are local (a policy query and
+    // an EdDSA signature), and an unauthorized capability must never be
+    // dialled at all, so this cannot be folded into the fan-out below.
+    let mut to_list: Vec<(CapabilityRow, String)> = Vec::new();
+    for row in kubeclaw_store::capability::load_all_capability_manifests(pool).await? {
+        if !authorize_capability(policy, ctx, &row.name).await? {
+            continue;
+        }
+        let token = keyring.mint_identity(
+            &ctx.principal.0.to_string(),
+            &ctx.channel_instance,
+            &ctx.conversation_ref,
+            &row.name,
+            capability_token_ttl,
+        )?;
+        to_list.push((row, token));
+    }
+
+    // The network calls run CONCURRENTLY under one overall budget (spec §2).
+    //
+    // Awaiting these in a serial loop -- which an earlier revision did -- adds
+    // every capability's latency to every turn, before the LLM call: N
+    // capabilities each allowed the client's per-request timeout means a slow
+    // or down subset costs N x that timeout on a turn that may need none of
+    // them. That is the same unbounded-turn-cost defect class as 9d1acd0, just
+    // multiplied by capability count instead of hanging on one call.
+    //
+    // The per-request timeout inside `CapabilityClient` still bounds each
+    // call; this bounds the PHASE, so adding capabilities cannot lengthen a
+    // turn without limit.
+    let listings = futures::future::join_all(
+        to_list
+            .iter()
+            .map(|(row, token)| capabilities.list_tools(&row.endpoint, token)),
+    );
+    let results = match tokio::time::timeout(CAPABILITY_LISTING_BUDGET, listings).await {
+        Ok(results) => results,
+        Err(_) => {
+            // Fail open, exactly as an individual unreachable capability
+            // does (§7.2): the turn proceeds with no capability tools rather
+            // than failing. Loud, because a turn silently losing every
+            // capability is worth noticing.
+            tracing::warn!(
+                budget_secs = CAPABILITY_LISTING_BUDGET.as_secs(),
+                capabilities = to_list.len(),
+                "capability listing exceeded its overall budget; omitting all capability tools for this turn"
+            );
+            return Ok(Vec::new());
+        }
+    };
+
+    for ((row, _token), listed) in to_list.into_iter().zip(results) {
+        match listed {
+            Ok(tools) => {
+                for tool in tools {
+                    if tool.name.starts_with("kubeclaw/") {
+                        // A hook, not a model-visible tool (Task 5).
+                        continue;
+                    }
+                    let qualified = qualify(&row.name, &tool.name);
+                    producers.entry(qualified).or_default().push((
+                        row.clone(),
+                        tool.name.clone(),
+                        McpToolInfo {
+                            description: tool.description,
+                            input_schema: tool.input_schema,
+                        },
+                    ));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = ?e,
+                    capability = %row.name,
+                    endpoint = %row.endpoint,
+                    "capability unreachable while listing tools; omitting its tools for this turn"
+                );
+            }
+        }
+    }
+
+    // Pass 2: a key with exactly one producer is offered; a key with more
+    // than one is offered by NEITHER -- shadowing one would let the model
+    // invoke a tool believing it is a different one.
+    let mut out = Vec::new();
+    for (qualified_name, mut entries) in producers {
+        if entries.len() == 1 {
+            let (capability, raw_tool_name, tool) = entries.remove(0);
+            out.push(VisibleTool {
+                name: qualified_name,
+                description: tool.description,
+                input_schema: tool.input_schema,
+                source: ToolSource::Capability {
+                    capability,
+                    raw_tool_name,
+                },
+            });
+        } else {
+            let colliding: Vec<&str> = entries.iter().map(|(c, _, _)| c.name.as_str()).collect();
+            tracing::warn!(
+                qualified_name = %qualified_name,
+                capabilities = ?colliding,
+                "colliding qualified tool name produced by multiple capabilities; omitting from all of them"
+            );
+        }
+    }
+
+    Ok(out)
+}
+
+/// The bits of an `McpTool` this module still needs once its name has been
+/// consumed into a qualified key -- kept separate from `McpTool` itself
+/// only so `producers` doesn't have to carry a redundant, already-qualified
+/// `name` field alongside the map key.
+struct McpToolInfo {
+    description: String,
+    input_schema: serde_json::Value,
 }

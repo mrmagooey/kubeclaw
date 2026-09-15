@@ -504,6 +504,16 @@ async fn main() {
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&cfg.http_bind).await.unwrap();
+    // Report the address actually bound, as a single stable stdout line,
+    // before serving. This is a real production improvement, not test-only
+    // scaffolding: `KUBECLAW_HTTP_BIND=127.0.0.1:0` (or `0.0.0.0:0`) is a
+    // legitimate deployment configuration, and a server that binds an
+    // ephemeral port should say where it ended up. It also happens to be
+    // the only way a test that spawns this adapter as a child process can
+    // learn its real port with no bind/close/rebind-by-number race.
+    let bound_addr = listener.local_addr().unwrap();
+    println!("KUBECLAW_HTTP_BOUND={bound_addr}");
+    tracing::info!(%bound_addr, "http channel adapter listening");
     axum::serve(listener, app).await.unwrap();
 }
 

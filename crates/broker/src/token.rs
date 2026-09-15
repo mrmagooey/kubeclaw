@@ -1,4 +1,7 @@
-//! Capability tokens. Populated below.
+//! Capability tokens: broker credential tokens (`KeyRing::mint`/`verify`) and
+//! capability identity tokens (`KeyRing::mint_identity`,
+//! `VerifyingKeyRing::verify_identity`). The `typ` claim keeps the two from
+//! being interchangeable even though both are signed by the same key.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,6 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::CredentialId;
 
+/// Existing broker credential tokens get `typ: "broker"`.
+/// Capability identity tokens get `typ: "identity"` plus `aud`.
+pub const TYP_BROKER: &str = "broker";
+pub const TYP_IDENTITY: &str = "identity";
+
 /// The claims embedded in a capability token. `creds` is a list of catalog
 /// entry ids the bearer may spend — never a secret. Exfiltrating a token
 /// exfiltrates a guest list, not a key (spec §5.1).
@@ -20,6 +28,40 @@ pub struct Claims {
     pub workload: String,
     pub creds: Vec<String>,
     pub exp: i64,
+    /// `typ` is required, not `Option<String>`. A broker credential token
+    /// and a capability identity token (below) are two structurally
+    /// different purposes that can be signed by the same key; without a
+    /// claim `verify` *requires* to match, one is indistinguishable from
+    /// the other to anything that only checks the signature. There is no
+    /// deployed installation of the pre-`typ` token format to migrate, so
+    /// making this field optional would only add a silent bypass — a token
+    /// missing `typ` fails closed (a deserialize error) instead of being
+    /// treated as whichever type is convenient.
+    pub typ: String,
+}
+
+/// The JWT claims embedded in an identity token — the wire shape `mint_identity`
+/// signs and `verify_identity` decodes. `typ`/`aud` exist for the same
+/// token-confusion reason as on `Claims`: `aud` additionally pins the token to
+/// the one capability it was minted for, so a capability can't replay a token
+/// it received against a different capability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IdentityTokenClaims {
+    typ: String,
+    aud: String,
+    sub: String,
+    channel_instance: String,
+    conversation_ref: String,
+    exp: i64,
+}
+
+/// What a capability learns after successfully verifying an identity token:
+/// exactly the pinned turn context it needs, nothing about tokens or keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityClaims {
+    pub principal: String,
+    pub channel_instance: String,
+    pub conversation_ref: String,
 }
 
 /// Ed25519 signing/verification keys, addressed by `kid`. Every token
@@ -62,6 +104,73 @@ struct KeyRingFile {
     /// Every retired key lives here too, not just the active one — losing a
     /// retired key on restart would make `rotate` meaningless.
     verifying_keys: BTreeMap<String, String>,
+}
+
+/// The verify-only half of a `KeyRing`: every known public key, addressed by
+/// `kid`, and nothing else — no `active_kid`, no `SigningKey`. This is what a
+/// T2 capability actually receives (via `GET /keys`): enough to check "is
+/// this really the broker speaking for this principal", never enough to mint
+/// a token of its own. Serialises to the same `kid -> base64url public key`
+/// shape `KeyRingFile` uses for its verifying half, so the two stay legible
+/// side by side; unlike `KeyRingFile` there is no `signing_key_seed` field to
+/// even accidentally leave empty — the type has no private-key-shaped slot at
+/// all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyingKeyRing {
+    /// kid -> base64url (no padding) of the 32-byte Ed25519 public key.
+    verifying_keys: BTreeMap<String, String>,
+}
+
+impl VerifyingKeyRing {
+    /// Verifies an identity token, fully fail-closed: unknown `kid`, bad
+    /// signature, expiry, `typ != TYP_IDENTITY`, or an `aud` that isn't
+    /// `expected_audience` are all `Err`, never an `IdentityClaims` built
+    /// from a token that failed any one of those checks. Mirrors
+    /// `KeyRing::verify`'s structure and error style deliberately.
+    pub fn verify_identity(
+        &self,
+        token: &str,
+        expected_audience: &str,
+    ) -> anyhow::Result<IdentityClaims> {
+        let header = jsonwebtoken::decode_header(token)?;
+        let kid = header
+            .kid
+            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
+        let x = self
+            .verifying_keys
+            .get(&kid)
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
+
+        // Already stored base64url-encoded (no padding) — exactly the form
+        // `DecodingKey::from_ed_components` wants for its "x" parameter — so
+        // no decode/re-encode round trip is needed here, unlike `verify`
+        // which starts from raw bytes.
+        let decoding_key = DecodingKey::from_ed_components(x)
+            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+
+        // Same reasoning as `KeyRing::verify`: no clock-skew leeway to grant.
+        // `set_audience` turns on jsonwebtoken's own `aud` check (off by
+        // default when no audience is configured) — this is the one check
+        // in this function delegated to the library rather than done by
+        // hand, since it's exactly the built-in "claims.aud must be a member
+        // of this set" semantics we want.
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[expected_audience]);
+
+        let data = jsonwebtoken::decode::<IdentityTokenClaims>(token, &decoding_key, &validation)?;
+        let claims = data.claims;
+
+        if claims.typ != TYP_IDENTITY {
+            anyhow::bail!("token typ '{}' is not an identity token", claims.typ);
+        }
+
+        Ok(IdentityClaims {
+            principal: claims.sub,
+            channel_instance: claims.channel_instance,
+            conversation_ref: claims.conversation_ref,
+        })
+    }
 }
 
 /// Generates a fresh Ed25519 keypair. Only the raw key material is kept:
@@ -192,16 +301,71 @@ impl KeyRing {
         creds: &[CredentialId],
         ttl: Duration,
     ) -> anyhow::Result<String> {
-        let exp = (SystemTime::now() + ttl)
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
-            .as_secs() as i64;
+        let exp = Self::expiry_secs(ttl)?;
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
             creds: creds.iter().map(|c| c.0.clone()).collect(),
             exp,
+            typ: TYP_BROKER.to_string(),
         };
+        self.sign(&claims)
+    }
+
+    /// Mints an identity token asserting who a turn is for, scoped to the one
+    /// capability (`audience`) it's valid against. `principal`,
+    /// `channel_instance` and `conversation_ref` must come from pinned turn
+    /// context on the caller's side, never from caller-supplied arguments
+    /// chosen per-call — this function only signs what it's given.
+    pub fn mint_identity(
+        &self,
+        principal: &str,
+        channel_instance: &str,
+        conversation_ref: &str,
+        audience: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        let exp = Self::expiry_secs(ttl)?;
+        let claims = IdentityTokenClaims {
+            typ: TYP_IDENTITY.to_string(),
+            aud: audience.to_string(),
+            sub: principal.to_string(),
+            channel_instance: channel_instance.to_string(),
+            conversation_ref: conversation_ref.to_string(),
+            exp,
+        };
+        self.sign(&claims)
+    }
+
+    /// Public keys only — the `kid -> base64url public key` half of this
+    /// ring, with no `active_kid` and no `SigningKey`. Safe to hand to a T2
+    /// capability (via `GET /keys`): it can verify identity tokens, and
+    /// cannot mint anything.
+    pub fn verifying_only(&self) -> VerifyingKeyRing {
+        VerifyingKeyRing {
+            verifying_keys: self
+                .verifying_keys
+                .iter()
+                .map(|(kid, bytes)| (kid.clone(), URL_SAFE_NO_PAD.encode(bytes)))
+                .collect(),
+        }
+    }
+
+    /// `SystemTime::now() + ttl`, truncated to whole Unix seconds — the `exp`
+    /// claim shape both `mint` and `mint_identity` need.
+    fn expiry_secs(ttl: Duration) -> anyhow::Result<i64> {
+        Ok((SystemTime::now() + ttl)
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
+            .as_secs() as i64)
+    }
+
+    /// Shared signing step for `mint` and `mint_identity`: everything about
+    /// building and signing the JWT is identical between a broker token and
+    /// an identity token except which claims struct goes in, so that
+    /// mechanics live in exactly one place rather than two copies that could
+    /// drift.
+    fn sign<T: Serialize>(&self, claims: &T) -> anyhow::Result<String> {
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some(self.active_kid.clone());
 
@@ -213,12 +377,13 @@ impl KeyRing {
             .to_pkcs8_der()
             .map_err(|e| anyhow::anyhow!("PKCS8-encoding the active signing key: {e}"))?;
         let encoding_key = EncodingKey::from_ed_der(der.as_bytes());
-        Ok(jsonwebtoken::encode(&header, &claims, &encoding_key)?)
+        Ok(jsonwebtoken::encode(&header, claims, &encoding_key)?)
     }
 
-    /// Verifies signature, key freshness and expiry, fully fail-closed: an
-    /// unknown `kid`, a bad signature, or an expired token are all `Err`,
-    /// never a `Claims` with an empty or partial `creds`.
+    /// Verifies signature, key freshness, expiry and `typ`, fully
+    /// fail-closed: an unknown `kid`, a bad signature, an expired token, or
+    /// `typ != TYP_BROKER` (e.g. an identity token presented here) are all
+    /// `Err`, never a `Claims` with an empty or partial `creds`.
     pub fn verify(&self, token: &str) -> anyhow::Result<Claims> {
         let header = jsonwebtoken::decode_header(token)?;
         let kid = header
@@ -245,6 +410,9 @@ impl KeyRing {
         validation.leeway = 0;
 
         let data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
+        if data.claims.typ != TYP_BROKER {
+            anyhow::bail!("token typ '{}' is not a broker token", data.claims.typ);
+        }
         Ok(data.claims)
     }
 
@@ -454,5 +622,199 @@ mod tests {
         KeyRing::load(&path).expect("a group-readable (0440) keyring file must be accepted");
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_broker_token_cannot_be_used_as_an_identity_token() {
+        let ring = KeyRing::generate("k1");
+        let broker_tok = ring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // Positive control: it IS a valid broker token.
+        assert!(
+            ring.verify(&broker_tok).is_ok(),
+            "control: a broker token must verify as one"
+        );
+        // The claim under test.
+        let vonly = ring.verifying_only();
+        assert!(
+            vonly.verify_identity(&broker_tok, "rag").is_err(),
+            "a broker token must not satisfy identity verification"
+        );
+    }
+
+    #[test]
+    fn an_identity_token_cannot_be_used_as_a_broker_token() {
+        let ring = KeyRing::generate("k1");
+        let ident = ring
+            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
+            .unwrap();
+        // Positive control: it IS a valid identity token for its audience.
+        assert!(
+            ring.verifying_only().verify_identity(&ident, "rag").is_ok(),
+            "control: an identity token must verify for its own audience"
+        );
+        assert!(
+            ring.verify(&ident).is_err(),
+            "an identity token must not satisfy broker verification"
+        );
+    }
+
+    #[test]
+    fn an_identity_token_minted_for_one_capability_is_rejected_by_another() {
+        let ring = KeyRing::generate("k1");
+        let for_rag = ring
+            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
+            .unwrap();
+        let vonly = ring.verifying_only();
+        // Positive control.
+        assert!(vonly.verify_identity(&for_rag, "rag").is_ok());
+        // Replay against a different capability.
+        assert!(
+            vonly.verify_identity(&for_rag, "transcribe").is_err(),
+            "capability 'transcribe' must reject a token minted for 'rag'"
+        );
+    }
+
+    #[test]
+    fn the_verify_only_ring_carries_no_signing_key() {
+        let ring = KeyRing::generate("k1");
+        let vonly = ring.verifying_only();
+        let json = serde_json::to_string(&vonly).unwrap();
+        // The serialised form is what actually reaches a capability.
+        assert!(
+            !json.contains("signing"),
+            "verify-only material must not serialise any signing key: {json}"
+        );
+        // Positive control: it can still verify, so the assertion above is not
+        // passing merely because the ring is empty.
+        let tok = ring
+            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
+            .unwrap();
+        assert!(vonly.verify_identity(&tok, "rag").is_ok());
+    }
+
+    #[test]
+    fn an_expired_identity_token_is_rejected() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(0))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let vonly = ring.verifying_only();
+        assert!(
+            vonly.verify_identity(&tok, "rag").is_err(),
+            "expiry must be enforced"
+        );
+        // Positive control: a fresh token for the same audience verifies.
+        let fresh = ring
+            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
+            .unwrap();
+        assert!(vonly.verify_identity(&fresh, "rag").is_ok());
+    }
+
+    #[test]
+    fn identity_claims_round_trip_the_pinned_context() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity("alice", "chan-1", "conv-7", "rag", Duration::from_secs(60))
+            .unwrap();
+        let claims = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
+        assert_eq!(claims.principal, "alice");
+        assert_eq!(claims.channel_instance, "chan-1");
+        assert_eq!(claims.conversation_ref, "conv-7");
+    }
+
+    #[test]
+    fn a_typ_flipped_but_otherwise_well_formed_identity_token_is_rejected() {
+        // `a_broker_token_cannot_be_used_as_an_identity_token` above is
+        // actually caught by a structural mismatch — a real broker `Claims`
+        // has no `aud`/`channel_instance`/`conversation_ref`, so decoding it
+        // as `IdentityTokenClaims` fails before the `typ` comparison ever
+        // runs. That test alone can't prove the `typ` check does anything;
+        // confirmed by commenting the check out during review, which left
+        // every existing test green. This test builds a token with the
+        // exact `IdentityTokenClaims` shape, correctly signed, with only
+        // `typ` wrong — so only the `typ` check can catch it.
+        let ring = KeyRing::generate("k1");
+        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        let forged = ring
+            .sign(&IdentityTokenClaims {
+                typ: TYP_BROKER.to_string(),
+                aud: "rag".to_string(),
+                sub: "alice".to_string(),
+                channel_instance: "chan-1".to_string(),
+                conversation_ref: "conv-1".to_string(),
+                exp,
+            })
+            .unwrap();
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&forged, "rag")
+                .is_err(),
+            "a correctly-shaped, correctly-signed token with typ=\"broker\" must still be rejected"
+        );
+        // Positive control: the identical shape with typ="identity" (i.e.
+        // what mint_identity actually produces) verifies fine.
+        let genuine = ring
+            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
+            .unwrap();
+        assert!(ring
+            .verifying_only()
+            .verify_identity(&genuine, "rag")
+            .is_ok());
+    }
+
+    /// The symmetric half of `a_typ_flipped_but_otherwise_well_formed_
+    /// identity_token_is_rejected`, closing the same blind spot on the
+    /// broker side.
+    ///
+    /// `an_identity_token_cannot_be_used_as_a_broker_token` above is
+    /// satisfied by a structural mismatch, exactly as its identity-side
+    /// sibling was: a real `IdentityTokenClaims` has no `workload`/`creds`,
+    /// so it never deserializes as `Claims` and `verify`'s `typ` comparison
+    /// is never reached. Confirmed during review by disabling that check,
+    /// after which all 39 broker tests still passed.
+    ///
+    /// This forges a `Claims`-shaped, correctly-signed token whose ONLY
+    /// defect is `typ`, so nothing but the `typ` check can reject it. Guards
+    /// against a future change that lets the two claim shapes converge —
+    /// at which point the structural accident that currently does the work
+    /// would quietly stop doing it.
+    #[test]
+    fn a_typ_flipped_but_otherwise_well_formed_broker_token_is_rejected() {
+        let ring = KeyRing::generate("k1");
+        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        let forged = ring
+            .sign(&Claims {
+                typ: TYP_IDENTITY.to_string(),
+                sub: "user:alice".to_string(),
+                workload: "job-1".to_string(),
+                creds: vec!["anthropic".to_string()],
+                exp,
+            })
+            .unwrap();
+        assert!(
+            ring.verify(&forged).is_err(),
+            "a correctly-shaped, correctly-signed token with typ=\"identity\" must still be \
+             rejected by broker verification"
+        );
+        // Positive control: the identical shape with typ="broker" (what
+        // `mint` actually produces) verifies fine, so the rejection above is
+        // about `typ` and not about `verify` being broken outright.
+        let genuine = ring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(ring.verify(&genuine).is_ok());
     }
 }

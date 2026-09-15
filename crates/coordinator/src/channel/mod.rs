@@ -312,18 +312,18 @@ async fn handle_inbound_body(
     .await
     {
         Ok(Some(p)) => p,
-        Ok(None) => {
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                &format!(
-                    "no identity is linked for '{}' on this channel instance",
-                    inbound.native_identity
-                ),
-            );
-            return;
-        }
+        // Architecture §4.2 and §7 step 3: an unresolved identity is not a
+        // rejection, it is the built-in anonymous principal -- "a
+        // conversation and zero tools". `ANONYMOUS_PRINCIPAL` is a real
+        // seeded `user` row with zero grants (migration
+        // 0010_anonymous_principal.sql), so the turn proceeds exactly like
+        // any other principal's; RBAC's grants∩ceiling intersection alone
+        // is what leaves it with no visible tools, with no special case
+        // here. This does NOT bypass the verified_identity guard above,
+        // which runs first and unconditionally refuses the turn for any
+        // channel demanding verification -- anonymous fallback only
+        // applies once that guard has already let the turn through.
+        Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
         Err(e) => {
             // Task 10 fix: log the real error (may contain query/schema
             // fragments) but never put it on the wire to a party

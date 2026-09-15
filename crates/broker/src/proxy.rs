@@ -29,11 +29,12 @@ use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    Router,
+    routing::get,
+    Json, Router,
 };
 
 use crate::catalog::{Catalog, CredentialPosition, SecretRef};
-use crate::token::KeyRing;
+use crate::token::{KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
 
 /// The plaintext value of a secret, once read from the store. Never
@@ -102,7 +103,20 @@ pub struct AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new().fallback(proxy_handler).with_state(state)
+    Router::new()
+        .route("/keys", get(keys_handler))
+        .fallback(proxy_handler)
+        .with_state(state)
+}
+
+/// `GET /keys`: publishes the broker's verify-only key set (JWKS-style).
+/// Deliberately unauthenticated — verification keys are public by
+/// definition, so there is nothing an authentication check here would
+/// protect. The NetworkPolicy that lets a T2 capability reach the broker at
+/// all already scopes it to nothing else on this broker; this endpoint is
+/// the one thing that trust tier is specifically meant to be able to fetch.
+async fn keys_handler(State(state): State<Arc<AppState>>) -> Json<VerifyingKeyRing> {
+    Json(state.keyring.verifying_only())
 }
 
 /// True if any segment of `path`, after fully percent-decoding the path

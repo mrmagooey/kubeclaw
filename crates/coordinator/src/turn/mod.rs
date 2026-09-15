@@ -3,21 +3,26 @@
 //! creating/denying the conversation) is the caller's job; this module
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
+pub mod hooks;
 pub mod tools;
 
+use crate::capability::CapabilityClient;
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::RouteOutcome;
 use futures::StreamExt;
+use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::conversation::{
     append_message, conversation_history, Message as StoreMessage, Role as StoreRole,
 };
 use kubeclaw_store::PrincipalId;
 use std::sync::Arc;
-use tools::{authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool};
+use tools::{
+    authorize_capability, authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool,
+};
 
 /// An already-resolved turn: `conversation`, `principal`, `channel_instance`
 /// and `conversation_ref` are pinned before `run_turn` is ever called.
@@ -73,6 +78,17 @@ pub struct TurnDeps {
     /// Task 7). Empty is valid -- a coordinator with no built-ins wired in
     /// still runs a plain tool-calling turn.
     pub builtins: Vec<Arc<dyn BuiltinTool>>,
+    /// The coordinator's only client for capability (MCP) servers -- sibling
+    /// to `jobs` and `llm` above. Always present; whether capability tools
+    /// are ever actually listed is gated by `keyring`, not by this.
+    pub capabilities: Arc<dyn CapabilityClient>,
+    /// `None` means this coordinator cannot mint an identity token, so
+    /// capability tools are never listed or called -- a coordinator that
+    /// cannot prove who it's calling on behalf of must not call a
+    /// capability anonymously (M2b Task 4 binding constraint).
+    pub keyring: Option<KeyRing>,
+    /// TTL stamped on every identity token minted for a capability call.
+    pub capability_token_ttl: std::time::Duration,
     pub model: String,
     /// Hard cap on conversation history length. Exceeding it is a turn
     /// error, never a silent truncation (M2a spec §2).
@@ -121,12 +137,6 @@ fn role_str(tag: RoleTag) -> &'static str {
         RoleTag::Tool => "tool",
     }
 }
-
-/// Architecture spec §7 step 7: `on_attachment` then `on_turn_pre`. A no-op
-/// in M2a -- there is no MCP hook client yet (M2b). Named and called from
-/// the exact point step 7 belongs, so M2b's real implementation slots in
-/// here without moving anything around it.
-fn run_hooks_noop() {}
 
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
     match result {
@@ -207,24 +217,34 @@ async fn run_one_tool_call(
         }));
     }
 
-    // Step 9: re-authorize. Grants can change mid-conversation; step 6
-    // having shown this tool to the model does not make it still allowed.
-    if !authorize_tool(deps.policy.as_ref(), ctx, name).await? {
-        return Ok(serde_json::json!({
-            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
-            "isError": true,
-        }));
-    }
-
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
         // Reachable only if the model hallucinates a name it was never
-        // shown -- `authorize_tool` just passed, but nothing in `visible`
-        // (built from the very same check at step 6) matches.
+        // shown -- step 6 never put it in `visible` in the first place.
         return Ok(serde_json::json!({
             "content": [{"type": "text", "text": format!("unknown tool {name}")}],
             "isError": true,
         }));
     };
+
+    // Step 9: re-authorize. Grants can change mid-conversation; step 6
+    // having shown this tool to the model does not make it still allowed.
+    // A capability tool is re-authorized by its CAPABILITY (`capability:
+    // <name>`), never by its qualified per-tool name -- the same scope
+    // step 6 checked it at, so the two can never disagree.
+    let still_authorized = match &tool.source {
+        ToolSource::Capability { capability, .. } => {
+            authorize_capability(deps.policy.as_ref(), ctx, &capability.name).await?
+        }
+        ToolSource::Registry(_) | ToolSource::Builtin(_) => {
+            authorize_tool(deps.policy.as_ref(), ctx, name).await?
+        }
+    };
+    if !still_authorized {
+        return Ok(serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+            "isError": true,
+        }));
+    }
 
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments).await {
@@ -258,6 +278,63 @@ async fn run_one_tool_call(
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
                 })?;
             Ok(job_result_to_content(result))
+        }
+        ToolSource::Capability {
+            capability,
+            raw_tool_name,
+        } => {
+            // Unreachable in practice: `visible` only ever contains a
+            // `Capability` source when `visible_tool_list` was given
+            // `Some(keyring)` (see `tools::visible_tool_list`), and `deps`
+            // here is the very same `deps` that built `visible`. Checked
+            // anyway rather than `.expect()`-ing a keyring into existence --
+            // a coordinator that cannot mint identity must not call a
+            // capability anonymously, full stop, even on a path that
+            // "shouldn't" be reachable.
+            let Some(keyring) = deps.keyring.as_ref() else {
+                return Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": format!("capability {} has no identity keyring configured", capability.name)}],
+                    "isError": true,
+                }));
+            };
+
+            // Identity comes from the pinned `TurnContext`, never from the
+            // model-supplied `arguments` -- a model-controlled principal or
+            // conversation_ref here would reopen the impersonation hole
+            // M2a closed.
+            let token = keyring
+                .mint_identity(
+                    &ctx.principal.0.to_string(),
+                    &ctx.channel_instance,
+                    &ctx.conversation_ref,
+                    &capability.name,
+                    deps.capability_token_ttl,
+                )
+                .inspect_err(|e| {
+                    tracing::error!(error = ?e, capability = %capability.name, "minting capability identity token failed");
+                })?;
+
+            // A transport error becomes an `isError` result to the model,
+            // not a turn error -- the model can recover from a failed tool
+            // call, matching the Job path's behaviour above. Fail open per
+            // architecture §7.2: a capability outage must not fail the turn.
+            match deps
+                .capabilities
+                .call_tool(&capability.endpoint, &token, raw_tool_name, arguments)
+                .await
+            {
+                Ok(result) => Ok(serde_json::json!({
+                    "content": result.content,
+                    "isError": result.is_error,
+                })),
+                Err(e) => {
+                    tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
+                    Ok(serde_json::json!({
+                        "content": [{"type": "text", "text": format!("capability tool {name} failed: {e}")}],
+                        "isError": true,
+                    }))
+                }
+            }
         }
     }
 }
@@ -295,7 +372,7 @@ async fn run_turn_body(
     )
     .await?
     {
-        anyhow::bail!("quota exceeded for llm_turn; retry after {retry_after_secs}s");
+        return Err(QuotaExceeded { retry_after_secs }.into());
     }
 
     if let Some(text) = &user_message {
@@ -319,10 +396,29 @@ async fn run_turn_body(
     }
 
     // Step 6: visible tool list.
-    let visible = visible_tool_list(&deps.pool, deps.policy.as_ref(), ctx, &deps.builtins).await?;
+    let visible = visible_tool_list(
+        &deps.pool,
+        deps.policy.as_ref(),
+        ctx,
+        &deps.builtins,
+        deps.capabilities.as_ref(),
+        deps.keyring.as_ref(),
+        deps.capability_token_ttl,
+    )
+    .await?;
 
-    // Step 7: hooks (M2b; no-op here).
-    run_hooks_noop();
+    // Step 7: on_attachment then on_turn_pre (architecture §6.3).
+    //
+    // `on_attachment` has nothing to run over here: attachment payloads are
+    // not yet threaded from the wire message into `TurnContext`/`run_turn`
+    // (the blob server `config.rs` notes as unbuilt in M2a is the missing
+    // piece) -- so there is no attachment content to check "only when the
+    // turn actually has attachments" against. `run_hooks` for
+    // `HookKind::OnAttachment` is fully implemented and unit-tested
+    // (`capability_hooks.rs`); wiring it in here is a one-line call once an
+    // attachment payload reaches this point.
+    let injected_context =
+        hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?;
 
     let history = conversation_history(&deps.pool, ctx.conversation, deps.history_cap)
         .await
@@ -333,6 +429,14 @@ async fn run_turn_body(
             )
         })?;
     let mut transcript = history_to_transcript(history);
+    // Injected context is appended in the order `run_hooks` returned it,
+    // never persisted via `append_message` -- it is a per-turn contribution
+    // from the capability, not part of the stored conversation history a
+    // stale or since-revoked hook's output should not leak into later
+    // turns.
+    for content in injected_context {
+        transcript.push((RoleTag::User, content));
+    }
 
     deps.outbound
         .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
@@ -465,7 +569,11 @@ pub async fn run_turn(
     ctx: TurnContext,
     user_message: Option<String>,
 ) -> anyhow::Result<RouteOutcome> {
-    match run_turn_body(deps, &ctx, user_message).await {
+    // No `?` anywhere in this match -- captured in `outcome` rather than
+    // returned directly -- so step 10's `on_turn_post` below always runs
+    // after `send_end`, on every exit path, and can never be skipped by a
+    // future edit adding an early return here.
+    let outcome = match run_turn_body(deps, &ctx, user_message).await {
         Ok(final_text) => {
             deps.outbound
                 .send_end(&ctx.turn_id.0, &final_text, None)
@@ -480,11 +588,34 @@ pub async fn run_turn(
             // `broker::proxy`'s `opaque_error` already enforce: full detail
             // to the log, a fixed generic message on the wire.
             tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
-            deps.outbound
-                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
-                .await
+            // A quota denial is the caller's own state, not internal detail,
+            // and spec §7 requires it be distinguishable from a crash --
+            // otherwise "anonymous has no bucket provisioned" is reported
+            // identically to "the database is down".
+            let wire = match e.downcast_ref::<QuotaExceeded>() {
+                Some(q) => q.to_string(),
+                None => TURN_ERROR_MESSAGE.to_string(),
+            };
+            deps.outbound.send_end(&ctx.turn_id.0, "", Some(wire)).await
         }
+    };
+
+    // Step 10: on_turn_post, after send_end, never before -- and its
+    // result is discarded entirely, success or failure, so nothing that
+    // runs after the turn's terminal message went out can change what the
+    // turn reported.
+    if let Err(e) = hooks::run_hooks(
+        deps,
+        &ctx,
+        hooks::HookKind::OnTurnPost,
+        serde_json::json!({}),
+    )
+    .await
+    {
+        tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed");
     }
+
+    outcome
 }
 
 /// The fixed, generic message `run_turn` puts on the wire for every
@@ -492,4 +623,30 @@ pub async fn run_turn(
 /// `channel::mod`'s identity/conversation failure paths and
 /// `broker::proxy`'s `opaque_error` already enforce. `pub` so tests can
 /// assert against this exact string rather than duplicating the literal.
+/// A quota denial, as a distinct type so `run_turn` can tell it apart from
+/// an internal failure without string-matching an error message.
+///
+/// Spec §7 requires quota denials be distinguishable on the wire. They were
+/// not: every `run_turn_body` error collapsed into `TURN_ERROR_MESSAGE`, so
+/// an operator who enabled anonymous access but forgot to provision a bucket
+/// saw exactly what a database outage produces. That makes a correctly
+/// denied turn look like a broken one, and sends them debugging the wrong
+/// thing.
+///
+/// Unlike the internal errors `TURN_ERROR_MESSAGE` exists to withhold, this
+/// one is safe to surface: it describes the caller's own quota state and
+/// leaks no catalog, schema or infrastructure detail.
+#[derive(Debug)]
+pub struct QuotaExceeded {
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for QuotaExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "quota exceeded; retry after {}s", self.retry_after_secs)
+    }
+}
+
+impl std::error::Error for QuotaExceeded {}
+
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";

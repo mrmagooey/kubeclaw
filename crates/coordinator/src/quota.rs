@@ -3,7 +3,7 @@
 //! Checked *alongside* `kubeclaw-policy`'s `authorize()`, not inside it: an
 //! authz decision and a quota decision are orthogonal (spec §4.3 vs §4.4),
 //! and only authz writes an audit row.
-use kubeclaw_store::PrincipalId;
+use kubeclaw_store::{PrincipalId, ANONYMOUS_PRINCIPAL};
 use sqlx::{PgPool, Postgres, Transaction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +135,19 @@ async fn consume_channel_bucket(
 /// default. Upgrade path: add bucket auto-provisioning at whatever creates
 /// a `user`/`channel_instance` row, then flip the "missing row" behavior to
 /// deny once every principal is guaranteed to have one.
+///
+/// EXCEPTION: `ANONYMOUS_PRINCIPAL` (spec §4.2). The "opt-in, unrestricted
+/// by default" reasoning above holds for a named principal an operator
+/// deliberately created -- an operator who wanted it quota-limited would
+/// have provisioned a bucket. It does not hold for the single shared
+/// identity representing every unauthenticated stranger on every channel:
+/// nobody "opts in" a stranger, so a missing bucket there is not a
+/// deliberate choice to leave it unrestricted, it is simply the fact that
+/// nothing has ever provisioned one. Below, if the principal is anonymous
+/// and NEITHER its principal bucket nor the channel bucket for this `kind`
+/// exists, this fails closed rather than falling through to "unrestricted".
+/// Named principals are completely unaffected -- see the two rows already
+/// loaded below; this adds no extra query.
 pub async fn check_and_consume(
     pool: &PgPool,
     principal: &PrincipalId,
@@ -149,6 +162,14 @@ pub async fn check_and_consume(
         Some(ci) => load_and_lock_channel_bucket(&mut tx, ci, kind_str).await?,
         None => None,
     };
+
+    if principal.0 == ANONYMOUS_PRINCIPAL && principal_bucket.is_none() && channel_bucket.is_none()
+    {
+        tx.rollback().await?;
+        return Ok(QuotaDecision::Exceeded {
+            retry_after_secs: u64::MAX,
+        });
+    }
 
     let mut retry_after: Option<u64> = None;
     let mut principal_new = None;

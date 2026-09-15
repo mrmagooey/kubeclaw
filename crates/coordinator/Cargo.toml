@@ -17,7 +17,10 @@ kubeclaw-broker = { path = "../broker" }
 kubeclaw-policy = { path = "../policy" }
 tonic = "0.12"
 tokio = { workspace = true }
-tokio-stream = "0.1"
+# "net" is needed by tests/channel_service.rs's TcpListenerStream, which
+# lets spawn_server serve a listener it bound itself instead of a
+# bind-then-close-then-rebind-by-port-number race.
+tokio-stream = { version = "0.1", features = ["net"] }
 anyhow = { workspace = true }
 uuid = { workspace = true }
 tracing = "0.1"

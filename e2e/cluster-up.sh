@@ -8,6 +8,7 @@ BROKER_CRATE_DIR="crates/broker"
 COORDINATOR_CRATE_DIR="crates/coordinator"
 TOOL_CRATE_DIR="reference/tool-http-get"
 FAKE_LLM_CRATE_DIR="reference/fake-llm"
+CAPABILITY_CRATE_DIR="reference/capability-echo"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -36,11 +37,14 @@ eval "$(minikube -p "${PROFILE}" docker-env)"
 # reference/tool-http-get and reference/fake-llm are standalone crates
 # (no workspace path deps) whose Dockerfiles COPY paths relative to their
 # own directory, so they keep the scoped context they were built and
-# verified with.
+# verified with. reference/capability-echo path-depends on kubeclaw-broker
+# (VerifyingKeyRing::verify_identity, spec S5), so it builds with the repo
+# root as context too, like broker/coordinator.
 docker build -t kubeclaw-broker:e2e -f "${REPO_ROOT}/${BROKER_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 docker build -t kubeclaw-coordinator:e2e -f "${REPO_ROOT}/${COORDINATOR_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 docker build -t tool-http-get:e2e -f "${REPO_ROOT}/${TOOL_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_CRATE_DIR}"
 docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
+docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
@@ -59,7 +63,7 @@ kubectl create secret generic postgres-credentials \
   --from-literal=database-url="postgres://kubeclaw:kubeclaw-e2e-password@postgres.${NAMESPACE}.svc.cluster.local:5432/kubeclaw" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, network policy =="
+echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, capability-echo, network policy =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/echo-upstream.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/broker.yaml"
@@ -67,6 +71,7 @@ kubectl apply -f "${SCRIPT_DIR}/manifests/postgres.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/fake-llm.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator-rbac.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator.yaml"
+kubectl apply -f "${SCRIPT_DIR}/manifests/capability-echo.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/networkpolicy.yaml"
 
 echo "== waiting for workloads to come up =="
@@ -74,12 +79,17 @@ kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120
 kubectl -n "${NAMESPACE}" rollout status deployment/echo-upstream --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s
-# NOT waiting on deployment/broker or deployment/coordinator here: both mount
-# the broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/
-# mod.rs's bring_up_broker() (turn.rs) or egress.rs's own copy creates that
-# Secret (from a KeyRing generated in-process) and only then waits for their
-# rollouts. See that module for why the key is seeded this way instead of
-# either process minting its own independently.
+# NOT waiting on deployment/broker, deployment/coordinator or
+# deployment/capability-echo here: broker and coordinator both mount the
+# broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/
+# mod.rs's bring_up_broker_and_coordinator() (turn.rs, capability.rs) or
+# egress.rs's own copy creates that Secret (from a KeyRing generated
+# in-process) and only then waits for their rollouts. capability-echo does
+# not bind its listener (so never reports Ready) until it can fetch a key
+# set from the broker itself, which transitively depends on that same
+# Secret existing - so it is caught by the identical ordering constraint
+# one hop downstream. See that module for why the key is seeded this way
+# instead of either process minting its own independently.
 
 echo "== cluster is up (broker and coordinator Pods pending on the signing-key Secret)."
 echo "== Run 'cd e2e && cargo test -- --test-threads=1' next - the first test to touch the broker finishes bringing it up. =="

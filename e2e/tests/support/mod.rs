@@ -18,6 +18,12 @@ use anyhow::{bail, Context, Result};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
+// Every e2e run shares this one namespace on the live cluster, so two
+// runs launched at once still corrupt each other -- namespace-per-run
+// would fix that but is out of scope for M2b task 1. `scripts/test.sh`'s
+// flock guard (repo root) only serialises `cargo test` invocations on one
+// machine; it does not, and cannot, fix concurrent e2e runs against a
+// shared cluster.
 // The active kid lives inside the keyring the test generates and seeds into the
 // `broker-signing-key` Secret -- it is NOT configured by env var on either the
 // broker or the coordinator (M1 removed that variable deliberately; the file is
@@ -189,10 +195,65 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     ])
     .context("coordinator never became ready after its signing-key Secret was seeded")?;
 
+    // Task 8 fix, found by actually running capability.rs repeatedly against
+    // a live cluster: `rollout status` reporting success only means the NEW
+    // ReplicaSet is fully available -- it does NOT wait for the OLD pod to
+    // finish terminating. Observed directly: the old broker/coordinator pod
+    // sat `Terminating` for 80+ seconds (well past a normal grace period,
+    // apparently backed up by this same harness's own repeated rapid
+    // restarts) while a brand new pod was already `Running`, so two
+    // generations answered the Service simultaneously. Every existing e2e
+    // suite tolerates that window because broker and coordinator are always
+    // restarted together and stay mutually consistent even mid-transition
+    // -- but a capability (Task 8) independently fetches and CACHES a copy
+    // of the broker's verify-only keys, so a request that happens to hit the
+    // NEW coordinator (signs with the new key) after the capability's cache
+    // was refreshed against the OLD, still-answering broker pod fails
+    // signature verification for real, and refresh-on-unknown-kid cannot
+    // save it -- this harness reuses the same `kid` on every regenerate
+    // (unlike a real `KeyRing::rotate`, which always mints a new one), so
+    // the mismatch looks like "known kid, wrong key" rather than "unknown
+    // kid". Waiting here for the OLD generation to fully disappear is what
+    // makes "this function returned" mean "there is exactly one broker and
+    // one coordinator answering", which every caller already assumes.
+    wait_for_exactly_one_pod("app=broker", Duration::from_secs(60))
+        .context("the old broker pod never finished terminating after the rollout")?;
+    wait_for_exactly_one_pod("app=coordinator", Duration::from_secs(60))
+        .context("the old coordinator pod never finished terminating after the rollout")?;
+
     // After the coordinator is up, since it is what runs the migrations
     // this statement then alters, and before any test seeds a fixture.
     relax_tool_image_check_for_local_images()?;
     Ok(keyring)
+}
+
+/// Waits until exactly one pod matches `label_selector` -- see
+/// `bring_up_broker_and_coordinator`'s own comment for why "the rollout
+/// reported success" is not the same guarantee as "only one generation is
+/// currently answering".
+fn wait_for_exactly_one_pod(label_selector: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let names = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "pods",
+            "-l",
+            label_selector,
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ])?;
+        if names.split_whitespace().count() == 1 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "still more than one pod matching '{label_selector}' after {timeout:?}: {names}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 pub fn mint(
@@ -290,6 +351,17 @@ pub fn psql_scalar(sql: &str) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
+/// Current logs of one Deployment's pod (`kubectl logs deploy/<name>`
+/// resolves that shorthand to the pod behind it directly). Assumes a
+/// single-replica Deployment, true of every workload in this namespace.
+/// Used to prove a capability actually handled a request server-side, not
+/// merely that the turn calling it didn't error -- some capability paths
+/// (e.g. a fail-open hook) are invisible in the turn's own output on
+/// failure, so the only genuine evidence of "this ran" lives here.
+pub fn deployment_logs(name: &str) -> Result<String> {
+    kubectl(&["-n", NAMESPACE, "logs", &format!("deployment/{name}")])
+}
+
 pub fn job_succeeded(name: &str) -> Result<bool> {
     let json = kubectl(&["get", "job", name, "-n", NAMESPACE, "-o", "json"])?;
     let v: serde_json::Value = serde_json::from_str(&json)
@@ -380,8 +452,113 @@ pub fn seed_e2e_fixture(
     ];
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     full_args.extend(arg_refs.iter());
+    // `.stdin(Stdio::null())`, explicitly: `kubectl run ... --rm -i` attaches
+    // to the pod's stdin, and with no explicit stdin here it inherits this
+    // process's own -- which, run under this harness, never reaches EOF.
+    // The pod itself (this command reads no stdin at all) finishes and
+    // exits fine, but the LOCAL kubectl client then hangs forever waiting
+    // for local stdin to close before it will report the attach session
+    // over, even though the remote container already has (verified
+    // directly: `kubectl get pod` showed `Succeeded` while this call sat
+    // blocked in `.output()` for 13+ minutes). An explicit null stdin
+    // closes immediately, so kubectl's own exit follows the pod's.
     let out = Command::new("kubectl")
         .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
+/// Same shape as `seed_e2e_fixture`, plus a `capability_manifest` row per
+/// entry in `capabilities` (Task 8: `--register-capability`) and raw
+/// resource grants (`--grant`, never prefixed the way `--grant-tool` is,
+/// since `capability:<name>` is already the full resource string
+/// `authorize_capability` -- crates/coordinator/src/turn/tools.rs --
+/// checks against).
+///
+/// `capabilities` is `(name, endpoint, hooks)`; `hooks` may be empty for a
+/// capability that offers no hooks at all.
+pub fn seed_e2e_fixture_with_capability(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grants: &[&str],
+    capabilities: &[(&str, &str, &[&str])],
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "http".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    for g in grants {
+        args.push("--grant".into());
+        args.push((*g).into());
+    }
+    for (name, endpoint, hooks) in capabilities {
+        args.push("--register-capability".into());
+        args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
+    }
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    // `.stdin(Stdio::null())`, explicitly: `kubectl run ... --rm -i` attaches
+    // to the pod's stdin, and with no explicit stdin here it inherits this
+    // process's own -- which, run under this harness, never reaches EOF.
+    // The pod itself (this command reads no stdin at all) finishes and
+    // exits fine, but the LOCAL kubectl client then hangs forever waiting
+    // for local stdin to close before it will report the attach session
+    // over, even though the remote container already has (verified
+    // directly: `kubectl get pod` showed `Succeeded` while this call sat
+    // blocked in `.output()` for 13+ minutes). An explicit null stdin
+    // closes immediately, so kubectl's own exit follows the pod's.
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
         .output()
         .context("failed to spawn kubectl run for seed-e2e-fixture")?;
     if !out.status.success() {

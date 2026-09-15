@@ -136,11 +136,33 @@ pub fn decide_reply(messages: &[WireMessage]) -> Result<ScriptedReply, String> {
             first_tool_result_text(messages)
         )));
     }
-    let last_text = messages
-        .last()
+    // Scan backward over the trailing run of consecutive "user"-role
+    // messages for one carrying a CALL_TOOL directive, rather than looking
+    // only at the literal last message. The coordinator's `on_turn_pre`
+    // hook (turn/mod.rs step 7) appends a capability's injected context as
+    // its OWN trailing "user"-role message, right after the real inbound
+    // message, with no framing to distinguish the two (`CompletionRequest`
+    // sends `system: None`) -- so once any capability with that hook is
+    // registered, the literal last message is the hook's content, not the
+    // human's own text, for every turn. A real LLM reads the whole
+    // trailing context, not only its final byte, and would still act on an
+    // explicit directive placed just before it; this scan is what makes
+    // this fake stand in for that, rather than for "an LLM that only ever
+    // looks at the final message". Falls back to the literal last message
+    // when nothing in the trailing run matches, so every pre-existing
+    // single-user-message scenario is unaffected.
+    let trailing_user_texts: Vec<String> = messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role == "user")
         .map(|m| extract_text(&m.content))
-        .unwrap_or_default();
-    if let Some(rest) = last_text.strip_prefix(TOOL_TRIGGER_PREFIX) {
+        .collect();
+    let last_text = trailing_user_texts.first().cloned().unwrap_or_default();
+    let text_to_parse = trailing_user_texts
+        .iter()
+        .find(|t| t.starts_with(TOOL_TRIGGER_PREFIX))
+        .unwrap_or(&last_text);
+    if let Some(rest) = text_to_parse.strip_prefix(TOOL_TRIGGER_PREFIX) {
         let mut parts = rest.splitn(2, ':');
         let name = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
             format!("malformed {TOOL_TRIGGER_PREFIX} directive, missing tool name: {rest:?}")
@@ -392,6 +414,48 @@ mod tests {
                 name: "http_get".into(),
                 input: json!({"path": "/get"}),
             }
+        );
+    }
+
+    /// M2b Task 8 regression: a capability's `on_turn_pre` hook appends its
+    /// injected context as ANOTHER trailing "user"-role message, after the
+    /// real directive. Without the backward scan, the literal last message
+    /// (the hook's content) would win, and the tool call would never fire
+    /// -- observed directly against a live cluster before this fix, where
+    /// a capability with any `on_turn_pre` hook registered broke every
+    /// scripted CALL_TOOL directive in the same turn.
+    #[test]
+    fn a_trailing_hook_injected_message_does_not_suppress_the_real_directive() {
+        let messages = vec![
+            msg("user", json!("CALL_TOOL:echo__echo:{\"text\":\"hi\"}")),
+            msg(
+                "user",
+                json!([{"type": "text", "text": "some injected hook context"}]),
+            ),
+        ];
+        assert_eq!(
+            decide_reply(&messages).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".into(),
+                name: "echo__echo".into(),
+                input: json!({"text": "hi"}),
+            },
+            "the directive earlier in the trailing user run must still be found"
+        );
+    }
+
+    /// Positive control for the test above: when NEITHER trailing user
+    /// message is a directive, the plain-echo default still uses the
+    /// literal last message, unchanged from before this fix.
+    #[test]
+    fn trailing_non_directive_messages_still_echo_the_literal_last_one() {
+        let messages = vec![
+            msg("user", json!("hello")),
+            msg("user", json!("and then this")),
+        ];
+        assert_eq!(
+            decide_reply(&messages).unwrap(),
+            ScriptedReply::Text("echo: and then this".into())
         );
     }
 

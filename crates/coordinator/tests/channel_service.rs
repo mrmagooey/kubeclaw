@@ -154,42 +154,30 @@ async fn link_identity_with_grants(
     user_id
 }
 
-/// Polls a TCP connect until the server is actually accepting, so tests
-/// never race the `tokio::spawn` that starts it. Mirrors the identical
-/// helper in `conformance/channel/src/lib.rs` -- duplicated here rather
-/// than shared, matching this codebase's existing convention of each
-/// independent test/fixture binary carrying its own tiny copy (see also
-/// `CRED_HEADER`, independently defined in `reference/channel-http` and
-/// `conformance/channel`).
-async fn wait_for_port(addr: SocketAddr) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("nothing listening on {addr} after 5s");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Starts a real coordinator gRPC server on a fixed loopback port, wired
-/// with a real `TurnDeps` (real Postgres, a scripted `FakeLlm`, a canned
-/// `FakeJobRunner`) so `Inbound` frames drive a real `run_turn`, not just
-/// registration/routing. Returns the `ConnectionRegistry` for white-box
-/// assertions and the `PgPool` so a test can seed identities/grants.
+/// Starts a real coordinator gRPC server on an ephemeral port it binds
+/// itself, wired with a real `TurnDeps` (real Postgres, a scripted
+/// `FakeLlm`, a canned `FakeJobRunner`) so `Inbound` frames drive a real
+/// `run_turn`, not just registration/routing. Returns the
+/// `ConnectionRegistry` for white-box assertions and the bound
+/// `SocketAddr` for the caller to dial.
+///
+/// The listener is bound here, once, on `127.0.0.1:0` and served directly
+/// via `serve_with_incoming` -- it is never closed and re-bound by a
+/// discovered port number, so two suites started at the same instant can
+/// never race each other for the same port the way hardcoded literals
+/// (or a bind-then-close-then-rebind `free_port()` helper) would. The
+/// listener is already accepting connections before this function
+/// returns, so callers need no separate "wait for the port" step.
 ///
 /// Generic over `LlmProvider`, not hardcoded to `FakeLlm`: every existing
 /// call site passes a `FakeLlm` and keeps compiling unchanged, but Task
 /// 10's panic-recovery test below needs a provider that panics instead of
 /// answering, which `FakeLlm` cannot do.
 async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
-    bind: SocketAddr,
     pool: PgPool,
     llm: L,
     canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
-) -> Arc<ConnectionRegistry> {
+) -> (Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
@@ -199,29 +187,70 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         jobs: Arc::new(FakeJobRunner::new(canned_jobs)),
         outbound: sink.clone(),
         builtins: vec![],
+        capabilities: Arc::new(kubeclaw_coordinator::FakeCapability::new(
+            vec![],
+            HashMap::new(),
+        )),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
     tokio::spawn(async move {
         Server::builder()
             .add_service(ChannelServiceServer::new(service))
-            .serve(bind)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .unwrap();
     });
-    wait_for_port(bind).await;
-    registry
+    (registry, addr)
+}
+
+/// Provisions a channel-level `llm_turn` quota bucket, generously funded,
+/// for `channel_instance_id`. Needed for any test that drives a real turn
+/// for the ANONYMOUS principal: `check_and_consume` (M2b Task 6) fails
+/// closed for anonymous specifically when neither its own principal bucket
+/// nor the channel's bucket exists, precisely because nothing provisions
+/// one for the single shared identity representing every unauthenticated
+/// stranger. A named, linked principal never needs this -- it stays
+/// unrestricted with no bucket at all, per `quota.rs`'s documented default.
+async fn insert_channel_llm_turn_bucket(pool: &PgPool, channel_instance_id: &str) {
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES (NULL, $1, 'llm_turn', 100.0, 100.0, 1.0, now())",
+    )
+    .bind(channel_instance_id)
+    .execute(pool)
+    .await
+    .expect("insert channel llm_turn quota_bucket");
 }
 
 fn register_msg(instance_id: &str) -> ChannelMsg {
+    register_msg_with_streaming(instance_id, false)
+}
+
+/// `register_msg` with the negotiated `streaming` flag chosen by the caller.
+///
+/// Worth knowing when reading these tests: `register_msg` declares
+/// `streaming: false`, and has since M1 — so every test here registers a
+/// NON-streaming channel. Until the sink learned to honour that
+/// (`RegistryOutboundSink::send_chunk`), chunks were routed to all of them
+/// regardless, which is exactly the defect architecture §6.1 describes.
+fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg {
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
             channel_type: "test".to_string(),
             version: "0.0.0".to_string(),
             features: Some(Features {
-                streaming: false,
+                streaming,
                 attachments: false,
                 threads: false,
                 reactions: false,
@@ -234,8 +263,7 @@ fn register_msg(instance_id: &str) -> ChannelMsg {
 #[tokio::test]
 async fn session_without_credential_metadata_is_rejected() {
     let (pool, _container) = test_pool().await;
-    let addr: SocketAddr = "127.0.0.1:19101".parse().unwrap();
-    spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (_registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -255,8 +283,7 @@ async fn session_without_credential_metadata_is_rejected() {
 async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right_one_is_not() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-cred", "the-real-credential").await;
-    let addr: SocketAddr = "127.0.0.1:19105".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     // Negative: wrong credential for an instance that DOES exist.
     {
@@ -329,8 +356,7 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
 async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-1", "cred").await;
-    let addr: SocketAddr = "127.0.0.1:19102".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     // First connection registers "chan-1" then is dropped without the
     // coordinator ever managing to deliver a turn result.
@@ -393,7 +419,6 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
     insert_channel(&pool, "chan-turn", "cred").await;
     link_identity_with_grants(&pool, "chan-turn", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19106".parse().unwrap();
     let llm = FakeLlm::scripted(vec![vec![
         kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello ".to_string()),
         kubeclaw_coordinator::llm::StreamEvent::TextDelta("alice".to_string()),
@@ -401,7 +426,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let registry = spawn_server(addr, pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -468,14 +493,31 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
     drop(tx);
 }
 
+/// M2b Task 6 (architecture §4.2, §7 step 3) closes the gap this test used
+/// to encode: an unlinked identity no longer gets refused, it falls back
+/// to the built-in anonymous principal and the turn runs normally --
+/// "a conversation and zero tools" (proven by `anonymous.rs`'s dedicated
+/// tests), not silence and not a rejection either. Renamed and rewritten
+/// from `an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dropped`,
+/// which asserted the now-closed rejection.
 #[tokio::test]
-async fn an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dropped() {
+async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_not_silently_dropped()
+{
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-noid", "cred").await;
     // Deliberately no identity linked for "ghost" on this channel instance.
+    // Anonymous quota fails closed with no bucket (Task 6) -- provision the
+    // channel's own bucket so this test proves the FALLBACK succeeds, not
+    // that it trades one denial (unlinked identity) for another (quota).
+    insert_channel_llm_turn_bucket(&pool, "chan-noid").await;
 
-    let addr: SocketAddr = "127.0.0.1:19107".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello anonymous".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -518,9 +560,23 @@ async fn an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dro
     .expect("an unlinked identity must still get a terminal reply, not silence");
 
     assert!(
-        end.error.is_some(),
-        "an unlinked identity must surface as a turn error, not a normal reply"
+        end.error.is_none(),
+        "an unlinked identity must fall back to anonymous and complete the turn, not error: {:?}",
+        end.error
     );
+    assert_eq!(
+        end.text, "hello anonymous",
+        "the control must show the turn actually ran to completion for the anonymous principal"
+    );
+
+    // This is not "every turn is silently accepted now": a channel
+    // demanding verified identity is still refused outright, even for this
+    // same kind of unlinked identity -- see
+    // `a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented`
+    // below, which still passes unmodified. The `end.text` equality above
+    // is this test's own positive control: it proves the turn actually ran
+    // to completion for the anonymous principal, not merely that no error
+    // was set.
     let _ = registry; // keep the registry alive for the duration of the test
     drop(tx);
 }
@@ -561,8 +617,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
     insert_channel(&pool, "chan-panic", "cred").await;
     link_identity_with_grants(&pool, "chan-panic", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19108".parse().unwrap();
-    let registry = spawn_server(addr, pool, PanickingLlm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, PanickingLlm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -631,8 +686,7 @@ async fn a_channel_demanding_verified_identity_is_refused_because_verification_i
     // identity lookup.
     link_identity_with_grants(&pool, "chan-verified", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19112".parse().unwrap();
-    let registry = spawn_server(addr, pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -703,7 +757,6 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
     insert_channel(&pool, "chan-unverified", "cred").await;
     link_identity_with_grants(&pool, "chan-unverified", "alice-native", &[]).await;
 
-    let addr: SocketAddr = "127.0.0.1:19113".parse().unwrap();
     // A real scripted reply, so this control proves the turn RAN to
     // completion -- an empty script errors out, which would make the
     // control fail for a reason unrelated to the guard under test.
@@ -713,7 +766,7 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let registry = spawn_server(addr, pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -763,6 +816,157 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
     assert_eq!(
         end.text, "hello alice",
         "the control must show the turn ran to completion, not merely that it wasn't refused"
+    );
+    let _ = registry;
+    drop(tx);
+}
+
+/// Architecture §6.1: a channel declaring `streaming: false` receives one
+/// buffered `OutboundEnd`, not a stream of deltas each adapter has to
+/// discard itself.
+///
+/// This was dead until M2b: `ConnectionRegistry` recorded what every
+/// channel negotiated and `features()` had no production caller at all, so
+/// the declaration was collected and ignored.
+#[tokio::test]
+async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-nostream", "cred").await;
+    link_identity_with_grants(&pool, "chan-nostream", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hel".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("lo".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg_with_streaming("chan-nostream", false))
+        .await
+        .unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let (saw_chunk, end) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_chunk = false;
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            match msg.payload {
+                Some(coordinator_msg::Payload::OutboundChunk(_)) => saw_chunk = true,
+                Some(coordinator_msg::Payload::OutboundEnd(e)) => return (saw_chunk, e),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a non-streaming channel must still receive its terminal message");
+
+    assert!(
+        !saw_chunk,
+        "a channel that declared streaming:false must receive no OutboundChunk"
+    );
+    assert_eq!(
+        end.text, "hello",
+        "the full text must arrive in the OutboundEnd instead: {end:?}"
+    );
+    let _ = registry;
+    drop(tx);
+}
+
+/// Positive control for the test above. Without it, that assertion would
+/// also pass if chunks had stopped being sent to EVERY channel -- which is
+/// the more likely way to break this, since the suppression lives in one
+/// shared code path.
+#[tokio::test]
+async fn a_streaming_channel_still_receives_its_chunks() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-stream", "cred").await;
+    link_identity_with_grants(&pool, "chan-stream", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hel".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("lo".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg_with_streaming("chan-stream", true))
+        .await
+        .unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let saw_chunk = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_chunk = false;
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            match msg.payload {
+                Some(coordinator_msg::Payload::OutboundChunk(_)) => saw_chunk = true,
+                Some(coordinator_msg::Payload::OutboundEnd(_)) => return saw_chunk,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn must complete");
+
+    assert!(
+        saw_chunk,
+        "a channel that declared streaming:true must still receive its chunks"
     );
     let _ = registry;
     drop(tx);
