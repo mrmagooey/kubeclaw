@@ -14,11 +14,97 @@ use serde::{Deserialize, Serialize};
 pub struct CredentialId(pub String);
 
 /// Where the broker stamps the credential onto the outbound request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// `Header` keeps its original bare-string JSON shape (`"header"`) so every
+/// catalog written before `Body`/`Basic` existed keeps deserialising
+/// unchanged; `Body`/`Basic` carry a payload (which field to stamp, or
+/// which field holds the Basic username) so they're `{"type": ..., ...}`
+/// objects instead. Serde's derive can't mix a bare-string variant with
+/// tagged-object variants in one enum, so (de)serialization is hand-written
+/// below via an untagged intermediate representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPosition {
     Header,
-    Body,
+    /// Stamp the secret into a form field of this name, replacing any
+    /// caller-supplied value for it.
+    Body {
+        field: String,
+    },
+    /// Stamp `Authorization: Basic base64(<username_field's body value>:<secret>)`.
+    Basic {
+        username_field: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CredentialPositionRepr {
+    Header(String),
+    Tagged {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        field: Option<String>,
+        #[serde(default)]
+        username_field: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for CredentialPosition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        match CredentialPositionRepr::deserialize(deserializer)? {
+            CredentialPositionRepr::Header(s) if s == "header" => Ok(CredentialPosition::Header),
+            CredentialPositionRepr::Header(s) => Err(D::Error::custom(format!(
+                "unknown credential position {s:?}"
+            ))),
+            CredentialPositionRepr::Tagged {
+                kind,
+                field,
+                username_field,
+            } => match kind.as_str() {
+                "body" => field
+                    .map(|field| CredentialPosition::Body { field })
+                    .ok_or_else(|| {
+                        D::Error::custom("credential position 'body' requires a 'field'")
+                    }),
+                "basic" => username_field
+                    .map(|username_field| CredentialPosition::Basic { username_field })
+                    .ok_or_else(|| {
+                        D::Error::custom("credential position 'basic' requires a 'username_field'")
+                    }),
+                other => Err(D::Error::custom(format!(
+                    "unknown credential position type {other:?}"
+                ))),
+            },
+        }
+    }
+}
+
+impl Serialize for CredentialPosition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        match self {
+            CredentialPosition::Header => serializer.serialize_str("header"),
+            CredentialPosition::Body { field } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("type", "body")?;
+                m.serialize_entry("field", field)?;
+                m.end()
+            }
+            CredentialPosition::Basic { username_field } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("type", "basic")?;
+                m.serialize_entry("username_field", username_field)?;
+                m.end()
+            }
+        }
+    }
 }
 
 /// The scheme the broker uses to originate the *upstream* leg of a request.

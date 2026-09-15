@@ -16,7 +16,29 @@
           "host": { "type": "string", "minLength": 1 },
           "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
           "scheme": { "enum": ["http", "https"], "default": "https" },
-          "position": { "enum": ["header", "body"] },
+          "position": {
+            "oneOf": [
+              { "const": "header" },
+              {
+                "type": "object",
+                "required": ["type", "field"],
+                "additionalProperties": false,
+                "properties": {
+                  "type": { "const": "body" },
+                  "field": { "type": "string", "minLength": 1 }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["type", "username_field"],
+                "additionalProperties": false,
+                "properties": {
+                  "type": { "const": "basic" },
+                  "username_field": { "type": "string", "minLength": 1 }
+                }
+              }
+            ]
+          },
           "base_url_envs": {
             "type": "object",
             "additionalProperties": { "type": "string" }
