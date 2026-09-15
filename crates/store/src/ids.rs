@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// A resolved principal -- always a row in the `user` table. There is no
-/// "anonymous user" row in the schema; callers represent the anonymous
-/// principal (spec §4.2) as `None` from `resolve_principal`, never as a
-/// sentinel `PrincipalId`.
+/// A resolved principal -- always a row in the `user` table, including the
+/// built-in anonymous principal (`crate::ANONYMOUS_PRINCIPAL`, spec §4.2),
+/// which is a real seeded row rather than a sentinel. `resolve_principal`
+/// returns `None` (not `PrincipalId`) for an identity nobody has linked
+/// yet; the caller maps that `None` to `ANONYMOUS_PRINCIPAL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PrincipalId(pub uuid::Uuid);
 

@@ -549,3 +549,79 @@ async fn tool_manifest_requires_a_real_digest_and_rejects_every_floating_tag() {
         );
     }
 }
+
+/// Architecture §4.2: the built-in anonymous principal must exist as a real
+/// `user` row (so conversations/audit rows keep their foreign keys) and
+/// hold ZERO grants (so "a conversation and zero tools" falls out of
+/// ceiling RBAC with no special case in the turn loop).
+#[tokio::test]
+async fn the_anonymous_principal_exists_and_holds_no_grants() {
+    let (pool, _c) = test_pool().await;
+
+    let status: String = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1"#)
+        .bind(kubeclaw_store::ANONYMOUS_PRINCIPAL)
+        .fetch_one(&pool)
+        .await
+        .expect("the anonymous principal must exist as a real user row");
+    assert_eq!(status, "active");
+
+    let grants: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1",
+    )
+    .bind(kubeclaw_store::ANONYMOUS_PRINCIPAL.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grants, 0, "anonymous must ship with zero grants");
+
+    // Positive control: a role bound to some OTHER user shows up in this
+    // same count query, proving the zero above is really "no grants for
+    // anonymous specifically", not "role_binding is unreadable / always
+    // empty in this fixture".
+    let other_user: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('grantee', 'active') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('some-role') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(other_user.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_grants: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1",
+    )
+    .bind(other_user.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        other_grants, 1,
+        "the query itself must see real grants when they exist"
+    );
+
+    // Idempotency: re-running the migrations (already run once by
+    // `test_pool` -- this simulates a second startup against the same
+    // database) must not error or duplicate the row.
+    run_migrations(&pool)
+        .await
+        .expect("re-running migrations must be a no-op, not an error");
+    let count: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE id = $1"#)
+        .bind(kubeclaw_store::ANONYMOUS_PRINCIPAL)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "the anonymous row must not be duplicated by a re-run"
+    );
+}

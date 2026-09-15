@@ -213,6 +213,25 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
     (registry, addr)
 }
 
+/// Provisions a channel-level `llm_turn` quota bucket, generously funded,
+/// for `channel_instance_id`. Needed for any test that drives a real turn
+/// for the ANONYMOUS principal: `check_and_consume` (M2b Task 6) fails
+/// closed for anonymous specifically when neither its own principal bucket
+/// nor the channel's bucket exists, precisely because nothing provisions
+/// one for the single shared identity representing every unauthenticated
+/// stranger. A named, linked principal never needs this -- it stays
+/// unrestricted with no bucket at all, per `quota.rs`'s documented default.
+async fn insert_channel_llm_turn_bucket(pool: &PgPool, channel_instance_id: &str) {
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES (NULL, $1, 'llm_turn', 100.0, 100.0, 1.0, now())",
+    )
+    .bind(channel_instance_id)
+    .execute(pool)
+    .await
+    .expect("insert channel llm_turn quota_bucket");
+}
+
 fn register_msg(instance_id: &str) -> ChannelMsg {
     register_msg_with_streaming(instance_id, false)
 }
@@ -474,13 +493,31 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
     drop(tx);
 }
 
+/// M2b Task 6 (architecture §4.2, §7 step 3) closes the gap this test used
+/// to encode: an unlinked identity no longer gets refused, it falls back
+/// to the built-in anonymous principal and the turn runs normally --
+/// "a conversation and zero tools" (proven by `anonymous.rs`'s dedicated
+/// tests), not silence and not a rejection either. Renamed and rewritten
+/// from `an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dropped`,
+/// which asserted the now-closed rejection.
 #[tokio::test]
-async fn an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dropped() {
+async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_not_silently_dropped()
+{
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-noid", "cred").await;
     // Deliberately no identity linked for "ghost" on this channel instance.
+    // Anonymous quota fails closed with no bucket (Task 6) -- provision the
+    // channel's own bucket so this test proves the FALLBACK succeeds, not
+    // that it trades one denial (unlinked identity) for another (quota).
+    insert_channel_llm_turn_bucket(&pool, "chan-noid").await;
 
-    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello anonymous".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -523,9 +560,23 @@ async fn an_inbound_message_from_an_unlinked_identity_is_denied_not_silently_dro
     .expect("an unlinked identity must still get a terminal reply, not silence");
 
     assert!(
-        end.error.is_some(),
-        "an unlinked identity must surface as a turn error, not a normal reply"
+        end.error.is_none(),
+        "an unlinked identity must fall back to anonymous and complete the turn, not error: {:?}",
+        end.error
     );
+    assert_eq!(
+        end.text, "hello anonymous",
+        "the control must show the turn actually ran to completion for the anonymous principal"
+    );
+
+    // This is not "every turn is silently accepted now": a channel
+    // demanding verified identity is still refused outright, even for this
+    // same kind of unlinked identity -- see
+    // `a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented`
+    // below, which still passes unmodified. The `end.text` equality above
+    // is this test's own positive control: it proves the turn actually ran
+    // to completion for the anonymous principal, not merely that no error
+    // was set.
     let _ = registry; // keep the registry alive for the duration of the test
     drop(tx);
 }

@@ -10,6 +10,13 @@ pub use seed::seed_admin;
 
 use sqlx::PgPool;
 
+/// The built-in anonymous principal (architecture §4.2). A real `user` row,
+/// so conversations and audit rows keep their foreign keys; zero grants, so
+/// "a conversation and zero tools" falls out of ceiling RBAC with no special
+/// case in the turn loop. Seeded idempotently by
+/// `migrations/0010_anonymous_principal.sql`.
+pub const ANONYMOUS_PRINCIPAL: uuid::Uuid = uuid::uuid!("00000000-0000-0000-0000-000000000001");
+
 /// Applies every pending migration under `crates/store/migrations/`, in
 /// filename order. Safe to call on every startup: sqlx tracks applied
 /// migrations in its own `_sqlx_migrations` table, so this is a no-op once
@@ -21,9 +28,9 @@ pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
 
 /// Looks up the principal linked to a channel-native or OIDC identity.
 /// Returns `None` for an identity nobody has linked yet. The caller (the
-/// coordinator, in M2) is responsible for falling back to the built-in
-/// `anonymous` principal per spec §4.2 -- this function only reports what
-/// the `identity` table actually holds.
+/// coordinator) is responsible for falling back to `ANONYMOUS_PRINCIPAL`
+/// per spec §4.2 -- this function only reports what the `identity` table
+/// actually holds; it never returns `ANONYMOUS_PRINCIPAL` itself.
 pub async fn resolve_principal(
     pool: &PgPool,
     provider: &str,
