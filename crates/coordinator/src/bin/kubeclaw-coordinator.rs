@@ -227,6 +227,22 @@ struct SeedFixtureArgs {
     /// as the image/credential-id split.
     #[arg(long = "register-tool")]
     register_tool: Vec<String>,
+    /// `<name>:<endpoint>:<hooks>`, repeatable, for a `capability_manifest`
+    /// row (Task 8). `endpoint` is a full URL and may itself contain ':'
+    /// (e.g. `http://capability-echo:8080/mcp`), so this is split the same
+    /// way `--register-tool` is: first ':' splits off `name`, LAST ':'
+    /// splits off `hooks` (a comma-separated list of `kubeclaw/`-prefixed
+    /// reserved names, or empty for a capability with no hooks), and
+    /// whatever remains in the middle is the endpoint untouched.
+    #[arg(long = "register-capability")]
+    register_capability: Vec<String>,
+    /// A raw `<verb-scope>:<name>` resource string (e.g. `capability:echo`),
+    /// repeatable, granted `invoke` on directly with no prefix added --
+    /// unlike `--grant-tool`, which always formats its argument as
+    /// `tool:<name>`. Exists because a fixture needs to grant resources
+    /// `--grant-tool` cannot name (a capability, a credential, ...).
+    #[arg(long = "grant")]
+    grant: Vec<String>,
 }
 
 struct ParsedTool {
@@ -249,11 +265,42 @@ fn parse_register_tool(spec: &str) -> anyhow::Result<ParsedTool> {
     })
 }
 
+struct ParsedCapability {
+    name: String,
+    endpoint: String,
+    hooks: Vec<String>,
+}
+
+fn parse_register_capability(spec: &str) -> anyhow::Result<ParsedCapability> {
+    let (name, rest) = spec.split_once(':').with_context(|| {
+        format!("--register-capability must be name:endpoint:hooks, got {spec:?}")
+    })?;
+    let (endpoint, hooks) = rest.rsplit_once(':').with_context(|| {
+        format!("--register-capability must be name:endpoint:hooks, got {spec:?}")
+    })?;
+    let hooks = hooks
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(ParsedCapability {
+        name: name.to_string(),
+        endpoint: endpoint.to_string(),
+        hooks,
+    })
+}
+
 async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     let register_tools = args
         .register_tool
         .iter()
         .map(|s| parse_register_tool(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let register_capabilities = args
+        .register_capability
+        .iter()
+        .map(|s| parse_register_capability(s))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let pool = PgPoolOptions::new()
@@ -413,6 +460,43 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         }
     }
 
+    // `capability_manifest` rows (Task 8). `image` needs no real digest --
+    // the turn loop's visible-tool-list step only reads `name`, `endpoint`
+    // and `hooks` (crates/store/src/capability.rs) -- but the table's own
+    // CHECK constraint (0003_registry.sql) still requires a well-formed
+    // `@sha256:` reference, so a synthetic one satisfies it exactly the way
+    // the channel_manifest insert above already does for `image`.
+    // `ON CONFLICT ... DO UPDATE`, not `DO NOTHING`: unlike a registered
+    // tool's definition, a re-seeded capability's endpoint/hooks are
+    // exactly what THIS run's fixture wants to be true, and a prior run's
+    // stale hooks list must not silently linger.
+    for cap in &register_capabilities {
+        sqlx::query(
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+             VALUES ($1, $2, $3, '{}'::text[], $4) \
+             ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks",
+        )
+        .bind(&cap.name)
+        .bind(format!(
+            "registry.example/kubeclaw-capability-{}@sha256:{}",
+            cap.name,
+            "0".repeat(64)
+        ))
+        .bind(&cap.endpoint)
+        .bind(&cap.hooks)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("inserting capability_manifest '{}'", cap.name))?;
+    }
+
+    // Raw resource grants (Task 8): unlike `--grant-tool`, which always
+    // formats its argument as `tool:<name>`, `--grant` names the resource
+    // verbatim -- e.g. `capability:echo` -- so a fixture can grant
+    // anything `PolicyEngine::authorize` checks, not only registry tools.
+    for resource in &args.grant {
+        grant_resource(&mut tx, &args.channel_instance_id, user_id, resource).await?;
+    }
+
     tx.commit()
         .await
         .context("committing seed-e2e-fixture transaction")?;
@@ -489,6 +573,47 @@ mod tests {
     fn parse_register_tool_rejects_a_spec_with_too_few_colons() {
         assert!(parse_register_tool("only-one-part").is_err());
         assert!(parse_register_tool("name:image-no-credential").is_err());
+    }
+
+    #[test]
+    fn parse_register_capability_splits_name_first_and_hooks_last_even_through_a_url() {
+        let parsed =
+            parse_register_capability("echo:http://capability-echo:8080/mcp:kubeclaw/on_turn_pre")
+                .expect("valid spec");
+        assert_eq!(parsed.name, "echo");
+        assert_eq!(parsed.endpoint, "http://capability-echo:8080/mcp");
+        assert_eq!(parsed.hooks, vec!["kubeclaw/on_turn_pre".to_string()]);
+    }
+
+    #[test]
+    fn parse_register_capability_handles_multiple_comma_separated_hooks() {
+        let parsed = parse_register_capability(
+            "rag:http://rag:8080/mcp:kubeclaw/on_turn_pre,kubeclaw/on_turn_post",
+        )
+        .expect("valid spec");
+        assert_eq!(
+            parsed.hooks,
+            vec![
+                "kubeclaw/on_turn_pre".to_string(),
+                "kubeclaw/on_turn_post".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_register_capability_accepts_an_empty_hooks_list() {
+        let parsed =
+            parse_register_capability("echo:http://capability-echo:8080/mcp:").expect("valid spec");
+        assert!(
+            parsed.hooks.is_empty(),
+            "a capability with no hooks must parse to an empty list, not [\"\"]"
+        );
+    }
+
+    #[test]
+    fn parse_register_capability_rejects_a_spec_with_too_few_colons() {
+        assert!(parse_register_capability("only-one-part").is_err());
+        assert!(parse_register_capability("name:endpoint-no-hooks-separator").is_err());
     }
 
     /// `KUBECLAW_ALLOW_SEED_FIXTURE` is process-global; no other test in
