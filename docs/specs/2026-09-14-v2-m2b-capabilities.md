@@ -245,3 +245,18 @@ test**.
    off-the-shelf server up front.
 5. **M2b ships no RAG or transcription capability image** — only the client and
    hooks that make them possible.
+6. **The §2 bail-out gate passed once, and is not reproducible from this
+   repo.** The hand-rolled `HttpMcpClient` was proven against the MCP
+   project's own "Everything" conformance server (`modelcontextprotocol/
+   servers`, tag `2026.8.31`, `streamableHttp` transport) — listed and called
+   its `echo` tool through a full production turn, unmodified client, vendor
+   server source unmodified. But the published `mcp/everything` image predates
+   `streamableHttp`, so the image had to be built locally, and neither it nor
+   the driving test is committed. The gate is therefore a documented
+   historical result rather than a standing check: it cannot be re-falsified
+   when the client changes. Naming the server up front was meant to make the
+   gate falsifiable, and a non-reproducible pass is weaker than intended.
+   Consistent with this repo having no CI at all (the M2a final review's top
+   finding) rather than a new gap — but it should become a real check when CI
+   does, since the risk it guards is precisely that the client drifts out of
+   conformance without anyone noticing.
