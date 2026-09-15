@@ -237,6 +237,14 @@ pub async fn visible_tool_list(
 /// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
 /// (Task 5's job), hidden from the model here exactly as they are for the
 /// registry.
+/// Ceiling on the whole per-turn capability-listing phase, across all
+/// capabilities at once.
+///
+/// Distinct from the per-request timeout inside `CapabilityClient`, which
+/// bounds one call. This bounds the phase, so N capabilities cannot make a
+/// turn N times slower before the LLM is even reached.
+const CAPABILITY_LISTING_BUDGET: Duration = Duration::from_secs(10);
+
 async fn visible_capability_tools(
     pool: &sqlx::PgPool,
     policy: &dyn PolicyEngine,
@@ -249,13 +257,20 @@ async fn visible_capability_tools(
     // produced it. Collected in full before any decision is made, so
     // collision detection cannot be defeated by insert order (last-writer-
     // wins would silently offer one of the two colliding tools).
+    // qualified name -> every (capability, raw tool name, tool) that
+    // produced it. Collected in full before any decision is made, so
+    // collision detection cannot be defeated by insert order (last-writer-
+    // wins would silently offer one of the two colliding tools).
     let mut producers: HashMap<String, Vec<(CapabilityRow, String, McpToolInfo)>> = HashMap::new();
 
+    // Authorize and mint FIRST, serially: both are local (a policy query and
+    // an EdDSA signature), and an unauthorized capability must never be
+    // dialled at all, so this cannot be folded into the fan-out below.
+    let mut to_list: Vec<(CapabilityRow, String)> = Vec::new();
     for row in kubeclaw_store::capability::load_all_capability_manifests(pool).await? {
         if !authorize_capability(policy, ctx, &row.name).await? {
             continue;
         }
-
         let token = keyring.mint_identity(
             &ctx.principal.0.to_string(),
             &ctx.channel_instance,
@@ -263,8 +278,44 @@ async fn visible_capability_tools(
             &row.name,
             capability_token_ttl,
         )?;
+        to_list.push((row, token));
+    }
 
-        match capabilities.list_tools(&row.endpoint, &token).await {
+    // The network calls run CONCURRENTLY under one overall budget (spec §2).
+    //
+    // Awaiting these in a serial loop -- which an earlier revision did -- adds
+    // every capability's latency to every turn, before the LLM call: N
+    // capabilities each allowed the client's per-request timeout means a slow
+    // or down subset costs N x that timeout on a turn that may need none of
+    // them. That is the same unbounded-turn-cost defect class as 9d1acd0, just
+    // multiplied by capability count instead of hanging on one call.
+    //
+    // The per-request timeout inside `CapabilityClient` still bounds each
+    // call; this bounds the PHASE, so adding capabilities cannot lengthen a
+    // turn without limit.
+    let listings = futures::future::join_all(
+        to_list
+            .iter()
+            .map(|(row, token)| capabilities.list_tools(&row.endpoint, token)),
+    );
+    let results = match tokio::time::timeout(CAPABILITY_LISTING_BUDGET, listings).await {
+        Ok(results) => results,
+        Err(_) => {
+            // Fail open, exactly as an individual unreachable capability
+            // does (§7.2): the turn proceeds with no capability tools rather
+            // than failing. Loud, because a turn silently losing every
+            // capability is worth noticing.
+            tracing::warn!(
+                budget_secs = CAPABILITY_LISTING_BUDGET.as_secs(),
+                capabilities = to_list.len(),
+                "capability listing exceeded its overall budget; omitting all capability tools for this turn"
+            );
+            return Ok(Vec::new());
+        }
+    };
+
+    for ((row, _token), listed) in to_list.into_iter().zip(results) {
+        match listed {
             Ok(tools) => {
                 for tool in tools {
                     if tool.name.starts_with("kubeclaw/") {
