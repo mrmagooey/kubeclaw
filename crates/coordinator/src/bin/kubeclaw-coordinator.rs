@@ -5,8 +5,8 @@ use clap::Parser;
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::{
-    AnthropicProvider, ConnectionRegistry, CoordinatorConfig, JobRunner, K8sJobRunner, LlmProvider,
-    RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    AnthropicProvider, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
+    JobRunner, K8sJobRunner, LlmProvider, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -20,6 +20,16 @@ use uuid::Uuid;
 const HISTORY_CAP: usize = 500;
 
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
+
+/// Request timeout for every capability (MCP) call. Same reasoning as
+/// `HISTORY_CAP` -- not a config knob because it has never needed to vary
+/// between installs.
+const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// TTL on the identity token minted per capability call. Short-lived by
+/// design (spec §5.1): it only needs to outlive one `tools/call` round
+/// trip, not a whole turn.
+const CAPABILITY_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The explicit opt-in gate for `seed-e2e-fixture` (Task 10 fix). A plain
 /// function, not inlined into `main`, so the exact-match condition (not
@@ -160,6 +170,8 @@ async fn run_server() -> anyhow::Result<()> {
     let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> =
         vec![Arc::new(ScheduleTurnBuiltin::new(pool.clone()))];
 
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(CAPABILITY_TIMEOUT));
+
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
@@ -167,6 +179,9 @@ async fn run_server() -> anyhow::Result<()> {
         jobs,
         outbound: sink.clone(),
         builtins,
+        capabilities,
+        keyring: Some(keyring.clone()),
+        capability_token_ttl: CAPABILITY_TOKEN_TTL,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         history_cap: HISTORY_CAP,
     });

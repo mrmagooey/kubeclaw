@@ -187,6 +187,12 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         jobs: Arc::new(FakeJobRunner::new(canned_jobs)),
         outbound: sink.clone(),
         builtins: vec![],
+        capabilities: Arc::new(kubeclaw_coordinator::FakeCapability::new(
+            vec![],
+            HashMap::new(),
+        )),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
     });

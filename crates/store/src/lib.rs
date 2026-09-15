@@ -1,6 +1,7 @@
 mod ids;
 mod seed;
 
+pub mod capability;
 pub mod conversation;
 pub mod schedule;
 

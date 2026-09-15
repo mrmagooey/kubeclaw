@@ -366,6 +366,12 @@ fn test_deps(pool: PgPool) -> TurnDeps {
         jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
         outbound: Arc::new(NoopSink),
         builtins: vec![],
+        capabilities: Arc::new(kubeclaw_coordinator::FakeCapability::new(
+            vec![],
+            HashMap::new(),
+        )),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
         pool,
@@ -1149,11 +1155,15 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
         conversation_ref: "builtin-conv".to_string(),
         turn_id: TurnId("turn-authorized".to_string()),
     };
+    let no_capabilities = kubeclaw_coordinator::FakeCapability::new(vec![], HashMap::new());
     let visible = kubeclaw_coordinator::turn::tools::visible_tool_list(
         &pool,
         &policy,
         &authorized_ctx,
         &builtins,
+        &no_capabilities,
+        None,
+        std::time::Duration::from_secs(60),
     )
     .await
     .expect("visible_tool_list for authorized principal");
@@ -1176,6 +1186,9 @@ async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
         &policy,
         &unauthorized_ctx,
         &builtins,
+        &no_capabilities,
+        None,
+        std::time::Duration::from_secs(60),
     )
     .await
     .expect("visible_tool_list for unauthorized principal");

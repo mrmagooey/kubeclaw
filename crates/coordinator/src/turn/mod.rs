@@ -5,19 +5,23 @@
 
 pub mod tools;
 
+use crate::capability::CapabilityClient;
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::RouteOutcome;
 use futures::StreamExt;
+use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::conversation::{
     append_message, conversation_history, Message as StoreMessage, Role as StoreRole,
 };
 use kubeclaw_store::PrincipalId;
 use std::sync::Arc;
-use tools::{authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool};
+use tools::{
+    authorize_capability, authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool,
+};
 
 /// An already-resolved turn: `conversation`, `principal`, `channel_instance`
 /// and `conversation_ref` are pinned before `run_turn` is ever called.
@@ -73,6 +77,17 @@ pub struct TurnDeps {
     /// Task 7). Empty is valid -- a coordinator with no built-ins wired in
     /// still runs a plain tool-calling turn.
     pub builtins: Vec<Arc<dyn BuiltinTool>>,
+    /// The coordinator's only client for capability (MCP) servers -- sibling
+    /// to `jobs` and `llm` above. Always present; whether capability tools
+    /// are ever actually listed is gated by `keyring`, not by this.
+    pub capabilities: Arc<dyn CapabilityClient>,
+    /// `None` means this coordinator cannot mint an identity token, so
+    /// capability tools are never listed or called -- a coordinator that
+    /// cannot prove who it's calling on behalf of must not call a
+    /// capability anonymously (M2b Task 4 binding constraint).
+    pub keyring: Option<KeyRing>,
+    /// TTL stamped on every identity token minted for a capability call.
+    pub capability_token_ttl: std::time::Duration,
     pub model: String,
     /// Hard cap on conversation history length. Exceeding it is a turn
     /// error, never a silent truncation (M2a spec §2).
@@ -207,24 +222,34 @@ async fn run_one_tool_call(
         }));
     }
 
-    // Step 9: re-authorize. Grants can change mid-conversation; step 6
-    // having shown this tool to the model does not make it still allowed.
-    if !authorize_tool(deps.policy.as_ref(), ctx, name).await? {
-        return Ok(serde_json::json!({
-            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
-            "isError": true,
-        }));
-    }
-
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
         // Reachable only if the model hallucinates a name it was never
-        // shown -- `authorize_tool` just passed, but nothing in `visible`
-        // (built from the very same check at step 6) matches.
+        // shown -- step 6 never put it in `visible` in the first place.
         return Ok(serde_json::json!({
             "content": [{"type": "text", "text": format!("unknown tool {name}")}],
             "isError": true,
         }));
     };
+
+    // Step 9: re-authorize. Grants can change mid-conversation; step 6
+    // having shown this tool to the model does not make it still allowed.
+    // A capability tool is re-authorized by its CAPABILITY (`capability:
+    // <name>`), never by its qualified per-tool name -- the same scope
+    // step 6 checked it at, so the two can never disagree.
+    let still_authorized = match &tool.source {
+        ToolSource::Capability { capability, .. } => {
+            authorize_capability(deps.policy.as_ref(), ctx, &capability.name).await?
+        }
+        ToolSource::Registry(_) | ToolSource::Builtin(_) => {
+            authorize_tool(deps.policy.as_ref(), ctx, name).await?
+        }
+    };
+    if !still_authorized {
+        return Ok(serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+            "isError": true,
+        }));
+    }
 
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments).await {
@@ -258,6 +283,63 @@ async fn run_one_tool_call(
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
                 })?;
             Ok(job_result_to_content(result))
+        }
+        ToolSource::Capability {
+            capability,
+            raw_tool_name,
+        } => {
+            // Unreachable in practice: `visible` only ever contains a
+            // `Capability` source when `visible_tool_list` was given
+            // `Some(keyring)` (see `tools::visible_tool_list`), and `deps`
+            // here is the very same `deps` that built `visible`. Checked
+            // anyway rather than `.expect()`-ing a keyring into existence --
+            // a coordinator that cannot mint identity must not call a
+            // capability anonymously, full stop, even on a path that
+            // "shouldn't" be reachable.
+            let Some(keyring) = deps.keyring.as_ref() else {
+                return Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": format!("capability {} has no identity keyring configured", capability.name)}],
+                    "isError": true,
+                }));
+            };
+
+            // Identity comes from the pinned `TurnContext`, never from the
+            // model-supplied `arguments` -- a model-controlled principal or
+            // conversation_ref here would reopen the impersonation hole
+            // M2a closed.
+            let token = keyring
+                .mint_identity(
+                    &ctx.principal.0.to_string(),
+                    &ctx.channel_instance,
+                    &ctx.conversation_ref,
+                    &capability.name,
+                    deps.capability_token_ttl,
+                )
+                .inspect_err(|e| {
+                    tracing::error!(error = ?e, capability = %capability.name, "minting capability identity token failed");
+                })?;
+
+            // A transport error becomes an `isError` result to the model,
+            // not a turn error -- the model can recover from a failed tool
+            // call, matching the Job path's behaviour above. Fail open per
+            // architecture §7.2: a capability outage must not fail the turn.
+            match deps
+                .capabilities
+                .call_tool(&capability.endpoint, &token, raw_tool_name, arguments)
+                .await
+            {
+                Ok(result) => Ok(serde_json::json!({
+                    "content": result.content,
+                    "isError": result.is_error,
+                })),
+                Err(e) => {
+                    tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
+                    Ok(serde_json::json!({
+                        "content": [{"type": "text", "text": format!("capability tool {name} failed: {e}")}],
+                        "isError": true,
+                    }))
+                }
+            }
         }
     }
 }
@@ -319,7 +401,16 @@ async fn run_turn_body(
     }
 
     // Step 6: visible tool list.
-    let visible = visible_tool_list(&deps.pool, deps.policy.as_ref(), ctx, &deps.builtins).await?;
+    let visible = visible_tool_list(
+        &deps.pool,
+        deps.policy.as_ref(),
+        ctx,
+        &deps.builtins,
+        deps.capabilities.as_ref(),
+        deps.keyring.as_ref(),
+        deps.capability_token_ttl,
+    )
+    .await?;
 
     // Step 7: hooks (M2b; no-op here).
     run_hooks_noop();
