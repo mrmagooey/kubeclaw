@@ -769,4 +769,52 @@ mod tests {
             .verify_identity(&genuine, "rag")
             .is_ok());
     }
+
+    /// The symmetric half of `a_typ_flipped_but_otherwise_well_formed_
+    /// identity_token_is_rejected`, closing the same blind spot on the
+    /// broker side.
+    ///
+    /// `an_identity_token_cannot_be_used_as_a_broker_token` above is
+    /// satisfied by a structural mismatch, exactly as its identity-side
+    /// sibling was: a real `IdentityTokenClaims` has no `workload`/`creds`,
+    /// so it never deserializes as `Claims` and `verify`'s `typ` comparison
+    /// is never reached. Confirmed during review by disabling that check,
+    /// after which all 39 broker tests still passed.
+    ///
+    /// This forges a `Claims`-shaped, correctly-signed token whose ONLY
+    /// defect is `typ`, so nothing but the `typ` check can reject it. Guards
+    /// against a future change that lets the two claim shapes converge —
+    /// at which point the structural accident that currently does the work
+    /// would quietly stop doing it.
+    #[test]
+    fn a_typ_flipped_but_otherwise_well_formed_broker_token_is_rejected() {
+        let ring = KeyRing::generate("k1");
+        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        let forged = ring
+            .sign(&Claims {
+                typ: TYP_IDENTITY.to_string(),
+                sub: "user:alice".to_string(),
+                workload: "job-1".to_string(),
+                creds: vec!["anthropic".to_string()],
+                exp,
+            })
+            .unwrap();
+        assert!(
+            ring.verify(&forged).is_err(),
+            "a correctly-shaped, correctly-signed token with typ=\"identity\" must still be \
+             rejected by broker verification"
+        );
+        // Positive control: the identical shape with typ="broker" (what
+        // `mint` actually produces) verifies fine, so the rejection above is
+        // about `typ` and not about `verify` being broken outright.
+        let genuine = ring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(ring.verify(&genuine).is_ok());
+    }
 }
