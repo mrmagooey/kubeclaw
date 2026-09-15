@@ -62,6 +62,32 @@ impl OutboundSink for RegistryOutboundSink {
 
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
         if let Some(instance_id) = self.instance_for(turn_id) {
+            // Architecture spec §6.1: a channel that declared `streaming:
+            // false` receives one buffered `OutboundEnd` rather than each
+            // adapter faking it. Suppressing here rather than in every
+            // adapter is the whole point of the declaration -- otherwise
+            // each adapter reimplements the same discard, and any that
+            // forgets leaks chunks to a channel that cannot render them.
+            //
+            // Nothing is buffered: `send_end` already carries the full
+            // text, so dropping the deltas loses nothing.
+            //
+            // Note `features()` had NO production caller before this --
+            // `ConnectionRegistry` recorded what every channel negotiated
+            // and then no code ever asked. That is exactly how this stayed
+            // dead through M2a while looking implemented.
+            let streams = self
+                .registry
+                .features(&instance_id)
+                .map(|f| f.streaming)
+                // An instance we have no features for is one we never saw a
+                // `Register` from. Defaulting to "stream" matches the
+                // pre-existing behaviour for that case and keeps this change
+                // strictly about channels that explicitly said `false`.
+                .unwrap_or(true);
+            if !streams {
+                return Ok(());
+            }
             self.registry.route_chunk(
                 &instance_id,
                 OutboundChunk {

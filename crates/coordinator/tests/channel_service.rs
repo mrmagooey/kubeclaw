@@ -214,13 +214,24 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
 }
 
 fn register_msg(instance_id: &str) -> ChannelMsg {
+    register_msg_with_streaming(instance_id, false)
+}
+
+/// `register_msg` with the negotiated `streaming` flag chosen by the caller.
+///
+/// Worth knowing when reading these tests: `register_msg` declares
+/// `streaming: false`, and has since M1 — so every test here registers a
+/// NON-streaming channel. Until the sink learned to honour that
+/// (`RegistryOutboundSink::send_chunk`), chunks were routed to all of them
+/// regardless, which is exactly the defect architecture §6.1 describes.
+fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg {
     ChannelMsg {
         payload: Some(channel_msg::Payload::Register(Register {
             instance_id: instance_id.to_string(),
             channel_type: "test".to_string(),
             version: "0.0.0".to_string(),
             features: Some(Features {
-                streaming: false,
+                streaming,
                 attachments: false,
                 threads: false,
                 reactions: false,
@@ -754,6 +765,157 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
     assert_eq!(
         end.text, "hello alice",
         "the control must show the turn ran to completion, not merely that it wasn't refused"
+    );
+    let _ = registry;
+    drop(tx);
+}
+
+/// Architecture §6.1: a channel declaring `streaming: false` receives one
+/// buffered `OutboundEnd`, not a stream of deltas each adapter has to
+/// discard itself.
+///
+/// This was dead until M2b: `ConnectionRegistry` recorded what every
+/// channel negotiated and `features()` had no production caller at all, so
+/// the declaration was collected and ignored.
+#[tokio::test]
+async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-nostream", "cred").await;
+    link_identity_with_grants(&pool, "chan-nostream", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hel".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("lo".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg_with_streaming("chan-nostream", false))
+        .await
+        .unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let (saw_chunk, end) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_chunk = false;
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            match msg.payload {
+                Some(coordinator_msg::Payload::OutboundChunk(_)) => saw_chunk = true,
+                Some(coordinator_msg::Payload::OutboundEnd(e)) => return (saw_chunk, e),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a non-streaming channel must still receive its terminal message");
+
+    assert!(
+        !saw_chunk,
+        "a channel that declared streaming:false must receive no OutboundChunk"
+    );
+    assert_eq!(
+        end.text, "hello",
+        "the full text must arrive in the OutboundEnd instead: {end:?}"
+    );
+    let _ = registry;
+    drop(tx);
+}
+
+/// Positive control for the test above. Without it, that assertion would
+/// also pass if chunks had stopped being sent to EVERY channel -- which is
+/// the more likely way to break this, since the suppression lives in one
+/// shared code path.
+#[tokio::test]
+async fn a_streaming_channel_still_receives_its_chunks() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-stream", "cred").await;
+    link_identity_with_grants(&pool, "chan-stream", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hel".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("lo".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg_with_streaming("chan-stream", true))
+        .await
+        .unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "conv-1".to_string(),
+            native_identity: "alice-native".to_string(),
+            text: "hi there".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "k1".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    })
+    .await
+    .unwrap();
+
+    let saw_chunk = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut saw_chunk = false;
+        loop {
+            let msg = inbound_stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            match msg.payload {
+                Some(coordinator_msg::Payload::OutboundChunk(_)) => saw_chunk = true,
+                Some(coordinator_msg::Payload::OutboundEnd(_)) => return saw_chunk,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("turn must complete");
+
+    assert!(
+        saw_chunk,
+        "a channel that declared streaming:true must still receive its chunks"
     );
     let _ = registry;
     drop(tx);
