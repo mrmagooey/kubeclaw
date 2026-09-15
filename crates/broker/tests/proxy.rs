@@ -14,6 +14,7 @@ use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
 use kubeclaw_broker::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef, UpstreamScheme,
+    VerifyingKeyRing,
 };
 use rcgen::CertifiedKey;
 
@@ -422,6 +423,44 @@ async fn passthrough_route_stamps_nothing_and_needs_no_token() {
     let echoed: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(echoed["authorization"], serde_json::Value::Null);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// `GET /keys` is the one route a T2 capability — which can reach the
+/// broker and nothing else — is meant to call: it needs the broker's public
+/// verification keys to check identity tokens, and must never receive
+/// signing material. Reuses `spawn_broker`'s full setup (upstream + catalog)
+/// even though this route never touches either, for the same TLS-broker
+/// stack every other test in this file exercises.
+#[tokio::test]
+async fn the_key_endpoint_publishes_public_keys_and_never_the_signing_key() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+
+    let keyring = KeyRing::generate("k1");
+    let minted_identity_token = keyring
+        .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let body: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://{broker}/keys"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !body.to_string().contains("signing"),
+        "the published key set must never include signing material: {body}"
+    );
+    // Positive control: a token minted by the live ring verifies against the
+    // PUBLISHED key set, so the assertion above is not passing on an empty body.
+    let published: VerifyingKeyRing = serde_json::from_value(body).unwrap();
+    assert!(published
+        .verify_identity(&minted_identity_token, "rag")
+        .is_ok());
 }
 
 /// Sends a request with a literal, unnormalized request-target over a raw

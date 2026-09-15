@@ -9,4 +9,4 @@ pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, SecretRef, UpstreamScheme,
 };
 pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
-pub use token::{Claims, KeyRing};
+pub use token::{Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY};
