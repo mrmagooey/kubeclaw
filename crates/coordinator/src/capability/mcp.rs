@@ -22,6 +22,15 @@ const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 
+/// Ceiling on a single capability response body.
+///
+/// The request timeout bounds how long a capability can hold the turn; this
+/// bounds how much it can send while it does. Mirrors
+/// `llm/anthropic.rs`'s `MAX_SSE_BUFFER_BYTES` and exists for the same
+/// reason -- a T2 peer is semi-trusted, and a long-running coordinator
+/// process should not grow without bound because one of them misbehaves.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 pub struct HttpMcpClient {
     http: reqwest::Client,
     /// JSON-RPC request ids, monotonically increasing across every request
@@ -101,8 +110,37 @@ impl HttpMcpClient {
             .unwrap_or("")
             .to_string();
 
-        let body_text = resp.text().await.map_err(|e| {
-            anyhow::anyhow!("reading capability response body from {endpoint}: {e}")
+        // Bounded by SIZE as well as by time. The request timeout above caps
+        // how LONG a capability can hold us, but says nothing about how MUCH
+        // it can send in that window -- a fast connection can buffer a great
+        // deal into one String in a few seconds. A capability is T2:
+        // semi-trusted, and explicitly expected to sometimes be third-party
+        // code. `llm/anthropic.rs` bounds its own SSE buffer for exactly this
+        // reason (MAX_SSE_BUFFER_BYTES, "against a truncated or adversarial
+        // response"); this is the same guard for the same class of peer.
+        //
+        // Streamed rather than `resp.text()` so the cap is enforced as bytes
+        // arrive, not after they have already been buffered -- checking the
+        // length of a String you have already built does not bound anything.
+        let mut body_bytes: Vec<u8> = Vec::new();
+        {
+            use futures::StreamExt;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| {
+                    anyhow::anyhow!("reading capability response body from {endpoint}: {e}")
+                })?;
+                if body_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    anyhow::bail!(
+                        "capability response from {endpoint} exceeded \
+                         {MAX_RESPONSE_BYTES} bytes; aborting to bound memory"
+                    );
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+        }
+        let body_text = String::from_utf8(body_bytes).map_err(|e| {
+            anyhow::anyhow!("capability response from {endpoint} was not valid UTF-8: {e}")
         })?;
 
         // Prefer the declared content-type, but a real SSE body is also
