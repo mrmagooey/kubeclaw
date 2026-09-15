@@ -190,6 +190,17 @@ So for the anonymous principal specifically, **a missing bucket denies**. Named
 principals keep today's opt-in behaviour unchanged. This needs no provisioning
 flow and cannot be silently misconfigured away.
 
+**Operator consequence, stated plainly so it is not a field surprise:** with
+this in place, anonymous can complete **no turn at all** until an operator
+provisions a quota bucket for it — either per-channel, or on the
+`ANONYMOUS_PRINCIPAL` UUID. That is the intended reading of fail-closed, not an
+oversight: unauthenticated traffic is exactly the traffic that should not run
+unbounded by default, and an operator enabling anonymous access is making a
+deliberate decision that deserves a deliberate budget. But it does mean
+"anonymous is enabled" and "anonymous works" are two separate operator actions,
+and the first without the second looks like a broken fallback rather than a
+denied one. Whatever surfaces quota denials must make that distinguishable.
+
 ## 8. Feature-negotiation degrade (M2a §9.6, deferred here)
 
 Architecture §6.1 requires that a channel declaring `streaming: false` receive
