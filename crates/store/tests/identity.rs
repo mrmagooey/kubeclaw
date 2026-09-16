@@ -185,3 +185,104 @@ async fn two_issuers_do_not_clobber_each_others_memberships() {
         "entra's row must keep its own provenance"
     );
 }
+
+use kubeclaw_store::identity::{resolve_or_provision_oidc, VerifiedOidcIdentity};
+
+fn oidc(issuer: &str, subject: &str, email: Option<&str>) -> VerifiedOidcIdentity {
+    VerifiedOidcIdentity {
+        issuer: issuer.to_string(),
+        subject: subject.to_string(),
+        email: email.map(str::to_string),
+    }
+}
+
+async fn grant_count(pool: &PgPool, user: PrincipalId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1",
+    )
+    .bind(user.0.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("count grants")
+}
+
+#[tokio::test]
+async fn an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent() {
+    let (pool, _c) = test_pool().await;
+    let id = oidc("okta", "sub-1", None);
+
+    let p = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("provision");
+    assert_eq!(
+        grant_count(&pool, p).await,
+        0,
+        "a provisioned user must hold nothing until an admin grants something"
+    );
+
+    // Positive control: a second login resolves to the SAME user rather than
+    // provisioning again. Without this, the zero-grants assertion above would
+    // also pass on an implementation that created a fresh user every time.
+    let p2 = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("resolve");
+    assert_eq!(p, p2, "the same subject must resolve to the same principal");
+}
+
+#[tokio::test]
+async fn an_email_collision_provisions_separately_and_never_links() {
+    let (pool, _c) = test_pool().await;
+    let existing = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, 'alice', $2, 'active')"#,
+    )
+    .bind(existing)
+    .bind("a@example.com")
+    .execute(&pool)
+    .await
+    .expect("seed local user");
+
+    let p = resolve_or_provision_oidc(&pool, &oidc("okta", "sub-1", Some("a@example.com")))
+        .await
+        .expect("provision");
+
+    assert_ne!(
+        p.0, existing,
+        "an OIDC subject must NOT be auto-linked to an existing account by email -- \
+         linking on an email claim would let an issuer claim another issuer's users"
+    );
+    // Positive control: it really did provision someone, so the inequality
+    // above is not passing because nothing happened.
+    assert_eq!(grant_count(&pool, p).await, 0);
+    let count: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE email = $1"#)
+        .bind("a@example.com")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        count, 2,
+        "both accounts exist, unlinked, awaiting a deliberate link"
+    );
+}
+
+#[tokio::test]
+async fn two_issuers_asserting_the_same_subject_string_are_different_principals() {
+    // `sub` is only unique within an issuer. Treating it as globally unique
+    // would let one IdP impersonate another's users by choosing a subject.
+    let (pool, _c) = test_pool().await;
+    let a = resolve_or_provision_oidc(&pool, &oidc("okta", "shared-sub", None))
+        .await
+        .expect("okta");
+    let b = resolve_or_provision_oidc(&pool, &oidc("entra", "shared-sub", None))
+        .await
+        .expect("entra");
+    assert_ne!(
+        a, b,
+        "the same subject from a different issuer is a different person"
+    );
+    // Positive control: each issuer still resolves its own consistently.
+    let a2 = resolve_or_provision_oidc(&pool, &oidc("okta", "shared-sub", None))
+        .await
+        .expect("okta again");
+    assert_eq!(a, a2);
+}

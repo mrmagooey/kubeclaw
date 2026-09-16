@@ -84,3 +84,86 @@ pub async fn reconcile_groups(
     tx.commit().await?;
     Ok(())
 }
+
+/// A verified OIDC identity, as the coordinator's verifier produces it.
+#[derive(Debug, Clone)]
+pub struct VerifiedOidcIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub email: Option<String>,
+}
+
+/// Resolves a *verified* OIDC identity to a principal, provisioning one with
+/// zero grants if this subject has never been seen.
+///
+/// Zero grants is what makes provisioning safe. Grants are allow-only and a
+/// channel is a ceiling rather than a grantor, so a newly provisioned user
+/// gets a conversation and nothing else until an administrator grants
+/// something — the same posture the built-in `anonymous` principal already
+/// has. Rejecting unknown subjects instead would mean every user must be
+/// created out of band, which does not serve "multi-user with OIDC
+/// integration".
+///
+/// **Never links by email.** Matching is on the verified `(provider,
+/// subject)` pair only. `user.email` has no UNIQUE constraint, and linking on
+/// an email claim would let one issuer claim another issuer's — or a local
+/// account's — users, which is a worse failure than the fragmentation it
+/// avoids. Linking two identities to one user stays a deliberate
+/// administrative act.
+///
+/// The collision is *detected* rather than prevented: provisioning a subject
+/// whose email matches an existing user logs at `warn` with both ids, so an
+/// administrator can link them on purpose instead of discovering the split
+/// months later.
+pub async fn resolve_or_provision_oidc(
+    pool: &PgPool,
+    identity: &VerifiedOidcIdentity,
+) -> anyhow::Result<PrincipalId> {
+    let provider = format!("oidc:{}", identity.issuer);
+
+    if let Some(existing) = crate::resolve_principal(pool, &provider, &identity.subject).await? {
+        return Ok(existing);
+    }
+
+    let mut tx = pool.begin().await?;
+
+    // Detect, do not link. See the doc comment above for why email is not a
+    // join key here.
+    if let Some(email) = identity.email.as_deref() {
+        let clash: Option<uuid::Uuid> =
+            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE email = $1 LIMIT 1"#)
+                .bind(email)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(existing_id) = clash {
+            tracing::warn!(
+                existing_user_id = %existing_id,
+                provider = %provider,
+                subject = %identity.subject,
+                "provisioning a new user for an OIDC subject whose email matches an existing \
+                 account; the two are NOT linked automatically. If they are the same person, \
+                 link them deliberately -- linking on an email claim would let an issuer claim \
+                 another issuer's users."
+            );
+        }
+    }
+
+    let user_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(user_id)
+    .bind(format!("{provider}:{}", identity.subject))
+    .bind(identity.email.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(&provider)
+        .bind(&identity.subject)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(PrincipalId(user_id))
+}
