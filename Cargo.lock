@@ -1921,6 +1921,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-channel-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "form_urlencoded",
+ "futures",
+ "kubeclaw-proto",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
 name = "kubeclaw-conformance-channel"
 version = "0.1.0"
 dependencies = [

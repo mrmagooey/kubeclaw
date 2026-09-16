@@ -1,0 +1,136 @@
+# The M2c web channel adapter (reference/channel-web), Task 7. T1 per the
+# architecture spec's trust-tier table: holds nothing plaintext (brokered),
+# egress broker + coordinator only, no ingress at all -- the channel dials
+# the coordinator (spec S6.1), the coordinator never dials it.
+#
+# Labels are what make that real, not aspirational -- same discipline as
+# e2e/manifests/capability-echo.yaml's own comment, which documents the
+# identical bug class:
+#   - `kubeclaw.io/workload: "true"` is what `kubeclaw-workload-egress`
+#     (networkpolicy.yaml) selects -- without it this pod is matched by NO
+#     NetworkPolicy at all, which in Kubernetes means UNRESTRICTED egress
+#     (this exact bug has shipped in this repo twice). That policy's egress
+#     clauses grant broker:8443 and restricted-dns:53.
+#   - `kubeclaw.io/tier: "t1"` (together with the label above) is what
+#     `kubeclaw-workload-t1-egress` selects: egress to coordinator:9000
+#     (gRPC session) and coordinator:9001 (blob upload). Before this
+#     manifest, no pod in this repo carried this label -- that policy
+#     existed but matched nothing (see networkpolicy.yaml's own comment,
+#     now stale as of this file).
+#
+# Dependencies this manifest does NOT provision, left for the live-cluster
+# e2e work (Task 8) that actually exercises the OIDC login flow:
+#   - the `channel-web-credentials` Secret (gRPC session credential +
+#     broker capability token authorizing the `oidc-token` catalog
+#     credential) -- same ordering gap broker.yaml's `broker-signing-key`
+#     Secret documents; this Pod sits in ContainerCreating until it exists.
+#   - the `oidc-token` (credentialled, body- or basic-stamped) and
+#     `oidc-jwks` (passthrough) broker-catalog entries, and a fake IdP to
+#     front them -- `KUBECLAW_BROKER_TOKEN_URL`/`KUBECLAW_OIDC_AUTHORIZE_URL`
+#     below name the intended catalog id and are wired against them once
+#     they exist.
+#   - the `channel_manifest` row (type "web", verified_identity: true) that
+#     makes the coordinator actually apply OIDC verification to this
+#     instance's turns.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: channel-web
+  namespace: kubeclaw-e2e
+  labels:
+    app: channel-web
+    kubeclaw.io/workload: "true"
+    kubeclaw.io/tier: "t1"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: channel-web
+  template:
+    metadata:
+      labels:
+        app: channel-web
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: "t1"
+    spec:
+      automountServiceAccountToken: false
+      # Same reasoning as broker.yaml/capability-echo.yaml: the shared
+      # workload NetworkPolicy permits DNS egress only to restricted-dns,
+      # never the cluster's default kube-dns.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: channel-web
+          image: kubeclaw-channel-web:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw-e2e.svc.cluster.local:9000"
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: "web-e2e"
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/channel/credential
+            - name: KUBECLAW_HTTP_BIND
+              value: "0.0.0.0:8080"
+            # Direct IdP URL -- hit by the user's browser via a 302, never
+            # by this pod's own egress, so it is exempt from the T1
+            # NetworkPolicy (spec S3.1: "manifests cannot declare raw
+            # egress hosts" governs *this pod's* egress, not the browser's).
+            - name: KUBECLAW_OIDC_AUTHORIZE_URL
+              value: "http://fake-oidc-idp.kubeclaw-e2e.svc.cluster.local:8080/authorize"
+            - name: KUBECLAW_OIDC_CLIENT_ID
+              value: "kubeclaw-web"
+            - name: KUBECLAW_OIDC_REDIRECT_URI
+              value: "http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback"
+            # Through the broker (this pod's real egress) -- the
+            # "oidc-token" catalog id is the credentialled, body/basic-
+            # stamped entry Task 8 must add to broker-catalog.yaml.
+            - name: KUBECLAW_BROKER_TOKEN_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-token/token"
+            - name: KUBECLAW_BROKER_TOKEN_FILE
+              value: /var/run/kubeclaw/broker/token
+          volumeMounts:
+            - name: channel-web-credentials
+              mountPath: /var/run/kubeclaw/channel
+              readOnly: true
+            - name: channel-web-credentials
+              mountPath: /var/run/kubeclaw/broker
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: channel-web-credentials
+          secret:
+            # Created by Task 8's test setup, not by cluster-up.sh -- same
+            # ordering gap as broker.yaml's broker-signing-key. Must carry
+            # two keys: `credential` (the gRPC session credential
+            # KUBECLAW_CHANNEL_CREDENTIAL_FILE reads) and `token` (the
+            # broker capability token KUBECLAW_BROKER_TOKEN_FILE reads,
+            # authorizing this workload to spend the oidc-token catalog
+            # credential -- crates/broker/src/token.rs's KeyRing::mint).
+            secretName: channel-web-credentials
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: channel-web
+  namespace: kubeclaw-e2e
+  labels:
+    app: channel-web
+spec:
+  selector:
+    app: channel-web
+  ports:
+    - port: 8080
+      targetPort: 8080

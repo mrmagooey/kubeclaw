@@ -9,6 +9,7 @@ COORDINATOR_CRATE_DIR="crates/coordinator"
 TOOL_CRATE_DIR="reference/tool-http-get"
 FAKE_LLM_CRATE_DIR="reference/fake-llm"
 CAPABILITY_CRATE_DIR="reference/capability-echo"
+CHANNEL_WEB_CRATE_DIR="reference/channel-web"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -45,6 +46,9 @@ docker build -t kubeclaw-coordinator:e2e -f "${REPO_ROOT}/${COORDINATOR_CRATE_DI
 docker build -t tool-http-get:e2e -f "${REPO_ROOT}/${TOOL_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_CRATE_DIR}"
 docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
 docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+# reference/channel-web path-depends on kubeclaw-proto (TOKEN_HEADER, the
+# channel gRPC protocol), same as reference/channel-http -- repo root context.
+docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
@@ -72,6 +76,13 @@ kubectl apply -f "${SCRIPT_DIR}/manifests/fake-llm.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator-rbac.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/capability-echo.yaml"
+# Pends on the channel-web-credentials Secret (gRPC session credential +
+# broker capability token), which -- like broker.yaml's broker-signing-key
+# -- is not created here; Task 8's live-cluster e2e test setup creates it,
+# together with the oidc-token/oidc-jwks catalog entries and the
+# channel_manifest DB row this adapter needs to do anything useful. This
+# Pod is expected to sit in ContainerCreating until then.
+kubectl apply -f "${SCRIPT_DIR}/manifests/channel-web.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/networkpolicy.yaml"
 
 echo "== waiting for workloads to come up =="
