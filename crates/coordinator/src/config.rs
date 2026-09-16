@@ -20,6 +20,11 @@ pub struct CoordinatorConfig {
     /// struct never drift, matching the coordinator.yaml comment's own
     /// "staked out, not built yet" note for the other four vars below.
     pub blob_bind: SocketAddr,
+    /// Bind address for the admin REST API (architecture §8: authenticate,
+    /// `GET /admin/users`, `GET /admin/whoami`) -- a second axum listener
+    /// alongside the gRPC `ChannelService` server, following the same
+    /// `KUBECLAW_*` env-var pattern as every other bind address here.
+    pub admin_bind: SocketAddr,
     /// The Kubernetes namespace the coordinator itself runs in and spawns
     /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument).
     pub namespace: String,
@@ -63,6 +68,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("grpc_bind", &self.grpc_bind)
             .field("database_url", &"<redacted>")
             .field("blob_bind", &self.blob_bind)
+            .field("admin_bind", &self.admin_bind)
             .field("namespace", &self.namespace)
             .field("catalog_path", &self.catalog_path)
             .field("keyring_path", &self.keyring_path)
@@ -84,6 +90,10 @@ impl CoordinatorConfig {
             .unwrap_or_else(|_| "0.0.0.0:9001".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_BLOB_BIND must be a socket address: {e}"))?;
+        let admin_bind = std::env::var("KUBECLAW_ADMIN_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:9002".to_string())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("KUBECLAW_ADMIN_BIND must be a socket address: {e}"))?;
         let namespace = std::env::var("KUBECLAW_NAMESPACE")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_NAMESPACE must be set"))?;
         let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
@@ -100,6 +110,7 @@ impl CoordinatorConfig {
             grpc_bind,
             database_url,
             blob_bind,
+            admin_bind,
             namespace,
             catalog_path,
             keyring_path,
@@ -122,6 +133,7 @@ mod tests {
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
         "KUBECLAW_BLOB_BIND",
+        "KUBECLAW_ADMIN_BIND",
         "KUBECLAW_NAMESPACE",
         "KUBECLAW_CATALOG_PATH",
         "KUBECLAW_KEYRING_PATH",
@@ -164,6 +176,7 @@ mod tests {
             "postgres://u:p@postgres:5432/kubeclaw",
         );
         std::env::set_var("KUBECLAW_BLOB_BIND", "0.0.0.0:9001");
+        std::env::set_var("KUBECLAW_ADMIN_BIND", "0.0.0.0:9002");
         std::env::set_var("KUBECLAW_NAMESPACE", "kubeclaw-e2e");
         std::env::set_var("KUBECLAW_CATALOG_PATH", "/etc/kubeclaw/catalog.json");
         std::env::set_var("KUBECLAW_KEYRING_PATH", "/etc/kubeclaw/keyring.json");
@@ -188,6 +201,7 @@ mod tests {
             "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
         );
         assert_eq!(config.blob_bind, "0.0.0.0:9001".parse().unwrap());
+        assert_eq!(config.admin_bind, "0.0.0.0:9002".parse().unwrap());
         assert_eq!(config.restricted_dns_ip, "10.96.0.53");
         clear_all();
     }
@@ -198,6 +212,7 @@ mod tests {
             grpc_bind: "0.0.0.0:9000".parse().unwrap(),
             database_url: "postgres://u:super-secret-password@postgres:5432/kubeclaw".to_string(),
             blob_bind: "0.0.0.0:9001".parse().unwrap(),
+            admin_bind: "0.0.0.0:9002".parse().unwrap(),
             namespace: "kubeclaw-e2e-namespace-marker".to_string(),
             catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),

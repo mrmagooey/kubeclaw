@@ -5,8 +5,9 @@ use clap::Parser;
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::{
-    AnthropicProvider, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
-    JobRunner, K8sJobRunner, LlmProvider, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
+    CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
+    RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -190,11 +191,46 @@ async fn run_server() -> anyhow::Result<()> {
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
 
+    // The admin REST API (architecture §8) -- a second listener alongside
+    // the gRPC ChannelService below, its own `SqlPolicyEngine` handle (a
+    // thin wrapper over a cloned `PgPool`, cheap to build a second of)
+    // rather than sharing `deps.policy`'s: that field's declared type
+    // (`Arc<dyn PolicyEngine + Send + Sync>`, see `turn::TurnDeps`'s doc
+    // comment) doesn't unify with `AdminState::policy`'s bare
+    // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
+    // second `Arc::new(..)` is one line.
+    let admin_state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        pool.clone(),
+    ));
+    let admin_bind = config.admin_bind;
+    tokio::spawn(async move {
+        if let Err(e) = serve_admin(admin_bind, admin_state).await {
+            tracing::error!(error = %e, "admin REST server exited");
+        }
+    });
+
     tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
     Server::builder()
         .add_service(ChannelServiceServer::new(service))
         .serve(config.grpc_bind)
         .await?;
+    Ok(())
+}
+
+/// Serves the admin REST API (architecture §8) on its own bind address --
+/// a plain `axum::serve` loop, the same shape `reference/channel-http`'s
+/// `main` already uses for its HTTP listener.
+async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyhow::Result<()> {
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding admin REST listener on {bind}"))?;
+    tracing::info!(%bind, "admin REST API listening");
+    axum::serve(listener, app)
+        .await
+        .context("serving admin REST API")?;
     Ok(())
 }
 

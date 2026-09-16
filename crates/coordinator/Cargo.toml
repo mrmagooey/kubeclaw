@@ -45,6 +45,13 @@ chrono = { version = "0.4", features = ["clock"] }
 # subcommand (Task 10) -- the same crate/feature set
 # crates/store/Cargo.toml already uses for its own admin-seeding CLI.
 clap = { version = "4", features = ["derive", "env"] }
+# The admin REST surface (Task 2, architecture §8) -- same version
+# reference/channel-http already uses for its own axum router.
+axum = "0.7"
+# Local-account password verification (Task 2, spec §2) -- same version
+# crates/store/Cargo.toml already uses for the M1 seed CLI's hashing, so
+# both sides of "hash on seed, verify on login" share one set of params.
+argon2 = "0.5"
 
 [dev-dependencies]
 wiremock = "0.6"
