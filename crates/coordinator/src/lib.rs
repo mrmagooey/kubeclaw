@@ -16,7 +16,9 @@ pub mod schedule;
 pub mod turn;
 
 pub use admin::{router as admin_router, AdminState};
-pub use auth::{Authenticator, Credentials, LocalAuthenticator, Principal};
+pub use auth::{
+    Authenticator, Credentials, LocalAuthenticator, OidcClaims, OidcVerifier, Principal,
+};
 pub use capability::{CallResult, CapabilityClient, FakeCapability, HttpMcpClient, McpTool};
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::sink::RegistryOutboundSink;

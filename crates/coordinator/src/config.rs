@@ -56,6 +56,22 @@ pub struct CoordinatorConfig {
     /// all (Task 10 review fix -- see `build_job_spec`'s `dns_ip` doc
     /// comment).
     pub restricted_dns_ip: String,
+    /// The `iss` value `OidcVerifier` requires an ID token to carry
+    /// (spec §2). `None` when this deployment has no OIDC IdP configured --
+    /// unlike the vars above, OIDC is not a precondition for the
+    /// coordinator to start: local accounts alone are a valid deployment.
+    pub oidc_issuer: Option<String>,
+    /// The `aud` value `OidcVerifier` requires -- the OIDC client id this
+    /// deployment's web adapter authenticates as.
+    pub oidc_audience: Option<String>,
+    /// The full broker-fronted URL for the operator's `credential_ref:
+    /// None` passthrough catalog entry that fronts the IdP's JWKS endpoint
+    /// (spec §3: the coordinator has no internet egress, so this goes
+    /// through the broker, never straight to the IdP). Already scoped to
+    /// the catalog entry and the JWKS path both -- `OidcVerifier` GETs it
+    /// directly, the same "pre-scoped, append nothing further" convention
+    /// `broker_anthropic_base_url` documents above for its own suffix.
+    pub broker_oidc_jwks_url: Option<String>,
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -74,6 +90,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("keyring_path", &self.keyring_path)
             .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
             .field("restricted_dns_ip", &self.restricted_dns_ip)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("oidc_audience", &self.oidc_audience)
+            .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
             .finish()
     }
 }
@@ -106,6 +125,12 @@ impl CoordinatorConfig {
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
         let restricted_dns_ip = std::env::var("KUBECLAW_RESTRICTED_DNS_IP")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_RESTRICTED_DNS_IP must be set"))?;
+        // Optional as a group, matching `Credentials::Oidc` being an
+        // optional credential type: a deployment with no OIDC IdP simply
+        // never wires an `OidcVerifier`, and must still start.
+        let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
+        let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
+        let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -116,6 +141,9 @@ impl CoordinatorConfig {
             keyring_path,
             broker_anthropic_base_url,
             restricted_dns_ip,
+            oidc_issuer,
+            oidc_audience,
+            broker_oidc_jwks_url,
         })
     }
 }
@@ -139,6 +167,9 @@ mod tests {
         "KUBECLAW_KEYRING_PATH",
         "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
         "KUBECLAW_RESTRICTED_DNS_IP",
+        "KUBECLAW_OIDC_ISSUER",
+        "KUBECLAW_OIDC_AUDIENCE",
+        "KUBECLAW_BROKER_OIDC_JWKS_URL",
     ];
 
     fn clear_all() {
@@ -218,6 +249,9 @@ mod tests {
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
             broker_anthropic_base_url: "http://broker/anthropic".to_string(),
             restricted_dns_ip: "10.96.0.53".to_string(),
+            oidc_issuer: None,
+            oidc_audience: None,
+            broker_oidc_jwks_url: None,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -243,6 +277,60 @@ mod tests {
         );
         let err = CoordinatorConfig::from_env().expect_err("must fail without KUBECLAW_NAMESPACE");
         assert!(err.to_string().contains("KUBECLAW_NAMESPACE"));
+        clear_all();
+    }
+
+    /// OIDC config is optional as a group -- a deployment with only local
+    /// accounts must still start. The minimal required surface (from
+    /// `from_env_reads_the_full_manifest_env_surface`) deliberately omits
+    /// the three OIDC vars, so a passing `from_env` there is already one
+    /// half of this property; this test asserts it directly (`None` when
+    /// unset) and pairs it with the positive control that `from_env` does
+    /// read the three vars into the right fields when they ARE set.
+    #[test]
+    fn oidc_config_is_optional_but_read_when_present() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var(
+            "KUBECLAW_DATABASE_URL",
+            "postgres://u:p@postgres:5432/kubeclaw",
+        );
+        std::env::set_var("KUBECLAW_NAMESPACE", "kubeclaw-e2e");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/etc/kubeclaw/catalog.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/etc/kubeclaw/keyring.json");
+        std::env::set_var(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
+        );
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+
+        let without_oidc = CoordinatorConfig::from_env().expect("OIDC vars are not required");
+        assert_eq!(without_oidc.oidc_issuer, None);
+        assert_eq!(without_oidc.oidc_audience, None);
+        assert_eq!(without_oidc.broker_oidc_jwks_url, None);
+
+        // Positive control: with the three vars set, from_env must read
+        // them into the matching fields -- proving the assertions above
+        // are "correctly absent", not "never wired up at all".
+        std::env::set_var("KUBECLAW_OIDC_ISSUER", "https://idp.example.com");
+        std::env::set_var("KUBECLAW_OIDC_AUDIENCE", "kubeclaw-web");
+        std::env::set_var(
+            "KUBECLAW_BROKER_OIDC_JWKS_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/jwks.json",
+        );
+        let with_oidc = CoordinatorConfig::from_env().expect("every required var is still set");
+        assert_eq!(
+            with_oidc.oidc_issuer,
+            Some("https://idp.example.com".to_string())
+        );
+        assert_eq!(with_oidc.oidc_audience, Some("kubeclaw-web".to_string()));
+        assert_eq!(
+            with_oidc.broker_oidc_jwks_url,
+            Some(
+                "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/jwks.json".to_string()
+            )
+        );
+
         clear_all();
     }
 }

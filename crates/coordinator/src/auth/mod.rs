@@ -4,8 +4,10 @@
 //! know which credential type produced the caller they're authorizing.
 
 pub mod local;
+pub mod oidc;
 
 pub use local::LocalAuthenticator;
+pub use oidc::{OidcClaims, OidcVerifier};
 
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
