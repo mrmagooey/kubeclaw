@@ -454,6 +454,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         capability_token_ttl: TTL,
         model: "test-model".to_string(),
         history_cap: 100,
+        oidc: None,
     };
 
     let principal_str = ctx.principal.0.to_string();

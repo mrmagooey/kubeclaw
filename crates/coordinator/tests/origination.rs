@@ -374,6 +374,7 @@ fn test_deps(pool: PgPool) -> TurnDeps {
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
+        oidc: None,
         pool,
     }
 }

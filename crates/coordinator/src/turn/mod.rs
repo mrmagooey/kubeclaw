@@ -93,6 +93,13 @@ pub struct TurnDeps {
     /// Hard cap on conversation history length. Exceeding it is a turn
     /// error, never a silent truncation (M2a spec §2).
     pub history_cap: usize,
+    /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
+    /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
+    /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
+    /// a channel whose manifest demands verified identity is refused in
+    /// that case, and a `signed_payload` presented with no verifier
+    /// configured is treated as unverifiable, never as absent.
+    pub oidc: Option<Arc<crate::auth::OidcVerifier>>,
 }
 
 #[derive(Clone, Copy)]

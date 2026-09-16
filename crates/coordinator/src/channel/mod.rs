@@ -242,48 +242,21 @@ async fn handle_inbound_body(
     turn_id: String,
     bound: Arc<AtomicBool>,
 ) {
-    // FAIL-CLOSED PLACEHOLDER for unimplemented signature verification.
+    // Architecture spec §7 step 2 / M2c spec §2: when a channel's manifest
+    // sets `verified_identity`, the coordinator must verify the `Inbound`'s
+    // `signed_payload` before trusting any identity claim -- and, per spec
+    // §2's binding rule, a *presented* signed_payload is always verified,
+    // even for a channel that does not require it, because a token that is
+    // presented and fails is a signal (a caller trying to downgrade itself
+    // to anonymous by sending a deliberately broken token), not noise.
     //
-    // Architecture spec §7 step 2 requires that when a channel's manifest
-    // sets `verified_identity`, the coordinator verify the `Inbound`'s
-    // `signed_payload` before trusting `native_identity`. That verification
-    // DOES NOT EXIST: `signed_payload` is read nowhere in this crate, and
-    // until this guard `verified_identity` was read nowhere either -- it was
-    // written by the fixture seeder and consulted by nothing. An operator who
-    // set it would therefore have got exactly no verification, silently,
-    // while believing identities were being checked.
-    //
-    // Refusing the turn is the only honest behaviour available: the channel
-    // is asserting "trust my claim about which user this is, I have signed
-    // it", and the coordinator cannot check that signature. Accepting it
-    // would let an authenticated adapter assert any `native_identity` linked
-    // to its instance -- bounded by the channel's RBAC ceiling, but
-    // unverified within it.
-    //
-    // The correct fix is to implement the verification, deferred to M2c when
-    // Slack and Signal bring real signing schemes to validate against. See
-    // the accepted-risks section of the M2a spec. Remove this guard as part
-    // of that work -- not before.
-    match kubeclaw_store::channel_requires_verified_identity(&deps.pool, &instance_id).await {
-        Ok(true) => {
-            tracing::error!(
-                instance_id = %instance_id,
-                "REFUSING TURN: this channel's manifest sets verified_identity=true, but \
-                 signed_payload verification is NOT IMPLEMENTED (M2a accepted risk, deferred \
-                 to M2c). This turn is being refused deliberately, fail-closed -- it is not a \
-                 transient error. Either implement verification or set verified_identity=false \
-                 for this channel type, understanding that its identity claims are then \
-                 unverified."
-            );
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                "this channel requires verified identity, which is not available",
-            );
-            return;
-        }
-        Ok(false) => {}
+    // This retired M2a's fail-closed placeholder guard, which refused every
+    // turn on a verified_identity=true channel outright because no
+    // verification existed at all. See git history for that guard's own
+    // comment; `verify_and_resolve_oidc_principal` below is the
+    // verification it was standing in for.
+    let verification_required = match kubeclaw_store::channel_requires_verified_identity(&deps.pool, &instance_id).await {
+        Ok(b) => b,
         Err(e) => {
             // Fail closed here too: if we cannot determine whether this
             // channel demands verification, we must not assume it doesn't.
@@ -301,42 +274,68 @@ async fn handle_inbound_body(
             );
             return;
         }
-    }
+    };
 
-    let provider = format!("channel:{instance_id}");
-    let principal = match kubeclaw_store::resolve_principal(
-        &deps.pool,
-        &provider,
-        &inbound.native_identity,
-    )
-    .await
-    {
-        Ok(Some(p)) => p,
-        // Architecture §4.2 and §7 step 3: an unresolved identity is not a
-        // rejection, it is the built-in anonymous principal -- "a
-        // conversation and zero tools". `ANONYMOUS_PRINCIPAL` is a real
-        // seeded `user` row with zero grants (migration
-        // 0010_anonymous_principal.sql), so the turn proceeds exactly like
-        // any other principal's; RBAC's grants∩ceiling intersection alone
-        // is what leaves it with no visible tools, with no special case
-        // here. This does NOT bypass the verified_identity guard above,
-        // which runs first and unconditionally refuses the turn for any
-        // channel demanding verification -- anonymous fallback only
-        // applies once that guard has already let the turn through.
-        Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
-        Err(e) => {
-            // Task 10 fix: log the real error (may contain query/schema
-            // fragments) but never put it on the wire to a party
-            // outside the coordinator -- send a generic, stable message
-            // instead.
-            tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                "looking up identity failed",
-            );
-            return;
+    let signed_payload_present = !inbound.signed_payload.is_empty();
+
+    let principal = if verification_required || signed_payload_present {
+        match verify_and_resolve_oidc_principal(&deps, &inbound.signed_payload).await {
+            Ok(p) => p,
+            Err(e) => {
+                // A failed verification never downgrades to anonymous --
+                // that would make this weaker than the placeholder guard it
+                // replaced. `e` describes *why* verification failed (bad
+                // signature, expired, wrong issuer/audience, no verifier
+                // configured, ...) -- never the token itself, which must
+                // never be logged.
+                tracing::error!(
+                    error = %e,
+                    instance_id = %instance_id,
+                    verification_required,
+                    signed_payload_present,
+                    "rejecting turn: identity verification failed"
+                );
+                let message = if verification_required {
+                    "this channel requires verified identity, which is not available"
+                } else {
+                    "the presented signed_payload could not be verified"
+                };
+                reject(&registry, &instance_id, &turn_id, message);
+                return;
+            }
+        }
+    } else {
+        let provider = format!("channel:{instance_id}");
+        match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
+            .await
+        {
+            Ok(Some(p)) => p,
+            // Architecture §4.2 and §7 step 3: an unresolved identity is not
+            // a rejection, it is the built-in anonymous principal -- "a
+            // conversation and zero tools". `ANONYMOUS_PRINCIPAL` is a real
+            // seeded `user` row with zero grants (migration
+            // 0010_anonymous_principal.sql), so the turn proceeds exactly
+            // like any other principal's; RBAC's grants∩ceiling
+            // intersection alone is what leaves it with no visible tools,
+            // with no special case here. Only reachable when this channel
+            // does not require verification AND no signed_payload was
+            // presented -- either condition above routes through the
+            // verified path instead, which never falls back to anonymous.
+            Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+            Err(e) => {
+                // Task 10 fix: log the real error (may contain query/schema
+                // fragments) but never put it on the wire to a party
+                // outside the coordinator -- send a generic, stable message
+                // instead.
+                tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "looking up identity failed",
+                );
+                return;
+            }
         }
     };
 
@@ -382,6 +381,57 @@ async fn handle_inbound_body(
         // or failure, was already delivered before this point.
         tracing::error!(error = %e, "run_turn's own terminal delivery failed");
     }
+}
+
+/// Verifies `signed_payload` as an OIDC ID token and resolves it to a
+/// principal (spec §2/§5), provisioning a zero-grant user for a subject
+/// never seen before and reconciling its group memberships against the
+/// verified issuer.
+///
+/// Every error path here is a rejection at the call site -- there is no
+/// fallback identity this function ever returns on failure, by design (spec
+/// §2's binding rule: a failed verification must never downgrade to
+/// anonymous).
+///
+/// `signed_payload` is only ever a byte slice in error messages and log
+/// fields elsewhere in this module -- never the token itself, which must
+/// never be logged.
+async fn verify_and_resolve_oidc_principal(
+    deps: &TurnDeps,
+    signed_payload: &[u8],
+) -> anyhow::Result<kubeclaw_store::PrincipalId> {
+    if signed_payload.is_empty() {
+        anyhow::bail!("no signed_payload was presented");
+    }
+    let verifier = deps
+        .oidc
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("no OIDC verifier is configured for this coordinator"))?;
+    let token = std::str::from_utf8(signed_payload)
+        .map_err(|e| anyhow::anyhow!("signed_payload is not valid UTF-8: {e}"))?;
+    let claims = verifier.verify(token).await?;
+
+    // Field names deliberately align (`auth::oidc::OidcClaims`'s doc
+    // comment) -- claims feed straight into `VerifiedOidcIdentity`, never
+    // wire fields: `principal` is derived entirely from what the token
+    // proved, not from anything the client sent alongside it.
+    let identity = kubeclaw_store::identity::VerifiedOidcIdentity {
+        issuer: claims.issuer.clone(),
+        subject: claims.subject,
+        email: claims.email,
+    };
+    let principal = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
+        .await
+        .map_err(|e| anyhow::anyhow!("resolving/provisioning the verified OIDC subject: {e}"))?;
+
+    // Reconciled against the verified issuer, never a wire field -- a claim
+    // can only ever touch memberships sourced from that same issuer (spec
+    // §4), so it cannot reach another issuer's or an administrator's grants.
+    kubeclaw_store::identity::reconcile_groups(&deps.pool, principal, &claims.issuer, &claims.groups)
+        .await
+        .map_err(|e| anyhow::anyhow!("reconciling groups for the verified OIDC subject: {e}"))?;
+
+    Ok(principal)
 }
 
 /// Delivers a bare `OutboundEnd` carrying `message` as an error, for the

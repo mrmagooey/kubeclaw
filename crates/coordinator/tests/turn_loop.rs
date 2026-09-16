@@ -280,6 +280,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
+        oidc: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -444,6 +445,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
+        oidc: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -550,6 +552,7 @@ async fn run_turn_surfaces_a_history_cap_overflow_as_a_turn_error_without_callin
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 1, // already exceeded by the two messages above
+        oidc: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -663,6 +666,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 1000,
+        oidc: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -743,6 +747,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         history_cap: 100,
+        oidc: None,
     };
     let ctx = TurnContext {
         conversation: conv,

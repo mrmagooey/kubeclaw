@@ -173,6 +173,22 @@ async fn run_server() -> anyhow::Result<()> {
 
     let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(CAPABILITY_TIMEOUT));
 
+    // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
+    // group (`CoordinatorConfig::from_env`'s doc comment) -- a deployment
+    // with no OIDC IdP configured wires no verifier at all, and any channel
+    // manifest demanding verified identity is refused rather than assumed
+    // satisfied.
+    let oidc = match (
+        &config.oidc_issuer,
+        &config.oidc_audience,
+        &config.broker_oidc_jwks_url,
+    ) {
+        (Some(issuer), Some(audience), Some(jwks_url)) => Some(Arc::new(
+            kubeclaw_coordinator::OidcVerifier::new(issuer.clone(), audience.clone(), jwks_url.clone()),
+        )),
+        _ => None,
+    };
+
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
@@ -185,6 +201,7 @@ async fn run_server() -> anyhow::Result<()> {
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         history_cap: HISTORY_CAP,
+        oidc,
     });
 
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
