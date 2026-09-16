@@ -1,0 +1,187 @@
+use kubeclaw_store::identity::{oidc_source, reconcile_groups, SOURCE_LOCAL};
+use kubeclaw_store::{run_migrations, PrincipalId};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::ContainerAsync;
+
+async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("get mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    (pool, container)
+}
+
+async fn insert_user(pool: &PgPool) -> PrincipalId {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
+        .bind(id)
+        .bind(format!("u-{id}"))
+        .execute(pool)
+        .await
+        .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn add_local_membership(pool: &PgPool, user: PrincipalId, group: &str) {
+    let gid: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "group" (name) VALUES ($1)
+           ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id"#,
+    )
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("insert group");
+    sqlx::query("INSERT INTO group_member (group_id, user_id, source) VALUES ($1, $2, $3)")
+        .bind(gid)
+        .bind(user.0)
+        .bind(SOURCE_LOCAL)
+        .execute(pool)
+        .await
+        .expect("insert local membership");
+}
+
+async fn groups_of(pool: &PgPool, user: PrincipalId) -> Vec<String> {
+    sqlx::query_scalar(
+        r#"SELECT g.name FROM group_member m JOIN "group" g ON g.id = m.group_id
+           WHERE m.user_id = $1 ORDER BY g.name"#,
+    )
+    .bind(user.0)
+    .fetch_all(pool)
+    .await
+    .expect("query groups")
+}
+
+async fn source_of(pool: &PgPool, user: PrincipalId, group: &str) -> Option<String> {
+    sqlx::query_scalar(
+        r#"SELECT m.source FROM group_member m JOIN "group" g ON g.id = m.group_id
+           WHERE m.user_id = $1 AND g.name = $2"#,
+    )
+    .bind(user.0)
+    .bind(group)
+    .fetch_optional(pool)
+    .await
+    .expect("query source")
+}
+
+/// The load-bearing test of this task.
+///
+/// A full reconcile must remove the memberships *this issuer* previously
+/// granted and leave everything else alone. Without the `source` column it
+/// could not tell the two apart, so any user who also authenticates via OIDC
+/// would have their admin-assigned grants silently deleted at next login --
+/// making the IdP unconditionally authoritative over local administration.
+#[tokio::test]
+async fn a_sync_removes_its_own_stale_memberships_but_never_a_local_one() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_user(&pool).await;
+
+    add_local_membership(&pool, alice, "ops").await;
+    reconcile_groups(&pool, alice, "okta", &["eng".to_string()])
+        .await
+        .expect("first sync");
+    // Positive control: the sync really did grant something, so the removal
+    // asserted below is about staleness and not about sync being broken.
+    assert!(
+        groups_of(&pool, alice).await.contains(&"eng".to_string()),
+        "control: the issuer's claim must create its membership"
+    );
+
+    // Now the claim drops 'eng'.
+    reconcile_groups(&pool, alice, "okta", &[])
+        .await
+        .expect("second sync");
+
+    let groups = groups_of(&pool, alice).await;
+    assert!(
+        !groups.contains(&"eng".to_string()),
+        "the issuer's own stale membership must be removed: {groups:?}"
+    );
+    assert!(
+        groups.contains(&"ops".to_string()),
+        "an admin-assigned membership must survive an IdP sync: {groups:?}"
+    );
+}
+
+/// The two-step bug this design exists to prevent.
+///
+/// If the insert upserted `source`, a claim naming a group the user already
+/// holds locally would quietly reassign it to the issuer -- and the *next*
+/// sync, once the claim drops it, would delete an administrator's grant. The
+/// damage is invisible at the moment it is done.
+#[tokio::test]
+async fn a_claim_naming_a_locally_held_group_leaves_its_provenance_local() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_user(&pool).await;
+    add_local_membership(&pool, alice, "ops").await;
+
+    reconcile_groups(&pool, alice, "okta", &["ops".to_string()])
+        .await
+        .expect("sync claiming ops");
+    assert_eq!(
+        source_of(&pool, alice, "ops").await.as_deref(),
+        Some(SOURCE_LOCAL),
+        "an existing local row must keep its provenance when a claim names it"
+    );
+
+    // The step that reveals the bug: drop the claim and sync again.
+    reconcile_groups(&pool, alice, "okta", &[])
+        .await
+        .expect("sync dropping ops");
+    assert!(
+        groups_of(&pool, alice).await.contains(&"ops".to_string()),
+        "and must therefore survive a later sync that no longer claims it"
+    );
+}
+
+/// Two identity providers must not clobber each other.
+#[tokio::test]
+async fn two_issuers_do_not_clobber_each_others_memberships() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_user(&pool).await;
+
+    reconcile_groups(&pool, alice, "okta", &["eng".to_string()])
+        .await
+        .expect("okta sync");
+    reconcile_groups(&pool, alice, "entra", &["sales".to_string()])
+        .await
+        .expect("entra sync");
+    // Positive control: both are present before either is dropped.
+    let both = groups_of(&pool, alice).await;
+    assert!(
+        both.contains(&"eng".to_string()) && both.contains(&"sales".to_string()),
+        "control: both issuers' memberships coexist: {both:?}"
+    );
+
+    // okta drops its claim; entra's must be untouched.
+    reconcile_groups(&pool, alice, "okta", &[])
+        .await
+        .expect("okta drop");
+    let after = groups_of(&pool, alice).await;
+    assert!(
+        !after.contains(&"eng".to_string()),
+        "okta must remove its own: {after:?}"
+    );
+    assert!(
+        after.contains(&"sales".to_string()),
+        "okta must not remove entra's: {after:?}"
+    );
+    assert_eq!(
+        source_of(&pool, alice, "sales").await,
+        Some(oidc_source("entra")),
+        "entra's row must keep its own provenance"
+    );
+}

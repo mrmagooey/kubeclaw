@@ -3,6 +3,7 @@ mod seed;
 
 pub mod capability;
 pub mod conversation;
+pub mod identity;
 pub mod schedule;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
