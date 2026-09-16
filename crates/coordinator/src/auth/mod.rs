@@ -40,3 +40,98 @@ pub enum Credentials {
 pub trait Authenticator: Send + Sync {
     async fn authenticate(&self, creds: &Credentials) -> anyhow::Result<Principal>;
 }
+
+/// The OIDC half of the seam this module's doc comment describes.
+///
+/// `OidcVerifier` (auth/oidc.rs) only *verifies* a token; turning verified
+/// claims into a principal is `kubeclaw_store::identity`'s job, and doing
+/// both is what an `Authenticator` is. Keeping them separate means the
+/// inbound channel path can verify without provisioning if it ever needs
+/// to, and this wrapper is the one place that composes the two.
+///
+/// Without this impl the admin surface authenticates local accounts only,
+/// which is precisely what the M2c whole-branch review found: the trait was
+/// built for two implementations, the verifier was built to be the second,
+/// and nothing ever wrote the line joining them.
+pub struct OidcAuthenticator {
+    verifier: std::sync::Arc<OidcVerifier>,
+    pool: sqlx::PgPool,
+}
+
+impl OidcAuthenticator {
+    pub fn new(verifier: std::sync::Arc<OidcVerifier>, pool: sqlx::PgPool) -> Self {
+        Self { verifier, pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl Authenticator for OidcAuthenticator {
+    async fn authenticate(&self, creds: &Credentials) -> anyhow::Result<Principal> {
+        let Credentials::Oidc { id_token } = creds else {
+            anyhow::bail!("oidc authenticator does not accept this credential type");
+        };
+
+        let claims = self.verifier.verify(id_token).await?;
+
+        let principal = kubeclaw_store::identity::resolve_or_provision_oidc(
+            &self.pool,
+            &kubeclaw_store::identity::VerifiedOidcIdentity {
+                issuer: claims.issuer.clone(),
+                subject: claims.subject.clone(),
+                email: claims.email.clone(),
+            },
+        )
+        .await?;
+
+        // Group membership is reconciled on every login, scoped to the
+        // verified issuer, exactly as the inbound channel path does it --
+        // an admin authenticating by OIDC must not end up with staler
+        // groups than the same person arriving through a channel.
+        kubeclaw_store::identity::reconcile_groups(
+            &self.pool,
+            principal,
+            &claims.issuer,
+            &claims.groups,
+        )
+        .await?;
+
+        Ok(Principal::User(principal))
+    }
+}
+
+/// Routes a credential to whichever authenticator handles its type.
+///
+/// `admin/mod.rs` holds one `dyn Authenticator` and never branches on
+/// credential type itself -- that branching lives here, once.
+pub struct CompositeAuthenticator {
+    local: std::sync::Arc<dyn Authenticator>,
+    /// `None` when the install has no OIDC configured. An `Oidc` credential
+    /// then fails closed rather than silently falling back to some other
+    /// path.
+    oidc: Option<std::sync::Arc<dyn Authenticator>>,
+}
+
+impl CompositeAuthenticator {
+    pub fn new(
+        local: std::sync::Arc<dyn Authenticator>,
+        oidc: Option<std::sync::Arc<dyn Authenticator>>,
+    ) -> Self {
+        Self { local, oidc }
+    }
+}
+
+#[async_trait::async_trait]
+impl Authenticator for CompositeAuthenticator {
+    async fn authenticate(&self, creds: &Credentials) -> anyhow::Result<Principal> {
+        match creds {
+            Credentials::Local { .. } => self.local.authenticate(creds).await,
+            Credentials::Oidc { .. } => match &self.oidc {
+                Some(oidc) => oidc.authenticate(creds).await,
+                // Generic, matching every other auth failure on this
+                // surface: whether an install has OIDC configured is not
+                // something an unauthenticated caller should learn.
+                None => anyhow::bail!("authentication failed"),
+            },
+        }
+    }
+}

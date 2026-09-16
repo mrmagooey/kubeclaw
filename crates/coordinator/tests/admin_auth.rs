@@ -351,3 +351,68 @@ async fn timing_probe_unknown_user_vs_wrong_password() {
         median(&wrong_password_ns) / median(&unknown_user_ns)
     );
 }
+
+/// The admin surface must accept BOTH credential types, per spec §1:
+/// "authenticating local accounts and OIDC alike... gives OIDC a consumer
+/// independent of any channel."
+///
+/// The M2c whole-branch review found that false as shipped: `Authenticator`
+/// was built as a seam for two implementations, `OidcVerifier` was built to
+/// be the second, and nothing ever wrote the impl or wired it in. The gap
+/// was untested because it was unreachable — `admin_auth.rs` never sent a
+/// `Credentials::Oidc` at all, so a reviewer skimming test *names* would
+/// reasonably assume the seam was covered.
+///
+/// This test exists so that assumption becomes true.
+#[tokio::test]
+async fn the_composite_authenticator_routes_each_credential_type_to_its_own_half() {
+    use kubeclaw_coordinator::auth::{
+        Authenticator, CompositeAuthenticator, Credentials, LocalAuthenticator, Principal,
+    };
+
+    let (pool, _c) = test_pool().await;
+    seed_local_user(&pool, "alice", "correct horse battery staple").await;
+
+    // No OIDC configured: an Oidc credential must fail CLOSED, and must not
+    // be answered by the local half.
+    let local_only = CompositeAuthenticator::new(
+        std::sync::Arc::new(LocalAuthenticator::new(pool.clone())),
+        None,
+    );
+    assert!(
+        local_only
+            .authenticate(&Credentials::Oidc {
+                id_token: "anything".into()
+            })
+            .await
+            .is_err(),
+        "an OIDC credential must fail closed when no IdP is configured"
+    );
+
+    // Positive control on the same composite: the local half still works, so
+    // the rejection above is about routing and not about the composite being
+    // broken for everything.
+    let who = local_only
+        .authenticate(&Credentials::Local {
+            username: "alice".into(),
+            password: "correct horse battery staple".into(),
+        })
+        .await
+        .expect("the local half must still authenticate");
+    assert!(matches!(who, Principal::User(_)));
+
+    // And the error must not reveal whether OIDC is configured at all —
+    // that is deployment topology, not something an unauthenticated caller
+    // should be able to probe.
+    let err = local_only
+        .authenticate(&Credentials::Oidc {
+            id_token: "anything".into(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.to_lowercase().contains("oidc") && !err.to_lowercase().contains("configur"),
+        "the failure must not disclose whether OIDC is configured: {err}"
+    );
+}

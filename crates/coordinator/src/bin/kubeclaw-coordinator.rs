@@ -277,6 +277,22 @@ async fn run_server() -> anyhow::Result<()> {
         _ => None,
     };
 
+    // Both credential types reach the admin surface, per spec §1: local
+    // accounts AND OIDC. The M2c whole-branch review found this wired to
+    // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
+    // independent of any channel" false -- OIDC worked only through a
+    // channel. The seam existed and was built for two implementations; the
+    // line joining them was simply never written.
+    //
+    // `oidc` is `None` on an install with no IdP configured, and a
+    // `Credentials::Oidc` then fails closed rather than falling back.
+    let oidc_authenticator: Option<Arc<dyn kubeclaw_coordinator::auth::Authenticator>> =
+        oidc.as_ref().map(|verifier| {
+            Arc::new(kubeclaw_coordinator::auth::OidcAuthenticator::new(
+                verifier.clone(),
+                pool.clone(),
+            )) as Arc<dyn kubeclaw_coordinator::auth::Authenticator>
+        });
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
@@ -305,7 +321,10 @@ async fn run_server() -> anyhow::Result<()> {
     // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
     // second `Arc::new(..)` is one line.
     let admin_state = Arc::new(AdminState::new(
-        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            oidc_authenticator,
+        )),
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         pool.clone(),
     ));

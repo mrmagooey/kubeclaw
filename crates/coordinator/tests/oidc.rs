@@ -79,6 +79,22 @@ fn sign(private: &RsaPrivateKey, kid: &str, claims: &TestClaims) -> String {
     jsonwebtoken::encode(&header, claims, &encoding_key).expect("sign test token")
 }
 
+/// Signs arbitrary claim JSON, so a test can omit a claim entirely.
+///
+/// `TestClaims` cannot express absence: `iss`/`sub`/`aud`/`exp` are plain
+/// fields and are always serialised. That is exactly why the absent-claim
+/// case went untested — the harness structurally could not produce it.
+fn sign_json(private: &RsaPrivateKey, kid: &str, claims: &serde_json::Value) -> String {
+    let pem = private
+        .to_pkcs1_pem(LineEnding::LF)
+        .expect("encode test RSA private key as PKCS1 PEM");
+    let encoding_key =
+        EncodingKey::from_rsa_pem(pem.as_bytes()).expect("build an RS256 encoding key");
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid.to_string());
+    jsonwebtoken::encode(&header, claims, &encoding_key).expect("sign test token")
+}
+
 /// Starts a wiremock server serving `keys` as a JWKS at `JWKS_PATH`, and
 /// returns an `OidcVerifier` wired to fetch from it -- standing in for "the
 /// broker's passthrough route", which `OidcVerifier` cannot distinguish
@@ -260,5 +276,57 @@ async fn an_unknown_kid_triggers_exactly_one_jwks_refetch() {
         1,
         "a single verify() call against an unknown kid must fetch the JWKS exactly once, not \
          zero (never checked) or more than one (refetch-on-every-failure spam)"
+    );
+}
+
+/// A token that OMITS `aud` or `iss` entirely must be rejected.
+///
+/// This is the gap `set_required_spec_claims` exists to close, and it had no
+/// test. `jsonwebtoken`'s built-in issuer and audience validation only runs
+/// when the token actually *carries* those claims — a token omitting them
+/// sails through unchecked. Every other rejection test in this file supplies
+/// a *wrong* value, never an *absent* one, so deleting
+/// `set_required_spec_claims` left all seven of them passing.
+///
+/// Found by the M2c whole-branch review, which named exactly that mutation.
+/// The same blind spot shape as M2b's `starts_with("kubeclaw/")` assertion:
+/// the suite reads as thorough until you ask which case it cannot reach.
+#[tokio::test]
+async fn a_token_omitting_aud_or_iss_entirely_is_rejected() {
+    let (private, public) = rsa_keypair();
+    let (_server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+    let exp = now() + 3600;
+
+    // Positive control FIRST: the same signer, same key, all claims present,
+    // verifies. Without it the rejections below would also pass against a
+    // verifier that rejects everything.
+    let complete = sign_json(
+        &private,
+        "kid-a",
+        &serde_json::json!({ "iss": ISSUER, "sub": "alice", "aud": AUDIENCE, "exp": exp }),
+    );
+    assert!(
+        verifier.verify(&complete).await.is_ok(),
+        "control: a complete token must verify"
+    );
+
+    let no_aud = sign_json(
+        &private,
+        "kid-a",
+        &serde_json::json!({ "iss": ISSUER, "sub": "alice", "exp": exp }),
+    );
+    assert!(
+        verifier.verify(&no_aud).await.is_err(),
+        "a token with NO aud claim must be rejected, not silently accepted"
+    );
+
+    let no_iss = sign_json(
+        &private,
+        "kid-a",
+        &serde_json::json!({ "sub": "alice", "aud": AUDIENCE, "exp": exp }),
+    );
+    assert!(
+        verifier.verify(&no_iss).await.is_err(),
+        "a token with NO iss claim must be rejected, not silently accepted"
     );
 }
