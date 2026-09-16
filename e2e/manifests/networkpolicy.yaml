@@ -161,6 +161,19 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # M2c Task 8: the `oidc-jwks` (passthrough) and `oidc-token`
+    # (credentialled, client_secret body-stamped) catalog entries both
+    # front the in-cluster Dex deployment (dex.yaml) -- the coordinator's
+    # JWKS fetch and channel-web's token exchange both reach it only
+    # through this clause, never directly (dex.yaml's own NetworkPolicy
+    # permits ingress from this pod alone).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: dex
+      ports:
+        - protocol: TCP
+          port: 5556
     - to:
         - podSelector:
             matchLabels:

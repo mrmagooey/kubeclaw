@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
@@ -74,10 +74,94 @@ async fn main() -> anyhow::Result<()> {
             );
             return run_seed_e2e_fixture(args).await;
         }
+        if cmd == "mint-workload-token" {
+            // M2c Task 8 ruling: architecture §5 says the coordinator mints a
+            // capability token "when it creates a tool Job, or a channel or
+            // capability Deployment" -- but the coordinator does not create
+            // channel/capability Deployments, operator-authored manifests do
+            // (verified: `KeyRing::mint` is called only from `jobs/k8s.rs`,
+            // for a tool Job it DOES create, and `llm/anthropic.rs`, for its
+            // own outbound calls). Growing a Deployment controller to close
+            // that gap is a much larger change nothing else needs yet, so
+            // this subcommand is the smallest thing that works: an operator
+            // mints a token exactly once, offline, and seeds it into a
+            // Secret the workload mounts -- the same bootstrap shape
+            // `broker-signing-key` already uses (a value generated outside
+            // the cluster, then `kubectl create secret --from-file`).
+            //
+            // Deliberately NOT gated behind `KUBECLAW_ALLOW_SEED_FIXTURE`,
+            // unlike `seed-e2e-fixture` above. That gate exists because
+            // `seed-e2e-fixture` bypasses the coordinator's own authz path
+            // by writing role/role_binding rows directly into the database
+            // -- a capability unlocked by mere database access. This
+            // subcommand does neither: it touches no database at all, and
+            // everything it can do (mint a token naming any workload,
+            // principal or credential id) is already fully available to
+            // anyone who can read the keyring file, via `KeyRing::mint`
+            // itself (a public library function) or by hand-signing a JWT
+            // with the same Ed25519 key. The keyring file -- the same
+            // trust boundary `kubeclaw-broker init-keyring` already treats
+            // as unguarded -- is the real boundary here, not this command.
+            let args = MintWorkloadTokenArgs::parse_from(
+                std::iter::once("kubeclaw-coordinator mint-workload-token".to_string()).chain(argv),
+            );
+            return run_mint_workload_token(args);
+        }
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
     run_server().await
+}
+
+// ---------- mint-workload-token ----------
+
+/// Operator entry point for minting a broker capability token for a
+/// workload the coordinator itself never provisions (a channel or
+/// capability Deployment -- see the ruling above `main`'s dispatch on this
+/// subcommand). Reads the same `KeyRing` file the broker and coordinator
+/// both load, so the token this mints verifies against a running broker
+/// with no further coordination.
+#[derive(Parser, Debug)]
+struct MintWorkloadTokenArgs {
+    /// Path to the KeyRing JSON file (the same file `KUBECLAW_KEYRING_PATH`
+    /// names, or a copy of it) -- loaded, never generated, so the minted
+    /// token verifies against whatever broker shares this key.
+    #[arg(long)]
+    keyring_path: std::path::PathBuf,
+    /// The `workload` claim: identifies which workload this token was
+    /// minted for, for audit purposes -- never checked by the broker's own
+    /// authorization decision (that's `creds`).
+    #[arg(long)]
+    workload: String,
+    /// The `sub` claim.
+    #[arg(long)]
+    principal: String,
+    /// A catalog entry id this token authorizes spending, repeatable. Must
+    /// match a `CatalogEntry.id` exactly (`proxy.rs`'s fail-closed check).
+    #[arg(long = "credential", required = true)]
+    credential: Vec<String>,
+    #[arg(long, default_value_t = 3600)]
+    ttl_secs: u64,
+}
+
+fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
+    let keyring = KeyRing::load(&args.keyring_path).with_context(|| {
+        format!(
+            "loading keyring at {} to mint a workload token",
+            args.keyring_path.display()
+        )
+    })?;
+    let creds: Vec<CredentialId> = args.credential.into_iter().map(CredentialId).collect();
+    let token = keyring
+        .mint(
+            &args.workload,
+            &args.principal,
+            &creds,
+            std::time::Duration::from_secs(args.ttl_secs),
+        )
+        .context("minting workload token")?;
+    println!("TOKEN={token}");
+    Ok(())
 }
 
 async fn run_server() -> anyhow::Result<()> {
@@ -183,9 +267,13 @@ async fn run_server() -> anyhow::Result<()> {
         &config.oidc_audience,
         &config.broker_oidc_jwks_url,
     ) {
-        (Some(issuer), Some(audience), Some(jwks_url)) => Some(Arc::new(
-            kubeclaw_coordinator::OidcVerifier::new(issuer.clone(), audience.clone(), jwks_url.clone()),
-        )),
+        (Some(issuer), Some(audience), Some(jwks_url)) => {
+            Some(Arc::new(kubeclaw_coordinator::OidcVerifier::new(
+                issuer.clone(),
+                audience.clone(),
+                jwks_url.clone(),
+            )))
+        }
         _ => None,
     };
 

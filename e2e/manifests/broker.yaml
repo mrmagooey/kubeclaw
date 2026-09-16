@@ -71,6 +71,27 @@ data:
             "name": "broker-credentials",
             "key": "anthropic-fake-key"
           }
+        },
+        {
+          "id": "oidc-jwks",
+          "host": "dex.kubeclaw-e2e.svc.cluster.local",
+          "port": 5556,
+          "scheme": "http",
+          "position": "header",
+          "base_url_envs": {}
+        },
+        {
+          "id": "oidc-token",
+          "host": "dex.kubeclaw-e2e.svc.cluster.local",
+          "port": 5556,
+          "scheme": "http",
+          "position": { "type": "body", "field": "client_secret" },
+          "base_url_envs": {},
+          "credential_ref": {
+            "kind": "Secret",
+            "name": "broker-credentials",
+            "key": "oidc-client-secret"
+          }
         }
       ]
     }

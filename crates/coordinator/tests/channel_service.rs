@@ -365,7 +365,8 @@ fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg
 #[tokio::test]
 async fn session_without_credential_metadata_is_rejected() {
     let (pool, _container) = test_pool().await;
-    let (_registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -385,7 +386,8 @@ async fn session_without_credential_metadata_is_rejected() {
 async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right_one_is_not() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-cred", "the-real-credential").await;
-    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
     // Negative: wrong credential for an instance that DOES exist.
     {
@@ -458,7 +460,8 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
 async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-1", "cred").await;
-    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
     // First connection registers "chan-1" then is dropped without the
     // coordinator ever managing to deliver a turn result.
@@ -845,20 +848,15 @@ async fn connect_and_register(
     addr: SocketAddr,
     instance_id: &str,
     credential: &str,
-) -> (
-    mpsc::Sender<ChannelMsg>,
-    tonic::Streaming<CoordinatorMsg>,
-) {
+) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
         .unwrap();
     let (tx, rx) = mpsc::channel(8);
     tx.send(register_msg(instance_id)).await.unwrap();
     let mut req = Request::new(ReceiverStream::new(rx));
-    req.metadata_mut().insert(
-        CRED_HEADER,
-        MetadataValue::try_from(credential).unwrap(),
-    );
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
     let stream = client.session(req).await.unwrap().into_inner();
     (tx, stream)
 }
@@ -873,7 +871,8 @@ async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_o
     let (pool, _container) = test_pool().await;
     insert_channel_requiring_verified_identity(&pool, "chan-oidc-valid", "cred").await;
     let (private, public) = oidc_rsa_keypair();
-    let (_jwks_server, verifier) = oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    let (_jwks_server, verifier) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
 
     let llm = FakeLlm::scripted(vec![vec![
         kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
@@ -907,14 +906,13 @@ async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_o
     );
 
     let issuer_provider = format!("oidc:{OIDC_ISSUER}");
-    let user_id: uuid::Uuid = sqlx::query_scalar(
-        "SELECT user_id FROM identity WHERE provider = $1 AND subject = $2",
-    )
-    .bind(&issuer_provider)
-    .bind("oidc-subject-1")
-    .fetch_one(&pool)
-    .await
-    .expect("the verified subject must have been provisioned a principal");
+    let user_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2")
+            .bind(&issuer_provider)
+            .bind("oidc-subject-1")
+            .fetch_one(&pool)
+            .await
+            .expect("the verified subject must have been provisioned a principal");
 
     let group_source: String = sqlx::query_scalar(
         r#"SELECT gm.source FROM group_member gm
@@ -961,14 +959,18 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
         let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
         let end =
             send_inbound_and_await_end(&tx, &mut stream, oidc_test_inbound("native", vec![])).await;
-        let err = end
-            .error
-            .expect("an absent signed_payload on a channel demanding verified identity must be refused");
+        let err = end.error.expect(
+            "an absent signed_payload on a channel demanding verified identity must be refused",
+        );
         assert!(
             err.message.contains("verified identity"),
             "the refusal should name the reason: {err:?}"
         );
-        assert!(end.text.is_empty(), "the turn must never have run: {:?}", end.text);
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
         drop(tx);
     }
 
@@ -978,7 +980,11 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
     // must reject, not silently succeed as anonymous.
     {
         let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
-        let bad_token = oidc_sign(&other_private, "kid-never-published", &oidc_good_claims("x"));
+        let bad_token = oidc_sign(
+            &other_private,
+            "kid-never-published",
+            &oidc_good_claims("x"),
+        );
         let end = send_inbound_and_await_end(
             &tx,
             &mut stream,
@@ -992,7 +998,11 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
             err.message.contains("verified identity"),
             "the refusal should name the reason: {err:?}"
         );
-        assert!(end.text.is_empty(), "the turn must never have run: {:?}", end.text);
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
         drop(tx);
     }
 
@@ -1055,7 +1065,11 @@ async fn a_channel_not_demanding_verified_identity_still_verifies_a_presented_si
     // anonymous instead of rejecting.
     {
         let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
-        let bad_token = oidc_sign(&other_private, "kid-never-published", &oidc_good_claims("x"));
+        let bad_token = oidc_sign(
+            &other_private,
+            "kid-never-published",
+            &oidc_good_claims("x"),
+        );
         let end = send_inbound_and_await_end(
             &tx,
             &mut stream,
@@ -1071,7 +1085,11 @@ async fn a_channel_not_demanding_verified_identity_still_verifies_a_presented_si
             err.message.contains("signed_payload"),
             "the refusal should name the reason: {err:?}"
         );
-        assert!(end.text.is_empty(), "the turn must never have run: {:?}", end.text);
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
         drop(tx);
     }
 

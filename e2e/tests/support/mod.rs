@@ -104,6 +104,59 @@ pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// Same as `create_binary_secret`, but for a Secret carrying several keys
+/// at once -- `channel-web-credentials` (M2c Task 8) needs both `credential`
+/// (the gRPC session credential) and `token` (the broker capability token
+/// minted via `mint_workload_token_via_cli`) in the one Secret channel-web's
+/// manifest mounts twice, at two different paths.
+pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) -> Result<()> {
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "secret",
+            secret_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+        ])
+        .output();
+    let mut paths = Vec::new();
+    let mut from_file_args = Vec::new();
+    for (key, bytes) in entries {
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-e2e-multi-{}-{key}",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes)
+            .context("failed to write temp file for kubectl create secret")?;
+        from_file_args.push(format!("{key}={}", path.display()));
+        paths.push(path);
+    }
+    let mut args: Vec<String> = vec![
+        "create".into(),
+        "secret".into(),
+        "generic".into(),
+        secret_name.into(),
+        "-n".into(),
+        NAMESPACE.into(),
+    ];
+    for f in &from_file_args {
+        args.push("--from-file".into());
+        args.push(f.clone());
+    }
+    let status = Command::new("kubectl")
+        .args(&args)
+        .status()
+        .context("failed to spawn kubectl create secret")?;
+    for path in &paths {
+        let _ = std::fs::remove_file(path);
+    }
+    if !status.success() {
+        bail!("kubectl create secret {secret_name} failed");
+    }
+    Ok(())
+}
+
 /// Generates a fresh KeyRing, seeds it as `broker-signing-key`, and waits for
 /// both the broker and coordinator Deployments to roll out -- they mount the
 /// identical Secret (see e2e/manifests/coordinator.yaml's comment on why one
@@ -577,6 +630,92 @@ pub fn seed_e2e_fixture_with_capability(
         })
 }
 
+/// Same shape as `seed_e2e_fixture_with_capability`, but `--channel-type
+/// web` instead of the hardcoded `http` every other e2e suite wants
+/// (M2c Task 8: `identity.rs` needs a `channel_instance` of type "web" so
+/// its OIDC login flows through a `channel_manifest` row with
+/// `verified_identity: true`). Copied rather than parameterized -- same
+/// reasoning as this module's other near-duplicate seed functions and
+/// `parse_sse_events`'s own doc comment: a one-line divergence turning into
+/// a shared function's extra parameter would touch every existing caller
+/// (`turn.rs`, `capability.rs`) for a distinction only this one caller
+/// needs.
+///
+/// The `principal_username`/native `identity` row this still creates is
+/// never used by the OIDC path (`native_identity` is always empty on that
+/// path, per `channel/mod.rs`'s own doc comment) -- it exists only because
+/// `seed-e2e-fixture` always creates one, and is harmless.
+pub fn seed_e2e_fixture_web_channel(
+    channel_instance_id: &str,
+    principal_username: &str,
+    capabilities: &[(&str, &str, &[&str])],
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "web".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    for (name, endpoint, hooks) in capabilities {
+        args.push("--register-capability".into());
+        args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
+    }
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    // See the two sibling functions above for why stdin is explicitly null.
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
 /// The same SSE-parsing pattern as
 /// conformance/channel/tests/reference_adapter.rs's `parse_sse_events` --
 /// duplicated rather than imported because that file belongs to a
@@ -728,4 +867,135 @@ impl Drop for ChannelHttpProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+// ---------- M2c Task 8: local operator-binary helpers ----------
+
+/// Builds `crates/coordinator` for local (non-cluster) execution -- same
+/// pattern and same reasoning as `channel_http_binary` above (e2e is a
+/// detached workspace, so `--manifest-path` must point at the repo root
+/// explicitly). Used to run the `mint-workload-token` operator subcommand
+/// (crates/coordinator/src/bin/kubeclaw-coordinator.rs) exactly the way a
+/// real operator would: offline, holding a copy of the keyring file, never
+/// as an in-cluster Job.
+pub fn coordinator_binary() -> Result<std::path::PathBuf> {
+    let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    repo_root.pop();
+    let manifest_path = repo_root.join("Cargo.toml");
+    let status = Command::new(env!("CARGO"))
+        .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
+        .args(["build", "-p", "kubeclaw-coordinator", "--manifest-path"])
+        .arg(&manifest_path)
+        .status()
+        .context("failed to invoke `cargo build -p kubeclaw-coordinator`")?;
+    if !status.success() {
+        bail!("building kubeclaw-coordinator failed");
+    }
+    let bin = repo_root.join("target/debug/kubeclaw-coordinator");
+    if !bin.exists() {
+        bail!("expected kubeclaw-coordinator binary at {bin:?}");
+    }
+    Ok(bin)
+}
+
+/// Builds `crates/store` for local execution -- same pattern again. Used to
+/// run `kubeclaw-store seed`, the operator CLI that creates a local admin
+/// account (architecture §8), against the e2e Postgres through a
+/// port-forward.
+pub fn store_binary() -> Result<std::path::PathBuf> {
+    let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    repo_root.pop();
+    let manifest_path = repo_root.join("Cargo.toml");
+    let status = Command::new(env!("CARGO"))
+        .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
+        .args(["build", "-p", "kubeclaw-store", "--manifest-path"])
+        .arg(&manifest_path)
+        .status()
+        .context("failed to invoke `cargo build -p kubeclaw-store`")?;
+    if !status.success() {
+        bail!("building kubeclaw-store failed");
+    }
+    let bin = repo_root.join("target/debug/kubeclaw-store");
+    if !bin.exists() {
+        bail!("expected kubeclaw-store binary at {bin:?}");
+    }
+    Ok(bin)
+}
+
+/// Runs the real `kubeclaw-coordinator mint-workload-token` operator
+/// subcommand locally against `keyring_path` (a copy of the same keyring
+/// JSON seeded into the `broker-signing-key` Secret) and returns the
+/// minted token. This is the exact command an operator runs to provision a
+/// channel or capability Deployment's broker capability token (M2c Task 8
+/// ruling -- see that subcommand's own doc comment for why it exists and
+/// why it carries no `KUBECLAW_ALLOW_SEED_FIXTURE`-style gate).
+pub fn mint_workload_token_via_cli(
+    keyring_path: &std::path::Path,
+    workload: &str,
+    principal: &str,
+    credentials: &[&str],
+    ttl_secs: u64,
+) -> Result<String> {
+    let binary = coordinator_binary()?;
+    let mut args: Vec<String> = vec![
+        "mint-workload-token".into(),
+        "--keyring-path".into(),
+        keyring_path.display().to_string(),
+        "--workload".into(),
+        workload.into(),
+        "--principal".into(),
+        principal.into(),
+        "--ttl-secs".into(),
+        ttl_secs.to_string(),
+    ];
+    for c in credentials {
+        args.push("--credential".into());
+        args.push((*c).into());
+    }
+    let out = Command::new(&binary)
+        .args(&args)
+        .output()
+        .context("failed to spawn kubeclaw-coordinator mint-workload-token")?;
+    if !out.status.success() {
+        bail!(
+            "mint-workload-token failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("TOKEN="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| anyhow::anyhow!("mint-workload-token produced no TOKEN= line: {stdout}"))
+}
+
+/// Runs the real `kubeclaw-store seed` operator CLI locally against
+/// `database_url` to create (or, on a second consecutive e2e run, notice
+/// the pre-existing) local admin account. Callers that need this test to
+/// pass twice in a row without recreating the cluster must delete any
+/// prior row for `username` first -- this function does not do that
+/// itself, matching `seed_admin`'s own refusal to silently reset an
+/// existing admin's password.
+pub fn seed_local_admin(database_url: &str, username: &str, password: &str) -> Result<()> {
+    let binary = store_binary()?;
+    let out = Command::new(&binary)
+        .args([
+            "--database-url",
+            database_url,
+            "seed",
+            "--admin-username",
+            username,
+            "--admin-password",
+            password,
+        ])
+        .output()
+        .context("failed to spawn kubeclaw-store seed")?;
+    if !out.status.success() {
+        bail!(
+            "kubeclaw-store seed failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
 }

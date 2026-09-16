@@ -255,26 +255,27 @@ async fn handle_inbound_body(
     // verification existed at all. See git history for that guard's own
     // comment; `verify_and_resolve_oidc_principal` below is the
     // verification it was standing in for.
-    let verification_required = match kubeclaw_store::channel_requires_verified_identity(&deps.pool, &instance_id).await {
-        Ok(b) => b,
-        Err(e) => {
-            // Fail closed here too: if we cannot determine whether this
-            // channel demands verification, we must not assume it doesn't.
-            tracing::error!(
-                error = %e,
-                instance_id = %instance_id,
-                "could not determine whether this channel requires verified identity; \
-                 refusing the turn rather than assuming it does not"
-            );
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                "this channel requires verified identity, which is not available",
-            );
-            return;
-        }
-    };
+    let verification_required =
+        match kubeclaw_store::channel_requires_verified_identity(&deps.pool, &instance_id).await {
+            Ok(b) => b,
+            Err(e) => {
+                // Fail closed here too: if we cannot determine whether this
+                // channel demands verification, we must not assume it doesn't.
+                tracing::error!(
+                    error = %e,
+                    instance_id = %instance_id,
+                    "could not determine whether this channel requires verified identity; \
+                     refusing the turn rather than assuming it does not"
+                );
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "this channel requires verified identity, which is not available",
+                );
+                return;
+            }
+        };
 
     let signed_payload_present = !inbound.signed_payload.is_empty();
 
@@ -427,9 +428,14 @@ async fn verify_and_resolve_oidc_principal(
     // Reconciled against the verified issuer, never a wire field -- a claim
     // can only ever touch memberships sourced from that same issuer (spec
     // §4), so it cannot reach another issuer's or an administrator's grants.
-    kubeclaw_store::identity::reconcile_groups(&deps.pool, principal, &claims.issuer, &claims.groups)
-        .await
-        .map_err(|e| anyhow::anyhow!("reconciling groups for the verified OIDC subject: {e}"))?;
+    kubeclaw_store::identity::reconcile_groups(
+        &deps.pool,
+        principal,
+        &claims.issuer,
+        &claims.groups,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("reconciling groups for the verified OIDC subject: {e}"))?;
 
     Ok(principal)
 }

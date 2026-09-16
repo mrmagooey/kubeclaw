@@ -53,11 +53,15 @@ docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DI
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
 
+echo "== pulling the real Dex OIDC provider image into minikube's docker daemon (M2c Task 8) =="
+docker pull dexidp/dex:v2.41.1
+
 echo "== seeding the upstream credentials the broker will stamp (test fixtures, not committed to git) =="
 kubectl create secret generic broker-credentials \
   -n "${NAMESPACE}" \
   --from-literal=demo-secret-token=upstream-secret-abc123 \
   --from-literal=anthropic-fake-key=fake-anthropic-key-e2e \
+  --from-literal=oidc-client-secret=kubeclaw-web-secret-e2e \
   --dry-run=client -o yaml | kubectl apply -f -
 
 echo "== seeding the e2e Postgres password (test fixture, not committed to git) =="
@@ -76,6 +80,10 @@ kubectl apply -f "${SCRIPT_DIR}/manifests/fake-llm.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator-rbac.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/capability-echo.yaml"
+# M2c Task 8: the real Dex OIDC provider the coordinator's OIDC verifier
+# and channel-web's token exchange both front through the broker catalog
+# (broker.yaml's oidc-jwks/oidc-token entries).
+kubectl apply -f "${SCRIPT_DIR}/manifests/dex.yaml"
 # Pends on the channel-web-credentials Secret (gRPC session credential +
 # broker capability token), which -- like broker.yaml's broker-signing-key
 # -- is not created here; Task 8's live-cluster e2e test setup creates it,
@@ -90,6 +98,7 @@ kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120
 kubectl -n "${NAMESPACE}" rollout status deployment/echo-upstream --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/dex --timeout=120s
 # NOT waiting on deployment/broker, deployment/coordinator or
 # deployment/capability-echo here: broker and coordinator both mount the
 # broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/

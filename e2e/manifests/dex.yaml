@@ -1,0 +1,158 @@
+# M2c Task 8: a REAL OIDC provider (Dex, https://dexidp.io) standing in for
+# a production IdP -- not a hand-rolled fake JWKS endpoint. The point of
+# this task is to verify the coordinator's OIDC verifier against
+# something that did not come from this design (the same reasoning M2b's
+# MCP-conformance-server bail-out gate used).
+#
+# `mockCallback` is a connector Dex itself ships for exactly this purpose
+# (its own test suite and CI use it) -- it completes the Authorization
+# Code + PKCE dance for real (real /auth, real /token, a real RS256-signed
+# ID token from a real, rotating Dex-managed keypair) without requiring a
+# human to click through a login form. The fixed identity it asserts
+# (`sub` decodes to the connector id "mock" + Dex's internal test user id
+# "0-385-28089-0") is Dex's own well-known test fixture, not one this
+# repo invented.
+#
+# Storage is sqlite3 on an `emptyDir` -- Dex requires *some* storage
+# backend to hold its signing keys and in-flight auth requests, and this
+# is intentionally ephemeral (a pod restart gets a fresh keypair, which is
+# fine: nothing here needs Dex's identity to survive a restart).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dex-config
+  namespace: kubeclaw-e2e
+data:
+  config.yaml: |
+    issuer: http://dex.kubeclaw-e2e.svc.cluster.local:5556
+    storage:
+      type: sqlite3
+      config:
+        file: /var/dex/dex.db
+    web:
+      http: 0.0.0.0:5556
+    oauth2:
+      skipApprovalScreen: true
+      responseTypes: ["code"]
+    enablePasswordDB: false
+    staticClients:
+    - id: kubeclaw-web
+      # Matches the `oidc-client-secret` key cluster-up.sh seeds into the
+      # `broker-credentials` Secret -- the broker stamps this into the
+      # token-exchange request body (catalog entry `oidc-token`), and
+      # channel-web (this client's only user) never holds it.
+      secret: kubeclaw-web-secret-e2e
+      redirectURIs:
+      - 'http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback'
+      name: 'KubeClaw Web (e2e)'
+    connectors:
+    - type: mockCallback
+      id: mock
+      name: mock
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dex
+  namespace: kubeclaw-e2e
+  labels:
+    app: dex
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dex
+  template:
+    metadata:
+      labels:
+        app: dex
+    spec:
+      automountServiceAccountToken: false
+      # Same reasoning as every other constrained pod in this namespace:
+      # the shared cluster DNS is not reachable under this NetworkPolicy
+      # set, and Dex only ever needs to resolve its own already-pinned
+      # hostnames (none, in fact -- it makes no outbound calls at all).
+      # `dnsPolicy: "None"` with a nameserver Dex never queries is harmless
+      # and keeps this pod consistent with the rest of the namespace.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: dex
+          image: dexidp/dex:v2.41.1
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/dex", "serve", "/etc/dex/config.yaml"]
+          ports:
+            - containerPort: 5556
+          volumeMounts:
+            - name: config
+              mountPath: /etc/dex/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: data
+              mountPath: /var/dex
+          readinessProbe:
+            tcpSocket:
+              port: 5556
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 5556
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: config
+          configMap:
+            name: dex-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dex
+  namespace: kubeclaw-e2e
+  labels:
+    app: dex
+spec:
+  selector:
+    app: dex
+  ports:
+    - port: 5556
+      targetPort: 5556
+---
+# Dex is not one of this system's own trust tiers (T0-T3) -- it stands in
+# for an external IdP the broker fronts, the same role echo-upstream and
+# fake-llm play for other brokered upstreams. Unlike those two (which
+# carry no NetworkPolicy at all, a pre-existing gap out of this task's
+# scope), Dex gets one here: it holds a real (if throwaway) OIDC client
+# secret expectation and signs real tokens, so "matched by no policy at
+# all" is worse for it than for a bare echo fixture.
+#
+# Egress: none. Dex never dials anything itself (sqlite3 storage is a
+# local file, not a network call) -- same shape as postgres-egress.
+# Ingress: only the broker, on 5556 -- the JWKS fetch and the token
+# exchange are the only two paths anything in this cluster has to Dex;
+# both go through the broker's catalog, never directly.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dex-egress
+  namespace: kubeclaw-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app: dex
+  policyTypes:
+    - Egress
+    - Ingress
+  egress: []
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 5556

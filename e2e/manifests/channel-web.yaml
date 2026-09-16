@@ -18,17 +18,17 @@
 #     existed but matched nothing (see networkpolicy.yaml's own comment,
 #     now stale as of this file).
 #
-# Dependencies this manifest does NOT provision, left for the live-cluster
-# e2e work (Task 8) that actually exercises the OIDC login flow:
+# Task 8 provisioned everything this manifest itself does not:
 #   - the `channel-web-credentials` Secret (gRPC session credential +
-#     broker capability token authorizing the `oidc-token` catalog
-#     credential) -- same ordering gap broker.yaml's `broker-signing-key`
-#     Secret documents; this Pod sits in ContainerCreating until it exists.
-#   - the `oidc-token` (credentialled, body- or basic-stamped) and
-#     `oidc-jwks` (passthrough) broker-catalog entries, and a fake IdP to
-#     front them -- `KUBECLAW_BROKER_TOKEN_URL`/`KUBECLAW_OIDC_AUTHORIZE_URL`
-#     below name the intended catalog id and are wired against them once
-#     they exist.
+#     a broker capability token authorizing the `oidc-token` catalog
+#     credential, minted via `kubeclaw-coordinator mint-workload-token`
+#     -- see that subcommand's own doc comment) -- same ordering gap
+#     broker.yaml's `broker-signing-key` Secret documents; this Pod sits
+#     in ContainerCreating until it exists.
+#   - the `oidc-token` (credentialled, body-stamped) and `oidc-jwks`
+#     (passthrough) broker-catalog entries (broker.yaml), fronting the
+#     real in-cluster Dex deployment (dex.yaml) `KUBECLAW_BROKER_TOKEN_URL`/
+#     `KUBECLAW_OIDC_AUTHORIZE_URL` below point at.
 #   - the `channel_manifest` row (type "web", verified_identity: true) that
 #     makes the coordinator actually apply OIDC verification to this
 #     instance's turns.
@@ -79,8 +79,10 @@ spec:
             # by this pod's own egress, so it is exempt from the T1
             # NetworkPolicy (spec S3.1: "manifests cannot declare raw
             # egress hosts" governs *this pod's* egress, not the browser's).
+            # M2c Task 8: points at the real in-cluster Dex deployment
+            # (dex.yaml), not a fake -- see dex.yaml's own header comment.
             - name: KUBECLAW_OIDC_AUTHORIZE_URL
-              value: "http://fake-oidc-idp.kubeclaw-e2e.svc.cluster.local:8080/authorize"
+              value: "http://dex.kubeclaw-e2e.svc.cluster.local:5556/auth"
             - name: KUBECLAW_OIDC_CLIENT_ID
               value: "kubeclaw-web"
             - name: KUBECLAW_OIDC_REDIRECT_URI
