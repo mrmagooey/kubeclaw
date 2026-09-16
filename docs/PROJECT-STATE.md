@@ -1,0 +1,289 @@
+# KubeClaw v2 — project state and handoff
+
+**Written:** 2026-09-15. **Branch state:** `v2` holds M1, M2a and M2b;
+`feat/v2-m2c-oidc-web` holds M2c (11 commits, unmerged).
+
+This document exists so someone picking the work up cold can continue without
+re-deriving decisions. It records what is built, what is deliberately not
+built, what is known-broken, and how this project works. Read it alongside
+`docs/specs/2026-09-12-v2-architecture-design.md`, which is the binding
+authority for everything below.
+
+---
+
+## 1. What KubeClaw v2 is
+
+The user's original request, verbatim — the alignment target every milestone
+is judged against:
+
+> "I want to build a secure agentic execution environment that leverages
+> kubernetes to provide much of the security and functionality. The
+> architecture I would like is a central coordinator that manages all
+> interactions between system components, underpinned by a pluggable and
+> modular architecture that allows for multiple different use cases. I want
+> the system to be multi-user, enabling both local user accounts and oidc
+> integration. I want multiple 'channels' that allow for users to interact
+> with the system using different interfaces (eg http, signal, telegram,
+> slack). I want agent tool usage to be safely enabled in this system using
+> kubernetes jobs, with the ability to restrict the tools used based on
+> user/group/channel, but to allow for arbitrary tool usage once authorised.
+> I want a set of 'capabilities' that are long running systems that augment
+> the agent conversation (eg rag, transcription, mcp). I want all of these
+> items to be backed by an rbac system that allows for multiple user types
+> with differing access to tools and capabilities."
+
+Plus a follow-up that shaped the whole security design:
+
+> "I want the same/similar system that v1 had where secrets could be hidden
+> from the agent (agents given a different token) and they would be live
+> injected at the network level when the request met certain conditions (eg
+> api token only injected when the request is to the correct service)"
+
+### The five ideas everything else follows from
+
+1. **One static NetworkPolicy is the only egress control.** Manifests cannot
+   declare egress hosts. Workloads reach the credential broker and restricted
+   DNS, nothing else. **A pod matched by no policy has unrestricted egress in
+   Kubernetes** — this bug has shipped here three times; always verify with
+   `kubectl get netpol`, never by reading labels.
+2. **The credential broker is the only component holding plaintext secrets.**
+   Workloads present short-lived EdDSA-signed tokens naming credential *ids*;
+   the broker stamps the real secret and originates TLS. The agent never sees
+   a secret.
+3. **Ceiling RBAC, allow-only.** `effective = (grants(user) ∪ grants(groups))
+   ∩ ceiling(channel_instance)`. A channel is a ceiling, never a grantor —
+   otherwise "add the bot to a channel" becomes privilege escalation. There is
+   no deny primitive.
+4. **Identity is pinned from turn context, never from tool arguments.**
+   `principal`, `conversation_ref`, `channel_instance` come from the verified
+   turn, never from anything a model can influence.
+5. **Trust tiers.** T0 coordinator (Postgres, K8s API, broker, capabilities),
+   T1 channel adapters, T2 capabilities (broker only), T3 tool Jobs (broker
+   only).
+
+---
+
+## 2. Milestone status
+
+| Milestone | Scope | State |
+|---|---|---|
+| **M1** | Contracts, registry, broker, conformance harnesses, egress e2e | **Merged to `v2`** |
+| **M2a** | Coordinator runtime: turn loop, LLM provider, Job runner, turn origination, quota | **Merged to `v2`** (`296146f`) |
+| **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
+| **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Complete, unmerged** on `feat/v2-m2c-oidc-web` |
+| **M2d** | CIDR-scoped passthrough, findings retention, Slack adapter | **Not started** |
+| **M2e** | Signal adapter | **Not started** |
+| **Context-window management** | — | **Not started; a hard pre-condition for M2d and M2e** |
+
+### Current numbers
+
+- **~330 workspace tests**, 0 failures (`cargo test --workspace -- --test-threads=2`)
+- **11 e2e tests** across 4 suites: `turn` (3), `egress` (4), `capability` (2),
+  `identity` (2) — one clean 11/11 run on the live cluster
+- `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
+
+---
+
+## 3. What is built
+
+### Crates
+`crates/`: `broker`, `coordinator`, `policy`, `proto`, `store`
+`reference/`: `capability-echo`, `channel-http`, `channel-web`, `fake-llm`, `tool-http-get`
+`conformance/`: `channel`, `tool`
+
+### The turn loop (architecture §7)
+1-3 inbound, signature verification, identity resolution → 4 load conversation
+→ 5 quota → 6 visible tool list `(registry ∪ built-ins ∪ capabilities) ∩ grants
+∩ ceiling` → 7 `on_attachment` then `on_turn_pre` hooks → 8 LLM call → 9
+re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
+`on_turn_post`, persist, audit.
+
+### Key mechanisms and where they live
+
+| Mechanism | Location |
+|---|---|
+| Turn loop | `crates/coordinator/src/turn/mod.rs` |
+| Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
+| Hooks | `crates/coordinator/src/turn/hooks.rs` |
+| Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
+| Quota (token bucket) | `crates/coordinator/src/quota.rs` |
+| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
+| MCP capability client | `crates/coordinator/src/capability/` |
+| Local + OIDC auth | `crates/coordinator/src/auth/` |
+| Admin REST | `crates/coordinator/src/admin/` |
+| Broker proxy + credential stamping | `crates/broker/src/proxy.rs` |
+| Token minting/verification | `crates/broker/src/token.rs` |
+| Identity reconciliation | `crates/store/src/identity.rs` |
+
+---
+
+## 4. Accepted risks (carried, not forgotten)
+
+These are recorded in each milestone's spec. **Do not "discover" them as
+bugs** — they were decided deliberately.
+
+### From M2a
+1. A permanently-broken-but-undeleted channel wedges its schedules.
+2. A schedule's payload is model-supplied and therefore injectable, bounded by
+   fire-time re-authorization.
+3. No per-principal schedule count cap (rate is bounded by quota).
+
+### From M2b
+4. Capability-name collisions are detected per turn, not at registration.
+5. Capabilities depend on broker reachability to verify any identity token.
+6. Key *revocation* cannot propagate via refresh-on-unknown-kid (inherited —
+   `KeyRing` has no revoke operation at all).
+7. The hand-rolled MCP client may prove non-conformant against some
+   third-party server; the §2 bail-out to the `rmcp` SDK stands.
+8. **`on_attachment` is built, tested and dormant** — attachments arrive via a
+   blob endpoint that does not exist (port 9001 is declared in manifests with
+   no listener). Whoever builds the blob path owns wiring it.
+9. The bail-out gate passed against the MCP project's own "Everything"
+   conformance server but **is not reproducible from this repo** — the image
+   was built locally and neither it nor the driving test is committed.
+
+### From M2c
+10. A user who never logs in again keeps stale IdP group grants indefinitely.
+11. An OIDC subject whose email matches a local account provisions a second,
+    unlinked user. Detected and logged; linking is manual and deliberate.
+12. A compromised web adapter can replay an ID token it legitimately received,
+    bounded by expiry. It cannot obtain new ones (client secret is broker-held).
+13. `signed_payload` carries two structurally different payload types (an HMAC
+    over a webhook body, and an OIDC JWT), dispatched on
+    `channel_manifest.type`. **This should become an explicit manifest field
+    before Slack arrives in M2d.**
+14. Token expiry vs long-running turns, clock skew, multiple issuers, logout
+    and session lifetime, and adapter↔gRPC session bridging are open.
+15. **Anonymous cannot complete any turn until an operator provisions a quota
+    bucket.** Correct fail-closed behaviour, but it makes "anonymous is
+    enabled" and "anonymous works" two separate operator actions.
+
+### Project-wide
+16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
+    runs only when a human or agent chooses to. This is the single largest
+    risk to the codebase and the reason several defects survived many tasks of
+    green tests. Turning it on requires the test-isolation work M2b Task 1
+    started (see §7).
+17. Nothing validates that a tool image digest is a *real* digest. The CHECK
+    constraint is `image LIKE '%@sha256:%'` — a substring match. `foo@sha256:`
+    and `foo@sha256:not-hex` both pass. `0003_registry.sql` honestly defers
+    real validation to a manifest JSON Schema that was never built.
+
+---
+
+## 5. What to do next
+
+### 5a. Finish M2c (small)
+- **Second consecutive e2e run.** The plan requires two; one clean 11/11 run
+  was achieved, the second died when the shared host spiked to load 26 and
+  crashed the cluster's apiserver. Re-run on a quiet machine.
+- **No admin CLI exists.** Architecture §8 says "the coordinator ships a CLI
+  and a REST API". The REST API exists; the CLI does not. The whole-branch
+  review flagged this. Either build it or record it as an accepted risk.
+- Then present the merge decision to the user. **Do not merge without asking**
+  — that has been the standing rule for every milestone.
+
+### 5b. Context-window management (do this before M2d/M2e)
+Both M2a §2 and M2b record this as a **hard pre-condition** for M2d and M2e,
+and it is not started. Today the coordinator caps history at
+`HISTORY_CAP = 500` and fails loudly; it never silently truncates. Scenarios 1
+and 3 (conversations spanning hours and days) dead-end without it. Treat it as
+its own milestone with its own spec.
+
+### 5c. M2d — CIDR-scoped passthrough, findings retention, Slack
+- **CIDR-scoped passthrough** is what the security-evaluation scenario needs:
+  targeting a network range rather than a catalogued host. The broker's
+  catalog currently names hosts.
+- **Slack** brings the first real channel-provider signing scheme — which is
+  when accepted risk 13 (`signed_payload` overloading) must be resolved.
+- Findings retention is unscoped; start there in brainstorming.
+
+### 5d. M2e — Signal adapter
+The scenario-1 channel. Disconnection is the normal case for a phone channel,
+so the `pending_delivery`/redelivery path matters more here than anywhere.
+
+---
+
+## 6. How this project works (process that has proven to matter)
+
+### Spec → plan → subagent-driven implementation
+Each milestone gets a spec in `docs/specs/`, a task-by-task plan in
+`docs/plans/`, and an SDD ledger in `.superpowers/sdd/<plan-basename>/progress.md`
+(git-ignored). **Read the ledger first** — it records every ruling, every
+defect and why each decision was made.
+
+### The design gate is where defects originate
+M2c's design was rejected **three times** by independent coherence review, and
+every finding was a controller error, not an implementer error:
+- A decomposition that made the milestone unfalsifiable (OIDC with no consumer).
+- A claim the broker could stamp OIDC secrets "the same way as Anthropic" —
+  it returns a hard 501 for body-position stamping.
+- A group-sync rule that specified only its delete half.
+- Silently narrowing "both local accounts and OIDC" to OIDC-only.
+
+Keep that gate expensive. The implementers have been reliable; the *design* is
+where the mistakes are.
+
+### Mutation-test every security property
+**Ten-plus tests on this project have passed while verifying nothing.** Several
+were written by the controller, at security boundaries. Every one was caught by
+mutation, never by reading. The rule that generalises:
+
+> A rejection test proves nothing unless the **only** difference between the
+> accepted and rejected input is the property under test.
+
+Concrete instances worth internalising:
+- A token-confusion test satisfied by *shape mismatch*, not the `typ` check.
+- `starts_with("kubeclaw/")` — a leaked hook arrives *qualified*, so it never
+  starts with that prefix.
+- Every OIDC rejection test used a *wrong* `aud`; none used an *absent* one,
+  and `jsonwebtoken` only validates claims the token carries.
+- An SSE decoder test whose payload was empty, so a decoder that discarded its
+  input entirely passed.
+
+### Every "X did not happen" assertion needs a positive control
+In the same test. Otherwise it also passes when the mechanism stops working
+altogether.
+
+---
+
+## 7. Environment (this host specifically)
+
+- **`~/.local/bin/cc` is a clang-21 shim** shadowing gcc that cannot
+  parse its own target triple, breaking any crate that compiles C (`ring`).
+  **Always build with `CC=/usr/bin/gcc CXX=/usr/bin/g++`.**
+- **`cargo` is not on PATH** — use `~/.cargo/bin/cargo`.
+- **The machine is shared.** A neighbouring project's builds regularly drive
+  load past 20 and crash the e2e cluster's apiserver (etcd I/O starvation).
+  **Check `/proc/loadavg` and `pgrep -cf rustc` before believing any e2e
+  timing failure.** Never tune product timeouts to fit it.
+- **Docker/testcontainers**: these suites start a Postgres container *per
+  test*. Under load they leak and stall. `WaitContainer(StartupTimeout)` and
+  `CreateContainer(RequestTimeoutError)` mean exhaustion, not a defect. Clear
+  only stuck ones:
+  `docker rm -f $(docker ps -aq --filter status=created --filter ancestor=postgres:11-alpine)`.
+  **Never `docker rm -f $(docker ps -aq)`** — that kills the minikube node
+  (done once; the cluster had to be restarted).
+  *Sharing one container per test binary is the real fix and is unstarted.*
+- **E2E cluster**: minikube profile `kubeclaw-v2`, namespace `kubeclaw-e2e`.
+  `e2e/cluster-up.sh` recreates the profile and takes ~20 minutes — don't run
+  it to fix a transient failure. Use `--test-threads=1` for e2e.
+- **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
+  not belt-and-braces: two concurrent suites still exhaust Docker even though
+  M2b Task 1 fixed the port collisions.
+
+### Working with subagents here
+**Every implementer subagent dispatched on this project has stalled the same
+way**: it completes the work, backgrounds its final verification run, and waits
+for a notification only the *controller* receives. Consequences:
+- Tell them explicitly to run tests in the **foreground**. It does not fully
+  prevent it.
+- **Expect to take over roughly one task in one.** Check `git log` and
+  `git status`; the work is usually complete and merely uncommitted.
+- **`TaskStop` before taking over**, then **diff the working tree**. One agent
+  resumed itself and kept editing files concurrently. Another was interrupted
+  **mid-mutation and left a skipped constant-time check in the tree** — had it
+  been committed on the agent's word, a username-enumeration oracle would have
+  shipped.
+- Tell them to **measure the test baseline themselves**; a number quoted in a
+  brief is an assertion like any other (mine was wrong once: 302 vs 308).
