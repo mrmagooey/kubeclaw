@@ -205,7 +205,7 @@ async fn login_with_the_right_password_works_end_to_end_and_the_wrong_password_i
         "whoami with a freshly issued token must exit 0: {}",
         whoami.stderr
     );
-    assert_eq!(whoami.stdout, format!("alice\t{}", alice.0));
+    assert_eq!(whoami.stdout, format!("{}\talice", alice.0));
 
     // The assertion under test: the SAME username, wrong password.
     let wrong = run_cli(
@@ -238,19 +238,29 @@ async fn login_with_the_right_password_works_end_to_end_and_the_wrong_password_i
     );
 }
 
-/// `users` with a grant lists the seeded user; `users` without ANY grant
-/// (same server, same token issuance path) is refused with the 403
-/// message. The only difference between the two principals is the grant.
+/// `users` is refused without the `admin:users` grant and succeeds with
+/// it -- **same principal, same password, same bearer token**, with the
+/// grant inserted in between and nothing else changed.
+///
+/// The obvious way to write this is two users, one granted and one not.
+/// That version passes even if authorization is broken in ways that have
+/// nothing to do with grants: the two principals differ in username,
+/// password and token as well, so a refusal could be caused by any of
+/// them. Holding every one of those fixed and toggling only the row in
+/// `role_permission` is what makes a refusal attributable to the grant.
+///
+/// Reusing the token across the grant is sound because `SqlPolicyEngine`
+/// caches nothing -- every request re-reads the grant tables -- and the
+/// admin surface's session store maps a token to a principal, never to a
+/// set of permissions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn users_lists_with_the_admin_grant_and_is_refused_without_it() {
+async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added() {
     let (pool, _c) = test_pool().await;
     let alice = seed_local_user(&pool, "alice", "alice password 123").await;
-    seed_local_user(&pool, "bob", "bob password 123").await;
-    grant(&pool, &alice, "admin", "admin:users").await;
     let addr = spawn_admin_server(pool.clone()).await;
     let url = format!("http://{addr}");
 
-    let alice_login = run_cli(
+    let login = run_cli(
         &[
             "--url",
             &url,
@@ -262,46 +272,35 @@ async fn users_lists_with_the_admin_grant_and_is_refused_without_it() {
         ],
         None,
     );
-    assert!(alice_login.status_ok, "{}", alice_login.stderr);
-    let alice_token = alice_login.stdout;
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
 
-    let bob_login = run_cli(
-        &[
-            "--url",
-            &url,
-            "login",
-            "--username",
-            "bob",
-            "--password",
-            "bob password 123",
-        ],
-        None,
-    );
-    assert!(bob_login.status_ok, "{}", bob_login.stderr);
-    let bob_token = bob_login.stdout;
-
-    // Positive control: alice (granted) lists users, including herself.
-    let alice_users = run_cli(&["--url", &url, "users", "--token", &alice_token], None);
+    // Before the grant: refused. Authenticated (the token is real and was
+    // just issued), but not authorized.
+    let before = run_cli(&["--url", &url, "users", "--token", &token], None);
     assert!(
-        alice_users.status_ok,
-        "granted principal must be able to list users: {}",
-        alice_users.stderr
-    );
-    assert!(
-        alice_users.stdout.contains("alice"),
-        "the seeded user must appear in `users` output: {}",
-        alice_users.stdout
-    );
-
-    // The assertion under test: bob (no grant) is refused.
-    let bob_users = run_cli(&["--url", &url, "users", "--token", &bob_token], None);
-    assert!(
-        !bob_users.status_ok,
+        !before.status_ok,
         "an ungranted principal must not be able to list users"
     );
     assert_eq!(
-        bob_users.stderr,
+        before.stderr,
         "not authorized: this account lacks the required admin grant"
+    );
+
+    // The single variable: add the grant. Nothing else changes -- not the
+    // user, not the password, not the token, not the server.
+    grant(&pool, &alice, "admin", "admin:users").await;
+
+    let after = run_cli(&["--url", &url, "users", "--token", &token], None);
+    assert!(
+        after.status_ok,
+        "the same token must list users once the grant exists: {}",
+        after.stderr
+    );
+    assert!(
+        after.stdout.contains("alice"),
+        "the seeded user must appear in `users` output: {}",
+        after.stdout
     );
 }
 

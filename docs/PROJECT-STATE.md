@@ -183,9 +183,12 @@ bugs** — they were decided deliberately.
 - **Second consecutive e2e run.** The plan requires two; one clean 11/11 run
   was achieved, the second died when the shared host spiked to load 26 and
   crashed the cluster's apiserver. Re-run on a quiet machine.
-- **No admin CLI exists.** Architecture §8 says "the coordinator ships a CLI
-  and a REST API". The REST API exists; the CLI does not. The whole-branch
-  review flagged this. Either build it or record it as an accepted risk.
+- ~~**No admin CLI exists.**~~ **Done** (`7651ac0`). `kubeclaw-admin` is a
+  thin HTTP client over the three admin REST routes — `login`, `login-oidc`
+  (ID token from stdin only), `whoami`, `users` — with tests at all three
+  levels and both review stages passed. It opens no database connection and
+  re-implements no auth or authz, so there is still exactly one
+  implementation of each.
 - Then present the merge decision to the user. **Do not merge without asking**
   — that has been the standing rule for every milestone.
 
@@ -268,6 +271,13 @@ altogether.
   `CreateContainer(RequestTimeoutError)` mean exhaustion, not a defect. Clear
   only stuck ones:
   `docker rm -f $(docker ps -aq --filter status=created --filter ancestor=postgres:11-alpine)`.
+  **They also leak on `TaskStop`** — killing a `cargo test` run skips
+  testcontainers' `Drop`, so every Postgres it had started stays up forever.
+  Six leaked that way in one session, on top of five surviving from two days
+  earlier, and together they pushed the host into I/O starvation that read as
+  test failures. After stopping any test run, sweep with
+  `docker rm -f $(docker ps -aq --filter ancestor=postgres:11-alpine)` —
+  ancestor-filtered, so the minikube node survives.
   **Never `docker rm -f $(docker ps -aq)`** — that kills the minikube node
   (done once; the cluster had to be restarted).
   *Sharing one container per test binary is the real fix and is unstarted.*

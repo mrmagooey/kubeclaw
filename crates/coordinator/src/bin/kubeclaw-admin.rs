@@ -247,7 +247,10 @@ async fn run() -> anyhow::Result<()> {
                 anyhow::bail!(authenticated_error_message(status, &body));
             }
             let who: WhoamiResponse = resp.json().await?;
-            println!("{}\t{}", who.username, who.id);
+            // id first, matching `render_users`' `id\tusername\tstatus`.
+            // An operator scripting against both commands should not have
+            // to remember that the columns swap between them.
+            println!("{}\t{}", who.id, who.username);
         }
         Command::Users(TokenArg { token }) => {
             let resp = client
