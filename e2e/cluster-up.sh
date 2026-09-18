@@ -29,7 +29,15 @@ minikube start -p "${PROFILE}" \
 kubectl config use-context "${PROFILE}"
 
 echo "== waiting for Cilium to be ready =="
-kubectl -n kube-system rollout status daemonset/cilium --timeout=180s
+# 600s, not 180s: Cilium's agent init runs six init containers and is
+# I/O-bound, so on a shared host with a concurrent cargo build in flight it
+# routinely needs well over three minutes. A run that timed out here at load
+# 14.6 was still at Init:5/6 and progressing normally -- the old budget
+# turned a slow-but-healthy bring-up into a bring-up failure, which is the
+# single most misleading way for this harness to fail. Waiting longer costs
+# nothing on an idle host: the wait ends when Cilium is ready, not when the
+# budget expires.
+kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
 
 echo "== building broker, coordinator and reference images directly into minikube's docker daemon =="
 eval "$(minikube -p "${PROFILE}" docker-env)"
