@@ -1,5 +1,15 @@
-target/
+# Docker sends everything not listed here to the daemon before a build even
+# starts, once per image -- and cluster-up.sh builds six.
+#
+# `target/` alone is NOT enough: .dockerignore patterns are rooted at the
+# context root, so it excludes ./target and nothing else. The nested build
+# directories (e2e/target, and a full target/ inside every agent worktree
+# under .claude/worktrees/) were still being transferred -- 4.4GB of
+# context per image, which is both most of the build's wall-clock and a
+# memory spike large enough to have a run killed out from under it.
+**/target/
 .git/
+.claude/
 .superpowers/
 docs/
 *.md
