@@ -206,12 +206,34 @@ plain HTTP, which is what allows header stamping without distributing a MITM
 CA. Trusting a *private* CA for a self-signed HTTPS upstream remains
 unsupported and is deferred to M2.
 
-**Capability token** — when the coordinator creates a tool Job, or a channel or
-capability Deployment, it mints a short-lived signed token listing the
-credential ids that workload may use, bound to the workload identity and the
-turn it serves. It contains no secret. Exfiltrating it yields a list of *names*,
-and it dies with the job. Tokens carry a `kid`; the last N signing keys stay
-valid for verification so rotation doesn't strand in-flight tokens.
+**Capability token** — a short-lived signed token listing the credential ids a
+workload may use, bound to the workload identity and (for a tool Job) the turn
+it serves. It contains no secret. Exfiltrating it yields a list of *names*, and
+it dies with the job. Tokens carry a `kid`; the last N signing keys stay valid
+for verification so rotation doesn't strand in-flight tokens.
+
+**Amended 2026-09-15 (M2c ruling M2c-1).** This paragraph used to say the
+coordinator mints a token "when it creates a tool Job, or a channel or
+capability Deployment". It creates tool Jobs; it does **not** create channel or
+capability Deployments — operator-authored manifests do, and growing a
+Deployment controller is a change nothing in this system needs. So minting
+splits by who owns the workload's lifecycle:
+
+- **Tool Jobs** — minted by the coordinator at Job-creation time, per turn,
+  automatically (`jobs/k8s.rs`). Unchanged.
+- **Channel and capability Deployments** — minted **once, offline, by an
+  operator** via `kubeclaw-coordinator mint-workload-token`, then seeded into a
+  Secret the workload mounts. This is the same bootstrap shape the broker
+  signing key itself already uses (a value generated outside the cluster, then
+  `kubectl create secret`). A capability that only ever calls the broker's
+  *passthrough* routes needs no token at all, which is why `capability-echo`
+  has never had one.
+
+The security properties are identical either way — the token still names only
+credential ids, still carries a `kid`, still verifies against the same keyring.
+What changes is that a long-lived workload's token is long-lived too, and is
+revoked by rotating the signing key rather than by the token expiring. That is
+recorded as an accepted risk rather than solved here.
 
 **Broker** — a reverse proxy with one route per catalog entry. A workload calls
 `http://broker/anthropic/v1/messages` presenting its capability token; the
@@ -489,6 +511,15 @@ never a window in which an install exists with an unset admin password.
    credentials reach every principal permitted to invoke it (§6.4).
 4. **Non-brokerable protocols** (Signal, iMessage) keep a local credential,
    declared in the manifest (§5.5).
+5. **A long-lived workload's capability token is long-lived** (added M2c, §5.1
+   amendment). A channel or capability Deployment's token is minted once by an
+   operator and mounted as a Secret, so unlike a tool Job's per-turn token it
+   does not expire with the work it serves. It still names only credential ids
+   and still carries no secret; revoking it means rotating the broker signing
+   key. Acceptable because the token grants no more than the Deployment's
+   manifest already declares, and because the alternative — a coordinator that
+   provisions and re-provisions Deployments — is a controller this system
+   deliberately does not have.
 
 ## 10. Non-goals for v2
 
