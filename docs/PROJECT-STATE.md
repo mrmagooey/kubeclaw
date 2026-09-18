@@ -282,8 +282,20 @@ altogether.
   (done once; the cluster had to be restarted).
   *Sharing one container per test binary is the real fix and is unstarted.*
 - **E2E cluster**: minikube profile `kubeclaw-v2`, namespace `kubeclaw-e2e`.
-  `e2e/cluster-up.sh` recreates the profile and takes ~20 minutes — don't run
-  it to fix a transient failure. Use `--test-threads=1` for e2e.
+  `e2e/cluster-up.sh` recreates the profile and takes ~30 minutes — don't run
+  it to fix a transient failure. Use `--test-threads=1` for e2e. **The test
+  phase can be re-run on its own** against an already-up cluster
+  (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by
+  design, so a killed test phase does not cost you another bring-up.
+- **Pre-build before the e2e test phase, with the right `CC`.** Several e2e
+  tests shell out to `cargo build -p kubeclaw-coordinator` *during the run*
+  (`support::coordinator_binary`/`store_binary`/`admin_cli_binary`), and that
+  compile is the single largest memory spike in the whole suite — it had three
+  runs killed by the host's low-memory guard. Build them first. But the
+  helpers set `CC=/usr/bin/x86_64-linux-gnu-gcc-14`, so **pre-building with
+  any other `CC` changes `ring`'s fingerprint and cargo rebuilds the entire
+  dependency tree mid-test anyway** — which is exactly the spike you were
+  avoiding. Use the same value they do.
 - **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
   not belt-and-braces: two concurrent suites still exhaust Docker even though
   M2b Task 1 fixed the port collisions.
