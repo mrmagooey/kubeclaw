@@ -27,6 +27,8 @@
 // egress.rs's own header reasoning, which applies identically here).
 mod support;
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -208,6 +210,113 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
         reqwest::StatusCode::UNAUTHORIZED,
         "a request with no bearer token must be rejected"
     );
+
+    Ok(())
+}
+
+// ---------- test 1b: the kubeclaw-admin CLI against the live cluster ----------
+
+/// Runs the real `kubeclaw-admin` binary against `admin_addr`, feeding
+/// `stdin_input` (if any) and returning (success, stdout, stderr) each
+/// trimmed of surrounding whitespace.
+fn run_admin_cli(
+    binary: &std::path::Path,
+    admin_addr: &str,
+    args: &[&str],
+    stdin_input: Option<&str>,
+) -> Result<(bool, String, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--url").arg(admin_addr).args(args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn().context("failed to spawn kubeclaw-admin")?;
+    if let Some(input) = stdin_input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .context("failed to write kubeclaw-admin stdin")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("failed to wait for kubeclaw-admin")?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
+}
+
+/// Drives the `kubeclaw-admin` CLI (rather than raw `reqwest`, as test 1
+/// above does) against the live cluster's admin surface: `login
+/// --password-stdin` against a freshly seeded local admin, `users` with
+/// the resulting token, and a wrong-password login. Uses a different
+/// seeded username from test 1 so the two tests cannot interfere with
+/// each other even when run in the same suite invocation.
+#[test]
+fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+
+    // Same idempotent re-seed reasoning as test 1's comment: `kubeclaw-store
+    // seed` refuses to reset an existing admin's password, so a second
+    // consecutive suite run must clear this row first.
+    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-admin-cli-user'"#)?;
+
+    seed_local_admin(
+        &database_url,
+        "e2e-admin-cli-user",
+        "cli-correct-horse-battery",
+    )
+    .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
+
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let binary = admin_cli_binary()?;
+
+    // The claim under test: `login --password-stdin` with the right
+    // password prints a bare token.
+    let (ok, stdout, stderr) = run_admin_cli(
+        &binary,
+        &admin_addr,
+        &["login", "--username", "e2e-admin-cli-user", "--password-stdin"],
+        Some("cli-correct-horse-battery\n"),
+    )?;
+    assert!(ok, "login --password-stdin must exit 0, stderr: {stderr}");
+    let token = stdout;
+    assert!(!token.is_empty(), "login must print a non-empty token");
+
+    // That token actually works: `users` includes the seeded admin (its
+    // seeded account carries the admin:* grant, same as test 1).
+    let (ok, stdout, stderr) = run_admin_cli(&binary, &admin_addr, &["users", "--token", &token], None)?;
+    assert!(ok, "users with a valid granted token must exit 0, stderr: {stderr}");
+    assert!(
+        stdout.contains("e2e-admin-cli-user"),
+        "users output must contain the seeded admin: {stdout}"
+    );
+
+    // Positive control, in the SAME test: the wrong password (same
+    // username) must be rejected non-zero, so the success above isn't
+    // just the CLI accepting anything.
+    let (ok, stdout, stderr) = run_admin_cli(
+        &binary,
+        &admin_addr,
+        &["login", "--username", "e2e-admin-cli-user", "--password", "definitely-wrong"],
+        None,
+    )?;
+    assert!(!ok, "login with a wrong password must exit non-zero");
+    assert!(stdout.is_empty(), "stdout must be empty on a failed login: {stdout}");
+    assert_eq!(stderr, "authentication failed");
 
     Ok(())
 }

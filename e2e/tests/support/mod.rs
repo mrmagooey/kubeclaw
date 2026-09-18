@@ -922,6 +922,30 @@ pub fn store_binary() -> Result<std::path::PathBuf> {
     Ok(bin)
 }
 
+/// Builds `crates/coordinator`'s `kubeclaw-admin` binary for local
+/// (non-cluster) execution -- same pattern as `store_binary`/
+/// `coordinator_binary` above. Used to drive the admin CLI against the
+/// e2e cluster's coordinator admin surface through a port-forward.
+pub fn admin_cli_binary() -> Result<std::path::PathBuf> {
+    let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    repo_root.pop();
+    let manifest_path = repo_root.join("Cargo.toml");
+    let status = Command::new(env!("CARGO"))
+        .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
+        .args(["build", "-p", "kubeclaw-coordinator", "--manifest-path"])
+        .arg(&manifest_path)
+        .status()
+        .context("failed to invoke `cargo build -p kubeclaw-coordinator`")?;
+    if !status.success() {
+        bail!("building kubeclaw-coordinator failed");
+    }
+    let bin = repo_root.join("target/debug/kubeclaw-admin");
+    if !bin.exists() {
+        bail!("expected kubeclaw-admin binary at {bin:?}");
+    }
+    Ok(bin)
+}
+
 /// Runs the real `kubeclaw-coordinator mint-workload-token` operator
 /// subcommand locally against `keyring_path` (a copy of the same keyring
 /// JSON seeded into the `broker-signing-key` Secret) and returns the
