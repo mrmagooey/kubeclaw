@@ -157,6 +157,12 @@ bugs** — they were decided deliberately.
 15. **Anonymous cannot complete any turn until an operator provisions a quota
     bucket.** Correct fail-closed behaviour, but it makes "anonymous is
     enabled" and "anonymous works" two separate operator actions.
+15a. A channel or capability Deployment's broker capability token is minted
+    once, offline, by `kubeclaw-coordinator mint-workload-token` and lives in a
+    Secret, so unlike a tool Job's per-turn token it never expires. Revoking it
+    means rotating the broker signing key. Recorded as architecture §9 risk 5;
+    ruling M2c-1 explains why the alternative (a coordinator that provisions
+    Deployments) is a controller this system deliberately does not have.
 
 ### Project-wide
 16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
