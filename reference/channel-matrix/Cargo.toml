@@ -1,0 +1,34 @@
+[package]
+name = "kubeclaw-channel-matrix"
+edition.workspace = true
+version = "0.1.0"
+
+[lib]
+name = "kubeclaw_channel_matrix"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kubeclaw-channel-matrix"
+path = "src/main.rs"
+
+[dependencies]
+kubeclaw-proto = { path = "../../crates/proto" }
+tokio = { version = "1", features = ["full"] }
+tonic = { version = "0.12", features = ["transport"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-stream = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+anyhow = { workspace = true }
+percent-encoding = "2"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
+uuid = { workspace = true }
+# Only needed to wrap the fake coordinator's reply mpsc::Receiver as a
+# tonic-compatible Stream in tests/conformance.rs -- matches
+# conformance/channel's own dependency for the identical purpose.
+tokio-stream = "0.1"

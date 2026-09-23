@@ -1921,6 +1921,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-channel-matrix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "kubeclaw-proto",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "kubeclaw-channel-web"
 version = "0.1.0"
 dependencies = [
