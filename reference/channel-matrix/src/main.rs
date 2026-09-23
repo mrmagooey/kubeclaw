@@ -12,16 +12,28 @@
 //! short-ceiling case). The one structural difference is *where* Inbound
 //! messages come from: channel-web/http derive one per inbound HTTP
 //! request; this adapter derives them from its own `/sync` poll loop
-//! (`sync_loop`, spawned once, running independently of gRPC
-//! reconnects) -- so there is no request handler around to remember which
-//! room a later `OutboundEnd` belongs to. `PendingRoomBinder` below is
-//! `channel-web`'s `TurnBinder` idiom adapted for that: a room_id is
-//! queued when its Inbound is sent, and paired with the first `turn_id` that
-//! resolves against it. Unlike `TurnBinder`, a resolved binding is *kept*
-//! (bounded, FIFO-evicted) rather than released -- because `send_path`'s
-//! `txn = turn_id` (M9) is what makes a redelivered `OutboundEnd` land on
-//! the exact same homeserver-side transaction as the first, and that only
-//! works if the room_id is still resolvable the second time too.
+//! (`sync_loop`, spawned once, running independently of gRPC reconnects).
+//!
+//! A reply's `OutboundEnd` carries only a `turn_id`, not the room -- so this
+//! adapter needs its own `turn_id -> room_id` map, `TurnRooms`, populated
+//! from `OutboundStart`. That relies on real coordinator behaviour, not a
+//! guess: `RegistryOutboundSink::send_start`
+//! (`crates/coordinator/src/channel/sink.rs`) is called unconditionally for
+//! every turn, regardless of what a channel declared for `streaming` at
+//! Register -- only `send_chunk` is gated on that flag. (An earlier version
+//! of this adapter instead paired each `OutboundEnd` with the *first*
+//! still-unresolved room in FIFO send order, on the mistaken assumption
+//! that a non-streaming channel never sees `OutboundStart` at all. With two
+//! rooms' turns in flight and the coordinator finishing them out of order,
+//! that FIFO pairing silently misrouted a reply into the wrong room.)
+//! `TurnRooms`'s binding, once made, is *kept* (bounded, FIFO-evicted)
+//! rather than released after first use -- `send_path`'s `txn = turn_id`
+//! (M9) is what makes a redelivered `OutboundEnd` land on the exact same
+//! homeserver-side transaction as the first, and that only works if the
+//! room is still resolvable the second time too. An `OutboundEnd` whose
+//! `turn_id` was never bound (no preceding `OutboundStart` was ever seen,
+//! or its binding was evicted) is logged and dropped -- never sent
+//! anywhere, since there is no room to send it to.
 //!
 //! Every Matrix HTTP call (`/sync`, `/join`, `/send`) goes through the
 //! broker's `matrix-client` catalog entry, authenticated with this
@@ -41,8 +53,8 @@ use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_channel_matrix::{
-    encrypted_rooms, invites_to_accept, messages_from_sync, send_path, to_inbound,
-    BACKLOG_EVENTS_PER_ROOM,
+    encrypted_invites, encrypted_rooms, invites_to_accept, messages_from_sync, send_path,
+    to_inbound, BACKLOG_EVENTS_PER_ROOM,
 };
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, ChannelMsg,
@@ -163,6 +175,13 @@ fn join_url(base: &str, room_id: &str) -> String {
     )
 }
 
+fn leave_url(base: &str, room_id: &str) -> String {
+    format!(
+        "{base}/_matrix/client/v3/rooms/{}/leave",
+        percent_encode(room_id)
+    )
+}
+
 /// Spec §5: an `OutboundEnd` that carries an error sends the fixed
 /// `MATRIX_ERROR_TEXT` instead of its (possibly-empty, possibly internal)
 /// `text` field -- never the error detail itself.
@@ -175,46 +194,50 @@ fn reply_text_for(text: &str, error: Option<&ProtoError>) -> String {
 
 // ---------- turn -> room correlation ----------
 
-/// Bound on how many resolved `turn_id -> room_id` bindings are kept. Not a
-/// TTL -- a plain FIFO cap, same shape as `channel-web`'s
-/// `IdempotencyCache` eviction. Generous relative to how many turns could
-/// plausibly be in flight or freshly completed at once; a binding evicted
-/// this way just means a very late redelivery gets logged and dropped
-/// rather than mis-sent, which is the safe failure mode.
+/// Bound on how many `turn_id -> room_id` bindings are kept. Not a TTL -- a
+/// plain FIFO cap, same shape as `channel-web`'s `IdempotencyCache`
+/// eviction. Generous relative to how many turns could plausibly be in
+/// flight or freshly completed at once; a binding evicted this way just
+/// means a very late redelivery gets logged and dropped rather than
+/// mis-sent, which is the safe failure mode.
 const BOUND_TURNS_CAP: usize = 1024;
 
-/// `channel-web`'s `TurnBinder` idiom, adapted: binds a `turn_id` to the
-/// `room_id` (conversation_ref) of the Inbound that produced it, in FIFO
-/// order of arrival. Unlike `TurnBinder`, a resolved binding is *not*
-/// released after first use -- see this module's doc comment for why a
-/// redelivered `OutboundEnd` must still resolve to the same room.
+/// Maps `turn_id -> room_id`, populated from `OutboundStart{turn_id,
+/// conversation_ref}` and consulted on `OutboundEnd{turn_id}` -- see this
+/// module's doc comment for why keying on `turn_id` (never on send order)
+/// is required. A binding is kept, not removed, after `OutboundEnd` looks
+/// it up: a redelivered `OutboundEnd` for the same `turn_id` must still
+/// resolve to the same room.
 #[derive(Default)]
-struct PendingRoomBinder {
-    waiting: Mutex<VecDeque<String>>,
-    bound: Mutex<HashMap<String, String>>,
+struct TurnRooms {
+    rooms: Mutex<HashMap<String, String>>,
     order: Mutex<VecDeque<String>>,
 }
 
-impl PendingRoomBinder {
-    fn register_waiter(&self, room_id: String) {
-        self.waiting.lock().unwrap().push_back(room_id);
-    }
-
-    fn resolve(&self, turn_id: &str) -> Option<String> {
-        let mut bound = self.bound.lock().unwrap();
-        if let Some(room) = bound.get(turn_id) {
-            return Some(room.clone());
+impl TurnRooms {
+    /// Records the room a turn belongs to. A redelivered `OutboundStart`
+    /// for a `turn_id` already bound is a no-op -- otherwise a legitimate
+    /// resend would burn a second slot of the eviction budget for no
+    /// reason.
+    fn record_start(&self, turn_id: String, room_id: String) {
+        let mut rooms = self.rooms.lock().unwrap();
+        if rooms.contains_key(&turn_id) {
+            return;
         }
-        let room = self.waiting.lock().unwrap().pop_front()?;
-        bound.insert(turn_id.to_string(), room.clone());
+        rooms.insert(turn_id.clone(), room_id);
         let mut order = self.order.lock().unwrap();
-        order.push_back(turn_id.to_string());
+        order.push_back(turn_id);
         if order.len() > BOUND_TURNS_CAP {
             if let Some(old) = order.pop_front() {
-                bound.remove(&old);
+                rooms.remove(&old);
             }
         }
-        Some(room)
+    }
+
+    /// The room a turn belongs to, or `None` if no `OutboundStart` for this
+    /// `turn_id` was ever seen (or its binding has since been evicted).
+    fn room_for(&self, turn_id: &str) -> Option<String> {
+        self.rooms.lock().unwrap().get(turn_id).cloned()
     }
 }
 
@@ -230,18 +253,14 @@ const SYNC_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Runs forever: the initial bounded-backlog `/sync`, then `since`-based
 /// long-polling (spec §5). Accepted messages become `Inbound`s on
-/// `outbox_tx`; each one first registers its room with `rooms` so the
-/// eventual `OutboundEnd` reply can find its way back to the right room
-/// (see `PendingRoomBinder`'s doc comment). Runs independently of the gRPC
-/// link's own reconnect loop -- a dropped coordinator connection does not
-/// pause this loop, matching M11's "stateless" framing (the `since` token
-/// is this loop's only memory, held here, never persisted).
-async fn sync_loop(
-    cfg: Config,
-    http: reqwest::Client,
-    outbox_tx: mpsc::Sender<Inbound>,
-    rooms: Arc<PendingRoomBinder>,
-) {
+/// `outbox_tx` -- the room each eventual reply belongs to is *not* tracked
+/// here; it comes back from the coordinator on `OutboundStart` and is
+/// recorded by `dispatch`/`TurnRooms` instead (see this module's doc
+/// comment). Runs independently of the gRPC link's own reconnect loop -- a
+/// dropped coordinator connection does not pause this loop, matching M11's
+/// "stateless" framing (the `since` token is this loop's only memory, held
+/// here, never persisted).
+async fn sync_loop(cfg: Config, http: reqwest::Client, outbox_tx: mpsc::Sender<Inbound>) {
     let mut since: Option<String> = None;
     loop {
         let url = match &since {
@@ -258,28 +277,9 @@ async fn sync_loop(
             }
         };
 
-        for room_id in encrypted_rooms(&body) {
-            tracing::warn!(room_id = %room_id, "refusing encrypted room (E2EE is out of scope, spec M10)");
-        }
-
-        for room_id in invites_to_accept(&body, &cfg.server_name) {
-            match join_room(
-                &http,
-                &cfg.broker_matrix_url,
-                &cfg.broker_token_file,
-                &room_id,
-            )
-            .await
-            {
-                Ok(()) => tracing::info!(room_id = %room_id, "joined invited room"),
-                Err(e) => {
-                    tracing::warn!(room_id = %room_id, error = %e, "failed to join invited room")
-                }
-            }
-        }
+        handle_rooms(&cfg, &http, &body).await;
 
         for msg in messages_from_sync(&body, &cfg.bot_user_id) {
-            rooms.register_waiter(msg.room_id.clone());
             if outbox_tx.send(to_inbound(&msg)).await.is_err() {
                 // The receiver only ever drops on process shutdown -- the
                 // gRPC link loops forever otherwise.
@@ -289,6 +289,55 @@ async fn sync_loop(
 
         if let Some(next) = body.get("next_batch").and_then(serde_json::Value::as_str) {
             since = Some(next.to_string());
+        }
+    }
+}
+
+/// The invite-join and encrypted-room-refusal side effects of one `/sync`
+/// response body (spec §5/M10). Extracted from `sync_loop` so it's directly
+/// unit-testable against a wiremock broker, independent of the loop's own
+/// polling/outbox machinery.
+///
+/// An encrypted invite is refused outright (never joined); a room already
+/// joined that turns out to carry `m.room.encryption` -- e.g. its
+/// encryption only became visible in a later sync than the one that
+/// carried its invite, or the room was reconfigured to add it after this
+/// adapter joined -- is left, not just logged, so "refuses encrypted
+/// rooms" is actually true of every room this bot is a member of, not only
+/// true of rooms it never joins in the first place.
+async fn handle_rooms(cfg: &Config, http: &reqwest::Client, body: &serde_json::Value) {
+    let encrypted_invited: std::collections::HashSet<String> =
+        encrypted_invites(body).into_iter().collect();
+
+    for room_id in invites_to_accept(body, &cfg.server_name) {
+        if encrypted_invited.contains(&room_id) {
+            tracing::warn!(room_id = %room_id, "refusing an encrypted invite (E2EE is out of scope, spec M10)");
+            continue;
+        }
+        match join_room(
+            http,
+            &cfg.broker_matrix_url,
+            &cfg.broker_token_file,
+            &room_id,
+        )
+        .await
+        {
+            Ok(()) => tracing::info!(room_id = %room_id, "joined invited room"),
+            Err(e) => tracing::warn!(room_id = %room_id, error = %e, "failed to join invited room"),
+        }
+    }
+
+    for room_id in encrypted_rooms(body) {
+        tracing::warn!(room_id = %room_id, "leaving an encrypted room (E2EE is out of scope, spec M10)");
+        if let Err(e) = leave_room(
+            http,
+            &cfg.broker_matrix_url,
+            &cfg.broker_token_file,
+            &room_id,
+        )
+        .await
+        {
+            tracing::warn!(room_id = %room_id, error = %e, "failed to leave encrypted room");
         }
     }
 }
@@ -335,6 +384,27 @@ async fn join_room(
     Ok(())
 }
 
+async fn leave_room(
+    http: &reqwest::Client,
+    broker_matrix_url: &str,
+    broker_token_file: &str,
+    room_id: &str,
+) -> anyhow::Result<()> {
+    let token = read_broker_token(broker_token_file)?;
+    let resp = http
+        .post(leave_url(broker_matrix_url, room_id))
+        .header(kubeclaw_proto::TOKEN_HEADER, &token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("leave request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("leave endpoint returned status {status}");
+    }
+    Ok(())
+}
+
 /// `PUT send_path(room_id, txn_id)` (M9: `txn = turn_id`) with
 /// `{"msgtype":"m.text","body":text}`.
 async fn send_reply(
@@ -363,18 +433,21 @@ async fn send_reply(
 
 // ---------- coordinator link ----------
 
-async fn dispatch(
-    msg: CoordinatorMsg,
-    rooms: &PendingRoomBinder,
-    cfg: &Config,
-    http: &reqwest::Client,
-) {
+async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &reqwest::Client) {
     match msg.payload {
+        // Sent unconditionally for every turn by the real coordinator
+        // (`RegistryOutboundSink::send_start`,
+        // `crates/coordinator/src/channel/sink.rs`) regardless of the
+        // `streaming` feature this adapter declared -- only `OutboundChunk`
+        // is gated on that. This is the sole source of a turn's room.
+        Some(coordinator_msg::Payload::OutboundStart(s)) => {
+            rooms.record_start(s.turn_id, s.conversation_ref);
+        }
         Some(coordinator_msg::Payload::OutboundEnd(e)) => {
-            let Some(room_id) = rooms.resolve(&e.turn_id) else {
+            let Some(room_id) = rooms.room_for(&e.turn_id) else {
                 tracing::warn!(
                     turn_id = %e.turn_id,
-                    "OutboundEnd for a turn with no known room (no matching Inbound was ever sent); dropping"
+                    "OutboundEnd for a turn with no known room (no preceding OutboundStart was ever seen, or its binding was evicted); dropping"
                 );
                 return;
             };
@@ -392,13 +465,15 @@ async fn dispatch(
                 tracing::warn!(room_id = %room_id, turn_id = %e.turn_id, error = %err, "failed to send matrix reply");
             }
         }
-        // This adapter declares streaming: false and threads: false at
-        // Register (spec §5) -- the coordinator never sends
-        // OutboundStart/OutboundChunk to a non-streaming adapter, and
+        // This adapter declares threads: false at Register (spec M8:
+        // `conversation_ref` is the room, there are no threads), and
         // Presence has no Matrix typing-indicator surface this adapter
-        // implements (out of scope, spec §2).
-        Some(coordinator_msg::Payload::OutboundStart(_))
-        | Some(coordinator_msg::Payload::OutboundChunk(_))
+        // implements (out of scope, spec §2). OutboundChunk never arrives
+        // for a channel that declared streaming: false, but is matched
+        // here (rather than folded into the wildcard) precisely because
+        // that "never" is a coordinator-side contract, not something this
+        // match should silently assume.
+        Some(coordinator_msg::Payload::OutboundChunk(_))
         | Some(coordinator_msg::Payload::Presence(_))
         | None => {}
     }
@@ -409,7 +484,7 @@ type SharedOutboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Inbound>>>;
 async fn connect_once(
     cfg: &Config,
     outbox_rx: SharedOutboxRx,
-    rooms: Arc<PendingRoomBinder>,
+    rooms: Arc<TurnRooms>,
     http: reqwest::Client,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let credential = std::fs::read_to_string(&cfg.credential_file)?
@@ -444,7 +519,7 @@ async fn connect_once(
 async fn run_channel_link(
     cfg: Config,
     outbox_rx: mpsc::Receiver<Inbound>,
-    rooms: Arc<PendingRoomBinder>,
+    rooms: Arc<TurnRooms>,
     http: reqwest::Client,
 ) {
     let outbox_rx: SharedOutboxRx = Arc::new(tokio::sync::Mutex::new(outbox_rx));
@@ -496,7 +571,7 @@ async fn main() {
     let cfg = Config::from_env();
 
     let (outbox_tx, outbox_rx) = mpsc::channel::<Inbound>(256);
-    let rooms = Arc::new(PendingRoomBinder::default());
+    let rooms = Arc::new(TurnRooms::default());
 
     // One generous timeout covers every call this process makes: `/join`
     // and `/send` are quick, but the steady-state `/sync` deliberately
@@ -507,12 +582,7 @@ async fn main() {
         .build()
         .expect("reqwest client with only a timeout set cannot fail to build");
 
-    tokio::spawn(sync_loop(
-        cfg.clone(),
-        http.clone(),
-        outbox_tx,
-        rooms.clone(),
-    ));
+    tokio::spawn(sync_loop(cfg.clone(), http.clone(), outbox_tx));
 
     // Printed once, before the link ever attempts a connection, purely as
     // a startup-liveness marker a supervising test can watch for --
@@ -531,6 +601,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_proto::channel::OutboundEnd;
 
     fn test_cfg(broker_matrix_url: String) -> Config {
         Config {
@@ -593,6 +664,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn leave_url_percent_encodes_the_room_id() {
+        assert_eq!(
+            leave_url("http://broker/matrix-client", "!room:server"),
+            "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/leave"
+        );
+    }
+
     // ---- reply text ----
 
     #[test]
@@ -620,39 +699,47 @@ mod tests {
         assert!(!text.contains("stack trace"));
     }
 
-    // ---- PendingRoomBinder ----
+    // ---- TurnRooms ----
 
     #[test]
-    fn resolve_binds_the_first_waiting_room_in_fifo_order() {
-        let binder = PendingRoomBinder::default();
-        binder.register_waiter("!room-a:s".to_string());
-        binder.register_waiter("!room-b:s".to_string());
-        assert_eq!(binder.resolve("turn-1"), Some("!room-a:s".to_string()));
-        assert_eq!(binder.resolve("turn-2"), Some("!room-b:s".to_string()));
+    fn room_for_returns_the_room_recorded_by_its_own_turn_id_not_send_order() {
+        let rooms = TurnRooms::default();
+        // room-b's Start arrives before room-a's -- order must not matter,
+        // only the turn_id each was recorded under.
+        rooms.record_start("turn-b".to_string(), "!room-b:s".to_string());
+        rooms.record_start("turn-a".to_string(), "!room-a:s".to_string());
+        assert_eq!(rooms.room_for("turn-a"), Some("!room-a:s".to_string()));
+        assert_eq!(rooms.room_for("turn-b"), Some("!room-b:s".to_string()));
     }
 
     #[test]
-    fn a_redelivered_end_resolves_to_the_same_room_not_a_fresh_one() {
-        let binder = PendingRoomBinder::default();
-        binder.register_waiter("!room-a:s".to_string());
-        binder.register_waiter("!room-b:s".to_string());
+    fn a_redelivered_start_does_not_overwrite_the_original_binding() {
+        let rooms = TurnRooms::default();
+        rooms.record_start("turn-1".to_string(), "!room-a:s".to_string());
+        // A redelivered OutboundStart for the same turn_id is a no-op, not
+        // a fresh (and possibly different) binding.
+        rooms.record_start("turn-1".to_string(), "!room-different:s".to_string());
+        assert_eq!(rooms.room_for("turn-1"), Some("!room-a:s".to_string()));
+    }
 
-        // First resolution of turn-1 consumes room-a.
-        assert_eq!(binder.resolve("turn-1"), Some("!room-a:s".to_string()));
+    #[test]
+    fn room_for_is_stable_across_repeated_lookups_so_a_redelivered_end_still_finds_it() {
+        let rooms = TurnRooms::default();
+        rooms.record_start("turn-1".to_string(), "!room-a:s".to_string());
         // A redelivery of the SAME turn_id (spec M9: gRPC at-least-once
         // delivery may resend OutboundEnd) must resolve to the same room
-        // again, not silently fail and not steal room-b.
-        assert_eq!(binder.resolve("turn-1"), Some("!room-a:s".to_string()));
-        assert_eq!(binder.resolve("turn-1"), Some("!room-a:s".to_string()));
-        // Positive control: room-b is still there for its own turn, proving
-        // the repeated resolves above didn't consume it.
-        assert_eq!(binder.resolve("turn-2"), Some("!room-b:s".to_string()));
+        // again, not silently fail.
+        assert_eq!(rooms.room_for("turn-1"), Some("!room-a:s".to_string()));
+        assert_eq!(rooms.room_for("turn-1"), Some("!room-a:s".to_string()));
     }
 
     #[test]
-    fn resolve_with_nothing_waiting_returns_none() {
-        let binder = PendingRoomBinder::default();
-        assert_eq!(binder.resolve("turn-orphan"), None);
+    fn room_for_an_unknown_turn_returns_none() {
+        let rooms = TurnRooms::default();
+        assert_eq!(rooms.room_for("turn-never-started"), None);
+        // Positive control: a turn that WAS started resolves fine.
+        rooms.record_start("turn-known".to_string(), "!room:s".to_string());
+        assert_eq!(rooms.room_for("turn-known"), Some("!room:s".to_string()));
     }
 
     // ---- reconnect backoff (identical contract to reference/channel-web) ----
@@ -706,6 +793,161 @@ mod tests {
         assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF).0, MIN_BACKOFF);
     }
 
+    // ---- turn -> room routing (fix round 1, item 1) ----
+
+    fn outbound_start(turn_id: &str, conversation_ref: &str) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundStart(
+                kubeclaw_proto::channel::OutboundStart {
+                    turn_id: turn_id.to_string(),
+                    conversation_ref: conversation_ref.to_string(),
+                },
+            )),
+        }
+    }
+
+    fn outbound_end(turn_id: &str, text: &str) -> CoordinatorMsg {
+        CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::OutboundEnd(OutboundEnd {
+                turn_id: turn_id.to_string(),
+                text: text.to_string(),
+                attachments: vec![],
+                error: None,
+            })),
+        }
+    }
+
+    /// Reads back which room each turn's reply actually landed in, from the
+    /// wiremock server's recorded PUT calls, by matching each request's
+    /// path against `send_path(room, turn)` for the given candidates.
+    async fn puts_by_room(
+        server: &wiremock::MockServer,
+        candidates: &[(&str, &str)], // (room_id, turn_id)
+    ) -> std::collections::HashMap<String, String> {
+        let requests = server.received_requests().await.unwrap();
+        let mut out = std::collections::HashMap::new();
+        for (room, turn) in candidates {
+            if let Some(req) = requests.iter().find(|r| {
+                r.url.path()
+                    == format!(
+                        "/matrix-client{}",
+                        kubeclaw_channel_matrix::send_path(room, turn)
+                    )
+            }) {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                out.insert(
+                    room.to_string(),
+                    body["body"].as_str().unwrap_or_default().to_string(),
+                );
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn out_of_order_ends_route_by_turn_id_not_finish_order() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"event_id": "$sent"})),
+            )
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        let rooms = TurnRooms::default();
+
+        // Two Inbounds' turns start, in order: room A's turn, then room B's
+        // -- exactly what the real coordinator sends before every turn's
+        // End (crates/coordinator/src/channel/sink.rs's send_start, called
+        // unconditionally).
+        dispatch(outbound_start("turn-a", "!room-a:s"), &rooms, &cfg, &http).await;
+        dispatch(outbound_start("turn-b", "!room-b:s"), &rooms, &cfg, &http).await;
+
+        // The coordinator finishes them out of order: B before A.
+        dispatch(outbound_end("turn-b", "reply for B"), &rooms, &cfg, &http).await;
+        dispatch(outbound_end("turn-a", "reply for A"), &rooms, &cfg, &http).await;
+
+        let landed =
+            puts_by_room(&server, &[("!room-a:s", "turn-a"), ("!room-b:s", "turn-b")]).await;
+        // The claim under test: turn-b's reply, though finished FIRST,
+        // still lands in room-b (its own room, from its own OutboundStart),
+        // and turn-a's (finished second) lands in room-a -- never swapped
+        // by finish order.
+        assert_eq!(
+            landed.get("!room-b:s").map(String::as_str),
+            Some("reply for B")
+        );
+        assert_eq!(
+            landed.get("!room-a:s").map(String::as_str),
+            Some("reply for A")
+        );
+    }
+
+    #[tokio::test]
+    async fn in_order_ends_also_route_correctly() {
+        // Positive control for the test above: when turns finish in the
+        // same order they started, routing must still be correct (not just
+        // "correct because it degenerates to FIFO").
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"event_id": "$sent"})),
+            )
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        let rooms = TurnRooms::default();
+
+        dispatch(outbound_start("turn-a", "!room-a:s"), &rooms, &cfg, &http).await;
+        dispatch(outbound_start("turn-b", "!room-b:s"), &rooms, &cfg, &http).await;
+        dispatch(outbound_end("turn-a", "reply for A"), &rooms, &cfg, &http).await;
+        dispatch(outbound_end("turn-b", "reply for B"), &rooms, &cfg, &http).await;
+
+        let landed =
+            puts_by_room(&server, &[("!room-a:s", "turn-a"), ("!room-b:s", "turn-b")]).await;
+        assert_eq!(
+            landed.get("!room-a:s").map(String::as_str),
+            Some("reply for A")
+        );
+        assert_eq!(
+            landed.get("!room-b:s").map(String::as_str),
+            Some("reply for B")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_with_no_preceding_start_is_dropped_never_sent_anywhere() {
+        let server = wiremock::MockServer::start().await;
+        // No mock mounted at all: any attempted send is itself a failure
+        // this test would catch (a connection-refused/404-shaped error from
+        // send_reply, surfaced as a tracing::warn, not a panic -- so the
+        // real assertion is the received_requests() check below).
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        let rooms = TurnRooms::default();
+
+        // No OutboundStart for "turn-orphan" was ever seen.
+        dispatch(
+            outbound_end("turn-orphan", "should never be sent"),
+            &rooms,
+            &cfg,
+            &http,
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.is_empty(),
+            "an OutboundEnd with no preceding OutboundStart must never send anywhere: {requests:#?}"
+        );
+    }
+
     // ---- broker HTTP calls ----
 
     #[tokio::test]
@@ -752,5 +994,98 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["msgtype"], "m.text");
         assert_eq!(body["body"], "hello back");
+    }
+
+    // ---- handle_rooms: encrypted invites refused, encrypted joined rooms left (fix round 1, item 3) ----
+
+    #[tokio::test]
+    async fn an_encrypted_invite_is_refused_control_an_unencrypted_invite_is_joined() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"/join$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        let body = serde_json::json!({
+            "rooms": {
+                "invite": {
+                    "!encrypted-invite:kubeclaw.example": {
+                        "invite_state": {
+                            "events": [
+                                {"type": "m.room.member", "sender": "@alice:kubeclaw.example", "content": {"membership": "invite"}},
+                                {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}},
+                            ]
+                        }
+                    },
+                    "!plain-invite:kubeclaw.example": {
+                        "invite_state": {
+                            "events": [
+                                {"type": "m.room.member", "sender": "@bob:kubeclaw.example", "content": {"membership": "invite"}},
+                            ]
+                        }
+                    },
+                }
+            }
+        });
+
+        handle_rooms(&cfg, &http, &body).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let joined_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
+        let path_for = |room_id: &str| format!("/matrix-client{}", join_url("", room_id));
+        assert!(
+            !joined_paths.contains(&path_for("!encrypted-invite:kubeclaw.example")),
+            "must never join an encrypted invite: {joined_paths:#?}"
+        );
+        // Positive control: the unencrypted invite is still joined.
+        assert!(
+            joined_paths.contains(&path_for("!plain-invite:kubeclaw.example")),
+            "an unencrypted invite must still be joined: {joined_paths:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_joined_room_is_left_control_an_unencrypted_room_stays() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"/leave$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        let body = serde_json::json!({
+            "rooms": {
+                "join": {
+                    "!encrypted-room:kubeclaw.example": {
+                        "state": { "events": [ {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}} ] },
+                        "timeline": { "events": [] },
+                    },
+                    "!plain-room:kubeclaw.example": {
+                        "state": { "events": [ {"type": "m.room.name", "content": {"name": "plain"}} ] },
+                        "timeline": { "events": [] },
+                    },
+                }
+            }
+        });
+
+        handle_rooms(&cfg, &http, &body).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let left_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
+        let path_for = |room_id: &str| format!("/matrix-client{}", leave_url("", room_id));
+        assert!(
+            left_paths.contains(&path_for("!encrypted-room:kubeclaw.example")),
+            "an encrypted joined room must be left: {left_paths:#?}"
+        );
+        // Positive control: the unencrypted room is never left.
+        assert!(
+            !left_paths.contains(&path_for("!plain-room:kubeclaw.example")),
+            "an unencrypted room must not be left: {left_paths:#?}"
+        );
     }
 }

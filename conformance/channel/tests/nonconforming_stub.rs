@@ -84,7 +84,7 @@ async fn nonconforming_native_identity_is_reported() {
             )
         });
     assert!(
-        finding.detail.contains("stub:U1"),
+        finding.detail.contains("channel:U1"),
         "Finding detail should name the offending namespaced value: {finding:#?}"
     );
 }

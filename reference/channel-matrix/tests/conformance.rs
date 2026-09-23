@@ -1,42 +1,56 @@
 //! Conformance test (spec `docs/specs/2026-09-23-v2-m2d-matrix.md` §8): drives
 //! the real, built `kubeclaw-channel-matrix` binary against a wiremock server
-//! standing in for the broker + Matrix homeserver, and a small purpose-built
-//! fake coordinator (not `conformance/channel`'s generic
-//! `run_channel_suite_on`: that harness's `native_identity_unnamespaced`
-//! check rejects any identity containing `:`, which every Matrix mxid
-//! does -- it was written for channels like `channel-http`/`channel-web`
-//! whose native ids are plain usernames, not `@user:server`; applying it
-//! here would fail every real Matrix adapter for reasons that have nothing
-//! to do with conformance).
+//! standing in for the broker + Matrix homeserver.
+//!
+//! Two tiers, per fix round 1's controller ruling:
+//!
+//! - `channel_matrix_conforms_to_the_shared_protocol_suite` drives
+//!   `conformance/channel`'s own generic `run_channel_suite_on` harness --
+//!   the same one `channel-http`/`channel-web` are checked against -- and
+//!   asserts `report.failed.is_empty()` across all 7 checks. This only
+//!   became possible once `conformance/channel`'s
+//!   `native_identity_unnamespaced` check was narrowed (fix round 1, item
+//!   2) to reject only a pre-applied `channel:` prefix rather than any `:`
+//!   or `/`; before that, a Matrix mxid (`@user:server`) would fail this
+//!   check for every conforming adapter, for reasons that had nothing to
+//!   do with conformance.
+//! - `channel_matrix_maps_fields_and_routes_replies_by_turn_id` is a small
+//!   purpose-built fake coordinator covering exactly what the shared suite
+//!   cannot: field-by-field `Inbound` mapping (spec §5) and `txn = turn_id`
+//!   reply routing (M9), including redelivery. The shared harness cannot
+//!   exercise this itself: for a channel that declares `streaming: false`
+//!   (this adapter always does), it replies with a bare `OutboundEnd` and
+//!   no preceding `OutboundStart` -- unlike the real coordinator, which
+//!   sends `OutboundStart` unconditionally for every turn
+//!   (`crates/coordinator/src/channel/sink.rs`) -- so this adapter (whose
+//!   `TurnRooms` binds a room only from `OutboundStart`, per fix round 1
+//!   item 1) never learns where to send a reply under the shared harness's
+//!   simulated protocol, and would silently drop every one. That gap is a
+//!   pre-existing property of the shared harness's own simulated reply
+//!   behavior (out of scope for this task to fix), not a defect in this
+//!   adapter -- this second test fills exactly that gap by sending a real
+//!   `OutboundStart` before every `OutboundEnd`, as the real coordinator
+//!   does.
 //!
 //! Modelled on `conformance/channel/tests/reference_adapter.rs`'s pattern of
 //! building the binary explicitly (`CARGO_BIN_EXE_*` only covers binaries
 //! owned by the *current* package) and spawning it as a child process.
-//!
-//! Asserts exactly what Task 6's brief calls for:
-//! 1. Register arrives first, declaring `channel_type: "matrix"` and
-//!    `streaming/threads/attachments: false`.
-//! 2. The `Inbound` built from the mocked `/sync` message maps every field
-//!    per spec §5.
-//! 3. The coordinator's reply produces exactly one `PUT` to `send_path`
-//!    with `txn = turn_id`.
-//! 4. A redelivered `OutboundEnd` (same `turn_id`) lands on that same `txn`
-//!    -- never a different one.
 
 use std::{path::PathBuf, pin::Pin, process::Stdio, time::Duration};
 
+use kubeclaw_conformance_channel::run_channel_suite_on;
 use kubeclaw_proto::channel::{
     channel_msg::Payload as ChannelPayload,
     channel_service_server::{ChannelService, ChannelServiceServer},
     coordinator_msg::Payload as CoordinatorPayload,
-    ChannelMsg, CoordinatorMsg, Inbound, OutboundEnd, Register,
+    ChannelMsg, CoordinatorMsg, Inbound, OutboundEnd, OutboundStart, Register,
 };
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
 use wiremock::matchers::{method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
 /// The turn_id the fake coordinator always uses -- also, per spec M9, the
 /// `txn` the adapter must PUT with.
@@ -122,6 +136,21 @@ impl ChannelService for FakeCoordinator {
                 }
             }
 
+            // The real coordinator sends OutboundStart unconditionally,
+            // before every turn's End, regardless of the declared
+            // `streaming` feature (`crates/coordinator/src/channel/sink.rs`
+            // `send_start`) -- this adapter's `TurnRooms` relies on that to
+            // learn a turn's room (fix round 1, item 1), so this fixture
+            // sends it too.
+            let _ = tx
+                .send(Ok(CoordinatorMsg {
+                    payload: Some(CoordinatorPayload::OutboundStart(OutboundStart {
+                        turn_id: TURN_ID.to_string(),
+                        conversation_ref: ROOM_ID.to_string(),
+                    })),
+                }))
+                .await;
+
             let end = OutboundEnd {
                 turn_id: TURN_ID.to_string(),
                 text: REPLY_TEXT.to_string(),
@@ -158,7 +187,7 @@ async fn wait_for<T>(rx: oneshot::Receiver<T>, what: &str) -> T {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn channel_matrix_conforms() {
+async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     let adapter_bin = channel_matrix_binary();
 
     // ---- broker + homeserver stand-in ----
@@ -329,4 +358,172 @@ async fn channel_matrix_conforms() {
     }
 
     let _ = adapter.kill().await;
+}
+
+/// Feeds `/sync` two distinct real messages, spaced out in wall-clock time,
+/// and nothing else -- everything the shared suite's 7 checks need:
+///
+/// - Call 1 (always the adapter's very first `/sync`, whatever its
+///   `timeout` query param) returns message A. This is also the harness's
+///   own `IDEMPOTENCY_DEDUP`/`RECONNECT_AFTER_DROP` trigger: `handle_inbound`
+///   force-drops the connection after the very first `Inbound` any session
+///   ever sees, replying with `OutboundStart` only, no `OutboundEnd` --
+///   this adapter has no way to know that turn was never really finished
+///   and does not (cannot) resend it, so neither check is decided by
+///   message A alone.
+/// - Once at least [`SECOND_MESSAGE_DELAY`] has elapsed (comfortably past
+///   the adapter's reconnect/re-register, which is a fixed ~500ms backoff),
+///   the next call delivers message B, exactly once. This is a fresh,
+///   never-before-seen `idempotency_key`, which is what actually decides
+///   `IDEMPOTENCY_DEDUP` (first sight of a new key -> pass), and its
+///   surrounding round trip is what decides `RECONNECT_AFTER_DROP` (the
+///   adapter must have reconnected and re-registered by the time this
+///   message's Inbound arrives, or there is no live connection to receive
+///   it on).
+/// - Every other call returns an empty, no-op sync response.
+struct TwoMessagesThenEmpty {
+    start: std::time::Instant,
+    first_call_done: std::sync::atomic::AtomicBool,
+    second_delivered: std::sync::atomic::AtomicBool,
+}
+
+const SECOND_MESSAGE_DELAY: Duration = Duration::from_millis(1500);
+
+impl Respond for TwoMessagesThenEmpty {
+    fn respond(&self, _request: &WireRequest) -> ResponseTemplate {
+        use std::sync::atomic::Ordering;
+
+        if !self.first_call_done.swap(true, Ordering::SeqCst) {
+            return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_batch": "s1",
+                "rooms": {
+                    "join": {
+                        "!shared-suite-room-a:server": {
+                            "state": { "events": [] },
+                            "timeline": {
+                                "events": [{
+                                    "event_id": "$shared-a",
+                                    "sender": SENDER,
+                                    "origin_server_ts": ORIGIN_SERVER_TS,
+                                    "type": "m.room.message",
+                                    "content": { "msgtype": "m.text", "body": "message A" },
+                                }]
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        if self.start.elapsed() >= SECOND_MESSAGE_DELAY
+            && !self.second_delivered.swap(true, Ordering::SeqCst)
+        {
+            return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_batch": "s1",
+                "rooms": {
+                    "join": {
+                        "!shared-suite-room-b:server": {
+                            "state": { "events": [] },
+                            "timeline": {
+                                "events": [{
+                                    "event_id": "$shared-b",
+                                    "sender": SENDER,
+                                    "origin_server_ts": ORIGIN_SERVER_TS,
+                                    "type": "m.room.message",
+                                    "content": { "msgtype": "m.text", "body": "message B" },
+                                }]
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"next_batch": "s1", "rooms": {}}))
+    }
+}
+
+/// Drives `conformance/channel`'s own generic protocol suite against the
+/// real, built adapter -- see this file's module doc comment for why this
+/// is possible now (item 2's `native_identity_unnamespaced` narrowing) and
+/// what it does and doesn't cover.
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
+    let adapter_bin = channel_matrix_binary();
+
+    let broker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/matrix-client/_matrix/client/v3/sync"))
+        .respond_with(TwoMessagesThenEmpty {
+            start: std::time::Instant::now(),
+            first_call_done: std::sync::atomic::AtomicBool::new(false),
+            second_delivered: std::sync::atomic::AtomicBool::new(false),
+        })
+        .mount(&broker)
+        .await;
+    // No invites in this fixture, so /join is never called; /send (PUT)
+    // may or may not be called (the shared harness's simulated non-streaming
+    // reply carries no preceding OutboundStart, so this adapter's own
+    // TurnRooms has nothing to route to -- see the module doc comment) --
+    // mounted regardless so a call that does happen gets a clean 200
+    // rather than an unmatched-request panic.
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"event_id": "$sent"})),
+        )
+        .mount(&broker)
+        .await;
+
+    // Bound once, here, and handed straight to the suite -- never closed
+    // and rebound by a discovered port number (matches
+    // conformance/channel/tests/reference_adapter.rs's own convention).
+    let harness_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for the fake coordinator");
+    let harness_addr = harness_listener
+        .local_addr()
+        .expect("listener has a local addr");
+    let suite = tokio::spawn(run_channel_suite_on(harness_listener));
+
+    let cred_dir = tempfile::tempdir().expect("tempdir");
+    let credential_path = cred_dir.path().join("credential");
+    std::fs::write(&credential_path, "conformance-test-credential").unwrap();
+    let broker_token_path = cred_dir.path().join("broker-token");
+    std::fs::write(&broker_token_path, "conformance-broker-token").unwrap();
+
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://{harness_addr}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "matrix-shared-suite")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &credential_path)
+        .env(
+            "KUBECLAW_BROKER_MATRIX_URL",
+            format!("{}/matrix-client", broker.uri()),
+        )
+        .env("KUBECLAW_BROKER_TOKEN_FILE", &broker_token_path)
+        .env("MATRIX_BOT_USER_ID", BOT_USER_ID)
+        .env("MATRIX_SERVER_NAME", SERVER_NAME)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn channel-matrix adapter");
+
+    // run_channel_suite_on always runs its full fixed ~30s session window
+    // regardless of how quickly its checks are decided.
+    let report = suite
+        .await
+        .expect("run_channel_suite_on panicked")
+        .expect("run_channel_suite_on returned an error");
+
+    let _ = adapter.kill().await;
+
+    assert!(
+        report.failed.is_empty(),
+        "shared conformance suite findings: {:#?}",
+        report.failed
+    );
 }

@@ -32,3 +32,7 @@ uuid = { workspace = true }
 # tonic-compatible Stream in tests/conformance.rs -- matches
 # conformance/channel's own dependency for the identical purpose.
 tokio-stream = "0.1"
+# The shared protocol conformance harness (fix round 1, item 2):
+# tests/conformance.rs drives its run_channel_suite_on directly, the same
+# way conformance/channel/tests/reference_adapter.rs does for channel-http.
+kubeclaw-conformance-channel = { path = "../../conformance/channel" }

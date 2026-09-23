@@ -145,6 +145,27 @@ pub fn encrypted_rooms(sync: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Invited rooms whose stripped `invite_state` already carries
+/// `m.room.encryption` -- refused rather than joined (spec §5/M10: "It
+/// refuses encrypted rooms and logs them" applies to an invite's own
+/// declared state up front, not only to rooms already joined).
+pub fn encrypted_invites(sync: &serde_json::Value) -> Vec<String> {
+    as_object_iter(sync, "/rooms/invite")
+        .into_iter()
+        .filter_map(|(room_id, room)| {
+            let events = room
+                .pointer("/invite_state/events")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let encrypted = events.iter().any(|ev| {
+                ev.get("type").and_then(serde_json::Value::as_str) == Some("m.room.encryption")
+            });
+            encrypted.then_some(room_id)
+        })
+        .collect()
+}
+
 /// `"@localpart:server_name"` -> `Some("server_name")`. The server name
 /// itself may contain a `:port` suffix, so only the *first* `:` (separating
 /// localpart from server name) is significant.
@@ -360,6 +381,34 @@ mod tests {
         });
         let rooms = encrypted_rooms(&sync);
         assert_eq!(rooms, vec!["!enc:s".to_string()]);
+    }
+
+    // ---- encrypted_invites ----
+
+    #[test]
+    fn an_encrypted_invite_is_detected_control_unencrypted_invite_absent() {
+        let sync = json!({
+            "rooms": {
+                "invite": {
+                    "!enc-invite:s": {
+                        "invite_state": {
+                            "events": [
+                                {"type": "m.room.member", "sender": "@alice:s", "content": {"membership": "invite"}},
+                                {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}},
+                            ]
+                        }
+                    },
+                    "!plain-invite:s": {
+                        "invite_state": {
+                            "events": [
+                                {"type": "m.room.member", "sender": "@bob:s", "content": {"membership": "invite"}},
+                            ]
+                        }
+                    },
+                }
+            }
+        });
+        assert_eq!(encrypted_invites(&sync), vec!["!enc-invite:s".to_string()]);
     }
 
     // ---- server_name_of ----
