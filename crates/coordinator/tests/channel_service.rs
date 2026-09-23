@@ -1795,3 +1795,185 @@ async fn a_rejected_delivery_never_burns_its_idempotency_key() {
     drop(tx);
     let _ = registry;
 }
+
+// ---------- Fix round 1: release a burned key only for a pre-turn failure ----------
+
+/// Whether an `inbound_seen` row exists for this key -- a DB-level check of
+/// exactly the state `mark_inbound_seen`/`release_inbound_seen` manage,
+/// independent of anything observable on the wire.
+async fn inbound_seen_row_exists(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+) -> bool {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(dedupe_key)
+    .fetch_one(pool)
+    .await
+    .expect("count inbound_seen rows");
+    count > 0
+}
+
+/// Row: a failure *between* the dedupe gate and the turn starting (here,
+/// `load_or_create_conversation`) must release the key, so a legitimate
+/// redelivery of the exact same message isn't dropped forever.
+///
+/// Trigger choice: a throwaway `CHECK` constraint on `conversation.
+/// conversation_ref`, scoped to one sentinel value used only by this test.
+/// This is deterministic (no race, no fault-injection library) and touches
+/// nothing else in the request path -- `channel_verification` and identity
+/// resolution only ever query `channel_instance`/`channel_manifest`/
+/// `identity`, never `conversation`, so everything up to and including the
+/// dedupe gate succeeds exactly as normal; only the `INSERT INTO
+/// conversation` inside `load_or_create_conversation` fails. Dropping the
+/// constraint before redelivering simulates the failure condition having
+/// cleared (a transient DB issue, a bad migration rolled back, ...) --
+/// the redelivery is byte-identical to the first attempt, which is what
+/// makes this an honest "the exact same message succeeds on retry" proof
+/// rather than a weaker "a different message with the same key succeeds"
+/// one.
+#[tokio::test]
+async fn a_pre_turn_failure_releases_the_dedupe_key_so_redelivery_succeeds() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-release-conv", "cred").await;
+    link_identity_with_grants(&pool, "chan-release-conv", "alice-native", &[]).await;
+
+    sqlx::query(
+        "ALTER TABLE conversation ADD CONSTRAINT test_poison_conv_ref \
+         CHECK (conversation_ref <> 'poison-conv-ref')",
+    )
+    .execute(&pool)
+    .await
+    .expect("add the poison constraint");
+
+    // Only one scripted reply: only the (eventual, successful) redelivery
+    // ever reaches the LLM -- the first, poisoned attempt must fail before
+    // `run_turn` starts at all.
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("recovered".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-release-conv", "cred").await;
+
+    let poisoned = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("poison-conv-ref", "pre-turn-key", vec![]),
+    )
+    .await;
+    let err = poisoned
+        .error
+        .expect("the poisoned conversation_ref must fail before the turn starts");
+    assert!(
+        err.message.contains("loading conversation"),
+        "the refusal should name the reason: {err:?}"
+    );
+    assert!(poisoned.text.is_empty(), "the turn must never have run");
+
+    assert!(
+        !inbound_seen_row_exists(&pool, "chan-release-conv", "pre-turn-key").await,
+        "a pre-turn failure must release its dedupe key, not leave it burned"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-release-conv", "poison-conv-ref").await,
+        0,
+        "no turn ran for the poisoned attempt"
+    );
+
+    sqlx::query("ALTER TABLE conversation DROP CONSTRAINT test_poison_conv_ref")
+        .execute(&pool)
+        .await
+        .expect("drop the poison constraint");
+
+    // The exact same message, redelivered: if the key had stayed burned,
+    // this would be silently dropped (ack, no reply) and hang until
+    // `send_inbound_and_await_end`'s 10s timeout.
+    let recovered = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("poison-conv-ref", "pre-turn-key", vec![]),
+    )
+    .await;
+    assert!(
+        recovered.error.is_none(),
+        "the redelivery must succeed once the released key is usable again: {:?}",
+        recovered.error
+    );
+    assert_eq!(recovered.text, "recovered");
+    assert_eq!(
+        user_message_count(&pool, "chan-release-conv", "poison-conv-ref").await,
+        1,
+        "exactly one turn must have run, for the redelivery"
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+/// Positive control for the test above: once a turn has *started* (bound
+/// to `sink`, `run_turn` called), its key is never released even if the
+/// turn itself then errors -- `run_turn`'s own generic error reply is
+/// still a reply, and by then tools may already have run. A redelivery of
+/// the same key must still be dropped, exactly like the non-erroring case.
+/// `FakeLlm::scripted(vec![])` (an empty script) makes the first
+/// `complete()` call fail immediately, forcing `run_turn_body` into its
+/// `Err` path without a live LLM.
+#[tokio::test]
+async fn a_turn_that_errors_never_releases_its_dedupe_key() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-turn-error-key", "cred").await;
+    link_identity_with_grants(&pool, "chan-turn-error-key", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-turn-error-key", "cred").await;
+
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-turn-err", "turn-err-key", vec![]),
+    )
+    .await;
+    let err = first
+        .error
+        .expect("an LLM failure inside a started turn must still deliver a terminal error");
+    assert_eq!(
+        err.code, "turn_error",
+        "a turn that started and then failed must use run_turn's own error code, \
+         not a pre-turn rejection's"
+    );
+    assert_eq!(err.message, kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE);
+
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-turn-error-key", "turn-err-key").await,
+        "a turn that started must never have its dedupe key released, even though it errored"
+    );
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(dedupe_test_inbound(
+            "conv-turn-err",
+            "turn-err-key",
+            vec![],
+        ))),
+    })
+    .await
+    .unwrap();
+    assert!(
+        no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
+        "a redelivery of a key whose turn already started (and errored) must still be \
+         deduplicated, not replayed"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-turn-error-key", "conv-turn-err").await,
+        1,
+        "the user message from the first, started turn must be the only one -- the \
+         redelivery must not have run a second turn"
+    );
+    drop(tx);
+    let _ = registry;
+}

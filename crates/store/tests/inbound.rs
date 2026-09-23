@@ -1,4 +1,4 @@
-use kubeclaw_store::inbound::mark_inbound_seen;
+use kubeclaw_store::inbound::{mark_inbound_seen, release_inbound_seen};
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -119,5 +119,86 @@ async fn a_key_seen_under_one_instance_does_not_block_the_same_key_under_another
     assert!(
         under_b,
         "the same dedupe_key under a different channel_instance_id must not be blocked"
+    );
+}
+
+/// Fix round 1: `release_inbound_seen` undoes a `mark_inbound_seen` row, so
+/// a pre-turn failure (e.g. `load_or_create_conversation` erroring after
+/// the gate) doesn't permanently drop a legitimate redelivery.
+#[tokio::test]
+async fn released_key_can_be_marked_seen_again() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-release").await;
+
+    let first = mark_inbound_seen(&pool, "chan-release", "event-r")
+        .await
+        .expect("query must succeed");
+    assert!(first, "the first sighting of a key must proceed");
+
+    release_inbound_seen(&pool, "chan-release", "event-r")
+        .await
+        .expect("release must succeed");
+
+    let after_release = mark_inbound_seen(&pool, "chan-release", "event-r")
+        .await
+        .expect("query must succeed");
+    assert!(
+        after_release,
+        "a released key must be seen again as a first sighting"
+    );
+}
+
+/// Releasing a key that was never marked (or already released) is a no-op,
+/// not an error -- the coordinator's pre-turn failure path calls this
+/// unconditionally whenever it computed a dedupe key, regardless of
+/// exactly how far the `mark_inbound_seen` call got.
+#[tokio::test]
+async fn releasing_an_unmarked_key_is_a_harmless_no_op() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-release-noop").await;
+
+    release_inbound_seen(&pool, "chan-release-noop", "never-marked")
+        .await
+        .expect("releasing an unmarked key must not error");
+
+    // Control: the key is still available for a first sighting afterward,
+    // i.e. the no-op release didn't leave behind a phantom row.
+    let first = mark_inbound_seen(&pool, "chan-release-noop", "never-marked")
+        .await
+        .expect("query must succeed");
+    assert!(first);
+}
+
+/// Releasing a key under one instance must not affect the same key under
+/// another -- `release_inbound_seen` is scoped by the same
+/// `(channel_instance_id, dedupe_key)` primary key `mark_inbound_seen` is.
+#[tokio::test]
+async fn releasing_a_key_under_one_instance_does_not_affect_another() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-rel-a").await;
+    seed_channel_instance(&pool, "chan-rel-b").await;
+
+    mark_inbound_seen(&pool, "chan-rel-a", "shared-key")
+        .await
+        .expect("query must succeed");
+    mark_inbound_seen(&pool, "chan-rel-b", "shared-key")
+        .await
+        .expect("query must succeed");
+
+    release_inbound_seen(&pool, "chan-rel-a", "shared-key")
+        .await
+        .expect("release must succeed");
+
+    let a_again = mark_inbound_seen(&pool, "chan-rel-a", "shared-key")
+        .await
+        .expect("query must succeed");
+    assert!(a_again, "chan-rel-a's key must have been released");
+
+    let b_still_seen = mark_inbound_seen(&pool, "chan-rel-b", "shared-key")
+        .await
+        .expect("query must succeed");
+    assert!(
+        !b_still_seen,
+        "chan-rel-b's key must be untouched by releasing chan-rel-a's"
     );
 }

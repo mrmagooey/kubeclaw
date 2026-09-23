@@ -31,3 +31,36 @@ pub async fn mark_inbound_seen(
     .await?;
     Ok(inserted.is_some())
 }
+
+/// Undoes a `mark_inbound_seen(pool, channel_instance_id, dedupe_key)` that
+/// turned out to gate nothing observable: a failure between the gate and
+/// the turn starting (e.g. `load_or_create_conversation` erroring) has no
+/// side effect for a legitimate redelivery to collide with, so the key
+/// must not stay burned (fix round 1, M2d spec §4 step 2's binding rule
+/// extended: a delivery this process never actually acted on must not
+/// look, to a future delivery of the same key, like one it did).
+///
+/// The coordinator (`crates/coordinator/src/channel/mod.rs`) must never
+/// call this once a turn has started (`sink.bind_turn`/`run_turn`) -- by
+/// then tools may have executed and/or the caller already received a
+/// reply, so releasing the key would let an automatic redelivery
+/// double-execute those side effects. That window is instead an accepted
+/// risk (see the coordinator's own comment at the call site).
+///
+/// A plain `DELETE`, not gated on any prior state: releasing a key that
+/// was never marked (or was already released) removes zero rows and is
+/// not an error -- the caller always calls this unconditionally whenever
+/// it computed a dedupe key at all, regardless of exactly how far
+/// `mark_inbound_seen` got.
+pub async fn release_inbound_seen(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2")
+        .bind(channel_instance_id)
+        .bind(dedupe_key)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
