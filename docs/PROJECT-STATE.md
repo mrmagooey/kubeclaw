@@ -1,7 +1,7 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15. **Branch state:** `v2` holds M1, M2a and M2b;
-`feat/v2-m2c-oidc-web` holds M2c (11 commits, unmerged).
+**Written:** 2026-09-15, updated 2026-09-23. **Branch state:** `v2` holds M1,
+M2a, M2b, M2c, and context-window management with its follow-up fixes.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -70,10 +70,10 @@ Plus a follow-up that shaped the whole security design:
 | **M1** | Contracts, registry, broker, conformance harnesses, egress e2e | **Merged to `v2`** |
 | **M2a** | Coordinator runtime: turn loop, LLM provider, Job runner, turn origination, quota | **Merged to `v2`** (`296146f`) |
 | **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
-| **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Complete, unmerged** on `feat/v2-m2c-oidc-web` |
+| **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
 | **M2d** | CIDR-scoped passthrough, findings retention, Slack adapter | **Not started** |
 | **M2e** | Signal adapter | **Not started** |
-| **Context-window management** | — | **Complete, unmerged on `feat/v2-context-window`** (stacked on `feat/v2-m2c-oidc-web`) |
+| **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
@@ -314,21 +314,20 @@ bugs** — they were decided deliberately.
 ## 5. What to do next
 
 ### 5a. Finish M2c (small)
-- **Second consecutive e2e run.** The plan requires two; one clean 11/11 run
-  was achieved, the second died when the shared host spiked to load 26 and
-  crashed the cluster's apiserver. Re-run on a quiet machine.
+- ~~**Second consecutive e2e run.**~~ **Done** (2026-09-23): two back-to-back
+  full e2e runs, both 13/13 across all 5 suites, at `ea0f37a`.
 - ~~**No admin CLI exists.**~~ **Done** (`7651ac0`). `kubeclaw-admin` is a
   thin HTTP client over the three admin REST routes — `login`, `login-oidc`
   (ID token from stdin only), `whoami`, `users` — with tests at all three
   levels and both review stages passed. It opens no database connection and
   re-implements no auth or authz, so there is still exactly one
   implementation of each.
-- Then present the merge decision to the user. **Do not merge without asking**
-  — that has been the standing rule for every milestone.
+- ~~Merge decision~~ **Merged to `v2`** on the user's instruction (2026-09-23).
+  The standing rule still holds: **do not merge without asking**.
 
-### 5b. Context-window management — complete, unmerged
+### 5b. Context-window management — merged to `v2`
 Both M2a §2 and M2b recorded this as a **hard pre-condition** for M2d and M2e.
-It shipped on `feat/v2-context-window`, spec at
+It shipped (merged to `v2`), spec at
 `docs/specs/2026-09-22-v2-context-window.md`. The fixed `HISTORY_CAP = 500`
 that used to fail the turn loudly once history grew too long is gone.
 
