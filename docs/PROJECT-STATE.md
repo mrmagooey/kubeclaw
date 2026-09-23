@@ -177,18 +177,37 @@ bugs** — they were decided deliberately.
     real validation to a manifest JSON Schema that was never built.
 
 ### From context-window management
-18. A `JobRunner` `Err` mid-tool-loop (`run_one_tool_call`'s `?` on
-    `deps.jobs.run(...)`, `crates/coordinator/src/turn/mod.rs`) leaves the
-    assistant row's `tool_use` block with no matching `tool_result` row —
-    pre-existing, not introduced by this milestone, but it is now exactly
-    the shape `context::safe_cuts` has to reason about.
-19. `load_context` orders by `id` alone, but `message`'s only index is
+18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
+    authorization/capability `Err` out of `run_one_tool_call` mid-tool-loop
+    (`crates/coordinator/src/turn/mod.rs`) used to leave the assistant
+    row's `tool_use` block(s) with no matching `tool_result` row —
+    pre-existing, not introduced by the context-window milestone, but
+    exactly the shape `context::safe_cuts` has to reason about. The tool
+    loop in `run_turn_body` now persists a synthetic `isError` `tool_result`
+    for the failed call AND every remaining, not-yet-run call in the same
+    batch (model-visible text is the fixed, generic
+    `"tool call failed before completing"`, never the triggering error's
+    own text) before re-raising, so the turn still fails today exactly as
+    before, just without leaving an orphaned `tool_use` behind. Covered by
+    `crates/coordinator/tests/context_window.rs`
+    (`an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors`
+    plus a positive control). **Residual, narrower risk:** a process
+    *crash* between persisting the assistant row and its tool_result rows
+    (as opposed to an `Err` the loop can still catch and clean up after)
+    can still orphan a `tool_use` — this fix closes the in-process error
+    path, not a hard crash mid-batch.
+19. **RESOLVED** (branch `fix/cw-followups`). `load_context` orders by `id`
+    alone, but `message`'s only index used to be
     `message_conversation_idx(conversation_id, created_at, id)`
-    (`0005_conversation.sql`) — every load does a sequential-ish scan rather
-    than an index-only one. A migration adding `(conversation_id, id)` may
-    be worth it for long conversations. Do not edit `0012_context_window.sql`
-    to add it — that migration is already applied on the e2e database; a new
-    migration file only.
+    (`0005_conversation.sql`) — every load did a sequential-ish scan rather
+    than an index-only one. Added `0013_message_conversation_id_idx.sql`:
+    `CREATE INDEX message_conversation_id_idx ON message(conversation_id, id)`,
+    matching `load_context`'s `WHERE conversation_id = $1 AND id > $2 ORDER
+    BY id` exactly. `0012_context_window.sql` was left untouched, as
+    required — it is already applied on the e2e database and sqlx
+    checksums it. No dedicated test: every store and coordinator
+    integration test runs all migrations via `kubeclaw_store::run_migrations`,
+    so the new migration applying cleanly is already exercised there.
 20. Accepted risks 0-4 from `docs/specs/2026-09-22-v2-context-window.md` §11:
     estimator bias from hook context (over-estimates only, self-corrects);
     injected text can ride forward in a model-written summary, bounded by
