@@ -199,8 +199,16 @@ pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result
     })
 }
 
-/// `false` means another turn already compacted at least this far. The
-/// conversation row lock serialises concurrent inserts so NOT EXISTS
+/// `false` means another turn already compacted at least this far --
+/// never conflated with `Err`, which means the caller itself is wrong:
+/// `covers_through` isn't a message of `conv` at all (e.g. an id from a
+/// different conversation). A caller bug must not look like a merely-lost
+/// race. The same membership check closes the `max(id)` NULL path: once
+/// `covers_through` is confirmed to belong to `conv`, that conversation
+/// has at least one message, so `(SELECT max(id) FROM message WHERE
+/// conversation_id = $1)` below can never be NULL.
+///
+/// The conversation row lock serialises concurrent inserts so NOT EXISTS
 /// cannot pass for both. It is held only for this statement, never across
 /// the summarize LLM call.
 pub async fn insert_summary_if_newer(
@@ -215,6 +223,18 @@ pub async fn insert_summary_if_newer(
         .bind(conv.0)
         .fetch_one(&mut *tx)
         .await?;
+    let belongs = sqlx::query("SELECT 1 FROM message WHERE id = $1 AND conversation_id = $2")
+        .bind(covers_through)
+        .bind(conv.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if belongs.is_none() {
+        anyhow::bail!(
+            "covers_through message {covers_through} does not belong to conversation {} -- \
+             refusing to summarize past a message from another conversation",
+            conv.0
+        );
+    }
     let inserted = sqlx::query(
         "INSERT INTO conversation_summary \
            (conversation_id, content, covers_through_message_id, \

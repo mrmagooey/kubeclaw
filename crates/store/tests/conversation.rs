@@ -344,19 +344,56 @@ async fn insert_summary_if_newer_refuses_one_that_does_not_reach_further() {
 }
 
 #[tokio::test]
+async fn insert_summary_if_newer_rejects_a_covers_through_from_another_conversation() {
+    let (pool, _c) = test_pool().await;
+    let (conv_a, ids_a) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+
+    seed_channel_instance(&pool, "chan-2").await;
+    let conv_b = load_or_create_conversation(&pool, "chan-2", "C-ctx-b")
+        .await
+        .unwrap();
+    let foreign_id = append_message(&pool, conv_b, "user", &serde_json::json!("b"), None)
+        .await
+        .unwrap();
+
+    let result = insert_summary_if_newer(&pool, conv_a, "bad", foreign_id, 1).await;
+    assert!(
+        result.is_err(),
+        "a covers_through from another conversation must error, never be treated as a lost race"
+    );
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_summary")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "no summary row written for either conversation");
+
+    // Control: the same call with an id from the right conversation succeeds.
+    assert!(insert_summary_if_newer(&pool, conv_a, "good", ids_a[0], 1)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn concurrent_summary_inserts_for_the_same_reach_have_exactly_one_winner() {
     let (pool, _c) = test_pool().await;
-    let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+    let (conv, _ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
     for round in 0..20 {
+        // A fresh message each round so every round's reach is new and
+        // actually races -- reusing one reach across rounds (as this test
+        // used to) only races on round 0; every later round would already
+        // be covered by round 0's summary and NOT EXISTS would correctly
+        // refuse both without any race being exercised at all.
+        let reach = append_message(&pool, conv, "user", &serde_json::json!(round), None)
+            .await
+            .unwrap();
         let (p1, p2) = (pool.clone(), pool.clone());
-        let reach = ids[0];
         let (a, b) = tokio::join!(
             insert_summary_if_newer(&p1, conv, "x", reach, round),
             insert_summary_if_newer(&p2, conv, "y", reach, round),
         );
         let wins = [a.unwrap(), b.unwrap()].iter().filter(|w| **w).count();
-        let expected = if round == 0 { 1 } else { 0 };
-        assert_eq!(wins, expected, "round {round}");
+        assert_eq!(wins, 1, "round {round}");
     }
     let n: i64 =
         sqlx::query_scalar("SELECT count(*) FROM conversation_summary WHERE conversation_id = $1")
@@ -364,5 +401,5 @@ async fn concurrent_summary_inserts_for_the_same_reach_have_exactly_one_winner()
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(n, 1);
+    assert_eq!(n, 20);
 }
