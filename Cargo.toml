@@ -13,6 +13,7 @@ members = [
     "reference/fake-llm",
     "reference/capability-echo",
     "reference/channel-web",
+    "reference/channel-matrix",
 ]
 
 [workspace.package]

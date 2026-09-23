@@ -309,6 +309,18 @@ async fn handle_connection(
     }
 }
 
+/// Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix to
+/// `native_identity` itself; an adapter must never pre-apply it. Only that
+/// specific, exact prefix is forbidden -- a native identity format that
+/// happens to contain `:` or `/` for its own reasons (e.g. a Matrix mxid
+/// `@user:server`, or a path-shaped id) is legitimate and must not be
+/// flagged. Narrower than an earlier version of this check, which rejected
+/// *any* `:` or `/` -- broader than the spec actually requires, and wrong
+/// for any adapter whose native id format isn't a bare username.
+fn is_pre_namespaced(native_identity: &str) -> bool {
+    native_identity.starts_with("channel:")
+}
+
 /// Runs checks 2, 4 and 6 against one Inbound, replies per check 3's rules,
 /// and returns `true` if this connection must now be force-dropped
 /// (the once-per-session check-5 trigger).
@@ -322,20 +334,23 @@ async fn handle_inbound(
     // Check 2 — the structural defence against v1's spoofable identity bug.
     // Spec §4.5: the coordinator applies the `channel:<instance_id>` prefix
     // itself; `native_identity` must arrive un-namespaced. An adapter that
-    // namespaces its own identities (e.g. sends "http:U123" or
-    // "channel:http-local/U123") defeats that defence before the coordinator
-    // ever gets a chance to apply it, because the coordinator has no way to
-    // tell "the adapter's own namespacing" from "the real native id" — it
-    // would end up prefixing an already-prefixed string, silently corrupting
-    // every principal lookup for that instance.
-    if inb.native_identity.contains(':') || inb.native_identity.contains('/') {
+    // pre-applies that exact prefix (e.g. sends "channel:http-local/U123")
+    // defeats that defence before the coordinator ever gets a chance to
+    // apply it, because the coordinator has no way to tell "the adapter's
+    // own namespacing" from "the real native id" — it would end up
+    // prefixing an already-prefixed string, silently corrupting every
+    // principal lookup for that instance. This deliberately does NOT flag
+    // every `:`/`/`-bearing identity: a channel's own native id format
+    // (e.g. a Matrix mxid `@user:server`) may legitimately contain either,
+    // and is not what spec §4.5 is protecting against.
+    if is_pre_namespaced(&inb.native_identity) {
         fail_shared(
             state,
             NATIVE_IDENTITY,
             format!(
-                "Inbound.native_identity = {:?} is namespaced; the coordinator applies \
-                 channel:<instance_id> itself (spec §4.5), the adapter must send the bare \
-                 native id",
+                "Inbound.native_identity = {:?} already carries the coordinator's own \
+                 channel:<instance_id> prefix; the coordinator applies that itself \
+                 (spec §4.5), the adapter must never pre-apply it",
                 inb.native_identity
             ),
         );
@@ -570,4 +585,25 @@ pub async fn run_channel_suite_on(listener: tokio::net::TcpListener) -> Result<C
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_prefixed_identity_is_rejected_control_an_mxid_shaped_identity_is_accepted() {
+        assert!(is_pre_namespaced("channel:U1"));
+        assert!(is_pre_namespaced("channel:http-local/U123"));
+        // Positive controls: identities that merely contain ':' or '/' for
+        // their own reasons (not the coordinator's own prefix) must pass --
+        // this is the whole reason check 2 was narrowed (fix round 1, item
+        // 2): a Matrix mxid legitimately contains ':', and a channel-http
+        // style bare username never does.
+        assert!(!is_pre_namespaced("@alice:kubeclaw.example"));
+        assert!(!is_pre_namespaced("U123"));
+        assert!(!is_pre_namespaced("some/path-shaped-id"));
+        // "channel" without the colon is not the forbidden prefix either.
+        assert!(!is_pre_namespaced("channel-U1"));
+    }
 }

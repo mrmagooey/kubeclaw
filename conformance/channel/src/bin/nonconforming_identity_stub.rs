@@ -7,10 +7,13 @@
 //!
 //! This implements nothing but the gRPC wire protocol: it dials the
 //! coordinator, sends a valid `Register`, then sends one `Inbound` whose
-//! `native_identity` is namespaced (`"stub:U1"`), exactly the shape spec
-//! §4.5 forbids -- the coordinator, never the adapter, applies the
-//! `channel:<instance_id>` prefix. Check 2 needs no HTTP surface (or any
-//! other adapter feature) to be exercised, so this stub has none.
+//! `native_identity` already carries the coordinator's own
+//! `channel:<instance_id>` prefix (`"channel:U1"`), exactly the shape spec
+//! §4.5 forbids -- the coordinator, never the adapter, applies that prefix.
+//! (Not merely a `:`-bearing id: check 2 only rejects that specific
+//! pre-applied prefix, not every native id format that happens to contain
+//! `:` or `/`, such as a Matrix mxid.) Check 2 needs no HTTP surface (or
+//! any other adapter feature) to be exercised, so this stub has none.
 //!
 //! Usage: `nonconforming-identity-stub <coordinator-addr>`, e.g.
 //! `nonconforming-identity-stub http://127.0.0.1:9000`. Driven by
@@ -50,10 +53,11 @@ async fn main() -> anyhow::Result<()> {
         }),
     };
 
-    // The one deliberate violation: a namespaced native_identity.
+    // The one deliberate violation: a native_identity that already carries
+    // the coordinator's own channel:<instance_id> prefix.
     let bad_inbound = Inbound {
         conversation_ref: "C-stub".to_string(),
-        native_identity: "stub:U1".to_string(),
+        native_identity: "channel:U1".to_string(),
         text: "hello from a non-conforming stub".to_string(),
         attachments: vec![],
         reply_to: String::new(),
