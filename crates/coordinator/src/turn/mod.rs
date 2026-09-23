@@ -3,6 +3,7 @@
 //! creating/denying the conversation) is the caller's job; this module
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
+pub mod context;
 pub mod hooks;
 pub mod tools;
 
