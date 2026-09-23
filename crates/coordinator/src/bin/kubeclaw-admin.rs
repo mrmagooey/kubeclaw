@@ -50,6 +50,44 @@ enum Command {
     Whoami(TokenArg),
     /// List local accounts. Requires the `admin:users` grant.
     Users(TokenArg),
+    /// Link a channel identity (e.g. a Matrix user id) to an existing
+    /// local account. Requires the `admin:users` grant. Create-only (spec
+    /// M15): an already-linked `(provider, subject)` fails, even if it is
+    /// already linked to this same user -- `unlink-identity` first.
+    LinkIdentity(LinkIdentityArgs),
+    /// Unlink a channel identity. Requires the `admin:users` grant.
+    UnlinkIdentity(UnlinkIdentityArgs),
+}
+
+#[derive(Args)]
+struct LinkIdentityArgs {
+    /// The identity provider. Must be "channel:<instance-id>" (e.g.
+    /// "channel:matrix-1", matching the channel instance id the
+    /// coordinator's own channel adapters use) -- linking any other
+    /// provider, including "oidc:...", is rejected server-side.
+    #[arg(long)]
+    provider: String,
+    /// The provider-scoped subject, e.g. a Matrix user id.
+    #[arg(long)]
+    subject: String,
+    /// The existing local account's username.
+    #[arg(long)]
+    username: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct UnlinkIdentityArgs {
+    /// The identity provider. Must be "channel:<instance-id>" (e.g.
+    /// "channel:matrix-1") -- same restriction as `link-identity`.
+    #[arg(long)]
+    provider: String,
+    /// The provider-scoped subject, e.g. a Matrix user id.
+    #[arg(long)]
+    subject: String,
+    #[command(flatten)]
+    token: TokenArg,
 }
 
 /// Exactly one of these two must be supplied -- enforced by clap's
@@ -173,6 +211,44 @@ fn authenticated_error_message(status: reqwest::StatusCode, body: &str) -> Strin
     }
 }
 
+/// The message shared by both identity commands for 400: the server
+/// rejected the request itself (an invalid provider, or an empty subject/
+/// username), as distinct from 404/409's "well-formed request, denied
+/// outcome".
+const INVALID_IDENTITY_REQUEST_MESSAGE: &str =
+    "invalid request: provider must be \"channel:<instance-id>\" (e.g. \"channel:matrix-1\"), \
+     and subject/username must not be empty";
+
+/// Maps `POST /admin/identities`'s (non-2xx) response status to an exit
+/// message, extending `authenticated_error_message` with the outcomes
+/// specific to linking (spec M15): 409 (already linked, even to this same
+/// user -- create-only, never an upsert), 404 (no such username), and 400
+/// (an invalid provider or an empty subject/username).
+fn link_identity_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::CONFLICT {
+        "already linked: this identity is already linked to a user; unlink it first".to_string()
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        "unknown username".to_string()
+    } else if status == reqwest::StatusCode::BAD_REQUEST {
+        INVALID_IDENTITY_REQUEST_MESSAGE.to_string()
+    } else {
+        authenticated_error_message(status, body)
+    }
+}
+
+/// Maps `DELETE /admin/identities`'s (non-2xx) response status to an exit
+/// message, extending `authenticated_error_message` with 404 (nothing to
+/// unlink) and 400 (an invalid provider or an empty subject).
+fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        "no such link".to_string()
+    } else if status == reqwest::StatusCode::BAD_REQUEST {
+        INVALID_IDENTITY_REQUEST_MESSAGE.to_string()
+    } else {
+        authenticated_error_message(status, body)
+    }
+}
+
 fn read_password_stdin() -> anyhow::Result<String> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
@@ -265,6 +341,48 @@ async fn run() -> anyhow::Result<()> {
             }
             let users: Vec<UserSummary> = resp.json().await?;
             print!("{}", render_users(&users));
+        }
+        Command::LinkIdentity(LinkIdentityArgs {
+            provider,
+            subject,
+            username,
+            token: TokenArg { token },
+        }) => {
+            let resp = client
+                .post(join_url(&cli.url, "/admin/identities"))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "provider": provider,
+                    "subject": subject,
+                    "username": username,
+                }))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!(link_identity_error_message(status, &body));
+            }
+        }
+        Command::UnlinkIdentity(UnlinkIdentityArgs {
+            provider,
+            subject,
+            token: TokenArg { token },
+        }) => {
+            let resp = client
+                .delete(join_url(&cli.url, "/admin/identities"))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "provider": provider,
+                    "subject": subject,
+                }))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!(unlink_identity_error_message(status, &body));
+            }
         }
     }
 
