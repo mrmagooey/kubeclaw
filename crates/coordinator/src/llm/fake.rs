@@ -46,7 +46,7 @@ impl LlmProvider for FakeLlm {
         self.requests
             .lock()
             .expect("FakeLlm requests mutex poisoned")
-            .push(req.clone());
+            .push(req);
         let mut turns = self.turns.lock().expect("FakeLlm mutex poisoned");
         let events = turns
             .pop_front()
@@ -133,6 +133,28 @@ mod tests {
                 .map(|r| r.max_tokens)
                 .collect::<Vec<_>>(),
             vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_is_recorded_even_when_the_call_then_errors_on_an_empty_script() {
+        // A later task relies on this: even the call that discovers the
+        // script is empty and errors must still show up in requests(), so
+        // a test can assert on what was sent right up to the failure.
+        let fake = FakeLlm::scripted(vec![]);
+        let mut req = empty_request();
+        req.max_tokens = 99;
+        let err = match fake.complete(req).await {
+            Ok(_) => panic!("an empty script must error, not succeed"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("no more scripted turns"));
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .map(|r| r.max_tokens)
+                .collect::<Vec<_>>(),
+            vec![99]
         );
     }
 }

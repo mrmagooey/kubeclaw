@@ -159,8 +159,10 @@ struct ToolBlockState {
 /// `content_block_start`, an in-progress tool-call fragment) — this is a
 /// real outcome, not a placeholder for "unimplemented". `message_start`
 /// carries the provider's usage count for this turn's prompt and yields
-/// `StreamEvent::Usage`; `Ok(None)` only if it arrives with no `usage` at
-/// all (the malformed-event tests exercise this).
+/// `StreamEvent::Usage` — except it too can decode to `Ok(None)`, in two
+/// cases: no `usage` object at all, or a usage field present but not a
+/// valid non-negative integer (logged via `tracing::warn!` and treated as
+/// unmeasured rather than undercounted).
 ///
 /// A pure function deliberately: it takes the already-read text of one
 /// event and the running `tool_blocks` accumulator, and returns without
@@ -252,16 +254,49 @@ fn decode_sse_event(
             // `input_tokens` plus both cache fields: a cache write or read
             // is still prompt content the provider charged against this
             // turn's context window, so all three count toward the budget
-            // this event exists to report. Absent fields (no caching used)
-            // default to 0 rather than erroring — most turns have none.
+            // this event exists to report.
+            //
+            // Three outcomes per field, not two:
+            //   - absent (JSON null, or the key missing entirely) counts as
+            //     0 — most turns carry no cache fields at all, and that's
+            //     not a malformed response.
+            //   - present and a valid non-negative integer counts as itself.
+            //   - present but NOT a valid non-negative integer (a float, a
+            //     negative number, a string, ...) means the usage payload
+            //     as a whole is unmeasured: `unwrap_or(0)` would silently
+            //     undercount the prompt and let an oversized turn slip past
+            //     a later compaction check, so instead we warn and return
+            //     `Ok(None)` — no Usage event — leaving the caller to fall
+            //     back to its own (coarser, but honest) chars/4 estimate.
+            //     This must not be an `Err`: a malformed usage number is
+            //     not a reason to fail the whole LLM call.
             let usage = &value["message"]["usage"];
             if usage.is_null() {
                 return Ok(None);
             }
-            let field = |k: &str| usage[k].as_u64().unwrap_or(0);
-            let total = field("input_tokens")
-                + field("cache_creation_input_tokens")
-                + field("cache_read_input_tokens");
+            let mut total: u64 = 0;
+            for key in [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ] {
+                let field = &usage[key];
+                if field.is_null() {
+                    continue;
+                }
+                match field.as_u64() {
+                    Some(n) => total += n,
+                    None => {
+                        tracing::warn!(
+                            field = key,
+                            value = %field,
+                            "message_start.usage field is present but not a valid \
+                             non-negative integer; treating usage as unmeasured"
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
             Ok(Some(StreamEvent::Usage {
                 input_tokens: u32::try_from(total).unwrap_or(u32::MAX),
             }))
@@ -514,6 +549,51 @@ mod tests {
         assert_eq!(
             decode_sse_event(&ev, &mut blocks).unwrap(),
             Some(StreamEvent::Usage { input_tokens: 7 })
+        );
+    }
+
+    #[test]
+    fn message_start_usage_with_a_non_integer_field_is_treated_as_unmeasured() {
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 100.5}}
+            }),
+        );
+        assert_eq!(decode_sse_event(&ev, &mut blocks).unwrap(), None);
+    }
+
+    #[test]
+    fn message_start_usage_with_a_negative_field_is_treated_as_unmeasured() {
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": -1}}
+            }),
+        );
+        assert_eq!(decode_sse_event(&ev, &mut blocks).unwrap(), None);
+    }
+
+    #[test]
+    fn message_start_usage_positive_control_same_fixture_with_a_valid_integer() {
+        // Same fixture shape as the two malformed-field tests above, with a
+        // valid value — a positive control proving those two fail because
+        // of the bad field value, not because the fixture itself is wrong.
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 100}}
+            }),
+        );
+        assert_eq!(
+            decode_sse_event(&ev, &mut blocks).unwrap(),
+            Some(StreamEvent::Usage { input_tokens: 100 })
         );
     }
 
