@@ -14,17 +14,11 @@ use sqlx::postgres::PgPoolOptions;
 use tonic::transport::Server;
 use uuid::Uuid;
 
-/// Hard cap on conversation history length (M2a spec §2). Not part of the
-/// manifest's env surface -- unlike everything `CoordinatorConfig` reads,
-/// this has never needed to vary between installs, so it stays a constant
-/// rather than a config knob for a value that never changes.
-const HISTORY_CAP: usize = 500;
-
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
 
-/// Request timeout for every capability (MCP) call. Same reasoning as
-/// `HISTORY_CAP` -- not a config knob because it has never needed to vary
-/// between installs.
+/// Request timeout for every capability (MCP) call. Not a config knob --
+/// unlike everything `CoordinatorConfig` reads, this has never needed to
+/// vary between installs.
 const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// TTL on the identity token minted per capability call. Short-lived by
@@ -165,6 +159,16 @@ fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
 }
 
 async fn run_server() -> anyhow::Result<()> {
+    // Validated FIRST, before any DB or network work (spec §8, D3): a
+    // deployment configured with an unusable window should fail fast at
+    // startup, not partway through its first turn once `TurnDeps` is
+    // already built and traffic is already flowing.
+    let context_window_tokens = kubeclaw_coordinator::turn::context::parse_context_window(
+        std::env::var("KUBECLAW_CONTEXT_WINDOW_TOKENS")
+            .ok()
+            .as_deref(),
+    )?;
+
     let config = CoordinatorConfig::from_env()?;
 
     let pool = PgPoolOptions::new()
@@ -304,7 +308,7 @@ async fn run_server() -> anyhow::Result<()> {
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
-        history_cap: HISTORY_CAP,
+        context_window_tokens,
         oidc,
     });
 

@@ -453,7 +453,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         keyring: Some(keyring.clone()),
         capability_token_ttl: TTL,
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc: None,
     };
 

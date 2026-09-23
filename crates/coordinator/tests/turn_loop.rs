@@ -10,7 +10,7 @@ use kubeclaw_coordinator::turn::{
 };
 use kubeclaw_coordinator::FakeCapability;
 use kubeclaw_coordinator::RouteOutcome;
-use kubeclaw_store::conversation::{append_message, load_or_create_conversation};
+use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -279,7 +279,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc: None,
     };
     let ctx = TurnContext {
@@ -326,9 +326,10 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
     assert_eq!(error, None);
     assert_eq!(sink.chunks.lock().unwrap().join(""), "hello world");
 
-    let history = kubeclaw_store::conversation::conversation_history(&pool, conv, 100)
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
         .await
-        .expect("history");
+        .expect("history")
+        .messages;
     assert!(
         history.len() >= 3,
         "user, assistant(tool_call), tool result, assistant(text) all persisted"
@@ -444,7 +445,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc: None,
     };
     let ctx = TurnContext {
@@ -474,9 +475,10 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
     .expect("run_turn must not hang")
     .expect("run_turn");
 
-    let history = kubeclaw_store::conversation::conversation_history(&pool, conv, 100)
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
         .await
-        .unwrap();
+        .unwrap()
+        .messages;
     let tool_result = history
         .iter()
         .rev()
@@ -501,97 +503,6 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
     assert_eq!(
         deny_count, 1,
         "re-authorization at step 9 must write its own deny audit row"
-    );
-}
-
-#[tokio::test]
-async fn run_turn_surfaces_a_history_cap_overflow_as_a_turn_error_without_calling_the_llm() {
-    let (pool, _container) = test_pool().await;
-    let carol = insert_user(&pool, "carol").await;
-    insert_channel(&pool, "chan-c").await;
-    grant_role(&pool, "user", &carol.0.to_string(), "invoke", "tool:*").await;
-    grant_role(&pool, "channel_instance", "chan-c", "invoke", "tool:*").await;
-
-    let conv = load_or_create_conversation(&pool, "chan-c", "thread-1")
-        .await
-        .unwrap();
-    // Two messages already on record; a cap of 1 must overflow.
-    append_message(
-        &pool,
-        conv,
-        "user",
-        &serde_json::json!({"text": "one"}),
-        None,
-    )
-    .await
-    .unwrap();
-    append_message(
-        &pool,
-        conv,
-        "assistant",
-        &serde_json::json!({"text": "two"}),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let llm = FakeLlm::scripted(vec![vec![
-        StreamEvent::TextDelta("unreachable".to_string()),
-        StreamEvent::End {
-            stop_reason: "end_turn".to_string(),
-        },
-    ]]);
-    let capturing = Arc::new(CapturingLlm {
-        inner: llm,
-        seen_tool_names: Mutex::new(Vec::new()),
-    });
-
-    let sink = Arc::new(RecordingSink::default());
-    let deps = TurnDeps {
-        pool: pool.clone(),
-        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
-        llm: capturing.clone(),
-        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
-        outbound: sink.clone(),
-        builtins: vec![],
-        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
-        keyring: None,
-        capability_token_ttl: std::time::Duration::from_secs(60),
-        model: "test-model".to_string(),
-        history_cap: 1, // already exceeded by the two messages above
-        oidc: None,
-    };
-    let ctx = TurnContext {
-        conversation: conv,
-        principal: carol,
-        channel_instance: "chan-c".to_string(),
-        conversation_ref: "thread-1".to_string(),
-        turn_id: TurnId("t-3".to_string()),
-    };
-
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("three".to_string())),
-    )
-    .await
-    .expect("run_turn must not hang")
-    .expect("run_turn itself must not error");
-
-    let (_, error) = sink
-        .ended
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("send_end was called");
-    assert!(
-        error.is_some(),
-        "a cap overflow must surface as a turn error"
-    );
-    // Positive control: the LLM was never called with a silently truncated
-    // history -- proves this returned early rather than proceeding.
-    assert!(
-        capturing.seen_tool_names.lock().unwrap().is_empty(),
-        "must not call the LLM once history exceeds the cap"
     );
 }
 
@@ -672,7 +583,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 1000,
+        context_window_tokens: 200_000,
         oidc: None,
     };
     let ctx = TurnContext {
@@ -753,7 +664,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc: None,
     };
     let ctx = TurnContext {

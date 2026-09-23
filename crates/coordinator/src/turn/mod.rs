@@ -17,7 +17,8 @@ use futures::StreamExt;
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::conversation::{
-    append_message, conversation_history, Message as StoreMessage, Role as StoreRole,
+    append_message, insert_summary_if_newer, load_context, LoadedContext, Role as StoreRole,
+    StoredMessage,
 };
 use kubeclaw_store::PrincipalId;
 use std::sync::Arc;
@@ -91,9 +92,16 @@ pub struct TurnDeps {
     /// TTL stamped on every identity token minted for a capability call.
     pub capability_token_ttl: std::time::Duration,
     pub model: String,
-    /// Hard cap on conversation history length. Exceeding it is a turn
-    /// error, never a silent truncation (M2a spec §2).
-    pub history_cap: usize,
+    /// The context window (in tokens) this turn's prompts are sized
+    /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
+    /// of erroring once history grows past a hard row count, the turn loop
+    /// now compacts older history into a persisted summary whenever the
+    /// estimated prompt size crosses `context::threshold(context_window_tokens)`,
+    /// so a long-running conversation never has to fail merely because it
+    /// is long. `context::parse_context_window` is the only validator --
+    /// refuses anything below `context::MIN_CONTEXT_WINDOW_TOKENS` -- so by
+    /// the time a `TurnDeps` exists this is already known-sane.
+    pub context_window_tokens: u32,
     /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
     /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
     /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
@@ -101,49 +109,6 @@ pub struct TurnDeps {
     /// that case, and a `signed_payload` presented with no verifier
     /// configured is treated as unverifiable, never as absent.
     pub oidc: Option<Arc<crate::auth::OidcVerifier>>,
-}
-
-#[derive(Clone, Copy)]
-enum RoleTag {
-    User,
-    Assistant,
-    Tool,
-}
-
-fn history_to_transcript(history: Vec<StoreMessage>) -> Vec<(RoleTag, serde_json::Value)> {
-    history
-        .into_iter()
-        .map(|m| {
-            let tag = match m.role {
-                StoreRole::User => RoleTag::User,
-                StoreRole::Assistant => RoleTag::Assistant,
-                StoreRole::Tool => RoleTag::Tool,
-            };
-            (tag, m.content)
-        })
-        .collect()
-}
-
-fn build_messages(transcript: &[(RoleTag, serde_json::Value)]) -> Vec<Message> {
-    transcript
-        .iter()
-        .map(|(tag, content)| Message {
-            role: match tag {
-                RoleTag::User => Role::User,
-                RoleTag::Assistant => Role::Assistant,
-                RoleTag::Tool => Role::Tool,
-            },
-            content: content.clone(),
-        })
-        .collect()
-}
-
-fn role_str(tag: RoleTag) -> &'static str {
-    match tag {
-        RoleTag::User => "user",
-        RoleTag::Assistant => "assistant",
-        RoleTag::Tool => "tool",
-    }
 }
 
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
@@ -360,6 +325,149 @@ async fn run_one_tool_call(
 /// of the model's output.
 pub const MAX_TURN_ITERATIONS: usize = 25;
 
+/// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
+/// step 7 comment) into `rendered` immediately before the first tail
+/// message whose id is greater than `hook_mark`, or at the end if there is
+/// none. `hook_mark` is captured once, right after this turn's on_turn_pre
+/// hooks ran and before its loop appends anything, so injected context
+/// always lands next to the turn it was gathered for -- pinned there on
+/// every prompt this turn builds, rather than drifting to the end of a
+/// tail that keeps growing as the tool-call loop appends more rows.
+/// `rendered` must be `context::render(&ctxw.messages, window)` for the
+/// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
+fn splice_prompt(
+    ctxw: &LoadedContext,
+    rendered: &[Message],
+    hook_mark: i64,
+    injected: &[serde_json::Value],
+) -> Vec<Message> {
+    let mut prompt = Vec::new();
+    if let Some(s) = &ctxw.summary {
+        prompt.push(context::frame_summary(&s.content));
+    }
+    let split = ctxw
+        .messages
+        .iter()
+        .position(|m| m.id > hook_mark)
+        .unwrap_or(rendered.len());
+    prompt.extend(rendered[..split].iter().cloned());
+    prompt.extend(injected.iter().map(|v| Message {
+        role: Role::User,
+        content: v.clone(),
+    }));
+    prompt.extend(rendered[split..].iter().cloned());
+    prompt
+}
+
+/// Builds this iteration's prompt and enforces the compaction rule (spec
+/// §7) before every LLM call: if the estimated size is over
+/// `context::threshold(window)`, compact once and rebuild from a freshly
+/// reloaded `ctxw` -- never drifting from what a later turn will load --
+/// then fail the turn if it is STILL over threshold
+/// (`context::IRREDUCIBLE_ERROR`, D11b) rather than silently truncating.
+/// At most one compaction attempt per call: `compact` itself already folds
+/// as much as `context::choose_cut` can safely cut, so a prompt that is
+/// still over threshold right after a fresh compaction is a genuine
+/// anomaly (pathological hook context or tool catalog, spec §7), not
+/// something a second attempt would fix.
+async fn build_prompt(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &mut LoadedContext,
+    window: u32,
+    hook_mark: i64,
+    injected: &[serde_json::Value],
+    tool_defs: &[ToolDef],
+) -> anyhow::Result<Vec<Message>> {
+    for pass in 0..2 {
+        let rendered = context::render(&ctxw.messages, window);
+        let summary_msg = ctxw
+            .summary
+            .as_ref()
+            .map(|s| context::frame_summary(&s.content));
+        let e = context::estimate(
+            summary_msg.as_ref(),
+            &ctxw.messages,
+            &rendered,
+            ctxw.summary.as_ref().map(|s| s.inserted_after),
+            injected,
+            tool_defs,
+        );
+        if e <= context::threshold(window) {
+            return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
+        }
+        if pass == 1 {
+            anyhow::bail!(context::IRREDUCIBLE_ERROR);
+        }
+        compact(deps, ctx, ctxw, window, e).await?;
+        *ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    }
+    unreachable!("the loop above always returns or bails on its second pass")
+}
+
+/// Folds the oldest safe-to-cut prefix of `ctxw.messages` into an updated,
+/// persisted summary (spec §7 step 2). Incremental by construction (D6):
+/// the summarize request is `[frame(previous summary)?] +
+/// render(tail[..cut], window)`, so its cost is proportional to the new
+/// content since the last compaction, never the whole history over again.
+/// `insert_summary_if_newer` returning `false` (another turn already
+/// compacted at least this far) is not an error here -- the caller reloads
+/// `ctxw` either way and re-estimates against whatever won the race.
+async fn compact(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &LoadedContext,
+    window: u32,
+    estimate: u64,
+) -> anyhow::Result<()> {
+    let rendered = context::render(&ctxw.messages, window);
+    let cut = context::choose_cut(&ctxw.messages, &rendered, window)
+        .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
+    let mut messages: Vec<Message> = ctxw
+        .summary
+        .iter()
+        .map(|s| context::frame_summary(&s.content))
+        .collect();
+    messages.extend(rendered[..cut].iter().cloned());
+    messages.push(Message {
+        role: Role::User,
+        content: serde_json::json!(context::SUMMARIZE_INSTRUCTION),
+    });
+    let req = CompletionRequest {
+        model: deps.model.clone(),
+        system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()),
+        messages,
+        tools: vec![],
+        max_tokens: context::SUMMARY_MAX_TOKENS,
+    };
+    let mut stream = deps.llm.complete(req).await?;
+    let mut text = String::new();
+    while let Some(ev) = stream.next().await {
+        if let StreamEvent::TextDelta(d) = ev? {
+            text.push_str(&d);
+        }
+    }
+    anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
+    let covers_through = ctxw.messages[cut - 1].id;
+    let won = insert_summary_if_newer(
+        &deps.pool,
+        ctx.conversation,
+        &text,
+        covers_through,
+        i32::try_from(estimate).unwrap_or(i32::MAX),
+    )
+    .await?;
+    if won {
+        tracing::info!(
+            conversation = %ctx.conversation.0,
+            covers_through,
+            estimate,
+            "conversation compacted"
+        );
+    }
+    Ok(())
+}
+
 /// The body of a turn (architecture §7 steps 5-10), returning the final
 /// assistant text on success. Every fallible step propagates via `?` --
 /// `run_turn` below is the *only* place that turns an `Err` here into a
@@ -426,26 +534,26 @@ async fn run_turn_body(
     // `HookKind::OnAttachment` is fully implemented and unit-tested
     // (`capability_hooks.rs`); wiring it in here is a one-line call once an
     // attachment payload reaches this point.
+    // Injected context is never persisted via `append_message` -- it is a
+    // per-turn contribution from the capability, not part of the stored
+    // conversation history: a stale or since-revoked hook's output must
+    // not leak into later turns. It is instead spliced into every prompt
+    // this turn builds, by `splice_prompt` via `hook_mark` below.
     let injected_context =
         hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?;
 
-    let history = conversation_history(&deps.pool, ctx.conversation, deps.history_cap)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "conversation history exceeds the configured cap of {}: {e}",
-                deps.history_cap
-            )
-        })?;
-    let mut transcript = history_to_transcript(history);
-    // Injected context is appended in the order `run_hooks` returned it,
-    // never persisted via `append_message` -- it is a per-turn contribution
-    // from the capability, not part of the stored conversation history a
-    // stale or since-revoked hook's output should not leak into later
-    // turns.
-    for content in injected_context {
-        transcript.push((RoleTag::User, content));
-    }
+    // What this turn prompts with (spec §3/§7): the latest persisted
+    // summary, if any, plus every message after it. Kept in memory and
+    // pushed onto as the loop below appends rows, so ids and cut indices
+    // always refer to real, already-committed rows -- and reloaded wholesale
+    // after a compaction rather than patched in place, so it can never
+    // drift from what a later turn (or this one, on its next prompt) would
+    // load fresh from the database.
+    let mut ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    // Pinned once, before this turn's loop appends anything -- see
+    // `splice_prompt`'s doc comment for why injected hook context is
+    // spliced at this point rather than the end of a growing tail.
+    let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
 
     deps.outbound
         .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
@@ -464,11 +572,22 @@ async fn run_turn_body(
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
         // the broker inside the provider impl (Task 3); this loop never
-        // sees a provider API key.
+        // sees a provider API key. `build_prompt` compacts inline, before
+        // this call, whenever the estimate crosses the threshold (spec §7).
+        let messages = build_prompt(
+            deps,
+            ctx,
+            &mut ctxw,
+            deps.context_window_tokens,
+            hook_mark,
+            &injected_context,
+            &tool_defs,
+        )
+        .await?;
         let req = CompletionRequest {
             model: deps.model.clone(),
             system: None,
-            messages: build_messages(&transcript),
+            messages,
             tools: tool_defs.clone(),
             max_tokens: 4096,
         };
@@ -476,6 +595,11 @@ async fn run_turn_body(
 
         let mut turn_text = String::new();
         let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        // The provider's own count of this call's prompt size (spec §7 step
+        // 4) -- `None` if the provider sent no `Usage` event (a malformed
+        // usage block, per T2), in which case `append_message` below stores
+        // `NULL` and the next `estimate` falls back to chars/4 for this row.
+        let mut measured: Option<i32> = None;
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::TextDelta(delta) => {
@@ -490,7 +614,12 @@ async fn run_turn_body(
                     tool_calls.push((id, name, arguments));
                 }
                 StreamEvent::End { .. } => {}
-                StreamEvent::Usage { .. } => {}
+                StreamEvent::Usage { input_tokens } => {
+                    // Saturating, not wrapping: `prompt_tokens` is `i32` in
+                    // the store (spec T1), and a `u32` input_tokens count
+                    // above `i32::MAX` must clamp rather than go negative.
+                    measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
+                }
             }
         }
         final_text.push_str(&turn_text);
@@ -514,15 +643,25 @@ async fn run_turn_body(
             );
         }
         let assistant_content = serde_json::json!(assistant_blocks);
-        append_message(
+        let assistant_id = append_message(
             &deps.pool,
             ctx.conversation,
-            role_str(RoleTag::Assistant),
+            "assistant",
             &assistant_content,
-            None,
+            measured,
         )
         .await?;
-        transcript.push((RoleTag::Assistant, assistant_content));
+        // Pushed onto the in-memory tail with the row's real id and the
+        // measured usage that row was just persisted with -- `estimate`'s
+        // next call needs both: the id to know this row is a valid anchor
+        // (not measured against a now-stale, pre-compaction prompt), and
+        // the token count to use as that anchor.
+        ctxw.messages.push(StoredMessage {
+            id: assistant_id,
+            role: StoreRole::Assistant,
+            content: assistant_content,
+            prompt_tokens: measured,
+        });
 
         if tool_calls.is_empty() {
             return Ok(final_text);
@@ -541,15 +680,14 @@ async fn run_turn_body(
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
             let tool_content = serde_json::json!([tool_result_block(&id, &result)]);
-            append_message(
-                &deps.pool,
-                ctx.conversation,
-                role_str(RoleTag::Tool),
-                &tool_content,
-                None,
-            )
-            .await?;
-            transcript.push((RoleTag::Tool, tool_content));
+            let tool_id =
+                append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await?;
+            ctxw.messages.push(StoredMessage {
+                id: tool_id,
+                role: StoreRole::Tool,
+                content: tool_content,
+                prompt_tokens: None,
+            });
         }
     }
 

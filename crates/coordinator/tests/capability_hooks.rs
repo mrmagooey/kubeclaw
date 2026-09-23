@@ -190,7 +190,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
         keyring: Some(keyring),
         capability_token_ttl: TTL,
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc: None,
     }
 }

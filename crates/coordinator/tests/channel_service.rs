@@ -295,7 +295,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);

@@ -1,0 +1,982 @@
+//! Compaction in the turn loop (Task 5, docs/specs/2026-09-22-v2-context-window.md
+//! §7): before every LLM call, the turn loop estimates the prompt size and,
+//! once it crosses `context::threshold(window)`, folds older history into a
+//! persisted summary and rebuilds from the database. `window` throughout
+//! this file is 64_000 (`context::MIN_CONTEXT_WINDOW_TOKENS`), so
+//! `threshold` is 48_000 -- small enough that a handful of scripted
+//! `Usage` values can cross it directly, with no need to construct
+//! character-sized fixtures.
+
+use kubeclaw_broker::KeyRing;
+use kubeclaw_coordinator::ids::{ConversationId, TurnId};
+use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
+use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, Message, Role, StreamEvent};
+use kubeclaw_coordinator::turn::context::{SUMMARIZE_SYSTEM_PROMPT, SUMMARY_FRAME};
+use kubeclaw_coordinator::turn::{
+    run_turn, OutboundSink, TurnContext, TurnDeps, TURN_ERROR_MESSAGE,
+};
+use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
+use kubeclaw_store::conversation::{
+    append_message, insert_summary_if_newer, load_or_create_conversation,
+};
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+// ---------- fixtures (copied from turn_loop.rs -- this repo's convention
+// is per-test-file fixtures, not a shared test-support crate) ----------
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(id)
+    .bind(username)
+    .bind(format!("{username}@example.com"))
+    .execute(pool)
+    .await
+    .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn insert_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
+         VALUES ($1, $2, 'brokered', false, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ($1, $2, '{}'::jsonb, NULL, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+async fn insert_tool(pool: &PgPool, name: &str) {
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
+         VALUES ($1, $2, $3, '{}'::jsonb, '{}', '{}'::jsonb, 30, false)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("test tool {name}"))
+    .execute(pool).await.expect("insert tool_manifest");
+}
+
+async fn grant_role(
+    pool: &PgPool,
+    subject_kind: &str,
+    subject_id: &str,
+    verb: &str,
+    resource: &str,
+) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .expect("insert role_binding");
+}
+
+/// Grants `resource` to `principal` AND to `channel_instance`'s ceiling
+/// (architecture §7 step 6: effective access is grants ∩ ceiling).
+async fn grant(pool: &PgPool, principal: &PrincipalId, channel_instance: &str, resource: &str) {
+    grant_role(pool, "user", &principal.0.to_string(), "invoke", resource).await;
+    grant_role(
+        pool,
+        "channel_instance",
+        channel_instance,
+        "invoke",
+        resource,
+    )
+    .await;
+}
+
+async fn seed_capability(pool: &PgPool, name: &str, endpoint: &str, hooks: &[&str]) {
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+         VALUES ($1, $2, $3, '{}', $4)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(endpoint)
+    .bind(hooks)
+    .execute(pool)
+    .await
+    .expect("insert capability_manifest");
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    ended: Mutex<Option<(String, Option<String>)>>,
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for RecordingSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
+    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, _text_delta: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _turn_id: &str,
+        text: &str,
+        error: Option<String>,
+    ) -> anyhow::Result<RouteOutcome> {
+        *self.ended.lock().unwrap() = Some((text.to_string(), error));
+        Ok(RouteOutcome::Delivered)
+    }
+}
+
+// ---------- turn-scripting helpers (task-5 brief) ----------
+
+fn reply(text: &str, usage: u32) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::Usage {
+            input_tokens: usage,
+        },
+        StreamEvent::TextDelta(text.to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]
+}
+
+fn summary(text: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta(text.to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]
+}
+
+fn first_text(req: &CompletionRequest) -> String {
+    req.messages[0]
+        .content
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Every `TurnDeps` field this file's tests never vary, at a 64_000-token
+/// window (threshold 48_000) -- the brief's chosen size, small enough that
+/// scripted `Usage` values cross it directly. Individual tests override
+/// `jobs`/`keyring`/`capabilities` by mutating the returned struct (its
+/// fields are all `pub`), rather than parameterising this constructor for
+/// cases most tests never need.
+fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> TurnDeps {
+    TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm,
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound,
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 64_000,
+        oidc: None,
+    }
+}
+
+fn turn_ctx(
+    conv: ConversationId,
+    principal: PrincipalId,
+    chan: &str,
+    turn_id: &str,
+) -> TurnContext {
+    TurnContext {
+        conversation: conv,
+        principal,
+        channel_instance: chan.to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId(turn_id.to_string()),
+    }
+}
+
+async fn setup_conv(pool: &PgPool, chan: &str) -> (PrincipalId, ConversationId) {
+    let principal = insert_user(pool, chan).await;
+    insert_channel(pool, chan).await;
+    let conv = load_or_create_conversation(pool, chan, "thread-1")
+        .await
+        .expect("load_or_create_conversation");
+    (principal, conv)
+}
+
+async fn run(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_turn(deps, ctx, Some(user_message.to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error -- failures surface via send_end");
+}
+
+async fn summary_count(pool: &PgPool, conv: ConversationId) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM conversation_summary WHERE conversation_id = $1")
+        .bind(conv.0)
+        .fetch_one(pool)
+        .await
+        .expect("count conversation_summary")
+}
+
+/// Sets up conversation B from test 1's scenario -- a first turn whose
+/// usage (60_000) crosses the 48_000 threshold on the SECOND turn, folding
+/// the first turn's user message into a persisted summary. Shared by tests
+/// 2 and 3, which both start from "the turn right after a compaction".
+async fn conversation_after_first_compaction(
+    pool: &PgPool,
+    chan: &str,
+) -> (PrincipalId, ConversationId) {
+    let (principal, conv) = setup_conv(pool, chan).await;
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        reply("a", 60_000),
+        summary("SUMMARY: earlier"),
+        reply("b", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(pool, fake, sink);
+    run(&deps, turn_ctx(conv, principal, chan, "t-1"), "one").await;
+    run(&deps, turn_ctx(conv, principal, chan, "t-2"), "two").await;
+    (principal, conv)
+}
+
+/// Mirrors `reference/fake-llm`'s `validate_wire_shape` (spec §9): every
+/// `tool_result` block must pair with a `tool_use` block on the nearest
+/// preceding assistant message, walking back over the run of Tool/User
+/// rows in between (one parallel call's several results, or a message a
+/// compaction cut left adjacent). A cut that ever split a `tool_use` from
+/// its result -- the exact thing `context::safe_cuts` exists to forbid --
+/// would show up here as an unpaired id.
+fn assert_tool_results_are_paired(messages: &[Message]) {
+    for (i, m) in messages.iter().enumerate() {
+        if m.role != Role::Tool {
+            continue;
+        }
+        let Some(blocks) = m.content.as_array() else {
+            continue;
+        };
+        for block in blocks {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let id = block["tool_use_id"]
+                .as_str()
+                .expect("tool_result block missing tool_use_id");
+            let mut j = i;
+            while j > 0 && messages[j - 1].role != Role::Assistant {
+                j -= 1;
+            }
+            let paired = j > 0
+                && messages[j - 1]
+                    .content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|b| b["type"] == "tool_use" && b["id"].as_str() == Some(id));
+            assert!(
+                paired,
+                "message {i}: tool_result {id:?} has no matching tool_use on the nearest \
+                 preceding assistant message"
+            );
+        }
+    }
+}
+
+// ---------- tests ----------
+
+#[tokio::test]
+async fn below_the_threshold_nothing_is_folded_above_it_everything_old_is() {
+    let (pool, _container) = test_pool().await;
+
+    // Conversation A: usage (1_000, then 10) never approaches the 48_000
+    // threshold, so nothing is ever compacted.
+    {
+        let (alice, conv) = setup_conv(&pool, "chan-a").await;
+        let fake = Arc::new(FakeLlm::scripted(vec![reply("a", 1_000), reply("b", 10)]));
+        let sink = Arc::new(RecordingSink::default());
+        let deps = deps_with(&pool, fake.clone(), sink);
+        run(&deps, turn_ctx(conv, alice, "chan-a", "t-1"), "one").await;
+        run(&deps, turn_ctx(conv, alice, "chan-a", "t-2"), "two").await;
+
+        assert_eq!(
+            summary_count(&pool, conv).await,
+            0,
+            "under threshold: no compaction"
+        );
+        let last = fake.requests().last().cloned().expect("a request was sent");
+        assert!(
+            last.messages
+                .iter()
+                .any(|m| m.content.as_str() == Some("one")),
+            "turn 1's user text must still be present when nothing was ever compacted"
+        );
+    }
+
+    // Conversation B: usage crosses the threshold on turn 2, so turn 2 is
+    // preceded by a scripted summarize call (compaction happens before the
+    // main call, spec §7).
+    {
+        let (bob, conv) = setup_conv(&pool, "chan-b").await;
+        let fake = Arc::new(FakeLlm::scripted(vec![
+            reply("a", 60_000),
+            summary("SUMMARY: earlier"),
+            reply("b", 10),
+        ]));
+        let sink = Arc::new(RecordingSink::default());
+        let deps = deps_with(&pool, fake.clone(), sink);
+        run(&deps, turn_ctx(conv, bob, "chan-b", "t-1"), "one").await;
+        run(&deps, turn_ctx(conv, bob, "chan-b", "t-2"), "two").await;
+
+        assert_eq!(
+            summary_count(&pool, conv).await,
+            1,
+            "over threshold on turn 2: exactly one compaction"
+        );
+
+        let reqs = fake.requests();
+        let main_after_summarize = reqs.last().expect("a request was sent");
+        assert!(
+            first_text(main_after_summarize).starts_with(SUMMARY_FRAME),
+            "the request after compaction must start with the framed summary"
+        );
+        assert!(
+            !main_after_summarize
+                .messages
+                .iter()
+                .any(|m| m.content.as_str() == Some("one")),
+            "the folded user message must not appear verbatim any more"
+        );
+
+        let message_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1")
+                .bind(conv.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            message_count, 4,
+            "compaction must not delete the original rows"
+        );
+
+        let summarize_req = &reqs[1];
+        assert_eq!(
+            summarize_req.system.as_deref(),
+            Some(SUMMARIZE_SYSTEM_PROMPT)
+        );
+        assert!(summarize_req.tools.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_later_turn_below_the_threshold_still_starts_with_the_summary() {
+    let (pool, _container) = test_pool().await;
+    let (bob, conv) = conversation_after_first_compaction(&pool, "chan-b").await;
+
+    // No summarize entry scripted: if the turn loop attempted a second
+    // compaction, FakeLlm's queue would error rather than silently repeat
+    // the last turn -- so this also proves there is no compaction loop.
+    let fake = Arc::new(FakeLlm::scripted(vec![reply("c", 10)]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(&pool, fake.clone(), sink.clone());
+    run(&deps, turn_ctx(conv, bob, "chan-b", "t-3"), "three").await;
+
+    // The turn must succeed via its single scripted main call -- not, say,
+    // consume that one scripted reply as an accidental compaction response
+    // and then fail for lack of a second (a stale anchor treating turn 1's
+    // 60_000-token row as still valid would misfire exactly this way).
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(
+        error, None,
+        "a later turn below threshold must not attempt to compact"
+    );
+    assert_eq!(
+        fake.requests().len(),
+        1,
+        "below threshold: exactly the one main call, no compaction attempt"
+    );
+
+    let req = &fake.requests()[0];
+    assert!(
+        first_text(req).starts_with(SUMMARY_FRAME),
+        "a later turn, even below threshold, must still start with the framed summary"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_after_a_compaction_does_not_compact_again() {
+    let (pool, _container) = test_pool().await;
+    let (bob, conv) = conversation_after_first_compaction(&pool, "chan-b").await;
+
+    let fake = Arc::new(FakeLlm::scripted(vec![reply("c", 10)]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(&pool, fake.clone(), sink.clone());
+    run(&deps, turn_ctx(conv, bob, "chan-b", "t-3"), "three").await;
+
+    assert_eq!(
+        summary_count(&pool, conv).await,
+        1,
+        "the turn right after a compaction must not compact again"
+    );
+    // A wrongly-used stale anchor (the 60_000-token row from turn 1) would
+    // have pushed the estimate back over threshold, attempting a second
+    // compaction call before the main one -- so more than one request, or
+    // an error (the fake had no summarize entry scripted), would show it.
+    assert_eq!(
+        fake.requests().len(),
+        1,
+        "the pre-compaction 60_000-token row must be ignored as an anchor"
+    );
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(
+        error, None,
+        "must not error from an unexpected second compaction"
+    );
+}
+
+#[tokio::test]
+async fn compaction_mid_tool_loop_keeps_a_valid_shape() {
+    let (pool, _container) = test_pool().await;
+    let (mia, conv) = setup_conv(&pool, "chan-c").await;
+    insert_tool(&pool, "echo_tool").await;
+    grant(&pool, &mia, "chan-c", "tool:echo_tool").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "echo_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "echoed"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 1_000,
+            },
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "echo_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 60_000,
+            },
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "echo_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        summary("S"),
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, mia, "chan-c", "t-1"), "go").await;
+
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+    assert_eq!(text, "done");
+
+    let reqs = fake.requests();
+    let last = reqs.last().expect("a request was sent");
+    assert!(
+        first_text(last).starts_with(SUMMARY_FRAME),
+        "the request iteration 3 sent must start with the framed summary"
+    );
+    assert_tool_results_are_paired(&last.messages);
+}
+
+#[tokio::test]
+async fn a_failed_summarize_call_is_a_turn_error_and_writes_no_summary() {
+    let (pool, _container) = test_pool().await;
+    let (nina, conv) = setup_conv(&pool, "chan-d").await;
+
+    // No summarize entry after turn 1's reply: the compact call this
+    // triggers on turn 2 finds the FakeLlm queue empty and errors.
+    let fake = Arc::new(FakeLlm::scripted(vec![reply("a", 60_000)]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(&pool, fake, sink.clone());
+    run(&deps, turn_ctx(conv, nina, "chan-d", "t-1"), "one").await;
+    run(&deps, turn_ctx(conv, nina, "chan-d", "t-2"), "two").await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert_eq!(
+        summary_count(&pool, conv).await,
+        0,
+        "a failed summarize call must leave no conversation_summary row"
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_tool_result_is_capped_in_the_request_but_stored_in_full() {
+    let (pool, _container) = test_pool().await;
+    let (owen, conv) = setup_conv(&pool, "chan-e").await;
+    insert_tool(&pool, "big_tool").await;
+    insert_tool(&pool, "small_tool").await;
+    grant(&pool, &owen, "chan-e", "tool:big_tool").await;
+    grant(&pool, &owen, "chan-e", "tool:small_tool").await;
+
+    let big = "X".repeat(40_000);
+    let small = "Y".repeat(1_000);
+    let mut canned = HashMap::new();
+    canned.insert(
+        "big_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": big}], "isError": false}),
+        ),
+    );
+    canned.insert(
+        "small_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": small}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "big_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        vec![
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "small_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, owen, "chan-e", "t-1"), "go").await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+
+    let reqs = fake.requests();
+    let after_big_tool = &reqs[1];
+    let capped = after_big_tool.messages.iter().any(|m| {
+        m.content.as_array().into_iter().flatten().any(|b| {
+            b["type"] == "tool_result"
+                && b["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("chars elided"))
+        })
+    });
+    assert!(
+        capped,
+        "an oversized tool result must be capped in the request"
+    );
+
+    let stored: serde_json::Value = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool' ORDER BY id ASC LIMIT 1",
+    )
+    .bind(conv.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stored_text = stored[0]["content"].as_str().expect("tool_result content");
+    assert_eq!(
+        stored_text.chars().count(),
+        40_000,
+        "the full result must still be in the database"
+    );
+    assert_eq!(stored_text, big);
+
+    // Control: the 1_000-char result, well under the 32_000-char budget,
+    // reaches a later request byte-identical.
+    let after_small_tool = &reqs[2];
+    let small_untouched =
+        after_small_tool.messages.iter().any(|m| {
+            m.content.as_array().into_iter().flatten().any(|b| {
+                b["type"] == "tool_result" && b["content"].as_str() == Some(small.as_str())
+            })
+        });
+    assert!(
+        small_untouched,
+        "a result within budget must reach the request byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
+    let (pool, _container) = test_pool().await;
+
+    // A fresh conversation with a single user message: `choose_cut` has
+    // nothing safe to cut (index 0 is never a valid cut -- "cutting
+    // nothing is not a compaction"), so a hook injecting 200_000 chars of
+    // context pushes the estimate over threshold with no way to reduce it.
+    {
+        let (pat, conv) = setup_conv(&pool, "chan-f").await;
+        let keyring = KeyRing::generate("test");
+        seed_capability(
+            &pool,
+            "rag",
+            "http://rag.test/mcp",
+            &["kubeclaw/on_turn_pre"],
+        )
+        .await;
+        grant(&pool, &pat, "chan-f", "capability:rag").await;
+
+        let mut results = HashMap::new();
+        results.insert(
+            "kubeclaw/on_turn_pre".to_string(),
+            CallResult {
+                content: serde_json::json!([{"type": "text", "text": "H".repeat(200_000)}]),
+                is_error: false,
+            },
+        );
+        let capabilities = Arc::new(FakeCapability::new(vec![], results));
+
+        let fake = Arc::new(FakeLlm::scripted(vec![]));
+        let sink = Arc::new(RecordingSink::default());
+        let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+        deps.keyring = Some(keyring);
+        deps.capabilities = capabilities;
+        run(&deps, turn_ctx(conv, pat, "chan-f", "t-1"), "hi").await;
+
+        let (_, error) = sink
+            .ended
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("send_end was called");
+        assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+        assert!(
+            fake.requests().is_empty(),
+            "an irreducible prompt must never reach the LLM"
+        );
+    }
+
+    // Control: the same setup with a 1_000-char hook stays under threshold
+    // and completes -- proving the failure above is about the hook's size,
+    // not about hooks or a fresh conversation in general.
+    {
+        let (quinn, conv) = setup_conv(&pool, "chan-g").await;
+        let keyring = KeyRing::generate("test");
+        seed_capability(
+            &pool,
+            "rag2",
+            "http://rag2.test/mcp",
+            &["kubeclaw/on_turn_pre"],
+        )
+        .await;
+        grant(&pool, &quinn, "chan-g", "capability:rag2").await;
+
+        let mut results = HashMap::new();
+        results.insert(
+            "kubeclaw/on_turn_pre".to_string(),
+            CallResult {
+                content: serde_json::json!([{"type": "text", "text": "H".repeat(1_000)}]),
+                is_error: false,
+            },
+        );
+        let capabilities = Arc::new(FakeCapability::new(vec![], results));
+
+        let fake = Arc::new(FakeLlm::scripted(vec![reply("ok", 10)]));
+        let sink = Arc::new(RecordingSink::default());
+        let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+        deps.keyring = Some(keyring);
+        deps.capabilities = capabilities;
+        run(&deps, turn_ctx(conv, quinn, "chan-g", "t-1"), "hi").await;
+
+        let (_, error) = sink
+            .ended
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("send_end was called");
+        assert_eq!(
+            error, None,
+            "a small hook payload must not push the turn over threshold"
+        );
+    }
+
+    // A third shape: a conversation with something safe to cut, so
+    // `compact` itself succeeds (one real summarize call, one persisted
+    // summary row) -- but the 200_000-char hook alone still keeps the
+    // post-compaction estimate over threshold. Spec §7 step 3's "genuine
+    // anomaly" path: the turn must still fail, but only AFTER that one
+    // real compaction, and it must not go on to attempt the main call on
+    // a prompt it already knows is still oversized.
+    {
+        let (rae, conv) = setup_conv(&pool, "chan-i").await;
+        append_message(&pool, conv, "user", &serde_json::json!("u0"), None)
+            .await
+            .unwrap();
+        append_message(
+            &pool,
+            conv,
+            "assistant",
+            &serde_json::json!([{"type": "text", "text": "a0"}]),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let keyring = KeyRing::generate("test");
+        seed_capability(
+            &pool,
+            "rag3",
+            "http://rag3.test/mcp",
+            &["kubeclaw/on_turn_pre"],
+        )
+        .await;
+        grant(&pool, &rae, "chan-i", "capability:rag3").await;
+        let mut results = HashMap::new();
+        results.insert(
+            "kubeclaw/on_turn_pre".to_string(),
+            CallResult {
+                content: serde_json::json!([{"type": "text", "text": "H".repeat(200_000)}]),
+                is_error: false,
+            },
+        );
+        let capabilities = Arc::new(FakeCapability::new(vec![], results));
+
+        // Only the summarize call is scripted -- if the loop wrongly
+        // proceeded to a main call after a post-compaction recheck that
+        // should have failed the turn, FakeLlm's empty queue would still
+        // make it error, but with a SECOND request recorded first.
+        let fake = Arc::new(FakeLlm::scripted(vec![summary("S")]));
+        let sink = Arc::new(RecordingSink::default());
+        let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+        deps.keyring = Some(keyring);
+        deps.capabilities = capabilities;
+        run(&deps, turn_ctx(conv, rae, "chan-i", "t-1"), "hi").await;
+
+        let (_, error) = sink
+            .ended
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("send_end was called");
+        assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+        assert_eq!(
+            summary_count(&pool, conv).await,
+            1,
+            "the one real compaction attempt must still succeed and persist"
+        );
+        assert_eq!(
+            fake.requests().len(),
+            1,
+            "the post-compaction recheck must fail the turn itself, before ever attempting \
+             the main call on a prompt already known to still be oversized"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_racing_turns_stale_anchor_over_estimates_and_does_not_loop() {
+    let (pool, _container) = test_pool().await;
+    let (gwen, conv) = setup_conv(&pool, "chan-h").await;
+
+    // Simulates two turns racing a compaction: `u1`/`a1` are turn A's rows,
+    // already summarized; `a2` is turn B's assistant row, measured against
+    // the pre-compaction prompt but landing in the database after A's
+    // summary insert.
+    let u1 = append_message(&pool, conv, "user", &serde_json::json!("u1"), None)
+        .await
+        .unwrap();
+    append_message(
+        &pool,
+        conv,
+        "assistant",
+        &serde_json::json!([{"type": "text", "text": "a1"}]),
+        Some(60_000),
+    )
+    .await
+    .unwrap();
+    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000)
+        .await
+        .unwrap();
+    assert!(won, "the first summary insert must win");
+    append_message(
+        &pool,
+        conv,
+        "assistant",
+        &serde_json::json!([{"type": "text", "text": "a2"}]),
+        Some(60_000),
+    )
+    .await
+    .unwrap();
+
+    let fake = Arc::new(FakeLlm::scripted(vec![summary("S2"), reply("ok", 10)]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = deps_with(&pool, fake, sink.clone());
+    run(&deps, turn_ctx(conv, gwen, "chan-h", "t-1"), "go").await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(
+        error, None,
+        "the over-estimate must still let the turn succeed"
+    );
+    assert_eq!(
+        summary_count(&pool, conv).await,
+        2,
+        "exactly one extra compaction"
+    );
+
+    // A following turn, with no summarize entry scripted, must not loop --
+    // the anchor by now is this turn's own freshly measured assistant row.
+    let fake2 = Arc::new(FakeLlm::scripted(vec![reply("ok2", 10)]));
+    let sink2 = Arc::new(RecordingSink::default());
+    let deps2 = deps_with(&pool, fake2, sink2.clone());
+    run(&deps2, turn_ctx(conv, gwen, "chan-h", "t-2"), "go again").await;
+    let (_, error2) = sink2
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error2, None, "no loop on the following turn");
+}
+
+#[test]
+fn the_coordinator_refuses_to_start_below_the_minimum_window() {
+    let bin = env!("CARGO_BIN_EXE_kubeclaw-coordinator");
+
+    // Below the minimum: the window check is the first thing `run_server`
+    // does, before any env var `CoordinatorConfig` reads or DB connection,
+    // so this must exit near-instantly regardless of what else this
+    // process's environment happens to have set.
+    let low = std::process::Command::new(bin)
+        .env("KUBECLAW_CONTEXT_WINDOW_TOKENS", "63999")
+        .output()
+        .expect("spawn coordinator");
+    assert!(!low.status.success());
+    assert!(String::from_utf8_lossy(&low.stderr).contains("KUBECLAW_CONTEXT_WINDOW_TOKENS"));
+
+    // Control: at the minimum it gets past the window check. It may still
+    // exit later for lack of a database (or, in an environment that
+    // happens to have one configured, run further still) -- but never
+    // because of the window. `run_server` is not guaranteed to exit on its
+    // own here, so this is bounded with a kill rather than a blocking
+    // `.output()`.
+    let mut child = std::process::Command::new(bin)
+        .env("KUBECLAW_CONTEXT_WINDOW_TOKENS", "64000")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn coordinator");
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = child.kill();
+    let output = child
+        .wait_with_output()
+        .expect("collect coordinator output");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("KUBECLAW_CONTEXT_WINDOW_TOKENS"),
+        "a window at the minimum must never fail on the window check"
+    );
+}

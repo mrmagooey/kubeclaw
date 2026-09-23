@@ -350,10 +350,10 @@ async fn grant_role(
 ///   is the equivalent empty runner.
 /// - `TurnDeps` (`crates/coordinator/src/turn/mod.rs`) has four more fields
 ///   than the brief's sample constructs -- `outbound`, `builtins`, `model`,
-///   `history_cap` -- because `run_turn` needs all of them. `outbound` gets
-///   the `NoopSink` above; `builtins` is empty (these tests never call
-///   `schedule_turn` mid-turn); `model`/`history_cap` are arbitrary but
-///   valid.
+///   `context_window_tokens` -- because `run_turn` needs all of them.
+///   `outbound` gets the `NoopSink` above; `builtins` is empty (these tests
+///   never call `schedule_turn` mid-turn); `model`/`context_window_tokens`
+///   are arbitrary but valid.
 fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
         policy: Arc::new(SqlPolicyEngine::new(pool.clone())),
@@ -373,7 +373,7 @@ fn test_deps(pool: PgPool) -> TurnDeps {
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
         oidc: None,
         pool,
     }
