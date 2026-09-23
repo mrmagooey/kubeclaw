@@ -398,6 +398,7 @@ async fn run_turn_body(
             ctx.conversation,
             "user",
             &serde_json::json!(text),
+            None,
         )
         .await?;
     }
@@ -517,6 +518,7 @@ async fn run_turn_body(
             ctx.conversation,
             role_str(RoleTag::Assistant),
             &assistant_content,
+            None,
         )
         .await?;
         transcript.push((RoleTag::Assistant, assistant_content));
@@ -543,6 +545,7 @@ async fn run_turn_body(
                 ctx.conversation,
                 role_str(RoleTag::Tool),
                 &tool_content,
+                None,
             )
             .await?;
             transcript.push((RoleTag::Tool, tool_content));

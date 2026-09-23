@@ -516,14 +516,21 @@ async fn run_turn_surfaces_a_history_cap_overflow_as_a_turn_error_without_callin
         .await
         .unwrap();
     // Two messages already on record; a cap of 1 must overflow.
-    append_message(&pool, conv, "user", &serde_json::json!({"text": "one"}))
-        .await
-        .unwrap();
+    append_message(
+        &pool,
+        conv,
+        "user",
+        &serde_json::json!({"text": "one"}),
+        None,
+    )
+    .await
+    .unwrap();
     append_message(
         &pool,
         conv,
         "assistant",
         &serde_json::json!({"text": "two"}),
+        None,
     )
     .await
     .unwrap();

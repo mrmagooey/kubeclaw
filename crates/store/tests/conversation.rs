@@ -1,5 +1,6 @@
 use kubeclaw_store::conversation::{
-    append_message, conversation_history, load_conversation, load_or_create_conversation, Role,
+    append_message, conversation_history, insert_summary_if_newer, load_context, load_conversation,
+    load_or_create_conversation, ConversationId, Role,
 };
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
@@ -106,6 +107,7 @@ async fn conversation_history_errors_rather_than_truncates_past_the_cap() {
             conv,
             "user",
             &serde_json::json!({"text": format!("message {i}")}),
+            None,
         )
         .await
         .expect("append message");
@@ -184,6 +186,7 @@ async fn conversation_history_never_returns_more_than_cap_rows_under_concurrent_
                 conv,
                 "user",
                 &serde_json::json!({"text": format!("seed {j}")}),
+                None,
             )
             .await
             .expect("seed message");
@@ -197,6 +200,7 @@ async fn conversation_history_never_returns_more_than_cap_rows_under_concurrent_
                 conv,
                 "user",
                 &serde_json::json!({"text": "the concurrent (cap+1)th message"}),
+                None,
             )
             .await
             .expect("concurrent append")
@@ -213,4 +217,189 @@ async fn conversation_history_never_returns_more_than_cap_rows_under_concurrent_
             );
         }
     }
+}
+
+async fn conv_with(
+    pool: &PgPool,
+    rows: &[(&str, serde_json::Value)],
+) -> (ConversationId, Vec<i64>) {
+    seed_channel_instance(pool, "chan-1").await;
+    let conv = load_or_create_conversation(pool, "chan-1", "C-ctx")
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for (role, content) in rows {
+        ids.push(
+            append_message(pool, conv, role, content, None)
+                .await
+                .unwrap(),
+        );
+    }
+    (conv, ids)
+}
+
+#[tokio::test]
+async fn load_context_without_a_summary_returns_every_message_in_id_order() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(
+        &pool,
+        &[
+            ("user", serde_json::json!("one")),
+            (
+                "assistant",
+                serde_json::json!([{"type": "text", "text": "two"}]),
+            ),
+            ("user", serde_json::json!("three")),
+        ],
+    )
+    .await;
+    let ctx = load_context(&pool, conv).await.unwrap();
+    assert_eq!(ctx.summary, None);
+    assert_eq!(ctx.messages.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+    assert_eq!(ctx.messages[0].role, Role::User);
+    assert_eq!(ctx.messages[0].content, serde_json::json!("one"));
+}
+
+#[tokio::test]
+async fn append_message_persists_prompt_tokens() {
+    let (pool, _c) = test_pool().await;
+    let (conv, _) = conv_with(&pool, &[("user", serde_json::json!("q"))]).await;
+    append_message(&pool, conv, "assistant", &serde_json::json!([]), Some(1234))
+        .await
+        .unwrap();
+    let ctx = load_context(&pool, conv).await.unwrap();
+    assert_eq!(
+        ctx.messages[0].prompt_tokens, None,
+        "control: the user row has none"
+    );
+    assert_eq!(ctx.messages[1].prompt_tokens, Some(1234));
+}
+
+#[tokio::test]
+async fn load_context_starts_after_the_latest_summary_and_carries_it() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(
+        &pool,
+        &[
+            ("user", serde_json::json!("a")),
+            ("user", serde_json::json!("b")),
+            ("user", serde_json::json!("c")),
+            ("user", serde_json::json!("d")),
+        ],
+    )
+    .await;
+    assert!(insert_summary_if_newer(&pool, conv, "S1", ids[0], 10)
+        .await
+        .unwrap());
+    assert!(insert_summary_if_newer(&pool, conv, "S2", ids[1], 20)
+        .await
+        .unwrap());
+    let ctx = load_context(&pool, conv).await.unwrap();
+    let s = ctx.summary.expect("summary");
+    assert_eq!(s.content, "S2", "the furthest-reaching summary wins");
+    assert_eq!(s.covers_through, ids[1]);
+    assert_eq!(s.inserted_after, ids[3], "max(message.id) at insert time");
+    assert_eq!(
+        ctx.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![ids[2], ids[3]]
+    );
+    // The originals are never deleted.
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE conversation_id = $1")
+        .bind(conv.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(total, 4);
+}
+
+#[tokio::test]
+async fn insert_summary_if_newer_refuses_one_that_does_not_reach_further() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(
+        &pool,
+        &[
+            ("user", serde_json::json!("a")),
+            ("user", serde_json::json!("b")),
+        ],
+    )
+    .await;
+    assert!(insert_summary_if_newer(&pool, conv, "far", ids[1], 1)
+        .await
+        .unwrap());
+    assert!(!insert_summary_if_newer(&pool, conv, "same", ids[1], 1)
+        .await
+        .unwrap());
+    assert!(!insert_summary_if_newer(&pool, conv, "shorter", ids[0], 1)
+        .await
+        .unwrap());
+    assert_eq!(
+        load_context(&pool, conv)
+            .await
+            .unwrap()
+            .summary
+            .unwrap()
+            .content,
+        "far"
+    );
+}
+
+#[tokio::test]
+async fn insert_summary_if_newer_rejects_a_covers_through_from_another_conversation() {
+    let (pool, _c) = test_pool().await;
+    let (conv_a, ids_a) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+
+    seed_channel_instance(&pool, "chan-2").await;
+    let conv_b = load_or_create_conversation(&pool, "chan-2", "C-ctx-b")
+        .await
+        .unwrap();
+    let foreign_id = append_message(&pool, conv_b, "user", &serde_json::json!("b"), None)
+        .await
+        .unwrap();
+
+    let result = insert_summary_if_newer(&pool, conv_a, "bad", foreign_id, 1).await;
+    assert!(
+        result.is_err(),
+        "a covers_through from another conversation must error, never be treated as a lost race"
+    );
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_summary")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "no summary row written for either conversation");
+
+    // Control: the same call with an id from the right conversation succeeds.
+    assert!(insert_summary_if_newer(&pool, conv_a, "good", ids_a[0], 1)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn concurrent_summary_inserts_for_the_same_reach_have_exactly_one_winner() {
+    let (pool, _c) = test_pool().await;
+    let (conv, _ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+    for round in 0..20 {
+        // A fresh message each round so every round's reach is new and
+        // actually races -- reusing one reach across rounds (as this test
+        // used to) only races on round 0; every later round would already
+        // be covered by round 0's summary and NOT EXISTS would correctly
+        // refuse both without any race being exercised at all.
+        let reach = append_message(&pool, conv, "user", &serde_json::json!(round), None)
+            .await
+            .unwrap();
+        let (p1, p2) = (pool.clone(), pool.clone());
+        let (a, b) = tokio::join!(
+            insert_summary_if_newer(&p1, conv, "x", reach, round),
+            insert_summary_if_newer(&p2, conv, "y", reach, round),
+        );
+        let wins = [a.unwrap(), b.unwrap()].iter().filter(|w| **w).count();
+        assert_eq!(wins, 1, "round {round}");
+    }
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_summary WHERE conversation_id = $1")
+            .bind(conv.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 20);
 }
