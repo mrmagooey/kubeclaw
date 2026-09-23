@@ -65,10 +65,13 @@ spec:
   # without touching the broker/DNS clause every tier still needs, which
   # stays on the broad `kubeclaw-workload-egress` selector above.
   #
-  # There is no T1 pod in this repo today (channels are external runtime
-  # adapters, per the channel-migration decision) -- this clause is real
-  # production policy that currently matches nothing, not a placeholder,
-  # the same documented gap the clause it replaces already carried.
+  # As of M2c Task 7, e2e/manifests/channel-web.yaml carries both labels
+  # this selector requires and is what this clause now actually matches --
+  # not a placeholder any more. (Previously: "There is no T1 pod in this
+  # repo today"; channels were external runtime adapters run as local
+  # subprocesses in e2e, per the channel-migration decision, until this
+  # milestone's OIDC web adapter needed to run in-cluster to prove the
+  # NetworkPolicy actually applies to it.)
   podSelector:
     matchLabels:
       kubeclaw.io/workload: "true"
@@ -158,6 +161,19 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # M2c Task 8: the `oidc-jwks` (passthrough) and `oidc-token`
+    # (credentialled, client_secret body-stamped) catalog entries both
+    # front the in-cluster Dex deployment (dex.yaml) -- the coordinator's
+    # JWKS fetch and channel-web's token exchange both reach it only
+    # through this clause, never directly (dex.yaml's own NetworkPolicy
+    # permits ingress from this pod alone).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: dex
+      ports:
+        - protocol: TCP
+          port: 5556
     - to:
         - podSelector:
             matchLabels:

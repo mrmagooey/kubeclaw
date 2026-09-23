@@ -1,0 +1,474 @@
+# KubeClaw v2 — project state and handoff
+
+**Written:** 2026-09-15, updated 2026-09-23. **Branch state:** `v2` holds M1,
+M2a, M2b, M2c, and context-window management with its follow-up fixes.
+
+This document exists so someone picking the work up cold can continue without
+re-deriving decisions. It records what is built, what is deliberately not
+built, what is known-broken, and how this project works. Read it alongside
+`docs/specs/2026-09-12-v2-architecture-design.md`, which is the binding
+authority for everything below.
+
+---
+
+## 1. What KubeClaw v2 is
+
+The user's original request, verbatim — the alignment target every milestone
+is judged against:
+
+> "I want to build a secure agentic execution environment that leverages
+> kubernetes to provide much of the security and functionality. The
+> architecture I would like is a central coordinator that manages all
+> interactions between system components, underpinned by a pluggable and
+> modular architecture that allows for multiple different use cases. I want
+> the system to be multi-user, enabling both local user accounts and oidc
+> integration. I want multiple 'channels' that allow for users to interact
+> with the system using different interfaces (eg http, signal, telegram,
+> slack). I want agent tool usage to be safely enabled in this system using
+> kubernetes jobs, with the ability to restrict the tools used based on
+> user/group/channel, but to allow for arbitrary tool usage once authorised.
+> I want a set of 'capabilities' that are long running systems that augment
+> the agent conversation (eg rag, transcription, mcp). I want all of these
+> items to be backed by an rbac system that allows for multiple user types
+> with differing access to tools and capabilities."
+
+Plus a follow-up that shaped the whole security design:
+
+> "I want the same/similar system that v1 had where secrets could be hidden
+> from the agent (agents given a different token) and they would be live
+> injected at the network level when the request met certain conditions (eg
+> api token only injected when the request is to the correct service)"
+
+### The five ideas everything else follows from
+
+1. **One static NetworkPolicy is the only egress control.** Manifests cannot
+   declare egress hosts. Workloads reach the credential broker and restricted
+   DNS, nothing else. **A pod matched by no policy has unrestricted egress in
+   Kubernetes** — this bug has shipped here three times; always verify with
+   `kubectl get netpol`, never by reading labels.
+2. **The credential broker is the only component holding plaintext secrets.**
+   Workloads present short-lived EdDSA-signed tokens naming credential *ids*;
+   the broker stamps the real secret and originates TLS. The agent never sees
+   a secret.
+3. **Ceiling RBAC, allow-only.** `effective = (grants(user) ∪ grants(groups))
+   ∩ ceiling(channel_instance)`. A channel is a ceiling, never a grantor —
+   otherwise "add the bot to a channel" becomes privilege escalation. There is
+   no deny primitive.
+4. **Identity is pinned from turn context, never from tool arguments.**
+   `principal`, `conversation_ref`, `channel_instance` come from the verified
+   turn, never from anything a model can influence.
+5. **Trust tiers.** T0 coordinator (Postgres, K8s API, broker, capabilities),
+   T1 channel adapters, T2 capabilities (broker only), T3 tool Jobs (broker
+   only).
+
+---
+
+## 2. Milestone status
+
+| Milestone | Scope | State |
+|---|---|---|
+| **M1** | Contracts, registry, broker, conformance harnesses, egress e2e | **Merged to `v2`** |
+| **M2a** | Coordinator runtime: turn loop, LLM provider, Job runner, turn origination, quota | **Merged to `v2`** (`296146f`) |
+| **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
+| **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
+| **M2d** | CIDR-scoped passthrough, findings retention, Slack adapter | **Not started** |
+| **M2e** | Signal adapter | **Not started** |
+| **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
+
+### Current numbers
+
+- **405 workspace tests** (1 ignored), 0 failures
+  (`./scripts/test.sh --workspace --no-fail-fast -- --test-threads=2`, measured 2026-09-23)
+- **13 e2e tests** across 5 suites: `turn` (3), `egress` (4), `capability` (2),
+  `identity` (3), `context` (1, added with context-window management)
+- `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
+
+---
+
+## 3. What is built
+
+### Crates
+`crates/`: `broker`, `coordinator`, `policy`, `proto`, `store`
+`reference/`: `capability-echo`, `channel-http`, `channel-web`, `fake-llm`, `tool-http-get`
+`conformance/`: `channel`, `tool`
+
+### The turn loop (architecture §7)
+1-3 inbound, signature verification, identity resolution → 4 load conversation
+→ 5 quota → 6 visible tool list `(registry ∪ built-ins ∪ capabilities) ∩ grants
+∩ ceiling` → 7 `on_attachment` then `on_turn_pre` hooks → 8 LLM call → 9
+re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
+`on_turn_post`, persist, audit.
+
+### Key mechanisms and where they live
+
+| Mechanism | Location |
+|---|---|
+| Turn loop | `crates/coordinator/src/turn/mod.rs` |
+| Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
+| Hooks | `crates/coordinator/src/turn/hooks.rs` |
+| Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
+| Quota (token bucket) | `crates/coordinator/src/quota.rs` |
+| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
+| MCP capability client | `crates/coordinator/src/capability/` |
+| Local + OIDC auth | `crates/coordinator/src/auth/` |
+| Admin REST | `crates/coordinator/src/admin/` |
+| Broker proxy + credential stamping | `crates/broker/src/proxy.rs` |
+| Token minting/verification | `crates/broker/src/token.rs` |
+| Identity reconciliation | `crates/store/src/identity.rs` |
+
+---
+
+## 4. Accepted risks (carried, not forgotten)
+
+These are recorded in each milestone's spec. **Do not "discover" them as
+bugs** — they were decided deliberately.
+
+### From M2a
+1. A permanently-broken-but-undeleted channel wedges its schedules.
+2. A schedule's payload is model-supplied and therefore injectable, bounded by
+   fire-time re-authorization.
+3. No per-principal schedule count cap (rate is bounded by quota).
+
+### From M2b
+4. Capability-name collisions are detected per turn, not at registration.
+5. Capabilities depend on broker reachability to verify any identity token.
+6. Key *revocation* cannot propagate via refresh-on-unknown-kid (inherited —
+   `KeyRing` has no revoke operation at all).
+7. The hand-rolled MCP client may prove non-conformant against some
+   third-party server; the §2 bail-out to the `rmcp` SDK stands.
+8. **`on_attachment` is built, tested and dormant** — attachments arrive via a
+   blob endpoint that does not exist (port 9001 is declared in manifests with
+   no listener). Whoever builds the blob path owns wiring it.
+9. The bail-out gate passed against the MCP project's own "Everything"
+   conformance server but **is not reproducible from this repo** — the image
+   was built locally and neither it nor the driving test is committed.
+
+### From M2c
+10. A user who never logs in again keeps stale IdP group grants indefinitely.
+11. An OIDC subject whose email matches a local account provisions a second,
+    unlinked user. Detected and logged; linking is manual and deliberate.
+12. A compromised web adapter can replay an ID token it legitimately received,
+    bounded by expiry. It cannot obtain new ones (client secret is broker-held).
+13. `signed_payload` carries two structurally different payload types (an HMAC
+    over a webhook body, and an OIDC JWT), dispatched on
+    `channel_manifest.type`. **This should become an explicit manifest field
+    before Slack arrives in M2d.**
+14. Token expiry vs long-running turns, clock skew, multiple issuers, logout
+    and session lifetime, and adapter↔gRPC session bridging are open.
+15. **Anonymous cannot complete any turn until an operator provisions a quota
+    bucket.** Correct fail-closed behaviour, but it makes "anonymous is
+    enabled" and "anonymous works" two separate operator actions.
+15a. A channel or capability Deployment's broker capability token is minted
+    once, offline, by `kubeclaw-coordinator mint-workload-token` and lives in a
+    Secret, so unlike a tool Job's per-turn token it never expires. Revoking it
+    means rotating the broker signing key. Recorded as architecture §9 risk 5;
+    ruling M2c-1 explains why the alternative (a coordinator that provisions
+    Deployments) is a controller this system deliberately does not have.
+
+### Project-wide
+16. **There is no CI.** Every tier — unit, testcontainers, live-cluster e2e —
+    runs only when a human or agent chooses to. This is the single largest
+    risk to the codebase and the reason several defects survived many tasks of
+    green tests. Turning it on requires the test-isolation work M2b Task 1
+    started (see §7).
+17. Nothing validates that a tool image digest is a *real* digest. The CHECK
+    constraint is `image LIKE '%@sha256:%'` — a substring match. `foo@sha256:`
+    and `foo@sha256:not-hex` both pass. `0003_registry.sql` honestly defers
+    real validation to a manifest JSON Schema that was never built.
+
+### From context-window management
+18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
+    authorization/capability `Err` out of `run_one_tool_call` mid-tool-loop
+    (`crates/coordinator/src/turn/mod.rs`) used to leave the assistant
+    row's `tool_use` block(s) with no matching `tool_result` row —
+    pre-existing, not introduced by the context-window milestone, but
+    exactly the shape `context::safe_cuts` has to reason about. The tool
+    loop in `run_turn_body` now persists a synthetic `isError` `tool_result`
+    for the failed call AND every remaining, not-yet-run call in the same
+    batch (model-visible text is the fixed, generic
+    `"tool call failed before completing"`, never the triggering error's
+    own text) before re-raising, so the turn still fails today exactly as
+    before, just without leaving an orphaned `tool_use` behind. Covered by
+    `crates/coordinator/tests/context_window.rs`
+    (`an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors`
+    plus a positive control). **Residual, narrower risk:** a process
+    *crash* between persisting the assistant row and its tool_result rows
+    (as opposed to an `Err` the loop can still catch and clean up after)
+    can still orphan a `tool_use` — this fix closes the in-process error
+    path, not a hard crash mid-batch.
+
+    A second review round found the SUCCESS path had the same gap: the
+    tool loop's `append_message(... "tool" ...)` for a REAL result was
+    still a bare `?`, so a persist failure *after* a successful tool call
+    (a transient DB error, pool exhaustion, a constraint violation) lost
+    that id (and any later one) with no synthetic row either. Fixed by
+    extracting the shared cleanup into `persist_synthetic_error_results`,
+    called from both the `Err` arm above and this success-path persist
+    failure (`tool_calls[idx..]` in both cases — on this path the real
+    result for `id` never made it in either, so it needs the synthetic row
+    too). The trigger that exercised this in an integration test at the
+    time — a tool result containing a raw NUL byte, which PostgreSQL's
+    jsonb input rejected at INSERT — was itself closed off one round later
+    by NUL-scrubbing (see the new item below), removing the only
+    deterministic integration trigger this success-path guard had. The
+    guard is unchanged and stays in place; it was mutation-verified
+    (removed, confirmed the then-current test failed for the right reason,
+    restored byte-identically) before that trigger closed. It now shares
+    full code-path coverage with the already-tested `Err` arm but has no
+    known deterministic way to fail on its own in this harness — a
+    genuinely different DB failure (pool exhaustion, a different
+    constraint) would be needed, and none tried were both deterministic
+    and independent of the rest of the turn (see
+    `crates/coordinator/tests/context_window.rs`'s comment where the old
+    test — `a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result`
+    — used to be, now
+    `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`).
+
+    A NUL byte reaching `append_message`/`insert_summary_if_newer` is
+    itself now a non-issue: see the new item below (NUL scrubbing).
+19. **RESOLVED** (branch `fix/cw-followups`). `load_context` orders by `id`
+    alone, but `message`'s only index used to be
+    `message_conversation_idx(conversation_id, created_at, id)`
+    (`0005_conversation.sql`) — every load did a sequential-ish scan rather
+    than an index-only one. Added `0013_message_conversation_id_idx.sql`:
+    `CREATE INDEX message_conversation_id_idx ON message(conversation_id, id)`,
+    matching `load_context`'s `WHERE conversation_id = $1 AND id > $2 ORDER
+    BY id` exactly. `0012_context_window.sql` was left untouched, as
+    required — it is already applied on the e2e database and sqlx
+    checksums it. No dedicated test: every store and coordinator
+    integration test runs all migrations via `kubeclaw_store::run_migrations`,
+    so the new migration applying cleanly is already exercised there.
+20. Accepted risks 0-4 from `docs/specs/2026-09-22-v2-context-window.md` §11:
+    estimator bias from hook context (over-estimates only, self-corrects);
+    injected text can ride forward in a model-written summary, bounded by
+    the summary framing (D7) and re-authorization at dispatch; chars/4 can
+    undershoot dense JSON, covered by the 25% headroom and corrected by the
+    next measured usage; two racing turns can both summarize, one insert
+    wins and the other call is wasted cost; capped tool results and user
+    text are retrievable only from the database until M2d builds retrieval,
+    with no channel-side signal to the human whose own message was capped.
+21. **RESOLVED** (branch `fix/cw-followups`). Real product defect, found via
+    item 18's own NUL-byte test trigger: attacker- or model-supplied text
+    containing a raw NUL byte (U+0000) made an INSERT fail outright —
+    PostgreSQL's jsonb input rejects U+0000 (`unsupported Unicode escape
+    sequence`), and its TEXT columns reject it too (`invalid byte sequence
+    for encoding "UTF8": 0x00`) — so the entire value was lost, not just the
+    one character. The scrub helpers (`scrub_nul` for a `serde_json::Value`
+    tree — object values, array items, and keys, replaced with U+FFFD, the
+    visible Unicode replacement character, so the substitution is never
+    silent — plus `scrub_nul_str` for a plain TEXT column, and
+    `contains_nul`, a non-allocating pre-check) now live in one shared
+    module, `crates/store/src/text.rs`, used by every scrubbing call site
+    below rather than duplicated:
+    - `conversation::append_message` (jsonb `content` — a tool result or
+      user message). Checks `contains_nul` first and only clones+scrubs
+      when it's true, so the common NUL-free case pays no extra allocation.
+    - `conversation::insert_summary_if_newer` (TEXT `content` — a
+      conversation summary).
+    - `schedule::create_schedule` (TEXT `payload` — model-supplied per its
+      own doc comment; an unscrubbed NUL here silently meant the scheduled
+      turn was never created at all).
+    - `identity::resolve_or_provision_oidc` (TEXT `provider`/`subject` —
+      narrower trust boundary, a verified OIDC token, but the same
+      failure). Scrubbed ONCE up front and reused for both the
+      `resolve_principal` lookup and the `identity`/`user` INSERTs, not
+      just the INSERT alone — scrubbing only at INSERT would mean a
+      subject containing a NUL byte never matches its own
+      previously-provisioned row on a later sign-in, silently provisioning
+      a fresh duplicate principal every time. `resolve_principal` itself
+      (`lib.rs`) was deliberately left unchanged: its other caller
+      (`channel::mod`'s native-identity lookup, `crates/coordinator/src/
+      channel/mod.rs` ~line 329) is read-only — it never inserts into
+      `identity` — so there is no INSERT path for it to disagree with; a
+      NUL there still errors the lookup query itself, which the caller
+      already turns into a clean, logged turn rejection (`"looking up
+      identity failed"`), not silent data loss. Left as-is; flagged here in
+      case a future INSERT path is added on that identity kind.
+
+    Covered at all three levels: unit tests for `scrub_nul`/`scrub_nul_str`/
+    `contains_nul` (nested objects/arrays/keys, byte-identical positive
+    controls) in `crates/store/src/text.rs`; store integration tests in
+    `crates/store/tests/conversation.rs` (`append_message_scrubs_a_nul_byte_
+    to_the_replacement_character` + control,
+    `insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character`),
+    `crates/store/tests/schedule.rs`
+    (`create_schedule_scrubs_a_nul_byte_in_the_payload_to_the_replacement_character`
+    + control), and `crates/store/tests/identity.rs`
+    (`a_subject_containing_nul_provisions_once_and_resolves_consistently` —
+    presents the same NUL-containing identity twice and requires the SAME
+    principal back, directly proving lookup/insert consistency); coordinator
+    integration test
+    `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`
+    in `crates/coordinator/tests/context_window.rs` (the turn completes
+    normally, the tool row holds the real text with U+FFFD, not a synthetic
+    error). e2e was judged impractical (would need a channel adapter test
+    harness that can put a raw NUL byte on the wire) and not attempted.
+    Mutation-verified per call site (`append_message`'s and
+    `create_schedule`'s scrub calls each independently removed, each time
+    confirming the relevant test(s) fail for the right reason — the same
+    Postgres rejection errors above — then restored byte-identically,
+    `md5sum` matched before/after each time).
+
+---
+
+## 5. What to do next
+
+### 5a. Finish M2c (small)
+- ~~**Second consecutive e2e run.**~~ **Done** (2026-09-23): two back-to-back
+  full e2e runs, both 13/13 across all 5 suites, at `ea0f37a`.
+- ~~**No admin CLI exists.**~~ **Done** (`7651ac0`). `kubeclaw-admin` is a
+  thin HTTP client over the three admin REST routes — `login`, `login-oidc`
+  (ID token from stdin only), `whoami`, `users` — with tests at all three
+  levels and both review stages passed. It opens no database connection and
+  re-implements no auth or authz, so there is still exactly one
+  implementation of each.
+- ~~Merge decision~~ **Merged to `v2`** on the user's instruction (2026-09-23).
+  The standing rule still holds: **do not merge without asking**.
+
+### 5b. Context-window management — merged to `v2`
+Both M2a §2 and M2b recorded this as a **hard pre-condition** for M2d and M2e.
+It shipped (merged to `v2`), spec at
+`docs/specs/2026-09-22-v2-context-window.md`. The fixed `HISTORY_CAP = 500`
+that used to fail the turn loudly once history grew too long is gone.
+
+What it does, in short:
+- **Summarize-and-keep compaction.** Before every LLM call, `run_turn_body`
+  (`crates/coordinator/src/turn/mod.rs`) estimates the prompt size; once it
+  crosses 0.75·W, `compact()` folds the oldest safe-to-cut prefix into a
+  persisted `conversation_summary` row via an LLM summarize call, and every
+  later prompt is `[framed summary] + [messages after its cut]`. The cut
+  (`context::choose_cut`) never separates a `tool_use` from its
+  `tool_result` — `context::safe_cuts` enforces that, including for a
+  parallel multi-tool-call group.
+- **Provider-measured estimate.** `context::estimate` prefers a real
+  provider-reported `prompt_tokens` anchor over the chars/4 fallback, with a
+  staleness check so an anchor measured before the current summary existed
+  is never used to over- or under-estimate a fresh prompt.
+- **Per-group and user-text render caps.** `context::render` caps an
+  oversized user message or an oversized parallel tool-result group at
+  `W/8` tokens (head + tail + an elision marker naming the message id), so
+  one pathological message or tool result can no longer blow the whole
+  window; the full, uncapped content stays in `message` regardless.
+- **`KUBECLAW_CONTEXT_WINDOW_TOKENS`** (default `200000`, minimum `64000`)
+  replaces `history_cap` in `TurnDeps`. The coordinator binary refuses to
+  start below the minimum (a config error, not a runtime failure).
+
+See the spec for the full design, the accepted risks (§4 below), and the
+test list.
+
+### 5c. M2d — CIDR-scoped passthrough, findings retention, Slack
+- **CIDR-scoped passthrough** is what the security-evaluation scenario needs:
+  targeting a network range rather than a catalogued host. The broker's
+  catalog currently names hosts.
+- **Slack** brings the first real channel-provider signing scheme — which is
+  when accepted risk 13 (`signed_payload` overloading) must be resolved.
+- Findings retention is unscoped; start there in brainstorming.
+
+### 5d. M2e — Signal adapter
+The scenario-1 channel. Disconnection is the normal case for a phone channel,
+so the `pending_delivery`/redelivery path matters more here than anywhere.
+
+---
+
+## 6. How this project works (process that has proven to matter)
+
+### Spec → plan → subagent-driven implementation
+Each milestone gets a spec in `docs/specs/`, a task-by-task plan in
+`docs/plans/`, and an SDD ledger in `.superpowers/sdd/<plan-basename>/progress.md`
+(git-ignored). **Read the ledger first** — it records every ruling, every
+defect and why each decision was made.
+
+### The design gate is where defects originate
+M2c's design was rejected **three times** by independent coherence review, and
+every finding was a controller error, not an implementer error:
+- A decomposition that made the milestone unfalsifiable (OIDC with no consumer).
+- A claim the broker could stamp OIDC secrets "the same way as Anthropic" —
+  it returns a hard 501 for body-position stamping.
+- A group-sync rule that specified only its delete half.
+- Silently narrowing "both local accounts and OIDC" to OIDC-only.
+
+Keep that gate expensive. The implementers have been reliable; the *design* is
+where the mistakes are.
+
+### Mutation-test every security property
+**Ten-plus tests on this project have passed while verifying nothing.** Several
+were written by the controller, at security boundaries. Every one was caught by
+mutation, never by reading. The rule that generalises:
+
+> A rejection test proves nothing unless the **only** difference between the
+> accepted and rejected input is the property under test.
+
+Concrete instances worth internalising:
+- A token-confusion test satisfied by *shape mismatch*, not the `typ` check.
+- `starts_with("kubeclaw/")` — a leaked hook arrives *qualified*, so it never
+  starts with that prefix.
+- Every OIDC rejection test used a *wrong* `aud`; none used an *absent* one,
+  and `jsonwebtoken` only validates claims the token carries.
+- An SSE decoder test whose payload was empty, so a decoder that discarded its
+  input entirely passed.
+
+### Every "X did not happen" assertion needs a positive control
+In the same test. Otherwise it also passes when the mechanism stops working
+altogether.
+
+---
+
+## 7. Environment (this host specifically)
+
+- **`~/.local/bin/cc` is a clang-21 shim** shadowing gcc that cannot
+  parse its own target triple, breaking any crate that compiles C (`ring`).
+  **Always build with `CC=/usr/bin/gcc CXX=/usr/bin/g++`.**
+- **`cargo` is not on PATH** — use `~/.cargo/bin/cargo`.
+- **The machine is shared.** A neighbouring project's builds regularly drive
+  load past 20 and crash the e2e cluster's apiserver (etcd I/O starvation).
+  **Check `/proc/loadavg` and `pgrep -cf rustc` before believing any e2e
+  timing failure.** Never tune product timeouts to fit it.
+- **Docker/testcontainers**: these suites start a Postgres container *per
+  test*. Under load they leak and stall. `WaitContainer(StartupTimeout)` and
+  `CreateContainer(RequestTimeoutError)` mean exhaustion, not a defect. Clear
+  only stuck ones:
+  `docker rm -f $(docker ps -aq --filter status=created --filter ancestor=postgres:11-alpine)`.
+  **They also leak on `TaskStop`** — killing a `cargo test` run skips
+  testcontainers' `Drop`, so every Postgres it had started stays up forever.
+  Six leaked that way in one session, on top of five surviving from two days
+  earlier, and together they pushed the host into I/O starvation that read as
+  test failures. After stopping any test run, sweep with
+  `docker rm -f $(docker ps -aq --filter ancestor=postgres:11-alpine)` —
+  ancestor-filtered, so the minikube node survives.
+  **Never `docker rm -f $(docker ps -aq)`** — that kills the minikube node
+  (done once; the cluster had to be restarted).
+  *Sharing one container per test binary is the real fix and is unstarted.*
+- **E2E cluster**: minikube profile `kubeclaw-v2`, namespace `kubeclaw-e2e`.
+  `e2e/cluster-up.sh` recreates the profile and takes ~30 minutes — don't run
+  it to fix a transient failure. Use `--test-threads=1` for e2e. **The test
+  phase can be re-run on its own** against an already-up cluster
+  (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by
+  design, so a killed test phase does not cost you another bring-up.
+- **Pre-build before the e2e test phase, with the right `CC`.** Several e2e
+  tests shell out to `cargo build -p kubeclaw-coordinator` *during the run*
+  (`support::coordinator_binary`/`store_binary`/`admin_cli_binary`), and that
+  compile is the single largest memory spike in the whole suite — it had three
+  runs killed by the host's low-memory guard. Build them first. But the
+  helpers set `CC=/usr/bin/x86_64-linux-gnu-gcc-14`, so **pre-building with
+  any other `CC` changes `ring`'s fingerprint and cargo rebuilds the entire
+  dependency tree mid-test anyway** — which is exactly the spike you were
+  avoiding. Use the same value they do.
+- **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
+  not belt-and-braces: two concurrent suites still exhaust Docker even though
+  M2b Task 1 fixed the port collisions.
+
+### Working with subagents here
+**Every implementer subagent dispatched on this project has stalled the same
+way**: it completes the work, backgrounds its final verification run, and waits
+for a notification only the *controller* receives. Consequences:
+- Tell them explicitly to run tests in the **foreground**. It does not fully
+  prevent it.
+- **Expect to take over roughly one task in one.** Check `git log` and
+  `git status`; the work is usually complete and merely uncommitted.
+- **`TaskStop` before taking over**, then **diff the working tree**. One agent
+  resumed itself and kept editing files concurrently. Another was interrupted
+  **mid-mutation and left a skipped constant-time check in the tree** — had it
+  been committed on the agent's word, a username-enumeration oracle would have
+  shipped.
+- Tell them to **measure the test baseline themselves**; a number quoted in a
+  brief is an assertion like any other (mine was wrong once: 302 vs 308).

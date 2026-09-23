@@ -1,0 +1,696 @@
+// e2e/tests/identity.rs
+//
+// M2c Task 8: proves identity (docs/specs/2026-09-15-v2-m2c-identity.md)
+// on a REAL cluster, against a REAL OIDC provider -- not a hand-rolled
+// fake JWKS endpoint (see e2e/manifests/dex.yaml's header comment for why
+// Dex's `mockCallback` connector satisfies "did not come from this
+// design"):
+//
+//   1. a local account authenticating against the admin REST surface
+//      (architecture spec §8) -- `kubeclaw-store seed` (the real operator
+//      CLI) creates the account, `POST /authenticate` verifies the
+//      password, `GET /admin/whoami`/`GET /admin/users` prove the
+//      resulting session is actually authorized, not merely issued.
+//   2. an OIDC login through the web adapter (reference/channel-web) into
+//      a completed turn, with the coordinator verifying the ID token
+//      (crates/coordinator/src/auth/oidc.rs) through the broker's JWKS
+//      passthrough, and the resulting principal visible in the
+//      conversation via a real capability call (the same style
+//      capability.rs already uses to prove a capability token's
+//      identity).
+//
+// Requires a cluster from `cd e2e && ./cluster-up.sh` with
+// e2e/manifests/dex.yaml, channel-web.yaml, capability-echo.yaml and the
+// oidc-jwks/oidc-token broker-catalog entries (broker.yaml) applied, plus
+// the `kubeclaw-channel-web:e2e` and `dexidp/dex:v2.41.1` images present
+// in minikube's docker daemon. Must run with `--test-threads=1` (see
+// egress.rs's own header reasoning, which applies identically here).
+mod support;
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use kubeclaw_broker::KeyRing;
+
+use support::*;
+
+const CAPABILITY_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+/// Matches `KUBECLAW_OIDC_ISSUER` (coordinator.yaml) and the `issuer:` line
+/// in dex.yaml's ConfigMap exactly -- the coordinator's `OidcVerifier`
+/// rejects any token whose `iss` claim disagrees with this string.
+const DEX_ISSUER: &str = "http://dex.kubeclaw-e2e.svc.cluster.local:5556";
+const OIDC_CLIENT_ID: &str = "kubeclaw-web";
+
+fn broker_and_coordinator() -> &'static KeyRing {
+    static KEYRING: OnceLock<KeyRing> = OnceLock::new();
+    KEYRING.get_or_init(|| {
+        bring_up_broker_and_coordinator()
+            .expect("failed to seed the shared signing key and bring up broker + coordinator")
+    })
+}
+
+/// POSTs `/message` to channel-web, retrying a `503 coordinator link down`
+/// briefly. channel-web's readiness probe is a bare TCP check on its own
+/// HTTP listener (unlike capability-echo's, it binds that listener before
+/// its background gRPC session to the coordinator is necessarily
+/// established -- see `reference/channel-web/src/main.rs`'s `main`), so a
+/// request sent the instant `wait_for_ready` returns can race that link's
+/// own retry/backoff loop. This is not masking a real failure: a
+/// persistent 503 here still fails after the retry budget, this only
+/// absorbs the startup race.
+fn post_message(
+    client: &reqwest::blocking::Client,
+    web_base: &str,
+    id_token: &str,
+    conversation: &str,
+    text: &str,
+    idempotency_key: &str,
+) -> Result<reqwest::blocking::Response> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let resp = client
+            .post(format!("{web_base}/message"))
+            .bearer_auth(id_token)
+            .json(&serde_json::json!({
+                "conversation": conversation,
+                "text": text,
+                "idempotency_key": idempotency_key,
+            }))
+            .send()
+            .with_context(|| format!("POST /message ({idempotency_key}) failed"))?;
+        if resp.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || std::time::Instant::now() >= deadline
+        {
+            return Ok(resp);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn wait_for_ready(name: &str) -> Result<()> {
+    let outcome = wait_for_deployment(name, Duration::from_secs(90));
+    if outcome != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/{name} never became Ready -- is its manifest applied and image built?");
+    }
+    Ok(())
+}
+
+// ---------- test 1: a local account against the admin REST surface ----------
+
+#[test]
+fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+
+    // Idempotent re-seed, same reasoning as `seed-e2e-fixture`'s own doc
+    // comment: `kubeclaw-store seed` refuses to reset an existing admin's
+    // password (by design -- re-seeding must never silently rotate a real
+    // admin's credential), so a second consecutive run of this test must
+    // clear the row a prior run left behind, or `seed` itself would fail.
+    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-local-admin'"#)?;
+
+    seed_local_admin(&database_url, "e2e-local-admin", "correct-horse-battery-staple")
+        .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
+
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let client = reqwest::blocking::Client::new();
+
+    // The claim under test: the right local credential authenticates.
+    let resp = client
+        .post(format!("{admin_addr}/authenticate"))
+        .json(&serde_json::json!({
+            "type": "local",
+            "username": "e2e-local-admin",
+            "password": "correct-horse-battery-staple",
+        }))
+        .send()
+        .context("POST /authenticate failed")?;
+    assert!(
+        resp.status().is_success(),
+        "authenticate with the right password must succeed, got {}",
+        resp.status()
+    );
+    let body: serde_json::Value = resp.json().context("parsing /authenticate response")?;
+    let token = body["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no 'token' field in /authenticate response: {body:?}"))
+        .to_string();
+
+    let whoami = client
+        .get(format!("{admin_addr}/admin/whoami"))
+        .bearer_auth(&token)
+        .send()
+        .context("GET /admin/whoami failed")?;
+    assert!(whoami.status().is_success(), "whoami returned {}", whoami.status());
+    let whoami_body: serde_json::Value = whoami.json()?;
+    assert_eq!(whoami_body["username"], "e2e-local-admin");
+
+    // The seeded account's `admin` role granting `admin:*` is what proves
+    // this session can actually use the admin surface, not merely that it
+    // holds a token: `GET /admin/users` is authorization-gated
+    // (`require_admin_grant`), unlike `/admin/whoami`.
+    let users = client
+        .get(format!("{admin_addr}/admin/users"))
+        .bearer_auth(&token)
+        .send()
+        .context("GET /admin/users failed")?;
+    assert!(
+        users.status().is_success(),
+        "GET /admin/users returned {} -- the seeded admin's admin:* grant must cover it",
+        users.status()
+    );
+    let users_body: serde_json::Value = users.json()?;
+    let usernames: Vec<&str> = users_body
+        .as_array()
+        .unwrap_or_else(|| panic!("GET /admin/users did not return an array: {users_body:?}"))
+        .iter()
+        .filter_map(|u| u["username"].as_str())
+        .collect();
+    assert!(
+        usernames.contains(&"e2e-local-admin"),
+        "the seeded admin must appear in its own GET /admin/users: {usernames:?}"
+    );
+
+    // Positive control #1, in the SAME test: the wrong password must be
+    // rejected. Without this, "authenticate succeeded" could just mean
+    // the endpoint accepts anything.
+    let wrong = client
+        .post(format!("{admin_addr}/authenticate"))
+        .json(&serde_json::json!({
+            "type": "local",
+            "username": "e2e-local-admin",
+            "password": "definitely-not-the-password",
+        }))
+        .send()
+        .context("POST /authenticate (wrong password) failed")?;
+    assert_eq!(
+        wrong.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a wrong password must be rejected"
+    );
+
+    // Positive control #2, in the SAME test: no bearer token must not
+    // reach an authenticated endpoint either -- proves `/admin/whoami` is
+    // actually gated, not merely that a valid token happens to also work.
+    let no_auth = client
+        .get(format!("{admin_addr}/admin/whoami"))
+        .send()
+        .context("GET /admin/whoami (no token) failed")?;
+    assert_eq!(
+        no_auth.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a request with no bearer token must be rejected"
+    );
+
+    Ok(())
+}
+
+// ---------- test 1b: the kubeclaw-admin CLI against the live cluster ----------
+
+/// Runs the real `kubeclaw-admin` binary against `admin_addr`, feeding
+/// `stdin_input` (if any) and returning (success, stdout, stderr) each
+/// trimmed of surrounding whitespace.
+fn run_admin_cli(
+    binary: &std::path::Path,
+    admin_addr: &str,
+    args: &[&str],
+    stdin_input: Option<&str>,
+) -> Result<(bool, String, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--url").arg(admin_addr).args(args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn().context("failed to spawn kubeclaw-admin")?;
+    if let Some(input) = stdin_input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .context("failed to write kubeclaw-admin stdin")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("failed to wait for kubeclaw-admin")?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
+}
+
+/// Drives the `kubeclaw-admin` CLI (rather than raw `reqwest`, as test 1
+/// above does) against the live cluster's admin surface: `login
+/// --password-stdin` against a freshly seeded local admin, `users` with
+/// the resulting token, and a wrong-password login. Uses a different
+/// seeded username from test 1 so the two tests cannot interfere with
+/// each other even when run in the same suite invocation.
+#[test]
+fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+
+    // Same idempotent re-seed reasoning as test 1's comment: `kubeclaw-store
+    // seed` refuses to reset an existing admin's password, so a second
+    // consecutive suite run must clear this row first.
+    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-admin-cli-user'"#)?;
+
+    seed_local_admin(
+        &database_url,
+        "e2e-admin-cli-user",
+        "cli-correct-horse-battery",
+    )
+    .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
+
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let binary = admin_cli_binary()?;
+
+    // The claim under test: `login --password-stdin` with the right
+    // password prints a bare token.
+    let (ok, stdout, stderr) = run_admin_cli(
+        &binary,
+        &admin_addr,
+        &["login", "--username", "e2e-admin-cli-user", "--password-stdin"],
+        Some("cli-correct-horse-battery\n"),
+    )?;
+    assert!(ok, "login --password-stdin must exit 0, stderr: {stderr}");
+    let token = stdout;
+    assert!(!token.is_empty(), "login must print a non-empty token");
+
+    // That token actually works: `users` includes the seeded admin (its
+    // seeded account carries the admin:* grant, same as test 1).
+    let (ok, stdout, stderr) = run_admin_cli(&binary, &admin_addr, &["users", "--token", &token], None)?;
+    assert!(ok, "users with a valid granted token must exit 0, stderr: {stderr}");
+    assert!(
+        stdout.contains("e2e-admin-cli-user"),
+        "users output must contain the seeded admin: {stdout}"
+    );
+
+    // Positive control, in the SAME test: the wrong password (same
+    // username) must be rejected non-zero, so the success above isn't
+    // just the CLI accepting anything.
+    let (ok, stdout, stderr) = run_admin_cli(
+        &binary,
+        &admin_addr,
+        &["login", "--username", "e2e-admin-cli-user", "--password", "definitely-wrong"],
+        None,
+    )?;
+    assert!(!ok, "login with a wrong password must exit non-zero");
+    assert!(stdout.is_empty(), "stdout must be empty on a failed login: {stdout}");
+    assert_eq!(stderr, "authentication failed");
+
+    Ok(())
+}
+
+// ---------- OIDC helpers: driving Authorization Code + PKCE by hand ----------
+
+/// Rewrites a `Location` header's path+query onto `local_base`
+/// (`http://127.0.0.1:<port>`). Both Dex and channel-web only ever
+/// redirect within their own origin or to the other's in-cluster DNS name
+/// -- neither is reachable directly from this test process, which only
+/// holds port-forwards to each -- so borrowing just the path+query and
+/// re-basing it onto whichever port-forward this hop targets is always
+/// correct here, and needs no URL-parsing dependency this crate doesn't
+/// already have.
+fn rewrite_location(location: &str, local_base: &str) -> String {
+    let path_and_query = location
+        .strip_prefix("http://")
+        .or_else(|| location.strip_prefix("https://"))
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, p)| format!("/{p}"))
+        .unwrap_or_else(|| location.to_string());
+    format!("{local_base}{path_and_query}")
+}
+
+/// GETs `url` with redirects disabled and returns the `Location` header --
+/// every hop in this dance is a 3xx, so a non-redirect response here is
+/// always this test's own setup being wrong, never a valid outcome to fall
+/// through silently on.
+fn follow_redirect(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
+    let resp = client
+        .get(url)
+        .send()
+        .with_context(|| format!("GET {url} failed"))?;
+    if !resp.status().is_redirection() {
+        bail!(
+            "expected a redirect from {url}, got {}: {}",
+            resp.status(),
+            resp.text().unwrap_or_default()
+        );
+    }
+    resp.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("redirect from {url} carried no Location header"))
+}
+
+/// Drives the full Authorization Code + PKCE dance against the real,
+/// in-cluster Dex through two port-forwards, exactly as far as the
+/// coordinator's own `OidcVerifier` never goes (this adapter never fetches
+/// JWKS or holds the client secret) -- and returns the resulting ID token.
+///
+/// `dex_local_base`/`web_local_base` are the `http://127.0.0.1:<port>`
+/// bases of the `dex` and `channel-web` port-forwards. `conversation` is
+/// the value channel-web's `/login?conversation=` binds the PKCE verifier
+/// to.
+fn login_via_dex(
+    client: &reqwest::blocking::Client,
+    dex_local_base: &str,
+    web_local_base: &str,
+    conversation: &str,
+) -> Result<String> {
+    // Hop 1: channel-web's own /login mints verifier+state and 302s to
+    // Dex's real /auth (an in-cluster DNS name we rewrite onto our own
+    // Dex port-forward -- see `rewrite_location`'s doc comment).
+    let login_url = format!("{web_local_base}/login?conversation={conversation}");
+    let hop1 = follow_redirect(client, &login_url)?;
+    assert!(
+        hop1.contains(&format!("client_id={OIDC_CLIENT_ID}")),
+        "channel-web's /login must redirect to Dex with the configured client_id: {hop1}"
+    );
+    let auth_url = rewrite_location(&hop1, dex_local_base);
+
+    // Hop 2: Dex's /auth picks the (only) connector -- mockCallback --
+    // and redirects to /auth/mock with the same query.
+    let hop2 = follow_redirect(client, &auth_url)?;
+    let mock_url = rewrite_location(&hop2, dex_local_base);
+
+    // Hop 3: mockCallback asserts its fixed test identity with no user
+    // interaction and redirects to Dex's own internal /callback.
+    let hop3 = follow_redirect(client, &mock_url)?;
+    let dex_callback_url = rewrite_location(&hop3, dex_local_base);
+
+    // Hop 4: Dex's /callback issues the authorization `code` and redirects
+    // to channel-web's /callback (again rewritten onto our own
+    // port-forward, this time channel-web's).
+    let hop4 = follow_redirect(client, &dex_callback_url)?;
+    let web_callback_url = rewrite_location(&hop4, web_local_base);
+    assert!(
+        web_callback_url.contains("code=") && web_callback_url.contains("state="),
+        "Dex's own /callback must hand back an authorization code and state: {web_callback_url}"
+    );
+
+    // Hop 5: channel-web's /callback exchanges the code (through the
+    // broker's credentialled oidc-token catalog entry, never holding the
+    // client secret itself) and returns the verified ID token as JSON.
+    let resp = client
+        .get(&web_callback_url)
+        .send()
+        .context("GET channel-web /callback failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-web's /callback must succeed once Dex hands back a valid code: {} / {}",
+        resp.status(),
+        resp.text().unwrap_or_default()
+    );
+    let body: serde_json::Value = resp.json().context("parsing channel-web /callback response")?;
+    body["id_token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("channel-web /callback carried no id_token: {body:?}"))
+}
+
+/// Deletes any e2e-fixture role this test previously bound to `user_id`
+/// (matched by name prefix, same idiom `seed-e2e-fixture`'s own comment
+/// documents for idempotent re-seeding) and grants `capability:echo` to it,
+/// bound to both the user and the `web-e2e` channel's ceiling -- the same
+/// intersection `SqlPolicyEngine::authorize` requires that
+/// `grant_resource` (crates/coordinator/src/bin/kubeclaw-coordinator.rs)
+/// establishes for a `seed-e2e-fixture`-created native principal. Written
+/// directly in SQL here because the OIDC principal being granted does not
+/// exist until *after* its first (JIT-provisioning) login, so
+/// `seed-e2e-fixture`'s own `--grant` (which only ever grants to a
+/// principal IT just created) cannot reach it.
+fn grant_capability_to_oidc_principal(user_id: &str) -> Result<()> {
+    psql_scalar(&format!(
+        "DELETE FROM role WHERE name LIKE 'e2e-oidc-grant-%' \
+           AND id IN (SELECT role_id FROM role_binding WHERE subject_kind = 'user' AND subject_id = '{user_id}')"
+    ))?;
+    psql_scalar(&format!(
+        "WITH r AS ( \
+             INSERT INTO role (name) VALUES ('e2e-oidc-grant-' || gen_random_uuid()) RETURNING id \
+         ), rp AS ( \
+             INSERT INTO role_permission (role_id, verb, resource) \
+             SELECT id, 'invoke', 'capability:echo' FROM r RETURNING role_id \
+         ), rb1 AS ( \
+             INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+             SELECT id, 'user', '{user_id}' FROM r RETURNING role_id \
+         ) \
+         INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+         SELECT id, 'channel_instance', 'web-e2e' FROM r"
+    ))?;
+    Ok(())
+}
+
+/// Finds the `user` row JIT-provisioned (`identity::resolve_or_provision_oidc`)
+/// for a subject verified against `DEX_ISSUER` -- its username is always
+/// `oidc:<issuer>:<subject>` (never the raw subject alone, and never linked
+/// to any pre-existing account by email). Not hardcoded to Dex's own known
+/// mock-connector subject encoding: reading it back from whatever this run
+/// actually provisioned is what makes this a real assertion about JIT
+/// provisioning having happened, rather than an assumption about Dex
+/// internals this test doesn't own.
+fn find_oidc_provisioned_user() -> Result<(String, String)> {
+    let username = psql_scalar(&format!(
+        "SELECT username FROM \"user\" WHERE username LIKE 'oidc:{DEX_ISSUER}:%' ORDER BY username LIMIT 1"
+    ))?;
+    if username.is_empty() {
+        bail!("no JIT-provisioned user found for issuer {DEX_ISSUER} -- did the first login actually verify?");
+    }
+    let id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{username}'"
+    ))?;
+    if id.is_empty() {
+        bail!("HARNESS_BROKEN: found username {username} but no matching id");
+    }
+    Ok((id, username))
+}
+
+// ---------- test 2: an OIDC login through the web adapter into a completed turn ----------
+
+#[test]
+fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<()> {
+    let ring = broker_and_coordinator();
+
+    // The `web` channel_manifest row -- `verified_identity: true` is what
+    // makes the coordinator apply OIDC verification to this instance's
+    // turns at all (channel/mod.rs's `verification_required`). Forced true
+    // unconditionally regardless of insert order against
+    // `seed_e2e_fixture_web_channel`'s own `ON CONFLICT (type) DO NOTHING`
+    // insert below.
+    psql_scalar(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
+         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', true, '{}'::jsonb) \
+         ON CONFLICT (type) DO UPDATE SET verified_identity = true",
+    )?;
+
+    let channel_credential = seed_e2e_fixture_web_channel(
+        "web-e2e",
+        "web-native-unused",
+        &[("echo", CAPABILITY_ENDPOINT, &[])],
+    )?;
+    // Belt-and-suspenders: `seed_e2e_fixture_web_channel`'s own insert
+    // would leave `verified_identity` at its literal `false` on a fresh
+    // database where this is the very first row for type 'web' (the
+    // upsert above only wins on ON CONFLICT). Force it again so this
+    // test's core precondition never depends on statement ordering.
+    psql_scalar("UPDATE channel_manifest SET verified_identity = true WHERE type = 'web'")?;
+
+    // The workload token authorizing channel-web to spend the broker's
+    // `oidc-token` catalog credential -- minted via the real operator CLI
+    // subcommand (M2c Task 8 ruling), never via `support::mint` (which
+    // exists for capability-token-carrying tool Jobs, a different code
+    // path -- `K8sJobRunner` -- this task's ruling explicitly found has no
+    // equivalent for a channel Deployment).
+    let keyring_path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-identity-keyring-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&keyring_path, ring.to_json()?)
+        .context("writing a local copy of the shared KeyRing for mint-workload-token")?;
+    // `KeyRing::load` refuses a world-readable file (same 0440 requirement
+    // broker.yaml's Secret mount documents) -- a freshly `std::fs::write`n
+    // file defaults to the process umask (typically 0644), so this must be
+    // tightened before `mint_workload_token_via_cli` loads it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&keyring_path, std::fs::Permissions::from_mode(0o400))
+            .context("tightening the local keyring copy's permissions")?;
+    }
+    let workload_token = mint_workload_token_via_cli(
+        &keyring_path,
+        "channel-web",
+        "channel-web",
+        &["oidc-token"],
+        3600,
+    )
+    .context("minting channel-web's broker capability token via the real operator CLI")?;
+    let _ = std::fs::remove_file(&keyring_path);
+
+    create_binary_secret_multi(
+        "channel-web-credentials",
+        &[
+            ("credential", channel_credential.as_bytes()),
+            ("token", workload_token.as_bytes()),
+        ],
+    )?;
+
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/channel-web",
+    ])
+    .context("restarting channel-web after seeding its credentials Secret")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/channel-web",
+        "--timeout=120s",
+    ])
+    .context("channel-web never became ready after its credentials Secret was seeded")?;
+    wait_for_ready("dex")?;
+    wait_for_ready("capability-echo")?;
+
+    let dex_pf = PortForward::start("dex", 5556)?;
+    let web_pf = PortForward::start("channel-web", 8080)?;
+    let dex_base = format!("http://127.0.0.1:{}", dex_pf.local_port);
+    let web_base = format!("http://127.0.0.1:{}", web_pf.local_port);
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let id_token = login_via_dex(&client, &dex_base, &web_base, "conv-identity-1")
+        .context("driving the OIDC Authorization Code + PKCE flow against the real Dex")?;
+
+    // First message: no grants exist for this subject yet, so this is what
+    // JIT-provisions the zero-grant `user` row (identity::
+    // resolve_or_provision_oidc, called from verify_and_resolve_oidc_principal
+    // on every turn for a verified_identity channel) -- proving the
+    // coordinator really did verify a real Dex-issued token, since that
+    // provisioning only happens on the far side of a successful `verify`.
+    let jit_resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        "conv-identity-1",
+        "hello",
+        "turn-identity-jit",
+    )?;
+    assert!(
+        jit_resp.status().is_success(),
+        "a verified-but-zero-grant turn must still complete, not error: {}",
+        jit_resp.status()
+    );
+
+    let (principal_id, principal_username) = find_oidc_provisioned_user()?;
+    assert!(
+        principal_username.starts_with(&format!("oidc:{DEX_ISSUER}:")),
+        "a JIT-provisioned username must be 'oidc:<issuer>:<subject>': {principal_username}"
+    );
+
+    grant_capability_to_oidc_principal(&principal_id)
+        .context("granting capability:echo to the JIT-provisioned OIDC principal")?;
+
+    // Second message, same verified identity, now granted: the claim under
+    // test -- a real OIDC login, verified by the coordinator, reaches a
+    // completed turn with the verified principal visible in it.
+    let resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        "conv-identity-1",
+        "CALL_TOOL:echo__echo:{\"text\":\"hi\"}",
+        "turn-identity-granted",
+    )?;
+    assert!(resp.status().is_success(), "channel-web returned {}", resp.status());
+    let body = resp.text().context("reading channel-web SSE body")?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events at all: {body}"));
+    let text = done["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no 'text' field in the terminal SSE event: {done:?}"));
+    assert!(
+        text.contains("hi"),
+        "the capability's own output must come back through the turn loop: {done:?}"
+    );
+    // The capability echoes the principal it VERIFIED from the identity
+    // token the coordinator minted for this call -- never anything the
+    // model supplied -- so this is a real test of the OIDC-verified
+    // principal reaching a completed turn, not a restatement of the OIDC
+    // unit tests that already cover `OidcVerifier` in isolation.
+    assert!(
+        text.contains(&principal_id),
+        "the capability must have verified the OIDC-provisioned principal ({principal_id}): {done:?}"
+    );
+
+    // Positive control, in the SAME test: a token that fails verification
+    // must reject the turn outright, never downgrade to anonymous (spec
+    // §2's binding rule) -- proving the acceptance above is because the
+    // coordinator verified a REAL token, not because this channel accepts
+    // anything with the right shape. Flipping one base64url character in
+    // the signature segment corrupts it while staying syntactically a JWT.
+    let mut tampered = id_token.clone();
+    let sig_start = tampered.rfind('.').map(|i| i + 1).unwrap_or(0);
+    let last = tampered.len() - 1;
+    let flipped = if tampered.as_bytes()[last] == b'A' { 'B' } else { 'A' };
+    tampered.replace_range(last..=last, &flipped.to_string());
+    assert!(sig_start < last, "sanity: the id_token must have a non-empty signature segment");
+
+    let bad_resp = post_message(
+        &client,
+        &web_base,
+        &tampered,
+        "conv-identity-1",
+        "CALL_TOOL:echo__echo:{\"text\":\"should-not-run\"}",
+        "turn-identity-tampered",
+    )?;
+    // channel-web's own `/message` never rejects at the HTTP layer for a
+    // bad token (it forwards whatever Bearer value it received) -- the
+    // rejection happens one hop further in, at the coordinator, and comes
+    // back as the turn's own terminal SSE event.
+    assert!(bad_resp.status().is_success(), "channel-web returned {}", bad_resp.status());
+    let bad_body = bad_resp.text().context("reading tampered-token SSE body")?;
+    let bad_events = parse_sse_events(&bad_body);
+    let bad_done = bad_events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events for the tampered-token call: {bad_body}"));
+    let bad_text = bad_done["text"].as_str().unwrap_or_default();
+    assert!(
+        !bad_text.contains("should-not-run") && !bad_text.contains(&principal_id),
+        "a tampered token must never reach the capability or resolve the real principal: {bad_done:?}"
+    );
+    assert!(
+        bad_text.contains("verified identity"),
+        "a tampered token must be rejected with the fail-closed message, never silently \
+         downgraded to anonymous: {bad_done:?}"
+    );
+
+    Ok(())
+}

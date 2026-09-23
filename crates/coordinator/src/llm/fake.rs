@@ -16,19 +16,37 @@ use std::sync::Mutex;
 /// stale events and pass for the wrong reason.
 pub struct FakeLlm {
     turns: Mutex<VecDeque<Vec<StreamEvent>>>,
+    /// Every `CompletionRequest` this fake has received, in call order — so
+    /// a test can inspect what the turn loop actually sent (the assembled
+    /// transcript, tool defs, `max_tokens`) without a live provider to spy
+    /// on. Recorded unconditionally in `complete()`, even for the call that
+    /// then finds the script empty and errors.
+    requests: Mutex<Vec<CompletionRequest>>,
 }
 
 impl FakeLlm {
     pub fn scripted(turns: Vec<Vec<StreamEvent>>) -> Self {
         FakeLlm {
             turns: Mutex::new(turns.into()),
+            requests: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests
+            .lock()
+            .expect("FakeLlm requests mutex poisoned")
+            .clone()
     }
 }
 
 #[async_trait]
 impl LlmProvider for FakeLlm {
-    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        self.requests
+            .lock()
+            .expect("FakeLlm requests mutex poisoned")
+            .push(req);
         let mut turns = self.turns.lock().expect("FakeLlm mutex poisoned");
         let events = turns
             .pop_front()
@@ -98,5 +116,45 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("no more scripted turns"));
+    }
+
+    #[tokio::test]
+    async fn requests_are_recorded_in_order() {
+        let fake = FakeLlm::scripted(vec![vec![], vec![]]);
+        let mut r1 = empty_request();
+        r1.max_tokens = 1;
+        let mut r2 = empty_request();
+        r2.max_tokens = 2;
+        let _ = fake.complete(r1).await.unwrap();
+        let _ = fake.complete(r2).await.unwrap();
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .map(|r| r.max_tokens)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_is_recorded_even_when_the_call_then_errors_on_an_empty_script() {
+        // A later task relies on this: even the call that discovers the
+        // script is empty and errors must still show up in requests(), so
+        // a test can assert on what was sent right up to the failure.
+        let fake = FakeLlm::scripted(vec![]);
+        let mut req = empty_request();
+        req.max_tokens = 99;
+        let err = match fake.complete(req).await {
+            Ok(_) => panic!("an empty script must error, not succeed"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("no more scripted turns"));
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .map(|r| r.max_tokens)
+                .collect::<Vec<_>>(),
+            vec![99]
+        );
     }
 }

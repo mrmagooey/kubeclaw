@@ -1,0 +1,322 @@
+//! Integration tests for the `kubeclaw-admin` operator CLI
+//! (crates/coordinator/src/bin/kubeclaw-admin.rs): the real compiled
+//! binary, run as a subprocess, against a real in-process admin server
+//! backed by a real (testcontainers) Postgres.
+//!
+//! Fixture helpers (`test_pool`, `seed_local_user`, `grant`,
+//! `spawn_admin_server`) are copied verbatim from `tests/admin_auth.rs`.
+//! They are private test helpers with no shared library target to import
+//! them through -- duplicating ~60 lines of fixture here is correct, not
+//! sloppy (see that file's own tests for the same pattern).
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::Argon2;
+use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::sync::Arc;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+/// Inserts a `user` row with a real argon2 hash of `password` -- the same
+/// `Argon2::default()` params `kubeclaw_store::seed_admin` and
+/// `LocalAuthenticator` both use, so this fixture is exactly what a real
+/// install's local-account creation would have produced.
+async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("hash test password")
+        .to_string();
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert local user");
+    PrincipalId(id)
+}
+
+/// Grants `verb` on `resource` to `principal` directly (subject_kind =
+/// 'user') -- no channel ceiling, since the admin REST surface authorizes
+/// with `channel: None`.
+async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(principal.0.to_string())
+    .execute(pool)
+    .await
+    .expect("insert role_binding");
+}
+
+/// Starts a real admin REST server on an ephemeral loopback port it binds
+/// itself, same pattern as `tests/admin_auth.rs`'s `spawn_admin_server`.
+async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+struct CliOutput {
+    status_ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_cli(args: &[&str], stdin_input: Option<&str>) -> CliOutput {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kubeclaw-admin"));
+    cmd.args(args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    if stdin_input.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn kubeclaw-admin");
+    if let Some(input) = stdin_input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write to kubeclaw-admin stdin");
+    }
+    let output = child
+        .wait_with_output()
+        .expect("wait for kubeclaw-admin to exit");
+    CliOutput {
+        status_ok: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    }
+}
+
+/// Test 1 + 2 combined deliberately: the right-password and wrong-password
+/// cases share the SAME seeded username, so the only difference between
+/// them is the password -- a wrong-password rejection test that used a
+/// different username would prove nothing about password checking.
+/// Every test here is `multi_thread` with an explicit two worker threads,
+/// not the default `#[tokio::test]`.
+///
+/// `run_cli` blocks on `wait_with_output()` while the admin server under
+/// test is an `axum::serve` task on this same runtime. On the default
+/// single-threaded runtime that is a deadlock: the blocking wait never
+/// yields, the server task is never polled, and the CLI subprocess's
+/// request goes unanswered until its own timeout fires. Two workers
+/// guarantee the server has a thread to run on no matter how many cores
+/// the host has -- the plain `multi_thread` default is `num_cpus`, which
+/// is 1 on a single-core runner and would deadlock exactly the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_with_the_right_password_works_end_to_end_and_the_wrong_password_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "correct horse battery staple").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    // Positive control: the right password, via --password-stdin (covers
+    // the stdin path with a real process, not only the unit test).
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "alice",
+            "--password-stdin",
+        ],
+        Some("correct horse battery staple\n"),
+    );
+    assert!(
+        login.status_ok,
+        "login with the right password must exit 0: {}",
+        login.stderr
+    );
+    let token = login.stdout.clone();
+    assert!(!token.is_empty(), "login must print a non-empty token");
+    assert!(
+        !login.stderr.contains("correct horse battery staple"),
+        "the password must never appear on stderr"
+    );
+
+    // The token that login printed actually works: whoami reports the
+    // seeded username.
+    let whoami = run_cli(&["--url", &url, "whoami", "--token", &token], None);
+    assert!(
+        whoami.status_ok,
+        "whoami with a freshly issued token must exit 0: {}",
+        whoami.stderr
+    );
+    assert_eq!(whoami.stdout, format!("{}\talice", alice.0));
+
+    // The assertion under test: the SAME username, wrong password.
+    let wrong = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "definitely-wrong",
+        ],
+        None,
+    );
+    assert!(
+        !wrong.status_ok,
+        "login with a wrong password must exit non-zero"
+    );
+    assert!(
+        wrong.stdout.is_empty(),
+        "stdout must be empty on a failed login"
+    );
+    assert_eq!(
+        wrong.stderr, "authentication failed",
+        "stderr must be exactly the generic message"
+    );
+    assert!(
+        !wrong.stderr.contains("alice"),
+        "the error must not name the username that was attempted"
+    );
+}
+
+/// `users` is refused without the `admin:users` grant and succeeds with
+/// it -- **same principal, same password, same bearer token**, with the
+/// grant inserted in between and nothing else changed.
+///
+/// The obvious way to write this is two users, one granted and one not.
+/// That version passes even if authorization is broken in ways that have
+/// nothing to do with grants: the two principals differ in username,
+/// password and token as well, so a refusal could be caused by any of
+/// them. Holding every one of those fixed and toggling only the row in
+/// `role_permission` is what makes a refusal attributable to the grant.
+///
+/// Reusing the token across the grant is sound because `SqlPolicyEngine`
+/// caches nothing -- every request re-reads the grant tables -- and the
+/// admin surface's session store maps a token to a principal, never to a
+/// set of permissions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "alice password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    // Before the grant: refused. Authenticated (the token is real and was
+    // just issued), but not authorized.
+    let before = run_cli(&["--url", &url, "users", "--token", &token], None);
+    assert!(
+        !before.status_ok,
+        "an ungranted principal must not be able to list users"
+    );
+    assert_eq!(
+        before.stderr,
+        "not authorized: this account lacks the required admin grant"
+    );
+
+    // The single variable: add the grant. Nothing else changes -- not the
+    // user, not the password, not the token, not the server.
+    grant(&pool, &alice, "admin", "admin:users").await;
+
+    let after = run_cli(&["--url", &url, "users", "--token", &token], None);
+    assert!(
+        after.status_ok,
+        "the same token must list users once the grant exists: {}",
+        after.stderr
+    );
+    assert!(
+        after.stdout.contains("alice"),
+        "the seeded user must appear in `users` output: {}",
+        after.stdout
+    );
+}
+
+/// A syntactically valid but never-issued token must be rejected by
+/// `whoami`, not merely by `users`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoami_with_an_unissued_token_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let fake_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let whoami = run_cli(&["--url", &url, "whoami", "--token", &fake_token], None);
+    assert!(!whoami.status_ok, "an unissued token must not authenticate");
+    assert_eq!(
+        whoami.stderr,
+        "not authenticated: token missing, invalid or expired"
+    );
+}

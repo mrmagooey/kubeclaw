@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
+use base64::Engine;
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
 use kubeclaw_broker::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef, UpstreamScheme,
@@ -138,6 +139,40 @@ async fn spawn_broker(
                     key: "token".to_string(),
                 }),
             },
+            // An OAuth2 token-exchange-shaped route: the real client secret
+            // is stamped as a form field, never held by the caller.
+            CatalogEntry {
+                id: "oauth-body".to_string(),
+                host: "localhost".to_string(),
+                port: upstream.port(),
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Body {
+                    field: "client_secret".to_string(),
+                },
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "oauth-client".to_string(),
+                    key: "secret".to_string(),
+                }),
+            },
+            // Same real secret, stamped as HTTP Basic instead of a form
+            // field — the other shape an OAuth2 token exchange can ask for.
+            CatalogEntry {
+                id: "oauth-basic".to_string(),
+                host: "localhost".to_string(),
+                port: upstream.port(),
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Basic {
+                    username_field: "client_id".to_string(),
+                },
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "oauth-client".to_string(),
+                    key: "secret".to_string(),
+                }),
+            },
         ],
     };
     let state = Arc::new(AppState {
@@ -169,6 +204,41 @@ fn write_upstream_secret(dir: &std::path::Path) {
         "s3cr3t-upstream-key",
     )
     .unwrap();
+    std::fs::create_dir_all(dir.join("oauth-client")).unwrap();
+    std::fs::write(dir.join("oauth-client").join("secret"), "the-real-secret").unwrap();
+}
+
+/// Mints a token authorizing `credential_id` and POSTs `form_body` (a raw
+/// `application/x-www-form-urlencoded` body) through the broker at
+/// `route`. Returns the upstream's echoed JSON — `body` is the exact bytes
+/// the broker forwarded, so tests assert on what actually got stamped
+/// rather than trusting the broker's status code alone.
+async fn post_form_through_broker(
+    broker: SocketAddr,
+    keyring: &KeyRing,
+    credential_id: &str,
+    route: &str,
+    form_body: &str,
+) -> (reqwest::StatusCode, serde_json::Value) {
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId(credential_id.to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/{route}"))
+        .header("x-kubeclaw-token", token)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form_body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    (status, echoed)
 }
 
 #[tokio::test]
@@ -547,4 +617,160 @@ async fn path_traversal_is_rejected_without_dialing_upstream() {
     let status = raw_get_status(broker, "/up/v1/messages?a=..&b=%2e%2e", &token).await;
     assert_eq!(status, 200);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+/// M2c: the first real `Body`-position credential (an OAuth2 token
+/// exchange's `client_secret` form field). The upstream echoes the exact
+/// form body it received, so the assertion is on the wire, not on trust in
+/// the broker's status code.
+#[tokio::test]
+async fn body_position_stamps_the_secret_as_a_form_field() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+
+    let (status, echoed) = post_form_through_broker(
+        broker,
+        &keyring,
+        "oauth-body",
+        "oauth-body/token",
+        "grant_type=authorization_code",
+    )
+    .await;
+
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let body = echoed["body"].as_str().unwrap();
+    assert!(
+        body.contains("client_secret=the-real-secret"),
+        "the secret must be stamped into the form body: {body}"
+    );
+    assert!(
+        body.contains("grant_type=authorization_code"),
+        "the caller's own fields must survive stamping: {body}"
+    );
+}
+
+/// The other OAuth2 shape: the secret as `Authorization: Basic
+/// base64(client_id:client_secret)`, with the (non-secret) client id read
+/// from the caller's own form body.
+#[tokio::test]
+async fn basic_position_stamps_an_http_basic_header() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+
+    let (status, echoed) = post_form_through_broker(
+        broker,
+        &keyring,
+        "oauth-basic",
+        "oauth-basic/token",
+        "client_id=the-client-id&grant_type=authorization_code",
+    )
+    .await;
+
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let auth = echoed["authorization"]
+        .as_str()
+        .expect("must set Authorization");
+    assert!(
+        auth.starts_with("Basic "),
+        "must be Basic, not Bearer: {auth}"
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(auth.trim_start_matches("Basic "))
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(decoded).unwrap(),
+        "the-client-id:the-real-secret"
+    );
+}
+
+/// The most important test in this file: a caller must not be able to
+/// influence the stamped credential. If a compromised adapter could pick
+/// its own `client_secret`, the broker's stamping would be decorative.
+#[tokio::test]
+async fn a_client_supplied_secret_field_is_stripped_before_stamping() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+
+    let (status, echoed) = post_form_through_broker(
+        broker,
+        &keyring,
+        "oauth-body",
+        "oauth-body/token",
+        "grant_type=authorization_code&client_secret=attacker-chosen",
+    )
+    .await;
+
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let body = echoed["body"].as_str().unwrap();
+    assert!(
+        !body.contains("attacker-chosen"),
+        "a caller-supplied value for the stamped field must be discarded: {body}"
+    );
+    assert!(
+        body.contains("client_secret=the-real-secret"),
+        "and replaced with the real one: {body}"
+    );
+}
+
+/// Binding constraint: the secret must never reach a log line, in either a
+/// success or a failure path. `LOG_LINES` mirrors every line
+/// `opaque_error` has ever written (see its doc comment for why this isn't
+/// OS-level stderr capture: `cargo test`'s default output capture eats
+/// `eprintln!` before it reaches the fd, verified empirically). The
+/// positive control -- asserting the response actually carries the real
+/// secret -- is what stops this from passing on a request that silently
+/// did nothing.
+#[tokio::test]
+async fn the_secret_never_appears_in_a_log_line_or_an_error() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+
+    let (status, echoed) = post_form_through_broker(
+        broker,
+        &keyring,
+        "oauth-body",
+        "oauth-body/token",
+        "grant_type=authorization_code",
+    )
+    .await;
+
+    // Positive control: the request DID succeed and DID use the real
+    // secret, so the log assertion below isn't passing on an empty run.
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let body = echoed["body"].as_str().unwrap();
+    assert!(
+        body.contains("client_secret=the-real-secret"),
+        "positive control failed -- request never actually used the secret: {body}"
+    );
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        !logged.contains("the-real-secret"),
+        "secret leaked into a log line: {logged}"
+    );
 }

@@ -1,0 +1,328 @@
+use kubeclaw_store::identity::{oidc_source, reconcile_groups, SOURCE_LOCAL};
+use kubeclaw_store::{run_migrations, PrincipalId};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::ContainerAsync;
+
+async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("get mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    (pool, container)
+}
+
+async fn insert_user(pool: &PgPool) -> PrincipalId {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
+        .bind(id)
+        .bind(format!("u-{id}"))
+        .execute(pool)
+        .await
+        .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn add_local_membership(pool: &PgPool, user: PrincipalId, group: &str) {
+    let gid: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "group" (name) VALUES ($1)
+           ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id"#,
+    )
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("insert group");
+    sqlx::query("INSERT INTO group_member (group_id, user_id, source) VALUES ($1, $2, $3)")
+        .bind(gid)
+        .bind(user.0)
+        .bind(SOURCE_LOCAL)
+        .execute(pool)
+        .await
+        .expect("insert local membership");
+}
+
+async fn groups_of(pool: &PgPool, user: PrincipalId) -> Vec<String> {
+    sqlx::query_scalar(
+        r#"SELECT g.name FROM group_member m JOIN "group" g ON g.id = m.group_id
+           WHERE m.user_id = $1 ORDER BY g.name"#,
+    )
+    .bind(user.0)
+    .fetch_all(pool)
+    .await
+    .expect("query groups")
+}
+
+async fn source_of(pool: &PgPool, user: PrincipalId, group: &str) -> Option<String> {
+    sqlx::query_scalar(
+        r#"SELECT m.source FROM group_member m JOIN "group" g ON g.id = m.group_id
+           WHERE m.user_id = $1 AND g.name = $2"#,
+    )
+    .bind(user.0)
+    .bind(group)
+    .fetch_optional(pool)
+    .await
+    .expect("query source")
+}
+
+/// The load-bearing test of this task.
+///
+/// A full reconcile must remove the memberships *this issuer* previously
+/// granted and leave everything else alone. Without the `source` column it
+/// could not tell the two apart, so any user who also authenticates via OIDC
+/// would have their admin-assigned grants silently deleted at next login --
+/// making the IdP unconditionally authoritative over local administration.
+#[tokio::test]
+async fn a_sync_removes_its_own_stale_memberships_but_never_a_local_one() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_user(&pool).await;
+
+    add_local_membership(&pool, alice, "ops").await;
+    reconcile_groups(&pool, alice, "okta", &["eng".to_string()])
+        .await
+        .expect("first sync");
+    // Positive control: the sync really did grant something, so the removal
+    // asserted below is about staleness and not about sync being broken.
+    assert!(
+        groups_of(&pool, alice).await.contains(&"eng".to_string()),
+        "control: the issuer's claim must create its membership"
+    );
+
+    // Now the claim drops 'eng'.
+    reconcile_groups(&pool, alice, "okta", &[])
+        .await
+        .expect("second sync");
+
+    let groups = groups_of(&pool, alice).await;
+    assert!(
+        !groups.contains(&"eng".to_string()),
+        "the issuer's own stale membership must be removed: {groups:?}"
+    );
+    assert!(
+        groups.contains(&"ops".to_string()),
+        "an admin-assigned membership must survive an IdP sync: {groups:?}"
+    );
+}
+
+/// The two-step bug this design exists to prevent.
+///
+/// If the insert upserted `source`, a claim naming a group the user already
+/// holds locally would quietly reassign it to the issuer -- and the *next*
+/// sync, once the claim drops it, would delete an administrator's grant. The
+/// damage is invisible at the moment it is done.
+#[tokio::test]
+async fn a_claim_naming_a_locally_held_group_leaves_its_provenance_local() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_user(&pool).await;
+    add_local_membership(&pool, alice, "ops").await;
+
+    reconcile_groups(&pool, alice, "okta", &["ops".to_string()])
+        .await
+        .expect("sync claiming ops");
+    assert_eq!(
+        source_of(&pool, alice, "ops").await.as_deref(),
+        Some(SOURCE_LOCAL),
+        "an existing local row must keep its provenance when a claim names it"
+    );
+
+    // The step that reveals the bug: drop the claim and sync again.
+    reconcile_groups(&pool, alice, "okta", &[])
+        .await
+        .expect("sync dropping ops");
+    assert!(
+        groups_of(&pool, alice).await.contains(&"ops".to_string()),
+        "and must therefore survive a later sync that no longer claims it"
+    );
+}
+
+/// Two identity providers must not clobber each other.
+#[tokio::test]
+async fn two_issuers_do_not_clobber_each_others_memberships() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_user(&pool).await;
+
+    reconcile_groups(&pool, alice, "okta", &["eng".to_string()])
+        .await
+        .expect("okta sync");
+    reconcile_groups(&pool, alice, "entra", &["sales".to_string()])
+        .await
+        .expect("entra sync");
+    // Positive control: both are present before either is dropped.
+    let both = groups_of(&pool, alice).await;
+    assert!(
+        both.contains(&"eng".to_string()) && both.contains(&"sales".to_string()),
+        "control: both issuers' memberships coexist: {both:?}"
+    );
+
+    // okta drops its claim; entra's must be untouched.
+    reconcile_groups(&pool, alice, "okta", &[])
+        .await
+        .expect("okta drop");
+    let after = groups_of(&pool, alice).await;
+    assert!(
+        !after.contains(&"eng".to_string()),
+        "okta must remove its own: {after:?}"
+    );
+    assert!(
+        after.contains(&"sales".to_string()),
+        "okta must not remove entra's: {after:?}"
+    );
+    assert_eq!(
+        source_of(&pool, alice, "sales").await,
+        Some(oidc_source("entra")),
+        "entra's row must keep its own provenance"
+    );
+}
+
+use kubeclaw_store::identity::{resolve_or_provision_oidc, VerifiedOidcIdentity};
+
+fn oidc(issuer: &str, subject: &str, email: Option<&str>) -> VerifiedOidcIdentity {
+    VerifiedOidcIdentity {
+        issuer: issuer.to_string(),
+        subject: subject.to_string(),
+        email: email.map(str::to_string),
+    }
+}
+
+async fn grant_count(pool: &PgPool, user: PrincipalId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1",
+    )
+    .bind(user.0.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("count grants")
+}
+
+#[tokio::test]
+async fn an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent() {
+    let (pool, _c) = test_pool().await;
+    let id = oidc("okta", "sub-1", None);
+
+    let p = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("provision");
+    assert_eq!(
+        grant_count(&pool, p).await,
+        0,
+        "a provisioned user must hold nothing until an admin grants something"
+    );
+
+    // Positive control: a second login resolves to the SAME user rather than
+    // provisioning again. Without this, the zero-grants assertion above would
+    // also pass on an implementation that created a fresh user every time.
+    let p2 = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("resolve");
+    assert_eq!(p, p2, "the same subject must resolve to the same principal");
+}
+
+#[tokio::test]
+async fn an_email_collision_provisions_separately_and_never_links() {
+    let (pool, _c) = test_pool().await;
+    let existing = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, 'alice', $2, 'active')"#,
+    )
+    .bind(existing)
+    .bind("a@example.com")
+    .execute(&pool)
+    .await
+    .expect("seed local user");
+
+    let p = resolve_or_provision_oidc(&pool, &oidc("okta", "sub-1", Some("a@example.com")))
+        .await
+        .expect("provision");
+
+    assert_ne!(
+        p.0, existing,
+        "an OIDC subject must NOT be auto-linked to an existing account by email -- \
+         linking on an email claim would let an issuer claim another issuer's users"
+    );
+    // Positive control: it really did provision someone, so the inequality
+    // above is not passing because nothing happened.
+    assert_eq!(grant_count(&pool, p).await, 0);
+    let count: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE email = $1"#)
+        .bind("a@example.com")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        count, 2,
+        "both accounts exist, unlinked, awaiting a deliberate link"
+    );
+}
+
+#[tokio::test]
+async fn two_issuers_asserting_the_same_subject_string_are_different_principals() {
+    // `sub` is only unique within an issuer. Treating it as globally unique
+    // would let one IdP impersonate another's users by choosing a subject.
+    let (pool, _c) = test_pool().await;
+    let a = resolve_or_provision_oidc(&pool, &oidc("okta", "shared-sub", None))
+        .await
+        .expect("okta");
+    let b = resolve_or_provision_oidc(&pool, &oidc("entra", "shared-sub", None))
+        .await
+        .expect("entra");
+    assert_ne!(
+        a, b,
+        "the same subject from a different issuer is a different person"
+    );
+    // Positive control: each issuer still resolves its own consistently.
+    let a2 = resolve_or_provision_oidc(&pool, &oidc("okta", "shared-sub", None))
+        .await
+        .expect("okta again");
+    assert_eq!(a, a2);
+}
+
+/// `subject` (and `provider`, derived from `issuer`) come from a verified
+/// OIDC token -- a narrower trust boundary than a tool result or a
+/// schedule payload, but the same underlying failure: PostgreSQL rejects a
+/// raw NUL byte in a TEXT column outright at INSERT time. Scrubbing must
+/// happen consistently on BOTH the lookup and the INSERT: if only the
+/// INSERT scrubbed, a subject containing a NUL byte would never match its
+/// own previously-provisioned row on a second sign-in (the lookup would
+/// still carry the raw byte), silently provisioning a fresh duplicate
+/// principal every time instead of resolving to the one already created.
+/// This test presents the exact same (unscrubbed) identity twice and
+/// requires the second call to resolve, not re-provision -- the same shape
+/// as `an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent`
+/// above, just with a NUL byte in the subject.
+#[tokio::test]
+async fn a_subject_containing_nul_provisions_once_and_resolves_consistently() {
+    let (pool, _c) = test_pool().await;
+    let id = oidc("okta", "sub\u{0}one", None);
+
+    let p = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("a NUL byte must be scrubbed, not fail the insert");
+
+    let p2 = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("resolve");
+    assert_eq!(
+        p, p2,
+        "a subject containing a NUL byte must resolve consistently, not provision a fresh \
+         duplicate on every sign-in"
+    );
+
+    let stored_subject: String =
+        sqlx::query_scalar(r#"SELECT subject FROM identity WHERE user_id = $1"#)
+            .bind(p.0)
+            .fetch_one(&pool)
+            .await
+            .expect("stored identity row");
+    assert_eq!(stored_subject, "sub\u{FFFD}one");
+}

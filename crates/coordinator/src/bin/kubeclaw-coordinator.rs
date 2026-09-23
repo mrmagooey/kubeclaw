@@ -2,28 +2,23 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use kubeclaw_broker::{Catalog, KeyRing};
+use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::{
-    AnthropicProvider, CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient,
-    JobRunner, K8sJobRunner, LlmProvider, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
+    CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
+    RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
 use tonic::transport::Server;
 use uuid::Uuid;
 
-/// Hard cap on conversation history length (M2a spec §2). Not part of the
-/// manifest's env surface -- unlike everything `CoordinatorConfig` reads,
-/// this has never needed to vary between installs, so it stays a constant
-/// rather than a config knob for a value that never changes.
-const HISTORY_CAP: usize = 500;
-
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
 
-/// Request timeout for every capability (MCP) call. Same reasoning as
-/// `HISTORY_CAP` -- not a config knob because it has never needed to vary
-/// between installs.
+/// Request timeout for every capability (MCP) call. Not a config knob --
+/// unlike everything `CoordinatorConfig` reads, this has never needed to
+/// vary between installs.
 const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// TTL on the identity token minted per capability call. Short-lived by
@@ -73,13 +68,107 @@ async fn main() -> anyhow::Result<()> {
             );
             return run_seed_e2e_fixture(args).await;
         }
+        if cmd == "mint-workload-token" {
+            // M2c Task 8 ruling: architecture §5 says the coordinator mints a
+            // capability token "when it creates a tool Job, or a channel or
+            // capability Deployment" -- but the coordinator does not create
+            // channel/capability Deployments, operator-authored manifests do
+            // (verified: `KeyRing::mint` is called only from `jobs/k8s.rs`,
+            // for a tool Job it DOES create, and `llm/anthropic.rs`, for its
+            // own outbound calls). Growing a Deployment controller to close
+            // that gap is a much larger change nothing else needs yet, so
+            // this subcommand is the smallest thing that works: an operator
+            // mints a token exactly once, offline, and seeds it into a
+            // Secret the workload mounts -- the same bootstrap shape
+            // `broker-signing-key` already uses (a value generated outside
+            // the cluster, then `kubectl create secret --from-file`).
+            //
+            // Deliberately NOT gated behind `KUBECLAW_ALLOW_SEED_FIXTURE`,
+            // unlike `seed-e2e-fixture` above. That gate exists because
+            // `seed-e2e-fixture` bypasses the coordinator's own authz path
+            // by writing role/role_binding rows directly into the database
+            // -- a capability unlocked by mere database access. This
+            // subcommand does neither: it touches no database at all, and
+            // everything it can do (mint a token naming any workload,
+            // principal or credential id) is already fully available to
+            // anyone who can read the keyring file, via `KeyRing::mint`
+            // itself (a public library function) or by hand-signing a JWT
+            // with the same Ed25519 key. The keyring file -- the same
+            // trust boundary `kubeclaw-broker init-keyring` already treats
+            // as unguarded -- is the real boundary here, not this command.
+            let args = MintWorkloadTokenArgs::parse_from(
+                std::iter::once("kubeclaw-coordinator mint-workload-token".to_string()).chain(argv),
+            );
+            return run_mint_workload_token(args);
+        }
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
     run_server().await
 }
 
+// ---------- mint-workload-token ----------
+
+/// Operator entry point for minting a broker capability token for a
+/// workload the coordinator itself never provisions (a channel or
+/// capability Deployment -- see the ruling above `main`'s dispatch on this
+/// subcommand). Reads the same `KeyRing` file the broker and coordinator
+/// both load, so the token this mints verifies against a running broker
+/// with no further coordination.
+#[derive(Parser, Debug)]
+struct MintWorkloadTokenArgs {
+    /// Path to the KeyRing JSON file (the same file `KUBECLAW_KEYRING_PATH`
+    /// names, or a copy of it) -- loaded, never generated, so the minted
+    /// token verifies against whatever broker shares this key.
+    #[arg(long)]
+    keyring_path: std::path::PathBuf,
+    /// The `workload` claim: identifies which workload this token was
+    /// minted for, for audit purposes -- never checked by the broker's own
+    /// authorization decision (that's `creds`).
+    #[arg(long)]
+    workload: String,
+    /// The `sub` claim.
+    #[arg(long)]
+    principal: String,
+    /// A catalog entry id this token authorizes spending, repeatable. Must
+    /// match a `CatalogEntry.id` exactly (`proxy.rs`'s fail-closed check).
+    #[arg(long = "credential", required = true)]
+    credential: Vec<String>,
+    #[arg(long, default_value_t = 3600)]
+    ttl_secs: u64,
+}
+
+fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
+    let keyring = KeyRing::load(&args.keyring_path).with_context(|| {
+        format!(
+            "loading keyring at {} to mint a workload token",
+            args.keyring_path.display()
+        )
+    })?;
+    let creds: Vec<CredentialId> = args.credential.into_iter().map(CredentialId).collect();
+    let token = keyring
+        .mint(
+            &args.workload,
+            &args.principal,
+            &creds,
+            std::time::Duration::from_secs(args.ttl_secs),
+        )
+        .context("minting workload token")?;
+    println!("TOKEN={token}");
+    Ok(())
+}
+
 async fn run_server() -> anyhow::Result<()> {
+    // Validated FIRST, before any DB or network work (spec §8, D3): a
+    // deployment configured with an unusable window should fail fast at
+    // startup, not partway through its first turn once `TurnDeps` is
+    // already built and traffic is already flowing.
+    let context_window_tokens = kubeclaw_coordinator::turn::context::parse_context_window(
+        std::env::var("KUBECLAW_CONTEXT_WINDOW_TOKENS")
+            .ok()
+            .as_deref(),
+    )?;
+
     let config = CoordinatorConfig::from_env()?;
 
     let pool = PgPoolOptions::new()
@@ -172,6 +261,42 @@ async fn run_server() -> anyhow::Result<()> {
 
     let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(CAPABILITY_TIMEOUT));
 
+    // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
+    // group (`CoordinatorConfig::from_env`'s doc comment) -- a deployment
+    // with no OIDC IdP configured wires no verifier at all, and any channel
+    // manifest demanding verified identity is refused rather than assumed
+    // satisfied.
+    let oidc = match (
+        &config.oidc_issuer,
+        &config.oidc_audience,
+        &config.broker_oidc_jwks_url,
+    ) {
+        (Some(issuer), Some(audience), Some(jwks_url)) => {
+            Some(Arc::new(kubeclaw_coordinator::OidcVerifier::new(
+                issuer.clone(),
+                audience.clone(),
+                jwks_url.clone(),
+            )))
+        }
+        _ => None,
+    };
+
+    // Both credential types reach the admin surface, per spec §1: local
+    // accounts AND OIDC. The M2c whole-branch review found this wired to
+    // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
+    // independent of any channel" false -- OIDC worked only through a
+    // channel. The seam existed and was built for two implementations; the
+    // line joining them was simply never written.
+    //
+    // `oidc` is `None` on an install with no IdP configured, and a
+    // `Credentials::Oidc` then fails closed rather than falling back.
+    let oidc_authenticator: Option<Arc<dyn kubeclaw_coordinator::auth::Authenticator>> =
+        oidc.as_ref().map(|verifier| {
+            Arc::new(kubeclaw_coordinator::auth::OidcAuthenticator::new(
+                verifier.clone(),
+                pool.clone(),
+            )) as Arc<dyn kubeclaw_coordinator::auth::Authenticator>
+        });
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
@@ -183,18 +308,57 @@ async fn run_server() -> anyhow::Result<()> {
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
-        history_cap: HISTORY_CAP,
+        context_window_tokens,
+        oidc,
     });
 
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
 
+    // The admin REST API (architecture §8) -- a second listener alongside
+    // the gRPC ChannelService below, its own `SqlPolicyEngine` handle (a
+    // thin wrapper over a cloned `PgPool`, cheap to build a second of)
+    // rather than sharing `deps.policy`'s: that field's declared type
+    // (`Arc<dyn PolicyEngine + Send + Sync>`, see `turn::TurnDeps`'s doc
+    // comment) doesn't unify with `AdminState::policy`'s bare
+    // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
+    // second `Arc::new(..)` is one line.
+    let admin_state = Arc::new(AdminState::new(
+        Arc::new(kubeclaw_coordinator::auth::CompositeAuthenticator::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            oidc_authenticator,
+        )),
+        Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        pool.clone(),
+    ));
+    let admin_bind = config.admin_bind;
+    tokio::spawn(async move {
+        if let Err(e) = serve_admin(admin_bind, admin_state).await {
+            tracing::error!(error = %e, "admin REST server exited");
+        }
+    });
+
     tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
     Server::builder()
         .add_service(ChannelServiceServer::new(service))
         .serve(config.grpc_bind)
         .await?;
+    Ok(())
+}
+
+/// Serves the admin REST API (architecture §8) on its own bind address --
+/// a plain `axum::serve` loop, the same shape `reference/channel-http`'s
+/// `main` already uses for its HTTP listener.
+async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyhow::Result<()> {
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding admin REST listener on {bind}"))?;
+    tracing::info!(%bind, "admin REST API listening");
+    axum::serve(listener, app)
+        .await
+        .context("serving admin REST API")?;
     Ok(())
 }
 

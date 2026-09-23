@@ -9,6 +9,13 @@
 # KUBECLAW_KEYRING_PATH, KUBECLAW_BROKER_ANTHROPIC_BASE_URL,
 # KUBECLAW_RESTRICTED_DNS_IP) matches `CoordinatorConfig::from_env`
 # (crates/coordinator/src/config.rs), fully wired by Task 10.
+#
+# M2c Task 8: KUBECLAW_OIDC_ISSUER/KUBECLAW_OIDC_AUDIENCE/
+# KUBECLAW_BROKER_OIDC_JWKS_URL wire the coordinator's `OidcVerifier`
+# against the in-cluster Dex deployment (dex.yaml) fronted by the broker's
+# passthrough `oidc-jwks` catalog entry -- optional as a group in
+# `CoordinatorConfig::from_env`, set here because this e2e cluster now
+# exercises the OIDC login path end to end.
 # Deliberately absent: KUBECLAW_SIGNING_KID. KeyRing's serialised form
 # round-trips its own active kid, so the file is the single source of
 # truth and an env var could only disagree with it (the same reasoning
@@ -70,11 +77,15 @@ spec:
               containerPort: 9000
             - name: blob
               containerPort: 9001
+            - name: admin
+              containerPort: 9002
           env:
             - name: KUBECLAW_GRPC_BIND
               value: "0.0.0.0:9000"
             - name: KUBECLAW_BLOB_BIND
               value: "0.0.0.0:9001"
+            - name: KUBECLAW_ADMIN_BIND
+              value: "0.0.0.0:9002"
             - name: KUBECLAW_NAMESPACE
               value: kubeclaw-e2e
             - name: KUBECLAW_CATALOG_PATH
@@ -85,6 +96,12 @@ spec:
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
             - name: KUBECLAW_RESTRICTED_DNS_IP
               value: "10.96.0.53"
+            - name: KUBECLAW_OIDC_ISSUER
+              value: "http://dex.kubeclaw-e2e.svc.cluster.local:5556"
+            - name: KUBECLAW_OIDC_AUDIENCE
+              value: "kubeclaw-web"
+            - name: KUBECLAW_BROKER_OIDC_JWKS_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/keys"
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -135,6 +152,9 @@ spec:
     - name: blob
       port: 9001
       targetPort: 9001
+    - name: admin
+      port: 9002
+      targetPort: 9002
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

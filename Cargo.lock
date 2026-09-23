@@ -1890,6 +1890,7 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "ed25519-dalek",
+ "form_urlencoded",
  "jsonwebtoken",
  "kubeclaw-proto",
  "percent-encoding",
@@ -1917,6 +1918,29 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "kubeclaw-channel-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "form_urlencoded",
+ "futures",
+ "kubeclaw-proto",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
@@ -1953,19 +1977,25 @@ name = "kubeclaw-coordinator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "async-stream",
  "async-trait",
+ "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "clap",
  "futures",
+ "jsonwebtoken",
  "k8s-openapi",
  "kube",
  "kubeclaw-broker",
  "kubeclaw-policy",
  "kubeclaw-proto",
  "kubeclaw-store",
+ "rand 0.8.8",
  "reqwest",
+ "rsa",
  "serde",
  "serde_json",
  "sqlx",
@@ -2023,6 +2053,7 @@ dependencies = [
  "testcontainers",
  "testcontainers-modules",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

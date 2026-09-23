@@ -3,6 +3,8 @@
 //! Task 1) and its connection registry; the turn loop, LLM provider and Job
 //! runner land in later M2a tasks.
 
+pub mod admin;
+pub mod auth;
 pub mod capability;
 pub mod channel;
 pub mod config;
@@ -13,6 +15,10 @@ pub mod quota;
 pub mod schedule;
 pub mod turn;
 
+pub use admin::{router as admin_router, AdminState};
+pub use auth::{
+    Authenticator, Credentials, LocalAuthenticator, OidcClaims, OidcVerifier, Principal,
+};
 pub use capability::{CallResult, CapabilityClient, FakeCapability, HttpMcpClient, McpTool};
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::sink::RegistryOutboundSink;

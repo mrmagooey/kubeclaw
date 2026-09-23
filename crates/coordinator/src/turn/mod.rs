@@ -3,6 +3,7 @@
 //! creating/denying the conversation) is the caller's job; this module
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
+pub mod context;
 pub mod hooks;
 pub mod tools;
 
@@ -16,7 +17,8 @@ use futures::StreamExt;
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_store::conversation::{
-    append_message, conversation_history, Message as StoreMessage, Role as StoreRole,
+    append_message, insert_summary_if_newer, load_context, LoadedContext, Role as StoreRole,
+    StoredMessage,
 };
 use kubeclaw_store::PrincipalId;
 use std::sync::Arc;
@@ -90,52 +92,23 @@ pub struct TurnDeps {
     /// TTL stamped on every identity token minted for a capability call.
     pub capability_token_ttl: std::time::Duration,
     pub model: String,
-    /// Hard cap on conversation history length. Exceeding it is a turn
-    /// error, never a silent truncation (M2a spec §2).
-    pub history_cap: usize,
-}
-
-#[derive(Clone, Copy)]
-enum RoleTag {
-    User,
-    Assistant,
-    Tool,
-}
-
-fn history_to_transcript(history: Vec<StoreMessage>) -> Vec<(RoleTag, serde_json::Value)> {
-    history
-        .into_iter()
-        .map(|m| {
-            let tag = match m.role {
-                StoreRole::User => RoleTag::User,
-                StoreRole::Assistant => RoleTag::Assistant,
-                StoreRole::Tool => RoleTag::Tool,
-            };
-            (tag, m.content)
-        })
-        .collect()
-}
-
-fn build_messages(transcript: &[(RoleTag, serde_json::Value)]) -> Vec<Message> {
-    transcript
-        .iter()
-        .map(|(tag, content)| Message {
-            role: match tag {
-                RoleTag::User => Role::User,
-                RoleTag::Assistant => Role::Assistant,
-                RoleTag::Tool => Role::Tool,
-            },
-            content: content.clone(),
-        })
-        .collect()
-}
-
-fn role_str(tag: RoleTag) -> &'static str {
-    match tag {
-        RoleTag::User => "user",
-        RoleTag::Assistant => "assistant",
-        RoleTag::Tool => "tool",
-    }
+    /// The context window (in tokens) this turn's prompts are sized
+    /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
+    /// of erroring once history grows past a hard row count, the turn loop
+    /// now compacts older history into a persisted summary whenever the
+    /// estimated prompt size crosses `context::threshold(context_window_tokens)`,
+    /// so a long-running conversation never has to fail merely because it
+    /// is long. `context::parse_context_window` is the only validator --
+    /// refuses anything below `context::MIN_CONTEXT_WINDOW_TOKENS` -- so by
+    /// the time a `TurnDeps` exists this is already known-sane.
+    pub context_window_tokens: u32,
+    /// The verifier for `Inbound.signed_payload` when it carries an OIDC ID
+    /// token (spec §2/§5, M2c Task 6). `None` when this deployment has no
+    /// OIDC IdP configured (`CoordinatorConfig::oidc_issuer` etc. unset) --
+    /// a channel whose manifest demands verified identity is refused in
+    /// that case, and a `signed_payload` presented with no verifier
+    /// configured is treated as unverifiable, never as absent.
+    pub oidc: Option<Arc<crate::auth::OidcVerifier>>,
 }
 
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
@@ -194,6 +167,75 @@ fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_jso
         "content": content,
         "is_error": is_error,
     })
+}
+
+/// The fixed, generic text put in a synthetic `tool_result` when a tool
+/// call's batch leaves an id unanswered -- either `run_one_tool_call`
+/// erroring mid-batch, or a real result's own persist subsequently failing
+/// (see the tool loop in `run_turn_body` below) -- never the triggering
+/// error's own text: an internal failure (quota DB, authorization, a
+/// JobRunner error, a capability client, a DB write) must not reach the
+/// model, same rule `TURN_ERROR_MESSAGE` already enforces for the channel.
+/// `pub` so tests can assert against this exact string rather than
+/// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
+pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
+
+/// The MCP-shaped `isError` result persisted for every `tool_use` id that
+/// is left unanswered when `run_one_tool_call` errors mid-batch -- same
+/// `{"content": [...], "isError": true}` shape `run_one_tool_call`'s own
+/// deny paths return, so `tool_result_block` handles it identically.
+fn synthetic_tool_error_result() -> serde_json::Value {
+    serde_json::json!({
+        "content": [{"type": "text", "text": TOOL_CALL_FAILED_MESSAGE}],
+        "isError": true,
+    })
+}
+
+/// Persists a synthetic `isError` `tool_result` for every id in
+/// `remaining` -- a suffix of the current batch's `tool_calls` -- pushing
+/// each onto `ctxw.messages` on success exactly like the real-result
+/// success path in `run_turn_body`'s tool loop does. The single place
+/// BOTH of that loop's failure arms funnel through (follow-up #18 and its
+/// addendum): `run_one_tool_call` erroring outright, where none of
+/// `remaining` has a real result yet, and a real result's own persist
+/// failing, where `remaining` still includes that same id -- its real
+/// result never made it into the database, so it needs a synthetic row
+/// exactly like everything after it. A failed synthetic persist is logged,
+/// not propagated: the caller is already mid-failure and this cleanup
+/// attempt must not mask (or panic on top of) the original error.
+async fn persist_synthetic_error_results(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &mut LoadedContext,
+    remaining: &[(String, String, serde_json::Value)],
+) {
+    for (rem_id, _, _) in remaining {
+        let synthetic_content =
+            serde_json::json!([tool_result_block(rem_id, &synthetic_tool_error_result())]);
+        match append_message(
+            &deps.pool,
+            ctx.conversation,
+            "tool",
+            &synthetic_content,
+            None,
+        )
+        .await
+        {
+            Ok(row_id) => ctxw.messages.push(StoredMessage {
+                id: row_id,
+                role: StoreRole::Tool,
+                content: synthetic_content,
+                prompt_tokens: None,
+            }),
+            Err(persist_err) => {
+                tracing::error!(
+                    error = ?persist_err,
+                    tool_use_id = %rem_id,
+                    "failed to persist synthetic tool_result after a tool call failure"
+                );
+            }
+        }
+    }
 }
 
 async fn run_one_tool_call(
@@ -263,13 +305,16 @@ async fn run_one_tool_call(
             };
             // Logged here, not just propagated: an unexpected JobRunner
             // error (as opposed to a JobResult::Error/Timeout, both handled
-            // above) ends the whole turn via `?`, and `anyhow::Error`'s
-            // `Display` (what the channel and `send_end` ultimately see)
-            // only shows the outermost `.context(...)` message, dropping
-            // the underlying cause. This is the one place that cause is
-            // still available, so it goes to the server log before it's
-            // lost -- exactly what made a real cluster failure here
-            // (Task 10) take multiple rebuild cycles to diagnose.
+            // above) ends the whole turn via `?` -- after the tool loop in
+            // `run_turn_body` persists a synthetic `isError` result for
+            // this and every not-yet-run `tool_use` id in the batch, so no
+            // `tool_use` is left orphaned (follow-up #18) -- and
+            // `anyhow::Error`'s `Display` (what the channel and `send_end`
+            // ultimately see) only shows the outermost `.context(...)`
+            // message, dropping the underlying cause. This is the one place
+            // that cause is still available, so it goes to the server log
+            // before it's lost -- exactly what made a real cluster failure
+            // here (Task 10) take multiple rebuild cycles to diagnose.
             let result = deps
                 .jobs
                 .run(manifest, &invocation, &ctx.principal)
@@ -352,6 +397,149 @@ async fn run_one_tool_call(
 /// of the model's output.
 pub const MAX_TURN_ITERATIONS: usize = 25;
 
+/// Splices `injected` (role User, never persisted -- see `run_turn_body`'s
+/// step 7 comment) into `rendered` immediately before the first tail
+/// message whose id is greater than `hook_mark`, or at the end if there is
+/// none. `hook_mark` is captured once, right after this turn's on_turn_pre
+/// hooks ran and before its loop appends anything, so injected context
+/// always lands next to the turn it was gathered for -- pinned there on
+/// every prompt this turn builds, rather than drifting to the end of a
+/// tail that keeps growing as the tool-call loop appends more rows.
+/// `rendered` must be `context::render(&ctxw.messages, window)` for the
+/// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
+fn splice_prompt(
+    ctxw: &LoadedContext,
+    rendered: &[Message],
+    hook_mark: i64,
+    injected: &[serde_json::Value],
+) -> Vec<Message> {
+    let mut prompt = Vec::new();
+    if let Some(s) = &ctxw.summary {
+        prompt.push(context::frame_summary(&s.content));
+    }
+    let split = ctxw
+        .messages
+        .iter()
+        .position(|m| m.id > hook_mark)
+        .unwrap_or(rendered.len());
+    prompt.extend(rendered[..split].iter().cloned());
+    prompt.extend(injected.iter().map(|v| Message {
+        role: Role::User,
+        content: v.clone(),
+    }));
+    prompt.extend(rendered[split..].iter().cloned());
+    prompt
+}
+
+/// Builds this iteration's prompt and enforces the compaction rule (spec
+/// §7) before every LLM call: if the estimated size is over
+/// `context::threshold(window)`, compact once and rebuild from a freshly
+/// reloaded `ctxw` -- never drifting from what a later turn will load --
+/// then fail the turn if it is STILL over threshold
+/// (`context::IRREDUCIBLE_ERROR`, D11b) rather than silently truncating.
+/// At most one compaction attempt per call: `compact` itself already folds
+/// as much as `context::choose_cut` can safely cut, so a prompt that is
+/// still over threshold right after a fresh compaction is a genuine
+/// anomaly (pathological hook context or tool catalog, spec §7), not
+/// something a second attempt would fix.
+async fn build_prompt(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &mut LoadedContext,
+    window: u32,
+    hook_mark: i64,
+    injected: &[serde_json::Value],
+    tool_defs: &[ToolDef],
+) -> anyhow::Result<Vec<Message>> {
+    for pass in 0..2 {
+        let rendered = context::render(&ctxw.messages, window);
+        let summary_msg = ctxw
+            .summary
+            .as_ref()
+            .map(|s| context::frame_summary(&s.content));
+        let e = context::estimate(
+            summary_msg.as_ref(),
+            &ctxw.messages,
+            &rendered,
+            ctxw.summary.as_ref().map(|s| s.inserted_after),
+            injected,
+            tool_defs,
+        );
+        if e <= context::threshold(window) {
+            return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
+        }
+        if pass == 1 {
+            anyhow::bail!(context::IRREDUCIBLE_ERROR);
+        }
+        compact(deps, ctx, ctxw, window, e).await?;
+        *ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    }
+    unreachable!("the loop above always returns or bails on its second pass")
+}
+
+/// Folds the oldest safe-to-cut prefix of `ctxw.messages` into an updated,
+/// persisted summary (spec §7 step 2). Incremental by construction (D6):
+/// the summarize request is `[frame(previous summary)?] +
+/// render(tail[..cut], window)`, so its cost is proportional to the new
+/// content since the last compaction, never the whole history over again.
+/// `insert_summary_if_newer` returning `false` (another turn already
+/// compacted at least this far) is not an error here -- the caller reloads
+/// `ctxw` either way and re-estimates against whatever won the race.
+async fn compact(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &LoadedContext,
+    window: u32,
+    estimate: u64,
+) -> anyhow::Result<()> {
+    let rendered = context::render(&ctxw.messages, window);
+    let cut = context::choose_cut(&ctxw.messages, &rendered, window)
+        .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
+    let mut messages: Vec<Message> = ctxw
+        .summary
+        .iter()
+        .map(|s| context::frame_summary(&s.content))
+        .collect();
+    messages.extend(rendered[..cut].iter().cloned());
+    messages.push(Message {
+        role: Role::User,
+        content: serde_json::json!(context::SUMMARIZE_INSTRUCTION),
+    });
+    let req = CompletionRequest {
+        model: deps.model.clone(),
+        system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()),
+        messages,
+        tools: vec![],
+        max_tokens: context::SUMMARY_MAX_TOKENS,
+    };
+    let mut stream = deps.llm.complete(req).await?;
+    let mut text = String::new();
+    while let Some(ev) = stream.next().await {
+        if let StreamEvent::TextDelta(d) = ev? {
+            text.push_str(&d);
+        }
+    }
+    anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
+    let covers_through = ctxw.messages[cut - 1].id;
+    let won = insert_summary_if_newer(
+        &deps.pool,
+        ctx.conversation,
+        &text,
+        covers_through,
+        i32::try_from(estimate).unwrap_or(i32::MAX),
+    )
+    .await?;
+    if won {
+        tracing::info!(
+            conversation = %ctx.conversation.0,
+            covers_through,
+            estimate,
+            "conversation compacted"
+        );
+    }
+    Ok(())
+}
+
 /// The body of a turn (architecture §7 steps 5-10), returning the final
 /// assistant text on success. Every fallible step propagates via `?` --
 /// `run_turn` below is the *only* place that turns an `Err` here into a
@@ -391,6 +579,7 @@ async fn run_turn_body(
             ctx.conversation,
             "user",
             &serde_json::json!(text),
+            None,
         )
         .await?;
     }
@@ -417,26 +606,26 @@ async fn run_turn_body(
     // `HookKind::OnAttachment` is fully implemented and unit-tested
     // (`capability_hooks.rs`); wiring it in here is a one-line call once an
     // attachment payload reaches this point.
+    // Injected context is never persisted via `append_message` -- it is a
+    // per-turn contribution from the capability, not part of the stored
+    // conversation history: a stale or since-revoked hook's output must
+    // not leak into later turns. It is instead spliced into every prompt
+    // this turn builds, by `splice_prompt` via `hook_mark` below.
     let injected_context =
         hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?;
 
-    let history = conversation_history(&deps.pool, ctx.conversation, deps.history_cap)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "conversation history exceeds the configured cap of {}: {e}",
-                deps.history_cap
-            )
-        })?;
-    let mut transcript = history_to_transcript(history);
-    // Injected context is appended in the order `run_hooks` returned it,
-    // never persisted via `append_message` -- it is a per-turn contribution
-    // from the capability, not part of the stored conversation history a
-    // stale or since-revoked hook's output should not leak into later
-    // turns.
-    for content in injected_context {
-        transcript.push((RoleTag::User, content));
-    }
+    // What this turn prompts with (spec §3/§7): the latest persisted
+    // summary, if any, plus every message after it. Kept in memory and
+    // pushed onto as the loop below appends rows, so ids and cut indices
+    // always refer to real, already-committed rows -- and reloaded wholesale
+    // after a compaction rather than patched in place, so it can never
+    // drift from what a later turn (or this one, on its next prompt) would
+    // load fresh from the database.
+    let mut ctxw = load_context(&deps.pool, ctx.conversation).await?;
+    // Pinned once, before this turn's loop appends anything -- see
+    // `splice_prompt`'s doc comment for why injected hook context is
+    // spliced at this point rather than the end of a growing tail.
+    let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
 
     deps.outbound
         .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
@@ -455,11 +644,22 @@ async fn run_turn_body(
     for _ in 0..MAX_TURN_ITERATIONS {
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
         // the broker inside the provider impl (Task 3); this loop never
-        // sees a provider API key.
+        // sees a provider API key. `build_prompt` compacts inline, before
+        // this call, whenever the estimate crosses the threshold (spec §7).
+        let messages = build_prompt(
+            deps,
+            ctx,
+            &mut ctxw,
+            deps.context_window_tokens,
+            hook_mark,
+            &injected_context,
+            &tool_defs,
+        )
+        .await?;
         let req = CompletionRequest {
             model: deps.model.clone(),
             system: None,
-            messages: build_messages(&transcript),
+            messages,
             tools: tool_defs.clone(),
             max_tokens: 4096,
         };
@@ -467,6 +667,11 @@ async fn run_turn_body(
 
         let mut turn_text = String::new();
         let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        // The provider's own count of this call's prompt size (spec §7 step
+        // 4) -- `None` if the provider sent no `Usage` event (a malformed
+        // usage block, per T2), in which case `append_message` below stores
+        // `NULL` and the next `estimate` falls back to chars/4 for this row.
+        let mut measured: Option<i32> = None;
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::TextDelta(delta) => {
@@ -481,6 +686,12 @@ async fn run_turn_body(
                     tool_calls.push((id, name, arguments));
                 }
                 StreamEvent::End { .. } => {}
+                StreamEvent::Usage { input_tokens } => {
+                    // Saturating, not wrapping: `prompt_tokens` is `i32` in
+                    // the store (spec T1), and a `u32` input_tokens count
+                    // above `i32::MAX` must clamp rather than go negative.
+                    measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
+                }
             }
         }
         final_text.push_str(&turn_text);
@@ -504,14 +715,25 @@ async fn run_turn_body(
             );
         }
         let assistant_content = serde_json::json!(assistant_blocks);
-        append_message(
+        let assistant_id = append_message(
             &deps.pool,
             ctx.conversation,
-            role_str(RoleTag::Assistant),
+            "assistant",
             &assistant_content,
+            measured,
         )
         .await?;
-        transcript.push((RoleTag::Assistant, assistant_content));
+        // Pushed onto the in-memory tail with the row's real id and the
+        // measured usage that row was just persisted with -- `estimate`'s
+        // next call needs both: the id to know this row is a valid anchor
+        // (not measured against a now-stale, pre-compaction prompt), and
+        // the token count to use as that anchor.
+        ctxw.messages.push(StoredMessage {
+            id: assistant_id,
+            role: StoreRole::Assistant,
+            content: assistant_content,
+            prompt_tokens: measured,
+        });
 
         if tool_calls.is_empty() {
             return Ok(final_text);
@@ -520,8 +742,38 @@ async fn run_turn_body(
         // Step 9: sequential within a turn (architecture spec §5) -- a
         // model emitting parallel tool calls is a stated but unbuilt
         // upgrade path, not something either JobRunner impl exercises yet.
-        for (id, name, arguments) in tool_calls {
-            let result = run_one_tool_call(deps, ctx, &visible, &name, arguments).await?;
+        for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
+            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone()).await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    // Follow-up #18: the assistant row above is already
+                    // persisted with a `tool_use` block for every id in
+                    // `tool_calls` -- if this `?` were allowed to propagate
+                    // bare, this id and any others not yet reached in this
+                    // loop would have no paired `tool_result` in the
+                    // database. Every later turn's `load_context` would
+                    // still hand the model that unanswered `tool_use`, and
+                    // the Anthropic API rejects that -- the conversation
+                    // would be wedged permanently. So before re-raising,
+                    // give this id AND every remaining, not-yet-run id in
+                    // the batch a synthetic `isError` result, exactly as
+                    // the success path below would have, then still return
+                    // the original error -- the turn still fails today,
+                    // same as before this fix, just without leaving a
+                    // corpse behind.
+                    tracing::error!(
+                        error = ?e,
+                        turn_id = %ctx.turn_id.0,
+                        tool = %name,
+                        tool_use_id = %id,
+                        "tool call failed before completing its batch; persisting synthetic \
+                         error results for this and any remaining tool_use ids"
+                    );
+                    persist_synthetic_error_results(deps, ctx, &mut ctxw, &tool_calls[idx..]).await;
+                    return Err(e);
+                }
+            };
             // Anthropic's real content-block array for a tool result (Task
             // 10 fix): a `tool_result` block naming the `tool_use_id` it
             // answers, never the ad-hoc `{"tool_call_id":..., "name":...,
@@ -529,15 +781,32 @@ async fn run_turn_body(
             // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
-            let tool_content = serde_json::json!([tool_result_block(&id, &result)]);
-            append_message(
-                &deps.pool,
-                ctx.conversation,
-                role_str(RoleTag::Tool),
-                &tool_content,
-            )
-            .await?;
-            transcript.push((RoleTag::Tool, tool_content));
+            let tool_content = serde_json::json!([tool_result_block(id, &result)]);
+            match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {
+                Ok(tool_id) => ctxw.messages.push(StoredMessage {
+                    id: tool_id,
+                    role: StoreRole::Tool,
+                    content: tool_content,
+                    prompt_tokens: None,
+                }),
+                Err(e) => {
+                    // Same orphan as the `Err` arm above, just triggered by
+                    // a DB failure instead of a tool failure: the real
+                    // result for `id` never made it in, so `id` (still
+                    // included in `tool_calls[idx..]`) needs a synthetic
+                    // row exactly like every id after it.
+                    tracing::error!(
+                        error = ?e,
+                        turn_id = %ctx.turn_id.0,
+                        tool = %name,
+                        tool_use_id = %id,
+                        "persisting a real tool_result failed; persisting synthetic error \
+                         results for this and any remaining tool_use ids"
+                    );
+                    persist_synthetic_error_results(deps, ctx, &mut ctxw, &tool_calls[idx..]).await;
+                    return Err(e);
+                }
+            }
         }
     }
 

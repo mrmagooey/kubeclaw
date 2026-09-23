@@ -3,17 +3,24 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{
-    ConnectionRegistry, FakeJobRunner, FakeLlm, RegistryOutboundSink, RouteOutcome,
+    ConnectionRegistry, FakeJobRunner, FakeLlm, OidcVerifier, RegistryOutboundSink, RouteOutcome,
 };
 use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, ChannelMsg, Features, Inbound, OutboundEnd, Register,
+    channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, Inbound, OutboundEnd,
+    Register,
 };
+use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+use rsa::traits::PublicKeyParts;
+use rsa::{RsaPrivateKey, RsaPublicKey};
+use serde::Serialize;
 use sqlx::PgPool;
 use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use tokio::sync::mpsc;
@@ -21,6 +28,99 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Server;
 use tonic::Request;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+// ---------- OIDC test-token helpers (Task 6) ----------
+//
+// Deliberately duplicated from `tests/oidc.rs` rather than shared: this
+// crate's `tests/*.rs` files are each their own binary with no shared
+// `tests/common` module today, and the ~40 lines below are the whole
+// surface these tests need from it.
+
+const OIDC_ISSUER: &str = "https://idp.example.com";
+const OIDC_AUDIENCE: &str = "kubeclaw-web";
+const OIDC_JWKS_PATH: &str = "/oidc-jwks/jwks.json";
+
+fn oidc_rsa_keypair() -> (RsaPrivateKey, RsaPublicKey) {
+    let mut rng = rand::thread_rng();
+    let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate a test RSA key");
+    let public = private.to_public_key();
+    (private, public)
+}
+
+fn oidc_jwk_json(kid: &str, public: &RsaPublicKey) -> serde_json::Value {
+    serde_json::json!({
+        "kty": "RSA",
+        "use": "sig",
+        "alg": "RS256",
+        "kid": kid,
+        "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
+        "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+    })
+}
+
+#[derive(Serialize)]
+struct OidcTestClaims {
+    iss: String,
+    sub: String,
+    aud: String,
+    exp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
+}
+
+fn oidc_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A token that verifies cleanly against `OIDC_ISSUER`/`OIDC_AUDIENCE`,
+/// unless overridden by the caller.
+fn oidc_good_claims(subject: &str) -> OidcTestClaims {
+    OidcTestClaims {
+        iss: OIDC_ISSUER.to_string(),
+        sub: subject.to_string(),
+        aud: OIDC_AUDIENCE.to_string(),
+        exp: oidc_now() + 3600,
+        email: Some(format!("{subject}@example.com")),
+        groups: vec!["engineering".to_string()],
+    }
+}
+
+fn oidc_sign(private: &RsaPrivateKey, kid: &str, claims: &OidcTestClaims) -> String {
+    let pem = private
+        .to_pkcs1_pem(LineEnding::LF)
+        .expect("encode test RSA private key as PKCS1 PEM");
+    let encoding_key =
+        EncodingKey::from_rsa_pem(pem.as_bytes()).expect("build an RS256 encoding key");
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid.to_string());
+    jsonwebtoken::encode(&header, claims, &encoding_key).expect("sign test token")
+}
+
+/// Starts a wiremock server serving `keys` as a JWKS, and returns an
+/// `OidcVerifier` wired to fetch from it -- standing in for the broker's
+/// passthrough route, the same way `tests/oidc.rs`'s own
+/// `verifier_with_jwks` does.
+async fn oidc_verifier_with_jwks(keys: Vec<serde_json::Value>) -> (MockServer, Arc<OidcVerifier>) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(OIDC_JWKS_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "keys": keys })))
+        .mount(&server)
+        .await;
+    let verifier = Arc::new(OidcVerifier::new(
+        OIDC_ISSUER.to_string(),
+        OIDC_AUDIENCE.to_string(),
+        format!("{}{}", server.uri(), OIDC_JWKS_PATH),
+    ));
+    (server, verifier)
+}
 
 async fn test_pool() -> (
     PgPool,
@@ -177,6 +277,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
     pool: PgPool,
     llm: L,
     canned_jobs: HashMap<String, kubeclaw_coordinator::JobResult>,
+    oidc: Option<Arc<kubeclaw_coordinator::OidcVerifier>>,
 ) -> (Arc<ConnectionRegistry>, SocketAddr) {
     let registry = Arc::new(ConnectionRegistry::new());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
@@ -194,7 +295,8 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        history_cap: 100,
+        context_window_tokens: 200_000,
+        oidc,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -263,7 +365,8 @@ fn register_msg_with_streaming(instance_id: &str, streaming: bool) -> ChannelMsg
 #[tokio::test]
 async fn session_without_credential_metadata_is_rejected() {
     let (pool, _container) = test_pool().await;
-    let (_registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -283,7 +386,8 @@ async fn session_without_credential_metadata_is_rejected() {
 async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right_one_is_not() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-cred", "the-real-credential").await;
-    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
     // Negative: wrong credential for an instance that DOES exist.
     {
@@ -352,11 +456,95 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
     }
 }
 
+/// A rejected credential must close the stream with an `Err` status, not a
+/// clean end. `handle_connection_body` used to just `return` on a mismatch,
+/// which dropped `tx` and closed the response stream the same way a normal
+/// disconnect does. Every reconnect loop in this codebase (channel-web,
+/// channel-http) treats a clean close as "reconnect now", resetting its
+/// backoff to its floor -- so a standing credential mismatch turned into a
+/// permanent tight loop against the coordinator instead of the caller
+/// backing off, and (M2c) meant a session rejected mid-rollout looked
+/// indistinguishable, on the wire, from one that just hung up.
+#[tokio::test]
+async fn a_rejected_credential_closes_the_stream_with_an_error_not_a_clean_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-cred-err", "the-real-credential").await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(register_msg("chan-cred-err")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from("wrong-credential").unwrap(),
+    );
+    let resp = client.session(req).await.unwrap();
+    let mut inbound = resp.into_inner();
+
+    let first = inbound.message().await;
+    let err = match first {
+        Ok(Some(_)) => panic!("a rejected credential must not deliver a CoordinatorMsg"),
+        Ok(None) => panic!(
+            "a rejected credential must not close the stream cleanly -- \
+             every reconnect loop in this codebase reads that as \"disconnected, \
+             retry immediately\" rather than \"rejected, back off\""
+        ),
+        Err(e) => e,
+    };
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    drop(tx);
+}
+
+/// The other half of the same rule: a credential check that could not run
+/// at all (database down) must also end in an `Err` status -- `Internal`,
+/// not `Unauthenticated`, so an adapter does not mistake an outage for a
+/// wrong credential.
+#[tokio::test]
+async fn a_failed_credential_lookup_closes_the_stream_with_internal_not_a_clean_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-cred-dberr", "the-real-credential").await;
+    let (_registry, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![]),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    // Closing the shared pool makes `verify_channel_credential`'s query fail.
+    pool.close().await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(register_msg("chan-cred-dberr")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from("the-real-credential").unwrap(),
+    );
+    let resp = client.session(req).await.unwrap();
+    let mut inbound = resp.into_inner();
+
+    let err = match inbound.message().await {
+        Ok(Some(_)) => panic!("a failed credential lookup must not deliver a CoordinatorMsg"),
+        Ok(None) => panic!("a failed credential lookup must not close the stream cleanly"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    drop(tx);
+}
+
 #[tokio::test]
 async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-1", "cred").await;
-    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
 
     // First connection registers "chan-1" then is dropped without the
     // coordinator ever managing to deliver a turn result.
@@ -426,7 +614,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -517,7 +705,7 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -617,7 +805,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
     insert_channel(&pool, "chan-panic", "cred").await;
     link_identity_with_grants(&pool, "chan-panic", "alice-native", &[]).await;
 
-    let (registry, addr) = spawn_server(pool, PanickingLlm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, PanickingLlm, HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -667,57 +855,60 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
     drop(tx);
 }
 
-/// The fail-closed guard for unimplemented signature verification
-/// (architecture spec §7 step 2; M2a accepted risk, deferred to M2c).
-///
-/// A channel whose manifest sets `verified_identity = true` is asserting
-/// "trust my claim about which user this is, I have signed it". The
-/// coordinator cannot check that signature -- `signed_payload` is verified
-/// nowhere -- so it must refuse the turn rather than silently trust an
-/// unverified claim. Before the guard existed, `verified_identity` was read
-/// by nothing at all, so an operator who set it got exactly no verification
-/// while believing identities were checked.
-#[tokio::test]
-async fn a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented() {
-    let (pool, _container) = test_pool().await;
-    insert_channel_requiring_verified_identity(&pool, "chan-verified", "cred").await;
-    // The identity IS linked and fully resolvable -- so a refusal here can
-    // only come from the verified_identity guard, never from a failed
-    // identity lookup.
-    link_identity_with_grants(&pool, "chan-verified", "alice-native", &[]).await;
+// ---------- verified_identity x signed_payload: the four rows (Task 6) ----------
+//
+// M2a's fail-closed placeholder guard (the retired
+// `a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented`
+// test that used to live here) refused every turn on a verified_identity=true
+// channel outright, because no verification existed to check `signed_payload`
+// against at all. The four tests below replace it with real OIDC
+// verification (spec §2/§5) and cover every combination its removal opens
+// up:
+//
+//   verified_identity | signed_payload | test
+//   ------------------|----------------|-----------------------------------
+//   true              | valid          | resolves_and_provisions below
+//   true              | absent/invalid | rejects_an_absent_or_invalid below
+//   false             | absent         | pre-existing tests, unchanged
+//                      |                | (an_inbound_message_drives_a_real_turn...,
+//                      |                | an_inbound_message_from_an_unlinked_identity...,
+//                      |                | a_channel_not_demanding_verified_identity_still_completes_a_turn)
+//   false              | present        | still_verifies_a_presented below
 
-    let (registry, addr) = spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new()).await;
+/// A default `Inbound` for these tests, with `native_identity` and
+/// `signed_payload` overridable per call site -- every other field is
+/// irrelevant to the verification path under test.
+fn oidc_test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
+    Inbound {
+        conversation_ref: "conv-1".to_string(),
+        native_identity: native_identity.to_string(),
+        text: "hi there".to_string(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: "k1".to_string(),
+        ts: 0,
+        signed_payload,
+    }
+}
 
-    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
-    let (tx, rx) = mpsc::channel(8);
-    tx.send(register_msg("chan-verified")).await.unwrap();
-    let mut req = Request::new(ReceiverStream::new(rx));
-    req.metadata_mut()
-        .insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
-    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
-
+/// Sends `inbound` on `tx`, then drains `stream` until the terminal
+/// `OutboundEnd` -- the send-then-drain shape every test in this file
+/// repeats, shared here because the four tests below repeat it several
+/// times each (rejection case plus positive control).
+async fn send_inbound_and_await_end(
+    tx: &mpsc::Sender<ChannelMsg>,
+    stream: &mut tonic::Streaming<CoordinatorMsg>,
+    inbound: Inbound,
+) -> OutboundEnd {
     tx.send(ChannelMsg {
-        payload: Some(channel_msg::Payload::Inbound(Inbound {
-            conversation_ref: "conv-1".to_string(),
-            native_identity: "alice-native".to_string(),
-            text: "hi there".to_string(),
-            attachments: vec![],
-            reply_to: String::new(),
-            idempotency_key: "k1".to_string(),
-            ts: 0,
-            // Even a non-empty signed_payload must not help: nothing
-            // verifies it, which is the entire point of the guard.
-            signed_payload: vec![1, 2, 3],
-        })),
+        payload: Some(channel_msg::Payload::Inbound(inbound)),
     })
     .await
     .unwrap();
 
-    let end = tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let msg = inbound_stream
+            let msg = stream
                 .message()
                 .await
                 .expect("stream must not error")
@@ -728,22 +919,301 @@ async fn a_channel_demanding_verified_identity_is_refused_because_verification_i
         }
     })
     .await
-    .expect("a refused turn must still receive a terminal message instead of hanging");
+    .expect("must receive a terminal message instead of hanging")
+}
 
-    let err = end
-        .error
-        .expect("a channel demanding verified identity must be refused, not answered");
+/// Opens a fresh registered session on `instance_id` against `addr`, ready
+/// to send `Inbound` frames -- factored out because several tests below
+/// open more than one session against the same server (fresh connection per
+/// sub-case, matching this file's existing style, e.g.
+/// `a_credential_that_does_not_match_the_instance_is_rejected_but_the_right_one_is_not`).
+async fn connect_and_register(
+    addr: SocketAddr,
+    instance_id: &str,
+    credential: &str,
+) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg(instance_id)).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
+    let stream = client.session(req).await.unwrap().into_inner();
+    (tx, stream)
+}
+
+/// Row 1: `verified_identity = true`, a valid OIDC token presented. The
+/// verified subject is resolved to a principal (provisioned fresh, since
+/// nothing has ever linked it) and its `groups` claim is reconciled -- and
+/// crucially, `native_identity` on the wire is never consulted: identity
+/// comes from the verified token alone.
+#[tokio::test]
+async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_oidc_principal() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_verified_identity(&pool, "chan-oidc-valid", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (_jwks_server, verifier) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+
+    let (tx, mut stream) = connect_and_register(addr, "chan-oidc-valid", "cred").await;
+
+    let token = oidc_sign(&private, "kid-a", &oidc_good_claims("oidc-subject-1"));
+    // `native_identity` is deliberately a value nothing has ever linked --
+    // if the coordinator resolved identity from it instead of the verified
+    // token, this would fall back to anonymous, not the scripted reply.
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        oidc_test_inbound("never-linked-native-identity", token.into_bytes()),
+    )
+    .await;
+
     assert!(
-        err.message.contains("verified identity"),
-        "the refusal should name the reason: {err:?}"
+        end.error.is_none(),
+        "a valid token on a channel demanding verified identity must not be refused: {:?}",
+        end.error
     );
-    assert!(
-        end.text.is_empty(),
-        "the turn must never have run -- any reply text means the guard let it through: {:?}",
-        end.text
+    assert_eq!(
+        end.text, "hello verified",
+        "the control must show the turn actually ran to completion for the verified principal"
     );
+
+    let issuer_provider = format!("oidc:{OIDC_ISSUER}");
+    let user_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2")
+            .bind(&issuer_provider)
+            .bind("oidc-subject-1")
+            .fetch_one(&pool)
+            .await
+            .expect("the verified subject must have been provisioned a principal");
+
+    let group_source: String = sqlx::query_scalar(
+        r#"SELECT gm.source FROM group_member gm
+           JOIN "group" g ON g.id = gm.group_id
+           WHERE gm.user_id = $1 AND g.name = 'engineering'"#,
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the groups claim must have been reconciled onto the provisioned principal");
+    assert_eq!(
+        group_source, issuer_provider,
+        "the membership must be sourced from the verified issuer"
+    );
+
     let _ = registry;
     drop(tx);
+}
+
+/// Row 2: `verified_identity = true`, `signed_payload` absent or invalid.
+/// Both must be refused -- **never** anonymous, which would make this
+/// weaker than the placeholder guard it replaces. The positive control
+/// (valid token, same channel) proves the mechanism actually accepts a
+/// correct token rather than refusing unconditionally.
+#[tokio::test]
+async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_signed_payload() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_verified_identity(&pool, "chan-oidc-reject", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (other_private, _other_public) = oidc_rsa_keypair();
+    let (_jwks_server, verifier) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), Some(verifier)).await;
+
+    // Sub-case A: no signed_payload at all.
+    {
+        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
+        let end =
+            send_inbound_and_await_end(&tx, &mut stream, oidc_test_inbound("native", vec![])).await;
+        let err = end.error.expect(
+            "an absent signed_payload on a channel demanding verified identity must be refused",
+        );
+        assert!(
+            err.message.contains("verified identity"),
+            "the refusal should name the reason: {err:?}"
+        );
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
+        drop(tx);
+    }
+
+    // Sub-case B: a signed_payload that is present but fails verification --
+    // signed by a key the JWKS never published. This is the case a
+    // downgrade-to-anonymous bug would hide: a deliberately broken token
+    // must reject, not silently succeed as anonymous.
+    {
+        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
+        let bad_token = oidc_sign(
+            &other_private,
+            "kid-never-published",
+            &oidc_good_claims("x"),
+        );
+        let end = send_inbound_and_await_end(
+            &tx,
+            &mut stream,
+            oidc_test_inbound("native", bad_token.into_bytes()),
+        )
+        .await;
+        let err = end
+            .error
+            .expect("an invalid signed_payload on a channel demanding verified identity must be refused, never fall back to anonymous");
+        assert!(
+            err.message.contains("verified identity"),
+            "the refusal should name the reason: {err:?}"
+        );
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
+        drop(tx);
+    }
+
+    // Positive control: the same channel, a validly signed token, succeeds.
+    // Without this, both rejections above would also pass if the guard
+    // refused every turn unconditionally.
+    {
+        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
+        let good_token = oidc_sign(&private, "kid-a", &oidc_good_claims("oidc-subject-2"));
+        let end = send_inbound_and_await_end(
+            &tx,
+            &mut stream,
+            oidc_test_inbound("native", good_token.into_bytes()),
+        )
+        .await;
+        assert!(
+            end.error.is_none(),
+            "control: a valid token must not be refused: {:?}",
+            end.error
+        );
+        assert_eq!(
+            end.text, "hello verified",
+            "control: the turn must have actually run to completion"
+        );
+        drop(tx);
+    }
+
+    let _ = registry;
+}
+
+/// Row 4: `verified_identity = false`, `signed_payload` present. Spec §2's
+/// binding rule: a presented token is still verified, and a presented token
+/// that fails verification must still be refused -- never silently
+/// downgraded to the native-identity/anonymous path just because this
+/// channel didn't require verification in the first place. The positive
+/// control proves a valid token on this same, non-demanding channel
+/// resolves the verified OIDC principal (not anonymous, not the native
+/// identity).
+#[tokio::test]
+async fn a_channel_not_demanding_verified_identity_still_verifies_a_presented_signed_payload() {
+    let (pool, _container) = test_pool().await;
+    // verified_identity = false on this channel's manifest.
+    insert_channel(&pool, "chan-oidc-optional", "cred").await;
+    let (private, public) = oidc_rsa_keypair();
+    let (other_private, _other_public) = oidc_rsa_keypair();
+    let (_jwks_server, verifier) =
+        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+
+    // A presented-but-invalid token must still be refused, even though this
+    // channel does not demand verification -- the "one mutation" this test
+    // exists to catch: a token that fails verification downgrading to
+    // anonymous instead of rejecting.
+    {
+        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
+        let bad_token = oidc_sign(
+            &other_private,
+            "kid-never-published",
+            &oidc_good_claims("x"),
+        );
+        let end = send_inbound_and_await_end(
+            &tx,
+            &mut stream,
+            oidc_test_inbound("native", bad_token.into_bytes()),
+        )
+        .await;
+        let err = end.error.expect(
+            "a presented signed_payload that fails verification must be refused even on a \
+             channel that doesn't require verified identity -- it must never downgrade to \
+             anonymous",
+        );
+        assert!(
+            err.message.contains("signed_payload"),
+            "the refusal should name the reason: {err:?}"
+        );
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
+        drop(tx);
+    }
+
+    // Positive control: a valid token on this same non-demanding channel is
+    // still verified and resolves to the OIDC principal.
+    {
+        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
+        let good_token = oidc_sign(&private, "kid-a", &oidc_good_claims("oidc-subject-3"));
+        let end = send_inbound_and_await_end(
+            &tx,
+            &mut stream,
+            oidc_test_inbound("some-native-identity", good_token.into_bytes()),
+        )
+        .await;
+        assert!(
+            end.error.is_none(),
+            "control: a valid presented token must be verified and accepted: {:?}",
+            end.error
+        );
+        assert_eq!(
+            end.text, "hello verified",
+            "control: the turn must have actually run to completion for the verified principal"
+        );
+        let issuer_provider = format!("oidc:{OIDC_ISSUER}");
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM identity WHERE provider = $1 AND subject = $2)",
+        )
+        .bind(&issuer_provider)
+        .bind("oidc-subject-3")
+        .fetch_one(&pool)
+        .await
+        .expect("query must succeed");
+        assert!(
+            exists,
+            "the presented token must have been resolved via OIDC provisioning, not the \
+             native-identity path"
+        );
+        drop(tx);
+    }
+
+    let _ = registry;
 }
 
 /// Positive control for the test above, and the reason it cannot pass
@@ -766,7 +1236,7 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -841,7 +1311,7 @@ async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
@@ -917,7 +1387,7 @@ async fn a_streaming_channel_still_receives_its_chunks() {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool, llm, HashMap::new()).await;
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await

@@ -24,6 +24,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::Engine;
+
 use axum::{
     body::{Body, Bytes},
     extract::State,
@@ -136,6 +138,18 @@ fn has_dotdot_segment(path: &str) -> bool {
     decoded.split('/').any(|segment| segment == "..")
 }
 
+/// Every line `opaque_error` has ever written, mirrored here for tests that
+/// need to prove a secret never reached one. Not `#[cfg(test)]`: the
+/// integration tests under `tests/` link this crate's compiled (non-test)
+/// library, so a `cfg(test)` item would never exist for them to see.
+/// Deliberately not OS-level stderr capture (e.g. `dup2`-ing fd 2) —
+/// verified empirically that `cargo test`'s default output capture
+/// intercepts `eprintln!` before it reaches the fd, so that approach always
+/// observes an empty capture regardless of what actually ran.
+#[doc(hidden)]
+pub static LOG_LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
 /// The rule for every error path in this handler, present and future:
 /// operator-useful detail — a wrapped error, a secret ref, a catalog id,
 /// a host — goes to the server log; the client gets only a fixed, generic
@@ -151,7 +165,11 @@ fn opaque_error(
     log_detail: impl std::fmt::Display,
     public_message: &'static str,
 ) -> Response {
-    eprintln!("kubeclaw-broker: {log_detail}");
+    let line = format!("kubeclaw-broker: {log_detail}");
+    if let Some(sink) = LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
     (status, public_message).into_response()
 }
 
@@ -160,7 +178,7 @@ async fn proxy_handler(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    mut body: Bytes,
 ) -> Response {
     let Some((entry, upstream_path)) = state.catalog.route(uri.path()) else {
         return (StatusCode::NOT_FOUND, "no catalog entry for this path").into_response();
@@ -209,20 +227,87 @@ async fn proxy_handler(
             );
         }
 
-        // Check what we'd do with the secret *before* reading it — a Body
-        // route is going to 501 regardless, so there's no reason to touch
-        // the secret store (and the plaintext it returns) for a route that
-        // was never going to use the result.
-        match entry.position {
-            CredentialPosition::Body => {
-                // M1 scope: no catalog entry needs body-position stamping
-                // yet (rewriting a JSON field before forwarding). Build it
-                // against the first real one rather than guessing the shape.
-                return (
-                    StatusCode::NOT_IMPLEMENTED,
-                    "body-position credential stamping is not implemented in M1",
-                )
-                    .into_response();
+        // Check what we'd do with the secret *before* reading it — no
+        // branch below should touch the secret store (and the plaintext it
+        // returns) for a request that was never going to use the result.
+        match &entry.position {
+            CredentialPosition::Body { field } => {
+                let secret = match state.secrets.get(secret_ref) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return opaque_error(
+                            StatusCode::BAD_GATEWAY,
+                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                            "secret unavailable",
+                        );
+                    }
+                };
+                // Parse as a form body, DISCARD any caller-supplied value
+                // for the field we're about to stamp — otherwise a
+                // compromised adapter picks its own client_secret and the
+                // stamping is decorative — then insert the real secret and
+                // re-encode. `form_urlencoded::parse` is infallible (lossy
+                // percent-decoding, no error case), so there is no failure
+                // branch here to route through `opaque_error`.
+                let mut pairs: Vec<(String, String)> = form_urlencoded::parse(&body)
+                    .into_owned()
+                    .filter(|(k, _)| k != field)
+                    .collect();
+                pairs.push((field.clone(), secret.0));
+                let encoded = form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(&pairs)
+                    .finish();
+                body = Bytes::from(encoded);
+                // The rewritten body is a different length than the one the
+                // caller's stale Content-Length names; leaving it in place
+                // truncates what the upstream reads (hyper stops at the
+                // declared length). reqwest recomputes it from `body`.
+                out_headers.remove(header::CONTENT_LENGTH);
+            }
+            CredentialPosition::Basic { username_field } => {
+                // The username half is not secret (a client id, not a
+                // client secret) and is supplied by the caller in the form
+                // body; only the secret half comes from the store. Checked
+                // before the secret-store read, same discipline as above.
+                let Some((_, username)) = form_urlencoded::parse(&body)
+                    .into_owned()
+                    .find(|(k, _)| k == username_field)
+                else {
+                    return opaque_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "request body missing field '{username_field}' required by entry '{}'",
+                            entry.id
+                        ),
+                        "request malformed",
+                    );
+                };
+                let secret = match state.secrets.get(secret_ref) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return opaque_error(
+                            StatusCode::BAD_GATEWAY,
+                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                            "secret unavailable",
+                        );
+                    }
+                };
+                let encoded = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{username}:{}", secret.0));
+                let value = match HeaderValue::from_str(&format!("Basic {encoded}")) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return opaque_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!(
+                                "basic credential for entry '{}' is not a valid header value",
+                                entry.id
+                            ),
+                            "secret unavailable",
+                        )
+                    }
+                };
+                out_headers.insert(header::AUTHORIZATION, value);
             }
             CredentialPosition::Header => {
                 let secret = match state.secrets.get(secret_ref) {

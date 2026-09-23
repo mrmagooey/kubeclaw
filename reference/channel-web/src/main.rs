@@ -1,0 +1,1212 @@
+//! `channel-web`: the M2c web channel adapter
+//! (`docs/specs/2026-09-15-v2-m2c-identity.md` S2/S3, Task 7). A T1 channel
+//! that completes an OIDC Authorization Code + PKCE flow and forwards the
+//! resulting ID token to the coordinator in `Inbound.signed_payload`. The
+//! coordinator -- never this adapter -- verifies that token
+//! (`crates/coordinator/src/auth/oidc.rs`, `channel/mod.rs`'s
+//! `verify_and_resolve_oidc_principal`); an adapter that verified and then
+//! asserted an identity would put the coordinator back to trusting an
+//! unverified claim.
+//!
+//! This is an adapter serving an API, not a UI (architecture spec S8: "No
+//! web UI, ever, in v2"). `/login` and `/callback` are the two HTTP legs of
+//! the OAuth2 redirect dance; `/message` is the ordinary channel surface,
+//! shaped like `reference/channel-http`'s.
+//!
+//! **This adapter never holds the OIDC client secret.** The `/token`
+//! exchange in `exchange_code_for_id_token` goes through the broker, which
+//! stamps the secret in via Task 1's body/basic `CredentialPosition`
+//! (`crates/broker/src/proxy.rs`) -- this process sends no `client_secret`
+//! field at all, and reads no such value from its own config, because it
+//! never has one to send.
+//!
+//! Never logs a token, a code, or a verifier -- every error path below is
+//! careful to describe *why* something failed without embedding the
+//! sensitive value itself.
+
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, Sse},
+        Redirect,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures::stream::{self, BoxStream};
+use rand::RngCore;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify};
+use tonic::metadata::MetadataValue;
+use tonic::transport::Channel as TonicChannel;
+use tonic::Request;
+
+use kubeclaw_proto::channel::{
+    channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, Ack, ChannelMsg,
+    CoordinatorMsg, Features, Inbound, Register,
+};
+
+const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
+
+// ---------- configuration ----------
+
+#[derive(Clone)]
+struct Config {
+    coordinator_addr: String,
+    instance_id: String,
+    credential_file: String,
+    http_bind: String,
+    max_message_bytes: u32,
+    declare_streaming: bool,
+    /// The IdP's real `/authorize` endpoint. Hit directly by the user's
+    /// browser via a 302 -- never by this process's own egress, so the
+    /// T1 NetworkPolicy (broker + coordinator only) has no bearing on it.
+    oidc_authorize_url: String,
+    /// Public by definition (RFC 6749 S2.2), unlike the client secret this
+    /// process deliberately never holds.
+    oidc_client_id: String,
+    oidc_redirect_uri: String,
+    /// The full broker-fronted URL for the credentialled token-exchange
+    /// catalog entry, e.g.
+    /// `http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-token/token`.
+    /// This *is* this process's own egress -- it goes through the broker
+    /// because this pod has none of its own (spec S3).
+    broker_token_url: String,
+    /// Path to the mounted capability token file authorizing this workload
+    /// to spend the token-exchange catalog credential. A file, not an env
+    /// var, for the same reason `reference/tool-http-get`'s `TOKEN_PATH`
+    /// is: env leaks to `ps`, crash dumps and child processes. Read fresh
+    /// on every callback (not cached at startup) so a rotated Secret volume
+    /// takes effect without restarting this process.
+    broker_token_file: String,
+}
+
+impl Config {
+    fn from_env() -> Self {
+        Config {
+            coordinator_addr: std::env::var("KUBECLAW_COORDINATOR_ADDR")
+                .expect("KUBECLAW_COORDINATOR_ADDR must be set"),
+            instance_id: std::env::var("KUBECLAW_CHANNEL_INSTANCE_ID")
+                .expect("KUBECLAW_CHANNEL_INSTANCE_ID must be set"),
+            credential_file: std::env::var("KUBECLAW_CHANNEL_CREDENTIAL_FILE")
+                .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
+            http_bind: std::env::var("KUBECLAW_HTTP_BIND")
+                .unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
+            max_message_bytes: 65_536,
+            declare_streaming: std::env::var("KUBECLAW_CHANNEL_DECLARE_STREAMING")
+                .map(|v| v != "false")
+                .unwrap_or(true),
+            oidc_authorize_url: std::env::var("KUBECLAW_OIDC_AUTHORIZE_URL")
+                .expect("KUBECLAW_OIDC_AUTHORIZE_URL must be set"),
+            oidc_client_id: std::env::var("KUBECLAW_OIDC_CLIENT_ID")
+                .expect("KUBECLAW_OIDC_CLIENT_ID must be set"),
+            oidc_redirect_uri: std::env::var("KUBECLAW_OIDC_REDIRECT_URI")
+                .expect("KUBECLAW_OIDC_REDIRECT_URI must be set"),
+            broker_token_url: std::env::var("KUBECLAW_BROKER_TOKEN_URL")
+                .expect("KUBECLAW_BROKER_TOKEN_URL must be set"),
+            broker_token_file: std::env::var("KUBECLAW_BROKER_TOKEN_FILE")
+                .expect("KUBECLAW_BROKER_TOKEN_FILE must be set"),
+        }
+    }
+
+    fn register(&self) -> Register {
+        Register {
+            instance_id: self.instance_id.clone(),
+            channel_type: "web".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            features: Some(Features {
+                streaming: self.declare_streaming,
+                attachments: false,
+                threads: false,
+                reactions: false,
+                max_message_bytes: self.max_message_bytes,
+            }),
+        }
+    }
+}
+
+fn exceeds_limit(text: &str, max_message_bytes: u32) -> bool {
+    text.len() as u64 > max_message_bytes as u64
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// Builds the `Inbound` the coordinator will receive. `native_identity` is
+/// always empty: per spec S2, a channel manifest with
+/// `verified_identity: true` means the coordinator derives the principal
+/// entirely from the verified OIDC subject inside `signed_payload`
+/// (`crates/coordinator/src/channel/mod.rs`'s
+/// `verify_and_resolve_oidc_principal`) and never consults
+/// `native_identity` on this path -- there is no separate native identity
+/// this adapter could assert that would mean anything.
+fn build_inbound(
+    conversation: &str,
+    text: &str,
+    idempotency_key: &str,
+    signed_payload: Vec<u8>,
+) -> Inbound {
+    Inbound {
+        conversation_ref: conversation.to_string(),
+        native_identity: String::new(),
+        text: text.to_string(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: idempotency_key.to_string(),
+        ts: now_millis(),
+        signed_payload,
+    }
+}
+
+// ---------- PKCE + CSRF state ----------
+
+/// `n_bytes` random bytes, base64url (no padding) encoded. base64url's
+/// alphabet (`A-Za-z0-9-_`) is a subset of RFC 7636's `unreserved`
+/// character set, so this is always a valid `code_verifier`/`state` on its
+/// own -- no extra filtering needed. 32 bytes encodes to 43 characters,
+/// RFC 7636's minimum `code_verifier` length.
+fn generate_random_urlsafe(n_bytes: usize) -> String {
+    let mut bytes = vec![0u8; n_bytes];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn generate_code_verifier() -> String {
+    generate_random_urlsafe(32)
+}
+
+fn generate_state() -> String {
+    generate_random_urlsafe(32)
+}
+
+/// RFC 7636 S4.2: `code_challenge = BASE64URL(SHA256(ASCII(code_verifier)))`.
+/// This is the *only* challenge method this adapter ever computes --
+/// there is no `plain` branch to accidentally fall into.
+fn code_challenge_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// What `/login` stashes for the matching `/callback` to find. Keyed by
+/// `state` in `LoginStore`, never handed to the browser directly -- the
+/// verifier only ever travels between this process's own handlers.
+struct PendingLogin {
+    verifier: String,
+    conversation: String,
+    created_at: Instant,
+}
+
+/// Bounds how long a `state`/`verifier` pair survives un-consumed -- an
+/// abandoned login (browser closed mid-flow) must not accumulate in this
+/// map forever. Generous relative to how long a human takes to authenticate
+/// at an IdP; irrelevant to the CSRF property itself, which comes from
+/// single-use consumption, not from this expiry.
+const LOGIN_TTL: Duration = Duration::from_secs(300);
+
+/// Binds a PKCE verifier to the `state` CSRF token that will accompany its
+/// matching callback, and consumes that binding exactly once. This -- not
+/// the IdP, not TLS -- is the entire CSRF defense for `/callback`: a state
+/// value that was never issued, or one already consumed, is rejected.
+// ponytail: a single in-process HashMap behind a Mutex, no persistence
+// across restarts and no cross-replica sharing -- fine for a reference
+// adapter with one replica; a multi-replica deployment would need this
+// moved to a shared store (Redis, Postgres) keyed the same way.
+#[derive(Default)]
+struct LoginStore {
+    pending: Mutex<HashMap<String, PendingLogin>>,
+}
+
+impl LoginStore {
+    fn begin(&self, conversation: String) -> (String, String) {
+        let state = generate_state();
+        let verifier = generate_code_verifier();
+        self.pending.lock().unwrap().insert(
+            state.clone(),
+            PendingLogin {
+                verifier: verifier.clone(),
+                conversation,
+                created_at: Instant::now(),
+            },
+        );
+        (state, verifier)
+    }
+
+    /// Removes and returns the entry for `state` iff it exists and has not
+    /// expired. Single-use by construction -- a second call with the same
+    /// `state`, whether from a legitimate double-submit or a replayed
+    /// callback URL, finds nothing, because the first call already removed
+    /// it from the map.
+    fn consume(&self, state: &str) -> Option<PendingLogin> {
+        let entry = self.pending.lock().unwrap().remove(state)?;
+        if entry.created_at.elapsed() > LOGIN_TTL {
+            return None;
+        }
+        Some(entry)
+    }
+}
+
+/// The IdP-bound URL `/login` redirects the browser to. A pure function of
+/// its inputs so it can be unit-tested without a running server.
+fn build_authorize_url(cfg: &Config, oauth_state: &str, challenge: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &cfg.oidc_client_id)
+        .append_pair("redirect_uri", &cfg.oidc_redirect_uri)
+        .append_pair("scope", "openid")
+        .append_pair("state", oauth_state)
+        .append_pair("code_challenge", challenge)
+        .append_pair("code_challenge_method", "S256")
+        .finish();
+    format!("{}?{}", cfg.oidc_authorize_url, query)
+}
+
+/// Exchanges an authorization `code` (plus the PKCE `code_verifier` it was
+/// begun with) for tokens, through the broker's credentialled
+/// token-exchange catalog entry. Deliberately sends no `client_secret`
+/// field -- the broker's `CredentialPosition::Body`/`Basic` stamping
+/// (`crates/broker/src/proxy.rs`) is what supplies it, from a secret this
+/// process never reads. `broker_token` is this workload's capability
+/// token, authorizing it to spend that catalog credential -- sent via
+/// `kubeclaw_proto::TOKEN_HEADER`, never `Authorization` (the broker strips
+/// `Authorization` unconditionally before it even looks at the capability
+/// token header).
+async fn exchange_code_for_id_token(
+    cfg: &Config,
+    http: &reqwest::Client,
+    code: &str,
+    code_verifier: &str,
+    broker_token: &str,
+) -> anyhow::Result<String> {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("code", code)
+        .append_pair("redirect_uri", &cfg.oidc_redirect_uri)
+        .append_pair("client_id", &cfg.oidc_client_id)
+        .append_pair("code_verifier", code_verifier)
+        .finish();
+
+    let resp = http
+        .post(&cfg.broker_token_url)
+        .header(kubeclaw_proto::TOKEN_HEADER, broker_token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("token exchange request failed: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        // Deliberately no response body in this message -- an error page
+        // from the token endpoint is not this adapter's business to embed
+        // verbatim, and it must never be able to smuggle a token/secret
+        // fragment into a log line via a crafted error response.
+        anyhow::bail!("token endpoint returned status {status}");
+    }
+    let value: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("token endpoint response was not valid JSON: {e}"))?;
+    value
+        .get("id_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("token endpoint response carried no id_token field"))
+}
+
+/// The token is a FILE, not an env var (same reasoning as
+/// `reference/tool-http-get`'s `read_token`): env leaks to `ps`, crash
+/// dumps and child processes. Read fresh on every callback rather than
+/// cached at startup, so a rotated Secret volume takes effect without
+/// restarting this long-running process.
+fn read_broker_token(path: &str) -> anyhow::Result<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| anyhow::anyhow!("reading broker capability token at {path}: {e}"))
+}
+
+// ---------- idempotency (identical machinery to reference/channel-http) ----------
+
+enum IdemState {
+    New,
+    Pending(Arc<PendingResult>),
+    Done(String),
+}
+
+struct PendingResult {
+    result: Mutex<Option<String>>,
+    notify: Notify,
+}
+
+async fn await_pending(p: Arc<PendingResult>) -> String {
+    loop {
+        if let Some(t) = p.result.lock().unwrap().clone() {
+            return t;
+        }
+        p.notify.notified().await;
+    }
+}
+
+const IDEMPOTENCY_CACHE_CAP: usize = 1024;
+
+#[derive(Default)]
+struct IdempotencyCache {
+    pending: Mutex<HashMap<String, Arc<PendingResult>>>,
+    done: Mutex<HashMap<String, String>>,
+    order: Mutex<VecDeque<String>>,
+}
+
+impl IdempotencyCache {
+    fn check_or_reserve(&self, key: &str) -> IdemState {
+        if let Some(text) = self.done.lock().unwrap().get(key) {
+            return IdemState::Done(text.clone());
+        }
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(p) = pending.get(key) {
+            return IdemState::Pending(p.clone());
+        }
+        pending.insert(
+            key.to_string(),
+            Arc::new(PendingResult {
+                result: Mutex::new(None),
+                notify: Notify::new(),
+            }),
+        );
+        IdemState::New
+    }
+
+    fn complete(&self, key: &str, text: String) {
+        // ponytail: bounded FIFO eviction, not a real LRU -- fine for a
+        // reference adapter's single-instance idempotency window.
+        let mut done = self.done.lock().unwrap();
+        done.insert(key.to_string(), text.clone());
+        let mut order = self.order.lock().unwrap();
+        order.push_back(key.to_string());
+        if order.len() > IDEMPOTENCY_CACHE_CAP {
+            if let Some(old) = order.pop_front() {
+                done.remove(&old);
+            }
+        }
+        drop(done);
+        drop(order);
+        if let Some(p) = self.pending.lock().unwrap().remove(key) {
+            *p.result.lock().unwrap() = Some(text);
+            p.notify.notify_waiters();
+        }
+    }
+}
+
+// ---------- turn correlation (identical machinery to reference/channel-http) ----------
+
+enum TurnEvent {
+    Chunk(String),
+    Done {
+        turn_id: String,
+        text: String,
+        error: Option<String>,
+    },
+}
+
+#[derive(Default)]
+struct TurnBinder {
+    waiting: Mutex<VecDeque<mpsc::Sender<TurnEvent>>>,
+    bound: Mutex<HashMap<String, mpsc::Sender<TurnEvent>>>,
+}
+
+impl TurnBinder {
+    fn register_waiter(&self, tx: mpsc::Sender<TurnEvent>) {
+        self.waiting.lock().unwrap().push_back(tx);
+    }
+
+    fn resolve(&self, turn_id: &str) -> Option<mpsc::Sender<TurnEvent>> {
+        let mut bound = self.bound.lock().unwrap();
+        if let Some(tx) = bound.get(turn_id) {
+            return Some(tx.clone());
+        }
+        let tx = self.waiting.lock().unwrap().pop_front()?;
+        bound.insert(turn_id.to_string(), tx.clone());
+        Some(tx)
+    }
+
+    fn release(&self, turn_id: &str) {
+        self.bound.lock().unwrap().remove(turn_id);
+    }
+}
+
+// ---------- HTTP surface ----------
+
+enum Outbox {
+    Inbound(Inbound),
+    Ack(Ack),
+}
+
+struct AppState {
+    cfg: Config,
+    outbox_tx: mpsc::Sender<Outbox>,
+    turns: Arc<TurnBinder>,
+    idempotency: Arc<IdempotencyCache>,
+    logins: LoginStore,
+    http: reqwest::Client,
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    conversation: String,
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct MessageRequest {
+    conversation: String,
+    text: String,
+    idempotency_key: String,
+}
+
+type EventStream = BoxStream<'static, Result<Event, Infallible>>;
+
+fn render_chunk(delta: &str) -> serde_json::Value {
+    serde_json::json!({ "delta": delta })
+}
+
+fn render_done(text: &str) -> serde_json::Value {
+    serde_json::json!({ "done": true, "text": text })
+}
+
+fn final_only_stream(text: String) -> Sse<EventStream> {
+    let event = Event::default().data(render_done(&text).to_string());
+    Sse::new(Box::pin(stream::once(async move { Ok(event) })))
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+/// Starts the Authorization Code + PKCE flow: mints a fresh verifier/state
+/// pair, binds them to `conversation`, and 302s the browser to the IdP.
+/// This redirect is the browser's own network hop, not this pod's egress --
+/// the T1 NetworkPolicy (broker + coordinator only) has no bearing on it.
+async fn login(State(state): State<Arc<AppState>>, Query(q): Query<LoginQuery>) -> Redirect {
+    let (oauth_state, verifier) = state.logins.begin(q.conversation);
+    let challenge = code_challenge_s256(&verifier);
+    Redirect::to(&build_authorize_url(&state.cfg, &oauth_state, &challenge))
+}
+
+/// The IdP redirects the browser back here with `code` and `state`.
+/// `state` must match a still-pending, unconsumed login (the CSRF check);
+/// on success, the bound verifier completes the token exchange through the
+/// broker and the resulting ID token is handed back to the caller -- this
+/// is an API response, not a rendered page (spec S8).
+async fn callback(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CallbackQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let pending = state.logins.consume(&q.state).ok_or((
+        StatusCode::BAD_REQUEST,
+        "invalid, expired, or already-used state".to_string(),
+    ))?;
+
+    let broker_token = read_broker_token(&state.cfg.broker_token_file).map_err(|e| {
+        tracing::error!(error = %e, "reading broker capability token failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "broker capability token unavailable".to_string(),
+        )
+    })?;
+
+    let id_token = exchange_code_for_id_token(
+        &state.cfg,
+        &state.http,
+        &q.code,
+        &pending.verifier,
+        &broker_token,
+    )
+    .await
+    .map_err(|e| {
+        // `e` is one of exchange_code_for_id_token's own fixed-shape
+        // messages (status code, JSON-parse failure, missing field) --
+        // never the token/code/verifier themselves. See that function's
+        // doc comment.
+        tracing::warn!(error = %e, "OIDC token exchange failed");
+        (StatusCode::BAD_GATEWAY, "token exchange failed".to_string())
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "conversation": pending.conversation,
+        "id_token": id_token,
+    })))
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.to_string())
+}
+
+/// The ordinary channel surface, shaped like `reference/channel-http`'s
+/// `post_message`, plus the one thing that makes this a web *OIDC* channel:
+/// the caller's `Authorization: Bearer <id_token>` becomes
+/// `Inbound.signed_payload` verbatim. A request with no bearer token is
+/// rejected here rather than forwarded with an empty payload -- this
+/// adapter has nothing else it could assert as an identity (see
+/// `build_inbound`'s doc comment).
+async fn post_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MessageRequest>,
+) -> Result<Sse<EventStream>, (StatusCode, String)> {
+    let id_token = bearer_token(&headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "missing Authorization: Bearer <id_token> (obtain one via /login + /callback)".to_string(),
+    ))?;
+
+    if exceeds_limit(&req.text, state.cfg.max_message_bytes) {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "text exceeds max_message_bytes={}",
+                state.cfg.max_message_bytes
+            ),
+        ));
+    }
+
+    match state.idempotency.check_or_reserve(&req.idempotency_key) {
+        IdemState::Done(text) => return Ok(final_only_stream(text)),
+        IdemState::Pending(p) => return Ok(final_only_stream(await_pending(p).await)),
+        IdemState::New => {}
+    }
+
+    let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
+    state.turns.register_waiter(tx);
+
+    let inbound = build_inbound(
+        &req.conversation,
+        &req.text,
+        &req.idempotency_key,
+        id_token.into_bytes(),
+    );
+    state
+        .outbox_tx
+        .send(Outbox::Inbound(inbound))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "coordinator link down".to_string(),
+            )
+        })?;
+
+    let idem = req.idempotency_key.clone();
+    let idem_cache = state.idempotency.clone();
+    let outbox_tx = state.outbox_tx.clone();
+    let turns = state.turns.clone();
+
+    let (render_tx, mut render_rx) = mpsc::channel::<TurnEvent>(32);
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                TurnEvent::Chunk(delta) => {
+                    let _ = render_tx.send(TurnEvent::Chunk(delta)).await;
+                }
+                TurnEvent::Done {
+                    turn_id,
+                    text,
+                    error,
+                } => {
+                    let shown = error.unwrap_or(text);
+                    idem_cache.complete(&idem, shown.clone());
+                    turns.release(&turn_id);
+                    let _ = outbox_tx
+                        .send(Outbox::Ack(Ack {
+                            turn_id: turn_id.clone(),
+                            native_message_id: format!("web:{idem}"),
+                        }))
+                        .await;
+                    let _ = render_tx
+                        .send(TurnEvent::Done {
+                            turn_id,
+                            text: shown,
+                            error: None,
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let stream = async_stream::stream! {
+        while let Some(ev) = render_rx.recv().await {
+            match ev {
+                TurnEvent::Chunk(delta) => {
+                    yield Ok(Event::default().data(render_chunk(&delta).to_string()));
+                }
+                TurnEvent::Done { text, .. } => {
+                    yield Ok(Event::default().data(render_done(&text).to_string()));
+                    break;
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(Box::pin(stream)))
+}
+
+// ---------- coordinator link (identical machinery to reference/channel-http) ----------
+
+async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
+    match msg.payload {
+        Some(coordinator_msg::Payload::OutboundStart(s)) => {
+            turns.resolve(&s.turn_id);
+        }
+        Some(coordinator_msg::Payload::OutboundChunk(c)) => {
+            if let Some(tx) = turns.resolve(&c.turn_id) {
+                let _ = tx.send(TurnEvent::Chunk(c.text_delta)).await;
+            }
+        }
+        Some(coordinator_msg::Payload::OutboundEnd(e)) => {
+            if let Some(tx) = turns.resolve(&e.turn_id) {
+                let error = e.error.map(|err| format!("{err:?}"));
+                let _ = tx
+                    .send(TurnEvent::Done {
+                        turn_id: e.turn_id,
+                        text: e.text,
+                        error,
+                    })
+                    .await;
+            }
+        }
+        Some(coordinator_msg::Payload::Presence(_)) | None => {}
+    }
+}
+
+type SharedOutboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<Outbox>>>;
+
+async fn connect_once(
+    cfg: &Config,
+    outbox_rx: SharedOutboxRx,
+    turns: Arc<TurnBinder>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let credential = std::fs::read_to_string(&cfg.credential_file)?
+        .trim()
+        .to_string();
+
+    let channel = TonicChannel::from_shared(cfg.coordinator_addr.clone())?
+        .connect()
+        .await?;
+    let mut client = ChannelServiceClient::new(channel);
+
+    let register = cfg.register();
+    let outbound = async_stream::stream! {
+        yield ChannelMsg { payload: Some(channel_msg::Payload::Register(register)) };
+        let mut rx = outbox_rx.lock().await;
+        while let Some(item) = rx.recv().await {
+            yield match item {
+                Outbox::Inbound(i) => ChannelMsg { payload: Some(channel_msg::Payload::Inbound(i)) },
+                Outbox::Ack(a) => ChannelMsg { payload: Some(channel_msg::Payload::Ack(a)) },
+            };
+        }
+    };
+
+    let mut req = Request::new(outbound);
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
+
+    let mut inbound = client.session(req).await?.into_inner();
+    while let Some(msg) = inbound.message().await? {
+        dispatch(msg, &turns).await;
+    }
+    Ok(())
+}
+
+async fn run_channel_link(cfg: Config, outbox_rx: mpsc::Receiver<Outbox>, turns: Arc<TurnBinder>) {
+    let outbox_rx: SharedOutboxRx = Arc::new(tokio::sync::Mutex::new(outbox_rx));
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        let outcome = connect_once(&cfg, outbox_rx.clone(), turns.clone()).await;
+        if let Err(e) = &outcome {
+            tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
+        }
+        let (delay, next) = backoff_step(&outcome, backoff);
+        tokio::time::sleep(delay).await;
+        backoff = next;
+    }
+}
+
+const MIN_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Ceiling for a rejected credential. The coordinator answers a mismatch
+/// with `Unauthenticated` rather than a clean close, so this must back off
+/// instead of hot-looping -- but the usual cause is a Secret the kubelet has
+/// not re-synced yet, and `connect_once` re-reads the file every attempt, so
+/// recovery should take seconds, not the 30s generic ceiling.
+const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Returns (how long to sleep now, the backoff to carry into the next attempt).
+fn backoff_step(
+    outcome: &Result<(), Box<dyn std::error::Error + Send + Sync>>,
+    backoff: Duration,
+) -> (Duration, Duration) {
+    let delay = match outcome {
+        Ok(()) => MIN_BACKOFF,
+        Err(e)
+            if e.downcast_ref::<tonic::Status>()
+                .is_some_and(|s| s.code() == tonic::Code::Unauthenticated) =>
+        {
+            backoff.min(MAX_AUTH_BACKOFF)
+        }
+        Err(_) => backoff,
+    };
+    (delay, (delay * 2).min(MAX_BACKOFF))
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+    let cfg = Config::from_env();
+
+    let (outbox_tx, outbox_rx) = mpsc::channel::<Outbox>(256);
+    let turns = Arc::new(TurnBinder::default());
+
+    tokio::spawn(run_channel_link(cfg.clone(), outbox_rx, turns.clone()));
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("reqwest client with only a timeout set cannot fail to build");
+
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        outbox_tx,
+        turns,
+        idempotency: Arc::new(IdempotencyCache::default()),
+        logins: LoginStore::default(),
+        http,
+    });
+
+    let app = Router::new()
+        .route("/login", get(login))
+        .route("/callback", get(callback))
+        .route("/message", post(post_message))
+        .route("/healthz", get(healthz))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&cfg.http_bind).await.unwrap();
+    // Report the address actually bound, as a single stable stdout line,
+    // before serving -- lets a test that spawns this adapter as a child
+    // process learn its real ephemeral port with no bind/close/rebind race.
+    // Mirrors reference/channel-http's identical convention exactly.
+    let bound_addr = listener.local_addr().unwrap();
+    println!("KUBECLAW_HTTP_BOUND={bound_addr}");
+    tracing::info!(%bound_addr, "web channel adapter listening");
+    axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_cfg(broker_token_url: String) -> Config {
+        Config {
+            coordinator_addr: "http://coordinator:9000".to_string(),
+            instance_id: "web-test".to_string(),
+            credential_file: "/dev/null".to_string(),
+            http_bind: "0.0.0.0:0".to_string(),
+            max_message_bytes: 65_536,
+            declare_streaming: true,
+            oidc_authorize_url: "https://idp.example.com/authorize".to_string(),
+            oidc_client_id: "kubeclaw-web".to_string(),
+            oidc_redirect_uri: "https://web.example.com/callback".to_string(),
+            broker_token_url,
+            broker_token_file: "/dev/null".to_string(),
+        }
+    }
+
+    // ---- reconnect backoff ----
+
+    fn failed(status: tonic::Status) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err(Box::new(status))
+    }
+
+    #[test]
+    fn a_rejected_credential_waits_at_most_the_short_ceiling_not_the_generic_one() {
+        let long = Duration::from_secs(16);
+        // Control: same starting point, only the status code differs.
+        assert_eq!(
+            backoff_step(&failed(tonic::Status::unavailable("x")), long).0,
+            long
+        );
+        assert_eq!(
+            backoff_step(&failed(tonic::Status::unauthenticated("x")), long).0,
+            MAX_AUTH_BACKOFF
+        );
+    }
+
+    fn delays(outcome: fn() -> Result<(), Box<dyn std::error::Error + Send + Sync>>) -> Vec<u64> {
+        let mut backoff = MIN_BACKOFF;
+        (0..8)
+            .map(|_| {
+                let (delay, next) = backoff_step(&outcome(), backoff);
+                backoff = next;
+                delay.as_millis() as u64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rejected_credential_still_backs_off_rather_than_hot_looping() {
+        assert_eq!(
+            delays(|| failed(tonic::Status::unauthenticated("x"))),
+            [500, 1000, 2000, 2000, 2000, 2000, 2000, 2000]
+        );
+    }
+
+    #[test]
+    fn other_failures_keep_the_doubling_schedule_up_to_30s() {
+        assert_eq!(
+            delays(|| failed(tonic::Status::unavailable("x"))),
+            [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]
+        );
+    }
+
+    #[test]
+    fn a_clean_close_resets_the_backoff() {
+        assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF).0, MIN_BACKOFF);
+    }
+
+    // ---- PKCE derivation ----
+
+    #[test]
+    fn code_challenge_matches_the_rfc7636_appendix_b_test_vector() {
+        // RFC 7636 Appendix B's worked example: a fixed verifier and its
+        // known-correct S256 challenge. A real, independently-published
+        // positive control -- this is not just "some challenge came out",
+        // it is *the* correct challenge for this exact verifier.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = code_challenge_s256(verifier);
+        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn code_challenge_is_a_hash_never_the_verifier_itself() {
+        // Guards against a regression to the RFC's forbidden `plain`
+        // method (challenge == verifier), which this code never offers as
+        // an option in the first place -- pinned here so it stays that way.
+        let verifier = generate_code_verifier();
+        let challenge = code_challenge_s256(&verifier);
+        assert_ne!(challenge, verifier);
+        // Positive control: the same verifier always derives the same
+        // challenge (deterministic), so the inequality above is about the
+        // hash actually differing, not about non-determinism.
+        assert_eq!(challenge, code_challenge_s256(&verifier));
+    }
+
+    #[test]
+    fn random_verifiers_and_states_are_unique_and_url_safe() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let v = generate_code_verifier();
+            let s = generate_state();
+            assert_ne!(v, s, "a verifier must never equal its own state");
+            assert!(v.len() >= 43, "RFC 7636 minimum code_verifier length");
+            for value in [&v, &s] {
+                assert!(
+                    value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                    "must use only RFC 7636 unreserved characters: {value}"
+                );
+                assert!(seen.insert(value.clone()), "collision on {value}");
+            }
+        }
+    }
+
+    // ---- CSRF state handling ----
+
+    #[test]
+    fn login_store_consumes_a_state_exactly_once() {
+        let store = LoginStore::default();
+        let (state, verifier) = store.begin("conv-1".to_string());
+
+        // Positive control: the freshly-issued state consumes successfully
+        // and returns exactly what begin() bound to it.
+        let pending = store.consume(&state).expect("first consume must succeed");
+        assert_eq!(pending.verifier, verifier);
+        assert_eq!(pending.conversation, "conv-1");
+
+        // The claim under test: a replayed callback (same state again) is
+        // the CSRF attack this whole store exists to prevent.
+        assert!(
+            store.consume(&state).is_none(),
+            "a state must not be consumable twice"
+        );
+    }
+
+    #[test]
+    fn login_store_binds_each_verifier_to_its_own_state_only() {
+        let store = LoginStore::default();
+        let (state_a, verifier_a) = store.begin("conv-a".to_string());
+        let (state_b, verifier_b) = store.begin("conv-b".to_string());
+        assert_ne!(state_a, state_b);
+        assert_ne!(verifier_a, verifier_b);
+
+        let pending_b = store.consume(&state_b).expect("state_b is pending");
+        assert_eq!(pending_b.verifier, verifier_b);
+        assert_eq!(pending_b.conversation, "conv-b");
+
+        // Positive control that state_a is a real, independent, still-live
+        // entry -- not merely that state_b's consume happened to work.
+        let pending_a = store.consume(&state_a).expect("state_a is still pending");
+        assert_eq!(pending_a.verifier, verifier_a);
+        assert_eq!(pending_a.conversation, "conv-a");
+    }
+
+    #[test]
+    fn login_store_rejects_a_state_it_never_issued() {
+        let store = LoginStore::default();
+        assert!(store.consume("never-issued").is_none());
+
+        // Positive control: consume() is not simply always None -- a real
+        // pending entry does consume successfully.
+        let (state, _) = store.begin("conv-1".to_string());
+        assert!(store.consume(&state).is_some());
+    }
+
+    // ---- authorize URL ----
+
+    #[test]
+    fn authorize_url_requests_s256_and_carries_the_challenge_and_state() {
+        let cfg = test_cfg("http://broker/oidc-token/token".to_string());
+        let url = build_authorize_url(&cfg, "the-state", "the-challenge");
+        let (_, query) = url.split_once('?').expect("must have a query string");
+        let pairs: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+
+        assert_eq!(
+            pairs.get("code_challenge_method"),
+            Some(&"S256".to_string())
+        );
+        assert_eq!(
+            pairs.get("code_challenge"),
+            Some(&"the-challenge".to_string())
+        );
+        assert_eq!(pairs.get("state"), Some(&"the-state".to_string()));
+        assert_eq!(pairs.get("client_id"), Some(&cfg.oidc_client_id));
+        assert_eq!(pairs.get("redirect_uri"), Some(&cfg.oidc_redirect_uri));
+        assert_eq!(pairs.get("response_type"), Some(&"code".to_string()));
+        // The claim under test, stated positively: never "plain".
+        assert_ne!(
+            pairs.get("code_challenge_method"),
+            Some(&"plain".to_string())
+        );
+    }
+
+    // ---- Inbound construction ----
+
+    #[test]
+    fn build_inbound_never_namespaces_and_forwards_the_signed_payload_verbatim() {
+        let inbound = build_inbound("conv-1", "hello", "idem-1", b"the-id-token".to_vec());
+        assert_eq!(inbound.native_identity, "");
+        assert_eq!(inbound.signed_payload, b"the-id-token".to_vec());
+        // Positive control: the payload is not silently dropped -- it's
+        // non-empty and exactly what was passed in.
+        assert!(!inbound.signed_payload.is_empty());
+    }
+
+    #[test]
+    fn oversized_message_is_rejected() {
+        assert!(!exceeds_limit("short", 65_536));
+        assert!(exceeds_limit(&"x".repeat(65_537), 65_536));
+        assert!(!exceeds_limit(&"x".repeat(65_536), 65_536));
+    }
+
+    // ---- broker token exchange ----
+
+    /// Contract-seam regression test, same shape as
+    /// `reference/tool-http-get`'s: the broker reads the capability token
+    /// from `x-kubeclaw-token`, never `Authorization`, and this exchange
+    /// must never send a `client_secret` field -- the whole security
+    /// property this task exists to enforce (spec S3). Inspects the mock
+    /// server's recorded request directly, since a mock that requires a
+    /// field to be *absent* can't be expressed as "does this mock match".
+    #[tokio::test]
+    async fn exchange_sends_the_verifier_and_capability_token_but_never_a_client_secret() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc-token/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id_token": "the-real-id-token",
+                "access_token": "irrelevant-here",
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/oidc-token/token", server.uri()));
+        let http = reqwest::Client::new();
+        let id_token =
+            exchange_code_for_id_token(&cfg, &http, "auth-code", "the-verifier", "cap-token")
+                .await
+                .expect("exchange should succeed");
+        // Positive control: the success path genuinely works end to end,
+        // not merely "no error was raised".
+        assert_eq!(id_token, "the-real-id-token");
+
+        let requests = server.received_requests().await.expect("recording enabled");
+        assert_eq!(requests.len(), 1);
+        let sent = &requests[0];
+
+        assert_eq!(
+            sent.headers
+                .get("x-kubeclaw-token")
+                .map(|v| v.to_str().unwrap()),
+            Some("cap-token"),
+            "the capability token must be sent via the broker's header"
+        );
+        assert!(
+            sent.headers.get("authorization").is_none(),
+            "the capability token must never be sent via Authorization"
+        );
+
+        let body: HashMap<String, String> =
+            form_urlencoded::parse(&sent.body).into_owned().collect();
+        // The claim under test.
+        assert!(
+            !body.contains_key("client_secret"),
+            "this adapter must never send a client_secret field -- the broker stamps it"
+        );
+        // Positive control: the body is real, not empty -- proving the
+        // absence check above isn't passing because nothing was sent at all.
+        assert_eq!(body.get("code_verifier"), Some(&"the-verifier".to_string()));
+        assert_eq!(body.get("code"), Some(&"auth-code".to_string()));
+        assert_eq!(
+            body.get("grant_type"),
+            Some(&"authorization_code".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_fails_when_the_token_endpoint_omits_id_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc-token/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "no-id-token-here"})),
+            )
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/oidc-token/token", server.uri()));
+        let http = reqwest::Client::new();
+        let err = exchange_code_for_id_token(&cfg, &http, "code", "verifier", "cap-token")
+            .await
+            .expect_err("a response with no id_token must be an error");
+        assert!(err.to_string().contains("id_token"));
+    }
+
+    #[tokio::test]
+    async fn exchange_fails_on_a_non_success_status() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc-token/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("invalid_grant"))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/oidc-token/token", server.uri()));
+        let http = reqwest::Client::new();
+        assert!(
+            exchange_code_for_id_token(&cfg, &http, "code", "verifier", "cap-token")
+                .await
+                .is_err()
+        );
+    }
+
+    // ---- idempotency / turn binding machinery ----
+
+    #[tokio::test]
+    async fn idempotency_cache_dedupes_same_key() {
+        let cache = IdempotencyCache::default();
+        assert!(matches!(cache.check_or_reserve("k1"), IdemState::New));
+        assert!(matches!(
+            cache.check_or_reserve("k1"),
+            IdemState::Pending(_)
+        ));
+        cache.complete("k1", "final answer".to_string());
+        match cache.check_or_reserve("k1") {
+            IdemState::Done(text) => assert_eq!(text, "final answer"),
+            _ => panic!("expected Done after complete()"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_waiter_observes_completion() {
+        let cache = Arc::new(IdempotencyCache::default());
+        assert!(matches!(cache.check_or_reserve("k2"), IdemState::New));
+        let pending = match cache.check_or_reserve("k2") {
+            IdemState::Pending(p) => p,
+            _ => panic!("expected Pending"),
+        };
+        let cache2 = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cache2.complete("k2", "done later".to_string());
+        });
+        assert_eq!(await_pending(pending).await, "done later");
+    }
+
+    #[test]
+    fn turn_binder_binds_on_first_sight_regardless_of_message_kind() {
+        let binder = TurnBinder::default();
+        let (tx, _rx) = mpsc::channel::<TurnEvent>(4);
+        binder.register_waiter(tx);
+        assert!(binder.resolve("turn-9").is_some());
+        assert!(binder.resolve("turn-9").is_some());
+        assert!(binder.resolve("turn-unrelated").is_none());
+    }
+
+    #[test]
+    fn done_with_no_preceding_chunk_renders_final_message_only() {
+        let rendered = render_done("final answer");
+        assert_eq!(rendered["done"], true);
+        assert_eq!(rendered["text"], "final answer");
+        assert!(rendered.get("delta").is_none());
+    }
+
+    #[test]
+    fn bearer_token_extracts_exactly_the_token_after_the_prefix() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer abc.def.ghi".parse().unwrap());
+        assert_eq!(bearer_token(&headers), Some("abc.def.ghi".to_string()));
+    }
+
+    #[test]
+    fn bearer_token_is_none_when_missing_or_wrong_scheme() {
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert_eq!(bearer_token(&headers), None);
+    }
+}

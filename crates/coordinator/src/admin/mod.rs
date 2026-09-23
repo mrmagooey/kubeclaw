@@ -1,0 +1,224 @@
+//! The coordinator's admin REST surface (architecture §8): authenticate,
+//! then a couple of read-only endpoints authorized by the existing ceiling
+//! RBAC on `admin:*` resources -- no second authorization mechanism.
+//!
+//! Router style follows `reference/channel-http/src/main.rs` (axum, one
+//! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
+use kubeclaw_store::PrincipalId;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::auth::{Authenticator, Credentials, Principal};
+
+/// How long a bearer token issued by `POST /authenticate` stays valid.
+const SESSION_TTL: Duration = Duration::from_secs(3600);
+
+struct Session {
+    principal: PrincipalId,
+    expires_at: Instant,
+}
+
+/// In-memory bearer-token store.
+///
+/// ponytail: tokens live only in this process's memory (lost on restart,
+/// invisible to a second coordinator replica) and expired entries are never
+/// swept, only skipped on lookup. Both are fine for a single-process
+/// install with a read-mostly, low-traffic admin surface; upgrade path if
+/// the coordinator ever runs more than one replica or needs sessions to
+/// survive a restart: persist `(token_hash, principal, expires_at)` in
+/// Postgres instead of this map.
+#[derive(Default)]
+struct SessionStore {
+    sessions: RwLock<HashMap<String, Session>>,
+}
+
+impl SessionStore {
+    async fn issue(&self, principal: PrincipalId) -> String {
+        // High-entropy, machine-generated bearer token -- same construction
+        // `seed-e2e-fixture` already uses for its channel credential.
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        self.sessions.write().await.insert(
+            token.clone(),
+            Session {
+                principal,
+                expires_at: Instant::now() + SESSION_TTL,
+            },
+        );
+        token
+    }
+
+    async fn lookup(&self, token: &str) -> Option<PrincipalId> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(token)?;
+        if session.expires_at < Instant::now() {
+            return None;
+        }
+        Some(session.principal)
+    }
+}
+
+pub struct AdminState {
+    pub authenticator: Arc<dyn Authenticator>,
+    pub policy: Arc<dyn PolicyEngine>,
+    pub pool: sqlx::PgPool,
+    sessions: SessionStore,
+}
+
+impl AdminState {
+    pub fn new(
+        authenticator: Arc<dyn Authenticator>,
+        policy: Arc<dyn PolicyEngine>,
+        pool: sqlx::PgPool,
+    ) -> Self {
+        Self {
+            authenticator,
+            policy,
+            pool,
+            sessions: SessionStore::default(),
+        }
+    }
+}
+
+pub fn router(state: Arc<AdminState>) -> Router {
+    Router::new()
+        .route("/authenticate", post(authenticate))
+        .route("/admin/users", get(list_users))
+        .route("/admin/whoami", get(whoami))
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct AuthenticateResponse {
+    token: String,
+}
+
+/// No auth required (this IS the login endpoint). On failure, returns a
+/// bare 401 with no body at all -- not even a generic error string -- so
+/// there is nothing in the response for "unknown username" and "wrong
+/// password" to differ on, and no `anyhow::Error`'s `Display` (which
+/// stringifies whatever the failing check said) ever reaches the wire.
+async fn authenticate(
+    State(state): State<Arc<AdminState>>,
+    Json(creds): Json<Credentials>,
+) -> Result<Json<AuthenticateResponse>, StatusCode> {
+    let Principal::User(id) = state
+        .authenticator
+        .authenticate(&creds)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let token = state.sessions.issue(id).await;
+    Ok(Json(AuthenticateResponse { token }))
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+async fn authenticated_principal(
+    state: &AdminState,
+    headers: &HeaderMap,
+) -> Result<PrincipalId, StatusCode> {
+    let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    state
+        .sessions
+        .lookup(token)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+/// The one authorization check every `admin:*` endpoint shares: ceiling RBAC
+/// (architecture §4.1/§4.3), `Verb::Admin` on the endpoint's own resource
+/// string, `channel: None` since an admin API call has no channel context
+/// to ceiling it against. Not a new mechanism -- the same `PolicyEngine`
+/// every tool/capability invocation already goes through.
+async fn require_admin_grant(
+    policy: &dyn PolicyEngine,
+    principal: PrincipalId,
+    resource: &str,
+) -> Result<(), StatusCode> {
+    let decision = policy
+        .authorize(&AuthzRequest {
+            principal,
+            verb: Verb::Admin,
+            resource: ResourceRef(resource.to_string()),
+            channel: None,
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match decision {
+        Decision::Allow => Ok(()),
+        Decision::Deny { .. } => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+#[derive(Serialize)]
+struct UserSummary {
+    id: String,
+    username: String,
+    status: String,
+}
+
+async fn list_users(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserSummary>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+
+    let rows: Vec<(Uuid, String, String)> =
+        sqlx::query_as(r#"SELECT id, username, status FROM "user" ORDER BY username"#)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(id, username, status)| UserSummary {
+                id: id.to_string(),
+                username,
+                status,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Serialize)]
+struct WhoamiResponse {
+    id: String,
+    username: String,
+}
+
+/// Requires a valid bearer token but no additional grant -- "who am I"
+/// answers with the caller's own identity, which needs no `admin:*`
+/// permission beyond having authenticated at all.
+async fn whoami(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<WhoamiResponse>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+
+    let username: String = sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
+        .bind(principal.0)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(WhoamiResponse {
+        id: principal.0.to_string(),
+        username,
+    }))
+}

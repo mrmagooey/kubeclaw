@@ -1,0 +1,184 @@
+//! Identity reconciliation: mapping a verified external identity onto this
+//! system's own principals and group memberships.
+
+use crate::text::scrub_nul_str;
+use crate::PrincipalId;
+use sqlx::PgPool;
+
+/// Source value for a membership an administrator created directly.
+pub const SOURCE_LOCAL: &str = "local";
+
+/// Source value for memberships synced from an identity provider.
+pub fn oidc_source(issuer: &str) -> String {
+    format!("oidc:{issuer}")
+}
+
+/// Reconciles `user`'s group memberships against the `groups` claim just
+/// presented by `issuer`.
+///
+/// Both halves of this are load-bearing, and specifying only one is how an
+/// earlier revision of this design reopened the bug it claimed to close:
+///
+/// - **Delete** touches only rows whose `source` matches *this* issuer. An
+///   administrator's `'local'` membership is never removed by any sync, and
+///   two identity providers cannot clobber each other.
+/// - **Insert** is `ON CONFLICT DO NOTHING`. When a claim names a group the
+///   user already holds locally, the existing row *stands, keeping its
+///   `'local'` provenance*. The natural alternative --
+///   `DO UPDATE SET source = excluded.source` -- silently reassigns
+///   provenance to the issuer, and then the *next* reconcile, once the claim
+///   drops that group, deletes an administrator's grant. First writer wins,
+///   and the winner keeps its provenance.
+///
+/// Groups named in the claim that do not exist are created. A claim cannot
+/// grant anything by itself: `group` rows carry no permissions, only
+/// `role_binding` does, so an unknown group name yields an empty group until
+/// an administrator binds a role to it.
+pub async fn reconcile_groups(
+    pool: &PgPool,
+    user: PrincipalId,
+    issuer: &str,
+    claimed: &[String],
+) -> anyhow::Result<()> {
+    let source = oidc_source(issuer);
+    let mut tx = pool.begin().await?;
+
+    // Resolve claim names to group ids, creating any that do not exist yet.
+    let mut claimed_ids: Vec<uuid::Uuid> = Vec::with_capacity(claimed.len());
+    for name in claimed {
+        let id: uuid::Uuid = sqlx::query_scalar(
+            r#"INSERT INTO "group" (name) VALUES ($1)
+               ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+               RETURNING id"#,
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        claimed_ids.push(id);
+    }
+
+    // Delete this issuer's stale memberships -- and only this issuer's.
+    sqlx::query(
+        "DELETE FROM group_member
+         WHERE user_id = $1 AND source = $2 AND NOT (group_id = ANY($3))",
+    )
+    .bind(user.0)
+    .bind(&source)
+    .bind(&claimed_ids)
+    .execute(&mut *tx)
+    .await?;
+
+    // Insert the claimed ones. DO NOTHING, never DO UPDATE -- see above.
+    for gid in &claimed_ids {
+        sqlx::query(
+            "INSERT INTO group_member (group_id, user_id, source)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (group_id, user_id) DO NOTHING",
+        )
+        .bind(gid)
+        .bind(user.0)
+        .bind(&source)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A verified OIDC identity, as the coordinator's verifier produces it.
+#[derive(Debug, Clone)]
+pub struct VerifiedOidcIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub email: Option<String>,
+}
+
+/// Resolves a *verified* OIDC identity to a principal, provisioning one with
+/// zero grants if this subject has never been seen.
+///
+/// Zero grants is what makes provisioning safe. Grants are allow-only and a
+/// channel is a ceiling rather than a grantor, so a newly provisioned user
+/// gets a conversation and nothing else until an administrator grants
+/// something — the same posture the built-in `anonymous` principal already
+/// has. Rejecting unknown subjects instead would mean every user must be
+/// created out of band, which does not serve "multi-user with OIDC
+/// integration".
+///
+/// **Never links by email.** Matching is on the verified `(provider,
+/// subject)` pair only. `user.email` has no UNIQUE constraint, and linking on
+/// an email claim would let one issuer claim another issuer's — or a local
+/// account's — users, which is a worse failure than the fragmentation it
+/// avoids. Linking two identities to one user stays a deliberate
+/// administrative act.
+///
+/// The collision is *detected* rather than prevented: provisioning a subject
+/// whose email matches an existing user logs at `warn` with both ids, so an
+/// administrator can link them on purpose instead of discovering the split
+/// months later.
+pub async fn resolve_or_provision_oidc(
+    pool: &PgPool,
+    identity: &VerifiedOidcIdentity,
+) -> anyhow::Result<PrincipalId> {
+    // Scrubbed ONCE, up front, and used everywhere below -- the lookup
+    // immediately after this and the INSERT further down (if this subject
+    // has never been seen) must agree on the exact same value. A verified
+    // OIDC token is a narrower trust boundary than a tool result or a
+    // schedule payload, but PostgreSQL still rejects a raw NUL byte in
+    // these TEXT columns outright at INSERT time (`crate::text`'s module
+    // doc), and scrubbing only at INSERT (not at lookup too) would mean a
+    // subject containing one never matches its own previously-provisioned
+    // row on a second sign-in -- silently provisioning a fresh duplicate
+    // principal every time instead of resolving to the one already
+    // created. `resolve_principal` (lib.rs) itself is not changed: its
+    // other caller (`channel::mod`'s native-identity lookup) never inserts
+    // into `identity`, so there is no INSERT path for it to disagree with.
+    let provider = scrub_nul_str(&format!("oidc:{}", identity.issuer)).into_owned();
+    let subject = scrub_nul_str(&identity.subject).into_owned();
+
+    if let Some(existing) = crate::resolve_principal(pool, &provider, &subject).await? {
+        return Ok(existing);
+    }
+
+    let mut tx = pool.begin().await?;
+
+    // Detect, do not link. See the doc comment above for why email is not a
+    // join key here.
+    if let Some(email) = identity.email.as_deref() {
+        let clash: Option<uuid::Uuid> =
+            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE email = $1 LIMIT 1"#)
+                .bind(email)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(existing_id) = clash {
+            tracing::warn!(
+                existing_user_id = %existing_id,
+                provider = %provider,
+                subject = %subject,
+                "provisioning a new user for an OIDC subject whose email matches an existing \
+                 account; the two are NOT linked automatically. If they are the same person, \
+                 link them deliberately -- linking on an email claim would let an issuer claim \
+                 another issuer's users."
+            );
+        }
+    }
+
+    let user_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(user_id)
+    .bind(format!("{provider}:{subject}"))
+    .bind(identity.email.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(&provider)
+        .bind(&subject)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(PrincipalId(user_id))
+}
