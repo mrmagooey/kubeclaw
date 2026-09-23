@@ -1,0 +1,12 @@
+-- crates/store/migrations/0013_message_conversation_id_idx.sql
+--
+-- `load_context` (crates/store/src/conversation.rs) queries
+-- `WHERE conversation_id = $1 AND id > $2 ORDER BY id`. The only existing
+-- index, `message_conversation_idx` (0005), is `(conversation_id,
+-- created_at, id)` -- its leading columns match, but `id` sits behind
+-- `created_at`, so it cannot support an index-only range scan keyed on
+-- `id` alone; every turn's `load_context` call falls back to filtering
+-- (conversation_id) then sorting. A dedicated `(conversation_id, id)`
+-- index matches this query's WHERE + ORDER BY exactly, which every
+-- conversation-history load (i.e. every turn) runs.
+CREATE INDEX message_conversation_id_idx ON message(conversation_id, id);
