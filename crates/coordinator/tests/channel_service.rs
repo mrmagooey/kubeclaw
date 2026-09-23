@@ -456,6 +456,89 @@ async fn a_credential_that_does_not_match_the_instance_is_rejected_but_the_right
     }
 }
 
+/// A rejected credential must close the stream with an `Err` status, not a
+/// clean end. `handle_connection_body` used to just `return` on a mismatch,
+/// which dropped `tx` and closed the response stream the same way a normal
+/// disconnect does. Every reconnect loop in this codebase (channel-web,
+/// channel-http) treats a clean close as "reconnect now", resetting its
+/// backoff to its floor -- so a standing credential mismatch turned into a
+/// permanent tight loop against the coordinator instead of the caller
+/// backing off, and (M2c) meant a session rejected mid-rollout looked
+/// indistinguishable, on the wire, from one that just hung up.
+#[tokio::test]
+async fn a_rejected_credential_closes_the_stream_with_an_error_not_a_clean_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-cred-err", "the-real-credential").await;
+    let (_registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(register_msg("chan-cred-err")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from("wrong-credential").unwrap(),
+    );
+    let resp = client.session(req).await.unwrap();
+    let mut inbound = resp.into_inner();
+
+    let first = inbound.message().await;
+    let err = match first {
+        Ok(Some(_)) => panic!("a rejected credential must not deliver a CoordinatorMsg"),
+        Ok(None) => panic!(
+            "a rejected credential must not close the stream cleanly -- \
+             every reconnect loop in this codebase reads that as \"disconnected, \
+             retry immediately\" rather than \"rejected, back off\""
+        ),
+        Err(e) => e,
+    };
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    drop(tx);
+}
+
+/// The other half of the same rule: a credential check that could not run
+/// at all (database down) must also end in an `Err` status -- `Internal`,
+/// not `Unauthenticated`, so an adapter does not mistake an outage for a
+/// wrong credential.
+#[tokio::test]
+async fn a_failed_credential_lookup_closes_the_stream_with_internal_not_a_clean_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-cred-dberr", "the-real-credential").await;
+    let (_registry, addr) = spawn_server(
+        pool.clone(),
+        FakeLlm::scripted(vec![]),
+        HashMap::new(),
+        None,
+    )
+    .await;
+    // Closing the shared pool makes `verify_channel_credential`'s query fail.
+    pool.close().await;
+
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(register_msg("chan-cred-dberr")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from("the-real-credential").unwrap(),
+    );
+    let resp = client.session(req).await.unwrap();
+    let mut inbound = resp.into_inner();
+
+    let err = match inbound.message().await {
+        Ok(Some(_)) => panic!("a failed credential lookup must not deliver a CoordinatorMsg"),
+        Ok(None) => panic!("a failed credential lookup must not close the stream cleanly"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    drop(tx);
+}
+
 #[tokio::test]
 async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     let (pool, _container) = test_pool().await;

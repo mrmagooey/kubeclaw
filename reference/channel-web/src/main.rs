@@ -740,15 +740,43 @@ async fn connect_once(
 
 async fn run_channel_link(cfg: Config, outbox_rx: mpsc::Receiver<Outbox>, turns: Arc<TurnBinder>) {
     let outbox_rx: SharedOutboxRx = Arc::new(tokio::sync::Mutex::new(outbox_rx));
-    let mut backoff = Duration::from_millis(500);
+    let mut backoff = MIN_BACKOFF;
     loop {
-        match connect_once(&cfg, outbox_rx.clone(), turns.clone()).await {
-            Ok(()) => backoff = Duration::from_millis(500),
-            Err(e) => tracing::warn!(error = %e, "coordinator link dropped, reconnecting"),
+        let outcome = connect_once(&cfg, outbox_rx.clone(), turns.clone()).await;
+        if let Err(e) = &outcome {
+            tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
         }
-        tokio::time::sleep(backoff).await;
-        backoff = std::cmp::min(backoff * 2, Duration::from_secs(30));
+        let (delay, next) = backoff_step(&outcome, backoff);
+        tokio::time::sleep(delay).await;
+        backoff = next;
     }
+}
+
+const MIN_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Ceiling for a rejected credential. The coordinator answers a mismatch
+/// with `Unauthenticated` rather than a clean close, so this must back off
+/// instead of hot-looping -- but the usual cause is a Secret the kubelet has
+/// not re-synced yet, and `connect_once` re-reads the file every attempt, so
+/// recovery should take seconds, not the 30s generic ceiling.
+const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Returns (how long to sleep now, the backoff to carry into the next attempt).
+fn backoff_step(
+    outcome: &Result<(), Box<dyn std::error::Error + Send + Sync>>,
+    backoff: Duration,
+) -> (Duration, Duration) {
+    let delay = match outcome {
+        Ok(()) => MIN_BACKOFF,
+        Err(e)
+            if e.downcast_ref::<tonic::Status>()
+                .is_some_and(|s| s.code() == tonic::Code::Unauthenticated) =>
+        {
+            backoff.min(MAX_AUTH_BACKOFF)
+        }
+        Err(_) => backoff,
+    };
+    (delay, (delay * 2).min(MAX_BACKOFF))
 }
 
 #[tokio::main]
@@ -813,6 +841,58 @@ mod tests {
             broker_token_url,
             broker_token_file: "/dev/null".to_string(),
         }
+    }
+
+    // ---- reconnect backoff ----
+
+    fn failed(status: tonic::Status) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err(Box::new(status))
+    }
+
+    #[test]
+    fn a_rejected_credential_waits_at_most_the_short_ceiling_not_the_generic_one() {
+        let long = Duration::from_secs(16);
+        // Control: same starting point, only the status code differs.
+        assert_eq!(
+            backoff_step(&failed(tonic::Status::unavailable("x")), long).0,
+            long
+        );
+        assert_eq!(
+            backoff_step(&failed(tonic::Status::unauthenticated("x")), long).0,
+            MAX_AUTH_BACKOFF
+        );
+    }
+
+    fn delays(outcome: fn() -> Result<(), Box<dyn std::error::Error + Send + Sync>>) -> Vec<u64> {
+        let mut backoff = MIN_BACKOFF;
+        (0..8)
+            .map(|_| {
+                let (delay, next) = backoff_step(&outcome(), backoff);
+                backoff = next;
+                delay.as_millis() as u64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rejected_credential_still_backs_off_rather_than_hot_looping() {
+        assert_eq!(
+            delays(|| failed(tonic::Status::unauthenticated("x"))),
+            [500, 1000, 2000, 2000, 2000, 2000, 2000, 2000]
+        );
+    }
+
+    #[test]
+    fn other_failures_keep_the_doubling_schedule_up_to_30s() {
+        assert_eq!(
+            delays(|| failed(tonic::Status::unavailable("x"))),
+            [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]
+        );
+    }
+
+    #[test]
+    fn a_clean_close_resets_the_backoff() {
+        assert_eq!(backoff_step(&Ok(()), MAX_BACKOFF).0, MIN_BACKOFF);
     }
 
     // ---- PKCE derivation ----

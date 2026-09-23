@@ -134,10 +134,29 @@ async fn handle_connection_body(
                         instance_id = %register.instance_id,
                         "rejecting Session: credential did not match this channel instance"
                     );
+                    // A rejected credential must not look like a clean
+                    // disconnect on the wire: a plain `return` here drops
+                    // `tx`, which closes the client's stream with an `Ok`
+                    // status. Every reconnect loop in this codebase (and
+                    // any real operator's own adapter) treats a clean
+                    // close as "reconnect immediately", which turns a
+                    // standing credential mismatch into a permanent
+                    // 500ms-interval hot loop against this coordinator
+                    // instead of the caller backing off. Sending an
+                    // explicit `Err` status first is what lets the other
+                    // end tell "rejected" apart from "dropped".
+                    let _ = tx
+                        .send(Err(Status::unauthenticated(
+                            "credential did not match this channel instance",
+                        )))
+                        .await;
                     return;
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "credential verification query failed");
+                    let _ = tx
+                        .send(Err(Status::internal("credential verification failed")))
+                        .await;
                     return;
                 }
             }
