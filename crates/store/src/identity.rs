@@ -208,6 +208,69 @@ impl std::fmt::Display for UnknownUsername {
 
 impl std::error::Error for UnknownUsername {}
 
+/// An operator tried to manually link (or unlink) a provider outside the
+/// `channel:<instance>` namespace `link_identity`/`unlink_identity` are
+/// scoped to.
+///
+/// This is a security boundary, not a naming nicety.
+/// `resolve_or_provision_oidc` (above) trusts an existing `(provider,
+/// subject)` row unconditionally -- it never re-verifies how the row got
+/// there. If a manual link could write an `oidc:<issuer>` row, an operator
+/// (or anyone who compromises the admin surface) could plant a victim's
+/// real subject against an attacker's `username`, and the victim's next
+/// genuine OIDC login at that issuer would silently resolve to the
+/// attacker's principal -- a persistent account takeover that the OIDC
+/// flow itself has no way to detect, since from its side the row already
+/// existed and looked legitimate. Restricting manual linking to
+/// `channel:<instance>` keeps `oidc:` rows written by exactly one path:
+/// verified token exchange in `resolve_or_provision_oidc`.
+#[derive(Debug)]
+pub struct InvalidProvider(pub String);
+
+impl std::fmt::Display for InvalidProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid provider {:?}: manual linking is only permitted for channel:<instance-id> \
+             providers",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidProvider {}
+
+/// A required field (`subject` or `username`) was empty.
+#[derive(Debug)]
+pub struct EmptyField(pub &'static str);
+
+impl std::fmt::Display for EmptyField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} must not be empty", self.0)
+    }
+}
+
+impl std::error::Error for EmptyField {}
+
+/// The only provider namespace `link_identity`/`unlink_identity` accept:
+/// `channel:<instance-id>` with a non-empty instance id. See
+/// `InvalidProvider`'s doc comment for why `oidc:` (and everything else)
+/// is rejected here rather than merely discouraged.
+fn require_channel_provider(provider: &str) -> Result<(), InvalidProvider> {
+    match provider.strip_prefix("channel:") {
+        Some(instance) if !instance.is_empty() => Ok(()),
+        _ => Err(InvalidProvider(provider.to_string())),
+    }
+}
+
+fn require_nonempty(field: &'static str, value: &str) -> Result<(), EmptyField> {
+    if value.is_empty() {
+        Err(EmptyField(field))
+    } else {
+        Ok(())
+    }
+}
+
 /// Links `(provider, subject)` to the user named `username` (spec M15).
 ///
 /// **Create-only.** This is a single `INSERT ... SELECT`, relying entirely
@@ -218,6 +281,13 @@ impl std::error::Error for UnknownUsername {}
 /// points at the very same user: re-linking always requires an explicit
 /// `unlink_identity` first, so an existing link can never be silently
 /// reassigned by a second `link_identity` call.
+///
+/// **Scoped to `channel:<instance>` providers.** See `InvalidProvider`'s
+/// doc comment: an `oidc:` (or any other) provider is rejected before any
+/// database work happens, with no row inserted.
+///
+/// `subject`/`username` must be non-empty (`EmptyField`), checked before
+/// any database work.
 ///
 /// `provider`/`subject` are scrubbed for NUL bytes exactly as
 /// `resolve_or_provision_oidc` above scrubs them, and for the same reason
@@ -233,6 +303,10 @@ pub async fn link_identity(
     subject: &str,
     username: &str,
 ) -> anyhow::Result<LinkOutcome> {
+    require_channel_provider(provider)?;
+    require_nonempty("subject", subject)?;
+    require_nonempty("username", username)?;
+
     let provider = scrub_nul_str(provider);
     let subject = scrub_nul_str(subject);
 
@@ -258,7 +332,15 @@ pub async fn link_identity(
 
 /// Unlinks `(provider, subject)`. Returns `true` iff a row was actually
 /// deleted -- `false` if there was nothing to unlink.
+///
+/// Scoped to `channel:<instance>` providers, same as `link_identity` and
+/// for the same reason (`InvalidProvider`'s doc comment): the restriction
+/// is symmetric, not just a one-sided write guard, so an `oidc:` row
+/// (however it got there) cannot be unlinked through this path either.
 pub async fn unlink_identity(pool: &PgPool, provider: &str, subject: &str) -> anyhow::Result<bool> {
+    require_channel_provider(provider)?;
+    require_nonempty("subject", subject)?;
+
     let provider = scrub_nul_str(provider);
     let subject = scrub_nul_str(subject);
 

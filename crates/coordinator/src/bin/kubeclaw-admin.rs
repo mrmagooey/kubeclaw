@@ -61,7 +61,10 @@ enum Command {
 
 #[derive(Args)]
 struct LinkIdentityArgs {
-    /// The identity provider, e.g. "matrix".
+    /// The identity provider. Must be "channel:<instance-id>" (e.g.
+    /// "channel:matrix-1", matching the channel instance id the
+    /// coordinator's own channel adapters use) -- linking any other
+    /// provider, including "oidc:...", is rejected server-side.
     #[arg(long)]
     provider: String,
     /// The provider-scoped subject, e.g. a Matrix user id.
@@ -76,7 +79,8 @@ struct LinkIdentityArgs {
 
 #[derive(Args)]
 struct UnlinkIdentityArgs {
-    /// The identity provider, e.g. "matrix".
+    /// The identity provider. Must be "channel:<instance-id>" (e.g.
+    /// "channel:matrix-1") -- same restriction as `link-identity`.
     #[arg(long)]
     provider: String,
     /// The provider-scoped subject, e.g. a Matrix user id.
@@ -207,15 +211,26 @@ fn authenticated_error_message(status: reqwest::StatusCode, body: &str) -> Strin
     }
 }
 
+/// The message shared by both identity commands for 400: the server
+/// rejected the request itself (an invalid provider, or an empty subject/
+/// username), as distinct from 404/409's "well-formed request, denied
+/// outcome".
+const INVALID_IDENTITY_REQUEST_MESSAGE: &str =
+    "invalid request: provider must be \"channel:<instance-id>\" (e.g. \"channel:matrix-1\"), \
+     and subject/username must not be empty";
+
 /// Maps `POST /admin/identities`'s (non-2xx) response status to an exit
-/// message, extending `authenticated_error_message` with the two outcomes
+/// message, extending `authenticated_error_message` with the outcomes
 /// specific to linking (spec M15): 409 (already linked, even to this same
-/// user -- create-only, never an upsert) and 404 (no such username).
+/// user -- create-only, never an upsert), 404 (no such username), and 400
+/// (an invalid provider or an empty subject/username).
 fn link_identity_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::CONFLICT {
         "already linked: this identity is already linked to a user; unlink it first".to_string()
     } else if status == reqwest::StatusCode::NOT_FOUND {
         "unknown username".to_string()
+    } else if status == reqwest::StatusCode::BAD_REQUEST {
+        INVALID_IDENTITY_REQUEST_MESSAGE.to_string()
     } else {
         authenticated_error_message(status, body)
     }
@@ -223,10 +238,12 @@ fn link_identity_error_message(status: reqwest::StatusCode, body: &str) -> Strin
 
 /// Maps `DELETE /admin/identities`'s (non-2xx) response status to an exit
 /// message, extending `authenticated_error_message` with 404 (nothing to
-/// unlink).
+/// unlink) and 400 (an invalid provider or an empty subject).
 fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::NOT_FOUND {
         "no such link".to_string()
+    } else if status == reqwest::StatusCode::BAD_REQUEST {
+        INVALID_IDENTITY_REQUEST_MESSAGE.to_string()
     } else {
         authenticated_error_message(status, body)
     }

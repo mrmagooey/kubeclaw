@@ -488,7 +488,7 @@ async fn link_identity_without_a_bearer_token_is_unauthorized() {
             &client,
             addr,
             Some(&alice_token),
-            "matrix",
+            "channel:matrix",
             "@alice:example.org",
             "alice"
         )
@@ -499,9 +499,16 @@ async fn link_identity_without_a_bearer_token_is_unauthorized() {
 
     // The assertion under test: no bearer token at all.
     assert_eq!(
-        post_admin_identities(&client, addr, None, "matrix", "@bob:example.org", "alice")
-            .await
-            .status(),
+        post_admin_identities(
+            &client,
+            addr,
+            None,
+            "channel:matrix",
+            "@bob:example.org",
+            "alice"
+        )
+        .await
+        .status(),
         401,
         "a request with no bearer token must be rejected"
     );
@@ -533,7 +540,7 @@ async fn link_identity_succeeds_once_the_admin_users_grant_is_added() {
             &client,
             addr,
             Some(&bob_token),
-            "matrix",
+            "channel:matrix",
             "@carol:example.org",
             "bob"
         )
@@ -550,7 +557,7 @@ async fn link_identity_succeeds_once_the_admin_users_grant_is_added() {
             &client,
             addr,
             Some(&bob_token),
-            "matrix",
+            "channel:matrix",
             "@carol:example.org",
             "bob"
         )
@@ -587,7 +594,7 @@ async fn linking_an_existing_identity_is_409() {
             &client,
             addr,
             Some(&token),
-            "matrix",
+            "channel:matrix",
             "@alice:example.org",
             "alice"
         )
@@ -602,7 +609,7 @@ async fn linking_an_existing_identity_is_409() {
             &client,
             addr,
             Some(&token),
-            "matrix",
+            "channel:matrix",
             "@alice:example.org",
             "alice"
         )
@@ -635,7 +642,7 @@ async fn linking_to_an_unknown_username_is_404() {
             &client,
             addr,
             Some(&token),
-            "matrix",
+            "channel:matrix",
             "@nobody:example.org",
             "does-not-exist"
         )
@@ -669,7 +676,7 @@ async fn unlink_identity_is_204_then_404() {
             &client,
             addr,
             Some(&token),
-            "matrix",
+            "channel:matrix",
             "@alice:example.org",
             "alice"
         )
@@ -679,16 +686,136 @@ async fn unlink_identity_is_204_then_404() {
     );
 
     assert_eq!(
-        delete_admin_identities(&client, addr, Some(&token), "matrix", "@alice:example.org")
-            .await
-            .status(),
+        delete_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "channel:matrix",
+            "@alice:example.org"
+        )
+        .await
+        .status(),
         204
     );
     assert_eq!(
-        delete_admin_identities(&client, addr, Some(&token), "matrix", "@alice:example.org")
-            .await
-            .status(),
+        delete_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "channel:matrix",
+            "@alice:example.org"
+        )
+        .await
+        .status(),
         404,
         "unlinking a nonexistent link must be 404"
+    );
+}
+
+/// Manual linking is scoped to `channel:<instance>` providers (spec M15
+/// fix round 1, CRITICAL): an `oidc:` provider is 400 at the REST layer,
+/// not just the store layer. Control: a `channel:` provider still works.
+#[tokio::test]
+async fn linking_an_oidc_provider_is_400_control_channel_provider_is_201() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let token: String = authenticate_http(&client, addr, "alice", "alice password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    // The assertion under test: an oidc: provider must be rejected.
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "oidc:https://idp/x",
+            "victim-sub",
+            "alice"
+        )
+        .await
+        .status(),
+        400,
+        "manual linking of an oidc: provider must be rejected"
+    );
+
+    // Positive control: a channel: provider, everything else identical,
+    // succeeds.
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "channel:matrix",
+            "@alice:example.org",
+            "alice"
+        )
+        .await
+        .status(),
+        201
+    );
+}
+
+/// Unlinking an `oidc:` identity is 400 too, and the row survives.
+#[tokio::test]
+async fn unlinking_an_oidc_provider_is_400_and_the_row_survives() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    // Seed an oidc: row directly, bypassing the (rejecting) link route, to
+    // prove the row really does survive the rejected unlink.
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind("oidc:https://idp/x")
+        .bind("victim-sub")
+        .bind(alice.0)
+        .execute(&pool)
+        .await
+        .expect("seed oidc row");
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let token: String = authenticate_http(&client, addr, "alice", "alice password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    assert_eq!(
+        delete_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "oidc:https://idp/x",
+            "victim-sub"
+        )
+        .await
+        .status(),
+        400,
+        "manual unlinking of an oidc: provider must be rejected"
+    );
+
+    let survives: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2")
+            .bind("oidc:https://idp/x")
+            .bind("victim-sub")
+            .fetch_optional(&pool)
+            .await
+            .expect("query identity row");
+    assert_eq!(
+        survives,
+        Some(alice.0),
+        "the row must survive a rejected unlink"
     );
 }

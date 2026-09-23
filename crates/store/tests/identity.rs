@@ -1,5 +1,6 @@
 use kubeclaw_store::identity::{
-    link_identity, oidc_source, reconcile_groups, unlink_identity, LinkOutcome, SOURCE_LOCAL,
+    link_identity, oidc_source, reconcile_groups, unlink_identity, EmptyField, InvalidProvider,
+    LinkOutcome, SOURCE_LOCAL,
 };
 use kubeclaw_store::{resolve_principal, run_migrations, PrincipalId};
 use sqlx::postgres::PgPoolOptions;
@@ -348,20 +349,20 @@ async fn linking_an_identity_makes_it_resolve_to_that_user() {
     insert_named_user(&pool, "alice").await;
 
     assert_eq!(
-        resolve_principal(&pool, "matrix", "@alice:example.org")
+        resolve_principal(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("resolve before link"),
         None,
         "control: an unlinked identity must resolve to nobody"
     );
 
-    let outcome = link_identity(&pool, "matrix", "@alice:example.org", "alice")
+    let outcome = link_identity(&pool, "channel:matrix", "@alice:example.org", "alice")
         .await
         .expect("link");
     assert_eq!(outcome, LinkOutcome::Linked);
 
     assert!(
-        resolve_principal(&pool, "matrix", "@alice:example.org")
+        resolve_principal(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("resolve after link")
             .is_some(),
@@ -375,16 +376,16 @@ async fn linking_an_identity_makes_it_resolve_to_that_user() {
 async fn relinking_the_same_pair_to_the_same_user_is_already_linked_and_unchanged() {
     let (pool, _c) = test_pool().await;
     let alice = insert_named_user(&pool, "alice").await;
-    link_identity(&pool, "matrix", "@alice:example.org", "alice")
+    link_identity(&pool, "channel:matrix", "@alice:example.org", "alice")
         .await
         .expect("first link");
 
-    let outcome = link_identity(&pool, "matrix", "@alice:example.org", "alice")
+    let outcome = link_identity(&pool, "channel:matrix", "@alice:example.org", "alice")
         .await
         .expect("relink same user");
     assert_eq!(outcome, LinkOutcome::AlreadyLinked);
     assert_eq!(
-        resolve_principal(&pool, "matrix", "@alice:example.org")
+        resolve_principal(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("resolve"),
         Some(alice),
@@ -401,16 +402,16 @@ async fn linking_an_already_linked_pair_to_a_different_user_does_not_hijack_it()
     let (pool, _c) = test_pool().await;
     let alice = insert_named_user(&pool, "alice").await;
     insert_named_user(&pool, "bob").await;
-    link_identity(&pool, "matrix", "@alice:example.org", "alice")
+    link_identity(&pool, "channel:matrix", "@alice:example.org", "alice")
         .await
         .expect("first link");
 
-    let outcome = link_identity(&pool, "matrix", "@alice:example.org", "bob")
+    let outcome = link_identity(&pool, "channel:matrix", "@alice:example.org", "bob")
         .await
         .expect("attempted hijack");
     assert_eq!(outcome, LinkOutcome::AlreadyLinked);
     assert_eq!(
-        resolve_principal(&pool, "matrix", "@alice:example.org")
+        resolve_principal(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("resolve"),
         Some(alice),
@@ -423,11 +424,17 @@ async fn linking_an_already_linked_pair_to_a_different_user_does_not_hijack_it()
 async fn linking_to_an_unknown_username_fails_and_inserts_no_row() {
     let (pool, _c) = test_pool().await;
 
-    let result = link_identity(&pool, "matrix", "@nobody:example.org", "nonexistent").await;
+    let result = link_identity(
+        &pool,
+        "channel:matrix",
+        "@nobody:example.org",
+        "nonexistent",
+    )
+    .await;
     assert!(result.is_err(), "an unknown username must be an error");
 
     assert_eq!(
-        resolve_principal(&pool, "matrix", "@nobody:example.org")
+        resolve_principal(&pool, "channel:matrix", "@nobody:example.org")
             .await
             .expect("resolve"),
         None,
@@ -441,24 +448,24 @@ async fn linking_to_an_unknown_username_fails_and_inserts_no_row() {
 async fn unlinking_removes_the_row_and_unlinking_again_is_a_no_op() {
     let (pool, _c) = test_pool().await;
     insert_named_user(&pool, "alice").await;
-    link_identity(&pool, "matrix", "@alice:example.org", "alice")
+    link_identity(&pool, "channel:matrix", "@alice:example.org", "alice")
         .await
         .expect("link");
 
     assert!(
-        unlink_identity(&pool, "matrix", "@alice:example.org")
+        unlink_identity(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("unlink"),
         "unlinking an existing link must report true"
     );
     assert_eq!(
-        resolve_principal(&pool, "matrix", "@alice:example.org")
+        resolve_principal(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("resolve"),
         None
     );
     assert!(
-        !unlink_identity(&pool, "matrix", "@alice:example.org")
+        !unlink_identity(&pool, "channel:matrix", "@alice:example.org")
             .await
             .expect("unlink again"),
         "unlinking a nonexistent link must report false"
@@ -473,21 +480,188 @@ async fn unlink_then_relink_to_a_different_user_resolves_to_the_new_user() {
     let (pool, _c) = test_pool().await;
     insert_named_user(&pool, "alice").await;
     let bob = insert_named_user(&pool, "bob").await;
-    link_identity(&pool, "matrix", "@shared:example.org", "alice")
+    link_identity(&pool, "channel:matrix", "@shared:example.org", "alice")
         .await
         .expect("link alice");
-    assert!(unlink_identity(&pool, "matrix", "@shared:example.org")
-        .await
-        .expect("unlink"));
+    assert!(
+        unlink_identity(&pool, "channel:matrix", "@shared:example.org")
+            .await
+            .expect("unlink")
+    );
 
-    let outcome = link_identity(&pool, "matrix", "@shared:example.org", "bob")
+    let outcome = link_identity(&pool, "channel:matrix", "@shared:example.org", "bob")
         .await
         .expect("link bob");
     assert_eq!(outcome, LinkOutcome::Linked);
     assert_eq!(
-        resolve_principal(&pool, "matrix", "@shared:example.org")
+        resolve_principal(&pool, "channel:matrix", "@shared:example.org")
             .await
             .expect("resolve"),
         Some(bob)
+    );
+}
+
+/// Manual linking is scoped to channel-native identities only. Letting an
+/// operator link an `oidc:` provider would let them plant a `(provider,
+/// subject)` row that a victim's own OIDC login later resolves as-is --
+/// `resolve_or_provision_oidc` never re-verifies how an existing row got
+/// there, so this is a persistent account-takeover primitive, not a
+/// theoretical one.
+#[tokio::test]
+async fn linking_an_oidc_provider_is_rejected_and_inserts_no_row() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "oidc:https://idp/x", "victim-sub", "alice")
+        .await
+        .expect_err("an oidc: provider must be rejected");
+    assert!(
+        err.downcast_ref::<InvalidProvider>().is_some(),
+        "must be rejected as an InvalidProvider, not some other error: {err}"
+    );
+
+    assert_eq!(
+        resolve_principal(&pool, "oidc:https://idp/x", "victim-sub")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// Any provider that isn't `channel:<instance>` is rejected -- not just
+/// `oidc:`, so a future provider scheme doesn't slip through unnoticed.
+#[tokio::test]
+async fn linking_an_arbitrary_non_channel_provider_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "foo", "sub", "alice")
+        .await
+        .expect_err("a non-channel: provider must be rejected");
+    assert!(err.downcast_ref::<InvalidProvider>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "foo", "sub")
+            .await
+            .expect("resolve"),
+        None
+    );
+}
+
+/// `channel:` with an empty instance id (nothing after the colon) is
+/// rejected too -- the prefix alone is not a valid instance.
+#[tokio::test]
+async fn linking_a_channel_provider_with_an_empty_instance_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "channel:", "sub", "alice")
+        .await
+        .expect_err("channel: with an empty instance must be rejected");
+    assert!(err.downcast_ref::<InvalidProvider>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "channel:", "sub")
+            .await
+            .expect("resolve"),
+        None
+    );
+}
+
+/// Positive control for the three rejection tests above: a well-formed
+/// `channel:<instance>` provider is accepted.
+#[tokio::test]
+async fn linking_a_well_formed_channel_provider_is_accepted() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let outcome = link_identity(&pool, "channel:matrix-1", "@alice:example.org", "alice")
+        .await
+        .expect("a well-formed channel: provider must be accepted");
+    assert_eq!(outcome, LinkOutcome::Linked);
+}
+
+/// Unlinking an `oidc:` identity is rejected too -- the restriction is
+/// symmetric, not just a one-sided write guard -- and the row (if any)
+/// survives.
+#[tokio::test]
+async fn unlinking_an_oidc_provider_is_rejected_and_the_row_survives() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_named_user(&pool, "alice").await;
+    // Seed an oidc: row directly (bypassing link_identity, which would
+    // itself reject this provider) to prove the row really does survive
+    // the rejected unlink, not merely "there was never a row to delete".
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind("oidc:https://idp/x")
+        .bind("victim-sub")
+        .bind(alice.0)
+        .execute(&pool)
+        .await
+        .expect("seed oidc row");
+
+    let err = unlink_identity(&pool, "oidc:https://idp/x", "victim-sub")
+        .await
+        .expect_err("unlinking an oidc: provider must be rejected");
+    assert!(err.downcast_ref::<InvalidProvider>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "oidc:https://idp/x", "victim-sub")
+            .await
+            .expect("resolve"),
+        Some(alice),
+        "the row must survive a rejected unlink"
+    );
+}
+
+/// An empty `subject` is rejected, with no row inserted. Checks the
+/// specific error type, not just "some error" -- an empty subject could
+/// otherwise pass this test for the wrong reason (e.g. an unrelated
+/// database error), the same gap `linking_an_empty_username_is_rejected`
+/// below closes for `username`.
+#[tokio::test]
+async fn linking_an_empty_subject_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "channel:matrix-1", "", "alice")
+        .await
+        .expect_err("an empty subject must be rejected");
+    assert!(err.downcast_ref::<EmptyField>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "channel:matrix-1", "")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// An empty `username` is rejected, with no row inserted.
+///
+/// Must be the `EmptyField` error specifically, not merely `is_err()`: an
+/// empty username also happens to match no `user` row, so a validation-free
+/// implementation would still return `Err(UnknownUsername)` here and this
+/// test would pass for the wrong reason -- proving nothing about whether
+/// empty usernames are actually validated up front.
+#[tokio::test]
+async fn linking_an_empty_username_is_rejected() {
+    let (pool, _c) = test_pool().await;
+
+    let err = link_identity(&pool, "channel:matrix-1", "@alice:example.org", "")
+        .await
+        .expect_err("an empty username must be rejected");
+    assert!(
+        err.downcast_ref::<EmptyField>().is_some(),
+        "must be rejected as EmptyField, not e.g. UnknownUsername (an empty username \
+         coincidentally matches no user row too): {err}"
+    );
+
+    assert_eq!(
+        resolve_principal(&pool, "channel:matrix-1", "@alice:example.org")
+            .await
+            .expect("resolve"),
+        None
     );
 }

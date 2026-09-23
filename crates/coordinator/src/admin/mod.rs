@@ -235,10 +235,20 @@ struct LinkIdentityRequest {
     username: String,
 }
 
+/// `true` iff `e` is one of `link_identity`/`unlink_identity`'s two
+/// request-validation errors (`InvalidProvider`, `EmptyField`) -- the admin
+/// supplied something malformed, not something that failed on the server's
+/// own account. Shared by both handlers so the 400 mapping only exists once.
+fn is_bad_request(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<identity::InvalidProvider>().is_some()
+        || e.downcast_ref::<identity::EmptyField>().is_some()
+}
+
 /// `POST /admin/identities` (spec M15). Thin wiring over
 /// `kubeclaw_store::identity::link_identity` -- that function is the
-/// create-only property's only implementation; this handler adds nothing
-/// but the authn/authz gate and the outcome-to-status mapping.
+/// create-only property's (and the `channel:`-only scoping's) only
+/// implementation; this handler adds nothing but the authn/authz gate, the
+/// outcome-to-status mapping, and the audit log line.
 async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -248,11 +258,33 @@ async fn link_identity_route(
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
     match identity::link_identity(&state.pool, &req.provider, &req.subject, &req.username).await {
-        Ok(identity::LinkOutcome::Linked) => Ok(StatusCode::CREATED),
-        Ok(identity::LinkOutcome::AlreadyLinked) => Err(StatusCode::CONFLICT),
+        Ok(outcome) => {
+            // Audit trail for every successful (or already-linked) call --
+            // who did it, to what, and no token/password material, which
+            // never passes through this function anyway. One structured
+            // line per action so it greps cleanly.
+            let outcome_str = match outcome {
+                identity::LinkOutcome::Linked => "linked",
+                identity::LinkOutcome::AlreadyLinked => "already_linked",
+            };
+            tracing::info!(
+                admin = %principal.0,
+                action = "link_identity",
+                outcome = outcome_str,
+                provider = %req.provider,
+                subject = %req.subject,
+                username = %req.username,
+                "admin identity link"
+            );
+            match outcome {
+                identity::LinkOutcome::Linked => Ok(StatusCode::CREATED),
+                identity::LinkOutcome::AlreadyLinked => Err(StatusCode::CONFLICT),
+            }
+        }
         Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
             Err(StatusCode::NOT_FOUND)
         }
+        Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -272,12 +304,20 @@ async fn unlink_identity_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
-    let deleted = identity::unlink_identity(&state.pool, &req.provider, &req.subject)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if deleted {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(StatusCode::NOT_FOUND)
+    match identity::unlink_identity(&state.pool, &req.provider, &req.subject).await {
+        Ok(true) => {
+            tracing::info!(
+                admin = %principal.0,
+                action = "unlink_identity",
+                outcome = "unlinked",
+                provider = %req.provider,
+                subject = %req.subject,
+                "admin identity unlink"
+            );
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
