@@ -196,6 +196,36 @@ bugs** — they were decided deliberately.
     (as opposed to an `Err` the loop can still catch and clean up after)
     can still orphan a `tool_use` — this fix closes the in-process error
     path, not a hard crash mid-batch.
+
+    A second review round found the SUCCESS path had the same gap: the
+    tool loop's `append_message(... "tool" ...)` for a REAL result was
+    still a bare `?`, so a persist failure *after* a successful tool call
+    (a transient DB error, pool exhaustion, a constraint violation) lost
+    that id (and any later one) with no synthetic row either. Fixed by
+    extracting the shared cleanup into `persist_synthetic_error_results`,
+    called from both the `Err` arm above and this success-path persist
+    failure (`tool_calls[idx..]` in both cases — on this path the real
+    result for `id` never made it in either, so it needs the synthetic row
+    too). The trigger that exercised this in an integration test at the
+    time — a tool result containing a raw NUL byte, which PostgreSQL's
+    jsonb input rejected at INSERT — was itself closed off one round later
+    by NUL-scrubbing (see the new item below), removing the only
+    deterministic integration trigger this success-path guard had. The
+    guard is unchanged and stays in place; it was mutation-verified
+    (removed, confirmed the then-current test failed for the right reason,
+    restored byte-identically) before that trigger closed. It now shares
+    full code-path coverage with the already-tested `Err` arm but has no
+    known deterministic way to fail on its own in this harness — a
+    genuinely different DB failure (pool exhaustion, a different
+    constraint) would be needed, and none tried were both deterministic
+    and independent of the rest of the turn (see
+    `crates/coordinator/tests/context_window.rs`'s comment where the old
+    test — `a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result`
+    — used to be, now
+    `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`).
+
+    A NUL byte reaching `append_message`/`insert_summary_if_newer` is
+    itself now a non-issue: see the new item below (NUL scrubbing).
 19. **RESOLVED** (branch `fix/cw-followups`). `load_context` orders by `id`
     alone, but `message`'s only index used to be
     `message_conversation_idx(conversation_id, created_at, id)`
@@ -217,6 +247,37 @@ bugs** — they were decided deliberately.
     wins and the other call is wasted cost; capped tool results and user
     text are retrievable only from the database until M2d builds retrieval,
     with no channel-side signal to the human whose own message was capped.
+21. **RESOLVED** (branch `fix/cw-followups`). Real product defect, found via
+    item 18's own NUL-byte test trigger: a tool result or user message
+    containing a raw NUL byte (U+0000) made `append_message` fail outright
+    — PostgreSQL's jsonb input rejects U+0000 at INSERT time
+    (`unsupported Unicode escape sequence`), and its TEXT columns reject it
+    too (`invalid byte sequence for encoding "UTF8": 0x00`, confirmed for
+    `insert_summary_if_newer`'s `content`) — so the entire row's content
+    was lost, not just the one character. Fixed at the single choke point
+    every caller goes through, `crates/store/src/conversation.rs`: a new
+    `scrub_nul` (recurses a `serde_json::Value` tree, replacing every
+    U+0000 in every string — object values, array items, and keys — with
+    U+FFFD, the visible Unicode replacement character, so the substitution
+    is never silent) runs inside `append_message` before every INSERT; a
+    sibling `scrub_nul_str` does the same for `insert_summary_if_newer`'s
+    plain-TEXT `content`. Covered at all three levels: unit tests for
+    `scrub_nul`/`scrub_nul_str` (nested objects/arrays/keys, plus a
+    byte-identical positive control for content with no NUL) in
+    `crates/store/src/conversation.rs`; store integration tests
+    `append_message_scrubs_a_nul_byte_to_the_replacement_character`,
+    `append_message_with_no_nul_byte_round_trips_unchanged`, and
+    `insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character`
+    in `crates/store/tests/conversation.rs`; coordinator integration test
+    `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`
+    in `crates/coordinator/tests/context_window.rs` (the turn completes
+    normally, the tool row holds the real text with U+FFFD, not a
+    synthetic error). e2e was judged impractical (would need a channel
+    adapter test harness that can send a raw NUL byte over the wire) and
+    not attempted. Mutation-verified: removing `append_message`'s
+    `scrub_nul` call made both the store and coordinator NUL tests fail
+    for the right reason (the same Postgres rejection errors above);
+    restored byte-identically (`md5sum` matched before/after).
 
 ---
 

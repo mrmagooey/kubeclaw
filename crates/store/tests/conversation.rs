@@ -169,6 +169,57 @@ async fn append_message_persists_prompt_tokens() {
     assert_eq!(ctx.messages[1].prompt_tokens, Some(1234));
 }
 
+/// PostgreSQL's jsonb input rejects a raw NUL byte (U+0000) outright at
+/// INSERT time -- `append_message` must scrub it to U+FFFD (the visible
+/// Unicode replacement character) before the query, rather than lose the
+/// whole row's content. See `crates/store/src/conversation.rs`'s
+/// `scrub_nul` doc comment.
+#[tokio::test]
+async fn append_message_scrubs_a_nul_byte_to_the_replacement_character() {
+    let (pool, _c) = test_pool().await;
+    let (conv, _) = conv_with(&pool, &[]).await;
+    append_message(
+        &pool,
+        conv,
+        "tool",
+        &serde_json::json!({"content": [{"type": "text", "text": "bad\u{0}data"}]}),
+        None,
+    )
+    .await
+    .expect("a NUL byte must be scrubbed, not fail the insert");
+    let ctx = load_context(&pool, conv).await.unwrap();
+    assert_eq!(
+        ctx.messages[0].content,
+        serde_json::json!({"content": [{"type": "text", "text": "bad\u{FFFD}data"}]})
+    );
+}
+
+/// Control for the test above: content with no NUL byte anywhere must
+/// round-trip byte-identical -- the scrub must not touch ordinary text.
+#[tokio::test]
+async fn append_message_with_no_nul_byte_round_trips_unchanged() {
+    let (pool, _c) = test_pool().await;
+    let content = serde_json::json!({"content": [{"type": "text", "text": "ordinary text"}]});
+    let (conv, _) = conv_with(&pool, &[("tool", content.clone())]).await;
+    let ctx = load_context(&pool, conv).await.unwrap();
+    assert_eq!(ctx.messages[0].content, content);
+}
+
+/// Same NUL-scrub requirement, for `insert_summary_if_newer`'s `content`
+/// (a plain TEXT column, not jsonb).
+#[tokio::test]
+async fn insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+    assert!(
+        insert_summary_if_newer(&pool, conv, "bad\u{0}summary", ids[0], 10)
+            .await
+            .expect("a NUL byte must be scrubbed, not fail the insert")
+    );
+    let ctx = load_context(&pool, conv).await.unwrap();
+    assert_eq!(ctx.summary.unwrap().content, "bad\u{FFFD}summary");
+}
+
 #[tokio::test]
 async fn load_context_starts_after_the_latest_summary_and_carries_it() {
     let (pool, _c) = test_pool().await;

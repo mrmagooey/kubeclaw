@@ -118,6 +118,64 @@ pub async fn load_conversation(
     Ok(id.map(ConversationId))
 }
 
+/// PostgreSQL cannot store the NUL character (U+0000) in `text` or `jsonb`
+/// columns -- both `append_message`'s `content` (jsonb) and
+/// `insert_summary_if_newer`'s `content` (text) reject it outright at
+/// INSERT time ("unsupported Unicode escape sequence"), which would lose
+/// the entire row's content (a tool result, a user message, a summary),
+/// not just the offending character. Every caller of either function
+/// funnels through this choke point, so replacing U+0000 with U+FFFD (the
+/// standard Unicode replacement character) here -- rather than at each of
+/// the turn loop's call sites -- is the one place that can't be missed.
+/// U+FFFD, not a silent drop: the substitution stays visible in the stored
+/// data instead of reading as if the NUL was never there.
+///
+/// Recurses through every string in the JSON tree -- object values, array
+/// items, and (trivially) keys -- since `content` can nest a tool result's
+/// own arbitrary JSON arbitrarily deep.
+fn scrub_nul(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            if s.contains('\u{0}') {
+                *s = s.replace('\u{0}', "\u{FFFD}");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_nul(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            // `serde_json::Map` gives no in-place key mutation, so rebuild
+            // it -- a key containing a NUL (unusual, but not impossible for
+            // model- or tool-supplied JSON) must be scrubbed too.
+            let scrubbed: serde_json::Map<String, serde_json::Value> = std::mem::take(map)
+                .into_iter()
+                .map(|(mut k, mut val)| {
+                    if k.contains('\u{0}') {
+                        k = k.replace('\u{0}', "\u{FFFD}");
+                    }
+                    scrub_nul(&mut val);
+                    (k, val)
+                })
+                .collect();
+            *map = scrubbed;
+        }
+        _ => {}
+    }
+}
+
+/// Same reasoning as `scrub_nul` above, for a plain TEXT column (a
+/// summary) instead of a jsonb tree. Borrows unchanged when there is
+/// nothing to scrub, so the common case allocates nothing extra.
+fn scrub_nul_str(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\u{0}') {
+        std::borrow::Cow::Owned(s.replace('\u{0}', "\u{FFFD}"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub async fn append_message(
     pool: &PgPool,
     conv: ConversationId,
@@ -125,6 +183,8 @@ pub async fn append_message(
     content: &serde_json::Value,
     prompt_tokens: Option<i32>,
 ) -> anyhow::Result<i64> {
+    let mut content = content.clone();
+    scrub_nul(&mut content);
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
          VALUES ($1, $2, $3, $4) RETURNING id",
@@ -217,6 +277,9 @@ pub async fn insert_summary_if_newer(
             conv.0
         );
     }
+    // See `scrub_nul`'s doc comment: `content` is a TEXT column, same NUL
+    // restriction as jsonb.
+    let content = scrub_nul_str(content);
     let inserted = sqlx::query(
         "INSERT INTO conversation_summary \
            (conversation_id, content, covers_through_message_id, \
@@ -226,7 +289,7 @@ pub async fn insert_summary_if_newer(
                            WHERE conversation_id = $1 AND covers_through_message_id >= $3)",
     )
     .bind(conv.0)
-    .bind(content)
+    .bind(content.as_ref())
     .bind(covers_through)
     .bind(trigger_estimate)
     .execute(&mut *tx)
@@ -235,4 +298,59 @@ pub async fn insert_summary_if_newer(
         == 1;
     tx.commit().await?;
     Ok(inserted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{scrub_nul, scrub_nul_str};
+
+    #[test]
+    fn scrub_nul_replaces_a_top_level_string() {
+        let mut v = serde_json::json!("bad\u{0}data");
+        scrub_nul(&mut v);
+        assert_eq!(v, serde_json::json!("bad\u{FFFD}data"));
+    }
+
+    #[test]
+    fn scrub_nul_replaces_nested_object_values_array_items_and_keys() {
+        let mut v = serde_json::json!({
+            "a\u{0}b": "one\u{0}two",
+            "list": ["x\u{0}y", {"nested": "z\u{0}"}],
+            "clean": "untouched",
+        });
+        scrub_nul(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "a\u{FFFD}b": "one\u{FFFD}two",
+                "list": ["x\u{FFFD}y", {"nested": "z\u{FFFD}"}],
+                "clean": "untouched",
+            })
+        );
+    }
+
+    #[test]
+    fn scrub_nul_leaves_a_value_with_no_nul_byte_identical() {
+        let original = serde_json::json!({
+            "type": "tool_result",
+            "content": "ordinary text, nothing to scrub",
+            "nested": {"list": [1, 2, "three"], "flag": true, "absent": null},
+        });
+        let mut v = original.clone();
+        scrub_nul(&mut v);
+        assert_eq!(
+            v, original,
+            "no NUL byte anywhere -- must round-trip identical"
+        );
+    }
+
+    #[test]
+    fn scrub_nul_str_replaces_and_leaves_clean_text_borrowed() {
+        assert_eq!(scrub_nul_str("bad\u{0}data").as_ref(), "bad\u{FFFD}data");
+        let clean = "nothing to scrub here";
+        assert!(matches!(
+            scrub_nul_str(clean),
+            std::borrow::Cow::Borrowed(s) if s == clean
+        ));
+    }
 }

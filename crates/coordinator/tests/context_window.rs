@@ -939,27 +939,31 @@ async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors()
     assert_tool_results_are_paired(&reqs.last().expect("a request was sent").messages);
 }
 
-/// Fix-round addendum (quality review): the SUCCESS path's own
-/// `append_message(... "tool" ...)` for a REAL result was still a bare
-/// `?`. If `run_one_tool_call` succeeds but persisting its result then
-/// fails (a transient DB error, pool exhaustion, a constraint violation),
-/// the loop used to exit with no row for that id (or any later id) at
-/// all -- the same orphan as the `Err`-arm case above, just triggered by a
-/// DB failure instead of a tool failure.
+/// Fix-round addendum #2 (NUL scrubbing, `crates/store/src/conversation.rs`'s
+/// `scrub_nul`): a tool result containing a raw NUL byte is exactly what
+/// originally exposed and exercised the success-path persist-failure guard
+/// below (PostgreSQL's jsonb input used to reject U+0000 outright at
+/// INSERT). Now that `append_message` scrubs U+0000 to U+FFFD before every
+/// INSERT, this scenario no longer fails at all: the turn completes
+/// normally and the tool row holds the REAL text (NUL replaced), not a
+/// synthetic error.
 ///
-/// Trigger: a canned tool result whose text contains a raw NUL byte
-/// (`\u{0}`), which PostgreSQL's jsonb input rejects at INSERT time
-/// (confirmed empirically: `error returned from database: unsupported
-/// Unicode escape sequence`) -- a genuine DB constraint violation on
-/// exactly the real content, deterministic and independent of timing or
-/// pool state (unlike closing/exhausting the shared pool, which would also
-/// break the synthetic retry's own persist attempt, since it shares the
-/// same `deps.pool`). The synthetic replacement text
-/// (`TOOL_CALL_FAILED_MESSAGE`) contains no NUL byte, so ITS persist
-/// attempt succeeds -- proving the retry actually lands a row, not just
-/// that the original error was swallowed.
+/// This removes the only deterministic integration trigger this suite had
+/// for the success-path persist-failure guard (formerly exercised here as
+/// `a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result`,
+/// see git history). That guard is UNCHANGED and stays in place -- it
+/// shares `persist_synthetic_error_results` with the `Err`-arm path
+/// `an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors`
+/// above already exercises end-to-end, and it was itself mutation-verified
+/// (removed, confirmed the prior version of this test failed for the right
+/// reason, restored byte-identically) before NUL scrubbing closed off its
+/// own trigger. It now has no known way to fail deterministically in an
+/// integration test -- a genuinely different DB failure (pool exhaustion, a
+/// different constraint) would be needed, and none of those are
+/// deterministic on this harness (see the prior round's trigger-choice
+/// writeup). Recorded in `docs/PROJECT-STATE.md` item 18.
 #[tokio::test]
-async fn a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result() {
+async fn a_tool_result_containing_nul_is_persisted_with_a_replacement_character() {
     let (pool, _container) = test_pool().await;
     let (pat, conv) = setup_conv(&pool, "chan-persist-fail").await;
     insert_tool(&pool, "tool_a").await;
@@ -975,28 +979,32 @@ async fn a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_resul
     );
     let jobs = Arc::new(FakeJobRunner::new(canned));
 
-    let fake = Arc::new(FakeLlm::scripted(vec![vec![
-        StreamEvent::ToolCall {
-            id: "c1".to_string(),
-            name: "tool_a".to_string(),
-            arguments: serde_json::json!({}),
-        },
-        StreamEvent::End {
-            stop_reason: "tool_use".into(),
-        },
-    ]]));
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "tool_a".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("done", 10),
+    ]));
     let sink = Arc::new(RecordingSink::default());
     let mut deps = deps_with(&pool, fake.clone(), sink.clone());
     deps.jobs = jobs;
     run(&deps, turn_ctx(conv, pat, "chan-persist-fail", "t-1"), "go").await;
 
-    let (_, error) = sink
+    let (text, error) = sink
         .ended
         .lock()
         .unwrap()
         .clone()
         .expect("send_end was called");
-    assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert_eq!(error, None, "the turn must complete, not error");
+    assert_eq!(text, "done");
 
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool' ORDER BY id",
@@ -1005,15 +1013,17 @@ async fn a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_resul
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        rows.len(),
-        1,
-        "c1's real result failed to persist, but it must still get a synthetic tool_result row"
-    );
+    assert_eq!(rows.len(), 1);
     let block = &rows[0][0];
     assert_eq!(block["tool_use_id"], "c1");
-    assert_eq!(block["is_error"], true);
-    assert_eq!(block["content"], TOOL_CALL_FAILED_MESSAGE);
+    assert_eq!(
+        block["is_error"], false,
+        "the real result persisted -- not the synthetic error path"
+    );
+    assert_eq!(
+        block["content"], "bad\u{FFFD}data",
+        "the NUL byte must be replaced, not the text lost to a synthetic error"
+    );
 }
 
 /// Positive control for the test above: the identical two-tool-call shape,
