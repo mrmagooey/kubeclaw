@@ -155,8 +155,9 @@ token is treated as 4 chars throughout.
 - **`safe_cuts(messages) -> Vec<usize>`** (D5). Index `i` is safe iff no
   `tool_use` at an index `< i` has its `tool_result` at an index `>= i`.
   Index 0 is excluded, because cutting nothing is not a compaction.
-- **`choose_cut(messages, W) -> Option<usize>`**. Picks the latest safe cut
-  whose kept tail (rendered, chars/4) is ≤ `W/4`. If none fits, it picks
+- **`choose_cut(messages, W) -> Option<usize>`**. Picks the **earliest**
+  safe cut whose kept tail (rendered, chars/4) is ≤ `W/4`, which keeps as
+  much verbatim context as fits. If none fits, it picks
   the latest safe cut that keeps at least one message. `None` means there is
   no safe cut at all.
 - **`frame_summary(text) -> Message`** (D7). Returns role `user`, with text
