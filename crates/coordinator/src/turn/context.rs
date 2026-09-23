@@ -234,7 +234,7 @@ pub fn estimate(
     injected: &[serde_json::Value],
     tools: &[ToolDef],
 ) -> u64 {
-    debug_assert_eq!(
+    assert_eq!(
         rendered.len(),
         tail.len(),
         "rendered must be index-aligned 1:1 with tail"
@@ -281,7 +281,7 @@ pub fn safe_cuts(messages: &[StoredMessage]) -> Vec<usize> {
 /// latest safe cut (the smallest tail). `None` means there is no safe cut
 /// at all.
 pub fn choose_cut(messages: &[StoredMessage], rendered: &[Message], window: u32) -> Option<usize> {
-    debug_assert_eq!(
+    assert_eq!(
         rendered.len(),
         messages.len(),
         "rendered must be index-aligned 1:1 with messages"
