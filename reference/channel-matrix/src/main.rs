@@ -277,20 +277,67 @@ async fn sync_loop(cfg: Config, http: reqwest::Client, outbox_tx: mpsc::Sender<I
             }
         };
 
-        handle_rooms(&cfg, &http, &body).await;
-
-        for msg in messages_from_sync(&body, &cfg.bot_user_id) {
-            if outbox_tx.send(to_inbound(&msg)).await.is_err() {
-                // The receiver only ever drops on process shutdown -- the
-                // gRPC link loops forever otherwise.
+        match handle_sync_response(&cfg, &http, &outbox_tx, &body).await {
+            SyncStep::Advance(next_batch) => since = Some(next_batch),
+            SyncStep::Retry => {
+                // No body logged: a malformed/incomplete sync response is
+                // not this process's business to echo verbatim, and a real
+                // homeserver's /sync body can be large.
+                tracing::warn!(
+                    "matrix /sync response carried no usable next_batch; treating it as a \
+                     transient failure and retrying without acting on it"
+                );
+                tokio::time::sleep(SYNC_RETRY_DELAY).await;
+            }
+            SyncStep::Shutdown => {
+                // The outbox receiver only ever drops on process shutdown
+                // -- the gRPC link loops forever otherwise.
                 return;
             }
         }
+    }
+}
 
-        if let Some(next) = body.get("next_batch").and_then(serde_json::Value::as_str) {
-            since = Some(next.to_string());
+/// What happened while handling one `/sync` response body.
+enum SyncStep {
+    /// `next_batch` was a usable string; its rooms and messages (if any)
+    /// were processed, and the loop should continue from this token.
+    Advance(String),
+    /// The response had no string `next_batch` to advance past. Nothing in
+    /// the body was processed -- acting on a response the loop can't
+    /// advance past risks reprocessing the same events forever, and a
+    /// missing `next_batch` is itself evidence the response may be
+    /// malformed in other ways too. The caller should back off and retry.
+    Retry,
+    /// The outbox receiver is gone; the caller should stop looping.
+    Shutdown,
+}
+
+/// The single per-response decision `sync_loop` needs (extracted so it's
+/// unit-testable without the loop's own polling/backoff machinery): does
+/// this body have a usable `next_batch`? If not, nothing else in it --
+/// not `handle_rooms`'s invite/encryption side effects, not
+/// `messages_from_sync`'s `Inbound`s -- is acted on at all.
+async fn handle_sync_response(
+    cfg: &Config,
+    http: &reqwest::Client,
+    outbox_tx: &mpsc::Sender<Inbound>,
+    body: &serde_json::Value,
+) -> SyncStep {
+    let Some(next_batch) = body.get("next_batch").and_then(serde_json::Value::as_str) else {
+        return SyncStep::Retry;
+    };
+    let next_batch = next_batch.to_string();
+
+    handle_rooms(cfg, http, body).await;
+
+    for msg in messages_from_sync(body, &cfg.bot_user_id) {
+        if outbox_tx.send(to_inbound(&msg)).await.is_err() {
+            return SyncStep::Shutdown;
         }
     }
+
+    SyncStep::Advance(next_batch)
 }
 
 /// The invite-join and encrypted-room-refusal side effects of one `/sync`
@@ -742,6 +789,26 @@ mod tests {
         assert_eq!(rooms.room_for("turn-known"), Some("!room:s".to_string()));
     }
 
+    #[test]
+    fn the_oldest_binding_is_evicted_once_the_cap_is_exceeded_the_newest_still_resolves() {
+        let rooms = TurnRooms::default();
+        for i in 0..=BOUND_TURNS_CAP {
+            rooms.record_start(format!("turn-{i}"), format!("!room-{i}:s"));
+        }
+        // BOUND_TURNS_CAP + 1 insertions, over a cap of BOUND_TURNS_CAP:
+        // exactly the oldest (turn-0) must have been evicted.
+        assert_eq!(
+            rooms.room_for("turn-0"),
+            None,
+            "the oldest binding must be evicted once the cap is exceeded"
+        );
+        assert_eq!(
+            rooms.room_for(&format!("turn-{BOUND_TURNS_CAP}")),
+            Some(format!("!room-{BOUND_TURNS_CAP}:s")),
+            "the newest binding must still resolve"
+        );
+    }
+
     // ---- reconnect backoff (identical contract to reference/channel-web) ----
 
     fn failed(status: tonic::Status) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -994,6 +1061,98 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["msgtype"], "m.text");
         assert_eq!(body["body"], "hello back");
+    }
+
+    // ---- handle_sync_response: a missing next_batch retries without acting (fix round 2, item 1) ----
+
+    fn body_with_a_message_and_an_invite(next_batch: Option<&str>) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "rooms": {
+                "join": {
+                    "!r:kubeclaw.example": {
+                        "state": { "events": [] },
+                        "timeline": {
+                            "events": [{
+                                "event_id": "$1",
+                                "sender": "@alice:kubeclaw.example",
+                                "origin_server_ts": 1,
+                                "type": "m.room.message",
+                                "content": { "msgtype": "m.text", "body": "hi" },
+                            }]
+                        }
+                    }
+                },
+                "invite": {
+                    "!invited:kubeclaw.example": {
+                        "invite_state": {
+                            "events": [
+                                {"type": "m.room.member", "sender": "@bob:kubeclaw.example", "content": {"membership": "invite"}},
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(next) = next_batch {
+            body["next_batch"] = serde_json::Value::String(next.to_string());
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn a_response_without_next_batch_processes_nothing_and_retries_control_with_next_batch_advances(
+    ) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"/join$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+
+        // The claim under test: no next_batch -> Retry, and neither the
+        // message nor the invite is acted on.
+        let (tx, mut rx) = mpsc::channel::<Inbound>(4);
+        let step =
+            handle_sync_response(&cfg, &http, &tx, &body_with_a_message_and_an_invite(None)).await;
+        assert!(
+            matches!(step, SyncStep::Retry),
+            "expected Retry, got a different step"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no message should have been forwarded to the outbox"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "no join (or any other) HTTP call should have been made"
+        );
+
+        // Positive control: the identical body, but WITH a next_batch, is
+        // fully processed and advances.
+        let (tx, mut rx) = mpsc::channel::<Inbound>(4);
+        let step = handle_sync_response(
+            &cfg,
+            &http,
+            &tx,
+            &body_with_a_message_and_an_invite(Some("s-next")),
+        )
+        .await;
+        match step {
+            SyncStep::Advance(next) => assert_eq!(next, "s-next"),
+            _ => panic!("expected Advance(\"s-next\"), got a different step"),
+        }
+        let inbound = rx
+            .try_recv()
+            .expect("the message should have been forwarded");
+        assert_eq!(inbound.text, "hi");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "the invite should have been joined"
+        );
     }
 
     // ---- handle_rooms: encrypted invites refused, encrypted joined rooms left (fix round 1, item 3) ----

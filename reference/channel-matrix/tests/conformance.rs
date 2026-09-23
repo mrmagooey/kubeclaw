@@ -165,6 +165,17 @@ impl ChannelService for FakeCoordinator {
 
             // Redelivery: the identical OutboundEnd again, simulating
             // gRPC at-least-once delivery re-sending the same message.
+            //
+            // This sleep genuinely can't be made event-driven: it isn't
+            // waiting on any condition this fixture (the *server* side)
+            // could observe -- it exists purely to create temporal
+            // separation between the two sends, so the test's own
+            // `wait_for_broker_put_count(..., 1)` checkpoint has a real
+            // chance to observe "exactly one PUT" before the redelivery's
+            // PUT lands too. Removing it risks both PUTs already being
+            // recorded by the time the test takes its first look, which
+            // would make that checkpoint pass vacuously (or flake) instead
+            // of actually distinguishing "one" from "two".
             tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = tx
                 .send(Ok(CoordinatorMsg {
@@ -172,6 +183,13 @@ impl ChannelService for FakeCoordinator {
                 }))
                 .await;
 
+            // Keeps this connection (and `tx`, which backs the response
+            // stream) alive past the test's own assertion window, so the
+            // adapter doesn't see a clean close and start an unwanted
+            // reconnect while the test is still asserting. Not a wait on
+            // any condition -- the test kills the adapter process directly
+            // once its assertions finish, well before this elapses, so its
+            // exact length is not on this test's critical path.
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
@@ -184,6 +202,42 @@ async fn wait_for<T>(rx: oneshot::Receiver<T>, what: &str) -> T {
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
         .unwrap_or_else(|_| panic!("{what} channel dropped before sending"))
+}
+
+/// Polls `condition` (checked repeatedly, roughly every 20ms) until it
+/// returns `Some(value)` or `deadline` elapses -- event-driven in place of
+/// a fixed sleep, so a test using this finishes as soon as the awaited
+/// state is actually reached instead of always waiting out a worst-case
+/// guess.
+async fn wait_until<T, F, Fut>(deadline: Duration, what: &str, mut condition: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    tokio::time::timeout(deadline, async {
+        loop {
+            if let Some(v) = condition().await {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out after {deadline:?} waiting for {what}"))
+}
+
+async fn wait_for_broker_put_count(
+    broker: &MockServer,
+    deadline: Duration,
+    what: &str,
+    n: usize,
+) -> Vec<WireRequest> {
+    wait_until(deadline, what, || async {
+        let reqs = broker.received_requests().await.unwrap();
+        let puts: Vec<_> = reqs.into_iter().filter(|r| r.method == "PUT").collect();
+        (puts.len() >= n).then_some(puts)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -248,22 +302,25 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
         inbound_tx: Mutex::new(Some(inbound_tx)),
     };
 
-    // ponytail: bind-then-immediately-drop to learn a free port, then let
-    // tonic bind it again by address. A single-test harness with nothing
-    // else racing for ports; a suite that ran many of these concurrently
-    // would need the pre-bound-listener pattern conformance/channel uses.
-    let coordinator_addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        listener.local_addr().expect("listener has a local addr")
-    };
+    // Bound once, here, and served directly from this same listener (never
+    // closed and rebound by a discovered port number) -- matches
+    // conformance/channel's own `run_channel_suite_on` pattern, and removes
+    // the bind-then-rebind race a `bind-to-learn-the-port, then
+    // Server::serve(addr)` approach would have, so there is no "is it
+    // listening yet" window to sleep through at all.
+    let coordinator_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for the fake coordinator");
+    let coordinator_addr = coordinator_listener
+        .local_addr()
+        .expect("listener has a local addr");
     tokio::spawn(
         Server::builder()
             .add_service(ChannelServiceServer::new(coordinator))
-            .serve(coordinator_addr),
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                coordinator_listener,
+            )),
     );
-    // Give the coordinator's listener a moment to actually be up before the
-    // adapter dials it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // ---- the adapter under test ----
     let cred_dir = tempfile::tempdir().expect("tempdir");
@@ -317,32 +374,32 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     );
 
     // Wait for the first PUT to land.
-    let first_put_seen = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let reqs = broker.received_requests().await.unwrap();
-            let puts: Vec<_> = reqs.iter().filter(|r| r.method == "PUT").collect();
-            if !puts.is_empty() {
-                return puts.len();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no PUT to the send endpoint within 5s");
+    let first_puts =
+        wait_for_broker_put_count(&broker, Duration::from_secs(5), "the first reply's PUT", 1)
+            .await;
     assert_eq!(
-        first_put_seen, 1,
+        first_puts.len(),
+        1,
         "the first reply must produce exactly one PUT"
     );
 
-    // Give the redelivered OutboundEnd (sent ~500ms after the first, by
-    // FakeCoordinator) time to be processed.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    let reqs = broker.received_requests().await.unwrap();
-    let puts: Vec<_> = reqs.iter().filter(|r| r.method == "PUT").collect();
-    assert!(
-        !puts.is_empty(),
-        "expected at least the first PUT to still be recorded"
+    // Wait for the redelivered OutboundEnd (sent ~500ms after the first, by
+    // FakeCoordinator) to produce its own PUT. This adapter has no local
+    // idempotency cache for outbound sends -- it relies on the homeserver's
+    // own txn-based dedup (M9), so a redelivered End deterministically
+    // produces a second, real PUT call; waiting for a *count* is exact,
+    // not a guess at how long "processing" might take.
+    let puts = wait_for_broker_put_count(
+        &broker,
+        Duration::from_secs(5),
+        "the redelivered reply's second PUT",
+        2,
+    )
+    .await;
+    assert_eq!(
+        puts.len(),
+        2,
+        "the redelivered End must produce exactly one more PUT, not zero and not more than one"
     );
     for put in &puts {
         assert_eq!(
@@ -387,6 +444,16 @@ struct TwoMessagesThenEmpty {
     second_delivered: std::sync::atomic::AtomicBool,
 }
 
+// This wall-clock gate genuinely can't be made event-driven: it stands in
+// for "the adapter has reconnected and re-registered", a fact about the
+// *adapter's* internal gRPC connection state that this `Respond` impl --
+// which only ever sees `/sync` HTTP requests against the broker, a
+// completely different connection -- has no way to observe or poll for.
+// `run_channel_suite_on`'s own report isn't available until the whole 30s
+// session ends, so there's no mid-session signal to wait on either. 1500ms
+// is comfortably above the adapter's fixed ~500ms reconnect backoff
+// (`MIN_BACKOFF` in `src/main.rs`), which is the only other source of
+// truth for "how long is enough" available here.
 const SECOND_MESSAGE_DELAY: Duration = Duration::from_millis(1500);
 
 impl Respond for TwoMessagesThenEmpty {

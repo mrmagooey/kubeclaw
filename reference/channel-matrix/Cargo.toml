@@ -27,11 +27,11 @@ percent-encoding = "2"
 [dev-dependencies]
 wiremock = "0.6"
 tempfile = "3"
-uuid = { workspace = true }
-# Only needed to wrap the fake coordinator's reply mpsc::Receiver as a
-# tonic-compatible Stream in tests/conformance.rs -- matches
-# conformance/channel's own dependency for the identical purpose.
-tokio-stream = "0.1"
+# Wraps the fake coordinator's reply mpsc::Receiver as a tonic-compatible
+# Stream, and (via the "net" feature) its listener as a tonic-compatible
+# incoming connection stream -- matches conformance/channel's own
+# dependency for the identical purposes.
+tokio-stream = { version = "0.1", features = ["net"] }
 # The shared protocol conformance harness (fix round 1, item 2):
 # tests/conformance.rs drives its run_channel_suite_on directly, the same
 # way conformance/channel/tests/reference_adapter.rs does for channel-http.
