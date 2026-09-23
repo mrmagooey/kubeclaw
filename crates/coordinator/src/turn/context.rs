@@ -64,10 +64,13 @@ pub fn threshold(window: u32) -> u64 {
     window as u64 * 3 / 4
 }
 
-/// chars/4 of `v` serialized -- the estimator's fallback unit everywhere a
-/// real provider-reported token count (`prompt_tokens`) isn't available.
+/// chars/4 of `v` serialized, rounded up -- the estimator's fallback unit
+/// everywhere a real provider-reported token count (`prompt_tokens`) isn't
+/// available. Ceiling division: floor would undercount by up to
+/// `CHARS_PER_TOKEN - 1` chars, and an estimator that undercounts risks
+/// missing the compaction threshold rather than tripping it early.
 pub fn tokens_of(v: &serde_json::Value) -> u64 {
-    (v.to_string().chars().count() / CHARS_PER_TOKEN) as u64
+    v.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
 }
 
 /// The unsplittable cap unit for one user message or one tool-result group
@@ -114,6 +117,8 @@ fn tool_result_id(content: &serde_json::Value) -> Option<&str> {
 /// `(assistant_index, tool_index)` for every tool row, paired with the
 /// assistant row whose `tool_use` block it answers -- the shared basis for
 /// both `render`'s per-group budget and `safe_cuts`' unsplittable ranges.
+/// Assumes exactly one `tool_result` block per `Tool` row -- guaranteed by
+/// `tool_result_block` in `turn/mod.rs`, the only writer of a Tool row.
 fn tool_pairs(messages: &[StoredMessage]) -> Vec<(usize, usize)> {
     let mut owner: HashMap<&str, usize> = HashMap::new();
     let mut pairs = Vec::new();
@@ -176,8 +181,23 @@ pub fn render(messages: &[StoredMessage], window: u32) -> Vec<Message> {
                 let mut content = m.content.clone();
                 if let Some(blocks) = content.as_array_mut() {
                     for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+                        let per_result_budget = budget / n;
                         if let Some(s) = b["content"].as_str() {
-                            b["content"] = serde_json::json!(cap_text(s, budget / n, m.id));
+                            b["content"] = serde_json::json!(cap_text(s, per_result_budget, m.id));
+                        } else {
+                            // Anthropic's alternate tool_result shape: an
+                            // array of content blocks rather than a plain
+                            // string. A string is valid tool_result content
+                            // either way, so rendering it AS a (possibly
+                            // capped) string bounds every shape the same. A
+                            // capped result is stringified from JSON, not
+                            // its own display form -- within budget, it is
+                            // left exactly as written instead.
+                            let s = b["content"].to_string();
+                            if s.chars().count() > per_result_budget {
+                                b["content"] =
+                                    serde_json::json!(cap_text(&s, per_result_budget, m.id));
+                            }
                         }
                     }
                 }
@@ -214,6 +234,11 @@ pub fn estimate(
     injected: &[serde_json::Value],
     tools: &[ToolDef],
 ) -> u64 {
+    debug_assert_eq!(
+        rendered.len(),
+        tail.len(),
+        "rendered must be index-aligned 1:1 with tail"
+    );
     let injected_tokens: u64 = injected.iter().map(tokens_of).sum();
     let anchor = tail.iter().enumerate().rev().find(|(_, m)| {
         m.role == StoreRole::Assistant
@@ -256,6 +281,11 @@ pub fn safe_cuts(messages: &[StoredMessage]) -> Vec<usize> {
 /// latest safe cut (the smallest tail). `None` means there is no safe cut
 /// at all.
 pub fn choose_cut(messages: &[StoredMessage], rendered: &[Message], window: u32) -> Option<usize> {
+    debug_assert_eq!(
+        rendered.len(),
+        messages.len(),
+        "rendered must be index-aligned 1:1 with messages"
+    );
     let cuts = safe_cuts(messages);
     let budget = window as u64 / 4;
     let tail_tokens =
@@ -372,6 +402,45 @@ mod tests {
         assert!(text.starts_with(&"H".repeat(24_000)));
         assert!(text.ends_with(&"T".repeat(8_000)));
         assert!(text.contains("[… 18000 chars elided; full content retained as message 3 …]"));
+    }
+
+    #[test]
+    fn non_string_tool_result_content_over_budget_is_stringified_and_capped() {
+        // Anthropic's alternate tool_result shape: content is an array of
+        // blocks, not a plain string.
+        let blocks = serde_json::json!([{"type": "text", "text": "H".repeat(100_000)}]);
+        let m = vec![
+            user(1, "q"),
+            asst_tools(2, &["a"], None),
+            StoredMessage {
+                id: 3,
+                role: StoreRole::Tool,
+                content: serde_json::json!([{"type": "tool_result", "tool_use_id": "a",
+                                             "content": blocks, "is_error": false}]),
+                prompt_tokens: None,
+            },
+        ];
+        let text = tool_text(&render(&m, W)[2]);
+        assert!(text.contains("chars elided"));
+        assert!(text.contains("full content retained as message 3"));
+    }
+
+    #[test]
+    fn non_string_tool_result_content_within_budget_is_left_untouched() {
+        let blocks = serde_json::json!([{"type": "text", "text": "hi"}]);
+        let m = vec![
+            user(1, "q"),
+            asst_tools(2, &["a"], None),
+            StoredMessage {
+                id: 3,
+                role: StoreRole::Tool,
+                content: serde_json::json!([{"type": "tool_result", "tool_use_id": "a",
+                                             "content": blocks.clone(), "is_error": false}]),
+                prompt_tokens: None,
+            },
+        ];
+        let r = render(&m, W);
+        assert_eq!(r[2].content[0]["content"], blocks);
     }
 
     #[test]
@@ -503,6 +572,22 @@ mod tests {
     fn choose_cut_is_none_when_there_is_no_safe_cut() {
         let tail = vec![user(1, "only")];
         assert_eq!(choose_cut(&tail, &render(&tail, W), W), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "index-aligned")]
+    fn estimate_asserts_rendered_is_index_aligned_with_tail() {
+        let tail = vec![user(1, "q")];
+        let mismatched: Vec<Message> = vec![];
+        estimate(None, &tail, &mismatched, None, &[], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "index-aligned")]
+    fn choose_cut_asserts_rendered_is_index_aligned_with_messages() {
+        let messages = vec![user(1, "q"), user(2, "r")];
+        let mismatched: Vec<Message> = vec![];
+        choose_cut(&messages, &mismatched, W);
     }
 
     #[test]
