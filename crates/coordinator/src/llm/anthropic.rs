@@ -159,10 +159,11 @@ struct ToolBlockState {
 /// `content_block_start`, an in-progress tool-call fragment) — this is a
 /// real outcome, not a placeholder for "unimplemented". `message_start`
 /// carries the provider's usage count for this turn's prompt and yields
-/// `StreamEvent::Usage` — except it too can decode to `Ok(None)`, in two
-/// cases: no `usage` object at all, or a usage field present but not a
-/// valid non-negative integer (logged via `tracing::warn!` and treated as
-/// unmeasured rather than undercounted).
+/// `StreamEvent::Usage` — except it too can decode to `Ok(None)`: when
+/// `usage` is absent, when it's present but not shaped like a usage object
+/// (missing or invalid `input_tokens`), or when a cache field is present
+/// but not a valid non-negative integer (each of the latter two logged via
+/// `tracing::warn!` and treated as unmeasured rather than undercounted).
 ///
 /// A pure function deliberately: it takes the already-read text of one
 /// event and the running `tool_blocks` accumulator, and returns without
@@ -256,30 +257,46 @@ fn decode_sse_event(
             // turn's context window, so all three count toward the budget
             // this event exists to report.
             //
-            // Three outcomes per field, not two:
-            //   - absent (JSON null, or the key missing entirely) counts as
-            //     0 — most turns carry no cache fields at all, and that's
-            //     not a malformed response.
-            //   - present and a valid non-negative integer counts as itself.
-            //   - present but NOT a valid non-negative integer (a float, a
-            //     negative number, a string, ...) means the usage payload
-            //     as a whole is unmeasured: `unwrap_or(0)` would silently
-            //     undercount the prompt and let an oversized turn slip past
-            //     a later compaction check, so instead we warn and return
-            //     `Ok(None)` — no Usage event — leaving the caller to fall
-            //     back to its own (coarser, but honest) chars/4 estimate.
-            //     This must not be an `Err`: a malformed usage number is
-            //     not a reason to fail the whole LLM call.
+            // No `usage` at all (JSON null, or the key missing) is a real,
+            // common outcome, not a malformed response — return `Ok(None)`.
+            //
+            // Otherwise `input_tokens` is mandatory: the provider always
+            // sends it, so its absence (or an invalid value) means `usage`
+            // isn't shaped like real usage at all — including the case
+            // where `usage` itself isn't a JSON object (a string, a
+            // number, an array, ...): indexing a non-object `Value` by a
+            // string key falls back to `Null` for every key, same as a
+            // genuinely missing field, so requiring `input_tokens` to
+            // decode as a `u64` rejects that shape too, with no separate
+            // `is_object()` check needed. Only the two cache fields are
+            // optional (absent counts as 0 — most turns carry no cache
+            // fields at all).
+            //
+            // Any of the three fields present but NOT a valid non-negative
+            // integer (a float, a negative number, a string, ...) — or
+            // `input_tokens` missing — means the usage payload as a whole
+            // is unmeasured: `unwrap_or(0)` would silently undercount the
+            // prompt and let an oversized turn slip past a later
+            // compaction check, so instead we warn and return `Ok(None)`
+            // — no Usage event — leaving the caller to fall back to its
+            // own (coarser, but honest) chars/4 estimate. This must not be
+            // an `Err`: a malformed usage payload is not a reason to fail
+            // the whole LLM call.
             let usage = &value["message"]["usage"];
             if usage.is_null() {
                 return Ok(None);
             }
-            let mut total: u64 = 0;
-            for key in [
-                "input_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-            ] {
+            let input_tokens_value = &usage["input_tokens"];
+            let Some(mut total) = input_tokens_value.as_u64() else {
+                tracing::warn!(
+                    field = "input_tokens",
+                    value = %input_tokens_value,
+                    "message_start.usage.input_tokens is missing, or usage itself isn't \
+                     a valid non-negative integer field; treating usage as unmeasured"
+                );
+                return Ok(None);
+            };
+            for key in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
                 let field = &usage[key];
                 if field.is_null() {
                     continue;
@@ -595,6 +612,51 @@ mod tests {
             decode_sse_event(&ev, &mut blocks).unwrap(),
             Some(StreamEvent::Usage { input_tokens: 100 })
         );
+    }
+
+    #[test]
+    fn message_start_usage_that_is_not_a_json_object_is_treated_as_unmeasured() {
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"usage": "oops"}
+            }),
+        );
+        assert_eq!(decode_sse_event(&ev, &mut blocks).unwrap(), None);
+    }
+
+    #[test]
+    fn message_start_usage_as_an_empty_object_is_treated_as_unmeasured() {
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"usage": {}}
+            }),
+        );
+        assert_eq!(decode_sse_event(&ev, &mut blocks).unwrap(), None);
+    }
+
+    #[test]
+    fn message_start_usage_missing_input_tokens_is_treated_as_unmeasured() {
+        // The provider always sends input_tokens; only the two cache
+        // fields are optional. A usage object with cache fields but no
+        // input_tokens is exactly as unmeasured as no usage at all — the
+        // positive control for this shape is
+        // `message_start_usage_treats_absent_cache_fields_as_zero`
+        // (input_tokens present, both cache fields absent).
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"usage": {"cache_read_input_tokens": 5}}
+            }),
+        );
+        assert_eq!(decode_sse_event(&ev, &mut blocks).unwrap(), None);
     }
 
     #[test]
