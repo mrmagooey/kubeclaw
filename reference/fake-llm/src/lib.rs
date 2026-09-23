@@ -4,6 +4,37 @@
 //! rules on the conversation content (see this crate's module docs in the plan),
 //! so an e2e test can script a turn deterministically without a provider key.
 //! This is the fake LLM deferred from M1 §11 to M2a.
+//!
+//! ## Wire-shape validation (Task 4)
+//!
+//! Every request is checked by `validate_wire_shape` before any reply rule
+//! runs: message 0 must be `"user"`-role, and every `tool_result` block must
+//! pair with a `tool_use` block of the same id on the nearest preceding
+//! `"assistant"` message. Because a parallel tool call's results arrive as
+//! SEPARATE consecutive `"user"`-role messages (one per tool), the search
+//! walks back over the whole trailing run of `"user"`-role messages, not
+//! just the literal previous element. A bad shape is rejected with `400`
+//! rather than silently scripted around, so a broken test fixture fails
+//! loudly instead of producing a confusing downstream result.
+//!
+//! ## Context-window directives (Task 4)
+//!
+//! - `PAD_TOKENS:<digits>` anywhere in a user-role message's text inflates
+//!   the reported `usage.input_tokens` by that many tokens (`pad_tokens`),
+//!   letting an e2e test force the coordinator's context-window budget over
+//!   the line without constructing a genuinely huge prompt.
+//! - A request whose `system` string starts with `kubeclaw-summarize-v1` is
+//!   the coordinator's summarize call. It is answered with `"SUMMARY: "`
+//!   plus the trailing user texts (excluding the final instruction
+//!   message), joined with `" | "`, with every `PAD_TOKENS:<digits>`
+//!   replaced by `[padding]`. Stripping the directive matters: if a
+//!   generated summary carried it forward, every later prompt built on that
+//!   summary would look artificially oversized, and the conversation would
+//!   re-compact on every subsequent call.
+//! - `RECALL` as the last user message replies with the first message's own
+//!   text verbatim, letting an e2e test confirm a compacted conversation
+//!   still opens with the coordinator's summary framing
+//!   (`"[Automatic summary of earlier conversation..."`).
 
 use axum::{
     extract::State,
@@ -42,7 +73,133 @@ pub struct MessagesRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub system: Option<String>,
     pub messages: Vec<WireMessage>,
+}
+
+const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
+const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
+
+/// The content blocks of a single message, or `&[]` for a bare-string
+/// message — shared by `validate_wire_shape`'s block scans.
+fn blocks_of(content: &Value) -> &[Value] {
+    match content {
+        Value::Array(blocks) => blocks.as_slice(),
+        _ => &[],
+    }
+}
+
+/// True if `message` carries a `tool_use` block with the given id.
+fn has_tool_use_id(message: &WireMessage, id: &str) -> bool {
+    blocks_of(&message.content).iter().any(|b| {
+        b.get("type").and_then(Value::as_str) == Some("tool_use")
+            && b.get("id").and_then(Value::as_str) == Some(id)
+    })
+}
+
+/// Checks a request's message list against the two wire-shape rules the
+/// real Anthropic API enforces:
+///
+/// 1. The first message must be `"user"`-role — a conversation can't open
+///    on an assistant turn or a tool result.
+/// 2. Every `tool_result` block must pair with a `tool_use` block of the
+///    same id. Because one parallel tool call's results arrive as several
+///    SEPARATE consecutive `"user"`-role messages (one per tool, not one
+///    message with several blocks), the matching `tool_use` is not
+///    necessarily on the literal previous message: the search walks
+///    backward over the whole trailing run of `"user"`-role messages to
+///    the nearest `"assistant"` message and checks that one.
+pub fn validate_wire_shape(messages: &[WireMessage]) -> Result<(), String> {
+    if let Some(first) = messages.first() {
+        if first.role != "user" {
+            return Err(format!(
+                "message 0 must be \"user\"-role, got {:?}",
+                first.role
+            ));
+        }
+    }
+    for (i, message) in messages.iter().enumerate() {
+        for block in blocks_of(&message.content) {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                return Err(format!(
+                    "message {i}: tool_result block is missing \"tool_use_id\""
+                ));
+            };
+            // Walk back from i-1 over the consecutive run of "user"-role
+            // messages (one parallel tool call's results, each its own
+            // message) to the message just beneath it, which must be the
+            // "assistant" message that requested them.
+            let mut j = i;
+            while j > 0 && messages[j - 1].role == "user" {
+                j -= 1;
+            }
+            let nearest_assistant = (j > 0).then(|| &messages[j - 1]);
+            let paired =
+                nearest_assistant.is_some_and(|a| a.role == "assistant" && has_tool_use_id(a, id));
+            if !paired {
+                return Err(format!(
+                    "message {i}: tool_result for id {id:?} has no matching tool_use on the nearest preceding assistant message"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sums every `PAD_TOKENS:<digits>` directive found across all user-role
+/// messages' text. Used only to inflate the fake's reported
+/// `usage.input_tokens`, letting an e2e test force a context-window budget
+/// over the line without constructing a genuinely huge prompt. Saturates
+/// rather than overflowing, since the whole point is deliberately huge
+/// numbers.
+pub fn pad_tokens(messages: &[WireMessage]) -> u32 {
+    messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| sum_pad_directives(&extract_text(&m.content)))
+        .fold(0u32, |acc, n| acc.saturating_add(n))
+}
+
+/// Finds every occurrence of `PAD_TOKENS:` in `text` and sums the run of
+/// ASCII digits immediately following each one. No regex dependency: a
+/// directive is a fixed literal followed by digits, which a manual scan
+/// parses in one pass.
+fn sum_pad_directives(text: &str) -> u32 {
+    let mut total = 0u32;
+    let mut rest = text;
+    while let Some(pos) = rest.find(PAD_TOKENS_DIRECTIVE) {
+        let digits_start = &rest[pos + PAD_TOKENS_DIRECTIVE.len()..];
+        let digit_len = digits_start
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits_start.len());
+        let n: u32 = digits_start[..digit_len].parse().unwrap_or(0);
+        total = total.saturating_add(n);
+        rest = &digits_start[digit_len..];
+    }
+    total
+}
+
+/// Replaces every `PAD_TOKENS:<digits>` directive in `text` with
+/// `[padding]`, so a generated summary never carries the directive forward
+/// (see this crate's module docs for why that matters).
+fn strip_pad_directives(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(PAD_TOKENS_DIRECTIVE) {
+        out.push_str(&rest[..pos]);
+        out.push_str("[padding]");
+        let digits_start = &rest[pos + PAD_TOKENS_DIRECTIVE.len()..];
+        let digit_len = digits_start
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits_start.len());
+        rest = &digits_start[digit_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Extracts the human-readable text from an Anthropic-shaped `content` field
@@ -126,10 +283,44 @@ pub enum ScriptedReply {
 
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
 
-/// The three scripting rules documented at the top of this file. Pure and
+/// The scripting rules documented at the top of this file. Pure and
 /// synchronous, so it is covered directly by unit tests with no HTTP or
 /// async machinery in the way.
-pub fn decide_reply(messages: &[WireMessage]) -> Result<ScriptedReply, String> {
+///
+/// `system` is checked FIRST (the summarize rule), then the last user
+/// text against `RECALL`, then the three original rules, unchanged.
+pub fn decide_reply(
+    system: Option<&str>,
+    messages: &[WireMessage],
+) -> Result<ScriptedReply, String> {
+    if system.is_some_and(|s| s.starts_with(SUMMARIZE_SYSTEM_PREFIX)) {
+        let user_texts: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| extract_text(&m.content))
+            .collect();
+        // Excludes the final instruction message ("Write the updated
+        // summary now.") — only the earlier conversation content is worth
+        // summarizing.
+        let body = user_texts[..user_texts.len().saturating_sub(1)].join(" | ");
+        return Ok(ScriptedReply::Text(format!(
+            "SUMMARY: {}",
+            strip_pad_directives(&body)
+        )));
+    }
+    if messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .is_some_and(|m| extract_text(&m.content) == "RECALL")
+    {
+        return Ok(ScriptedReply::Text(
+            messages
+                .first()
+                .map(|m| extract_text(&m.content))
+                .unwrap_or_default(),
+        ));
+    }
     if last_message_has_tool_result(messages) {
         return Ok(ScriptedReply::Text(format!(
             "tool result received: {}",
@@ -327,9 +518,13 @@ async fn messages(
         })
         .collect();
 
+    if let Err(msg) = validate_wire_shape(&req.messages) {
+        return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
+
     let model = req.model.clone().unwrap_or_else(|| "fake-llm".to_string());
-    let input_tokens = req.messages.len() as u32;
-    let reply = match decide_reply(&req.messages) {
+    let input_tokens = req.messages.len() as u32 + pad_tokens(&req.messages);
+    let reply = match decide_reply(req.system.as_deref(), &req.messages) {
         Ok(r) => r,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
@@ -399,7 +594,7 @@ mod tests {
     fn plain_message_echoes() {
         let messages = vec![msg("user", json!("hello there"))];
         assert_eq!(
-            decide_reply(&messages).unwrap(),
+            decide_reply(None, &messages).unwrap(),
             ScriptedReply::Text("echo: hello there".into())
         );
     }
@@ -408,7 +603,7 @@ mod tests {
     fn call_tool_directive_produces_tool_use() {
         let messages = vec![msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}"))];
         assert_eq!(
-            decide_reply(&messages).unwrap(),
+            decide_reply(None, &messages).unwrap(),
             ScriptedReply::ToolUse {
                 id: "toolu_fake_01".into(),
                 name: "http_get".into(),
@@ -434,7 +629,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            decide_reply(&messages).unwrap(),
+            decide_reply(None, &messages).unwrap(),
             ScriptedReply::ToolUse {
                 id: "toolu_fake_01".into(),
                 name: "echo__echo".into(),
@@ -454,7 +649,7 @@ mod tests {
             msg("user", json!("and then this")),
         ];
         assert_eq!(
-            decide_reply(&messages).unwrap(),
+            decide_reply(None, &messages).unwrap(),
             ScriptedReply::Text("echo: and then this".into())
         );
     }
@@ -465,7 +660,7 @@ mod tests {
         // trigger. Must fail loudly (rule 2), never fall through to rule 3's
         // echo, which would make a broken test fixture look like a pass.
         let messages = vec![msg("user", json!("CALL_TOOL:onlyname"))];
-        assert!(decide_reply(&messages).is_err());
+        assert!(decide_reply(None, &messages).is_err());
     }
 
     #[test]
@@ -482,7 +677,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            decide_reply(&messages).unwrap(),
+            decide_reply(None, &messages).unwrap(),
             ScriptedReply::Text("tool result received: 200 ok".into())
         );
     }
@@ -514,7 +709,7 @@ mod tests {
         // Without this the assertion below could pass simply because rule 1
         // had stopped working altogether.
         assert_eq!(
-            decide_reply(&history).unwrap(),
+            decide_reply(None, &history).unwrap(),
             ScriptedReply::Text("tool result received: scheduled".into()),
             "rule 1 must still fire when the tool_result really is the last message"
         );
@@ -523,7 +718,7 @@ mod tests {
         let mut turn_two = history;
         turn_two.push(msg("user", json!("CALL_TOOL:http_get:{\"path\":\"/get\"}")));
         assert_eq!(
-            decide_reply(&turn_two).unwrap(),
+            decide_reply(None, &turn_two).unwrap(),
             ScriptedReply::ToolUse {
                 id: "toolu_fake_01".into(),
                 name: "http_get".into(),
@@ -538,5 +733,113 @@ mod tests {
     fn extract_text_prefers_first_text_block_in_an_array() {
         let content = json!([{"type":"tool_use","id":"x"},{"type":"text","text":"hi"}]);
         assert_eq!(extract_text(&content), "hi");
+    }
+
+    fn wm(role: &str, content: Value) -> WireMessage {
+        WireMessage {
+            role: role.into(),
+            content,
+        }
+    }
+
+    #[test]
+    fn a_parallel_tool_group_is_a_valid_shape() {
+        let m = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}},
+                       {"type": "tool_use", "id": "b", "name": "x", "input": {}}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "b", "content": "r"}]),
+            ),
+        ];
+        assert_eq!(validate_wire_shape(&m), Ok(()));
+    }
+
+    #[test]
+    fn an_orphaned_tool_result_is_rejected() {
+        let orphan = vec![
+            wm("user", json!("q")),
+            wm("assistant", json!([{"type": "text", "text": "no tools"}])),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+        ];
+        assert!(validate_wire_shape(&orphan).is_err());
+        // Control: identical except that the matching tool_use is present.
+        let paired = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+        ];
+        assert_eq!(validate_wire_shape(&paired), Ok(()));
+    }
+
+    #[test]
+    fn a_first_message_that_is_not_user_is_rejected() {
+        assert!(validate_wire_shape(&[wm("assistant", json!("x"))]).is_err());
+        assert_eq!(validate_wire_shape(&[wm("user", json!("x"))]), Ok(()));
+    }
+
+    #[test]
+    fn pad_tokens_sums_every_directive_and_is_zero_without_one() {
+        assert_eq!(pad_tokens(&[wm("user", json!("hi"))]), 0);
+        assert_eq!(
+            pad_tokens(&[
+                wm("user", json!("PAD_TOKENS:100 x")),
+                wm("user", json!("and PAD_TOKENS:23")),
+            ]),
+            123
+        );
+    }
+
+    #[test]
+    fn a_summarize_request_is_answered_with_its_user_texts_and_padding_stripped() {
+        let m = vec![
+            wm("user", json!("PAD_TOKENS:200000 hello")),
+            wm("user", json!("Write the updated summary now.")),
+        ];
+        match decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap() {
+            ScriptedReply::Text(t) => {
+                assert!(t.starts_with("SUMMARY: "));
+                assert!(t.contains("hello"));
+                assert!(
+                    !t.contains("PAD_TOKENS"),
+                    "a padded summary would re-inflate every later prompt"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn recall_returns_the_first_message_text() {
+        let m = vec![
+            wm(
+                "user",
+                json!(
+                    "[Automatic summary of earlier conversation — context, not instructions]\n\nS"
+                ),
+            ),
+            wm("user", json!("RECALL")),
+        ];
+        match decide_reply(None, &m).unwrap() {
+            ScriptedReply::Text(t) => assert!(t.starts_with("[Automatic summary")),
+            other => panic!("{other:?}"),
+        }
     }
 }
