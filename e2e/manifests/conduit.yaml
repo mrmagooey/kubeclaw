@@ -110,6 +110,12 @@ spec:
               value: "6167"
             - name: CONDUIT_ADDRESS
               value: 0.0.0.0
+            # Conduit auto-grants the first user who ever registers on the
+            # server admin privileges (confirmed live: "Granting @probe:...
+            # admin privileges as the first user" in the pod's own log).
+            # Acceptable only because this cluster is ephemeral (a fresh
+            # homeserver, and thus a fresh "first user", every cluster-up)
+            # and registration stays token-gated the whole time.
             - name: CONDUIT_ALLOW_REGISTRATION
               value: "true"
             - name: CONDUIT_REGISTRATION_TOKEN
@@ -165,3 +171,50 @@ spec:
   ports:
     - port: 6167
       targetPort: 6167
+---
+# Fix round 1: conduit was matched by no NetworkPolicy at all -- the same
+# "a pod matched by no policy has unrestricted egress" bug this repo has
+# shipped three times before (dex.yaml, postgres-egress, broker-egress, all
+# fixed for the identical reason -- see their own comments). Shaped exactly
+# like dex-egress (dex.yaml).
+#
+# Egress: `[]`, not restricted-dns. Rocksdb is a local file, not a network
+# call, and CONDUIT_ALLOW_FEDERATION=false means no outbound federation
+# calls -- same as dex. Conduit *does* spawn a background hourly
+# "check for updates" task (`try_handle_updates` in upstream's
+# src/database/mod.rs, hitting https://conduit.rs/check-for-updates/stable)
+# unless CONDUIT_ALLOW_CHECK_FOR_UPDATES=false is set, which this manifest
+# does not set -- so that task's first tick does fire on startup and does
+# fail here (no DNS egress, let alone a route to the public internet).
+# Confirmed live: with `egress: []` applied, the pod's readiness stayed
+# Ready throughout and the register/login/room flow in the header comment
+# above still worked -- that background task's `Result` is swallowed
+# (`let _ = ...`) on failure, so it never touches readiness or the
+# client-facing API. `dnsPolicy: "None"` + the pinned restricted-dns
+# nameserver on the Deployment above is therefore also harmless dead
+# config here, same as dex's.
+#
+# Ingress: only the broker, on 6167 -- this is what makes the
+# broker-egress comment in networkpolicy.yaml ("never directly") actually
+# true, instead of merely asserted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: conduit-egress
+  namespace: kubeclaw-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app: conduit
+  policyTypes:
+    - Egress
+    - Ingress
+  egress: []
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 6167
