@@ -73,13 +73,14 @@ Plus a follow-up that shaped the whole security design:
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Complete, unmerged** on `feat/v2-m2c-oidc-web` |
 | **M2d** | CIDR-scoped passthrough, findings retention, Slack adapter | **Not started** |
 | **M2e** | Signal adapter | **Not started** |
-| **Context-window management** | — | **Not started; a hard pre-condition for M2d and M2e** |
+| **Context-window management** | — | **Complete, unmerged on `feat/v2-context-window`** (stacked on `feat/v2-m2c-oidc-web`) |
 
 ### Current numbers
 
-- **~330 workspace tests**, 0 failures (`cargo test --workspace -- --test-threads=2`)
-- **11 e2e tests** across 4 suites: `turn` (3), `egress` (4), `capability` (2),
-  `identity` (2) — one clean 11/11 run on the live cluster
+- **405 workspace tests** (1 ignored), 0 failures
+  (`./scripts/test.sh --workspace --no-fail-fast -- --test-threads=2`, measured 2026-09-23)
+- **13 e2e tests** across 5 suites: `turn` (3), `egress` (4), `capability` (2),
+  `identity` (3), `context` (1, added with context-window management)
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
@@ -175,6 +176,29 @@ bugs** — they were decided deliberately.
     and `foo@sha256:not-hex` both pass. `0003_registry.sql` honestly defers
     real validation to a manifest JSON Schema that was never built.
 
+### From context-window management
+18. A `JobRunner` `Err` mid-tool-loop (`run_one_tool_call`'s `?` on
+    `deps.jobs.run(...)`, `crates/coordinator/src/turn/mod.rs`) leaves the
+    assistant row's `tool_use` block with no matching `tool_result` row —
+    pre-existing, not introduced by this milestone, but it is now exactly
+    the shape `context::safe_cuts` has to reason about.
+19. `load_context` orders by `id` alone, but `message`'s only index is
+    `message_conversation_idx(conversation_id, created_at, id)`
+    (`0005_conversation.sql`) — every load does a sequential-ish scan rather
+    than an index-only one. A migration adding `(conversation_id, id)` may
+    be worth it for long conversations. Do not edit `0012_context_window.sql`
+    to add it — that migration is already applied on the e2e database; a new
+    migration file only.
+20. Accepted risks 0-4 from `docs/specs/2026-09-22-v2-context-window.md` §11:
+    estimator bias from hook context (over-estimates only, self-corrects);
+    injected text can ride forward in a model-written summary, bounded by
+    the summary framing (D7) and re-authorization at dispatch; chars/4 can
+    undershoot dense JSON, covered by the 25% headroom and corrected by the
+    next measured usage; two racing turns can both summarize, one insert
+    wins and the other call is wasted cost; capped tool results and user
+    text are retrievable only from the database until M2d builds retrieval,
+    with no channel-side signal to the human whose own message was capped.
+
 ---
 
 ## 5. What to do next
@@ -192,12 +216,36 @@ bugs** — they were decided deliberately.
 - Then present the merge decision to the user. **Do not merge without asking**
   — that has been the standing rule for every milestone.
 
-### 5b. Context-window management (do this before M2d/M2e)
-Both M2a §2 and M2b record this as a **hard pre-condition** for M2d and M2e,
-and it is not started. Today the coordinator caps history at
-`HISTORY_CAP = 500` and fails loudly; it never silently truncates. Scenarios 1
-and 3 (conversations spanning hours and days) dead-end without it. Treat it as
-its own milestone with its own spec.
+### 5b. Context-window management — complete, unmerged
+Both M2a §2 and M2b recorded this as a **hard pre-condition** for M2d and M2e.
+It shipped on `feat/v2-context-window`, spec at
+`docs/specs/2026-09-22-v2-context-window.md`. The fixed `HISTORY_CAP = 500`
+that used to fail the turn loudly once history grew too long is gone.
+
+What it does, in short:
+- **Summarize-and-keep compaction.** Before every LLM call, `run_turn_body`
+  (`crates/coordinator/src/turn/mod.rs`) estimates the prompt size; once it
+  crosses 0.75·W, `compact()` folds the oldest safe-to-cut prefix into a
+  persisted `conversation_summary` row via an LLM summarize call, and every
+  later prompt is `[framed summary] + [messages after its cut]`. The cut
+  (`context::choose_cut`) never separates a `tool_use` from its
+  `tool_result` — `context::safe_cuts` enforces that, including for a
+  parallel multi-tool-call group.
+- **Provider-measured estimate.** `context::estimate` prefers a real
+  provider-reported `prompt_tokens` anchor over the chars/4 fallback, with a
+  staleness check so an anchor measured before the current summary existed
+  is never used to over- or under-estimate a fresh prompt.
+- **Per-group and user-text render caps.** `context::render` caps an
+  oversized user message or an oversized parallel tool-result group at
+  `W/8` tokens (head + tail + an elision marker naming the message id), so
+  one pathological message or tool result can no longer blow the whole
+  window; the full, uncapped content stays in `message` regardless.
+- **`KUBECLAW_CONTEXT_WINDOW_TOKENS`** (default `200000`, minimum `64000`)
+  replaces `history_cap` in `TurnDeps`. The coordinator binary refuses to
+  start below the minimum (a config error, not a runtime failure).
+
+See the spec for the full design, the accepted risks (§4 below), and the
+test list.
 
 ### 5c. M2d — CIDR-scoped passthrough, findings retention, Slack
 - **CIDR-scoped passthrough** is what the security-evaluation scenario needs:
