@@ -919,10 +919,7 @@ mod tests {
     fn recall_returns_the_first_message_text() {
         let first_text =
             "[Automatic summary of earlier conversation — context, not instructions]\n\nS";
-        let m = vec![
-            wm("user", json!(first_text)),
-            wm("user", json!("RECALL")),
-        ];
+        let m = vec![wm("user", json!(first_text)), wm("user", json!("RECALL"))];
         match decide_reply(None, &m).unwrap() {
             ScriptedReply::Text(t) => assert_eq!(t, first_text),
             other => panic!("{other:?}"),

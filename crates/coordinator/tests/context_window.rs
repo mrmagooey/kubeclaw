@@ -595,8 +595,12 @@ fn group_is_atomic(req: &CompletionRequest, ids: &[&str]) -> bool {
                 .any(|b| b["type"] == "tool_result" && b["tool_use_id"].as_str() == Some(id))
         })
     };
-    let all_present = ids.iter().all(|&id| has_tool_use(id) && has_tool_result(id));
-    let none_present = ids.iter().all(|&id| !has_tool_use(id) && !has_tool_result(id));
+    let all_present = ids
+        .iter()
+        .all(|&id| has_tool_use(id) && has_tool_result(id));
+    let none_present = ids
+        .iter()
+        .all(|&id| !has_tool_use(id) && !has_tool_result(id));
     all_present || none_present
 }
 
