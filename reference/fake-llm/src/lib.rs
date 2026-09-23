@@ -98,12 +98,18 @@ fn has_tool_use_id(message: &WireMessage, id: &str) -> bool {
     })
 }
 
-/// Checks a request's message list against the two wire-shape rules the
+/// Checks a request's message list against the three wire-shape rules the
 /// real Anthropic API enforces:
 ///
 /// 1. The first message must be `"user"`-role — a conversation can't open
 ///    on an assistant turn or a tool result.
-/// 2. Every `tool_result` block must pair with a `tool_use` block of the
+/// 2. Every message's `content` must be a string or an array of blocks —
+///    the only two shapes Anthropic's wire format accepts. Without this
+///    check, a bare content block object (missing its enclosing array)
+///    would silently fall through `blocks_of`'s empty-slice fallback and
+///    never be scanned for a `tool_result`, false-accepting a shape a real
+///    API would reject.
+/// 3. Every `tool_result` block must pair with a `tool_use` block of the
 ///    same id. Because one parallel tool call's results arrive as several
 ///    SEPARATE consecutive `"user"`-role messages (one per tool, not one
 ///    message with several blocks), the matching `tool_use` is not
@@ -120,6 +126,12 @@ pub fn validate_wire_shape(messages: &[WireMessage]) -> Result<(), String> {
         }
     }
     for (i, message) in messages.iter().enumerate() {
+        if !matches!(message.content, Value::String(_) | Value::Array(_)) {
+            return Err(format!(
+                "message {i}: content must be a string or an array of blocks, got {}",
+                message.content
+            ));
+        }
         for block in blocks_of(&message.content) {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
@@ -164,10 +176,25 @@ pub fn pad_tokens(messages: &[WireMessage]) -> u32 {
         .fold(0u32, |acc, n| acc.saturating_add(n))
 }
 
+/// The `usage.input_tokens` value the handler reports: the message count
+/// plus every `PAD_TOKENS` directive's contribution. A small pure fn (not
+/// inlined in the handler) so a unit test can prove the addition saturates
+/// rather than wrapping -- the e2e image builds with `--release`, where
+/// overflow checks are off and a plain `+` would silently wrap a
+/// deliberately huge PAD value into a small, wrong `input_tokens`.
+pub fn reported_input_tokens(messages: &[WireMessage]) -> u32 {
+    (messages.len() as u32).saturating_add(pad_tokens(messages))
+}
+
 /// Finds every occurrence of `PAD_TOKENS:` in `text` and sums the run of
 /// ASCII digits immediately following each one. No regex dependency: a
 /// directive is a fixed literal followed by digits, which a manual scan
-/// parses in one pass.
+/// parses in one pass. A directive with no digits after it (a malformed
+/// fixture) contributes 0; a run of digits too large for `u32` saturates
+/// to `u32::MAX` rather than silently vanishing to 0 -- the digits were
+/// clearly there, so treating the overflow as "no directive at all" would
+/// hide exactly the deliberately-huge values this directive exists to
+/// produce.
 fn sum_pad_directives(text: &str) -> u32 {
     let mut total = 0u32;
     let mut rest = text;
@@ -176,7 +203,11 @@ fn sum_pad_directives(text: &str) -> u32 {
         let digit_len = digits_start
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(digits_start.len());
-        let n: u32 = digits_start[..digit_len].parse().unwrap_or(0);
+        let n: u32 = if digit_len == 0 {
+            0
+        } else {
+            digits_start[..digit_len].parse().unwrap_or(u32::MAX)
+        };
         total = total.saturating_add(n);
         rest = &digits_start[digit_len..];
     }
@@ -523,7 +554,7 @@ async fn messages(
     }
 
     let model = req.model.clone().unwrap_or_else(|| "fake-llm".to_string());
-    let input_tokens = req.messages.len() as u32 + pad_tokens(&req.messages);
+    let input_tokens = reported_input_tokens(&req.messages);
     let reply = match decide_reply(req.system.as_deref(), &req.messages) {
         Ok(r) => r,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -796,6 +827,39 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_object_content_is_rejected_but_the_same_block_wrapped_in_an_array_is_not() {
+        let bare_object = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}}]),
+            ),
+            // Content is the bare block object, not wrapped in an array --
+            // a shape the real Anthropic API never sends, but one
+            // `blocks_of`'s empty-slice fallback would otherwise silently
+            // treat as "no blocks" and let straight through.
+            wm(
+                "user",
+                json!({"type": "tool_result", "tool_use_id": "a", "content": "r"}),
+            ),
+        ];
+        assert!(validate_wire_shape(&bare_object).is_err());
+        // Control: identical, except the same block is wrapped in an array.
+        let wrapped = vec![
+            wm("user", json!("q")),
+            wm(
+                "assistant",
+                json!([{"type": "tool_use", "id": "a", "name": "x", "input": {}}]),
+            ),
+            wm(
+                "user",
+                json!([{"type": "tool_result", "tool_use_id": "a", "content": "r"}]),
+            ),
+        ];
+        assert_eq!(validate_wire_shape(&wrapped), Ok(()));
+    }
+
+    #[test]
     fn pad_tokens_sums_every_directive_and_is_zero_without_one() {
         assert_eq!(pad_tokens(&[wm("user", json!("hi"))]), 0);
         assert_eq!(
@@ -808,22 +872,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pad_directive_with_no_digits_is_zero_and_an_overflowing_one_saturates() {
+        // No digits after the literal at all -- a malformed fixture, not a
+        // deliberately huge value. Must not be treated the same as an
+        // overflowing one (see the next assertion): 0 says "no directive
+        // fired", where an overflow should still visibly say "huge".
+        assert_eq!(
+            pad_tokens(&[wm("user", json!("PAD_TOKENS: no digits here"))]),
+            0
+        );
+        // More digits than fit in a u32. Must saturate to u32::MAX, not
+        // silently fall back to 0 -- the digits were clearly there, and a
+        // fallback-to-0 would make a deliberately huge PAD value vanish
+        // instead of reporting as huge.
+        assert_eq!(
+            pad_tokens(&[wm("user", json!("PAD_TOKENS:99999999999"))]),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn reported_input_tokens_saturates_instead_of_wrapping() {
+        // messages.len() (1) + pad_tokens (u32::MAX) would wrap past 0
+        // under a plain `+` in a --release build, where overflow checks
+        // are off. Must saturate at u32::MAX instead.
+        let m = vec![wm("user", json!(format!("PAD_TOKENS:{}", u32::MAX)))];
+        assert_eq!(reported_input_tokens(&m), u32::MAX);
+    }
+
+    #[test]
     fn a_summarize_request_is_answered_with_its_user_texts_and_padding_stripped() {
         let m = vec![
             wm("user", json!("PAD_TOKENS:200000 hello")),
             wm("user", json!("Write the updated summary now.")),
         ];
-        match decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap() {
-            ScriptedReply::Text(t) => {
-                assert!(t.starts_with("SUMMARY: "));
-                assert!(t.contains("hello"));
-                assert!(
-                    !t.contains("PAD_TOKENS"),
-                    "a padded summary would re-inflate every later prompt"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
+        // Exact-string, not substring, assertions: this proves the final
+        // instruction message is excluded (its text is nowhere in the
+        // reply), not just that the padding got stripped.
+        assert_eq!(
+            decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
+            ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
+        );
     }
 
     #[test]
