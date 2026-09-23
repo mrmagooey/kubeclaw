@@ -40,6 +40,29 @@ fn write_credential_file(name: &str, credential: &str) -> std::path::PathBuf {
 fn a_live_conversation_compacts_and_keeps_its_summary() -> Result<()> {
     let _ring = broker_and_coordinator();
 
+    // The e2e Postgres persists across runs and `conversation_ref` is the
+    // stable dedup key the coordinator keys a conversation's row on, so a
+    // fixed literal here would silently accumulate messages/summaries
+    // across repeated runs: the "before padding" RECALL control would fail
+    // from the second run on (load_context injects the LATEST summary on
+    // every later turn, so RECALL would return the framed summary instead
+    // of the raw first message), and the `conversation_summary >= 1` count
+    // would trivially pass off a stale row even if compaction were broken
+    // in this run. A unique ref per invocation makes every run start from
+    // zero messages/summaries for its own conversation, the same guarantee
+    // a fresh cluster would give for free. Idempotency keys carry the same
+    // suffix for the same reason: reused keys across runs risk the adapter
+    // or coordinator treating a rerun as a duplicate of a prior run's turn.
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_millis()
+    );
+    let conversation_ref = format!("conv-context-{run_id}");
+
     let credential = seed_e2e_fixture("http-e2e-context", "context-user", &[], &[])?;
     let credential_file = write_credential_file("context", &credential);
 
@@ -59,9 +82,9 @@ fn a_live_conversation_compacts_and_keeps_its_summary() -> Result<()> {
             .post(format!("http://{}/message", adapter.http_addr))
             .json(&serde_json::json!({
                 "user": "e2e-user",
-                "conversation": "conv-context",
+                "conversation": conversation_ref,
                 "text": text,
-                "idempotency_key": idempotency_key
+                "idempotency_key": format!("{idempotency_key}-{run_id}")
             }))
             .timeout(Duration::from_secs(60))
             .send()
@@ -117,23 +140,35 @@ fn a_live_conversation_compacts_and_keeps_its_summary() -> Result<()> {
         "expected the persisted summary to still carry the original first message's content, got: {r:?}"
     );
 
-    let summary_count = psql_scalar(
+    let summary_count = psql_scalar(&format!(
         "SELECT count(*) FROM conversation_summary s \
          JOIN conversation c ON c.id = s.conversation_id \
-         WHERE c.conversation_ref = 'conv-context'",
-    )?;
+         WHERE c.conversation_ref = '{conversation_ref}'"
+    ))?;
     assert!(
         summary_count.parse::<i64>().unwrap_or(0) >= 1,
-        "expected at least one conversation_summary row for conv-context, got count={summary_count}"
+        "expected at least one conversation_summary row for {conversation_ref}, got count={summary_count}"
     );
 
     // Compaction summarizes, it does not delete - the original user message
-    // is still present in `message` for this conversation.
-    let original_message_count = psql_scalar(
+    // is still present in `message` for this conversation. Scoped to
+    // `role = 'user'` with an EXACT content match (not `LIKE
+    // '%hello first%'`): the assistant's own RECALL reply in step 5 also
+    // contains the literal substring "hello first" (that's the whole point
+    // of the summary-content assertion above), so a substring match here
+    // would be satisfied by that assistant row even if the original user
+    // message had been deleted - this must only match the original turn.
+    // A user row's `content` is a bare JSON string ("hello first"), not the
+    // `[{"type":"text","text":"..."}]` array shape assistant rows use, so
+    // `#>> '{}'` (extract the top-level scalar as text) is the right
+    // accessor here, not `->0->>'text'`.
+    let original_message_count = psql_scalar(&format!(
         "SELECT count(*) FROM message m \
          JOIN conversation c ON c.id = m.conversation_id \
-         WHERE c.conversation_ref = 'conv-context' AND m.content::text LIKE '%hello first%'",
-    )?;
+         WHERE c.conversation_ref = '{conversation_ref}' \
+           AND m.role = 'user' \
+           AND m.content #>> '{{}}' = 'hello first'"
+    ))?;
     assert!(
         original_message_count.parse::<i64>().unwrap_or(0) >= 1,
         "expected the original 'hello first' user message to still be present in `message`, got count={original_message_count}"
