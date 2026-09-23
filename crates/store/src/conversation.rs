@@ -11,16 +11,6 @@ pub struct ConversationRow {
     pub conversation_ref: String,
 }
 
-/// A single turn of conversation history, in the LLM-facing shape. This
-/// type -- not a store-internal row type -- is what `conversation_history`
-/// returns, because the M2a interface contract has the turn loop feed this
-/// straight into `CompletionRequest.messages` with no translation step.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Message {
-    pub role: Role,
-    pub content: serde_json::Value,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     User,
@@ -35,14 +25,6 @@ impl Role {
             "assistant" => Ok(Role::Assistant),
             "tool" => Ok(Role::Tool),
             other => anyhow::bail!("unknown message role {other:?} in the database"),
-        }
-    }
-
-    pub fn as_db_str(self) -> &'static str {
-        match self {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
         }
     }
 }
