@@ -169,13 +169,16 @@ fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_jso
     })
 }
 
-/// The fixed, generic text put in a synthetic `tool_result` when
-/// `run_one_tool_call` errors mid-batch (see the tool loop in
-/// `run_turn_body` below) -- never the triggering error's own text: an
-/// internal failure (quota DB, authorization, a JobRunner error, a
-/// capability client) must not reach the model, same rule
-/// `TURN_ERROR_MESSAGE` already enforces for the channel.
-const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
+/// The fixed, generic text put in a synthetic `tool_result` when a tool
+/// call's batch leaves an id unanswered -- either `run_one_tool_call`
+/// erroring mid-batch, or a real result's own persist subsequently failing
+/// (see the tool loop in `run_turn_body` below) -- never the triggering
+/// error's own text: an internal failure (quota DB, authorization, a
+/// JobRunner error, a capability client, a DB write) must not reach the
+/// model, same rule `TURN_ERROR_MESSAGE` already enforces for the channel.
+/// `pub` so tests can assert against this exact string rather than
+/// duplicating the literal (mirrors `TURN_ERROR_MESSAGE`'s own doc comment).
+pub const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
 
 /// The MCP-shaped `isError` result persisted for every `tool_use` id that
 /// is left unanswered when `run_one_tool_call` errors mid-batch -- same
@@ -186,6 +189,53 @@ fn synthetic_tool_error_result() -> serde_json::Value {
         "content": [{"type": "text", "text": TOOL_CALL_FAILED_MESSAGE}],
         "isError": true,
     })
+}
+
+/// Persists a synthetic `isError` `tool_result` for every id in
+/// `remaining` -- a suffix of the current batch's `tool_calls` -- pushing
+/// each onto `ctxw.messages` on success exactly like the real-result
+/// success path in `run_turn_body`'s tool loop does. The single place
+/// BOTH of that loop's failure arms funnel through (follow-up #18 and its
+/// addendum): `run_one_tool_call` erroring outright, where none of
+/// `remaining` has a real result yet, and a real result's own persist
+/// failing, where `remaining` still includes that same id -- its real
+/// result never made it into the database, so it needs a synthetic row
+/// exactly like everything after it. A failed synthetic persist is logged,
+/// not propagated: the caller is already mid-failure and this cleanup
+/// attempt must not mask (or panic on top of) the original error.
+async fn persist_synthetic_error_results(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ctxw: &mut LoadedContext,
+    remaining: &[(String, String, serde_json::Value)],
+) {
+    for (rem_id, _, _) in remaining {
+        let synthetic_content =
+            serde_json::json!([tool_result_block(rem_id, &synthetic_tool_error_result())]);
+        match append_message(
+            &deps.pool,
+            ctx.conversation,
+            "tool",
+            &synthetic_content,
+            None,
+        )
+        .await
+        {
+            Ok(row_id) => ctxw.messages.push(StoredMessage {
+                id: row_id,
+                role: StoreRole::Tool,
+                content: synthetic_content,
+                prompt_tokens: None,
+            }),
+            Err(persist_err) => {
+                tracing::error!(
+                    error = ?persist_err,
+                    tool_use_id = %rem_id,
+                    "failed to persist synthetic tool_result after a tool call failure"
+                );
+            }
+        }
+    }
 }
 
 async fn run_one_tool_call(
@@ -720,38 +770,7 @@ async fn run_turn_body(
                         "tool call failed before completing its batch; persisting synthetic \
                          error results for this and any remaining tool_use ids"
                     );
-                    for (rem_id, _, _) in &tool_calls[idx..] {
-                        let synthetic_content = serde_json::json!([tool_result_block(
-                            rem_id,
-                            &synthetic_tool_error_result()
-                        )]);
-                        match append_message(
-                            &deps.pool,
-                            ctx.conversation,
-                            "tool",
-                            &synthetic_content,
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(row_id) => ctxw.messages.push(StoredMessage {
-                                id: row_id,
-                                role: StoreRole::Tool,
-                                content: synthetic_content,
-                                prompt_tokens: None,
-                            }),
-                            Err(persist_err) => {
-                                // Don't mask the original error with this
-                                // one -- log and keep going, so a partial
-                                // batch is still better than none.
-                                tracing::error!(
-                                    error = ?persist_err,
-                                    tool_use_id = %rem_id,
-                                    "failed to persist synthetic tool_result after a tool call failure"
-                                );
-                            }
-                        }
-                    }
+                    persist_synthetic_error_results(deps, ctx, &mut ctxw, &tool_calls[idx..]).await;
                     return Err(e);
                 }
             };
@@ -763,14 +782,31 @@ async fn run_turn_body(
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
             let tool_content = serde_json::json!([tool_result_block(id, &result)]);
-            let tool_id =
-                append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await?;
-            ctxw.messages.push(StoredMessage {
-                id: tool_id,
-                role: StoreRole::Tool,
-                content: tool_content,
-                prompt_tokens: None,
-            });
+            match append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await {
+                Ok(tool_id) => ctxw.messages.push(StoredMessage {
+                    id: tool_id,
+                    role: StoreRole::Tool,
+                    content: tool_content,
+                    prompt_tokens: None,
+                }),
+                Err(e) => {
+                    // Same orphan as the `Err` arm above, just triggered by
+                    // a DB failure instead of a tool failure: the real
+                    // result for `id` never made it in, so `id` (still
+                    // included in `tool_calls[idx..]`) needs a synthetic
+                    // row exactly like every id after it.
+                    tracing::error!(
+                        error = ?e,
+                        turn_id = %ctx.turn_id.0,
+                        tool = %name,
+                        tool_use_id = %id,
+                        "persisting a real tool_result failed; persisting synthetic error \
+                         results for this and any remaining tool_use ids"
+                    );
+                    persist_synthetic_error_results(deps, ctx, &mut ctxw, &tool_calls[idx..]).await;
+                    return Err(e);
+                }
+            }
         }
     }
 

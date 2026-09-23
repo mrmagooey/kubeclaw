@@ -13,7 +13,7 @@ use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, FakeLlm, Message, Role, StreamEvent};
 use kubeclaw_coordinator::turn::context::{SUMMARIZE_SYSTEM_PROMPT, SUMMARY_FRAME};
 use kubeclaw_coordinator::turn::{
-    run_turn, OutboundSink, TurnContext, TurnDeps, TURN_ERROR_MESSAGE,
+    run_turn, OutboundSink, TurnContext, TurnDeps, TOOL_CALL_FAILED_MESSAGE, TURN_ERROR_MESSAGE,
 };
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
 use kubeclaw_store::conversation::{
@@ -917,17 +917,10 @@ async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors()
         assert_eq!(block["type"], "tool_result");
         assert_eq!(block["tool_use_id"], expected_id);
         assert_eq!(block["is_error"], true);
-        let text = block["content"]
-            .as_str()
-            .expect("tool_result content is a string");
-        assert!(
-            !text.contains("no canned result"),
-            "the model-visible text must never contain the internal JobRunner error, got {text:?}"
-        );
-        assert!(
-            !text.is_empty(),
-            "the model-visible text must be the generic fixed message"
-        );
+        // Exact equality, not just "doesn't contain the internal error": the
+        // model-visible text must be precisely the fixed generic message,
+        // never `FakeJobRunner`'s own "no canned result for tool ..." text.
+        assert_eq!(block["content"], TOOL_CALL_FAILED_MESSAGE);
     }
 
     // Turn 2 on the same conversation: its LLM request must satisfy the
@@ -944,6 +937,83 @@ async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors()
     assert_eq!(text, "recovered");
     let reqs = fake.requests();
     assert_tool_results_are_paired(&reqs.last().expect("a request was sent").messages);
+}
+
+/// Fix-round addendum (quality review): the SUCCESS path's own
+/// `append_message(... "tool" ...)` for a REAL result was still a bare
+/// `?`. If `run_one_tool_call` succeeds but persisting its result then
+/// fails (a transient DB error, pool exhaustion, a constraint violation),
+/// the loop used to exit with no row for that id (or any later id) at
+/// all -- the same orphan as the `Err`-arm case above, just triggered by a
+/// DB failure instead of a tool failure.
+///
+/// Trigger: a canned tool result whose text contains a raw NUL byte
+/// (`\u{0}`), which PostgreSQL's jsonb input rejects at INSERT time
+/// (confirmed empirically: `error returned from database: unsupported
+/// Unicode escape sequence`) -- a genuine DB constraint violation on
+/// exactly the real content, deterministic and independent of timing or
+/// pool state (unlike closing/exhausting the shared pool, which would also
+/// break the synthetic retry's own persist attempt, since it shares the
+/// same `deps.pool`). The synthetic replacement text
+/// (`TOOL_CALL_FAILED_MESSAGE`) contains no NUL byte, so ITS persist
+/// attempt succeeds -- proving the retry actually lands a row, not just
+/// that the original error was swallowed.
+#[tokio::test]
+async fn a_persist_failure_on_the_success_path_also_gets_a_synthetic_error_result() {
+    let (pool, _container) = test_pool().await;
+    let (pat, conv) = setup_conv(&pool, "chan-persist-fail").await;
+    insert_tool(&pool, "tool_a").await;
+    grant(&pool, &pat, "chan-persist-fail", "tool:tool_a").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "tool_a".to_string(),
+        JobResult::Ok(serde_json::json!({
+            "content": [{"type": "text", "text": "bad\u{0}data"}],
+            "isError": false
+        })),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![vec![
+        StreamEvent::ToolCall {
+            id: "c1".to_string(),
+            name: "tool_a".to_string(),
+            arguments: serde_json::json!({}),
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, pat, "chan-persist-fail", "t-1"), "go").await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool' ORDER BY id",
+    )
+    .bind(conv.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "c1's real result failed to persist, but it must still get a synthetic tool_result row"
+    );
+    let block = &rows[0][0];
+    assert_eq!(block["tool_use_id"], "c1");
+    assert_eq!(block["is_error"], true);
+    assert_eq!(block["content"], TOOL_CALL_FAILED_MESSAGE);
 }
 
 /// Positive control for the test above: the identical two-tool-call shape,
