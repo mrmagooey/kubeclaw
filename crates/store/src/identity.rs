@@ -182,3 +182,90 @@ pub async fn resolve_or_provision_oidc(
     tx.commit().await?;
     Ok(PrincipalId(user_id))
 }
+
+/// The outcome of `link_identity`'s create-only insert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkOutcome {
+    /// A new `identity` row was created.
+    Linked,
+    /// The `(provider, subject)` pair was already linked -- to this user or
+    /// to a different one. Either way, the existing row was left alone.
+    AlreadyLinked,
+}
+
+/// An operator tried to link an identity to a username that has no `user`
+/// row. A distinct type (mirroring `turn::QuotaExceeded`) so a caller can
+/// tell this apart from an internal failure without string-matching --
+/// the admin REST surface (M15) maps it to 404, everything else to 500.
+#[derive(Debug)]
+pub struct UnknownUsername(pub String);
+
+impl std::fmt::Display for UnknownUsername {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown username: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownUsername {}
+
+/// Links `(provider, subject)` to the user named `username` (spec M15).
+///
+/// **Create-only.** This is a single `INSERT ... SELECT`, relying entirely
+/// on the `identity (provider, subject)` primary key -- never an upsert,
+/// and never a check-then-insert (which would race a concurrent linker
+/// between the check and the insert). A unique-violation (SQLSTATE 23505)
+/// is mapped to `AlreadyLinked`, including when the existing row already
+/// points at the very same user: re-linking always requires an explicit
+/// `unlink_identity` first, so an existing link can never be silently
+/// reassigned by a second `link_identity` call.
+///
+/// `provider`/`subject` are scrubbed for NUL bytes exactly as
+/// `resolve_or_provision_oidc` above scrubs them, and for the same reason
+/// (this module's doc comment / `crate::text`): they must agree with
+/// whatever `resolve_principal` looks them up with later.
+///
+/// An unknown `username` selects zero rows, so the `INSERT` inserts zero
+/// rows and raises no database error; that case is reported as
+/// `Err(UnknownUsername)`.
+pub async fn link_identity(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+    username: &str,
+) -> anyhow::Result<LinkOutcome> {
+    let provider = scrub_nul_str(provider);
+    let subject = scrub_nul_str(subject);
+
+    let result = sqlx::query(
+        r#"INSERT INTO identity (provider, subject, user_id)
+           SELECT $1, $2, id FROM "user" WHERE username = $3"#,
+    )
+    .bind(provider.as_ref())
+    .bind(subject.as_ref())
+    .bind(username)
+    .execute(pool)
+    .await;
+
+    match result {
+        Ok(res) if res.rows_affected() == 1 => Ok(LinkOutcome::Linked),
+        Ok(_) => Err(UnknownUsername(username.to_string()).into()),
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            Ok(LinkOutcome::AlreadyLinked)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Unlinks `(provider, subject)`. Returns `true` iff a row was actually
+/// deleted -- `false` if there was nothing to unlink.
+pub async fn unlink_identity(pool: &PgPool, provider: &str, subject: &str) -> anyhow::Result<bool> {
+    let provider = scrub_nul_str(provider);
+    let subject = scrub_nul_str(subject);
+
+    let res = sqlx::query("DELETE FROM identity WHERE provider = $1 AND subject = $2")
+        .bind(provider.as_ref())
+        .bind(subject.as_ref())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() == 1)
+}

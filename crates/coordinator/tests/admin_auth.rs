@@ -416,3 +416,279 @@ async fn the_composite_authenticator_routes_each_credential_type_to_its_own_half
         "the failure must not disclose whether OIDC is configured: {err}"
     );
 }
+
+async fn post_admin_identities(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: Option<&str>,
+    provider: &str,
+    subject: &str,
+    username: &str,
+) -> reqwest::Response {
+    let mut req = client
+        .post(format!("http://{addr}/admin/identities"))
+        .json(&serde_json::json!({
+            "provider": provider,
+            "subject": subject,
+            "username": username,
+        }));
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    req.send()
+        .await
+        .expect("send POST /admin/identities request")
+}
+
+async fn delete_admin_identities(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: Option<&str>,
+    provider: &str,
+    subject: &str,
+) -> reqwest::Response {
+    let mut req = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .json(&serde_json::json!({
+            "provider": provider,
+            "subject": subject,
+        }));
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    req.send()
+        .await
+        .expect("send DELETE /admin/identities request")
+}
+
+/// `POST /admin/identities` with no bearer token is 401 -- same posture as
+/// every other `admin:*` endpoint. Control: WITH a token (and the grant)
+/// it succeeds, so the assertion below is about the missing token and not
+/// about the endpoint being broken for everyone.
+#[tokio::test]
+async fn link_identity_without_a_bearer_token_is_unauthorized() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let alice_token: String = authenticate_http(&client, addr, "alice", "alice password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    // Positive control: WITH a token and the grant, linking succeeds.
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&alice_token),
+            "matrix",
+            "@alice:example.org",
+            "alice"
+        )
+        .await
+        .status(),
+        201
+    );
+
+    // The assertion under test: no bearer token at all.
+    assert_eq!(
+        post_admin_identities(&client, addr, None, "matrix", "@bob:example.org", "alice")
+            .await
+            .status(),
+        401,
+        "a request with no bearer token must be rejected"
+    );
+}
+
+/// A principal without `admin:users` is refused with 403; the SAME
+/// principal, same password, same token, with only the grant added in
+/// between, then succeeds with 201 -- matching
+/// `users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added`
+/// in `admin_cli.rs`, so the refusal is attributable to the grant alone.
+#[tokio::test]
+async fn link_identity_succeeds_once_the_admin_users_grant_is_added() {
+    let (pool, _c) = test_pool().await;
+    let bob = seed_local_user(&pool, "bob", "bob password 123").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let bob_token: String = authenticate_http(&client, addr, "bob", "bob password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&bob_token),
+            "matrix",
+            "@carol:example.org",
+            "bob"
+        )
+        .await
+        .status(),
+        403,
+        "control: refused before the grant"
+    );
+
+    grant(&pool, &bob, "admin", "admin:users").await;
+
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&bob_token),
+            "matrix",
+            "@carol:example.org",
+            "bob"
+        )
+        .await
+        .status(),
+        201,
+        "the same token must succeed once the grant exists"
+    );
+}
+
+/// Linking an already-linked `(provider, subject)` is 409, and a fresh one
+/// is 201 -- the create-only property (spec M15) surfaced at the REST
+/// layer, not just the store layer.
+#[tokio::test]
+async fn linking_an_existing_identity_is_409() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let token: String = authenticate_http(&client, addr, "alice", "alice password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    // Positive control: a fresh link is 201.
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "matrix",
+            "@alice:example.org",
+            "alice"
+        )
+        .await
+        .status(),
+        201
+    );
+
+    // The assertion under test: linking the same pair again is 409.
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "matrix",
+            "@alice:example.org",
+            "alice"
+        )
+        .await
+        .status(),
+        409
+    );
+}
+
+/// Linking to an unknown username is 404.
+#[tokio::test]
+async fn linking_to_an_unknown_username_is_404() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let token: String = authenticate_http(&client, addr, "alice", "alice password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "matrix",
+            "@nobody:example.org",
+            "does-not-exist"
+        )
+        .await
+        .status(),
+        404
+    );
+}
+
+/// `DELETE /admin/identities` is 204 for an existing link, then 404 the
+/// second time (nothing left to unlink).
+#[tokio::test]
+async fn unlink_identity_is_204_then_404() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let client = reqwest::Client::new();
+
+    let token: String = authenticate_http(&client, addr, "alice", "alice password 123")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .expect("authenticate response body")["token"]
+        .as_str()
+        .expect("token field")
+        .to_string();
+
+    assert_eq!(
+        post_admin_identities(
+            &client,
+            addr,
+            Some(&token),
+            "matrix",
+            "@alice:example.org",
+            "alice"
+        )
+        .await
+        .status(),
+        201
+    );
+
+    assert_eq!(
+        delete_admin_identities(&client, addr, Some(&token), "matrix", "@alice:example.org")
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(
+        delete_admin_identities(&client, addr, Some(&token), "matrix", "@alice:example.org")
+            .await
+            .status(),
+        404,
+        "unlinking a nonexistent link must be 404"
+    );
+}

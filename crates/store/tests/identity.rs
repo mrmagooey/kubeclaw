@@ -1,5 +1,7 @@
-use kubeclaw_store::identity::{oidc_source, reconcile_groups, SOURCE_LOCAL};
-use kubeclaw_store::{run_migrations, PrincipalId};
+use kubeclaw_store::identity::{
+    link_identity, oidc_source, reconcile_groups, unlink_identity, LinkOutcome, SOURCE_LOCAL,
+};
+use kubeclaw_store::{resolve_principal, run_migrations, PrincipalId};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
@@ -30,6 +32,17 @@ async fn insert_user(pool: &PgPool) -> PrincipalId {
     sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
         .bind(id)
         .bind(format!("u-{id}"))
+        .execute(pool)
+        .await
+        .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn insert_named_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
+        .bind(id)
+        .bind(username)
         .execute(pool)
         .await
         .expect("insert user");
@@ -325,4 +338,156 @@ async fn a_subject_containing_nul_provisions_once_and_resolves_consistently() {
             .await
             .expect("stored identity row");
     assert_eq!(stored_subject, "sub\u{FFFD}one");
+}
+
+/// A link then `resolve_principal` returns the user. Control: before the
+/// link the identity resolves to nobody.
+#[tokio::test]
+async fn linking_an_identity_makes_it_resolve_to_that_user() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    assert_eq!(
+        resolve_principal(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("resolve before link"),
+        None,
+        "control: an unlinked identity must resolve to nobody"
+    );
+
+    let outcome = link_identity(&pool, "matrix", "@alice:example.org", "alice")
+        .await
+        .expect("link");
+    assert_eq!(outcome, LinkOutcome::Linked);
+
+    assert!(
+        resolve_principal(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("resolve after link")
+            .is_some(),
+        "the identity must resolve to a user after linking"
+    );
+}
+
+/// Linking the same pair to the SAME user again is `AlreadyLinked`, and the
+/// row (and what it resolves to) is unchanged.
+#[tokio::test]
+async fn relinking_the_same_pair_to_the_same_user_is_already_linked_and_unchanged() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_named_user(&pool, "alice").await;
+    link_identity(&pool, "matrix", "@alice:example.org", "alice")
+        .await
+        .expect("first link");
+
+    let outcome = link_identity(&pool, "matrix", "@alice:example.org", "alice")
+        .await
+        .expect("relink same user");
+    assert_eq!(outcome, LinkOutcome::AlreadyLinked);
+    assert_eq!(
+        resolve_principal(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("resolve"),
+        Some(alice),
+        "the row must be unchanged"
+    );
+}
+
+/// Linking the same pair to a DIFFERENT user is also `AlreadyLinked`, and
+/// `resolve_principal` still returns the FIRST user -- no hijack. This is
+/// the load-bearing test of this task: a create-only insert must never let
+/// a second link steal an existing one.
+#[tokio::test]
+async fn linking_an_already_linked_pair_to_a_different_user_does_not_hijack_it() {
+    let (pool, _c) = test_pool().await;
+    let alice = insert_named_user(&pool, "alice").await;
+    insert_named_user(&pool, "bob").await;
+    link_identity(&pool, "matrix", "@alice:example.org", "alice")
+        .await
+        .expect("first link");
+
+    let outcome = link_identity(&pool, "matrix", "@alice:example.org", "bob")
+        .await
+        .expect("attempted hijack");
+    assert_eq!(outcome, LinkOutcome::AlreadyLinked);
+    assert_eq!(
+        resolve_principal(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("resolve"),
+        Some(alice),
+        "the existing link must not be reassigned to a second, different user"
+    );
+}
+
+/// An unknown username fails, and inserts no row.
+#[tokio::test]
+async fn linking_to_an_unknown_username_fails_and_inserts_no_row() {
+    let (pool, _c) = test_pool().await;
+
+    let result = link_identity(&pool, "matrix", "@nobody:example.org", "nonexistent").await;
+    assert!(result.is_err(), "an unknown username must be an error");
+
+    assert_eq!(
+        resolve_principal(&pool, "matrix", "@nobody:example.org")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// Unlink removes the row (`true`), then resolve is `None`; unlinking again
+/// is a no-op (`false`).
+#[tokio::test]
+async fn unlinking_removes_the_row_and_unlinking_again_is_a_no_op() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+    link_identity(&pool, "matrix", "@alice:example.org", "alice")
+        .await
+        .expect("link");
+
+    assert!(
+        unlink_identity(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("unlink"),
+        "unlinking an existing link must report true"
+    );
+    assert_eq!(
+        resolve_principal(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("resolve"),
+        None
+    );
+    assert!(
+        !unlink_identity(&pool, "matrix", "@alice:example.org")
+            .await
+            .expect("unlink again"),
+        "unlinking a nonexistent link must report false"
+    );
+}
+
+/// Unlink then relink to a SECOND user succeeds and resolves to that
+/// second user -- a create-only insert never blocks a legitimate relink
+/// once the old link is gone.
+#[tokio::test]
+async fn unlink_then_relink_to_a_different_user_resolves_to_the_new_user() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+    let bob = insert_named_user(&pool, "bob").await;
+    link_identity(&pool, "matrix", "@shared:example.org", "alice")
+        .await
+        .expect("link alice");
+    assert!(unlink_identity(&pool, "matrix", "@shared:example.org")
+        .await
+        .expect("unlink"));
+
+    let outcome = link_identity(&pool, "matrix", "@shared:example.org", "bob")
+        .await
+        .expect("link bob");
+    assert_eq!(outcome, LinkOutcome::Linked);
+    assert_eq!(
+        resolve_principal(&pool, "matrix", "@shared:example.org")
+            .await
+            .expect("resolve"),
+        Some(bob)
+    );
 }

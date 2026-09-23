@@ -320,3 +320,163 @@ async fn whoami_with_an_unissued_token_is_rejected() {
         "not authenticated: token missing, invalid or expired"
     );
 }
+
+/// `link-identity` succeeds once (exit 0), and a second attempt at the
+/// SAME `(provider, subject)` fails with a clear, non-zero exit -- the
+/// create-only property (spec M15) as an operator would see it, not just
+/// as a REST status code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_identity_succeeds_once_and_a_second_link_fails_clearly() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "alice password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let link = run_cli(
+        &[
+            "--url",
+            &url,
+            "link-identity",
+            "--provider",
+            "matrix",
+            "--subject",
+            "@alice:example.org",
+            "--username",
+            "alice",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        link.status_ok,
+        "the first link must exit 0: {}",
+        link.stderr
+    );
+
+    let second = run_cli(
+        &[
+            "--url",
+            &url,
+            "link-identity",
+            "--provider",
+            "matrix",
+            "--subject",
+            "@alice:example.org",
+            "--username",
+            "alice",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        !second.status_ok,
+        "linking the same (provider, subject) a second time must exit non-zero"
+    );
+    assert!(
+        !second.stderr.is_empty(),
+        "the second link must report a clear, non-empty error"
+    );
+}
+
+/// `unlink-identity` removes a link that `link-identity` just created, and
+/// a second `unlink-identity` on the same pair fails clearly (nothing left
+/// to unlink).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlink_identity_succeeds_once_and_a_second_unlink_fails_clearly() {
+    let (pool, _c) = test_pool().await;
+    let alice = seed_local_user(&pool, "alice", "alice password 123").await;
+    grant(&pool, &alice, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "alice password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let link = run_cli(
+        &[
+            "--url",
+            &url,
+            "link-identity",
+            "--provider",
+            "matrix",
+            "--subject",
+            "@alice:example.org",
+            "--username",
+            "alice",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(link.status_ok, "{}", link.stderr);
+
+    let unlink = run_cli(
+        &[
+            "--url",
+            &url,
+            "unlink-identity",
+            "--provider",
+            "matrix",
+            "--subject",
+            "@alice:example.org",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        unlink.status_ok,
+        "the first unlink must exit 0: {}",
+        unlink.stderr
+    );
+
+    let second = run_cli(
+        &[
+            "--url",
+            &url,
+            "unlink-identity",
+            "--provider",
+            "matrix",
+            "--subject",
+            "@alice:example.org",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        !second.status_ok,
+        "unlinking an already-unlinked pair must exit non-zero"
+    );
+    assert!(!second.stderr.is_empty());
+}

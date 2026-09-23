@@ -1,6 +1,6 @@
 //! The coordinator's admin REST surface (architecture §8): authenticate,
-//! then a couple of read-only endpoints authorized by the existing ceiling
-//! RBAC on `admin:*` resources -- no second authorization mechanism.
+//! plus a handful of endpoints authorized by the existing ceiling RBAC on
+//! `admin:*` resources -- no second authorization mechanism.
 //!
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
@@ -10,8 +10,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
+use kubeclaw_store::identity;
 use kubeclaw_store::PrincipalId;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -94,6 +95,10 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/authenticate", post(authenticate))
         .route("/admin/users", get(list_users))
         .route("/admin/whoami", get(whoami))
+        .route(
+            "/admin/identities",
+            post(link_identity_route).delete(unlink_identity_route),
+        )
         .with_state(state)
 }
 
@@ -221,4 +226,58 @@ async fn whoami(
         id: principal.0.to_string(),
         username,
     }))
+}
+
+#[derive(Deserialize)]
+struct LinkIdentityRequest {
+    provider: String,
+    subject: String,
+    username: String,
+}
+
+/// `POST /admin/identities` (spec M15). Thin wiring over
+/// `kubeclaw_store::identity::link_identity` -- that function is the
+/// create-only property's only implementation; this handler adds nothing
+/// but the authn/authz gate and the outcome-to-status mapping.
+async fn link_identity_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Json(req): Json<LinkIdentityRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+
+    match identity::link_identity(&state.pool, &req.provider, &req.subject, &req.username).await {
+        Ok(identity::LinkOutcome::Linked) => Ok(StatusCode::CREATED),
+        Ok(identity::LinkOutcome::AlreadyLinked) => Err(StatusCode::CONFLICT),
+        Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
+            Err(StatusCode::NOT_FOUND)
+        }
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Deserialize)]
+struct UnlinkIdentityRequest {
+    provider: String,
+    subject: String,
+}
+
+/// `DELETE /admin/identities` (spec M15).
+async fn unlink_identity_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Json(req): Json<UnlinkIdentityRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+
+    let deleted = identity::unlink_identity(&state.pool, &req.provider, &req.subject)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
 }
