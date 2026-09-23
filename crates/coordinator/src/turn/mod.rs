@@ -488,6 +488,7 @@ async fn run_turn_body(
                     tool_calls.push((id, name, arguments));
                 }
                 StreamEvent::End { .. } => {}
+                StreamEvent::Usage { .. } => {}
             }
         }
         final_text.push_str(&turn_text);

@@ -76,6 +76,15 @@ pub enum StreamEvent {
     End {
         stop_reason: String,
     },
+    /// The provider's own count of this turn's prompt size, read off
+    /// `message_start.usage` — `input_tokens` plus both cache fields
+    /// (creation and read), since all three are tokens the provider charged
+    /// against this turn's context window. A later task records this for
+    /// the context-window budget; nothing downstream of the turn loop needs
+    /// it yet.
+    Usage {
+        input_tokens: u32,
+    },
 }
 
 pub type CompletionStream =

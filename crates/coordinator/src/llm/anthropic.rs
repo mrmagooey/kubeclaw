@@ -155,9 +155,12 @@ struct ToolBlockState {
 
 /// Decodes one SSE event block (`event: <type>\ndata: <json>\n\n`) into at
 /// most one `StreamEvent`. `Ok(None)` covers every event kind that carries
-/// no actionable content for the turn loop (`message_start`, `ping`, a text
-/// block's own `content_block_start`, an in-progress tool-call fragment) —
-/// this is a real outcome, not a placeholder for "unimplemented".
+/// no actionable content for the turn loop (`ping`, a text block's own
+/// `content_block_start`, an in-progress tool-call fragment) — this is a
+/// real outcome, not a placeholder for "unimplemented". `message_start`
+/// carries the provider's usage count for this turn's prompt and yields
+/// `StreamEvent::Usage`; `Ok(None)` only if it arrives with no `usage` at
+/// all (the malformed-event tests exercise this).
 ///
 /// A pure function deliberately: it takes the already-read text of one
 /// event and the running `tool_blocks` accumulator, and returns without
@@ -243,6 +246,24 @@ fn decode_sse_event(
                 id: state.id,
                 name: state.name,
                 arguments,
+            }))
+        }
+        "message_start" => {
+            // `input_tokens` plus both cache fields: a cache write or read
+            // is still prompt content the provider charged against this
+            // turn's context window, so all three count toward the budget
+            // this event exists to report. Absent fields (no caching used)
+            // default to 0 rather than erroring — most turns have none.
+            let usage = &value["message"]["usage"];
+            if usage.is_null() {
+                return Ok(None);
+            }
+            let field = |k: &str| usage[k].as_u64().unwrap_or(0);
+            let total = field("input_tokens")
+                + field("cache_creation_input_tokens")
+                + field("cache_read_input_tokens");
+            Ok(Some(StreamEvent::Usage {
+                input_tokens: u32::try_from(total).unwrap_or(u32::MAX),
             }))
         }
         "message_delta" => {
@@ -458,6 +479,42 @@ mod tests {
         assert!(decode_sse_event(&message_start, &mut blocks)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn message_start_usage_sums_input_and_both_cache_fields() {
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {"id": "m", "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 20,
+                    "cache_read_input_tokens": 3,
+                    "output_tokens": 1
+                }}
+            }),
+        );
+        assert_eq!(
+            decode_sse_event(&ev, &mut blocks).unwrap(),
+            Some(StreamEvent::Usage { input_tokens: 123 })
+        );
+    }
+
+    #[test]
+    fn message_start_usage_treats_absent_cache_fields_as_zero() {
+        let mut blocks = HashMap::new();
+        let ev = sse(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start", "message": {"usage": {"input_tokens": 7}}
+            }),
+        );
+        assert_eq!(
+            decode_sse_event(&ev, &mut blocks).unwrap(),
+            Some(StreamEvent::Usage { input_tokens: 7 })
+        );
     }
 
     #[test]
