@@ -524,8 +524,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .context("clearing prior e2e-fixture channel_instance")?;
 
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', false, '{}'::jsonb) \
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb) \
          ON CONFLICT (type) DO NOTHING",
     )
     .bind(&args.channel_type)

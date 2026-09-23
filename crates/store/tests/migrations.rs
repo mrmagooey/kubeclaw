@@ -34,6 +34,20 @@ async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
     (pool, container)
 }
 
+/// A connected pool against a fresh, entirely un-migrated database -- used
+/// only by the migration-0014 backfill test, which needs to apply a
+/// deliberately partial prefix of the migration set itself rather than the
+/// full, current set `test_pool()` applies.
+async fn test_pool_without_migrating() -> (PgPool, ContainerAsync<Postgres>) {
+    let (url, container) = test_database_url().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    (pool, container)
+}
+
 #[tokio::test]
 async fn migrations_apply_and_identity_constraints_hold() {
     let (pool, _container) = test_pool().await;
@@ -217,8 +231,8 @@ async fn registry_tables_enforce_digest_pinned_images() {
     );
 
     let channel_rejected = sqlx::query(
-        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
-           VALUES ('bad_channel', 'ghcr.io/x:latest', 'brokered', true)"#,
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('bad_channel', 'ghcr.io/x:latest', 'brokered', 'oidc_jwt')"#,
     )
     .execute(&pool)
     .await;
@@ -266,10 +280,10 @@ async fn channel_instance_requires_a_registered_channel_type() {
     );
 
     sqlx::query(
-        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
            VALUES ('slack',
                    'ghcr.io/kubeclaw/slack@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-                   'brokered', true)"#,
+                   'brokered', 'oidc_jwt')"#,
     )
     .execute(&pool)
     .await
@@ -283,6 +297,179 @@ async fn channel_instance_requires_a_registered_channel_type() {
     assert!(
         accepted.is_ok(),
         "channel_instance must be accepted once its type is registered: {accepted:?}"
+    );
+}
+
+/// Migration 0014 (risk 13, M2d spec §3): `verification` must accept exactly
+/// the three declared schemes and reject anything else via
+/// `channel_manifest_verification_check`. `matrix_event` is included even
+/// though M2d's Matrix adapter doesn't exist yet -- the constraint's job is
+/// to fence the *column*, not to gate on what's implemented.
+#[tokio::test]
+async fn channel_manifest_verification_check_accepts_the_enum_and_rejects_anything_else() {
+    let (pool, _container) = test_pool().await;
+
+    for (name, verification) in [
+        ("chan-none", "none"),
+        ("chan-oidc", "oidc_jwt"),
+        ("chan-matrix", "matrix_event"),
+    ] {
+        let ok = sqlx::query(
+            r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+               VALUES ($1, $2, 'brokered', $3)"#,
+        )
+        .bind(name)
+        .bind(format!("ghcr.io/kubeclaw/{name}@sha256:{}", "1".repeat(64)))
+        .bind(verification)
+        .execute(&pool)
+        .await;
+        assert!(
+            ok.is_ok(),
+            "verification = {verification:?} must be accepted: {ok:?}"
+        );
+    }
+
+    // The negative case: anything outside the enum is a CHECK violation, not
+    // a silently-accepted free-text value.
+    let rejected = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('chan-bogus', $1, 'brokered', 'bogus')"#,
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/chan-bogus@sha256:{}",
+        "2".repeat(64)
+    ))
+    .execute(&pool)
+    .await;
+    assert!(
+        rejected.is_err(),
+        "an unrecognized verification value must violate channel_manifest_verification_check"
+    );
+}
+
+/// Migration 0014's backfill (M2d spec §3/M4): every pre-existing
+/// `verified_identity` boolean must map to exactly one new scheme --
+/// `false` to `none`, `true` to `oidc_jwt` -- with no row left null or
+/// pointing at the not-yet-possible `matrix_event`.
+///
+/// This runs migrations 0001-0013 only (by filtering the compile-time
+/// embedded `Migrator`'s public `migrations` field -- `sqlx::migrate!`'s
+/// `Migrator::migrations` is `#[doc(hidden)]` but genuinely `pub`, exactly
+/// for this kind of "run a prefix of the set" use), inserts fixtures while
+/// `verified_identity` still exists, then runs the rest (0014 onward) via
+/// the crate's normal `run_migrations` and asserts the backfilled column.
+#[tokio::test]
+async fn migration_0014_backfills_verified_identity_into_verification() {
+    let (pool, _container) = test_pool_without_migrating().await;
+
+    let mut up_to_0013 = sqlx::migrate!("./migrations");
+    up_to_0013.migrations = up_to_0013
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 13)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0013
+        .run(&pool)
+        .await
+        .expect("run migrations 0001-0013");
+
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('chan-was-true', $1, 'brokered', true)"#,
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/was-true@sha256:{}",
+        "3".repeat(64)
+    ))
+    .execute(&pool)
+    .await
+    .expect("insert pre-0014 fixture (verified_identity = true)");
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+           VALUES ('chan-was-false', $1, 'brokered', false)"#,
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/was-false@sha256:{}",
+        "4".repeat(64)
+    ))
+    .execute(&pool)
+    .await
+    .expect("insert pre-0014 fixture (verified_identity = false)");
+
+    run_migrations(&pool)
+        .await
+        .expect("run remaining migrations (0014 onward)");
+
+    let was_true: String = sqlx::query_scalar(
+        "SELECT verification FROM channel_manifest WHERE type = 'chan-was-true'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("chan-was-true must still exist after the backfill");
+    assert_eq!(
+        was_true, "oidc_jwt",
+        "verified_identity = true must backfill to oidc_jwt"
+    );
+
+    let was_false: String = sqlx::query_scalar(
+        "SELECT verification FROM channel_manifest WHERE type = 'chan-was-false'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("chan-was-false must still exist after the backfill");
+    assert_eq!(
+        was_false, "none",
+        "verified_identity = false must backfill to none"
+    );
+}
+
+/// `kubeclaw_store::channel_verification` (risk 13's replacement for
+/// `channel_requires_verified_identity`): returns each `Verification`
+/// variant for the matching fixture, and fails closed (`Err`, never a
+/// default) for an instance that doesn't resolve to any manifest.
+#[tokio::test]
+async fn channel_verification_returns_each_variant_and_errs_for_an_unknown_instance() {
+    let (pool, _container) = test_pool().await;
+
+    for (verification_str, expect) in [
+        ("none", kubeclaw_store::Verification::None),
+        ("oidc_jwt", kubeclaw_store::Verification::OidcJwt),
+        ("matrix_event", kubeclaw_store::Verification::MatrixEvent),
+    ] {
+        let ty = format!("chan-{verification_str}-type");
+        let instance_id = format!("chan-{verification_str}-instance");
+        sqlx::query(
+            r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+               VALUES ($1, $2, 'brokered', $3)"#,
+        )
+        .bind(&ty)
+        .bind(format!(
+            "ghcr.io/kubeclaw/{verification_str}@sha256:{}",
+            "5".repeat(64)
+        ))
+        .bind(verification_str)
+        .execute(&pool)
+        .await
+        .expect("insert channel_manifest fixture");
+        sqlx::query("INSERT INTO channel_instance (id, type, config) VALUES ($1, $2, '{}'::jsonb)")
+            .bind(&instance_id)
+            .bind(&ty)
+            .execute(&pool)
+            .await
+            .expect("insert channel_instance fixture");
+
+        let got = kubeclaw_store::channel_verification(&pool, &instance_id)
+            .await
+            .expect("a registered instance must resolve its manifest's verification");
+        assert_eq!(got, expect, "verification = {verification_str:?}");
+    }
+
+    let err = kubeclaw_store::channel_verification(&pool, "no-such-instance").await;
+    assert!(
+        err.is_err(),
+        "an instance with no manifest row must fail closed (Err), never a default variant"
     );
 }
 

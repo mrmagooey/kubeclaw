@@ -492,16 +492,16 @@ fn find_oidc_provisioned_user() -> Result<(String, String)> {
 fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<()> {
     let ring = broker_and_coordinator();
 
-    // The `web` channel_manifest row -- `verified_identity: true` is what
+    // The `web` channel_manifest row -- `verification: oidc_jwt` is what
     // makes the coordinator apply OIDC verification to this instance's
-    // turns at all (channel/mod.rs's `verification_required`). Forced true
-    // unconditionally regardless of insert order against
+    // turns at all (channel/mod.rs's dispatch on `Verification::OidcJwt`).
+    // Forced unconditionally regardless of insert order against
     // `seed_e2e_fixture_web_channel`'s own `ON CONFLICT (type) DO NOTHING`
     // insert below.
     psql_scalar(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', true, '{}'::jsonb) \
-         ON CONFLICT (type) DO UPDATE SET verified_identity = true",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb) \
+         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt'",
     )?;
 
     let channel_credential = seed_e2e_fixture_web_channel(
@@ -510,11 +510,11 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
         &[("echo", CAPABILITY_ENDPOINT, &[])],
     )?;
     // Belt-and-suspenders: `seed_e2e_fixture_web_channel`'s own insert
-    // would leave `verified_identity` at its literal `false` on a fresh
+    // would leave `verification` at its literal `'none'` on a fresh
     // database where this is the very first row for type 'web' (the
     // upsert above only wins on ON CONFLICT). Force it again so this
     // test's core precondition never depends on statement ordering.
-    psql_scalar("UPDATE channel_manifest SET verified_identity = true WHERE type = 'web'")?;
+    psql_scalar("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'web'")?;
 
     // The workload token authorizing channel-web to spend the broker's
     // `oidc-token` catalog credential -- minted via the real operator CLI
@@ -590,7 +590,7 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // First message: no grants exist for this subject yet, so this is what
     // JIT-provisions the zero-grant `user` row (identity::
     // resolve_or_provision_oidc, called from verify_and_resolve_oidc_principal
-    // on every turn for a verified_identity channel) -- proving the
+    // on every turn for an oidc_jwt-verification channel) -- proving the
     // coordinator really did verify a real Dex-issued token, since that
     // provisioning only happens on the far side of a successful `verify`.
     let jit_resp = post_message(

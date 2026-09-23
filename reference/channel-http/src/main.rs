@@ -90,7 +90,7 @@ fn now_millis() -> i64 {
 /// applies the `channel:<instance_id>` prefix, so a compromised adapter can
 /// only ever misrepresent identities within its own namespace, never escape
 /// it. signed_payload is always empty: this reference adapter declares
-/// verified_identity: false (no provider signature to forward).
+/// verification: none (no provider signature to forward).
 fn build_inbound(conversation: &str, user: &str, text: &str, idempotency_key: &str) -> Inbound {
     Inbound {
         conversation_ref: conversation.to_string(),

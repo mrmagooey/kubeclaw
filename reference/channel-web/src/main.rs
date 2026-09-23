@@ -145,7 +145,7 @@ fn now_millis() -> i64 {
 
 /// Builds the `Inbound` the coordinator will receive. `native_identity` is
 /// always empty: per spec S2, a channel manifest with
-/// `verified_identity: true` means the coordinator derives the principal
+/// `verification: oidc_jwt` means the coordinator derives the principal
 /// entirely from the verified OIDC subject inside `signed_payload`
 /// (`crates/coordinator/src/channel/mod.rs`'s
 /// `verify_and_resolve_oidc_principal`) and never consults
