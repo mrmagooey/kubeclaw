@@ -634,7 +634,7 @@ pub fn seed_e2e_fixture_with_capability(
 /// web` instead of the hardcoded `http` every other e2e suite wants
 /// (M2c Task 8: `identity.rs` needs a `channel_instance` of type "web" so
 /// its OIDC login flows through a `channel_manifest` row with
-/// `verified_identity: true`). Copied rather than parameterized -- same
+/// `verification: oidc_jwt`). Copied rather than parameterized -- same
 /// reasoning as this module's other near-duplicate seed functions and
 /// `parse_sse_events`'s own doc comment: a one-line divergence turning into
 /// a shared function's extra parameter would touch every existing caller

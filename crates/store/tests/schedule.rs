@@ -30,10 +30,10 @@ async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
 
 async fn seed_channel_instance(pool: &PgPool, instance_id: &str) {
     sqlx::query(
-        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
            VALUES ('test-channel',
                    'ghcr.io/kubeclaw/test@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-                   'brokered', false)
+                   'brokered', 'none')
            ON CONFLICT DO NOTHING"#,
     )
     .execute(pool)

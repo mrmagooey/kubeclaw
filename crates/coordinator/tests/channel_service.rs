@@ -149,8 +149,8 @@ async fn test_pool() -> (
 async fn insert_channel(pool: &PgPool, id: &str, credential: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', false, '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
@@ -169,14 +169,41 @@ async fn insert_channel(pool: &PgPool, id: &str, credential: &str) {
     .expect("insert channel_instance");
 }
 
-/// `insert_channel`, but with the manifest's `verified_identity` set to
-/// `true` -- a channel that demands its end-user identity claims be
-/// cryptographically verified.
-async fn insert_channel_requiring_verified_identity(pool: &PgPool, id: &str, credential: &str) {
+/// `insert_channel`, but with the manifest's `verification` set to
+/// `oidc_jwt` -- a channel that demands its end-user identity claims be
+/// cryptographically verified against an OIDC token.
+async fn insert_channel_requiring_oidc_jwt(pool: &PgPool, id: &str, credential: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', true, '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'oidc_jwt', '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .bind(credential)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+/// `insert_channel`, but with the manifest's `verification` set to
+/// `matrix_event` -- M2d's Matrix scheme, whose real check
+/// (`auth::matrix::verify_event`) doesn't exist yet, so the coordinator
+/// must fail closed for it (Task 4 implements the real check).
+async fn insert_channel_requiring_matrix_event(pool: &PgPool, id: &str, credential: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'matrix_event', '{}'::jsonb)",
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
@@ -855,25 +882,29 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
     drop(tx);
 }
 
-// ---------- verified_identity x signed_payload: the four rows (Task 6) ----------
+// ---------- verification x signed_payload: the five rows (Task 2, M2d) ----------
 //
 // M2a's fail-closed placeholder guard (the retired
 // `a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented`
 // test that used to live here) refused every turn on a verified_identity=true
 // channel outright, because no verification existed to check `signed_payload`
-// against at all. The four tests below replace it with real OIDC
-// verification (spec §2/§5) and cover every combination its removal opens
-// up:
+// against at all. M2c replaced that with real OIDC verification, dispatched
+// on a `verified_identity` boolean. M2d (risk 13) replaces the boolean with
+// an explicit `verification` scheme, and changes what a `none` channel does
+// with a presented signed_payload: it no longer runs OIDC verification on
+// spec, it rejects outright (never guess a scheme). The tests below cover
+// every combination:
 //
-//   verified_identity | signed_payload | test
-//   ------------------|----------------|-----------------------------------
-//   true              | valid          | resolves_and_provisions below
-//   true              | absent/invalid | rejects_an_absent_or_invalid below
-//   false             | absent         | pre-existing tests, unchanged
-//                      |                | (an_inbound_message_drives_a_real_turn...,
-//                      |                | an_inbound_message_from_an_unlinked_identity...,
-//                      |                | a_channel_not_demanding_verified_identity_still_completes_a_turn)
-//   false              | present        | still_verifies_a_presented below
+//   verification  | signed_payload | test
+//   --------------|-----------------|-----------------------------------
+//   oidc_jwt      | valid           | resolves_and_provisions below
+//   oidc_jwt      | absent/invalid  | rejects_an_absent_or_invalid below
+//   none          | absent          | pre-existing tests, unchanged
+//                 |                 | (an_inbound_message_drives_a_real_turn...,
+//                 |                 | an_inbound_message_from_an_unlinked_identity...,
+//                 |                 | a_none_channel_with_empty_signed_payload_completes_a_turn)
+//   none          | present         | a_none_channel_rejects_a_signed_payload below
+//   matrix_event  | (any)           | a_matrix_event_channel_rejects_because_unimplemented below
 
 /// A default `Inbound` for these tests, with `native_identity` and
 /// `signed_payload` overridable per call site -- every other field is
@@ -944,15 +975,15 @@ async fn connect_and_register(
     (tx, stream)
 }
 
-/// Row 1: `verified_identity = true`, a valid OIDC token presented. The
+/// Row 1: `verification = oidc_jwt`, a valid OIDC token presented. The
 /// verified subject is resolved to a principal (provisioned fresh, since
 /// nothing has ever linked it) and its `groups` claim is reconciled -- and
 /// crucially, `native_identity` on the wire is never consulted: identity
 /// comes from the verified token alone.
 #[tokio::test]
-async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_oidc_principal() {
+async fn a_channel_demanding_oidc_jwt_resolves_and_provisions_a_valid_principal() {
     let (pool, _container) = test_pool().await;
-    insert_channel_requiring_verified_identity(&pool, "chan-oidc-valid", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-oidc-valid", "cred").await;
     let (private, public) = oidc_rsa_keypair();
     let (_jwks_server, verifier) =
         oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
@@ -1015,15 +1046,15 @@ async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_o
     drop(tx);
 }
 
-/// Row 2: `verified_identity = true`, `signed_payload` absent or invalid.
+/// Row 2: `verification = oidc_jwt`, `signed_payload` absent or invalid.
 /// Both must be refused -- **never** anonymous, which would make this
 /// weaker than the placeholder guard it replaces. The positive control
 /// (valid token, same channel) proves the mechanism actually accepts a
 /// correct token rather than refusing unconditionally.
 #[tokio::test]
-async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_signed_payload() {
+async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payload() {
     let (pool, _container) = test_pool().await;
-    insert_channel_requiring_verified_identity(&pool, "chan-oidc-reject", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-oidc-reject", "cred").await;
     let (private, public) = oidc_rsa_keypair();
     let (other_private, _other_public) = oidc_rsa_keypair();
     let (_jwks_server, verifier) =
@@ -1043,7 +1074,7 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
         let end =
             send_inbound_and_await_end(&tx, &mut stream, oidc_test_inbound("native", vec![])).await;
         let err = end.error.expect(
-            "an absent signed_payload on a channel demanding verified identity must be refused",
+            "an absent signed_payload on a channel demanding oidc_jwt verification must be refused",
         );
         assert!(
             err.message.contains("verified identity"),
@@ -1116,113 +1147,66 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
     let _ = registry;
 }
 
-/// Row 4: `verified_identity = false`, `signed_payload` present. Spec §2's
-/// binding rule: a presented token is still verified, and a presented token
-/// that fails verification must still be refused -- never silently
-/// downgraded to the native-identity/anonymous path just because this
-/// channel didn't require verification in the first place. The positive
-/// control proves a valid token on this same, non-demanding channel
-/// resolves the verified OIDC principal (not anonymous, not the native
-/// identity).
+/// Row 4 (M2d spec §4): `verification = none`, `signed_payload` present.
+/// Before M2d, a channel with no verification requirement still ran a
+/// presented payload through OIDC verification "just in case" (spec §2's
+/// old binding rule). M2d replaces that with "never guess a scheme": a
+/// `none` channel has no verification scheme to check the payload against
+/// at all, so any non-empty `signed_payload` is rejected outright, without
+/// ever attempting OIDC verification -- there's deliberately no OIDC
+/// verifier wired into this test's server, so a regression back to the old
+/// behavior would fail with "no OIDC verifier is configured", not pass.
+/// The positive control (empty signed_payload, same channel) is
+/// `a_none_channel_with_empty_signed_payload_completes_a_turn` below.
 #[tokio::test]
-async fn a_channel_not_demanding_verified_identity_still_verifies_a_presented_signed_payload() {
+async fn a_none_channel_rejects_a_signed_payload() {
     let (pool, _container) = test_pool().await;
-    // verified_identity = false on this channel's manifest.
-    insert_channel(&pool, "chan-oidc-optional", "cred").await;
-    let (private, public) = oidc_rsa_keypair();
-    let (other_private, _other_public) = oidc_rsa_keypair();
-    let (_jwks_server, verifier) =
-        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    // verification = 'none' on this channel's manifest.
+    insert_channel(&pool, "chan-none-payload", "cred").await;
 
     let llm = FakeLlm::scripted(vec![vec![
-        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello".to_string()),
         kubeclaw_coordinator::llm::StreamEvent::End {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    // No OIDC verifier configured: a `none` channel must never reach the
+    // OIDC path at all, so this positively proves it didn't try.
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
-    // A presented-but-invalid token must still be refused, even though this
-    // channel does not demand verification -- the "one mutation" this test
-    // exists to catch: a token that fails verification downgrading to
-    // anonymous instead of rejecting.
-    {
-        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
-        let bad_token = oidc_sign(
-            &other_private,
-            "kid-never-published",
-            &oidc_good_claims("x"),
-        );
-        let end = send_inbound_and_await_end(
-            &tx,
-            &mut stream,
-            oidc_test_inbound("native", bad_token.into_bytes()),
-        )
-        .await;
-        let err = end.error.expect(
-            "a presented signed_payload that fails verification must be refused even on a \
-             channel that doesn't require verified identity -- it must never downgrade to \
-             anonymous",
-        );
-        assert!(
-            err.message.contains("signed_payload"),
-            "the refusal should name the reason: {err:?}"
-        );
-        assert!(
-            end.text.is_empty(),
-            "the turn must never have run: {:?}",
-            end.text
-        );
-        drop(tx);
-    }
-
-    // Positive control: a valid token on this same non-demanding channel is
-    // still verified and resolves to the OIDC principal.
-    {
-        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
-        let good_token = oidc_sign(&private, "kid-a", &oidc_good_claims("oidc-subject-3"));
-        let end = send_inbound_and_await_end(
-            &tx,
-            &mut stream,
-            oidc_test_inbound("some-native-identity", good_token.into_bytes()),
-        )
-        .await;
-        assert!(
-            end.error.is_none(),
-            "control: a valid presented token must be verified and accepted: {:?}",
-            end.error
-        );
-        assert_eq!(
-            end.text, "hello verified",
-            "control: the turn must have actually run to completion for the verified principal"
-        );
-        let issuer_provider = format!("oidc:{OIDC_ISSUER}");
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM identity WHERE provider = $1 AND subject = $2)",
-        )
-        .bind(&issuer_provider)
-        .bind("oidc-subject-3")
-        .fetch_one(&pool)
-        .await
-        .expect("query must succeed");
-        assert!(
-            exists,
-            "the presented token must have been resolved via OIDC provisioning, not the \
-             native-identity path"
-        );
-        drop(tx);
-    }
-
+    let (tx, mut stream) = connect_and_register(addr, "chan-none-payload", "cred").await;
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        oidc_test_inbound("native", b"arbitrary-signed-payload-bytes".to_vec()),
+    )
+    .await;
+    let err = end
+        .error
+        .expect("a signed_payload on a `none` channel must be refused, not guessed at");
+    assert!(
+        err.message.contains("signed payload"),
+        "the refusal should name the reason: {err:?}"
+    );
+    assert!(
+        end.text.is_empty(),
+        "the turn must never have run: {:?}",
+        end.text
+    );
+    drop(tx);
     let _ = registry;
 }
 
 /// Positive control for the test above, and the reason it cannot pass
-/// vacuously: an otherwise-identical channel with `verified_identity =
-/// false` must still complete a turn normally. Without this, the refusal
-/// test would also pass if the coordinator had simply stopped processing
-/// every inbound message.
+/// vacuously: an otherwise-identical channel with `verification = none`
+/// and an EMPTY signed_payload must still complete a turn normally.
+/// Without this, the refusal test would also pass if the coordinator had
+/// simply stopped processing every inbound message.
+///
+/// Renamed from `a_channel_not_demanding_verified_identity_still_completes_a_turn`
+/// (fixture wording only; same coverage).
 #[tokio::test]
-async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
+async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-unverified", "cred").await;
     link_identity_with_grants(&pool, "chan-unverified", "alice-native", &[]).await;
@@ -1289,6 +1273,52 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
     );
     let _ = registry;
     drop(tx);
+}
+
+/// Row 5 (M2d spec §4): `verification = matrix_event`. Task 4 is what
+/// implements the real check (`auth::matrix::verify_event`, M5); until then
+/// the coordinator must fail closed -- exactly like the M2a placeholder
+/// guard this whole dispatch replaced -- never fall back to `none` or
+/// anonymous just because the real verifier isn't wired up yet. Covers both
+/// an absent and a present signed_payload, since neither is ever inspected
+/// while the scheme is unimplemented.
+#[tokio::test]
+async fn a_matrix_event_channel_rejects_because_verification_is_not_implemented() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_matrix_event(&pool, "chan-matrix", "cred").await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("should never run".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
+
+    for signed_payload in [vec![], b"some-matrix-event-id".to_vec()] {
+        let (tx, mut stream) = connect_and_register(addr, "chan-matrix", "cred").await;
+        let end = send_inbound_and_await_end(
+            &tx,
+            &mut stream,
+            oidc_test_inbound("native", signed_payload),
+        )
+        .await;
+        let err = end
+            .error
+            .expect("a matrix_event channel must be refused until Task 4 implements verify_event");
+        assert!(
+            err.message.contains("verified identity"),
+            "the refusal should name the reason: {err:?}"
+        );
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
+        drop(tx);
+    }
+
+    let _ = registry;
 }
 
 /// Architecture §6.1: a channel declaring `streaming: false` receives one

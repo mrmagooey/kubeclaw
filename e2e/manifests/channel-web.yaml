@@ -29,7 +29,7 @@
 #     (passthrough) broker-catalog entries (broker.yaml), fronting the
 #     real in-cluster Dex deployment (dex.yaml) `KUBECLAW_BROKER_TOKEN_URL`/
 #     `KUBECLAW_OIDC_AUTHORIZE_URL` below point at.
-#   - the `channel_manifest` row (type "web", verified_identity: true) that
+#   - the `channel_manifest` row (type "web", verification: oidc_jwt) that
 #     makes the coordinator actually apply OIDC verification to this
 #     instance's turns.
 apiVersion: apps/v1
