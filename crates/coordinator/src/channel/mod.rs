@@ -393,6 +393,47 @@ async fn handle_inbound_body(
         }
     };
 
+    // M2d spec §3-§4 (M7): dedupe only after verification has succeeded --
+    // never before, so a rejected/forged delivery can never burn a real
+    // key (every failure path above already `return`ed). `dedupe_key`
+    // returning `None` (a non-matrix channel with no idempotency_key)
+    // means there is nothing to gate on at all: preserves current
+    // behaviour for adapters that never send one, rather than treating an
+    // empty string as a real, collidable key.
+    if let Some(key) = dedupe_key(verification, &inbound) {
+        match kubeclaw_store::inbound::mark_inbound_seen(&deps.pool, &instance_id, &key).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // Ack by doing nothing further: no reject, no turn. The
+                // adapter already got (or will get, on its own retry/redelivery
+                // logic) whatever ack it needs from the transport layer --
+                // this is not that ack, it is simply "there is nothing left
+                // to do for this frame".
+                tracing::debug!(
+                    instance_id = %instance_id,
+                    dedupe_key = %key,
+                    "dropping duplicate inbound delivery"
+                );
+                return;
+            }
+            Err(e) => {
+                // Fail closed: an inbound we cannot prove is new must not
+                // start a turn, exactly like every other failure path in
+                // this function. Detail to the log, a generic message on
+                // the wire (same rule as the identity/conversation errors
+                // below).
+                tracing::error!(error = %e, instance_id = %instance_id, "inbound dedupe check failed");
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "checking inbound deduplication failed",
+                );
+                return;
+            }
+        }
+    }
+
     let conversation = match kubeclaw_store::conversation::load_or_create_conversation(
         &deps.pool,
         &instance_id,
@@ -493,6 +534,36 @@ async fn verify_and_resolve_oidc_principal(
     Ok(principal)
 }
 
+/// The key `mark_inbound_seen` gates on for this delivery (M2d spec §3-§4,
+/// M7): for `matrix_event`, the *verified* event_id -- `signed_payload` as
+/// UTF-8, ignoring the adapter's own `idempotency_key` entirely, so a
+/// forged idempotency_key on the wire can never collide with (or stand in
+/// for) a verified one. Task 4's `auth::matrix::verify_event` is what makes
+/// `signed_payload` trustworthy before this ever runs; invalid UTF-8 is
+/// `None` (no dedupe key at all) -- unreachable once Task 4 lands, since a
+/// verified event_id is always UTF-8, but there is no safe key to invent
+/// for it here.
+///
+/// For every other scheme, the adapter's own `idempotency_key` -- except
+/// when it's empty, which is `None`, not `""`: an empty string is not a
+/// real key, and every adapter that has never sent one must keep behaving
+/// exactly as it did before M7 (no dedupe at all), not have every one of
+/// its deliveries collide on the same empty-string row.
+fn dedupe_key(verification: kubeclaw_store::Verification, inbound: &Inbound) -> Option<String> {
+    match verification {
+        kubeclaw_store::Verification::MatrixEvent => std::str::from_utf8(&inbound.signed_payload)
+            .ok()
+            .map(|s| s.to_string()),
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::OidcJwt => {
+            if inbound.idempotency_key.is_empty() {
+                None
+            } else {
+                Some(inbound.idempotency_key.clone())
+            }
+        }
+    }
+}
+
 /// Delivers a bare `OutboundEnd` carrying `message` as an error, for the
 /// two failure paths above that occur before a `TurnContext` (and thus
 /// `run_turn`'s own error handling) exists at all.
@@ -509,4 +580,69 @@ fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, messa
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod dedupe_key_tests {
+    use super::dedupe_key;
+    use kubeclaw_proto::channel::Inbound;
+    use kubeclaw_store::Verification;
+
+    fn inbound(idempotency_key: &str, signed_payload: &[u8]) -> Inbound {
+        Inbound {
+            conversation_ref: "conv".to_string(),
+            native_identity: "native".to_string(),
+            text: "hi".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: idempotency_key.to_string(),
+            ts: 0,
+            signed_payload: signed_payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn none_scheme_uses_the_idempotency_key_when_present() {
+        assert_eq!(
+            dedupe_key(Verification::None, &inbound("k1", &[])),
+            Some("k1".to_string())
+        );
+    }
+
+    #[test]
+    fn none_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
+        assert_eq!(dedupe_key(Verification::None, &inbound("", &[])), None);
+    }
+
+    #[test]
+    fn oidc_jwt_scheme_uses_the_idempotency_key_when_present() {
+        assert_eq!(
+            dedupe_key(Verification::OidcJwt, &inbound("k2", &[])),
+            Some("k2".to_string())
+        );
+    }
+
+    #[test]
+    fn oidc_jwt_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
+        assert_eq!(dedupe_key(Verification::OidcJwt, &inbound("", &[])), None);
+    }
+
+    #[test]
+    fn matrix_event_scheme_uses_the_signed_payload_as_utf8_ignoring_idempotency_key() {
+        assert_eq!(
+            dedupe_key(
+                Verification::MatrixEvent,
+                &inbound("adapter-sent-this-ignored", b"$event-id-123")
+            ),
+            Some("$event-id-123".to_string())
+        );
+    }
+
+    #[test]
+    fn matrix_event_scheme_with_invalid_utf8_signed_payload_is_no_dedupe() {
+        assert_eq!(
+            dedupe_key(Verification::MatrixEvent, &inbound("k3", &[0xff, 0xfe])),
+            None
+        );
+    }
 }

@@ -5,6 +5,7 @@ mod text;
 pub mod capability;
 pub mod conversation;
 pub mod identity;
+pub mod inbound;
 pub mod schedule;
 
 pub use ids::{ChannelInstanceId, PrincipalId};

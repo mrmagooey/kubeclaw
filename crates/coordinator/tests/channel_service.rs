@@ -1471,3 +1471,327 @@ async fn a_streaming_channel_still_receives_its_chunks() {
     let _ = registry;
     drop(tx);
 }
+
+// ---------- Task 3: inbound dedupe (M2d spec §3-§4, M7) ----------
+
+/// An `Inbound` with every dedupe-relevant field explicit, unlike
+/// `oidc_test_inbound` above (whose `idempotency_key` is fixed to "k1").
+fn dedupe_test_inbound(
+    conversation_ref: &str,
+    idempotency_key: &str,
+    signed_payload: Vec<u8>,
+) -> Inbound {
+    Inbound {
+        conversation_ref: conversation_ref.to_string(),
+        native_identity: "alice-native".to_string(),
+        text: "hi there".to_string(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: idempotency_key.to_string(),
+        ts: 0,
+        signed_payload,
+    }
+}
+
+/// The number of user-role messages appended for this conversation -- one
+/// per turn that actually ran (`run_turn_body`'s step 5 `append_message`,
+/// `crates/coordinator/src/turn/mod.rs`). A duplicate delivery is acked by
+/// doing nothing further (no wire traffic at all, per the brief), so this
+/// DB-level count is what tells "truly deduplicated" apart from "just
+/// hasn't replied yet" -- it does not depend on how long an absent reply
+/// takes to *not* show up on the wire.
+async fn user_message_count(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    conversation_ref: &str,
+) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM message m \
+         JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = $1 AND c.conversation_ref = $2 AND m.role = 'user'",
+    )
+    .bind(channel_instance_id)
+    .bind(conversation_ref)
+    .fetch_one(pool)
+    .await
+    .expect("count user messages")
+}
+
+/// Waits up to `dur` for another message on `stream` and reports whether
+/// one arrived -- the counterpart to `send_inbound_and_await_end` for the
+/// cases in this section that must prove the *absence* of a reply (a
+/// deduplicated delivery gets no `OutboundStart`/`OutboundChunk`/`OutboundEnd`
+/// at all, ack by doing nothing further).
+async fn no_further_message_arrives(
+    stream: &mut tonic::Streaming<CoordinatorMsg>,
+    dur: Duration,
+) -> bool {
+    tokio::time::timeout(dur, stream.message()).await.is_err()
+}
+
+/// Row: the same `idempotency_key` delivered twice on a `none` channel
+/// starts exactly one turn -- the second delivery is acked by doing nothing
+/// further (M7). Control: two distinct keys each start their own turn, so
+/// the dedupe assertion above cannot pass merely because the coordinator
+/// stopped answering inbound messages altogether.
+#[tokio::test]
+async fn the_same_idempotency_key_delivered_twice_starts_exactly_one_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-dedupe", "cred").await;
+    link_identity_with_grants(&pool, "chan-dedupe", "alice-native", &[]).await;
+
+    // Only one scripted reply: if the duplicate incorrectly ran a second
+    // turn, `FakeLlm` would find its script exhausted and error out, which
+    // would surface as a second `OutboundEnd` (with an error) instead of
+    // silence -- so this also guards against the dedupe gate silently
+    // eating a real second turn's *attempt*, not just proving no reply
+    // arrived.
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello once".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-dedupe", "cred").await;
+
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-dup", "same-key", vec![]),
+    )
+    .await;
+    assert!(
+        first.error.is_none(),
+        "the first delivery must succeed: {:?}",
+        first.error
+    );
+    assert_eq!(first.text, "hello once");
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(dedupe_test_inbound(
+            "conv-dup",
+            "same-key",
+            vec![],
+        ))),
+    })
+    .await
+    .unwrap();
+    assert!(
+        no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
+        "a duplicate delivery must be acked by doing nothing further -- no reject, no turn"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-dedupe", "conv-dup").await,
+        1,
+        "exactly one turn must have run for this idempotency_key"
+    );
+    drop(tx);
+    let _ = registry;
+
+    // Control: a distinct idempotency_key on the same conversation is a
+    // second, independent delivery and must start its own turn.
+    let llm2 = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello again".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry2, addr2) = spawn_server(pool.clone(), llm2, HashMap::new(), None).await;
+    let (tx2, mut stream2) = connect_and_register(addr2, "chan-dedupe", "cred").await;
+    let second = send_inbound_and_await_end(
+        &tx2,
+        &mut stream2,
+        dedupe_test_inbound("conv-dup", "different-key", vec![]),
+    )
+    .await;
+    assert!(
+        second.error.is_none(),
+        "control: a distinct idempotency_key must not be deduplicated: {:?}",
+        second.error
+    );
+    assert_eq!(second.text, "hello again");
+    assert_eq!(
+        user_message_count(&pool, "chan-dedupe", "conv-dup").await,
+        2,
+        "the control's turn must have run in addition to the first"
+    );
+    drop(tx2);
+    let _ = registry2;
+}
+
+/// Row: an EMPTY `idempotency_key` never gates -- `dedupe_key` returns
+/// `None` for it (spec silent on adapters that never send one), so two
+/// deliveries that both carry an empty key each start their own turn. This
+/// is the "preserve current behaviour" half of the brief: it proves an
+/// empty string was never treated as a real, collidable key.
+#[tokio::test]
+async fn an_empty_idempotency_key_never_deduplicates() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-nodedupe", "cred").await;
+    link_identity_with_grants(&pool, "chan-nodedupe", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("first".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("second".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-nodedupe", "cred").await;
+
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-empty", "", vec![]),
+    )
+    .await;
+    assert!(first.error.is_none());
+    assert_eq!(first.text, "first");
+
+    let second = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-empty", "", vec![]),
+    )
+    .await;
+    assert!(
+        second.error.is_none(),
+        "a second empty-idempotency_key delivery must run its own turn, not be deduplicated: {:?}",
+        second.error
+    );
+    assert_eq!(second.text, "second");
+    assert_eq!(
+        user_message_count(&pool, "chan-nodedupe", "conv-empty").await,
+        2
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+/// Row: two concurrent deliveries of the identical `idempotency_key` --
+/// sent back to back on the same session, so the coordinator's own
+/// `tokio::spawn(handle_inbound(...))` per frame (`handle_connection_body`)
+/// actually races the two, rather than this test racing itself across two
+/// separate connections -- must still start exactly one turn.
+#[tokio::test]
+async fn two_concurrent_identical_deliveries_start_exactly_one_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-race", "cred").await;
+    link_identity_with_grants(&pool, "chan-race", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("won the race".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-race", "cred").await;
+
+    for _ in 0..2 {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Inbound(dedupe_test_inbound(
+                "conv-race",
+                "race-key",
+                vec![],
+            ))),
+        })
+        .await
+        .unwrap();
+    }
+
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("must receive a terminal message instead of hanging");
+    assert!(
+        first.error.is_none(),
+        "the winner must succeed: {:?}",
+        first.error
+    );
+    assert_eq!(first.text, "won the race");
+
+    assert!(
+        no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
+        "the loser of the race must be acked by doing nothing further, not a second reply"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-race", "conv-race").await,
+        1,
+        "exactly one of the two concurrent deliveries must have started a turn"
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+/// Row: a rejected delivery must never write to `inbound_seen` (spec §4
+/// step 2's binding rule) -- proven the same way the spec frames it: a
+/// `none` channel rejects a non-empty `signed_payload` (existing Task 2
+/// behaviour), then the identical `idempotency_key` with an EMPTY payload
+/// must still start a turn. If the rejection had burned the key, this
+/// second delivery would be (wrongly) deduplicated and the control would
+/// hang/never reply.
+#[tokio::test]
+async fn a_rejected_delivery_never_burns_its_idempotency_key() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-rejected-key", "cred").await;
+    link_identity_with_grants(&pool, "chan-rejected-key", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("ran after all".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-rejected-key", "cred").await;
+
+    let rejected = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-rk", "rk1", b"arbitrary-signed-payload-bytes".to_vec()),
+    )
+    .await;
+    let err = rejected
+        .error
+        .expect("a signed_payload on a `none` channel must be refused");
+    assert!(err.message.contains("signed payload"));
+
+    let accepted = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-rk", "rk1", vec![]),
+    )
+    .await;
+    assert!(
+        accepted.error.is_none(),
+        "the same idempotency_key must still be usable after a rejection: {:?}",
+        accepted.error
+    );
+    assert_eq!(accepted.text, "ran after all");
+    assert_eq!(
+        user_message_count(&pool, "chan-rejected-key", "conv-rk").await,
+        1
+    );
+    drop(tx);
+    let _ = registry;
+}
