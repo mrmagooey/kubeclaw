@@ -571,6 +571,267 @@ async fn compaction_mid_tool_loop_keeps_a_valid_shape() {
     assert_tool_results_are_paired(&last.messages);
 }
 
+/// True iff, in `req`, every id in `ids` (a parallel tool-call group) is
+/// either fully present -- its `tool_use` block AND its `tool_result` block
+/// both there -- or fully absent. A cut that split the group would show up
+/// here as a `tool_use` with no matching `tool_result`, or vice versa, for
+/// at least one id.
+fn group_is_atomic(req: &CompletionRequest, ids: &[&str]) -> bool {
+    let has_tool_use = |id: &str| {
+        req.messages.iter().any(|m| {
+            m.content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|b| b["type"] == "tool_use" && b["id"].as_str() == Some(id))
+        })
+    };
+    let has_tool_result = |id: &str| {
+        req.messages.iter().any(|m| {
+            m.content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|b| b["type"] == "tool_result" && b["tool_use_id"].as_str() == Some(id))
+        })
+    };
+    let all_present = ids.iter().all(|&id| has_tool_use(id) && has_tool_result(id));
+    let none_present = ids.iter().all(|&id| !has_tool_use(id) && !has_tool_result(id));
+    all_present || none_present
+}
+
+/// Spec §10: "a multi-tool group survives a cut intact". One assistant
+/// message carries two `tool_use` blocks (a parallel group, `c1`/`c2`),
+/// persisted as one assistant row followed by two tool rows. Turn 2's own
+/// reply (60_000) crosses the threshold, so compaction fires AFTER the
+/// group already exists, on the turn right after it.
+///
+/// `c1`'s own argument payload is 70_000 chars, deliberately: it makes the
+/// assistant row carrying the group (uncapped by `render`, unlike a tool
+/// result) alone push `render`ing everything from right after the group's
+/// owning row (index 1) over the W/4 tail budget, while everything from
+/// right after the group's LAST row (index 4) does not. That forces
+/// `choose_cut` to actually walk past index 1 looking for the next fitting
+/// cut -- exactly the situation where an unfiltered candidate list (this
+/// test's mutation check temporarily makes `safe_cuts` return `1..len`)
+/// would stop at index 2 or 3, INSIDE the group, splitting a `tool_use`
+/// from its `tool_result`. With `safe_cuts` intact, indices 2 and 3 are
+/// filtered out, so the search lands on 4 -- past the whole group -- and
+/// the group is folded into the summary whole, never split.
+#[tokio::test]
+async fn a_multi_tool_group_survives_a_cut_intact() {
+    let (pool, _container) = test_pool().await;
+    let (mia, conv) = setup_conv(&pool, "chan-j").await;
+    insert_tool(&pool, "tool_a").await;
+    insert_tool(&pool, "tool_b").await;
+    grant(&pool, &mia, "chan-j", "tool:tool_a").await;
+    grant(&pool, &mia, "chan-j", "tool:tool_b").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "tool_a".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "a-result"}], "isError": false}),
+        ),
+    );
+    canned.insert(
+        "tool_b".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "b-result"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let big_arg = serde_json::json!({"data": "X".repeat(70_000)});
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        // Turn 1, main call 1: one response, two parallel tool calls --
+        // persisted as one assistant row with two tool_use blocks. c1's
+        // argument is deliberately huge; see the test's doc comment.
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 1_000,
+            },
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "tool_a".to_string(),
+                arguments: big_arg,
+            },
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "tool_b".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        // Turn 1, main call 2: both tool results are in, the model replies
+        // with plain text and a 60_000 usage -- the anchor that crosses the
+        // threshold on the NEXT turn, after the group is already persisted.
+        reply("first-turn-done", 60_000),
+        // Turn 2: over threshold before the main call, so compact() fires
+        // first (a summarize call), then the main call once the estimate
+        // is back under threshold.
+        summary("SUMMARY: fold"),
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, mia, "chan-j", "t-1"), "go").await;
+    run(&deps, turn_ctx(conv, mia, "chan-j", "t-2"), "again").await;
+
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None, "the turn must complete, not error");
+    assert_eq!(text, "done", "(c) the expected final text");
+
+    assert_eq!(
+        summary_count(&pool, conv).await,
+        1,
+        "exactly one compaction, triggered by turn 2's over-threshold anchor"
+    );
+
+    let reqs = fake.requests();
+    let summarize_req = &reqs[2];
+    let post_compaction_req = &reqs[3];
+    assert_eq!(
+        summarize_req.system.as_deref(),
+        Some(SUMMARIZE_SYSTEM_PROMPT)
+    );
+
+    // (a) Neither request ever shows one half of the group without the
+    // other.
+    assert!(
+        group_is_atomic(summarize_req, &["c1", "c2"]),
+        "the summarize request must never split the group"
+    );
+    assert!(
+        group_is_atomic(post_compaction_req, &["c1", "c2"]),
+        "the post-compaction main request must never split the group"
+    );
+    // Not vacuous: the group is folded whole into the summarize request
+    // (the huge c1 argument pushes the tail-from-just-after-the-group's-own
+    // row over budget, so `choose_cut` walks past the whole group rather
+    // than stopping inside it).
+    let has_c1_tool_use = |req: &CompletionRequest| {
+        req.messages.iter().any(|m| {
+            m.content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|b| b["type"] == "tool_use" && b["id"].as_str() == Some("c1"))
+        })
+    };
+    assert!(
+        has_c1_tool_use(summarize_req),
+        "the summarize request must actually carry the group, not vacuously lack it"
+    );
+    assert!(
+        !has_c1_tool_use(post_compaction_req),
+        "the group was folded into the summary, so it must not also still be in the tail"
+    );
+
+    // (b) Every tool_result in the post-compaction request pairs with a
+    // tool_use on the nearest preceding assistant message (vacuously true
+    // here, since the whole group -- tool_use and tool_results alike --
+    // was folded away together; this still guards against a stray,
+    // unpaired tool row slipping through).
+    assert_tool_results_are_paired(&post_compaction_req.messages);
+}
+
+/// Positive control for the test above: the identical group, scripted with
+/// no threshold crossing at all. No compaction, and the full group reaches
+/// the request right after it, byte-present.
+#[tokio::test]
+async fn a_multi_tool_group_is_present_whole_when_never_compacted() {
+    let (pool, _container) = test_pool().await;
+    let (mia, conv) = setup_conv(&pool, "chan-k").await;
+    insert_tool(&pool, "tool_a").await;
+    insert_tool(&pool, "tool_b").await;
+    grant(&pool, &mia, "chan-k", "tool:tool_a").await;
+    grant(&pool, &mia, "chan-k", "tool:tool_b").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "tool_a".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "a-result"}], "isError": false}),
+        ),
+    );
+    canned.insert(
+        "tool_b".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "b-result"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 1_000,
+            },
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "tool_a".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "tool_b".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        // Well under threshold: no compaction anywhere in this test.
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, mia, "chan-k", "t-1"), "go").await;
+
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+    assert_eq!(text, "done");
+
+    assert_eq!(
+        summary_count(&pool, conv).await,
+        0,
+        "under threshold: no compaction"
+    );
+
+    let reqs = fake.requests();
+    let last = reqs.last().expect("a request was sent");
+    assert!(
+        group_is_atomic(last, &["c1", "c2"]),
+        "the group must never be split"
+    );
+    assert!(
+        last.messages.iter().any(|m| {
+            m.content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|b| b["type"] == "tool_use" && b["id"].as_str() == Some("c1"))
+        }),
+        "the full group must actually be present when nothing was ever compacted"
+    );
+    assert_tool_results_are_paired(&last.messages);
+}
+
 #[tokio::test]
 async fn a_failed_summarize_call_is_a_turn_error_and_writes_no_summary() {
     let (pool, _container) = test_pool().await;
