@@ -836,6 +836,193 @@ async fn a_multi_tool_group_is_present_whole_when_never_compacted() {
     assert_tool_results_are_paired(&last.messages);
 }
 
+/// Coordinator follow-up #18: an `Err` out of `run_one_tool_call` (a real
+/// infra failure -- quota DB, authorization, a JobRunner error, a
+/// capability client error -- as opposed to a `JobResult::Error`, which is
+/// already an `isError` result) used to propagate straight out of the tool
+/// loop via `?`, AFTER the assistant row carrying every `tool_use` block of
+/// this response was already persisted but BEFORE any of their
+/// `tool_result` rows were. A later turn's `load_context` then hands the
+/// LLM an assistant `tool_use` with no paired `tool_result`, which the
+/// Anthropic API rejects -- the conversation is wedged permanently.
+///
+/// `tool_bad` has no canned result, so `FakeJobRunner::run` returns `Err`
+/// for it (`crates/coordinator/src/jobs/fake.rs`) -- it goes FIRST so
+/// `tool_ok` (which IS canned, and would otherwise succeed) is the
+/// "remaining, not-yet-run" id the fix must also cover.
+#[tokio::test]
+async fn an_orphaned_tool_use_gets_synthetic_error_results_and_the_turn_errors() {
+    let (pool, _container) = test_pool().await;
+    let (pat, conv) = setup_conv(&pool, "chan-orphan").await;
+    insert_tool(&pool, "tool_ok").await;
+    insert_tool(&pool, "tool_bad").await;
+    grant(&pool, &pat, "chan-orphan", "tool:tool_ok").await;
+    grant(&pool, &pat, "chan-orphan", "tool:tool_bad").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "tool_ok".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "ok-result"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "tool_bad".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "tool_ok".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        // Turn 2's main call -- reached only if turn 1 left the
+        // conversation in a state a later turn can still load and prompt
+        // with, rather than permanently wedged.
+        reply("recovered", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, pat, "chan-orphan", "t-1"), "go").await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error.as_deref(), Some(TURN_ERROR_MESSAGE));
+
+    // Both c1 (the call that actually failed) and c2 (never reached) must
+    // now have a tool_result row, both synthetic errors, in the database.
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool' ORDER BY id",
+    )
+    .bind(conv.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "both c1 and c2 must have a tool_result row");
+    for (row, expected_id) in rows.iter().zip(["c1", "c2"]) {
+        let block = &row[0];
+        assert_eq!(block["type"], "tool_result");
+        assert_eq!(block["tool_use_id"], expected_id);
+        assert_eq!(block["is_error"], true);
+        let text = block["content"]
+            .as_str()
+            .expect("tool_result content is a string");
+        assert!(
+            !text.contains("no canned result"),
+            "the model-visible text must never contain the internal JobRunner error, got {text:?}"
+        );
+        assert!(
+            !text.is_empty(),
+            "the model-visible text must be the generic fixed message"
+        );
+    }
+
+    // Turn 2 on the same conversation: its LLM request must satisfy the
+    // pairing invariant `assert_tool_results_are_paired` enforces, and the
+    // turn must actually complete -- not still be wedged.
+    run(&deps, turn_ctx(conv, pat, "chan-orphan", "t-2"), "again").await;
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None, "turn 2 must complete, not still be wedged");
+    assert_eq!(text, "recovered");
+    let reqs = fake.requests();
+    assert_tool_results_are_paired(&reqs.last().expect("a request was sent").messages);
+}
+
+/// Positive control for the test above: the identical two-tool-call shape,
+/// both canned to succeed. Neither result is a synthetic error -- the fix
+/// must not touch the success path.
+#[tokio::test]
+async fn both_tools_canned_produce_real_not_synthetic_results() {
+    let (pool, _container) = test_pool().await;
+    let (pat, conv) = setup_conv(&pool, "chan-orphan-control").await;
+    insert_tool(&pool, "tool_a").await;
+    insert_tool(&pool, "tool_b").await;
+    grant(&pool, &pat, "chan-orphan-control", "tool:tool_a").await;
+    grant(&pool, &pat, "chan-orphan-control", "tool:tool_b").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "tool_a".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "a-result"}], "isError": false}),
+        ),
+    );
+    canned.insert(
+        "tool_b".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "b-result"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "tool_a".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "c2".to_string(),
+                name: "tool_b".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(
+        &deps,
+        turn_ctx(conv, pat, "chan-orphan-control", "t-1"),
+        "go",
+    )
+    .await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool' ORDER BY id",
+    )
+    .bind(conv.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0]["is_error"], false);
+    assert_eq!(rows[0][0]["content"], "a-result");
+    assert_eq!(rows[1][0]["is_error"], false);
+    assert_eq!(rows[1][0]["content"], "b-result");
+}
+
 #[tokio::test]
 async fn a_failed_summarize_call_is_a_turn_error_and_writes_no_summary() {
     let (pool, _container) = test_pool().await;

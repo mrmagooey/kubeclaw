@@ -169,6 +169,25 @@ fn tool_result_block(tool_use_id: &str, result: &serde_json::Value) -> serde_jso
     })
 }
 
+/// The fixed, generic text put in a synthetic `tool_result` when
+/// `run_one_tool_call` errors mid-batch (see the tool loop in
+/// `run_turn_body` below) -- never the triggering error's own text: an
+/// internal failure (quota DB, authorization, a JobRunner error, a
+/// capability client) must not reach the model, same rule
+/// `TURN_ERROR_MESSAGE` already enforces for the channel.
+const TOOL_CALL_FAILED_MESSAGE: &str = "tool call failed before completing";
+
+/// The MCP-shaped `isError` result persisted for every `tool_use` id that
+/// is left unanswered when `run_one_tool_call` errors mid-batch -- same
+/// `{"content": [...], "isError": true}` shape `run_one_tool_call`'s own
+/// deny paths return, so `tool_result_block` handles it identically.
+fn synthetic_tool_error_result() -> serde_json::Value {
+    serde_json::json!({
+        "content": [{"type": "text", "text": TOOL_CALL_FAILED_MESSAGE}],
+        "isError": true,
+    })
+}
+
 async fn run_one_tool_call(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -236,13 +255,16 @@ async fn run_one_tool_call(
             };
             // Logged here, not just propagated: an unexpected JobRunner
             // error (as opposed to a JobResult::Error/Timeout, both handled
-            // above) ends the whole turn via `?`, and `anyhow::Error`'s
-            // `Display` (what the channel and `send_end` ultimately see)
-            // only shows the outermost `.context(...)` message, dropping
-            // the underlying cause. This is the one place that cause is
-            // still available, so it goes to the server log before it's
-            // lost -- exactly what made a real cluster failure here
-            // (Task 10) take multiple rebuild cycles to diagnose.
+            // above) ends the whole turn via `?` -- after the tool loop in
+            // `run_turn_body` persists a synthetic `isError` result for
+            // this and every not-yet-run `tool_use` id in the batch, so no
+            // `tool_use` is left orphaned (follow-up #18) -- and
+            // `anyhow::Error`'s `Display` (what the channel and `send_end`
+            // ultimately see) only shows the outermost `.context(...)`
+            // message, dropping the underlying cause. This is the one place
+            // that cause is still available, so it goes to the server log
+            // before it's lost -- exactly what made a real cluster failure
+            // here (Task 10) take multiple rebuild cycles to diagnose.
             let result = deps
                 .jobs
                 .run(manifest, &invocation, &ctx.principal)
@@ -670,8 +692,69 @@ async fn run_turn_body(
         // Step 9: sequential within a turn (architecture spec §5) -- a
         // model emitting parallel tool calls is a stated but unbuilt
         // upgrade path, not something either JobRunner impl exercises yet.
-        for (id, name, arguments) in tool_calls {
-            let result = run_one_tool_call(deps, ctx, &visible, &name, arguments).await?;
+        for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
+            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone()).await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    // Follow-up #18: the assistant row above is already
+                    // persisted with a `tool_use` block for every id in
+                    // `tool_calls` -- if this `?` were allowed to propagate
+                    // bare, this id and any others not yet reached in this
+                    // loop would have no paired `tool_result` in the
+                    // database. Every later turn's `load_context` would
+                    // still hand the model that unanswered `tool_use`, and
+                    // the Anthropic API rejects that -- the conversation
+                    // would be wedged permanently. So before re-raising,
+                    // give this id AND every remaining, not-yet-run id in
+                    // the batch a synthetic `isError` result, exactly as
+                    // the success path below would have, then still return
+                    // the original error -- the turn still fails today,
+                    // same as before this fix, just without leaving a
+                    // corpse behind.
+                    tracing::error!(
+                        error = ?e,
+                        turn_id = %ctx.turn_id.0,
+                        tool = %name,
+                        tool_use_id = %id,
+                        "tool call failed before completing its batch; persisting synthetic \
+                         error results for this and any remaining tool_use ids"
+                    );
+                    for (rem_id, _, _) in &tool_calls[idx..] {
+                        let synthetic_content = serde_json::json!([tool_result_block(
+                            rem_id,
+                            &synthetic_tool_error_result()
+                        )]);
+                        match append_message(
+                            &deps.pool,
+                            ctx.conversation,
+                            "tool",
+                            &synthetic_content,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(row_id) => ctxw.messages.push(StoredMessage {
+                                id: row_id,
+                                role: StoreRole::Tool,
+                                content: synthetic_content,
+                                prompt_tokens: None,
+                            }),
+                            Err(persist_err) => {
+                                // Don't mask the original error with this
+                                // one -- log and keep going, so a partial
+                                // batch is still better than none.
+                                tracing::error!(
+                                    error = ?persist_err,
+                                    tool_use_id = %rem_id,
+                                    "failed to persist synthetic tool_result after a tool call failure"
+                                );
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             // Anthropic's real content-block array for a tool result (Task
             // 10 fix): a `tool_result` block naming the `tool_use_id` it
             // answers, never the ad-hoc `{"tool_call_id":..., "name":...,
@@ -679,7 +762,7 @@ async fn run_turn_body(
             // (llm/anthropic.rs) already collapses `Role::Tool` to `"user"`
             // on the wire, matching Anthropic's convention that a tool
             // result is itself sent as a user-role message.
-            let tool_content = serde_json::json!([tool_result_block(&id, &result)]);
+            let tool_content = serde_json::json!([tool_result_block(id, &result)]);
             let tool_id =
                 append_message(&deps.pool, ctx.conversation, "tool", &tool_content, None).await?;
             ctxw.messages.push(StoredMessage {
