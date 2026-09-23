@@ -174,6 +174,18 @@ spec:
       ports:
         - protocol: TCP
           port: 5556
+    # M2d Task 1: conduit.yaml's in-cluster Matrix homeserver, added now so
+    # M2d Task 7 (the Matrix channel adapter e2e) inherits this clause
+    # without touching this file again. Same shape as the dex clause above:
+    # registration/login/room calls all go through the broker's catalog,
+    # never directly.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: conduit
+      ports:
+        - protocol: TCP
+          port: 6167
     - to:
         - podSelector:
             matchLabels:
