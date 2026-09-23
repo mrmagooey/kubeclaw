@@ -1,3 +1,4 @@
+use crate::text::scrub_nul_str;
 use crate::PrincipalId;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -114,6 +115,12 @@ pub async fn create_schedule(
             Trigger::Cron(expr) => ("cron", Some(expr), None),
             Trigger::OneShot(at) => ("one_shot", None, Some(at)),
         };
+    // `payload` is model-supplied (see this function's own doc comment
+    // above) and binds to a TEXT column -- PostgreSQL rejects a raw NUL
+    // byte outright at INSERT time (`crate::text`'s module doc), which
+    // would otherwise mean this scheduled turn silently fails to be
+    // created at all.
+    let payload = scrub_nul_str(payload);
 
     let id: uuid::Uuid = sqlx::query_scalar(
         r#"
@@ -126,7 +133,7 @@ pub async fn create_schedule(
     .bind(principal.0)
     .bind(channel_instance)
     .bind(conversation_ref)
-    .bind(payload)
+    .bind(payload.as_ref())
     .bind(trigger_kind)
     .bind(cron_expr)
     .bind(run_at)

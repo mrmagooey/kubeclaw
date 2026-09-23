@@ -91,6 +91,67 @@ async fn one_shot_schedule_round_trips_pinned_context_and_becomes_due() {
     assert!(row.failed_reason.is_none());
 }
 
+/// `payload` is model-supplied (`create_schedule`'s own doc comment) and
+/// binds to a TEXT column -- PostgreSQL rejects a raw NUL byte (U+0000) in
+/// TEXT outright at INSERT time, which used to mean the whole scheduled
+/// turn silently failed to be created. See `kubeclaw_store::text`'s
+/// `scrub_nul_str`.
+#[tokio::test]
+async fn create_schedule_scrubs_a_nul_byte_in_the_payload_to_the_replacement_character() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-nul").await;
+    let principal = seed_admin(&pool, "admin-nul", "correct horse battery staple")
+        .await
+        .unwrap();
+    let at = (Utc::now() - chrono::Duration::seconds(1)).trunc_subsecs(6);
+
+    let id = create_schedule(
+        &pool,
+        principal,
+        "chan-nul",
+        "C-1",
+        "bad\u{0}payload",
+        Trigger::OneShot(at),
+    )
+    .await
+    .expect("a NUL byte must be scrubbed, not fail the insert");
+
+    let due = due_schedules(&pool, Utc::now())
+        .await
+        .expect("query due schedules");
+    let row = due.iter().find(|r| r.id == id).expect("must be due");
+    assert_eq!(row.payload, "bad\u{FFFD}payload");
+}
+
+/// Control for the test above: a payload with no NUL byte round-trips
+/// byte-identical -- the scrub must not touch ordinary text.
+#[tokio::test]
+async fn create_schedule_with_no_nul_byte_round_trips_the_payload_unchanged() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-nul-control").await;
+    let principal = seed_admin(&pool, "admin-nul-control", "correct horse battery staple")
+        .await
+        .unwrap();
+    let at = (Utc::now() - chrono::Duration::seconds(1)).trunc_subsecs(6);
+
+    let id = create_schedule(
+        &pool,
+        principal,
+        "chan-nul-control",
+        "C-1",
+        "ordinary payload",
+        Trigger::OneShot(at),
+    )
+    .await
+    .unwrap();
+
+    let due = due_schedules(&pool, Utc::now())
+        .await
+        .expect("query due schedules");
+    let row = due.iter().find(|r| r.id == id).expect("must be due");
+    assert_eq!(row.payload, "ordinary payload");
+}
+
 #[tokio::test]
 async fn a_cron_schedule_computes_a_future_next_fire_at() {
     let (pool, _container) = test_pool().await;

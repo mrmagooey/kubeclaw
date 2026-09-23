@@ -1,5 +1,6 @@
 mod ids;
 mod seed;
+mod text;
 
 pub mod capability;
 pub mod conversation;

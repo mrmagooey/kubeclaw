@@ -248,36 +248,66 @@ bugs** — they were decided deliberately.
     text are retrievable only from the database until M2d builds retrieval,
     with no channel-side signal to the human whose own message was capped.
 21. **RESOLVED** (branch `fix/cw-followups`). Real product defect, found via
-    item 18's own NUL-byte test trigger: a tool result or user message
-    containing a raw NUL byte (U+0000) made `append_message` fail outright
-    — PostgreSQL's jsonb input rejects U+0000 at INSERT time
-    (`unsupported Unicode escape sequence`), and its TEXT columns reject it
-    too (`invalid byte sequence for encoding "UTF8": 0x00`, confirmed for
-    `insert_summary_if_newer`'s `content`) — so the entire row's content
-    was lost, not just the one character. Fixed at the single choke point
-    every caller goes through, `crates/store/src/conversation.rs`: a new
-    `scrub_nul` (recurses a `serde_json::Value` tree, replacing every
-    U+0000 in every string — object values, array items, and keys — with
-    U+FFFD, the visible Unicode replacement character, so the substitution
-    is never silent) runs inside `append_message` before every INSERT; a
-    sibling `scrub_nul_str` does the same for `insert_summary_if_newer`'s
-    plain-TEXT `content`. Covered at all three levels: unit tests for
-    `scrub_nul`/`scrub_nul_str` (nested objects/arrays/keys, plus a
-    byte-identical positive control for content with no NUL) in
-    `crates/store/src/conversation.rs`; store integration tests
-    `append_message_scrubs_a_nul_byte_to_the_replacement_character`,
-    `append_message_with_no_nul_byte_round_trips_unchanged`, and
-    `insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character`
-    in `crates/store/tests/conversation.rs`; coordinator integration test
+    item 18's own NUL-byte test trigger: attacker- or model-supplied text
+    containing a raw NUL byte (U+0000) made an INSERT fail outright —
+    PostgreSQL's jsonb input rejects U+0000 (`unsupported Unicode escape
+    sequence`), and its TEXT columns reject it too (`invalid byte sequence
+    for encoding "UTF8": 0x00`) — so the entire value was lost, not just the
+    one character. The scrub helpers (`scrub_nul` for a `serde_json::Value`
+    tree — object values, array items, and keys, replaced with U+FFFD, the
+    visible Unicode replacement character, so the substitution is never
+    silent — plus `scrub_nul_str` for a plain TEXT column, and
+    `contains_nul`, a non-allocating pre-check) now live in one shared
+    module, `crates/store/src/text.rs`, used by every scrubbing call site
+    below rather than duplicated:
+    - `conversation::append_message` (jsonb `content` — a tool result or
+      user message). Checks `contains_nul` first and only clones+scrubs
+      when it's true, so the common NUL-free case pays no extra allocation.
+    - `conversation::insert_summary_if_newer` (TEXT `content` — a
+      conversation summary).
+    - `schedule::create_schedule` (TEXT `payload` — model-supplied per its
+      own doc comment; an unscrubbed NUL here silently meant the scheduled
+      turn was never created at all).
+    - `identity::resolve_or_provision_oidc` (TEXT `provider`/`subject` —
+      narrower trust boundary, a verified OIDC token, but the same
+      failure). Scrubbed ONCE up front and reused for both the
+      `resolve_principal` lookup and the `identity`/`user` INSERTs, not
+      just the INSERT alone — scrubbing only at INSERT would mean a
+      subject containing a NUL byte never matches its own
+      previously-provisioned row on a later sign-in, silently provisioning
+      a fresh duplicate principal every time. `resolve_principal` itself
+      (`lib.rs`) was deliberately left unchanged: its other caller
+      (`channel::mod`'s native-identity lookup, `crates/coordinator/src/
+      channel/mod.rs` ~line 329) is read-only — it never inserts into
+      `identity` — so there is no INSERT path for it to disagree with; a
+      NUL there still errors the lookup query itself, which the caller
+      already turns into a clean, logged turn rejection (`"looking up
+      identity failed"`), not silent data loss. Left as-is; flagged here in
+      case a future INSERT path is added on that identity kind.
+
+    Covered at all three levels: unit tests for `scrub_nul`/`scrub_nul_str`/
+    `contains_nul` (nested objects/arrays/keys, byte-identical positive
+    controls) in `crates/store/src/text.rs`; store integration tests in
+    `crates/store/tests/conversation.rs` (`append_message_scrubs_a_nul_byte_
+    to_the_replacement_character` + control,
+    `insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character`),
+    `crates/store/tests/schedule.rs`
+    (`create_schedule_scrubs_a_nul_byte_in_the_payload_to_the_replacement_character`
+    + control), and `crates/store/tests/identity.rs`
+    (`a_subject_containing_nul_provisions_once_and_resolves_consistently` —
+    presents the same NUL-containing identity twice and requires the SAME
+    principal back, directly proving lookup/insert consistency); coordinator
+    integration test
     `a_tool_result_containing_nul_is_persisted_with_a_replacement_character`
     in `crates/coordinator/tests/context_window.rs` (the turn completes
-    normally, the tool row holds the real text with U+FFFD, not a
-    synthetic error). e2e was judged impractical (would need a channel
-    adapter test harness that can send a raw NUL byte over the wire) and
-    not attempted. Mutation-verified: removing `append_message`'s
-    `scrub_nul` call made both the store and coordinator NUL tests fail
-    for the right reason (the same Postgres rejection errors above);
-    restored byte-identically (`md5sum` matched before/after).
+    normally, the tool row holds the real text with U+FFFD, not a synthetic
+    error). e2e was judged impractical (would need a channel adapter test
+    harness that can put a raw NUL byte on the wire) and not attempted.
+    Mutation-verified per call site (`append_message`'s and
+    `create_schedule`'s scrub calls each independently removed, each time
+    confirming the relevant test(s) fail for the right reason — the same
+    Postgres rejection errors above — then restored byte-identically,
+    `md5sum` matched before/after each time).
 
 ---
 

@@ -286,3 +286,43 @@ async fn two_issuers_asserting_the_same_subject_string_are_different_principals(
         .expect("okta again");
     assert_eq!(a, a2);
 }
+
+/// `subject` (and `provider`, derived from `issuer`) come from a verified
+/// OIDC token -- a narrower trust boundary than a tool result or a
+/// schedule payload, but the same underlying failure: PostgreSQL rejects a
+/// raw NUL byte in a TEXT column outright at INSERT time. Scrubbing must
+/// happen consistently on BOTH the lookup and the INSERT: if only the
+/// INSERT scrubbed, a subject containing a NUL byte would never match its
+/// own previously-provisioned row on a second sign-in (the lookup would
+/// still carry the raw byte), silently provisioning a fresh duplicate
+/// principal every time instead of resolving to the one already created.
+/// This test presents the exact same (unscrubbed) identity twice and
+/// requires the second call to resolve, not re-provision -- the same shape
+/// as `an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent`
+/// above, just with a NUL byte in the subject.
+#[tokio::test]
+async fn a_subject_containing_nul_provisions_once_and_resolves_consistently() {
+    let (pool, _c) = test_pool().await;
+    let id = oidc("okta", "sub\u{0}one", None);
+
+    let p = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("a NUL byte must be scrubbed, not fail the insert");
+
+    let p2 = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("resolve");
+    assert_eq!(
+        p, p2,
+        "a subject containing a NUL byte must resolve consistently, not provision a fresh \
+         duplicate on every sign-in"
+    );
+
+    let stored_subject: String =
+        sqlx::query_scalar(r#"SELECT subject FROM identity WHERE user_id = $1"#)
+            .bind(p.0)
+            .fetch_one(&pool)
+            .await
+            .expect("stored identity row");
+    assert_eq!(stored_subject, "sub\u{FFFD}one");
+}

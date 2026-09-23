@@ -1,6 +1,7 @@
 //! Identity reconciliation: mapping a verified external identity onto this
 //! system's own principals and group memberships.
 
+use crate::text::scrub_nul_str;
 use crate::PrincipalId;
 use sqlx::PgPool;
 
@@ -119,9 +120,23 @@ pub async fn resolve_or_provision_oidc(
     pool: &PgPool,
     identity: &VerifiedOidcIdentity,
 ) -> anyhow::Result<PrincipalId> {
-    let provider = format!("oidc:{}", identity.issuer);
+    // Scrubbed ONCE, up front, and used everywhere below -- the lookup
+    // immediately after this and the INSERT further down (if this subject
+    // has never been seen) must agree on the exact same value. A verified
+    // OIDC token is a narrower trust boundary than a tool result or a
+    // schedule payload, but PostgreSQL still rejects a raw NUL byte in
+    // these TEXT columns outright at INSERT time (`crate::text`'s module
+    // doc), and scrubbing only at INSERT (not at lookup too) would mean a
+    // subject containing one never matches its own previously-provisioned
+    // row on a second sign-in -- silently provisioning a fresh duplicate
+    // principal every time instead of resolving to the one already
+    // created. `resolve_principal` (lib.rs) itself is not changed: its
+    // other caller (`channel::mod`'s native-identity lookup) never inserts
+    // into `identity`, so there is no INSERT path for it to disagree with.
+    let provider = scrub_nul_str(&format!("oidc:{}", identity.issuer)).into_owned();
+    let subject = scrub_nul_str(&identity.subject).into_owned();
 
-    if let Some(existing) = crate::resolve_principal(pool, &provider, &identity.subject).await? {
+    if let Some(existing) = crate::resolve_principal(pool, &provider, &subject).await? {
         return Ok(existing);
     }
 
@@ -139,7 +154,7 @@ pub async fn resolve_or_provision_oidc(
             tracing::warn!(
                 existing_user_id = %existing_id,
                 provider = %provider,
-                subject = %identity.subject,
+                subject = %subject,
                 "provisioning a new user for an OIDC subject whose email matches an existing \
                  account; the two are NOT linked automatically. If they are the same person, \
                  link them deliberately -- linking on an email claim would let an issuer claim \
@@ -153,13 +168,13 @@ pub async fn resolve_or_provision_oidc(
         r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
     )
     .bind(user_id)
-    .bind(format!("{provider}:{}", identity.subject))
+    .bind(format!("{provider}:{subject}"))
     .bind(identity.email.as_deref())
     .execute(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
         .bind(&provider)
-        .bind(&identity.subject)
+        .bind(&subject)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
