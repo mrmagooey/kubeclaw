@@ -81,7 +81,7 @@ ordering the same column.
 ## 4. Store API (`crates/store/src/conversation.rs`)
 
 - `load_context(pool, conv) -> anyhow::Result<LoadedContext>`, where
-  `LoadedContext { summary: Option<Summary { content, covers_through }>, messages: Vec<StoredMessage { id, role, content, prompt_tokens }> }`.
+  `LoadedContext { summary: Option<Summary { content, covers_through, inserted_after }>, messages: Vec<StoredMessage { id, role, content, prompt_tokens }> }`.
   `messages` holds the rows after the latest summary's `covers_through`, in
   `id` order. It is one query for the summary and one for the tail.
 - `append_message(pool, conv, role, content, prompt_tokens: Option<i32>) -> anyhow::Result<i64>`
@@ -137,7 +137,18 @@ token is treated as 4 chars throughout.
   pre-compaction prompt. Using it would make every estimate after a
   compaction look over the threshold, re-trigger compaction on every call,
   and end in the D11b failure. With no summary, any assistant row
-  qualifies. The estimate is that value plus chars/4 of the messages rendered
+  qualifies.
+
+  *Concurrent turns.* A second turn can load its context before another
+  turn's summary insert commits, then append its assistant row afterwards.
+  That row's id is > `inserted_after`, but it was measured against the
+  larger, pre-summary prompt. This is safe in direction: a summary only ever
+  replaces content with less content covering the same messages, so a stale
+  anchor can only **over**-estimate. The worst case is one extra compaction,
+  corrected on the next measured call. It is the same class of error as
+  accepted risk 0.
+
+  The estimate is that value plus chars/4 of the messages rendered
   after it, plus chars/4 of this turn's injected hook context. With no
   anchor, it is chars/4 over the whole rendered prompt, including the framed
   summary.
@@ -182,7 +193,9 @@ LLM call it does the following:
       not the whole history.
    3. `insert_summary_if_newer(conv, text, tail[cut-1].id, e)`. On `false`,
       do nothing more: another turn won.
-   4. Reload `LoadedContext` and rebuild `prompt`. The in-memory transcript
+   4. On `true`, emit `tracing::info!` with the conversation id,
+      `covers_through` and the triggering estimate.
+   5. Reload `LoadedContext` and rebuild `prompt`. The in-memory transcript
       is always rebuilt from the database after a compaction, so it cannot
       drift from what later turns will load.
 3. If the estimate is still `> 0.75·W`, fail the turn:
@@ -202,7 +215,9 @@ reach is:
   (≤ 4096) and its tool-result group (≤ W/8),
 - plus injected hook context and tool definitions.
 
-That is ≈ 6.2K + W/4 + hooks + tool defs. It stays under 0.75·W while
+That is ≈ 6.2K + W/4 + hooks + tool defs. This is deliberately
+conservative: the minimal tail is either one user message or one assistant
+row plus its group, never both, so the true floor is ≈ 6.2K + W/8. It stays under 0.75·W while
 hooks + tool defs < 0.5·W − 6.2K, which is ≈ 25.8K at the 64K minimum
 window and ≈ 93.8K at the 200K default. Step 3's failure is therefore a
 genuine anomaly (pathological hook context or tool catalog), not a routine
@@ -212,6 +227,11 @@ path.
 error, exactly like any other `run_turn_body` error. The wire gets the
 generic `TURN_ERROR_MESSAGE` and the log gets the detail. There is **no**
 fallback to dropping messages, because that would be silent truncation.
+
+A failed compaction leaves no `conversation_summary` row. It is recorded
+only by the error log line, like every other non-authorization internal
+failure in this codebase. The table audits compactions that happened, not
+attempts.
 
 **Quota** (D8). The summarize call is part of the turn and is not charged
 separately. `llm_turn` counts turns, not tokens.
@@ -279,6 +299,11 @@ test.**
   the request. Above: a summary row exists; the next request starts with the
   framed summary; the folded messages are absent from it; and the originals
   are still in `message`.
+- **Racing turn:** turn B's LLM call is in flight while turn A inserts a
+  summary. B's assistant row, measured without the summary, becomes the
+  anchor. The next estimate over-estimates, so at most one extra compaction
+  happens. It never under-estimates, and there is no loop: the call after
+  that uses a correctly measured anchor.
 - **v1 regression:** a later turn, well below the threshold, still starts
   with the framed summary.
 - **No compaction loop:** the turn right after a compaction (the scripted
@@ -325,5 +350,7 @@ message, not a summary.
    25% headroom covers it, and the next measured usage corrects it.
 3. **Duplicate summarization.** Two turns racing can both summarize (D9).
    One insert wins; the other call is wasted cost.
-4. **Retrieval of capped content.** Capped tool results and user text are
-   retrievable only from the database until M2d builds retrieval.
+4. **Capped content.** Capped tool results and user text are retrievable
+   only from the database until M2d builds retrieval. A human whose own
+   oversized message was capped gets no channel-side signal: only the model
+   (via the in-band marker) and the database show it.
