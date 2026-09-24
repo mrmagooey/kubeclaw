@@ -332,6 +332,16 @@ async fn handle_sync_response(
     handle_rooms(cfg, http, body).await;
 
     for msg in messages_from_sync(body, &cfg.bot_user_id) {
+        // e2e observability only (M2d Task 7 fix round 1, quality review
+        // Important #2): the adapter has no visibility into whether the
+        // coordinator's own dedupe gate (M7, `inbound_seen`) accepts or
+        // drops what it forwards here -- this is the only point in this
+        // process where "we are about to forward event X" is knowable at
+        // all, which a live test needs positive evidence of (e.g. to prove
+        // a post-restart initial sync actually replayed a specific event,
+        // rather than inferring it from a timed sleep). Event id only,
+        // never the message body.
+        tracing::info!(event_id = %msg.event_id, room_id = %msg.room_id, "forwarding matrix message to the coordinator");
         if outbox_tx.send(to_inbound(&msg)).await.is_err() {
             return SyncStep::Shutdown;
         }

@@ -337,6 +337,14 @@ bugs** — they were decided deliberately.
     legitimate messages.
 28. Per-user RBAC requires an operator to link each mxid. Until then,
     unlinked users share the anonymous principal and its grants and quota.
+29. **e2e-only:** `e2e/tests/matrix.rs` registers a fresh, uniquely-named
+    Matrix account and room on the long-lived dev cluster's Conduit every
+    run (per-run pid+millis suffix), and never deletes them. No collision
+    risk (names never repeat), but they accumulate on that homeserver's own
+    storage indefinitely between `cluster-up.sh` runs — cleared only when
+    the `conduit` pod itself restarts (`emptyDir` data volume,
+    `conduit.yaml`), same as every other piece of this e2e cluster's
+    accumulated state.
 
 ### Matrix bot provisioning runbook (M16)
 

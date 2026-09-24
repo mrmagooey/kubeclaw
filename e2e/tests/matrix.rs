@@ -53,6 +53,35 @@ fn wait_for_ready(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Polls `deployment/<deployment>`'s current logs until they contain
+/// `needle`, or bails with the last-observed log tail on timeout. Fix
+/// round 1 (quality review, Important #2): a fixed sleep before reading
+/// `inbound_seen` is vacuous on a slow cluster -- it can read the table
+/// before the replay this test is trying to prove even happened. This
+/// polls for POSITIVE evidence the event was actually re-forwarded (the
+/// adapter's own `event_id=...` log line, added for exactly this --
+/// reference/channel-matrix/src/main.rs's `handle_sync_response`) before
+/// any assertion about dedupe runs at all.
+fn wait_for_log_line(deployment: &str, needle: &str, budget: Duration) -> Result<()> {
+    let deadline = Instant::now() + budget;
+    let mut last_logs = String::new();
+    loop {
+        if let Ok(logs) = deployment_logs(deployment) {
+            if logs.contains(needle) {
+                return Ok(());
+            }
+            last_logs = logs;
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {budget:?} waiting for deployment/{deployment}'s logs to \
+                 contain {needle:?} -- last observed logs:\n{last_logs}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 // ---------- misc process helpers ----------
 
 /// Shells out to the system `base64 -d` rather than adding a dependency
@@ -94,43 +123,9 @@ fn conduit_registration_token() -> Result<String> {
     base64_decode(encoded.trim())
 }
 
-/// Runs the real `kubeclaw-admin` binary against `admin_addr` -- identical
-/// helper to `identity.rs`'s own `run_admin_cli`, duplicated rather than
-/// shared (this crate's other near-duplicate seed functions document the
-/// same reasoning: a one-off test binary is cheaper than a shared surface
-/// for a handful of call sites).
-fn run_admin_cli(
-    binary: &std::path::Path,
-    admin_addr: &str,
-    args: &[&str],
-    stdin_input: Option<&str>,
-) -> Result<(bool, String, String)> {
-    let mut cmd = Command::new(binary);
-    cmd.arg("--url").arg(admin_addr).args(args);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.stdin(if stdin_input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    let mut child = cmd.spawn().context("failed to spawn kubeclaw-admin")?;
-    if let Some(input) = stdin_input {
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(input.as_bytes())
-            .context("failed to write kubeclaw-admin stdin")?;
-    }
-    let out = child
-        .wait_with_output()
-        .context("failed to wait for kubeclaw-admin")?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    ))
-}
+// `run_admin_cli` lives in support/mod.rs (M2d Task 7 fix round 1: was
+// duplicated here and in identity.rs; moved to the shared module instead
+// of copy-pasted a second time).
 
 // ---------- Matrix client-server helpers, driven directly against Conduit ----------
 //
@@ -426,9 +421,16 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     // ---------- 2. the bot's real access token becomes the broker's secret ----------
     patch_secret_string("broker-credentials", "matrix-bot-token", &bot_token)
         .context("seeding the bot's access token into broker-credentials")?;
-    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
+    // `restart_deployment_and_wait_stable`, not a bare `rollout restart` +
+    // `rollout status`: fix round 1 (Important #1) -- `rollout status`
+    // alone only guarantees the NEW broker pod is available, not that the
+    // OLD one (still serving the stale, pre-patch `matrix-bot-token`) has
+    // finished terminating. `bring_up_broker_and_coordinator` hit this
+    // exact race first (support/mod.rs's own comment); this restart needed
+    // the identical guard, not a weaker one, since a request racing the
+    // old pod here would get proxied with the wrong bot credential.
+    restart_deployment_and_wait_stable("broker", "app=broker")
         .context("restarting the broker after seeding matrix-bot-token")?;
-    wait_for_ready("broker")?;
 
     // ---------- 3. the channel_manifest + channel_instance, forced to matrix_event ----------
     psql_scalar(&format!(
@@ -554,7 +556,8 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     .context("the bot never joined alice's room within 60s")?;
 
     // ---------- 7. alice sends "hello"; wait for the bot's echoed reply ----------
-    send_text(&client, &conduit_base, &alice_token, &room_id, "txn-hello", "hello")?;
+    let hello_event_id =
+        send_text(&client, &conduit_base, &alice_token, &room_id, "txn-hello", "hello")?;
     poll_sync_until(&client, &conduit_base, &alice_token, &mut cursor, Duration::from_secs(90), |ev| {
         ev["type"] == "m.room.message"
             && ev["sender"] == bot_mxid.as_str()
@@ -601,16 +604,26 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/channel-matrix"])
         .context("restarting channel-matrix to force a replay of its initial sync")?;
     wait_for_ready("channel-matrix")?;
-    // `timeout=0` initial syncs are non-blocking; this margin covers
-    // reconnect + one broker round trip, not a long-poll.
-    std::thread::sleep(Duration::from_secs(8));
+    // Fix round 1 (quality review, Important #2): wait for POSITIVE
+    // evidence the restarted adapter actually re-forwarded "hello" --
+    // its own `event_id=...` log line -- rather than a fixed sleep that
+    // can (on a slow cluster) read `inbound_seen` before the replay has
+    // even happened, passing vacuously. `channel-matrix.yaml`'s own
+    // `strategy: Recreate` means this is a genuinely fresh pod with no
+    // log history of its own, so finding `hello_event_id` in ITS logs is
+    // unambiguous evidence of a replay, not a stale line surviving from
+    // the original send.
+    wait_for_log_line("channel-matrix", &hello_event_id, Duration::from_secs(30)).context(
+        "the restarted adapter never re-forwarded 'hello' -- can't prove dedupe held under a \
+         real replay, not just a passing message count",
+    )?;
     let inbound_after_restart = psql_scalar(&format!(
         "SELECT count(*) FROM inbound_seen WHERE channel_instance_id = '{MATRIX_CHANNEL_INSTANCE}'"
     ))?;
     assert_eq!(
         inbound_after_restart, "1",
-        "the adapter's post-restart initial sync must replay 'hello', and it must be deduped, \
-         not started as a second turn"
+        "the adapter's post-restart initial sync replayed 'hello' (confirmed via its log line \
+         above), and it must have been deduped, not started as a second turn"
     );
 
     // ---------- 8. link alice's mxid to the seeded user, then "again" ----------
@@ -657,7 +670,8 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         bail!("kubeclaw-admin link-identity failed: {stderr}");
     }
 
-    send_text(&client, &conduit_base, &alice_token, &room_id, "txn-again", "again")?;
+    let again_event_id =
+        send_text(&client, &conduit_base, &alice_token, &room_id, "txn-again", "again")?;
     poll_sync_until(&client, &conduit_base, &alice_token, &mut cursor, Duration::from_secs(90), |ev| {
         ev["type"] == "m.room.message"
             && ev["sender"] == bot_mxid.as_str()
@@ -694,6 +708,29 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     assert_eq!(
         inbound_final, "2",
         "exactly two distinct messages alice sent, no duplicates despite the mid-test adapter restart"
+    );
+
+    // Fix round 1 (spec review #3): the dedupe keys themselves must be the
+    // REAL, homeserver-issued Matrix event ids `/send` returned -- proving
+    // `dedupe_key` (crates/coordinator/src/channel/mod.rs's `dedupe_key`,
+    // M2d spec §4 M7) came from the coordinator's own VERIFIED event,
+    // never the adapter's `idempotency_key` claim (`to_inbound` sets both
+    // to the same event_id, so this doesn't distinguish those two by
+    // itself -- but it does rule out a dedupe key that's an adapter-
+    // invented value, a txn id, or anything else structurally different
+    // from what Conduit actually assigned).
+    let dedupe_keys = psql_scalar(&format!(
+        "SELECT string_agg(dedupe_key, ',' ORDER BY dedupe_key) FROM inbound_seen \
+         WHERE channel_instance_id = '{MATRIX_CHANNEL_INSTANCE}'"
+    ))?;
+    let mut observed: Vec<&str> = dedupe_keys.split(',').collect();
+    observed.sort_unstable();
+    let mut expected = vec![hello_event_id.as_str(), again_event_id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(
+        observed, expected,
+        "inbound_seen's dedupe keys must be exactly the two real Matrix event ids /send \
+         returned, not the adapter's own idempotency_key or anything else"
     );
 
     Ok(())

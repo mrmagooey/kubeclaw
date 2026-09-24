@@ -27,8 +27,6 @@
 // egress.rs's own header reasoning, which applies identically here).
 mod support;
 
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -215,42 +213,10 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
 }
 
 // ---------- test 1b: the kubeclaw-admin CLI against the live cluster ----------
-
-/// Runs the real `kubeclaw-admin` binary against `admin_addr`, feeding
-/// `stdin_input` (if any) and returning (success, stdout, stderr) each
-/// trimmed of surrounding whitespace.
-fn run_admin_cli(
-    binary: &std::path::Path,
-    admin_addr: &str,
-    args: &[&str],
-    stdin_input: Option<&str>,
-) -> Result<(bool, String, String)> {
-    let mut cmd = Command::new(binary);
-    cmd.arg("--url").arg(admin_addr).args(args);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd.stdin(if stdin_input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    let mut child = cmd.spawn().context("failed to spawn kubeclaw-admin")?;
-    if let Some(input) = stdin_input {
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(input.as_bytes())
-            .context("failed to write kubeclaw-admin stdin")?;
-    }
-    let out = child
-        .wait_with_output()
-        .context("failed to wait for kubeclaw-admin")?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    ))
-}
+//
+// `run_admin_cli` lives in support/mod.rs (M2d Task 7 fix round 1: was
+// duplicated here and in matrix.rs; moved to the shared module instead of
+// copy-pasted a second time).
 
 /// Drives the `kubeclaw-admin` CLI (rather than raw `reqwest`, as test 1
 /// above does) against the live cluster's admin surface: `login

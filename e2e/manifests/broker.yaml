@@ -23,6 +23,20 @@
 # With the old name, every coordinator-issued `http_get`/`http_get_stuck`
 # Job exited 1 with `HTTP_GET_BASE_URL not set`, invisible until `turn.rs`
 # routed a real tool call through the catalog for the first time.
+#
+# M2d Task 7: `matrix-client` and `matrix-verify` are two SEPARATE catalog
+# entries (two separate `id`s, so two separate mintable credentials) that
+# both reference the SAME `broker-credentials`/`matrix-bot-token` secret
+# value -- deliberately. They are not split by secret VALUE (there is only
+# one bot access token) but by AUTHORIZATION SCOPE: `matrix-client` is what
+# the channel-matrix adapter's own workload token is minted against
+# (reference/channel-matrix's outbound sync/send calls); `matrix-verify` is
+# what the coordinator mints its OWN short-lived token against
+# (`crates/coordinator/src/auth/matrix.rs::MATRIX_VERIFY_CREDENTIAL`) to
+# re-fetch a claimed event for verification. A workload holding only the
+# `matrix-client` credential cannot spend `matrix-verify`, and vice versa,
+# even though the broker proxies both to the identical upstream with the
+# identical stamped header.
 apiVersion: v1
 kind: ConfigMap
 metadata:
