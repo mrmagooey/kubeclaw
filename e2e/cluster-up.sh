@@ -10,6 +10,7 @@ TOOL_CRATE_DIR="reference/tool-http-get"
 FAKE_LLM_CRATE_DIR="reference/fake-llm"
 CAPABILITY_CRATE_DIR="reference/capability-echo"
 CHANNEL_WEB_CRATE_DIR="reference/channel-web"
+CHANNEL_MATRIX_CRATE_DIR="reference/channel-matrix"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -57,6 +58,8 @@ docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Doc
 # reference/channel-web path-depends on kubeclaw-proto (TOKEN_HEADER, the
 # channel gRPC protocol), same as reference/channel-http -- repo root context.
 docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+# reference/channel-matrix path-depends on kubeclaw-proto too -- repo root context.
+docker build -t kubeclaw-channel-matrix:e2e -f "${REPO_ROOT}/${CHANNEL_MATRIX_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
