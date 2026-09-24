@@ -337,15 +337,30 @@ impl std::error::Error for EmptyField {}
 /// `channel:<instance-id>` with a non-empty instance id. See
 /// `InvalidProvider`'s doc comment for why `oidc:` (and everything else)
 /// is rejected here rather than merely discouraged.
+///
+/// The match is exact and case-sensitive on the literal `channel:` prefix
+/// (`Channel:matrix` and a leading-whitespace ` channel:matrix` both fail
+/// `strip_prefix` outright, falling into the `_` arm below), and the
+/// instance id itself is trimmed before the emptiness check so a
+/// whitespace-only instance (`channel: `, i.e. a single trailing space) is
+/// rejected the same as a truly empty one -- the raw provider string
+/// itself is never altered, only what this check looks at.
 fn require_channel_provider(provider: &str) -> Result<(), InvalidProvider> {
     match provider.strip_prefix("channel:") {
-        Some(instance) if !instance.is_empty() => Ok(()),
+        Some(instance) if !instance.trim().is_empty() => Ok(()),
         _ => Err(InvalidProvider(provider.to_string())),
     }
 }
 
+/// Trims before checking, but only for the check -- `link_identity`/
+/// `unlink_identity` still scrub and store the caller's exact original
+/// `subject`/`username`. A whitespace-only value (` `, `\t\n`, ...) is
+/// rejected the same as a truly empty one: it is not a meaningful id, and
+/// silently accepting it would let e.g. a single-space `subject` link
+/// successfully while being indistinguishable from "empty" to every human
+/// operator who looks at it.
 fn require_nonempty(field: &'static str, value: &str) -> Result<(), EmptyField> {
-    if value.is_empty() {
+    if value.trim().is_empty() {
         Err(EmptyField(field))
     } else {
         Ok(())

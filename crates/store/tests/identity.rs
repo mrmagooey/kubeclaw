@@ -709,6 +709,126 @@ async fn linking_an_empty_subject_is_rejected() {
     );
 }
 
+/// `Channel:matrix` (wrong case on the literal prefix) is rejected -- the
+/// match against `channel:` is case-sensitive, not case-folded.
+#[tokio::test]
+async fn linking_a_provider_with_wrong_case_prefix_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "Channel:matrix", "sub", "alice")
+        .await
+        .expect_err("a wrong-case prefix must be rejected");
+    assert!(err.downcast_ref::<InvalidProvider>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "Channel:matrix", "sub")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// ` channel:matrix` (leading whitespace before the prefix) is rejected --
+/// `strip_prefix` requires the prefix to start at byte 0.
+#[tokio::test]
+async fn linking_a_provider_with_leading_whitespace_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, " channel:matrix", "sub", "alice")
+        .await
+        .expect_err("leading whitespace before the prefix must be rejected");
+    assert!(err.downcast_ref::<InvalidProvider>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, " channel:matrix", "sub")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// `channel: ` -- the prefix followed by a single space and nothing else --
+/// is a whitespace-only instance id, rejected the same as `channel:` with
+/// nothing after it at all.
+#[tokio::test]
+async fn linking_a_provider_with_a_whitespace_only_instance_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "channel: ", "sub", "alice")
+        .await
+        .expect_err("a whitespace-only instance id must be rejected");
+    assert!(err.downcast_ref::<InvalidProvider>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "channel: ", "sub")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// A whitespace-only `subject` (e.g. a single space) is rejected the same
+/// as a truly empty one -- trimmed for the check, but the check alone;
+/// `linking_an_empty_subject_is_rejected` above covers the genuinely-empty
+/// case, this is its whitespace-only sibling.
+#[tokio::test]
+async fn linking_a_whitespace_only_subject_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let err = link_identity(&pool, "channel:matrix-1", "   ", "alice")
+        .await
+        .expect_err("a whitespace-only subject must be rejected");
+    assert!(err.downcast_ref::<EmptyField>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "channel:matrix-1", "   ")
+            .await
+            .expect("resolve"),
+        None,
+        "no row must have been inserted"
+    );
+}
+
+/// A whitespace-only `username` is rejected the same as a truly empty one.
+#[tokio::test]
+async fn linking_a_whitespace_only_username_is_rejected() {
+    let (pool, _c) = test_pool().await;
+
+    let err = link_identity(&pool, "channel:matrix-1", "@alice:example.org", "   ")
+        .await
+        .expect_err("a whitespace-only username must be rejected");
+    assert!(err.downcast_ref::<EmptyField>().is_some());
+
+    assert_eq!(
+        resolve_principal(&pool, "channel:matrix-1", "@alice:example.org")
+            .await
+            .expect("resolve"),
+        None
+    );
+}
+
+/// Positive control for both whitespace-only tests above: a normal,
+/// non-whitespace subject and username are accepted -- proving the
+/// rejections above are about whitespace-only values specifically, not
+/// that `link_identity` now rejects everything.
+#[tokio::test]
+async fn linking_a_normal_subject_and_username_is_still_accepted() {
+    let (pool, _c) = test_pool().await;
+    insert_named_user(&pool, "alice").await;
+
+    let outcome = link_identity(&pool, "channel:matrix-1", "@alice:example.org", "alice")
+        .await
+        .expect("a normal subject/username must be accepted");
+    assert_eq!(outcome, LinkOutcome::Linked);
+}
+
 /// An empty `username` is rejected, with no row inserted.
 ///
 /// Must be the `EmptyField` error specifically, not merely `is_err()`: an
