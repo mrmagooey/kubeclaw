@@ -8,6 +8,7 @@
 //! rejected/forged delivery can never burn a real key.
 
 use sqlx::PgPool;
+use std::time::Duration;
 
 /// One atomic gate: `true` = first sighting (proceed); `false` = duplicate
 /// (ack and drop). Never call it before verification succeeds (spec §4).
@@ -63,4 +64,22 @@ pub async fn release_inbound_seen(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Deletes every `inbound_seen` row older than `older_than`, returning how
+/// many rows were removed. `inbound_seen` grows without bound otherwise --
+/// this table only needs to remember a dedupe key for as long as a
+/// redelivery of it is plausible (see `crate::inbound::mark_inbound_seen`'s
+/// doc comment and `coordinator::channel::INBOUND_SEEN_RETENTION`'s, which
+/// names the actual retention window and why it's fixed rather than
+/// configurable). `std::time::Duration` binds directly to a Postgres
+/// `INTERVAL` (`sqlx::postgres`'s `Type<Postgres> for std::time::Duration`),
+/// so `now() - $1` is computed by Postgres itself against its own clock,
+/// not the caller's.
+pub async fn prune_inbound_seen(pool: &PgPool, older_than: Duration) -> anyhow::Result<u64> {
+    let result = sqlx::query("DELETE FROM inbound_seen WHERE seen_at < now() - $1")
+        .bind(older_than)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
 }

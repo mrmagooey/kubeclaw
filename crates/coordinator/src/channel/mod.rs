@@ -719,6 +719,65 @@ fn dedupe_key(
     }
 }
 
+/// Retention window for `inbound_seen` rows (M2d follow-ups #3), enforced
+/// by `run_inbound_pruner` below. Comfortably above both:
+/// - Matrix's 1h freshness window (`auth::matrix::MATRIX_EVENT_MAX_AGE`) --
+///   a Matrix event older than that is already rejected by verification
+///   before it ever reaches the dedupe gate, so its dedupe row is never
+///   useful past that point either;
+/// - any realistic adapter redelivery window -- the scenario this table
+///   exists for in the first place is a reconnect resuming from a stale
+///   `since`-style cursor (this module's doc comment / `inbound.rs`'s), and
+///   7 days is far beyond any outage an operator would let run before
+///   intervening.
+///
+/// Deliberately NOT a config knob: there is no operational reason to tune
+/// this per-deployment, and a fixed constant is one less setting an
+/// operator can misconfigure into silently disabling dedupe (too short) or
+/// growing the table forever (too long/unset).
+pub const INBOUND_SEEN_RETENTION: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+const INBOUND_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Runs `kubeclaw_store::inbound::prune_inbound_seen` on a fixed hourly
+/// interval for the life of the process. `inbound_seen` gets one row per
+/// verified, deduped inbound delivery and nothing ever deletes them on its
+/// own (`release_inbound_seen` only undoes a single failed delivery) -- left
+/// unpruned, the table grows without bound for the life of the deployment.
+///
+/// Mirrors `schedule::run_scheduler`'s shape (spawned the same way, from
+/// `bin/kubeclaw-coordinator.rs`): a bare `tokio::time::interval` loop that
+/// must never let one bad tick -- an `Err` or a panic -- take the whole
+/// loop down. An operator would see nothing wrong if it did (the gRPC port
+/// stays up, every other subsystem keeps working) while this table quietly
+/// grows forever; the count is logged at `debug` (not `info`, unlike the
+/// scheduler's own tick log -- this fires every hour for the life of the
+/// process and reports nothing actionable when it succeeds) and any error
+/// or panic is logged at `warn` and swallowed, never propagated.
+pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(INBOUND_PRUNE_INTERVAL);
+    loop {
+        interval.tick().await;
+        let tick = AssertUnwindSafe(kubeclaw_store::inbound::prune_inbound_seen(
+            &pool,
+            INBOUND_SEEN_RETENTION,
+        ))
+        .catch_unwind()
+        .await;
+        match tick {
+            Ok(Ok(pruned)) => {
+                tracing::debug!(pruned, "inbound_seen prune tick");
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "prune_inbound_seen failed"),
+            Err(panic) => tracing::warn!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in inbound_seen prune tick -- recovered, pruner continuing to the next tick"
+            ),
+        }
+    }
+}
+
 /// Delivers a bare `OutboundEnd` carrying `message` as an error, for the
 /// two failure paths above that occur before a `TurnContext` (and thus
 /// `run_turn`'s own error handling) exists at all.

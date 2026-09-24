@@ -1,7 +1,8 @@
-use kubeclaw_store::inbound::{mark_inbound_seen, release_inbound_seen};
+use kubeclaw_store::inbound::{mark_inbound_seen, prune_inbound_seen, release_inbound_seen};
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::time::Duration;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -201,4 +202,102 @@ async fn releasing_a_key_under_one_instance_does_not_affect_another() {
         !b_still_seen,
         "chan-rel-b's key must be untouched by releasing chan-rel-a's"
     );
+}
+
+/// Inserts an `inbound_seen` row with an explicit `seen_at`, bypassing
+/// `mark_inbound_seen` (which always stamps `now()`) -- the only way to
+/// deterministically put a row on either side of `prune_inbound_seen`'s
+/// cutoff without a test that depends on wall-clock timing.
+async fn seed_inbound_seen_at(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+    seen_at: chrono::DateTime<chrono::Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO inbound_seen (channel_instance_id, dedupe_key, seen_at) VALUES ($1, $2, $3)",
+    )
+    .bind(channel_instance_id)
+    .bind(dedupe_key)
+    .bind(seen_at)
+    .execute(pool)
+    .await
+    .expect("seed inbound_seen row");
+}
+
+async fn inbound_seen_row_exists(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+) -> bool {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT dedupe_key FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(dedupe_key)
+    .fetch_optional(pool)
+    .await
+    .expect("query inbound_seen");
+    row.is_some()
+}
+
+/// A row older than the retention window is pruned; a fresh row is a
+/// positive control proving `prune_inbound_seen` doesn't just wipe the
+/// whole table -- it must differ from the pruned row only in `seen_at`.
+#[tokio::test]
+async fn prune_deletes_a_row_older_than_the_window_and_keeps_a_fresh_one() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-prune").await;
+
+    let window = Duration::from_secs(3600); // 1h
+    let old_seen_at = chrono::Utc::now() - chrono::Duration::hours(2);
+    seed_inbound_seen_at(&pool, "chan-prune", "old-event", old_seen_at).await;
+
+    // Control: a fresh row (seen "now", well inside the window).
+    let fresh = mark_inbound_seen(&pool, "chan-prune", "fresh-event")
+        .await
+        .expect("mark fresh row");
+    assert!(fresh);
+
+    let pruned = prune_inbound_seen(&pool, window)
+        .await
+        .expect("prune must succeed");
+    assert_eq!(
+        pruned, 1,
+        "exactly the one row older than the window must be pruned"
+    );
+
+    assert!(
+        !inbound_seen_row_exists(&pool, "chan-prune", "old-event").await,
+        "the row older than the window must be gone"
+    );
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-prune", "fresh-event").await,
+        "control: a fresh row within the window must survive"
+    );
+}
+
+/// `older_than: Duration::ZERO` is the sharpest, most deterministic case:
+/// the cutoff is "now", so any row already committed (however recently) is
+/// strictly older than it and must be pruned -- proving the comparison is
+/// `seen_at < now() - older_than`, not accidentally inverted.
+#[tokio::test]
+async fn prune_with_a_zero_window_deletes_every_existing_row() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-prune-zero").await;
+
+    mark_inbound_seen(&pool, "chan-prune-zero", "event-a")
+        .await
+        .expect("mark event-a");
+    mark_inbound_seen(&pool, "chan-prune-zero", "event-b")
+        .await
+        .expect("mark event-b");
+
+    let pruned = prune_inbound_seen(&pool, Duration::ZERO)
+        .await
+        .expect("prune must succeed");
+    assert_eq!(pruned, 2, "a zero-width window prunes every existing row");
+
+    assert!(!inbound_seen_row_exists(&pool, "chan-prune-zero", "event-a").await);
+    assert!(!inbound_seen_row_exists(&pool, "chan-prune-zero", "event-b").await);
 }
