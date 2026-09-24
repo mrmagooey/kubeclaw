@@ -10,6 +10,7 @@ TOOL_CRATE_DIR="reference/tool-http-get"
 FAKE_LLM_CRATE_DIR="reference/fake-llm"
 CAPABILITY_CRATE_DIR="reference/capability-echo"
 CHANNEL_WEB_CRATE_DIR="reference/channel-web"
+CHANNEL_MATRIX_CRATE_DIR="reference/channel-matrix"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -57,12 +58,17 @@ docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Doc
 # reference/channel-web path-depends on kubeclaw-proto (TOKEN_HEADER, the
 # channel gRPC protocol), same as reference/channel-http -- repo root context.
 docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+# reference/channel-matrix path-depends on kubeclaw-proto too -- repo root context.
+docker build -t kubeclaw-channel-matrix:e2e -f "${REPO_ROOT}/${CHANNEL_MATRIX_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
 
 echo "== pulling the real Dex OIDC provider image into minikube's docker daemon (M2c Task 8) =="
 docker pull dexidp/dex:v2.41.1
+
+echo "== pulling the real Conduit Matrix homeserver image into minikube's docker daemon (M2d Task 1) =="
+docker pull matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133
 
 echo "== seeding the upstream credentials the broker will stamp (test fixtures, not committed to git) =="
 kubectl create secret generic broker-credentials \
@@ -79,6 +85,12 @@ kubectl create secret generic postgres-credentials \
   --from-literal=database-url="postgres://kubeclaw:kubeclaw-e2e-password@postgres.${NAMESPACE}.svc.cluster.local:5432/kubeclaw" \
   --dry-run=client -o yaml | kubectl apply -f -
 
+echo "== seeding the Conduit registration token (M2d Task 1, random each run, not committed to git) =="
+kubectl create secret generic conduit-registration \
+  -n "${NAMESPACE}" \
+  --from-literal=token="$(openssl rand -hex 16)" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
 echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, capability-echo, network policy =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/echo-upstream.yaml"
@@ -92,6 +104,10 @@ kubectl apply -f "${SCRIPT_DIR}/manifests/capability-echo.yaml"
 # and channel-web's token exchange both front through the broker catalog
 # (broker.yaml's oidc-jwks/oidc-token entries).
 kubectl apply -f "${SCRIPT_DIR}/manifests/dex.yaml"
+# M2d Task 1: the real Conduit Matrix homeserver, same "prove it against
+# something that didn't come from this repo's own design" reasoning as
+# Dex above. Depends on the conduit-registration Secret seeded above.
+kubectl apply -f "${SCRIPT_DIR}/manifests/conduit.yaml"
 # Pends on the channel-web-credentials Secret (gRPC session credential +
 # broker capability token), which -- like broker.yaml's broker-signing-key
 # -- is not created here; Task 8's live-cluster e2e test setup creates it,
@@ -107,6 +123,7 @@ kubectl -n "${NAMESPACE}" rollout status deployment/echo-upstream --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/dex --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/conduit --timeout=120s
 # NOT waiting on deployment/broker, deployment/coordinator or
 # deployment/capability-echo here: broker and coordinator both mount the
 # broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/

@@ -121,10 +121,10 @@ async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
 /// same two-step insert).
 async fn insert_channel(pool: &PgPool, instance_id: &str) {
     sqlx::query(
-        r#"INSERT INTO channel_manifest (type, image, credential_mode, verified_identity)
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
            VALUES ('test-channel',
                    'ghcr.io/kubeclaw/test-channel@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
-                   'brokered', true)
+                   'brokered', 'oidc_jwt')
            ON CONFLICT (type) DO NOTHING"#,
     )
     .execute(pool)
@@ -375,6 +375,7 @@ fn test_deps(pool: PgPool) -> TurnDeps {
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc: None,
+        matrix: None,
         pool,
     }
 }

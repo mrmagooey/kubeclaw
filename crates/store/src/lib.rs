@@ -5,6 +5,7 @@ mod text;
 pub mod capability;
 pub mod conversation;
 pub mod identity;
+pub mod inbound;
 pub mod schedule;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
@@ -47,26 +48,80 @@ pub async fn resolve_principal(
     Ok(row.map(PrincipalId))
 }
 
-/// Whether this channel instance's manifest demands verified end-user
-/// identity (`channel_manifest.verified_identity`, joined through
-/// `channel_instance.type`).
+/// A channel manifest's declared verification scheme (risk 13, M2d spec
+/// §3/§4, migration `0014_channel_verification.sql`). Replaces the old
+/// `verified_identity BOOLEAN`, which could only say "does this channel
+/// require verification", not "verification against what" -- a boolean has
+/// no way to distinguish OIDC from Matrix. The coordinator dispatches on
+/// this directly (`crates/coordinator/src/channel/mod.rs`) instead of
+/// inferring a scheme from whether a `signed_payload` happens to be
+/// present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    /// No verification: identity comes from `resolve_principal` on the
+    /// channel-native identity, falling back to the shared anonymous
+    /// principal. A presented `signed_payload` has no scheme to check it
+    /// against and is rejected outright, never guessed at.
+    None,
+    /// The pre-existing OIDC ID-token path (M2c spec §2/§5):
+    /// `verify_and_resolve_oidc_principal` verifies `signed_payload` as a
+    /// JWT and provisions/reconciles the verified subject.
+    OidcJwt,
+    /// M2d's Matrix adapter (spec §4/M5): `signed_payload` is the Matrix
+    /// event_id, verified by re-fetching the event from the homeserver.
+    MatrixEvent,
+}
+
+impl Verification {
+    /// Parses the `channel_manifest.verification` column's text value.
+    /// Anything outside the three known strings is an `Err` -- the CHECK
+    /// constraint `channel_manifest_verification_check` should make that
+    /// unreachable for a row this process wrote, but a value this code
+    /// doesn't recognize must never silently become `None` (that would be
+    /// a fail-open downgrade of whatever scheme the operator intended).
+    pub fn from_db_str(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "none" => Ok(Self::None),
+            "oidc_jwt" => Ok(Self::OidcJwt),
+            "matrix_event" => Ok(Self::MatrixEvent),
+            other => anyhow::bail!("unrecognized channel_manifest.verification value: {other:?}"),
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OidcJwt => "oidc_jwt",
+            Self::MatrixEvent => "matrix_event",
+        }
+    }
+}
+
+/// This channel instance's manifest-declared verification scheme
+/// (`channel_manifest.verification`, joined through `channel_instance.type`).
+/// Replaces `channel_requires_verified_identity`.
 ///
-/// Returns `false` when the instance has no row at all: an instance that
-/// does not exist cannot demand verification, and the caller's own
-/// identity lookup will fail for it moments later anyway. Note this is
-/// NOT a fail-open default for a *known* channel -- the column is
-/// `NOT NULL`, so a real instance always yields its manifest's real value.
-pub async fn channel_requires_verified_identity(
+/// Unlike its predecessor, an instance with no manifest row is an `Err`,
+/// not a default: `channel_requires_verified_identity` returned `false` for
+/// a nonexistent instance on the reasoning that the caller's own identity
+/// lookup would fail moments later anyway, but "what scheme does this
+/// channel use" has no safe default to fail open to -- fail closed and let
+/// the caller reject the turn instead of silently treating an unknown
+/// instance as `none`.
+pub async fn channel_verification(
     pool: &PgPool,
     channel_instance_id: &str,
-) -> anyhow::Result<bool> {
-    let row: Option<bool> = sqlx::query_scalar(
-        "SELECT m.verified_identity \
+) -> anyhow::Result<Verification> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT m.verification \
          FROM channel_instance i JOIN channel_manifest m ON m.type = i.type \
          WHERE i.id = $1",
     )
     .bind(channel_instance_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.unwrap_or(false))
+    let verification = row.ok_or_else(|| {
+        anyhow::anyhow!("no channel_manifest found for instance {channel_instance_id:?}")
+    })?;
+    Verification::from_db_str(&verification)
 }

@@ -261,30 +261,138 @@ async fn handle_inbound_body(
     turn_id: String,
     bound: Arc<AtomicBool>,
 ) {
-    // Architecture spec §7 step 2 / M2c spec §2: when a channel's manifest
-    // sets `verified_identity`, the coordinator must verify the `Inbound`'s
-    // `signed_payload` before trusting any identity claim -- and, per spec
-    // §2's binding rule, a *presented* signed_payload is always verified,
-    // even for a channel that does not require it, because a token that is
-    // presented and fails is a signal (a caller trying to downgrade itself
-    // to anonymous by sending a deliberately broken token), not noise.
+    // Architecture spec §7 step 2 / M2c spec §2, superseded by M2d spec
+    // §3-§4 (risk 13): the channel's manifest declares an explicit
+    // `verification` scheme (`none` | `oidc_jwt` | `matrix_event`) instead
+    // of a `verified_identity` boolean, and the coordinator dispatches on
+    // that scheme directly -- it never infers a scheme from whether a
+    // `signed_payload` happens to be present. Previously a presented
+    // signed_payload was always run through OIDC verification, even on a
+    // channel that didn't require it, on the theory that a deliberately
+    // broken token was a signal worth rejecting for; that binding rule is
+    // now expressed per-scheme instead: a `none` channel has no scheme to
+    // check a payload against at all, so it rejects outright rather than
+    // guessing `oidc_jwt`.
     //
     // This retired M2a's fail-closed placeholder guard, which refused every
     // turn on a verified_identity=true channel outright because no
     // verification existed at all. See git history for that guard's own
     // comment; `verify_and_resolve_oidc_principal` below is the
     // verification it was standing in for.
-    let verification_required =
-        match kubeclaw_store::channel_requires_verified_identity(&deps.pool, &instance_id).await {
-            Ok(b) => b,
-            Err(e) => {
-                // Fail closed here too: if we cannot determine whether this
-                // channel demands verification, we must not assume it doesn't.
+    let verification = match kubeclaw_store::channel_verification(&deps.pool, &instance_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            // Fail closed here too: if we cannot determine this channel's
+            // verification scheme, we must not assume it is `none`.
+            tracing::error!(
+                error = %e,
+                instance_id = %instance_id,
+                "could not determine this channel's verification scheme; \
+                 refusing the turn rather than assuming it does not require one"
+            );
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                "this channel requires verified identity, which is not available",
+            );
+            return;
+        }
+    };
+
+    let principal = match verification {
+        kubeclaw_store::Verification::None => {
+            if !inbound.signed_payload.is_empty() {
+                // Never guess a scheme (M2d spec §4): a payload presented on
+                // a `none` channel is rejected outright rather than run
+                // through OIDC verification on spec.
                 tracing::error!(
-                    error = %e,
                     instance_id = %instance_id,
-                    "could not determine whether this channel requires verified identity; \
-                     refusing the turn rather than assuming it does not"
+                    "rejecting turn: a signed_payload was presented on a channel with no \
+                     verification scheme"
+                );
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "this channel does not accept signed payloads",
+                );
+                return;
+            }
+            let provider = format!("channel:{instance_id}");
+            match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
+                .await
+            {
+                Ok(Some(p)) => p,
+                // Architecture §4.2 and §7 step 3: an unresolved identity is
+                // not a rejection, it is the built-in anonymous principal --
+                // "a conversation and zero tools". `ANONYMOUS_PRINCIPAL` is
+                // a real seeded `user` row with zero grants (migration
+                // 0010_anonymous_principal.sql), so the turn proceeds
+                // exactly like any other principal's; RBAC's
+                // grants∩ceiling intersection alone is what leaves it with
+                // no visible tools, with no special case here.
+                Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+                Err(e) => {
+                    // Task 10 fix: log the real error (may contain
+                    // query/schema fragments) but never put it on the wire
+                    // to a party outside the coordinator -- send a generic,
+                    // stable message instead.
+                    tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "looking up identity failed",
+                    );
+                    return;
+                }
+            }
+        }
+        kubeclaw_store::Verification::OidcJwt => {
+            match verify_and_resolve_oidc_principal(&deps, &inbound.signed_payload).await {
+                Ok(p) => p,
+                Err(e) => {
+                    // A failed verification never downgrades to anonymous --
+                    // that would make this weaker than the placeholder guard
+                    // it replaced. `e` describes *why* verification failed
+                    // (bad signature, expired, wrong issuer/audience, no
+                    // verifier configured, absent signed_payload, ...) --
+                    // never the token itself, which must never be logged.
+                    tracing::error!(
+                        error = %e,
+                        instance_id = %instance_id,
+                        "rejecting turn: identity verification failed"
+                    );
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "this channel requires verified identity, which is not available",
+                    );
+                    return;
+                }
+            }
+        }
+        kubeclaw_store::Verification::MatrixEvent => {
+            // M2d task 4 (spec §4/M5/M6/M14): the coordinator fetches the
+            // claimed event from the homeserver ITSELF, through the broker,
+            // with its own minted token (`deps.matrix`) -- it never trusts
+            // what the adapter claimed on the wire. Three distinct failure
+            // modes share the same generic wire message
+            // ("this channel requires verified identity, which is not
+            // available") as the `OidcJwt` arm's equivalent failures: an
+            // absent/malformed signed_payload and "no verifier configured"
+            // are both "verification could not even be attempted", not
+            // "verification ran and failed". Only an actual
+            // `MatrixVerifier::verify` failure -- the event genuinely didn't
+            // match, or couldn't be fetched -- gets its own message, so an
+            // operator reading logs can tell "misconfigured" apart from
+            // "a forged/stale event was rejected".
+            if inbound.signed_payload.is_empty() {
+                tracing::error!(
+                    instance_id = %instance_id,
+                    "rejecting turn: no matrix event_id (signed_payload) was presented"
                 );
                 reject(
                     &registry,
@@ -294,70 +402,159 @@ async fn handle_inbound_body(
                 );
                 return;
             }
-        };
-
-    let signed_payload_present = !inbound.signed_payload.is_empty();
-
-    let principal = if verification_required || signed_payload_present {
-        match verify_and_resolve_oidc_principal(&deps, &inbound.signed_payload).await {
-            Ok(p) => p,
-            Err(e) => {
-                // A failed verification never downgrades to anonymous --
-                // that would make this weaker than the placeholder guard it
-                // replaced. `e` describes *why* verification failed (bad
-                // signature, expired, wrong issuer/audience, no verifier
-                // configured, ...) -- never the token itself, which must
-                // never be logged.
+            let event_id = match std::str::from_utf8(&inbound.signed_payload) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        instance_id = %instance_id,
+                        "rejecting turn: matrix signed_payload is not valid UTF-8"
+                    );
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "this channel requires verified identity, which is not available",
+                    );
+                    return;
+                }
+            };
+            let Some(verifier) = deps.matrix.as_deref() else {
                 tracing::error!(
-                    error = %e,
                     instance_id = %instance_id,
-                    verification_required,
-                    signed_payload_present,
-                    "rejecting turn: identity verification failed"
+                    "rejecting turn: no Matrix verifier is configured for this coordinator"
                 );
-                let message = if verification_required {
-                    "this channel requires verified identity, which is not available"
-                } else {
-                    "the presented signed_payload could not be verified"
-                };
-                reject(&registry, &instance_id, &turn_id, message);
-                return;
-            }
-        }
-    } else {
-        let provider = format!("channel:{instance_id}");
-        match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
-            .await
-        {
-            Ok(Some(p)) => p,
-            // Architecture §4.2 and §7 step 3: an unresolved identity is not
-            // a rejection, it is the built-in anonymous principal -- "a
-            // conversation and zero tools". `ANONYMOUS_PRINCIPAL` is a real
-            // seeded `user` row with zero grants (migration
-            // 0010_anonymous_principal.sql), so the turn proceeds exactly
-            // like any other principal's; RBAC's grants∩ceiling
-            // intersection alone is what leaves it with no visible tools,
-            // with no special case here. Only reachable when this channel
-            // does not require verification AND no signed_payload was
-            // presented -- either condition above routes through the
-            // verified path instead, which never falls back to anonymous.
-            Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
-            Err(e) => {
-                // Task 10 fix: log the real error (may contain query/schema
-                // fragments) but never put it on the wire to a party
-                // outside the coordinator -- send a generic, stable message
-                // instead.
-                tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
                 reject(
                     &registry,
                     &instance_id,
                     &turn_id,
-                    "looking up identity failed",
+                    "this channel requires verified identity, which is not available",
+                );
+                return;
+            };
+
+            let claim = crate::auth::matrix::MatrixClaim {
+                room_id: &inbound.conversation_ref,
+                sender: &inbound.native_identity,
+                body: &inbound.text,
+            };
+            if let Err(e) = verifier.verify(&claim, event_id).await {
+                // Detail to the log (never the event body, which never
+                // appears in this error in the first place -- see
+                // `MatrixVerifier::verify`), a generic message on the wire.
+                tracing::error!(
+                    error = %e,
+                    instance_id = %instance_id,
+                    "rejecting turn: matrix event verification failed"
+                );
+                reject(&registry, &instance_id, &turn_id, "verification failed");
+                return;
+            }
+
+            // M14: the principal is the linked user or anonymous -- never
+            // auto-provisioned. `resolve_principal` only ever reports what
+            // the `identity` table already holds.
+            let provider = format!("channel:{instance_id}");
+            match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
+                .await
+            {
+                Ok(Some(p)) => p,
+                Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+                Err(e) => {
+                    tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "looking up identity failed",
+                    );
+                    return;
+                }
+            }
+        }
+    };
+
+    // M2d spec §3-§4 (M7): dedupe only after verification has succeeded --
+    // never before, so a rejected/forged delivery can never burn a real
+    // key (every failure path above already `return`ed). `dedupe_key`
+    // returning `Ok(None)` (a non-matrix channel with no idempotency_key)
+    // means there is nothing to gate on at all: preserves current
+    // behaviour for adapters that never send one, rather than treating an
+    // empty string as a real, collidable key. `Err` (fix round 1: an
+    // unreadable `matrix_event` signed_payload) fails closed -- reject,
+    // same as every other verification failure above, never let it
+    // through ungated.
+    //
+    // Fix round 1 (quality review, Critical): what happens between here and
+    // the turn starting matters just as much as the gate itself --
+    // `dedupe_key_for_release` stays in scope past this block precisely so
+    // the conversation-load failure path below can undo the insert.
+    //   (a) pre-turn failure (e.g. `load_or_create_conversation` errors,
+    //       below): the key is released. Nothing observable happened for
+    //       this delivery -- no reply was sent, no tool ran -- so a future
+    //       redelivery of the same key must be free to try again.
+    //   (b) the turn has started (`sink.bind_turn`/`run_turn`, further
+    //       below), even if it then errors: the key is never released. By
+    //       then tools may already have executed and the caller has
+    //       already received a reply (a normal result or `run_turn`'s own
+    //       generic error) -- that delivery is handled, permanently, and
+    //       an automatic redelivery must not replay it and risk
+    //       double-executing those side effects. Resending requires a new
+    //       message (a new dedupe key), not a bare retry.
+    //   (c) the residual gap: a coordinator crash strictly between the
+    //       `mark_inbound_seen` insert and the turn actually starting
+    //       (before `sink.bind_turn`) leaves the key burned with nothing
+    //       ever having run for it -- a redelivery in that exact window is
+    //       dropped forever. Accepted risk: no observable action was lost
+    //       (nothing ran), only the chance to retry automatically: an
+    //       operator/adapter-level resend with a new idempotency_key still
+    //       recovers it.
+    let dedupe_key_for_release = match dedupe_key(verification, &inbound) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = %instance_id, "computing the inbound dedupe key failed");
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                "this channel requires verified identity, which is not available",
+            );
+            return;
+        }
+    };
+    if let Some(key) = &dedupe_key_for_release {
+        match kubeclaw_store::inbound::mark_inbound_seen(&deps.pool, &instance_id, key).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // Ack by doing nothing further: no reject, no turn. The
+                // adapter already got (or will get, on its own retry/redelivery
+                // logic) whatever ack it needs from the transport layer --
+                // this is not that ack, it is simply "there is nothing left
+                // to do for this frame".
+                tracing::debug!(
+                    instance_id = %instance_id,
+                    dedupe_key = %key,
+                    "dropping duplicate inbound delivery"
+                );
+                return;
+            }
+            Err(e) => {
+                // Fail closed: an inbound we cannot prove is new must not
+                // start a turn, exactly like every other failure path in
+                // this function. Detail to the log, a generic message on
+                // the wire (same rule as the identity/conversation errors
+                // below).
+                tracing::error!(error = %e, instance_id = %instance_id, "inbound dedupe check failed");
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "checking inbound deduplication failed",
                 );
                 return;
             }
         }
-    };
+    }
 
     let conversation = match kubeclaw_store::conversation::load_or_create_conversation(
         &deps.pool,
@@ -368,6 +565,25 @@ async fn handle_inbound_body(
     {
         Ok(c) => c,
         Err(e) => {
+            // (a) pre-turn failure: release the key (fix round 1) so a
+            // legitimate redelivery isn't permanently dropped -- nothing
+            // observable happened yet for this delivery. If the release
+            // itself fails, log it (never mask the original error) and
+            // still reject: the delivery is refused either way, the log
+            // line is what tells an operator the key may now be stuck.
+            if let Some(key) = &dedupe_key_for_release {
+                if let Err(release_err) =
+                    kubeclaw_store::inbound::release_inbound_seen(&deps.pool, &instance_id, key)
+                        .await
+                {
+                    tracing::error!(
+                        error = %release_err,
+                        instance_id = %instance_id,
+                        dedupe_key = %key,
+                        "releasing the inbound dedupe key after a pre-turn failure also failed"
+                    );
+                }
+            }
             // Same reasoning as the identity-lookup error above: full
             // detail to the log, a generic message on the wire.
             tracing::error!(error = %e, instance_id = %instance_id, "loading conversation failed");
@@ -386,6 +602,12 @@ async fn handle_inbound_body(
     // produce a `send_start`/`send_chunk`/`send_end` for it. `bound` is
     // set in lockstep so `handle_inbound`'s panic handler above knows
     // whether it needs to release this turn itself.
+    //
+    // (b) from this line on, the dedupe key (if any) is never released,
+    // even if `run_turn` below returns an error -- see the case (a)/(b)/(c)
+    // comment above the dedupe gate. A turn that has started may already
+    // have run tools or delivered a reply (including `run_turn`'s own
+    // generic error reply); an automatic redelivery must not replay it.
     sink.bind_turn(&turn_id, &instance_id);
     bound.store(true, Ordering::SeqCst);
     let ctx = TurnContext {
@@ -459,6 +681,104 @@ async fn verify_and_resolve_oidc_principal(
     Ok(principal)
 }
 
+/// The key `mark_inbound_seen` gates on for this delivery (M2d spec §3-§4,
+/// M7): for `matrix_event`, the *verified* event_id -- `signed_payload` as
+/// UTF-8, ignoring the adapter's own `idempotency_key` entirely, so a
+/// forged idempotency_key on the wire can never collide with (or stand in
+/// for) a verified one. Task 4's `auth::matrix::verify_event` is what makes
+/// `signed_payload` trustworthy before this ever runs, so invalid UTF-8
+/// here means something upstream is already broken (a verified event_id is
+/// always UTF-8) -- fix round 1: this is `Err` (fail closed, reject the
+/// delivery), never `None`. `None` means "there is nothing to gate on, let
+/// it through ungated" -- treating "can't compute a key" as if it meant
+/// that would let a corrupted `signed_payload` skip dedupe entirely instead
+/// of being refused. Unreachable once Task 4 lands, for the same reason
+/// it's unreachable today (`matrix_event` fails closed before this runs).
+///
+/// For every other scheme, `Ok` of the adapter's own `idempotency_key` --
+/// except when it's empty, which is `Ok(None)`, not `Ok(Some(""))`: an
+/// empty string is not a real key, and every adapter that has never sent
+/// one must keep behaving exactly as it did before M7 (no dedupe at all),
+/// not have every one of its deliveries collide on the same empty-string
+/// row.
+fn dedupe_key(
+    verification: kubeclaw_store::Verification,
+    inbound: &Inbound,
+) -> anyhow::Result<Option<String>> {
+    match verification {
+        kubeclaw_store::Verification::MatrixEvent => std::str::from_utf8(&inbound.signed_payload)
+            .map(|s| Some(s.to_string()))
+            .map_err(|e| anyhow::anyhow!("verified matrix event_id is not valid UTF-8: {e}")),
+        kubeclaw_store::Verification::None | kubeclaw_store::Verification::OidcJwt => {
+            if inbound.idempotency_key.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(inbound.idempotency_key.clone()))
+            }
+        }
+    }
+}
+
+/// Retention window for `inbound_seen` rows (M2d follow-ups #3), enforced
+/// by `run_inbound_pruner` below. Comfortably above both:
+/// - Matrix's 1h freshness window (`auth::matrix::MATRIX_EVENT_MAX_AGE`) --
+///   a Matrix event older than that is already rejected by verification
+///   before it ever reaches the dedupe gate, so its dedupe row is never
+///   useful past that point either;
+/// - any realistic adapter redelivery window -- the scenario this table
+///   exists for in the first place is a reconnect resuming from a stale
+///   `since`-style cursor (this module's doc comment / `inbound.rs`'s), and
+///   7 days is far beyond any outage an operator would let run before
+///   intervening.
+///
+/// Deliberately NOT a config knob: there is no operational reason to tune
+/// this per-deployment, and a fixed constant is one less setting an
+/// operator can misconfigure into silently disabling dedupe (too short) or
+/// growing the table forever (too long/unset).
+pub const INBOUND_SEEN_RETENTION: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+const INBOUND_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Runs `kubeclaw_store::inbound::prune_inbound_seen` on a fixed hourly
+/// interval for the life of the process. `inbound_seen` gets one row per
+/// verified, deduped inbound delivery and nothing ever deletes them on its
+/// own (`release_inbound_seen` only undoes a single failed delivery) -- left
+/// unpruned, the table grows without bound for the life of the deployment.
+///
+/// Mirrors `schedule::run_scheduler`'s shape (spawned the same way, from
+/// `bin/kubeclaw-coordinator.rs`): a bare `tokio::time::interval` loop that
+/// must never let one bad tick -- an `Err` or a panic -- take the whole
+/// loop down. An operator would see nothing wrong if it did (the gRPC port
+/// stays up, every other subsystem keeps working) while this table quietly
+/// grows forever; the count is logged at `debug` (not `info`, unlike the
+/// scheduler's own tick log -- this fires every hour for the life of the
+/// process and reports nothing actionable when it succeeds) and, matching
+/// `run_scheduler`'s own failure logging, any error or panic is logged at
+/// `error` and swallowed, never propagated.
+pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(INBOUND_PRUNE_INTERVAL);
+    loop {
+        interval.tick().await;
+        let tick = AssertUnwindSafe(kubeclaw_store::inbound::prune_inbound_seen(
+            &pool,
+            INBOUND_SEEN_RETENTION,
+        ))
+        .catch_unwind()
+        .await;
+        match tick {
+            Ok(Ok(pruned)) => {
+                tracing::debug!(pruned, "inbound_seen prune tick");
+            }
+            Ok(Err(e)) => tracing::error!(error = %e, "prune_inbound_seen failed"),
+            Err(panic) => tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in inbound_seen prune tick -- recovered, pruner continuing to the next tick"
+            ),
+        }
+    }
+}
+
 /// Delivers a bare `OutboundEnd` carrying `message` as an error, for the
 /// two failure paths above that occur before a `TurnContext` (and thus
 /// `run_turn`'s own error handling) exists at all.
@@ -475,4 +795,76 @@ fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, messa
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod dedupe_key_tests {
+    use super::dedupe_key;
+    use kubeclaw_proto::channel::Inbound;
+    use kubeclaw_store::Verification;
+
+    fn inbound(idempotency_key: &str, signed_payload: &[u8]) -> Inbound {
+        Inbound {
+            conversation_ref: "conv".to_string(),
+            native_identity: "native".to_string(),
+            text: "hi".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: idempotency_key.to_string(),
+            ts: 0,
+            signed_payload: signed_payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn none_scheme_uses_the_idempotency_key_when_present() {
+        assert_eq!(
+            dedupe_key(Verification::None, &inbound("k1", &[])).unwrap(),
+            Some("k1".to_string())
+        );
+    }
+
+    #[test]
+    fn none_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
+        assert_eq!(
+            dedupe_key(Verification::None, &inbound("", &[])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn oidc_jwt_scheme_uses_the_idempotency_key_when_present() {
+        assert_eq!(
+            dedupe_key(Verification::OidcJwt, &inbound("k2", &[])).unwrap(),
+            Some("k2".to_string())
+        );
+    }
+
+    #[test]
+    fn oidc_jwt_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
+        assert_eq!(
+            dedupe_key(Verification::OidcJwt, &inbound("", &[])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn matrix_event_scheme_uses_the_signed_payload_as_utf8_ignoring_idempotency_key() {
+        assert_eq!(
+            dedupe_key(
+                Verification::MatrixEvent,
+                &inbound("adapter-sent-this-ignored", b"$event-id-123")
+            )
+            .unwrap(),
+            Some("$event-id-123".to_string())
+        );
+    }
+
+    /// Fix round 1: invalid UTF-8 in a `matrix_event` `signed_payload` must
+    /// fail closed (reject the delivery) rather than silently return `None`
+    /// (no dedupe, let it through ungated).
+    #[test]
+    fn matrix_event_scheme_with_invalid_utf8_signed_payload_fails_closed() {
+        assert!(dedupe_key(Verification::MatrixEvent, &inbound("k3", &[0xff, 0xfe])).is_err());
+    }
 }

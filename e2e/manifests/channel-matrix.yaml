@@ -1,0 +1,120 @@
+# M2d Task 7: the Matrix channel adapter (reference/channel-matrix), live
+# against the real in-cluster Conduit homeserver (conduit.yaml). T1 per the
+# architecture spec's trust-tier table -- same labels/egress reasoning as
+# channel-web.yaml (M2c Task 7):
+#   - `kubeclaw.io/workload: "true"` is what `kubeclaw-workload-egress`
+#     (networkpolicy.yaml) selects, granting egress to broker:8443 and
+#     restricted-dns:53.
+#   - `kubeclaw.io/tier: "t1"` (with the label above) is what
+#     `kubeclaw-workload-t1-egress` selects, granting egress to
+#     coordinator:9000/9001.
+# This pod holds no plaintext Matrix credential (brokered, spec M2): the
+# bot's own homeserver access token lives only in broker-credentials
+# (`matrix-bot-token`), stamped onto outbound requests by the broker
+# itself (crates/broker/src/proxy.rs's `CredentialPosition::Header`) --
+# never mounted here. This pod's own two mounted secrets are a gRPC session
+# credential (to the coordinator) and a broker capability token
+# authorizing it to spend the `matrix-client` catalog credential, the same
+# shape `channel-web-credentials` uses for its own two keys.
+#
+# `MATRIX_BOT_USER_ID` starts as an inert placeholder: the bot's mxid is
+# unique per e2e run (a fresh account registered every run,
+# e2e/tests/matrix.rs), so the real value is patched in with `kubectl set
+# env` immediately after each run registers its bot, followed by a rollout
+# wait -- the same "static manifest + one imperative per-run value" split
+# channel-web-credentials' Secret already uses. `MATRIX_SERVER_NAME` is NOT
+# per-run (Conduit's own CONDUIT_SERVER_NAME, conduit.yaml, never changes
+# between runs), so it is a real value here, not a placeholder.
+#
+# No container port, no readinessProbe/livenessProbe, no Service: this
+# adapter serves no HTTP (or any) inbound surface of its own
+# (reference/channel-matrix/src/main.rs's own doc comment on its
+# HTTP-less startup marker) -- it only dials out, to the coordinator (gRPC
+# session) and to the broker (Matrix client-server calls). With no probe
+# configured, Kubernetes marks the pod Ready as soon as its container is
+# Running; e2e/tests/matrix.rs's own polling (waiting for the bot's room
+# join, then for its reply) is what actually proves the adapter is live.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: channel-matrix
+  namespace: kubeclaw-e2e
+  labels:
+    app: channel-matrix
+    kubeclaw.io/workload: "true"
+    kubeclaw.io/tier: "t1"
+spec:
+  replicas: 1
+  # Recreate, not the default RollingUpdate: a rolling update surges a new
+  # pod BEFORE terminating the old one (found live, e2e/tests/matrix.rs's
+  # own report), and this adapter's self-message filter
+  # (reference/channel-matrix/src/lib.rs's `messages_from_sync`) is keyed
+  # on an exact `MATRIX_BOT_USER_ID` match -- two generations briefly
+  # syncing as the SAME bot account with two DIFFERENT expected mxids (the
+  # old generation's, whatever it was, vs this run's) means the stale
+  # generation never recognizes the bot's own replies as its own, and
+  # relays them straight back as new inbound messages: a runaway
+  # self-echo loop (observed directly: "hello" -> "echo: hello" -> "echo:
+  # echo: hello" -> ... within about a second, until quota cut it off).
+  # `Recreate` guarantees the old pod is fully gone before the new one
+  # starts, so at most one generation is ever polling this room at a time.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: channel-matrix
+  template:
+    metadata:
+      labels:
+        app: channel-matrix
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: "t1"
+    spec:
+      automountServiceAccountToken: false
+      # Same reasoning as channel-web.yaml/broker.yaml/capability-echo.yaml:
+      # the shared workload NetworkPolicy permits DNS egress only to
+      # restricted-dns, never the cluster's default kube-dns.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: channel-matrix
+          image: kubeclaw-channel-matrix:e2e
+          imagePullPolicy: Never
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw-e2e.svc.cluster.local:9000"
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: "matrix-e2e"
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/channel/credential
+            # Through the broker (this pod's real egress) -- "matrix-client"
+            # is the credentialled catalog id (broker.yaml) fronting the
+            # real in-cluster Conduit deployment (conduit.yaml).
+            - name: KUBECLAW_BROKER_MATRIX_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-client"
+            - name: KUBECLAW_BROKER_TOKEN_FILE
+              value: /var/run/kubeclaw/broker/token
+            # Placeholder -- see this file's own header comment. Overwritten
+            # every e2e run via `kubectl set env` with that run's freshly
+            # registered bot mxid, before the deployment is considered
+            # ready.
+            - name: MATRIX_BOT_USER_ID
+              value: "@unset-until-e2e-run-sets-it:conduit.kubeclaw-e2e.svc.cluster.local"
+            - name: MATRIX_SERVER_NAME
+              value: "conduit.kubeclaw-e2e.svc.cluster.local"
+          volumeMounts:
+            - name: channel-matrix-credentials
+              mountPath: /var/run/kubeclaw/channel
+              readOnly: true
+            - name: channel-matrix-credentials
+              mountPath: /var/run/kubeclaw/broker
+              readOnly: true
+      volumes:
+        - name: channel-matrix-credentials
+          secret:
+            # Created by e2e/tests/matrix.rs's test setup, not by
+            # cluster-up.sh -- same ordering gap as channel-web-credentials
+            # (channel-web.yaml). This Pod sits in ContainerCreating until
+            # that Secret exists.
+            secretName: channel-matrix-credentials

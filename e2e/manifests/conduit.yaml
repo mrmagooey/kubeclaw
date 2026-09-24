@@ -1,0 +1,234 @@
+# M2d Task 1: a REAL Conduit Matrix homeserver standing in for a production
+# Matrix server -- same reasoning as dex.yaml (M2c Task 8) and the M2b
+# MCP-conformance-server bail-out gate: prove the Matrix channel adapter's
+# registration/login/room flow against something that did not come from
+# this repo's own design.
+#
+# Image: matrixconduit/matrix-conduit:v0.10.13
+#   @sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133
+# (manifest-list digest; resolved from Docker Hub 2026-09-23 -- `v0.10.13`
+# was, at that date, the newest semver-tagged release, ahead of the
+# floating `latest`/`next`/`master` tags this repo avoids pinning to for
+# the same reason as dex's `v2.41.1`.) amd64 image digest under that list:
+# sha256:95eea78b4a215fee86b3c4edd81796c0ba2736ce7f40f147b81d750d2da8d803.
+# Confirmed with `docker manifest inspect matrixconduit/matrix-conduit:v0.10.13`.
+#
+# `conduit-registration` (Secret, key `token`) is NOT committed here --
+# same pattern as broker-credentials/postgres-credentials in
+# e2e/cluster-up.sh: created imperatively, never checked into YAML with a
+# literal value. Until cluster-up.sh grows a step for it, create it by
+# hand before applying this manifest:
+#
+#   kubectl create secret generic conduit-registration \
+#     -n kubeclaw-e2e --from-literal=token=<random-value>
+#
+# Registration/login/room flow, proved live via
+# `kubectl port-forward svc/conduit 6167:6167 -n kubeclaw-e2e` against the
+# pinned image above (Conduit v0.10.13). Working request bodies (token and
+# access_token redacted below; see the task report for the raw,
+# unredacted responses):
+#
+# (a) register (token-gated, no session needed first try):
+#   curl -s -X POST http://localhost:6167/_matrix/client/v3/register \
+#     -d '{"username":"probe","password":"probe-pw-e2e","auth":{"type":"m.login.registration_token","token":"<token>"}}'
+#
+# (b) login:
+#   curl -s -X POST http://localhost:6167/_matrix/client/v3/login \
+#     -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"probe"},"password":"probe-pw-e2e"}'
+#
+# (c) create room:
+#   curl -s -X POST http://localhost:6167/_matrix/client/v3/createRoom \
+#     -H "Authorization: Bearer <access_token>" -d '{}'
+#
+# (d) send message:
+#   curl -s -X PUT http://localhost:6167/_matrix/client/v3/rooms/<room_id>/send/m.room.message/txn1 \
+#     -H "Authorization: Bearer <access_token>" -d '{"msgtype":"m.text","body":"hello from probe"}'
+#
+# (e) fetch event:
+#   curl -s http://localhost:6167/_matrix/client/v3/rooms/<room_id>/event/<event_id> \
+#     -H "Authorization: Bearer <access_token>"
+#
+# No `kubeclaw.io/workload` label: Conduit is an upstream, like dex, not a
+# job the coordinator schedules.
+#
+# Conduit's `main.rs` hard-requires `CONDUIT_CONFIG` to point at a TOML
+# file (it panics on boot otherwise: "The CONDUIT_CONFIG env var needs to
+# be set") even though every setting can be supplied as a `CONDUIT_*` env
+# var override on top of it (figment merges `Toml::file(CONDUIT_CONFIG)`
+# then `Env::prefixed("CONDUIT_")`, see src/main.rs in the v0.10.13 tag).
+# The ConfigMap below is therefore an empty `[global]` stanza -- a
+# placeholder satisfying that startup check -- with every actual value
+# coming from the env vars listed in the task brief.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: conduit-config
+  namespace: kubeclaw-e2e
+data:
+  conduit.toml: |
+    [global]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: conduit
+  namespace: kubeclaw-e2e
+  labels:
+    app: conduit
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: conduit
+  template:
+    metadata:
+      labels:
+        app: conduit
+    spec:
+      automountServiceAccountToken: false
+      # Same reasoning as dex.yaml: the shared cluster DNS is not reachable
+      # under this NetworkPolicy set, and CONDUIT_ALLOW_FEDERATION=false
+      # means Conduit never needs to resolve anything outside its own
+      # already-pinned hostname.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      containers:
+        - name: conduit
+          image: matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: CONDUIT_CONFIG
+              value: /etc/conduit.toml
+            - name: CONDUIT_SERVER_NAME
+              value: conduit.kubeclaw-e2e.svc.cluster.local
+            - name: CONDUIT_DATABASE_BACKEND
+              value: rocksdb
+            - name: CONDUIT_DATABASE_PATH
+              value: /var/lib/matrix-conduit
+            - name: CONDUIT_PORT
+              value: "6167"
+            - name: CONDUIT_ADDRESS
+              value: 0.0.0.0
+            # Conduit auto-grants the first user who ever registers on the
+            # server admin privileges (confirmed live: "Granting @probe:...
+            # admin privileges as the first user" in the pod's own log).
+            # Acceptable only because this cluster is ephemeral (a fresh
+            # homeserver, and thus a fresh "first user", every cluster-up)
+            # and registration stays token-gated the whole time.
+            - name: CONDUIT_ALLOW_REGISTRATION
+              value: "true"
+            - name: CONDUIT_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: conduit-registration
+                  key: token
+            - name: CONDUIT_ALLOW_FEDERATION
+              value: "false"
+            # See the conduit-egress NetworkPolicy comment below: this task
+            # can never succeed under `egress: []`, so it's disabled
+            # outright rather than left to fail forever in the background.
+            - name: CONDUIT_ALLOW_CHECK_FOR_UPDATES
+              value: "false"
+          ports:
+            - containerPort: 6167
+          volumeMounts:
+            - name: config
+              mountPath: /etc/conduit.toml
+              subPath: conduit.toml
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/matrix-conduit
+          # The only manifest in this directory with a resources block:
+          # rocksdb's own footprint (Conduit's storage backend, in-process,
+          # not an external service) is large enough to matter on this
+          # host's constrained memory budget, unlike every other e2e
+          # workload here.
+          resources:
+            requests:
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /_matrix/client/versions
+              port: 6167
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /_matrix/client/versions
+              port: 6167
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: config
+          configMap:
+            name: conduit-config
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: conduit
+  namespace: kubeclaw-e2e
+  labels:
+    app: conduit
+spec:
+  selector:
+    app: conduit
+  ports:
+    - port: 6167
+      targetPort: 6167
+---
+# Fix round 1: conduit was matched by no NetworkPolicy at all -- the same
+# "a pod matched by no policy has unrestricted egress" bug this repo has
+# shipped three times before (dex.yaml, postgres-egress, broker-egress, all
+# fixed for the identical reason -- see their own comments). Shaped exactly
+# like dex-egress (dex.yaml).
+#
+# Egress: `[]`, not restricted-dns. Rocksdb is a local file, not a network
+# call, and CONDUIT_ALLOW_FEDERATION=false means no outbound federation
+# calls -- same as dex. Conduit *does* spawn a background hourly
+# "check for updates" task (`try_handle_updates` in upstream's
+# src/database/mod.rs, hitting https://conduit.rs/check-for-updates/stable)
+# which can never succeed under `egress: []` (no DNS egress, let alone a
+# route to the public internet) -- so the Deployment below sets
+# CONDUIT_ALLOW_CHECK_FOR_UPDATES=false to skip it outright, rather than
+# leave a background task permanently failing for a reason that has
+# nothing to do with this cluster being unhealthy. Before that env var was
+# added, the failing check was harmless anyway (confirmed live: with
+# `egress: []` applied and no CONDUIT_ALLOW_CHECK_FOR_UPDATES override,
+# the pod's readiness stayed Ready throughout and the register/login/room
+# flow in the header comment above still worked -- that background task's
+# `Result` is swallowed (`let _ = ...`) on failure, so it never touches
+# readiness or the client-facing API) -- disabling it is belt-and-braces,
+# not a fix for an observed failure. `dnsPolicy: "None"` + the pinned
+# restricted-dns nameserver on the Deployment above is therefore also
+# harmless dead config here, same as dex's.
+#
+# Ingress: only the broker, on 6167 -- this is what makes the
+# broker-egress comment in networkpolicy.yaml ("never directly") actually
+# true, instead of merely asserted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: conduit-egress
+  namespace: kubeclaw-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app: conduit
+  policyTypes:
+    - Egress
+    - Ingress
+  egress: []
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 6167

@@ -2,6 +2,8 @@
 
 **Written:** 2026-09-15, updated 2026-09-23. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, and context-window management with its follow-up fixes.
+`feat/v2-m2d` (not yet merged to `v2`) additionally holds M2d part 1 (Matrix
+channel), complete as of this update.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -71,7 +73,9 @@ Plus a follow-up that shaped the whole security design:
 | **M2a** | Coordinator runtime: turn loop, LLM provider, Job runner, turn origination, quota | **Merged to `v2`** (`296146f`) |
 | **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
-| **M2d** | CIDR-scoped passthrough, findings retention, Slack adapter | **Not started** |
+| **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Complete on `feat/v2-m2d`** (Tasks 1-7; not yet merged to `v2`) |
+| **M2d part 2** | Findings retention | **Not started** |
+| **M2d part 3** | CIDR-scoped egress (passthrough) | **Not started** |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
@@ -79,8 +83,11 @@ Plus a follow-up that shaped the whole security design:
 
 - **405 workspace tests** (1 ignored), 0 failures
   (`./scripts/test.sh --workspace --no-fail-fast -- --test-threads=2`, measured 2026-09-23)
-- **13 e2e tests** across 5 suites: `turn` (3), `egress` (4), `capability` (2),
-  `identity` (3), `context` (1, added with context-window management)
+- **14 e2e tests** across 6 suites: `turn` (3), `egress` (4), `capability` (2),
+  `identity` (3), `context` (1, added with context-window management),
+  `matrix` (1, added with M2d part 1 — a real Conduit homeserver, verified
+  senders, inbound dedupe under a forced adapter restart, and operator
+  linking, all in one live-cluster test; passed twice back-to-back)
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
@@ -149,10 +156,22 @@ bugs** — they were decided deliberately.
     unlinked user. Detected and logged; linking is manual and deliberate.
 12. A compromised web adapter can replay an ID token it legitimately received,
     bounded by expiry. It cannot obtain new ones (client secret is broker-held).
-13. `signed_payload` carries two structurally different payload types (an HMAC
-    over a webhook body, and an OIDC JWT), dispatched on
-    `channel_manifest.type`. **This should become an explicit manifest field
-    before Slack arrives in M2d.**
+13. **RESOLVED** (M2d part 1, migration `0014_channel_verification.sql`).
+    `channel_manifest.verified_identity BOOLEAN` is replaced by
+    `verification TEXT CHECK (verification IN ('none','oidc_jwt',
+    'matrix_event'))` — an explicit, per-scheme field instead of a boolean
+    that could only say "verified or not", never "verified against what".
+    The coordinator (`crates/coordinator/src/channel/mod.rs`) dispatches on
+    this directly rather than inferring a scheme from whether a
+    `signed_payload` happens to be present; a payload presented on a `none`
+    channel is now rejected outright rather than guessed at. `matrix_event`
+    is the second concrete scheme this field was built for (see the M2d
+    entries below). This risk originally anticipated a Slack-shaped third
+    scheme; Slack was dropped from the M2d scope (M2d part 2 is now
+    findings retention, part 3 is CIDR-scoped egress — no new channel
+    adapter is currently planned), so no third scheme is scheduled. The
+    mechanism this risk asked for is in place regardless, ready for
+    whichever scheme (if any) needs it next.
 14. Token expiry vs long-running turns, clock skew, multiple issuers, logout
     and session lifetime, and adapter↔gRPC session bridging are open.
 15. **Anonymous cannot complete any turn until an operator provisions a quota
@@ -309,6 +328,137 @@ bugs** — they were decided deliberately.
     Postgres rejection errors above — then restored byte-identically,
     `md5sum` matched before/after each time).
 
+### From M2d part 1 (Matrix), `docs/specs/2026-09-23-v2-m2d-matrix.md` §9
+22. A compromised adapter can send as the bot, and can read every room the
+    bot is in.
+23. One extra broker round-trip per inbound message for verification.
+24. After adapter downtime, backlog recovery is bounded by the **tighter**
+    of the last-20-events window and the 1h freshness window. In practice,
+    an outage longer than about 1h loses that period's backlog.
+25. The adapter's workload token is long-lived (the same as risk 15a).
+26. A message redacted between forwarding and fetch fails verification (a
+    safe false negative).
+27. Clock skew between the coordinator and the homeserver beyond 1h rejects
+    legitimate messages.
+28. Per-user RBAC requires an operator to link each mxid. Until then,
+    unlinked users share the anonymous principal and its grants and quota.
+29. **e2e-only:** `e2e/tests/matrix.rs` registers a fresh, uniquely-named
+    Matrix account and room on the long-lived dev cluster's Conduit every
+    run (per-run pid+millis suffix), and never deletes them. No collision
+    risk (names never repeat), but they accumulate on that homeserver's own
+    storage indefinitely between `cluster-up.sh` runs — cleared only when
+    the `conduit` pod itself restarts (`emptyDir` data volume,
+    `conduit.yaml`), same as every other piece of this e2e cluster's
+    accumulated state.
+30. **RESOLVED** (M2d part 1 follow-up review). `identity::resolve_or_provision_oidc`
+    (`crates/store/src/identity.rs`) had a first-provision race: two
+    concurrent deliveries for the same brand-new OIDC subject could both
+    miss the initial resolve and both attempt to provision, and the loser
+    hard-failed on a unique-constraint violation instead of resolving to
+    the winner's principal. Fixed by doing both the `user` and `identity`
+    inserts in one transaction and rolling the whole thing back on either
+    insert's unique-violation (in practice `"user".username`'s constraint
+    trips first, since `username` is deterministic from `(provider,
+    subject)`; `identity`'s own primary key is handled the same way as a
+    second line of defense), then re-resolving to the winner's row — never
+    leaving an orphan `user` row for the loser to clean up separately.
+    Covered by `crates/store/tests/identity.rs`
+    (`concurrent_first_deliveries_for_a_fresh_subject_resolve_to_the_same_principal`:
+    twenty rounds of two concurrent calls per round for a fresh subject,
+    asserting both return the SAME principal and exactly one `user` row and
+    one `identity` row exist; control: a sequential second call still
+    resolves to the same id).
+31. **RESOLVED** (M2d part 1 follow-up review, fix round 1). `inbound_seen`
+    (risk 22-29's table) had no pruning — every verified, deduped inbound
+    delivery left a row forever. `kubeclaw_store::inbound::prune_inbound_seen`
+    is now run hourly by `channel::run_inbound_pruner`, spawned from
+    `bin/kubeclaw-coordinator.rs` the same way `schedule::run_scheduler` is.
+    Retention is a fixed 7 days (`channel::INBOUND_SEEN_RETENTION`, not a
+    config knob) — comfortably above both Matrix's 1h freshness window
+    (risk 27; a stale event is already rejected by verification before it
+    would ever reach the dedupe gate) and any realistic adapter redelivery
+    window. Deletes in batches of `PRUNE_BATCH_SIZE` (5000) rows via
+    `ctid IN (SELECT ctid ... LIMIT $2)`, looping until a batch deletes
+    fewer than that, rather than one unbounded `DELETE` over a potentially
+    huge backlog; `crates/store/migrations/0016_inbound_seen_seen_at_idx.sql`
+    adds the `seen_at` index this scan needs (0015 only indexed the primary
+    key). Covered by `crates/store/tests/inbound.rs`
+    (`prune_deletes_a_row_older_than_the_window_and_keeps_a_fresh_one` +
+    `prune_with_a_zero_window_deletes_every_existing_row` +
+    `prune_batches_across_more_than_one_batch_size_and_keeps_a_fresh_row`,
+    which seeds `PRUNE_BATCH_SIZE + 1` rows via a bulk `generate_series`
+    insert to force at least two loop iterations); the pruner loop itself
+    follows `run_scheduler`'s already-tested panic/error-recovery shape
+    (never crashes the loop; pruned count logged at `debug`, errors and
+    panics at `error`, matching `run_scheduler`'s own failure logging)
+    rather than repeating that coverage for a second loop with an identical
+    structure.
+32. **Deferred.** There is no per-turn principal record — `authz_audit`
+    (`crates/policy/src/sql.rs`'s `SqlPolicyEngine`) is written only when
+    `authorize()` is actually called, i.e. on a tool call, so there is no
+    durable record of who sent a turn that never invoked a tool. Closing
+    this needs a schema change reachable from every channel's turn path,
+    i.e. a new audit feature of its own scope, not a follow-up fix.
+
+### Matrix bot provisioning runbook (M16)
+
+Decision M16 (spec §2) calls for an operator runbook rather than any
+automated provisioning; `e2e/tests/matrix.rs` runs exactly this sequence
+programmatically for a fresh bot account every test run, proved live
+against a real Conduit homeserver:
+
+1. Read the homeserver's registration token (in e2e, a Kubernetes Secret;
+   in production, whatever the homeserver operator issued):
+   `kubectl -n kubeclaw-e2e get secret conduit-registration -o
+   jsonpath='{.data.token}' | base64 -d`.
+2. Register the bot account directly against the homeserver's
+   client-server API (never through the broker — the broker's catalog
+   exists for the *adapter's* runtime traffic, not for operator
+   provisioning, which has its own network path to the homeserver):
+   `POST /_matrix/client/v3/register` with `{"username": "<bot>",
+   "password": "<bot-password>", "auth": {"type":
+   "m.login.registration_token", "token": "<token>"}}`.
+3. Log in as the bot to obtain a fresh access token and the bot's own
+   mxid: `POST /_matrix/client/v3/login` with `{"type":
+   "m.login.password", "identifier": {"type": "m.id.user", "user":
+   "<bot>"}, "password": "<bot-password>"}` → `{"user_id": "@<bot>:<server>",
+   "access_token": "..."}`.
+4. Store the access token as the broker's `matrix-bot-token` credential —
+   a **merge patch** using the Secret's `stringData` field (the API server
+   base64-encodes and merges it into `.data` server-side), not a full
+   recreate, so it never clobbers the *other* upstream credentials sharing
+   the same `broker-credentials` Secret:
+   `kubectl -n kubeclaw-e2e patch secret broker-credentials --type=merge
+   -p '{"stringData":{"matrix-bot-token":"<access_token>"}}'`. Both the
+   `matrix-client` and `matrix-verify` broker-catalog entries
+   (`e2e/manifests/broker.yaml`) reference this same key.
+5. Restart the broker so it re-mounts the updated Secret (a Secret mounted
+   as a whole directory, unlike the broker's `subPath`-mounted catalog and
+   signing key, is refreshed live by kubelet on a short delay — cluster-up
+   restarts it anyway, for a change to take effect immediately rather than
+   racing that refresh): `kubectl -n kubeclaw-e2e rollout restart
+   deployment/broker`.
+6. Set the adapter's `MATRIX_BOT_USER_ID` to the mxid step 3 returned, and
+   deploy. **Bake this into the manifest at apply time rather than
+   applying a placeholder and patching the live Deployment's env
+   afterward** — found live: `kubectl apply` (placeholder) followed by
+   `kubectl set env` (real value) is two rollouts, and Kubernetes' default
+   RollingUpdate strategy *surges* the new pod before terminating the old
+   one. During that overlap, the still-running placeholder-configured pod
+   never recognizes the bot's own replies as its own (`MATRIX_BOT_USER_ID`
+   never matches), and relays them straight back to the coordinator as new
+   inbound messages — a self-triggering echo loop (observed directly:
+   "hello" → "echo: hello" → "echo: echo: hello" → ... about a dozen turns
+   in under two seconds, until the seeded quota bucket cut it off).
+   `e2e/manifests/channel-matrix.yaml` also sets `strategy: {type:
+   Recreate}` on the Deployment as a second, independent guard: it
+   guarantees at most one generation of this adapter is ever polling a
+   room at a time, regardless of how its env changes.
+7. Confirm the `channel_manifest` row for `type = 'matrix'` has
+   `verification = 'matrix_event'`, and that the coordinator has
+   `KUBECLAW_BROKER_MATRIX_VERIFY_URL` pointed at the broker's
+   `matrix-verify` catalog path (`e2e/manifests/coordinator.yaml`).
+
 ---
 
 ## 5. What to do next
@@ -356,15 +506,25 @@ What it does, in short:
 See the spec for the full design, the accepted risks (§4 below), and the
 test list.
 
-### 5c. M2d — CIDR-scoped passthrough, findings retention, Slack
-- **CIDR-scoped passthrough** is what the security-evaluation scenario needs:
-  targeting a network range rather than a catalogued host. The broker's
-  catalog currently names hosts.
-- **Slack** brings the first real channel-provider signing scheme — which is
-  when accepted risk 13 (`signed_payload` overloading) must be resolved.
-- Findings retention is unscoped; start there in brainstorming.
+### 5c. M2d part 1 — Matrix channel: **complete**
+`docs/specs/2026-09-23-v2-m2d-matrix.md`, Tasks 1-7, all on `feat/v2-m2d`
+(not yet merged to `v2`). Explicit per-scheme `channel_manifest.verification`
+(resolves accepted risk 13), the coordinator's own homeserver-side
+verification of every Matrix sender (`auth/matrix.rs`), inbound dedupe
+(`inbound_seen`), the `reference/channel-matrix` T1 adapter, and operator
+identity linking (`kubeclaw-admin link-identity`/`unlink-identity`,
+`channel:`-scoped, create-only). Proved live against a real Conduit
+homeserver (`e2e/tests/matrix.rs`) — see §4's new "From M2d part 1" accepted
+risks and the bot provisioning runbook (M16) above.
 
-### 5d. M2e — Signal adapter
+### 5d. M2d part 2 — findings retention
+Unscoped; start there in brainstorming.
+
+### 5e. M2d part 3 — CIDR-scoped egress (passthrough)
+What the security-evaluation scenario needs: targeting a network range
+rather than a catalogued host. The broker's catalog currently names hosts.
+
+### 5f. M2e — Signal adapter
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
 

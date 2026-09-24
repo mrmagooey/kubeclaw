@@ -69,8 +69,8 @@ async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
 async fn insert_channel(pool: &PgPool, id: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', false, '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
@@ -233,6 +233,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
         model: "test-model".to_string(),
         context_window_tokens: 64_000,
         oidc: None,
+        matrix: None,
     }
 }
 

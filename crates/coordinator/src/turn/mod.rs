@@ -7,6 +7,7 @@ pub mod context;
 pub mod hooks;
 pub mod tools;
 
+use crate::auth::matrix::MatrixVerifier;
 use crate::capability::CapabilityClient;
 use crate::ids::{ConversationId, TurnId};
 use crate::jobs::{JobResult, JobRunner, ToolInvocation};
@@ -109,6 +110,13 @@ pub struct TurnDeps {
     /// that case, and a `signed_payload` presented with no verifier
     /// configured is treated as unverifiable, never as absent.
     pub oidc: Option<Arc<crate::auth::OidcVerifier>>,
+    /// The verifier for `Inbound.signed_payload` when it carries a Matrix
+    /// event_id (spec §4, M2d Task 4). `None` when this deployment has no
+    /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` configured -- a channel whose
+    /// manifest declares `matrix_event` verification is refused in that
+    /// case, the same fail-closed rule `oidc: None` already enforces for
+    /// `oidc_jwt` channels.
+    pub matrix: Option<Arc<MatrixVerifier>>,
 }
 
 fn job_result_to_content(result: JobResult) -> serde_json::Value {

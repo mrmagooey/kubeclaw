@@ -77,10 +77,36 @@ fn accepts_a_catalog_entry_with_no_credential() {
 #[test]
 fn rejects_a_channel_manifest_with_an_unknown_credential_mode() {
     let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                   "credential_mode":"yolo","verified_identity":false,
+                   "credential_mode":"yolo","verification":"none",
                    "features":{"streaming":true,"attachments":false,"threads":false,
                                "reactions":false,"max_message_bytes":65536}});
     assert!(validate(SchemaKind::ManifestChannel, &v).is_err());
+}
+
+#[test]
+fn rejects_a_channel_manifest_with_an_unknown_verification_scheme() {
+    // Risk 13 (M2d spec §3/M4): `verification` is a closed enum, so a
+    // manifest cannot invent a fourth scheme the coordinator has no
+    // dispatch arm for.
+    let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                   "credential_mode":"brokered","verification":"telepathy",
+                   "features":{"streaming":true,"attachments":false,"threads":false,
+                               "reactions":false,"max_message_bytes":65536}});
+    assert!(validate(SchemaKind::ManifestChannel, &v).is_err());
+}
+
+#[test]
+fn accepts_each_of_the_three_verification_schemes() {
+    for verification in ["none", "oidc_jwt", "matrix_event"] {
+        let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                       "credential_mode":"brokered","verification":verification,
+                       "features":{"streaming":true,"attachments":false,"threads":false,
+                                   "reactions":false,"max_message_bytes":65536}});
+        assert!(
+            validate(SchemaKind::ManifestChannel, &v).is_ok(),
+            "verification = {verification:?} must be accepted"
+        );
+    }
 }
 
 #[test]

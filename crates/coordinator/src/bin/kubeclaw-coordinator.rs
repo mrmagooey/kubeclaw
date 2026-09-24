@@ -3,11 +3,11 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
-use kubeclaw_coordinator::channel::ChannelServiceImpl;
+use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
     CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
-    RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    MatrixVerifier, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -281,6 +281,16 @@ async fn run_server() -> anyhow::Result<()> {
         _ => None,
     };
 
+    // `KUBECLAW_BROKER_MATRIX_VERIFY_URL` is optional on its own (M2d Task
+    // 4): a deployment with no Matrix channel configured never wires a
+    // `MatrixVerifier`, and a channel manifest declaring `matrix_event`
+    // verification is refused in that case (`channel/mod.rs`'s
+    // `deps.matrix` check), never assumed satisfied.
+    let matrix = config
+        .broker_matrix_verify_url
+        .as_ref()
+        .map(|url| Arc::new(MatrixVerifier::new(url.clone(), Some(keyring.clone()))));
+
     // Both credential types reach the admin surface, per spec §1: local
     // accounts AND OIDC. The M2c whole-branch review found this wired to
     // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
@@ -310,11 +320,19 @@ async fn run_server() -> anyhow::Result<()> {
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         oidc,
+        matrix,
     });
 
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
+
+    // M2d follow-ups #3: `inbound_seen` (Matrix/M7 dedupe) otherwise grows
+    // without bound. Its own `pool` handle, not `deps.pool.clone()` through
+    // `deps` -- this loop outlives no other subsystem's shutdown ordering
+    // and has no other dependency on `TurnDeps`, so there is no reason to
+    // couple it to that struct.
+    tokio::spawn(run_inbound_pruner(pool.clone()));
 
     // The admin REST API (architecture §8) -- a second listener alongside
     // the gRPC ChannelService below, its own `SqlPolicyEngine` handle (a
@@ -524,8 +542,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .context("clearing prior e2e-fixture channel_instance")?;
 
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', false, '{}'::jsonb) \
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb) \
          ON CONFLICT (type) DO NOTHING",
     )
     .bind(&args.channel_type)

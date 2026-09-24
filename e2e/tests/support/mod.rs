@@ -11,6 +11,7 @@
 // this module's own stated purpose makes a false positive.
 #![allow(dead_code)]
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -229,24 +230,6 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
         "deployment/coordinator",
     ])
     .context("failed to restart the coordinator Deployment after reseeding its signing key")?;
-    kubectl(&[
-        "-n",
-        NAMESPACE,
-        "rollout",
-        "status",
-        "deployment/broker",
-        "--timeout=120s",
-    ])
-    .context("broker never became ready after its signing-key Secret was seeded")?;
-    kubectl(&[
-        "-n",
-        NAMESPACE,
-        "rollout",
-        "status",
-        "deployment/coordinator",
-        "--timeout=180s",
-    ])
-    .context("coordinator never became ready after its signing-key Secret was seeded")?;
 
     // Task 8 fix, found by actually running capability.rs repeatedly against
     // a live cluster: `rollout status` reporting success only means the NEW
@@ -269,10 +252,18 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     // kid". Waiting here for the OLD generation to fully disappear is what
     // makes "this function returned" mean "there is exactly one broker and
     // one coordinator answering", which every caller already assumes.
-    wait_for_exactly_one_pod("app=broker", Duration::from_secs(60))
-        .context("the old broker pod never finished terminating after the rollout")?;
-    wait_for_exactly_one_pod("app=coordinator", Duration::from_secs(60))
-        .context("the old coordinator pod never finished terminating after the rollout")?;
+    // Extracted into `wait_for_rollout_stable` (M2d Task 7 fix round 1) so
+    // any OTHER caller restarting broker/coordinator/an adapter mid-test
+    // gets the identical guarantee, not just this bring-up path.
+    wait_for_rollout_stable("broker", "app=broker", Duration::from_secs(120), Duration::from_secs(60))
+        .context("broker never became ready (and stayed the only generation answering) after its signing-key Secret was seeded")?;
+    wait_for_rollout_stable(
+        "coordinator",
+        "app=coordinator",
+        Duration::from_secs(180),
+        Duration::from_secs(60),
+    )
+    .context("coordinator never became ready (and stayed the only generation answering) after its signing-key Secret was seeded")?;
 
     // After the coordinator is up, since it is what runs the migrations
     // this statement then alters, and before any test seeds a fixture.
@@ -280,8 +271,59 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     Ok(keyring)
 }
 
+/// Waits for `deployment/<name>`'s rollout to report success AND for
+/// exactly one pod matching `label_selector` to remain -- `rollout status`
+/// alone only guarantees the NEW ReplicaSet is available, not that the OLD
+/// pod has finished terminating (see the inline comment this replaced in
+/// `bring_up_broker_and_coordinator`, which first found this race). Any
+/// caller that restarts a Deployment mid-test and then immediately talks to
+/// it (or to something that caches state fetched from it, e.g. a
+/// capability's verify-key cache) needs this, not just a bare `rollout
+/// restart` + `rollout status`.
+pub fn wait_for_rollout_stable(
+    name: &str,
+    label_selector: &str,
+    rollout_timeout: Duration,
+    stable_timeout: Duration,
+) -> Result<()> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        &format!("deployment/{name}"),
+        &format!("--timeout={}s", rollout_timeout.as_secs()),
+    ])
+    .with_context(|| format!("deployment/{name} never became ready"))?;
+    wait_for_exactly_one_pod(label_selector, stable_timeout).with_context(|| {
+        format!("the old deployment/{name} pod never finished terminating after the rollout")
+    })
+}
+
+/// Restarts `deployment/<name>` and waits for the restart to be both ready
+/// and stable (see `wait_for_rollout_stable`'s own doc comment for why
+/// both, not just the first). Used by every mid-test Deployment restart
+/// that needs its target to actually be a single, fully-switched-over
+/// generation before continuing -- not merely "the new one exists".
+pub fn restart_deployment_and_wait_stable(name: &str, label_selector: &str) -> Result<()> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        &format!("deployment/{name}"),
+    ])
+    .with_context(|| format!("failed to restart deployment/{name}"))?;
+    wait_for_rollout_stable(
+        name,
+        label_selector,
+        Duration::from_secs(120),
+        Duration::from_secs(60),
+    )
+}
+
 /// Waits until exactly one pod matches `label_selector` -- see
-/// `bring_up_broker_and_coordinator`'s own comment for why "the rollout
+/// `wait_for_rollout_stable`'s own doc comment for why "the rollout
 /// reported success" is not the same guarantee as "only one generation is
 /// currently answering".
 fn wait_for_exactly_one_pod(label_selector: &str, timeout: Duration) -> Result<()> {
@@ -634,7 +676,7 @@ pub fn seed_e2e_fixture_with_capability(
 /// web` instead of the hardcoded `http` every other e2e suite wants
 /// (M2c Task 8: `identity.rs` needs a `channel_instance` of type "web" so
 /// its OIDC login flows through a `channel_manifest` row with
-/// `verified_identity: true`). Copied rather than parameterized -- same
+/// `verification: oidc_jwt`). Copied rather than parameterized -- same
 /// reasoning as this module's other near-duplicate seed functions and
 /// `parse_sse_events`'s own doc comment: a one-line divergence turning into
 /// a shared function's extra parameter would touch every existing caller
@@ -714,6 +756,110 @@ pub fn seed_e2e_fixture_web_channel(
         .ok_or_else(|| {
             anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
         })
+}
+
+/// Same shape as `seed_e2e_fixture_web_channel`, but `--channel-type
+/// matrix` and no `--register-capability` loop (M2d Task 7: `matrix.rs`
+/// needs a `channel_instance` of type "matrix" so its turns dispatch
+/// through a `channel_manifest` row this test then forces to
+/// `verification: matrix_event`; it registers no capability, since its
+/// turns are plain text, never `CALL_TOOL:`). Copied rather than
+/// parameterized -- same reasoning as this module's other near-duplicate
+/// seed functions.
+///
+/// The `principal_username`/native `identity` row this still creates is
+/// the "existing seeded user" `matrix.rs` later links a real Matrix mxid
+/// to via `kubeclaw-admin link-identity` -- not unused the way it is on
+/// the OIDC path, since Matrix identities are linked, never
+/// JIT-provisioned (spec M14).
+pub fn seed_e2e_fixture_matrix_channel(
+    channel_instance_id: &str,
+    principal_username: &str,
+) -> Result<String> {
+    let args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "matrix".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    // See the sibling seed functions above for why stdin is explicitly null.
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
+/// Merge-patches one key into an existing Secret's `stringData` -- the
+/// Kubernetes API server base64-encodes and merges it into `.data` on
+/// write, so this never touches (or needs to know) any other key already
+/// in the Secret. Exists for `broker-credentials` (M2d Task 7:
+/// `matrix.rs` writes the freshly-registered bot's own access token into
+/// its `matrix-bot-token` key), which `create_binary_secret`/
+/// `create_binary_secret_multi` cannot do without clobbering the other
+/// upstream credentials cluster-up.sh already seeded into the same
+/// Secret.
+pub fn patch_secret_string(secret_name: &str, key: &str, value: &str) -> Result<()> {
+    let patch = serde_json::json!({ "stringData": { key: value } }).to_string();
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "patch",
+        "secret",
+        secret_name,
+        "--type=merge",
+        "-p",
+        &patch,
+    ])?;
+    Ok(())
 }
 
 /// The same SSE-parsing pattern as
@@ -1022,4 +1168,42 @@ pub fn seed_local_admin(database_url: &str, username: &str, password: &str) -> R
         );
     }
     Ok(())
+}
+
+/// Runs the real `kubeclaw-admin` binary against `admin_addr`, feeding
+/// `stdin_input` (if any) and returning (success, stdout, stderr) each
+/// trimmed of surrounding whitespace. Shared by `identity.rs` and
+/// `matrix.rs` (M2d Task 7 fix round 1: was a byte-identical duplicate in
+/// each file; moved here rather than left copy-pasted a second time).
+pub fn run_admin_cli(
+    binary: &std::path::Path,
+    admin_addr: &str,
+    args: &[&str],
+    stdin_input: Option<&str>,
+) -> Result<(bool, String, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--url").arg(admin_addr).args(args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn().context("failed to spawn kubeclaw-admin")?;
+    if let Some(input) = stdin_input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .context("failed to write kubeclaw-admin stdin")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("failed to wait for kubeclaw-admin")?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
 }

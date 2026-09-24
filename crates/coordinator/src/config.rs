@@ -72,6 +72,15 @@ pub struct CoordinatorConfig {
     /// directly, the same "pre-scoped, append nothing further" convention
     /// `broker_anthropic_base_url` documents above for its own suffix.
     pub broker_oidc_jwks_url: Option<String>,
+    /// The broker-fronted URL for the operator's `matrix-verify` catalog
+    /// entry (M2d spec §4/M5) -- `MatrixVerifier` GETs
+    /// `_matrix/client/v3/rooms/{room}/event/{event_id}` under this, never
+    /// straight at a homeserver (the coordinator has no internet egress,
+    /// same reasoning as `broker_oidc_jwks_url`). `None` when this
+    /// deployment has no Matrix channel configured -- unlike the OIDC vars,
+    /// this is a single value, not a three-var group, since nothing else
+    /// depends on it.
+    pub broker_matrix_verify_url: Option<String>,
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -93,6 +102,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
+            .field("broker_matrix_verify_url", &self.broker_matrix_verify_url)
             .finish()
     }
 }
@@ -131,6 +141,10 @@ impl CoordinatorConfig {
         let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
         let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
         let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
+        // Optional on its own, not grouped with anything: a deployment with
+        // no Matrix channel configured simply never wires a
+        // `MatrixVerifier`, and must still start.
+        let broker_matrix_verify_url = std::env::var("KUBECLAW_BROKER_MATRIX_VERIFY_URL").ok();
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -144,6 +158,7 @@ impl CoordinatorConfig {
             oidc_issuer,
             oidc_audience,
             broker_oidc_jwks_url,
+            broker_matrix_verify_url,
         })
     }
 }
@@ -170,6 +185,7 @@ mod tests {
         "KUBECLAW_OIDC_ISSUER",
         "KUBECLAW_OIDC_AUDIENCE",
         "KUBECLAW_BROKER_OIDC_JWKS_URL",
+        "KUBECLAW_BROKER_MATRIX_VERIFY_URL",
     ];
 
     fn clear_all() {
@@ -252,6 +268,7 @@ mod tests {
             oidc_issuer: None,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
+            broker_matrix_verify_url: None,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -329,6 +346,45 @@ mod tests {
             Some(
                 "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/jwks.json".to_string()
             )
+        );
+
+        clear_all();
+    }
+
+    /// `KUBECLAW_BROKER_MATRIX_VERIFY_URL` is optional on its own (not
+    /// grouped with anything) -- a deployment with no Matrix channel
+    /// configured must still start with `broker_matrix_verify_url: None`,
+    /// and the positive control proves `from_env` does read it into the
+    /// matching field when it IS set, not merely that it's absent.
+    #[test]
+    fn broker_matrix_verify_url_is_optional_but_read_when_present() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var(
+            "KUBECLAW_DATABASE_URL",
+            "postgres://u:p@postgres:5432/kubeclaw",
+        );
+        std::env::set_var("KUBECLAW_NAMESPACE", "kubeclaw-e2e");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/etc/kubeclaw/catalog.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/etc/kubeclaw/keyring.json");
+        std::env::set_var(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
+        );
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+
+        let without_matrix =
+            CoordinatorConfig::from_env().expect("the matrix verify url is not required");
+        assert_eq!(without_matrix.broker_matrix_verify_url, None);
+
+        std::env::set_var(
+            "KUBECLAW_BROKER_MATRIX_VERIFY_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-verify",
+        );
+        let with_matrix = CoordinatorConfig::from_env().expect("every required var is still set");
+        assert_eq!(
+            with_matrix.broker_matrix_verify_url,
+            Some("http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-verify".to_string())
         );
 
         clear_all();

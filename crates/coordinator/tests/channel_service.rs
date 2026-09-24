@@ -149,8 +149,8 @@ async fn test_pool() -> (
 async fn insert_channel(pool: &PgPool, id: &str, credential: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', false, '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
@@ -169,14 +169,43 @@ async fn insert_channel(pool: &PgPool, id: &str, credential: &str) {
     .expect("insert channel_instance");
 }
 
-/// `insert_channel`, but with the manifest's `verified_identity` set to
-/// `true` -- a channel that demands its end-user identity claims be
-/// cryptographically verified.
-async fn insert_channel_requiring_verified_identity(pool: &PgPool, id: &str, credential: &str) {
+/// `insert_channel`, but with the manifest's `verification` set to
+/// `oidc_jwt` -- a channel that demands its end-user identity claims be
+/// cryptographically verified against an OIDC token.
+async fn insert_channel_requiring_oidc_jwt(pool: &PgPool, id: &str, credential: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verified_identity, features) \
-         VALUES ($1, $2, 'brokered', true, '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'oidc_jwt', '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .bind(credential)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+/// `insert_channel`, but with the manifest's `verification` set to
+/// `matrix_event` -- M2d's Matrix scheme (`auth::matrix::MatrixVerifier`,
+/// Task 4). This file's `spawn_server` never wires a `MatrixVerifier` in, so
+/// every test against a channel created by this helper exercises the
+/// coordinator's fail-closed path for "no verifier configured", not the
+/// real event check itself (see `tests/matrix_verify.rs` for that).
+async fn insert_channel_requiring_matrix_event(pool: &PgPool, id: &str, credential: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'matrix_event', '{}'::jsonb)",
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
@@ -297,6 +326,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc,
+        matrix: None,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -855,30 +885,34 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
     drop(tx);
 }
 
-// ---------- verified_identity x signed_payload: the four rows (Task 6) ----------
+// ---------- verification x signed_payload: the five rows (Task 2, M2d) ----------
 //
 // M2a's fail-closed placeholder guard (the retired
 // `a_channel_demanding_verified_identity_is_refused_because_verification_is_unimplemented`
 // test that used to live here) refused every turn on a verified_identity=true
 // channel outright, because no verification existed to check `signed_payload`
-// against at all. The four tests below replace it with real OIDC
-// verification (spec §2/§5) and cover every combination its removal opens
-// up:
+// against at all. M2c replaced that with real OIDC verification, dispatched
+// on a `verified_identity` boolean. M2d (risk 13) replaces the boolean with
+// an explicit `verification` scheme, and changes what a `none` channel does
+// with a presented signed_payload: it no longer runs OIDC verification on
+// spec, it rejects outright (never guess a scheme). The tests below cover
+// every combination:
 //
-//   verified_identity | signed_payload | test
-//   ------------------|----------------|-----------------------------------
-//   true              | valid          | resolves_and_provisions below
-//   true              | absent/invalid | rejects_an_absent_or_invalid below
-//   false             | absent         | pre-existing tests, unchanged
-//                      |                | (an_inbound_message_drives_a_real_turn...,
-//                      |                | an_inbound_message_from_an_unlinked_identity...,
-//                      |                | a_channel_not_demanding_verified_identity_still_completes_a_turn)
-//   false              | present        | still_verifies_a_presented below
+//   verification  | signed_payload | test
+//   --------------|-----------------|-----------------------------------
+//   oidc_jwt      | valid           | resolves_and_provisions below
+//   oidc_jwt      | absent/invalid  | rejects_an_absent_or_invalid below
+//   none          | absent          | pre-existing tests, unchanged
+//                 |                 | (an_inbound_message_drives_a_real_turn...,
+//                 |                 | an_inbound_message_from_an_unlinked_identity...,
+//                 |                 | a_none_channel_with_empty_signed_payload_completes_a_turn)
+//   none          | present         | a_none_channel_rejects_a_signed_payload below
+//   matrix_event  | (any)           | a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured below
 
 /// A default `Inbound` for these tests, with `native_identity` and
 /// `signed_payload` overridable per call site -- every other field is
 /// irrelevant to the verification path under test.
-fn oidc_test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
+fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
     Inbound {
         conversation_ref: "conv-1".to_string(),
         native_identity: native_identity.to_string(),
@@ -944,15 +978,15 @@ async fn connect_and_register(
     (tx, stream)
 }
 
-/// Row 1: `verified_identity = true`, a valid OIDC token presented. The
+/// Row 1: `verification = oidc_jwt`, a valid OIDC token presented. The
 /// verified subject is resolved to a principal (provisioned fresh, since
 /// nothing has ever linked it) and its `groups` claim is reconciled -- and
 /// crucially, `native_identity` on the wire is never consulted: identity
 /// comes from the verified token alone.
 #[tokio::test]
-async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_oidc_principal() {
+async fn a_channel_demanding_oidc_jwt_resolves_and_provisions_a_valid_principal() {
     let (pool, _container) = test_pool().await;
-    insert_channel_requiring_verified_identity(&pool, "chan-oidc-valid", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-oidc-valid", "cred").await;
     let (private, public) = oidc_rsa_keypair();
     let (_jwks_server, verifier) =
         oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
@@ -974,7 +1008,7 @@ async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_o
     let end = send_inbound_and_await_end(
         &tx,
         &mut stream,
-        oidc_test_inbound("never-linked-native-identity", token.into_bytes()),
+        test_inbound("never-linked-native-identity", token.into_bytes()),
     )
     .await;
 
@@ -1015,15 +1049,15 @@ async fn a_channel_demanding_verified_identity_resolves_and_provisions_a_valid_o
     drop(tx);
 }
 
-/// Row 2: `verified_identity = true`, `signed_payload` absent or invalid.
+/// Row 2: `verification = oidc_jwt`, `signed_payload` absent or invalid.
 /// Both must be refused -- **never** anonymous, which would make this
 /// weaker than the placeholder guard it replaces. The positive control
 /// (valid token, same channel) proves the mechanism actually accepts a
 /// correct token rather than refusing unconditionally.
 #[tokio::test]
-async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_signed_payload() {
+async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payload() {
     let (pool, _container) = test_pool().await;
-    insert_channel_requiring_verified_identity(&pool, "chan-oidc-reject", "cred").await;
+    insert_channel_requiring_oidc_jwt(&pool, "chan-oidc-reject", "cred").await;
     let (private, public) = oidc_rsa_keypair();
     let (other_private, _other_public) = oidc_rsa_keypair();
     let (_jwks_server, verifier) =
@@ -1041,9 +1075,9 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
     {
         let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
         let end =
-            send_inbound_and_await_end(&tx, &mut stream, oidc_test_inbound("native", vec![])).await;
+            send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", vec![])).await;
         let err = end.error.expect(
-            "an absent signed_payload on a channel demanding verified identity must be refused",
+            "an absent signed_payload on a channel demanding oidc_jwt verification must be refused",
         );
         assert!(
             err.message.contains("verified identity"),
@@ -1071,7 +1105,7 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
         let end = send_inbound_and_await_end(
             &tx,
             &mut stream,
-            oidc_test_inbound("native", bad_token.into_bytes()),
+            test_inbound("native", bad_token.into_bytes()),
         )
         .await;
         let err = end
@@ -1098,7 +1132,7 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
         let end = send_inbound_and_await_end(
             &tx,
             &mut stream,
-            oidc_test_inbound("native", good_token.into_bytes()),
+            test_inbound("native", good_token.into_bytes()),
         )
         .await;
         assert!(
@@ -1116,113 +1150,66 @@ async fn a_channel_demanding_verified_identity_rejects_an_absent_or_invalid_sign
     let _ = registry;
 }
 
-/// Row 4: `verified_identity = false`, `signed_payload` present. Spec §2's
-/// binding rule: a presented token is still verified, and a presented token
-/// that fails verification must still be refused -- never silently
-/// downgraded to the native-identity/anonymous path just because this
-/// channel didn't require verification in the first place. The positive
-/// control proves a valid token on this same, non-demanding channel
-/// resolves the verified OIDC principal (not anonymous, not the native
-/// identity).
+/// Row 4 (M2d spec §4): `verification = none`, `signed_payload` present.
+/// Before M2d, a channel with no verification requirement still ran a
+/// presented payload through OIDC verification "just in case" (spec §2's
+/// old binding rule). M2d replaces that with "never guess a scheme": a
+/// `none` channel has no verification scheme to check the payload against
+/// at all, so any non-empty `signed_payload` is rejected outright, without
+/// ever attempting OIDC verification -- there's deliberately no OIDC
+/// verifier wired into this test's server, so a regression back to the old
+/// behavior would fail with "no OIDC verifier is configured", not pass.
+/// The positive control (empty signed_payload, same channel) is
+/// `a_none_channel_with_empty_signed_payload_completes_a_turn` below.
 #[tokio::test]
-async fn a_channel_not_demanding_verified_identity_still_verifies_a_presented_signed_payload() {
+async fn a_none_channel_rejects_a_signed_payload() {
     let (pool, _container) = test_pool().await;
-    // verified_identity = false on this channel's manifest.
-    insert_channel(&pool, "chan-oidc-optional", "cred").await;
-    let (private, public) = oidc_rsa_keypair();
-    let (other_private, _other_public) = oidc_rsa_keypair();
-    let (_jwks_server, verifier) =
-        oidc_verifier_with_jwks(vec![oidc_jwk_json("kid-a", &public)]).await;
+    // verification = 'none' on this channel's manifest.
+    insert_channel(&pool, "chan-none-payload", "cred").await;
 
     let llm = FakeLlm::scripted(vec![vec![
-        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello verified".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello".to_string()),
         kubeclaw_coordinator::llm::StreamEvent::End {
             stop_reason: "end_turn".to_string(),
         },
     ]]);
-    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), Some(verifier)).await;
+    // No OIDC verifier configured: a `none` channel must never reach the
+    // OIDC path at all, so this positively proves it didn't try.
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
 
-    // A presented-but-invalid token must still be refused, even though this
-    // channel does not demand verification -- the "one mutation" this test
-    // exists to catch: a token that fails verification downgrading to
-    // anonymous instead of rejecting.
-    {
-        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
-        let bad_token = oidc_sign(
-            &other_private,
-            "kid-never-published",
-            &oidc_good_claims("x"),
-        );
-        let end = send_inbound_and_await_end(
-            &tx,
-            &mut stream,
-            oidc_test_inbound("native", bad_token.into_bytes()),
-        )
-        .await;
-        let err = end.error.expect(
-            "a presented signed_payload that fails verification must be refused even on a \
-             channel that doesn't require verified identity -- it must never downgrade to \
-             anonymous",
-        );
-        assert!(
-            err.message.contains("signed_payload"),
-            "the refusal should name the reason: {err:?}"
-        );
-        assert!(
-            end.text.is_empty(),
-            "the turn must never have run: {:?}",
-            end.text
-        );
-        drop(tx);
-    }
-
-    // Positive control: a valid token on this same non-demanding channel is
-    // still verified and resolves to the OIDC principal.
-    {
-        let (tx, mut stream) = connect_and_register(addr, "chan-oidc-optional", "cred").await;
-        let good_token = oidc_sign(&private, "kid-a", &oidc_good_claims("oidc-subject-3"));
-        let end = send_inbound_and_await_end(
-            &tx,
-            &mut stream,
-            oidc_test_inbound("some-native-identity", good_token.into_bytes()),
-        )
-        .await;
-        assert!(
-            end.error.is_none(),
-            "control: a valid presented token must be verified and accepted: {:?}",
-            end.error
-        );
-        assert_eq!(
-            end.text, "hello verified",
-            "control: the turn must have actually run to completion for the verified principal"
-        );
-        let issuer_provider = format!("oidc:{OIDC_ISSUER}");
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM identity WHERE provider = $1 AND subject = $2)",
-        )
-        .bind(&issuer_provider)
-        .bind("oidc-subject-3")
-        .fetch_one(&pool)
-        .await
-        .expect("query must succeed");
-        assert!(
-            exists,
-            "the presented token must have been resolved via OIDC provisioning, not the \
-             native-identity path"
-        );
-        drop(tx);
-    }
-
+    let (tx, mut stream) = connect_and_register(addr, "chan-none-payload", "cred").await;
+    let end = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        test_inbound("native", b"arbitrary-signed-payload-bytes".to_vec()),
+    )
+    .await;
+    let err = end
+        .error
+        .expect("a signed_payload on a `none` channel must be refused, not guessed at");
+    assert!(
+        err.message.contains("signed payload"),
+        "the refusal should name the reason: {err:?}"
+    );
+    assert!(
+        end.text.is_empty(),
+        "the turn must never have run: {:?}",
+        end.text
+    );
+    drop(tx);
     let _ = registry;
 }
 
 /// Positive control for the test above, and the reason it cannot pass
-/// vacuously: an otherwise-identical channel with `verified_identity =
-/// false` must still complete a turn normally. Without this, the refusal
-/// test would also pass if the coordinator had simply stopped processing
-/// every inbound message.
+/// vacuously: an otherwise-identical channel with `verification = none`
+/// and an EMPTY signed_payload must still complete a turn normally.
+/// Without this, the refusal test would also pass if the coordinator had
+/// simply stopped processing every inbound message.
+///
+/// Renamed from `a_channel_not_demanding_verified_identity_still_completes_a_turn`
+/// (fixture wording only; same coverage).
 #[tokio::test]
-async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
+async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
     let (pool, _container) = test_pool().await;
     insert_channel(&pool, "chan-unverified", "cred").await;
     link_identity_with_grants(&pool, "chan-unverified", "alice-native", &[]).await;
@@ -1289,6 +1276,54 @@ async fn a_channel_not_demanding_verified_identity_still_completes_a_turn() {
     );
     let _ = registry;
     drop(tx);
+}
+
+/// Row 5 (M2d spec §4): `verification = matrix_event`. Task 4 implements the
+/// real check (`auth::matrix::MatrixVerifier`, M5) -- but this file's
+/// `spawn_server` never wires a `MatrixVerifier` in (it has no parameter
+/// for one, and every `TurnDeps` literal here sets `matrix: None`), so this
+/// test exercises the "no verifier configured" fail-closed path: exactly
+/// like the M2a placeholder guard this whole dispatch replaced, a channel
+/// demanding `matrix_event` verification must never fall back to `none` or
+/// anonymous just because this particular coordinator has no Matrix
+/// verifier configured. Covers both an absent and a present signed_payload,
+/// since neither is ever inspected once `deps.matrix` is `None`. The path
+/// where a `MatrixVerifier` IS configured (valid/forged/stale events, an
+/// unlinked vs. linked mxid, replay) is `tests/matrix_verify.rs`'s job.
+#[tokio::test]
+async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() {
+    let (pool, _container) = test_pool().await;
+    insert_channel_requiring_matrix_event(&pool, "chan-matrix", "cred").await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("should never run".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool, llm, HashMap::new(), None).await;
+
+    for signed_payload in [vec![], b"some-matrix-event-id".to_vec()] {
+        let (tx, mut stream) = connect_and_register(addr, "chan-matrix", "cred").await;
+        let end =
+            send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", signed_payload))
+                .await;
+        let err = end
+            .error
+            .expect("a matrix_event channel with no MatrixVerifier configured must be refused");
+        assert!(
+            err.message.contains("verified identity"),
+            "the refusal should name the reason: {err:?}"
+        );
+        assert!(
+            end.text.is_empty(),
+            "the turn must never have run: {:?}",
+            end.text
+        );
+        drop(tx);
+    }
+
+    let _ = registry;
 }
 
 /// Architecture §6.1: a channel declaring `streaming: false` receives one
@@ -1440,4 +1475,510 @@ async fn a_streaming_channel_still_receives_its_chunks() {
     );
     let _ = registry;
     drop(tx);
+}
+
+// ---------- Task 3: inbound dedupe (M2d spec §3-§4, M7) ----------
+
+/// An `Inbound` with every dedupe-relevant field explicit, unlike
+/// `test_inbound` above (whose `idempotency_key` is fixed to "k1").
+fn dedupe_test_inbound(
+    conversation_ref: &str,
+    idempotency_key: &str,
+    signed_payload: Vec<u8>,
+) -> Inbound {
+    Inbound {
+        conversation_ref: conversation_ref.to_string(),
+        native_identity: "alice-native".to_string(),
+        text: "hi there".to_string(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: idempotency_key.to_string(),
+        ts: 0,
+        signed_payload,
+    }
+}
+
+/// The number of user-role messages appended for this conversation -- one
+/// per turn that actually ran (`run_turn_body`'s step 5 `append_message`,
+/// `crates/coordinator/src/turn/mod.rs`). A duplicate delivery is acked by
+/// doing nothing further (no wire traffic at all, per the brief), so this
+/// DB-level count is what tells "truly deduplicated" apart from "just
+/// hasn't replied yet" -- it does not depend on how long an absent reply
+/// takes to *not* show up on the wire.
+async fn user_message_count(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    conversation_ref: &str,
+) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM message m \
+         JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = $1 AND c.conversation_ref = $2 AND m.role = 'user'",
+    )
+    .bind(channel_instance_id)
+    .bind(conversation_ref)
+    .fetch_one(pool)
+    .await
+    .expect("count user messages")
+}
+
+/// Waits up to `dur` for another message on `stream` and reports whether
+/// one arrived -- the counterpart to `send_inbound_and_await_end` for the
+/// cases in this section that must prove the *absence* of a reply (a
+/// deduplicated delivery gets no `OutboundStart`/`OutboundChunk`/`OutboundEnd`
+/// at all, ack by doing nothing further).
+async fn no_further_message_arrives(
+    stream: &mut tonic::Streaming<CoordinatorMsg>,
+    dur: Duration,
+) -> bool {
+    tokio::time::timeout(dur, stream.message()).await.is_err()
+}
+
+/// Row: the same `idempotency_key` delivered twice on a `none` channel
+/// starts exactly one turn -- the second delivery is acked by doing nothing
+/// further (M7). Control: two distinct keys each start their own turn, so
+/// the dedupe assertion above cannot pass merely because the coordinator
+/// stopped answering inbound messages altogether.
+#[tokio::test]
+async fn the_same_idempotency_key_delivered_twice_starts_exactly_one_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-dedupe", "cred").await;
+    link_identity_with_grants(&pool, "chan-dedupe", "alice-native", &[]).await;
+
+    // Only one scripted reply: if the duplicate incorrectly ran a second
+    // turn, `FakeLlm` would find its script exhausted and error out, which
+    // would surface as a second `OutboundEnd` (with an error) instead of
+    // silence -- so this also guards against the dedupe gate silently
+    // eating a real second turn's *attempt*, not just proving no reply
+    // arrived.
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello once".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-dedupe", "cred").await;
+
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-dup", "same-key", vec![]),
+    )
+    .await;
+    assert!(
+        first.error.is_none(),
+        "the first delivery must succeed: {:?}",
+        first.error
+    );
+    assert_eq!(first.text, "hello once");
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(dedupe_test_inbound(
+            "conv-dup",
+            "same-key",
+            vec![],
+        ))),
+    })
+    .await
+    .unwrap();
+    assert!(
+        no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
+        "a duplicate delivery must be acked by doing nothing further -- no reject, no turn"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-dedupe", "conv-dup").await,
+        1,
+        "exactly one turn must have run for this idempotency_key"
+    );
+    drop(tx);
+    let _ = registry;
+
+    // Control: a distinct idempotency_key on the same conversation is a
+    // second, independent delivery and must start its own turn.
+    let llm2 = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello again".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry2, addr2) = spawn_server(pool.clone(), llm2, HashMap::new(), None).await;
+    let (tx2, mut stream2) = connect_and_register(addr2, "chan-dedupe", "cred").await;
+    let second = send_inbound_and_await_end(
+        &tx2,
+        &mut stream2,
+        dedupe_test_inbound("conv-dup", "different-key", vec![]),
+    )
+    .await;
+    assert!(
+        second.error.is_none(),
+        "control: a distinct idempotency_key must not be deduplicated: {:?}",
+        second.error
+    );
+    assert_eq!(second.text, "hello again");
+    assert_eq!(
+        user_message_count(&pool, "chan-dedupe", "conv-dup").await,
+        2,
+        "the control's turn must have run in addition to the first"
+    );
+    drop(tx2);
+    let _ = registry2;
+}
+
+/// Row: an EMPTY `idempotency_key` never gates -- `dedupe_key` returns
+/// `None` for it (spec silent on adapters that never send one), so two
+/// deliveries that both carry an empty key each start their own turn. This
+/// is the "preserve current behaviour" half of the brief: it proves an
+/// empty string was never treated as a real, collidable key.
+#[tokio::test]
+async fn an_empty_idempotency_key_never_deduplicates() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-nodedupe", "cred").await;
+    link_identity_with_grants(&pool, "chan-nodedupe", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("first".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("second".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-nodedupe", "cred").await;
+
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-empty", "", vec![]),
+    )
+    .await;
+    assert!(first.error.is_none());
+    assert_eq!(first.text, "first");
+
+    let second = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-empty", "", vec![]),
+    )
+    .await;
+    assert!(
+        second.error.is_none(),
+        "a second empty-idempotency_key delivery must run its own turn, not be deduplicated: {:?}",
+        second.error
+    );
+    assert_eq!(second.text, "second");
+    assert_eq!(
+        user_message_count(&pool, "chan-nodedupe", "conv-empty").await,
+        2
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+/// Row: two concurrent deliveries of the identical `idempotency_key` --
+/// sent back to back on the same session, so the coordinator's own
+/// `tokio::spawn(handle_inbound(...))` per frame (`handle_connection_body`)
+/// actually races the two, rather than this test racing itself across two
+/// separate connections -- must still start exactly one turn.
+#[tokio::test]
+async fn two_concurrent_identical_deliveries_start_exactly_one_turn() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-race", "cred").await;
+    link_identity_with_grants(&pool, "chan-race", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("won the race".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-race", "cred").await;
+
+    for _ in 0..2 {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Inbound(dedupe_test_inbound(
+                "conv-race",
+                "race-key",
+                vec![],
+            ))),
+        })
+        .await
+        .unwrap();
+    }
+
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = stream
+                .message()
+                .await
+                .expect("stream must not error")
+                .expect("stream must not end before OutboundEnd");
+            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("must receive a terminal message instead of hanging");
+    assert!(
+        first.error.is_none(),
+        "the winner must succeed: {:?}",
+        first.error
+    );
+    assert_eq!(first.text, "won the race");
+
+    assert!(
+        no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
+        "the loser of the race must be acked by doing nothing further, not a second reply"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-race", "conv-race").await,
+        1,
+        "exactly one of the two concurrent deliveries must have started a turn"
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+/// Row: a rejected delivery must never write to `inbound_seen` (spec §4
+/// step 2's binding rule) -- proven the same way the spec frames it: a
+/// `none` channel rejects a non-empty `signed_payload` (existing Task 2
+/// behaviour), then the identical `idempotency_key` with an EMPTY payload
+/// must still start a turn. If the rejection had burned the key, this
+/// second delivery would be (wrongly) deduplicated and the control would
+/// hang/never reply.
+#[tokio::test]
+async fn a_rejected_delivery_never_burns_its_idempotency_key() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-rejected-key", "cred").await;
+    link_identity_with_grants(&pool, "chan-rejected-key", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("ran after all".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-rejected-key", "cred").await;
+
+    let rejected = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-rk", "rk1", b"arbitrary-signed-payload-bytes".to_vec()),
+    )
+    .await;
+    let err = rejected
+        .error
+        .expect("a signed_payload on a `none` channel must be refused");
+    assert!(err.message.contains("signed payload"));
+
+    let accepted = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-rk", "rk1", vec![]),
+    )
+    .await;
+    assert!(
+        accepted.error.is_none(),
+        "the same idempotency_key must still be usable after a rejection: {:?}",
+        accepted.error
+    );
+    assert_eq!(accepted.text, "ran after all");
+    assert_eq!(
+        user_message_count(&pool, "chan-rejected-key", "conv-rk").await,
+        1
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+// ---------- Fix round 1: release a burned key only for a pre-turn failure ----------
+
+/// Whether an `inbound_seen` row exists for this key -- a DB-level check of
+/// exactly the state `mark_inbound_seen`/`release_inbound_seen` manage,
+/// independent of anything observable on the wire.
+async fn inbound_seen_row_exists(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+) -> bool {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(dedupe_key)
+    .fetch_one(pool)
+    .await
+    .expect("count inbound_seen rows");
+    count > 0
+}
+
+/// Row: a failure *between* the dedupe gate and the turn starting (here,
+/// `load_or_create_conversation`) must release the key, so a legitimate
+/// redelivery of the exact same message isn't dropped forever.
+///
+/// Trigger choice: a throwaway `CHECK` constraint on `conversation.
+/// conversation_ref`, scoped to one sentinel value used only by this test.
+/// This is deterministic (no race, no fault-injection library) and touches
+/// nothing else in the request path -- `channel_verification` and identity
+/// resolution only ever query `channel_instance`/`channel_manifest`/
+/// `identity`, never `conversation`, so everything up to and including the
+/// dedupe gate succeeds exactly as normal; only the `INSERT INTO
+/// conversation` inside `load_or_create_conversation` fails. Dropping the
+/// constraint before redelivering simulates the failure condition having
+/// cleared (a transient DB issue, a bad migration rolled back, ...) --
+/// the redelivery is byte-identical to the first attempt, which is what
+/// makes this an honest "the exact same message succeeds on retry" proof
+/// rather than a weaker "a different message with the same key succeeds"
+/// one.
+#[tokio::test]
+async fn a_pre_turn_failure_releases_the_dedupe_key_so_redelivery_succeeds() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-release-conv", "cred").await;
+    link_identity_with_grants(&pool, "chan-release-conv", "alice-native", &[]).await;
+
+    sqlx::query(
+        "ALTER TABLE conversation ADD CONSTRAINT test_poison_conv_ref \
+         CHECK (conversation_ref <> 'poison-conv-ref')",
+    )
+    .execute(&pool)
+    .await
+    .expect("add the poison constraint");
+
+    // Only one scripted reply: only the (eventual, successful) redelivery
+    // ever reaches the LLM -- the first, poisoned attempt must fail before
+    // `run_turn` starts at all.
+    let llm = FakeLlm::scripted(vec![vec![
+        kubeclaw_coordinator::llm::StreamEvent::TextDelta("recovered".to_string()),
+        kubeclaw_coordinator::llm::StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-release-conv", "cred").await;
+
+    let poisoned = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("poison-conv-ref", "pre-turn-key", vec![]),
+    )
+    .await;
+    let err = poisoned
+        .error
+        .expect("the poisoned conversation_ref must fail before the turn starts");
+    assert!(
+        err.message.contains("loading conversation"),
+        "the refusal should name the reason: {err:?}"
+    );
+    assert!(poisoned.text.is_empty(), "the turn must never have run");
+
+    assert!(
+        !inbound_seen_row_exists(&pool, "chan-release-conv", "pre-turn-key").await,
+        "a pre-turn failure must release its dedupe key, not leave it burned"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-release-conv", "poison-conv-ref").await,
+        0,
+        "no turn ran for the poisoned attempt"
+    );
+
+    sqlx::query("ALTER TABLE conversation DROP CONSTRAINT test_poison_conv_ref")
+        .execute(&pool)
+        .await
+        .expect("drop the poison constraint");
+
+    // The exact same message, redelivered: if the key had stayed burned,
+    // this would be silently dropped (ack, no reply) and hang until
+    // `send_inbound_and_await_end`'s 10s timeout.
+    let recovered = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("poison-conv-ref", "pre-turn-key", vec![]),
+    )
+    .await;
+    assert!(
+        recovered.error.is_none(),
+        "the redelivery must succeed once the released key is usable again: {:?}",
+        recovered.error
+    );
+    assert_eq!(recovered.text, "recovered");
+    assert_eq!(
+        user_message_count(&pool, "chan-release-conv", "poison-conv-ref").await,
+        1,
+        "exactly one turn must have run, for the redelivery"
+    );
+    drop(tx);
+    let _ = registry;
+}
+
+/// Positive control for the test above: once a turn has *started* (bound
+/// to `sink`, `run_turn` called), its key is never released even if the
+/// turn itself then errors -- `run_turn`'s own generic error reply is
+/// still a reply, and by then tools may already have run. A redelivery of
+/// the same key must still be dropped, exactly like the non-erroring case.
+/// `FakeLlm::scripted(vec![])` (an empty script) makes the first
+/// `complete()` call fail immediately, forcing `run_turn_body` into its
+/// `Err` path without a live LLM.
+#[tokio::test]
+async fn a_turn_that_errors_never_releases_its_dedupe_key() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-turn-error-key", "cred").await;
+    link_identity_with_grants(&pool, "chan-turn-error-key", "alice-native", &[]).await;
+
+    let llm = FakeLlm::scripted(vec![]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-turn-error-key", "cred").await;
+
+    let first = send_inbound_and_await_end(
+        &tx,
+        &mut stream,
+        dedupe_test_inbound("conv-turn-err", "turn-err-key", vec![]),
+    )
+    .await;
+    let err = first
+        .error
+        .expect("an LLM failure inside a started turn must still deliver a terminal error");
+    assert_eq!(
+        err.code, "turn_error",
+        "a turn that started and then failed must use run_turn's own error code, \
+         not a pre-turn rejection's"
+    );
+    assert_eq!(err.message, kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE);
+
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-turn-error-key", "turn-err-key").await,
+        "a turn that started must never have its dedupe key released, even though it errored"
+    );
+
+    tx.send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(dedupe_test_inbound(
+            "conv-turn-err",
+            "turn-err-key",
+            vec![],
+        ))),
+    })
+    .await
+    .unwrap();
+    assert!(
+        no_further_message_arrives(&mut stream, Duration::from_secs(2)).await,
+        "a redelivery of a key whose turn already started (and errored) must still be \
+         deduplicated, not replayed"
+    );
+    assert_eq!(
+        user_message_count(&pool, "chan-turn-error-key", "conv-turn-err").await,
+        1,
+        "the user message from the first, started turn must be the only one -- the \
+         redelivery must not have run a second turn"
+    );
+    drop(tx);
+    let _ = registry;
 }
