@@ -716,6 +716,110 @@ pub fn seed_e2e_fixture_web_channel(
         })
 }
 
+/// Same shape as `seed_e2e_fixture_web_channel`, but `--channel-type
+/// matrix` and no `--register-capability` loop (M2d Task 7: `matrix.rs`
+/// needs a `channel_instance` of type "matrix" so its turns dispatch
+/// through a `channel_manifest` row this test then forces to
+/// `verification: matrix_event`; it registers no capability, since its
+/// turns are plain text, never `CALL_TOOL:`). Copied rather than
+/// parameterized -- same reasoning as this module's other near-duplicate
+/// seed functions.
+///
+/// The `principal_username`/native `identity` row this still creates is
+/// the "existing seeded user" `matrix.rs` later links a real Matrix mxid
+/// to via `kubeclaw-admin link-identity` -- not unused the way it is on
+/// the OIDC path, since Matrix identities are linked, never
+/// JIT-provisioned (spec M14).
+pub fn seed_e2e_fixture_matrix_channel(
+    channel_instance_id: &str,
+    principal_username: &str,
+) -> Result<String> {
+    let args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "matrix".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    // See the sibling seed functions above for why stdin is explicitly null.
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
+/// Merge-patches one key into an existing Secret's `stringData` -- the
+/// Kubernetes API server base64-encodes and merges it into `.data` on
+/// write, so this never touches (or needs to know) any other key already
+/// in the Secret. Exists for `broker-credentials` (M2d Task 7:
+/// `matrix.rs` writes the freshly-registered bot's own access token into
+/// its `matrix-bot-token` key), which `create_binary_secret`/
+/// `create_binary_secret_multi` cannot do without clobbering the other
+/// upstream credentials cluster-up.sh already seeded into the same
+/// Secret.
+pub fn patch_secret_string(secret_name: &str, key: &str, value: &str) -> Result<()> {
+    let patch = serde_json::json!({ "stringData": { key: value } }).to_string();
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "patch",
+        "secret",
+        secret_name,
+        "--type=merge",
+        "-p",
+        &patch,
+    ])?;
+    Ok(())
+}
+
 /// The same SSE-parsing pattern as
 /// conformance/channel/tests/reference_adapter.rs's `parse_sse_events` --
 /// duplicated rather than imported because that file belongs to a

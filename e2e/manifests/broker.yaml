@@ -92,6 +92,32 @@ data:
             "name": "broker-credentials",
             "key": "oidc-client-secret"
           }
+        },
+        {
+          "id": "matrix-client",
+          "host": "conduit.kubeclaw-e2e.svc.cluster.local",
+          "port": 6167,
+          "scheme": "http",
+          "position": "header",
+          "base_url_envs": {},
+          "credential_ref": {
+            "kind": "Secret",
+            "name": "broker-credentials",
+            "key": "matrix-bot-token"
+          }
+        },
+        {
+          "id": "matrix-verify",
+          "host": "conduit.kubeclaw-e2e.svc.cluster.local",
+          "port": 6167,
+          "scheme": "http",
+          "position": "header",
+          "base_url_envs": {},
+          "credential_ref": {
+            "kind": "Secret",
+            "name": "broker-credentials",
+            "key": "matrix-bot-token"
+          }
         }
       ]
     }

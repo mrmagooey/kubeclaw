@@ -102,6 +102,17 @@ spec:
               value: "kubeclaw-web"
             - name: KUBECLAW_BROKER_OIDC_JWKS_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-jwks/keys"
+            # M2d Task 7: wires `MatrixVerifier` (crates/coordinator/src/
+            # auth/matrix.rs) against the broker's `matrix-verify` catalog
+            # entry (broker.yaml), which fronts the real in-cluster Conduit
+            # deployment (conduit.yaml) -- the coordinator's own re-fetch of
+            # a claimed Matrix event goes through this, never straight at
+            # Conduit (this pod has no NetworkPolicy egress to it directly,
+            # only to the broker). Optional in `CoordinatorConfig::from_env`
+            # (config.rs): a deployment with no Matrix channel configured
+            # simply never wires a verifier and must still start.
+            - name: KUBECLAW_BROKER_MATRIX_VERIFY_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-verify"
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:
