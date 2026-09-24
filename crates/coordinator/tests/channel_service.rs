@@ -912,7 +912,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
 /// A default `Inbound` for these tests, with `native_identity` and
 /// `signed_payload` overridable per call site -- every other field is
 /// irrelevant to the verification path under test.
-fn oidc_test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
+fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
     Inbound {
         conversation_ref: "conv-1".to_string(),
         native_identity: native_identity.to_string(),
@@ -1008,7 +1008,7 @@ async fn a_channel_demanding_oidc_jwt_resolves_and_provisions_a_valid_principal(
     let end = send_inbound_and_await_end(
         &tx,
         &mut stream,
-        oidc_test_inbound("never-linked-native-identity", token.into_bytes()),
+        test_inbound("never-linked-native-identity", token.into_bytes()),
     )
     .await;
 
@@ -1075,7 +1075,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
     {
         let (tx, mut stream) = connect_and_register(addr, "chan-oidc-reject", "cred").await;
         let end =
-            send_inbound_and_await_end(&tx, &mut stream, oidc_test_inbound("native", vec![])).await;
+            send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", vec![])).await;
         let err = end.error.expect(
             "an absent signed_payload on a channel demanding oidc_jwt verification must be refused",
         );
@@ -1105,7 +1105,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
         let end = send_inbound_and_await_end(
             &tx,
             &mut stream,
-            oidc_test_inbound("native", bad_token.into_bytes()),
+            test_inbound("native", bad_token.into_bytes()),
         )
         .await;
         let err = end
@@ -1132,7 +1132,7 @@ async fn a_channel_demanding_oidc_jwt_rejects_an_absent_or_invalid_signed_payloa
         let end = send_inbound_and_await_end(
             &tx,
             &mut stream,
-            oidc_test_inbound("native", good_token.into_bytes()),
+            test_inbound("native", good_token.into_bytes()),
         )
         .await;
         assert!(
@@ -1181,7 +1181,7 @@ async fn a_none_channel_rejects_a_signed_payload() {
     let end = send_inbound_and_await_end(
         &tx,
         &mut stream,
-        oidc_test_inbound("native", b"arbitrary-signed-payload-bytes".to_vec()),
+        test_inbound("native", b"arbitrary-signed-payload-bytes".to_vec()),
     )
     .await;
     let err = end
@@ -1305,12 +1305,9 @@ async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() 
 
     for signed_payload in [vec![], b"some-matrix-event-id".to_vec()] {
         let (tx, mut stream) = connect_and_register(addr, "chan-matrix", "cred").await;
-        let end = send_inbound_and_await_end(
-            &tx,
-            &mut stream,
-            oidc_test_inbound("native", signed_payload),
-        )
-        .await;
+        let end =
+            send_inbound_and_await_end(&tx, &mut stream, test_inbound("native", signed_payload))
+                .await;
         let err = end
             .error
             .expect("a matrix_event channel with no MatrixVerifier configured must be refused");
@@ -1483,7 +1480,7 @@ async fn a_streaming_channel_still_receives_its_chunks() {
 // ---------- Task 3: inbound dedupe (M2d spec §3-§4, M7) ----------
 
 /// An `Inbound` with every dedupe-relevant field explicit, unlike
-/// `oidc_test_inbound` above (whose `idempotency_key` is fixed to "k1").
+/// `test_inbound` above (whose `idempotency_key` is fixed to "k1").
 fn dedupe_test_inbound(
     conversation_ref: &str,
     idempotency_key: &str,
