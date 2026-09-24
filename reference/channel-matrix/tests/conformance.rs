@@ -15,22 +15,24 @@
 //!   check for every conforming adapter, for reasons that had nothing to
 //!   do with conformance.
 //! - `channel_matrix_maps_fields_and_routes_replies_by_turn_id` is a small
-//!   purpose-built fake coordinator covering exactly what the shared suite
-//!   cannot: field-by-field `Inbound` mapping (spec §5) and `txn = turn_id`
-//!   reply routing (M9), including redelivery. The shared harness cannot
-//!   exercise this itself: for a channel that declares `streaming: false`
-//!   (this adapter always does), it replies with a bare `OutboundEnd` and
-//!   no preceding `OutboundStart` -- unlike the real coordinator, which
-//!   sends `OutboundStart` unconditionally for every turn
-//!   (`crates/coordinator/src/channel/sink.rs`) -- so this adapter (whose
-//!   `TurnRooms` binds a room only from `OutboundStart`, per fix round 1
-//!   item 1) never learns where to send a reply under the shared harness's
-//!   simulated protocol, and would silently drop every one. That gap is a
-//!   pre-existing property of the shared harness's own simulated reply
-//!   behavior (out of scope for this task to fix), not a defect in this
-//!   adapter -- this second test fills exactly that gap by sending a real
-//!   `OutboundStart` before every `OutboundEnd`, as the real coordinator
-//!   does.
+//!   purpose-built fake coordinator covering what the shared suite
+//!   structurally cannot, even now that `conformance/channel`'s own harness
+//!   sends a real `OutboundStart` before every `OutboundEnd` (fix round 3,
+//!   item 3 -- matching the real coordinator's unconditional
+//!   `RegistryOutboundSink::send_start`, `crates/coordinator/src/channel/
+//!   sink.rs`): field-by-field `Inbound` mapping (spec §5 --
+//!   `conversation_ref`, `native_identity`, `text`, `idempotency_key`,
+//!   `signed_payload`, `ts`; the shared suite's `native_identity_unnamespaced`
+//!   check only asserts the *absence* of a pre-applied `channel:` prefix,
+//!   nothing about the other fields), and the concrete `txn = turn_id`
+//!   `PUT` path this adapter actually sends (M9), including that a
+//!   redelivered `OutboundEnd` lands on the exact same path. The shared
+//!   suite's `feature_negotiation_honoured` check proves only that its own
+//!   send into the gRPC stream succeeded -- by design it never looks at an
+//!   adapter's own HTTP/broker surface (see that check's doc comment in
+//!   `conformance/channel/src/lib.rs`), so it cannot prove either of these
+//!   on its own. This second test remains for exactly that reason, not
+//!   because the shared harness still mishandles `OutboundStart`.
 //!
 //! Modelled on `conformance/channel/tests/reference_adapter.rs`'s pattern of
 //! building the binary explicitly (`CARGO_BIN_EXE_*` only covers binaries

@@ -443,14 +443,22 @@ async fn handle_inbound(
     let turn_id = uuid::Uuid::new_v4().to_string();
     let reply_text = format!("echo: {}", inb.text);
     let mut ok = true;
+    // Sent unconditionally, matching the real coordinator
+    // (`RegistryOutboundSink::send_start`, `crates/coordinator/src/channel/
+    // sink.rs`, called for every turn regardless of the `streaming` feature
+    // an adapter declared at Register -- only `OutboundChunk` is gated on
+    // that). Fix round 3, item 3: this harness previously sent a bare
+    // `OutboundEnd` for a non-streaming reply, which no real adapter (that
+    // correctly relies on `OutboundStart` to learn a turn's room, per
+    // channel-matrix's `TurnRooms`) could ever route a reply from.
+    ok &= tx
+        .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
+            turn_id: turn_id.clone(),
+            conversation_ref: inb.conversation_ref.clone(),
+        }))))
+        .await
+        .is_ok();
     if streaming {
-        ok &= tx
-            .send(Ok(wrap(CoordinatorPayload::OutboundStart(OutboundStart {
-                turn_id: turn_id.clone(),
-                conversation_ref: inb.conversation_ref.clone(),
-            }))))
-            .await
-            .is_ok();
         for chunk in split_into_chunks(&reply_text, 3) {
             ok &= tx
                 .send(Ok(wrap(CoordinatorPayload::OutboundChunk(OutboundChunk {
