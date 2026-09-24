@@ -289,6 +289,56 @@ async fn a_row_in_another_conversation_is_the_generic_error_the_same_row_in_its_
     assert!(text.contains("secret"));
 }
 
+/// F4 also covers a row that never goes through the producing-tool check at
+/// all: a `user`-role row has no `tool_use_id`, so this is the ONLY layer
+/// that can reject a cross-conversation read of it -- unlike the `Tool`-role
+/// test above, which is also (redundantly) caught by
+/// `find_tool_use_name`'s own conversation scope.
+#[tokio::test]
+async fn a_user_row_in_another_conversation_is_indistinguishable_from_a_missing_one() {
+    let (pool, _container) = test_pool().await;
+    let (alice, conv_a) = setup_conv(&pool, "chan-a").await;
+    let (bob, conv_b) = setup_conv(&pool, "chan-b").await;
+    grant(&pool, &alice, "chan-a", "tool:kubeclaw/read_message").await;
+    grant(&pool, &bob, "chan-b", "tool:kubeclaw/read_message").await;
+
+    let row_id = append_message(
+        &pool,
+        conv_a,
+        "user",
+        &serde_json::json!([{"type": "text", "text": "alice's secret user message"}]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let builtin = read_message_builtin(&pool);
+
+    let ctx_bob = turn_ctx(conv_b, bob, "chan-b", "t-1");
+    let err = builtin
+        .call(
+            &ctx_bob,
+            serde_json::json!({"message_id": row_id}),
+            CallMeta { group_size: 1 },
+        )
+        .await
+        .expect_err("a user-role row from another conversation must be the generic error");
+    assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
+
+    // Control: the SAME row, read by its own conversation, returns content.
+    let ctx_alice = turn_ctx(conv_a, alice, "chan-a", "t-2");
+    let ok = builtin
+        .call(
+            &ctx_alice,
+            serde_json::json!({"message_id": row_id}),
+            CallMeta { group_size: 1 },
+        )
+        .await
+        .expect("the owning conversation must be able to read its own row");
+    let text = ok["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("alice's secret user message"));
+}
+
 #[tokio::test]
 async fn a_missing_id_is_the_generic_error() {
     let (pool, _container) = test_pool().await;
