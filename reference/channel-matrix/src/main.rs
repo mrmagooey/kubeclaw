@@ -53,8 +53,8 @@ use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_channel_matrix::{
-    encrypted_invites, encrypted_rooms, invites_to_accept, messages_from_sync, send_path,
-    to_inbound, BACKLOG_EVENTS_PER_ROOM,
+    encrypted_invites, encrypted_rooms, invites_to_accept, is_unsafe_path_segment,
+    messages_from_sync, send_path, to_inbound, BACKLOG_EVENTS_PER_ROOM,
 };
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, ChannelMsg,
@@ -168,18 +168,30 @@ fn next_sync_url(base: &str, since: &str) -> String {
     )
 }
 
-fn join_url(base: &str, room_id: &str) -> String {
-    format!(
+/// `None` if `room_id` [`is_unsafe_path_segment`] (fix round 3, item 1: a
+/// `..`/`.`/empty room_id -- room ids are homeserver-controlled, from
+/// `/sync` -- must never reach a built URL at all, encoding alone is not
+/// sufficient; see that function's doc comment). Callers must log and skip,
+/// never send, on `None`.
+fn join_url(base: &str, room_id: &str) -> Option<String> {
+    if is_unsafe_path_segment(room_id) {
+        return None;
+    }
+    Some(format!(
         "{base}/_matrix/client/v3/rooms/{}/join",
         percent_encode(room_id)
-    )
+    ))
 }
 
-fn leave_url(base: &str, room_id: &str) -> String {
-    format!(
+/// Same contract as [`join_url`].
+fn leave_url(base: &str, room_id: &str) -> Option<String> {
+    if is_unsafe_path_segment(room_id) {
+        return None;
+    }
+    Some(format!(
         "{base}/_matrix/client/v3/rooms/{}/leave",
         percent_encode(room_id)
-    )
+    ))
 }
 
 /// Spec §5: an `OutboundEnd` that carries an error sends the fixed
@@ -420,15 +432,129 @@ async fn fetch_sync(
         .map_err(|e| anyhow::anyhow!("sync response was not valid JSON: {e}"))
 }
 
+fn whoami_url(base: &str) -> String {
+    format!("{base}/_matrix/client/v3/account/whoami")
+}
+
+/// A `fetch_whoami` failure, classified by whether retrying could ever help
+/// (fix round 4, item 2 quality review Critical: the previous version
+/// treated every failure -- including a 4xx that will never stop being a
+/// 4xx -- as transient and retried it forever, with no probe on this pod
+/// and the `KUBECLAW_CHANNEL_MATRIX_STARTED` marker only printed AFTER this
+/// check, making a permanent misconfiguration an invisible hang).
+///
+/// `Fatal`: a permanent misconfiguration, never fixed by retrying --
+/// any 4xx status (the workload token doesn't authorize `matrix-client`, or
+/// the URL/method is simply wrong), a 2xx body that doesn't parse as JSON
+/// or lacks a string `user_id` (a homeserver/broker that will keep
+/// returning the identical malformed body), or an unreadable token file
+/// (a missing/misconfigured mount, not a network blip).
+///
+/// `Transient`: worth retrying -- a network/transport error, or a 5xx
+/// (the broker or homeserver itself is unhealthy right now, which a later
+/// attempt may find recovered).
+enum WhoamiError {
+    Fatal(String),
+    Transient(String),
+}
+
+async fn fetch_whoami(
+    http: &reqwest::Client,
+    url: &str,
+    broker_token_file: &str,
+) -> Result<String, WhoamiError> {
+    let token =
+        read_broker_token(broker_token_file).map_err(|e| WhoamiError::Fatal(e.to_string()))?;
+    let resp = http
+        .get(url)
+        .header(kubeclaw_proto::TOKEN_HEADER, &token)
+        .send()
+        .await
+        .map_err(|e| WhoamiError::Transient(format!("whoami request failed: {e}")))?;
+    let status = resp.status();
+    if status.is_client_error() {
+        return Err(WhoamiError::Fatal(format!(
+            "whoami endpoint returned status {status}"
+        )));
+    }
+    if !status.is_success() {
+        return Err(WhoamiError::Transient(format!(
+            "whoami endpoint returned status {status}"
+        )));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| WhoamiError::Fatal(format!("whoami response was not valid JSON: {e}")))?;
+    body.get("user_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            WhoamiError::Fatal("whoami response missing a string user_id field".to_string())
+        })
+}
+
+/// The decided outcome of comparing the homeserver's own view of this
+/// token's identity (`GET .../account/whoami`) against the configured
+/// `MATRIX_BOT_USER_ID`. A wrong `bot_user_id` would never filter the
+/// bot's own messages out of `messages_from_sync` (M12), so it relays its
+/// own replies back to itself as new inbound turns -- a self-echo loop
+/// bounded only by quota (observed in e2e). `verify_bot_identity` never
+/// produces `Matches`/`Mismatch` from a merely transient error; only a
+/// definite mismatch, or a [`WhoamiError::Fatal`] (surfaced here as
+/// `Fatal`), decides a non-`Matches` outcome.
+enum IdentityCheck {
+    Matches,
+    Mismatch { configured: String, actual: String },
+    Fatal(String),
+}
+
+/// Polls whoami until it produces a decisive answer. A [`WhoamiError::
+/// Transient`] (network error or 5xx) is retried every `retry_delay`,
+/// forever, never escalated into `Fatal` or `Mismatch` on its own. A
+/// [`WhoamiError::Fatal`] (any 4xx, a malformed/incomplete 2xx body, or an
+/// unreadable token file) is returned immediately as `IdentityCheck::Fatal`
+/// -- exactly one request is ever made for a fatal failure, since retrying
+/// it can never produce a different answer. Only a homeserver that actually
+/// answers, with a `user_id` different from `cfg.bot_user_id`, decides
+/// `Mismatch`. Split out from `main` (which supplies [`SYNC_RETRY_DELAY`])
+/// so it's unit-testable without `std::process::exit`.
+async fn verify_bot_identity(
+    cfg: &Config,
+    http: &reqwest::Client,
+    retry_delay: Duration,
+) -> IdentityCheck {
+    let url = whoami_url(&cfg.broker_matrix_url);
+    loop {
+        match fetch_whoami(http, &url, &cfg.broker_token_file).await {
+            Ok(actual) if actual == cfg.bot_user_id => return IdentityCheck::Matches,
+            Ok(actual) => {
+                return IdentityCheck::Mismatch {
+                    configured: cfg.bot_user_id.clone(),
+                    actual,
+                };
+            }
+            Err(WhoamiError::Fatal(reason)) => return IdentityCheck::Fatal(reason),
+            Err(WhoamiError::Transient(reason)) => {
+                tracing::warn!(error = %reason, "matrix whoami check failed, retrying");
+                tokio::time::sleep(retry_delay).await;
+            }
+        }
+    }
+}
+
 async fn join_room(
     http: &reqwest::Client,
     broker_matrix_url: &str,
     broker_token_file: &str,
     room_id: &str,
 ) -> anyhow::Result<()> {
+    let Some(url) = join_url(broker_matrix_url, room_id) else {
+        anyhow::bail!("room_id is empty or a dot-segment; refusing to build a join URL from it");
+    };
     let token = read_broker_token(broker_token_file)?;
     let resp = http
-        .post(join_url(broker_matrix_url, room_id))
+        .post(url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
         .json(&serde_json::json!({}))
         .send()
@@ -447,9 +573,12 @@ async fn leave_room(
     broker_token_file: &str,
     room_id: &str,
 ) -> anyhow::Result<()> {
+    let Some(url) = leave_url(broker_matrix_url, room_id) else {
+        anyhow::bail!("room_id is empty or a dot-segment; refusing to build a leave URL from it");
+    };
     let token = read_broker_token(broker_token_file)?;
     let resp = http
-        .post(leave_url(broker_matrix_url, room_id))
+        .post(url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
         .json(&serde_json::json!({}))
         .send()
@@ -472,8 +601,13 @@ async fn send_reply(
     txn_id: &str,
     text: &str,
 ) -> anyhow::Result<()> {
+    let Some(path) = send_path(room_id, txn_id) else {
+        anyhow::bail!(
+            "room_id or txn_id is empty or a dot-segment; refusing to build a send URL from it"
+        );
+    };
     let token = read_broker_token(broker_token_file)?;
-    let url = format!("{broker_matrix_url}{}", send_path(room_id, txn_id));
+    let url = format!("{broker_matrix_url}{path}");
     let resp = http
         .put(&url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
@@ -639,6 +773,35 @@ async fn main() {
         .build()
         .expect("reqwest client with only a timeout set cannot fail to build");
 
+    // Fail fast on a misconfigured MATRIX_BOT_USER_ID, before the sync loop
+    // (and therefore messages_from_sync's own-message filter, M12) ever
+    // starts -- see verify_bot_identity's doc comment for why a wrong id is
+    // dangerous, not just wrong.
+    match verify_bot_identity(&cfg, &http, SYNC_RETRY_DELAY).await {
+        IdentityCheck::Matches => {}
+        IdentityCheck::Mismatch { configured, actual } => {
+            tracing::error!(
+                configured = %configured,
+                actual = %actual,
+                "MATRIX_BOT_USER_ID does not match the homeserver's own identity for this \
+                 broker-fronted token; refusing to start rather than risk relaying the bot's \
+                 own replies back to itself as new inbound turns"
+            );
+            std::process::exit(1);
+        }
+        // Never the token itself -- WhoamiError::Fatal's reason strings
+        // (status codes, parse errors, a token-file read error) never
+        // include it.
+        IdentityCheck::Fatal(reason) => {
+            tracing::error!(
+                reason = %reason,
+                "matrix whoami check failed with a permanent error; refusing to start rather \
+                 than retry a misconfiguration forever"
+            );
+            std::process::exit(1);
+        }
+    }
+
     tokio::spawn(sync_loop(cfg.clone(), http.clone(), outbox_tx));
 
     // Printed once, before the link ever attempts a connection, purely as
@@ -717,16 +880,38 @@ mod tests {
     fn join_url_percent_encodes_the_room_id() {
         assert_eq!(
             join_url("http://broker/matrix-client", "!room:server"),
-            "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/join"
+            Some(
+                "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/join"
+                    .to_string()
+            )
         );
+    }
+
+    #[test]
+    fn join_url_rejects_a_dot_dot_room_id_control_a_normal_room_id_succeeds() {
+        assert_eq!(join_url("http://broker/matrix-client", ".."), None);
+        // Positive control: an otherwise-identical call with a normal
+        // room_id succeeds.
+        assert!(join_url("http://broker/matrix-client", "!room:server").is_some());
     }
 
     #[test]
     fn leave_url_percent_encodes_the_room_id() {
         assert_eq!(
             leave_url("http://broker/matrix-client", "!room:server"),
-            "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/leave"
+            Some(
+                "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/leave"
+                    .to_string()
+            )
         );
+    }
+
+    #[test]
+    fn leave_url_rejects_a_dot_dot_room_id_control_a_normal_room_id_succeeds() {
+        assert_eq!(leave_url("http://broker/matrix-client", ".."), None);
+        // Positive control: an otherwise-identical call with a normal
+        // room_id succeeds.
+        assert!(leave_url("http://broker/matrix-client", "!room:server").is_some());
     }
 
     // ---- reply text ----
@@ -904,13 +1089,12 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let mut out = std::collections::HashMap::new();
         for (room, turn) in candidates {
-            if let Some(req) = requests.iter().find(|r| {
-                r.url.path()
-                    == format!(
-                        "/matrix-client{}",
-                        kubeclaw_channel_matrix::send_path(room, turn)
-                    )
-            }) {
+            let expected_path = format!(
+                "/matrix-client{}",
+                kubeclaw_channel_matrix::send_path(room, turn)
+                    .expect("test candidates are always safe path segments")
+            );
+            if let Some(req) = requests.iter().find(|r| r.url.path() == expected_path) {
                 let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 out.insert(
                     room.to_string(),
@@ -1032,7 +1216,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let expected_path = format!(
             "/matrix-client{}",
-            kubeclaw_channel_matrix::send_path("!r:s", "turn-1")
+            kubeclaw_channel_matrix::send_path("!r:s", "turn-1").unwrap()
         );
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(&expected_path))
@@ -1071,6 +1255,208 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["msgtype"], "m.text");
         assert_eq!(body["body"], "hello back");
+    }
+
+    // ---- bot identity check (fix round 3, item 2) ----
+
+    #[tokio::test]
+    async fn whoami_matching_the_configured_id_proceeds_control_a_different_id_mismatches() {
+        let matching = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"user_id": "@bot:kubeclaw.example"})),
+            )
+            .mount(&matching)
+            .await;
+        let cfg = test_cfg(matching.uri());
+        let http = reqwest::Client::new();
+        let outcome = verify_bot_identity(&cfg, &http, Duration::from_millis(1)).await;
+        assert!(
+            matches!(outcome, IdentityCheck::Matches),
+            "a whoami response matching the configured MATRIX_BOT_USER_ID must proceed"
+        );
+
+        // Positive control's counterpart: an otherwise-identical whoami
+        // response naming a DIFFERENT user_id must be reported as a
+        // mismatch, never silently accepted.
+        let mismatching = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"user_id": "@someone-else:kubeclaw.example"}),
+                ),
+            )
+            .mount(&mismatching)
+            .await;
+        let cfg = test_cfg(mismatching.uri());
+        let outcome = verify_bot_identity(&cfg, &http, Duration::from_millis(1)).await;
+        match outcome {
+            IdentityCheck::Mismatch { configured, actual } => {
+                assert_eq!(configured, "@bot:kubeclaw.example");
+                assert_eq!(actual, "@someone-else:kubeclaw.example");
+            }
+            IdentityCheck::Matches => {
+                panic!("expected a Mismatch when whoami names a different user_id, got Matches")
+            }
+            IdentityCheck::Fatal(reason) => {
+                panic!("expected a Mismatch when whoami names a different user_id, got Fatal({reason})")
+            }
+        }
+    }
+
+    // ---- fix round 4, item 2: 4xx and a malformed body are Fatal, never retried ----
+
+    #[tokio::test]
+    async fn a_401_is_fatal_with_exactly_one_request_made() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        // Bounded: a regression to retry-forever must fail, not hang the suite.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            verify_bot_identity(&cfg, &http, Duration::from_millis(5)),
+        )
+        .await
+        .expect("verify_bot_identity retried instead of returning Fatal");
+        assert!(
+            matches!(outcome, IdentityCheck::Fatal(_)),
+            "a 401 is a permanent misconfiguration (the workload token doesn't authorize \
+             matrix-client) and must be Fatal, not retried forever"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a 401 must never be retried: expected exactly one request, got {}",
+            requests.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_403_is_fatal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        // Bounded: a regression to retry-forever must fail, not hang the suite.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            verify_bot_identity(&cfg, &http, Duration::from_millis(5)),
+        )
+        .await
+        .expect("verify_bot_identity retried instead of returning Fatal");
+        assert!(
+            matches!(outcome, IdentityCheck::Fatal(_)),
+            "a 403 must be Fatal, same as a 401"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_2xx_with_a_malformed_body_is_fatal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        // Bounded: a regression to retry-forever must fail, not hang the suite.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            verify_bot_identity(&cfg, &http, Duration::from_millis(5)),
+        )
+        .await
+        .expect("verify_bot_identity retried instead of returning Fatal");
+        assert!(
+            matches!(outcome, IdentityCheck::Fatal(_)),
+            "a 2xx response whose body doesn't parse must be Fatal -- retrying will keep \
+             getting the identical malformed body, never a different answer"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a malformed body must never be retried: expected exactly one request, got {}",
+            requests.len()
+        );
+    }
+
+    /// Responds 500 to the first `fail_first_n` requests, then 200 with a
+    /// fixed `user_id` -- stands in for a homeserver/broker having a
+    /// transient blip before answering for real.
+    struct FlakyThenOk {
+        calls: std::sync::atomic::AtomicU32,
+        fail_first_n: u32,
+        user_id: &'static str,
+    }
+
+    impl wiremock::Respond for FlakyThenOk {
+        fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.fail_first_n {
+                wiremock::ResponseTemplate::new(500)
+            } else {
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"user_id": self.user_id}))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_whoami_failure_is_retried_not_treated_as_a_mismatch() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(FlakyThenOk {
+                calls: std::sync::atomic::AtomicU32::new(0),
+                fail_first_n: 2,
+                user_id: "@bot:kubeclaw.example",
+            })
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        let outcome = verify_bot_identity(&cfg, &http, Duration::from_millis(5)).await;
+        assert!(
+            matches!(outcome, IdentityCheck::Matches),
+            "two transient 500s must be retried, eventually reaching the real \
+             (matching) identity -- never surfaced as a Mismatch"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.len() >= 3,
+            "expected at least 3 requests (2 failures + 1 success), got {}",
+            requests.len()
+        );
     }
 
     // ---- handle_sync_response: a missing next_batch retries without acting (fix round 2, item 1) ----
@@ -1204,7 +1590,7 @@ mod tests {
 
         let requests = server.received_requests().await.unwrap();
         let joined_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
-        let path_for = |room_id: &str| format!("/matrix-client{}", join_url("", room_id));
+        let path_for = |room_id: &str| format!("/matrix-client{}", join_url("", room_id).unwrap());
         assert!(
             !joined_paths.contains(&path_for("!encrypted-invite:kubeclaw.example")),
             "must never join an encrypted invite: {joined_paths:#?}"
@@ -1246,7 +1632,7 @@ mod tests {
 
         let requests = server.received_requests().await.unwrap();
         let left_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
-        let path_for = |room_id: &str| format!("/matrix-client{}", leave_url("", room_id));
+        let path_for = |room_id: &str| format!("/matrix-client{}", leave_url("", room_id).unwrap());
         assert!(
             left_paths.contains(&path_for("!encrypted-room:kubeclaw.example")),
             "an encrypted joined room must be left: {left_paths:#?}"
@@ -1255,6 +1641,64 @@ mod tests {
         assert!(
             !left_paths.contains(&path_for("!plain-room:kubeclaw.example")),
             "an unencrypted room must not be left: {left_paths:#?}"
+        );
+    }
+
+    // ---- dot-segment room_id: no HTTP request ever built from it (fix round 3, item 1) ----
+
+    #[tokio::test]
+    async fn a_dot_dot_joined_room_produces_no_http_request_control_a_normal_room_does() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"/leave$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        // Both rooms are joined and encrypted, so both would normally be
+        // left -- the only difference is the room key ".." on one of them.
+        // Room ids come from the homeserver's own /sync, so this fixture
+        // stands in for a homeserver (compromised, buggy, or malicious)
+        // handing back exactly that key.
+        let body = serde_json::json!({
+            "rooms": {
+                "join": {
+                    "..": {
+                        "state": { "events": [ {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}} ] },
+                        "timeline": { "events": [] },
+                    },
+                    "!normal-room:kubeclaw.example": {
+                        "state": { "events": [ {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}} ] },
+                        "timeline": { "events": [] },
+                    },
+                }
+            }
+        });
+
+        handle_rooms(&cfg, &http, &body).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let left_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
+        let normal_path = format!(
+            "/matrix-client{}",
+            leave_url("", "!normal-room:kubeclaw.example").unwrap()
+        );
+        // Positive control: the normal room's leave request DOES go out --
+        // proving the assertion below is about the dot-segment specifically,
+        // not that handle_rooms stopped making requests altogether.
+        assert!(
+            left_paths.contains(&normal_path),
+            "the normal room must still be left: {left_paths:#?}"
+        );
+        // Exactly one request total: the room keyed ".." never produced a
+        // second one, since leave_url("", "..") returns None and leave_room
+        // bails before any URL is built.
+        assert_eq!(
+            requests.len(),
+            1,
+            "a room keyed \"..\" must never produce an HTTP request built from that room_id: {requests:#?}"
         );
     }
 }
