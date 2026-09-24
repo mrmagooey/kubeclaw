@@ -75,7 +75,7 @@ pub fn tokens_of(v: &serde_json::Value) -> u64 {
 
 /// The unsplittable cap unit for one user message or one tool-result group
 /// (spec §6): `W/8` tokens, in chars.
-fn render_budget_chars(window: u32) -> usize {
+pub(crate) fn render_budget_chars(window: u32) -> usize {
     window as usize / 8 * CHARS_PER_TOKEN
 }
 
@@ -96,6 +96,33 @@ fn cap_text(text: &str, budget: usize, message_id: i64) -> String {
     )
 }
 
+/// The full, pre-cap text a stored row reduces to -- exactly what `render`
+/// feeds `cap_text` (F7, docs/specs/2026-09-24-v2-m2d-findings.md), factored
+/// out so `read_message`'s char-offset paging (Task 4) and `render` can
+/// never disagree about what "chars 0..N" means. `None` when a row has no
+/// such text at all (a `Tool` row with no `tool_result` block) --
+/// unreachable for anything `append_message` ever actually writes today
+/// (every Tool row carries exactly one `tool_result` block per
+/// `tool_pairs`'s own doc comment), kept as an explicit `Option` rather
+/// than an `.unwrap()` because a future row shape must fail closed here,
+/// never panic.
+pub(crate) fn extract_text(m: &StoredMessage) -> Option<String> {
+    match m.role {
+        StoreRole::User => Some(match m.content.as_str() {
+            Some(s) => s.to_string(),
+            None => m.content.to_string(),
+        }),
+        StoreRole::Assistant => Some(m.content.to_string()),
+        StoreRole::Tool => {
+            let block = tool_result_block(&m.content)?;
+            Some(match block["content"].as_str() {
+                Some(s) => s.to_string(),
+                None => block["content"].to_string(),
+            })
+        }
+    }
+}
+
 fn tool_use_ids(content: &serde_json::Value) -> Vec<&str> {
     content
         .as_array()
@@ -106,12 +133,18 @@ fn tool_use_ids(content: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
-fn tool_result_id(content: &serde_json::Value) -> Option<&str> {
+/// The single `tool_result` block a `Tool`-role row's content always
+/// carries -- `pub(crate)` so `read_message` (Task 4) can reuse the exact
+/// same lookup `render`/`extract_text` use, never re-deriving it.
+pub(crate) fn tool_result_block(content: &serde_json::Value) -> Option<&serde_json::Value> {
     content
         .as_array()?
         .iter()
-        .find(|b| b["type"] == "tool_result")?["tool_use_id"]
-        .as_str()
+        .find(|b| b["type"] == "tool_result")
+}
+
+fn tool_result_id(content: &serde_json::Value) -> Option<&str> {
+    tool_result_block(content)?["tool_use_id"].as_str()
 }
 
 /// `(assistant_index, tool_index)` for every tool row, paired with the
@@ -144,7 +177,13 @@ fn tool_pairs(messages: &[StoredMessage]) -> Vec<(usize, usize)> {
 /// `messages`, capping user text and tool-result groups per spec §6.
 /// Assistant content passes through unchanged -- it is the model's own
 /// prior output, never something the turn loop truncates.
-pub fn render(messages: &[StoredMessage], window: u32) -> Vec<Message> {
+///
+/// The second element of the returned tuple is ALSO index-aligned 1:1 with
+/// `messages`: `Some(id)` at index `i` iff render actually put a marker in
+/// row `i` (F14, docs/specs/2026-09-24-v2-m2d-findings.md) -- `compact`
+/// (Task 5) unions these, filtered to indices before its cut, into the
+/// running `conversation_summary.retained_message_ids`.
+pub fn render(messages: &[StoredMessage], window: u32) -> (Vec<Message>, Vec<Option<i64>>) {
     let budget = render_budget_chars(window);
     let pairs = tool_pairs(messages);
     let mut group_size: HashMap<usize, usize> = HashMap::new();
@@ -152,21 +191,34 @@ pub fn render(messages: &[StoredMessage], window: u32) -> Vec<Message> {
         *group_size.entry(*k).or_default() += 1;
     }
     let owner_of: HashMap<usize, usize> = pairs.iter().map(|(k, j)| (*j, *k)).collect();
-    messages
+    let mut elided: Vec<Option<i64>> = Vec::with_capacity(messages.len());
+    let rendered = messages
         .iter()
         .enumerate()
         .map(|(i, m)| match m.role {
-            StoreRole::User => Message {
-                role: Role::User,
-                content: match m.content.as_str() {
-                    Some(s) => serde_json::json!(cap_text(s, budget, m.id)),
-                    None => m.content.clone(),
-                },
-            },
-            StoreRole::Assistant => Message {
-                role: Role::Assistant,
-                content: m.content.clone(),
-            },
+            StoreRole::User => {
+                let (content, capped) = match m.content.as_str() {
+                    Some(_) => {
+                        let text = extract_text(m)
+                            .expect("User content.as_str() being Some means extract_text is too");
+                        let over = text.chars().count() > budget;
+                        (serde_json::json!(cap_text(&text, budget, m.id)), over)
+                    }
+                    None => (m.content.clone(), false),
+                };
+                elided.push(if capped { Some(m.id) } else { None });
+                Message {
+                    role: Role::User,
+                    content,
+                }
+            }
+            StoreRole::Assistant => {
+                elided.push(None);
+                Message {
+                    role: Role::Assistant,
+                    content: m.content.clone(),
+                }
+            }
             StoreRole::Tool => {
                 // A parallel tool-call group shares one budget, split
                 // equally across its results, so three results of 16k
@@ -178,43 +230,65 @@ pub fn render(messages: &[StoredMessage], window: u32) -> Vec<Message> {
                     .and_then(|k| group_size.get(k))
                     .copied()
                     .unwrap_or(1);
+                let per_result_budget = budget / n;
+                let full_text = extract_text(m);
                 let mut content = m.content.clone();
-                if let Some(blocks) = content.as_array_mut() {
+                let mut capped = false;
+                if let (Some(blocks), Some(text)) = (content.as_array_mut(), full_text.as_deref()) {
                     for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
-                        let per_result_budget = budget / n;
-                        if let Some(s) = b["content"].as_str() {
-                            b["content"] = serde_json::json!(cap_text(s, per_result_budget, m.id));
-                        } else {
-                            // Anthropic's alternate tool_result shape: an
-                            // array of content blocks rather than a plain
-                            // string. A string is valid tool_result content
-                            // either way, so rendering it AS a (possibly
-                            // capped) string bounds every shape the same. A
-                            // capped result is stringified from JSON, not
-                            // its own display form -- within budget, it is
-                            // left exactly as written instead.
-                            let s = b["content"].to_string();
-                            if s.chars().count() > per_result_budget {
-                                b["content"] =
-                                    serde_json::json!(cap_text(&s, per_result_budget, m.id));
-                            }
+                        let is_string = b["content"].is_string();
+                        let over = text.chars().count() > per_result_budget;
+                        if is_string || over {
+                            b["content"] =
+                                serde_json::json!(cap_text(text, per_result_budget, m.id));
                         }
+                        capped = over;
                     }
                 }
+                elided.push(if capped { Some(m.id) } else { None });
                 Message {
                     role: Role::Tool,
                     content,
                 }
             }
         })
-        .collect()
+        .collect();
+    (rendered, elided)
 }
 
-/// Frames a compaction summary as role `user` (D7) -- never `system`.
-pub fn frame_summary(text: &str) -> Message {
+/// The most recent ids `frame_summary`'s retained-content line names
+/// explicitly (F14) -- bounds the line's own size regardless of how long a
+/// conversation's history of elided rows grows.
+pub const RETAINED_IDS_SHOWN: usize = 50;
+
+/// Frames a compaction summary as role `user` (D7) -- never `system`. When
+/// `retained_ids` is non-empty, appends one bounded line (F14) naming the
+/// most recent `RETAINED_IDS_SHOWN` of them -- so a long-compacted
+/// conversation's history of elided rows is still discoverable via
+/// `kubeclaw/read_message` (Task 4) without this line growing without
+/// bound itself.
+pub fn frame_summary(content: &str, retained_ids: &[i64]) -> Message {
+    let mut text = format!("{SUMMARY_FRAME}{content}");
+    if !retained_ids.is_empty() {
+        let mut sorted = retained_ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let shown_from = sorted.len().saturating_sub(RETAINED_IDS_SHOWN);
+        let shown = &sorted[shown_from..];
+        let ids_text = shown
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str("\nFull content retained (not shown) for messages: ");
+        text.push_str(&ids_text);
+        if shown_from > 0 {
+            text.push_str(&format!(" (and {shown_from} older)"));
+        }
+    }
     Message {
         role: Role::User,
-        content: serde_json::json!(format!("{SUMMARY_FRAME}{text}")),
+        content: serde_json::json!(text),
     }
 }
 
@@ -344,7 +418,6 @@ mod tests {
 
     #[test]
     fn a_cut_never_separates_parallel_tool_calls_from_their_results() {
-        // indices: 0 user, 1 assistant(a,b,c), 2-4 results, 5 assistant, 6 user
         let m = vec![
             user(1, "q"),
             asst_tools(2, &["a", "b", "c"], None),
@@ -354,13 +427,11 @@ mod tests {
             asst_text(6, "done", None),
             user(7, "next"),
         ];
-        // 2, 3, 4 would strand results of the tool_use at index 1.
         assert_eq!(safe_cuts(&m), vec![1, 5, 6]);
     }
 
     #[test]
     fn a_concurrent_user_message_inside_a_tool_pair_is_not_a_safe_cut() {
-        // A scheduled turn's user message landed between tool_use and tool_result.
         let m = vec![
             user(1, "q"),
             asst_tools(2, &["a"], None),
@@ -369,7 +440,6 @@ mod tests {
             asst_text(5, "ok", None),
         ];
         assert_eq!(safe_cuts(&m), vec![1, 4]);
-        // Positive control: without the interleave, the index after the pair is safe.
         let m2 = vec![
             user(1, "q"),
             asst_tools(2, &["a"], None),
@@ -386,8 +456,9 @@ mod tests {
             asst_tools(2, &["a"], None),
             tool(3, "a", &"x".repeat(32_000)),
         ];
-        let r = render(&m, W);
+        let (r, elided) = render(&m, W);
         assert_eq!(r[2].content, m[2].content);
+        assert_eq!(elided, vec![None, None, None], "nothing was capped");
     }
 
     #[test]
@@ -398,16 +469,20 @@ mod tests {
             asst_tools(2, &["a"], None),
             tool(3, "a", &body),
         ];
-        let text = tool_text(&render(&m, W)[2]);
+        let (rendered, elided) = render(&m, W);
+        let text = tool_text(&rendered[2]);
         assert!(text.starts_with(&"H".repeat(24_000)));
         assert!(text.ends_with(&"T".repeat(8_000)));
         assert!(text.contains("[… 18000 chars elided; full content retained as message 3 …]"));
+        assert_eq!(
+            elided,
+            vec![None, None, Some(3)],
+            "row 2 (message id 3) is the one row render actually elided"
+        );
     }
 
     #[test]
     fn non_string_tool_result_content_over_budget_is_stringified_and_capped() {
-        // Anthropic's alternate tool_result shape: content is an array of
-        // blocks, not a plain string.
         let blocks = serde_json::json!([{"type": "text", "text": "H".repeat(100_000)}]);
         let m = vec![
             user(1, "q"),
@@ -420,9 +495,11 @@ mod tests {
                 prompt_tokens: None,
             },
         ];
-        let text = tool_text(&render(&m, W)[2]);
+        let (rendered, elided) = render(&m, W);
+        let text = tool_text(&rendered[2]);
         assert!(text.contains("chars elided"));
         assert!(text.contains("full content retained as message 3"));
+        assert_eq!(elided[2], Some(3));
     }
 
     #[test]
@@ -439,13 +516,13 @@ mod tests {
                 prompt_tokens: None,
             },
         ];
-        let r = render(&m, W);
+        let (r, elided) = render(&m, W);
         assert_eq!(r[2].content[0]["content"], blocks);
+        assert_eq!(elided[2], None);
     }
 
     #[test]
     fn a_parallel_group_shares_one_budget_but_separate_groups_do_not() {
-        // Three results of 16000 chars: 48000 total > 32000, each ≤ 32000.
         let grouped = vec![
             user(1, "q"),
             asst_tools(2, &["a", "b", "c"], None),
@@ -453,12 +530,16 @@ mod tests {
             tool(4, "b", &"b".repeat(16_000)),
             tool(5, "c", &"c".repeat(16_000)),
         ];
-        let r = render(&grouped, W);
+        let (r, elided) = render(&grouped, W);
         assert!(
             tool_text(&r[2]).contains("chars elided"),
             "a group over W/8 is capped"
         );
-        // Control: the same three results, each answering its own assistant row.
+        assert_eq!(
+            elided[2],
+            Some(3),
+            "the shared-budget group's row is elided"
+        );
         let separate = vec![
             user(1, "q"),
             asst_tools(2, &["a"], None),
@@ -468,27 +549,84 @@ mod tests {
             asst_tools(6, &["c"], None),
             tool(7, "c", &"c".repeat(16_000)),
         ];
-        let r2 = render(&separate, W);
+        let (r2, elided2) = render(&separate, W);
         assert_eq!(r2[2].content, separate[2].content);
+        assert_eq!(elided2[2], None, "under its own full budget, not elided");
     }
 
     #[test]
     fn user_text_is_capped_only_over_budget() {
         let ok = vec![user(1, &"u".repeat(32_000))];
-        assert_eq!(render(&ok, W)[0].content, ok[0].content);
+        let (r_ok, elided_ok) = render(&ok, W);
+        assert_eq!(r_ok[0].content, ok[0].content);
+        assert_eq!(elided_ok, vec![None]);
+
         let big = vec![user(9, &"u".repeat(32_001))];
-        assert!(render(&big, W)[0]
+        let (r_big, elided_big) = render(&big, W);
+        assert!(r_big[0]
             .content
             .as_str()
             .unwrap()
             .contains("full content retained as message 9"));
+        assert_eq!(elided_big, vec![Some(9)]);
+    }
+
+    #[test]
+    fn extraction_parity_head_plus_tail_of_the_full_text_matches_render() {
+        let body = format!("{}{}", "H".repeat(40_000), "T".repeat(10_000));
+        let m = vec![
+            user(1, "q"),
+            asst_tools(2, &["a"], None),
+            tool(3, "a", &body),
+        ];
+        let full = extract_text(&m[2]).expect("a tool row with a tool_result block has text");
+        assert_eq!(
+            full, body,
+            "extract_text must return exactly what cap_text works from"
+        );
+        let (rendered, _elided) = render(&m, W);
+        let text = tool_text(&rendered[2]);
+        let head: String = full.chars().take(24_000).collect();
+        let tail: String = full.chars().skip(full.chars().count() - 8_000).collect();
+        assert!(text.starts_with(&head));
+        assert!(text.ends_with(&tail));
     }
 
     #[test]
     fn the_summary_is_framed_as_a_user_message_never_system() {
-        let m = frame_summary("S");
+        let m = frame_summary("S", &[]);
         assert_eq!(m.role, Role::User);
         assert_eq!(m.content, serde_json::json!(format!("{SUMMARY_FRAME}S")));
+    }
+
+    #[test]
+    fn frame_summary_omits_the_retained_line_with_no_retained_ids() {
+        let m = frame_summary("S", &[]);
+        assert_eq!(
+            m.content,
+            serde_json::json!(format!("{SUMMARY_FRAME}S")),
+            "no trailing line at all"
+        );
+    }
+
+    #[test]
+    fn frame_summary_shows_every_id_at_or_under_the_cap() {
+        let m = frame_summary("S", &[30, 10, 20]);
+        let text = m.content.as_str().unwrap().to_string();
+        assert!(text.ends_with("\nFull content retained (not shown) for messages: 10, 20, 30"));
+    }
+
+    #[test]
+    fn frame_summary_caps_at_the_50_most_recent_and_counts_the_rest() {
+        let ids: Vec<i64> = (1..=60).collect();
+        let m = frame_summary("S", &ids);
+        let text = m.content.as_str().unwrap().to_string();
+        let expected_shown: Vec<String> = (11..=60).map(|i| i.to_string()).collect();
+        assert!(text.contains(&format!(
+            "Full content retained (not shown) for messages: {}",
+            expected_shown.join(", ")
+        )));
+        assert!(text.ends_with("(and 10 older)"));
     }
 
     #[test]
@@ -498,7 +636,7 @@ mod tests {
             asst_text(2, "a", Some(1000)),
             user(3, &"z".repeat(400)),
         ];
-        let r = render(&tail, W);
+        let (r, _elided) = render(&tail, W);
         let from_anchor = tokens_of(&r[1].content) + tokens_of(&r[2].content);
         assert_eq!(
             estimate(None, &tail, &r, None, &[], &[]),
@@ -509,14 +647,13 @@ mod tests {
     #[test]
     fn an_anchor_measured_before_the_current_summary_is_ignored() {
         let tail = vec![asst_text(5, "a", Some(190_000)), user(6, "q")];
-        let r = render(&tail, W);
-        let s = frame_summary("S");
+        let (r, _elided) = render(&tail, W);
+        let s = frame_summary("S", &[]);
         let stale = estimate(Some(&s), &tail, &r, Some(6), &[], &[]);
         assert!(
             stale < 1000,
             "the stale anchor must fall back to chars/4: {stale}"
         );
-        // Control: the same row written after the summary is a valid anchor.
         let fresh = estimate(Some(&s), &tail, &r, Some(4), &[], &[]);
         assert!(fresh >= 190_000);
     }
@@ -524,7 +661,7 @@ mod tests {
     #[test]
     fn injected_hook_context_is_added_on_top_of_the_anchor() {
         let tail = vec![asst_text(2, "a", Some(1000))];
-        let r = render(&tail, W);
+        let (r, _elided) = render(&tail, W);
         let inj = vec![serde_json::json!("i".repeat(4_000))];
         assert_eq!(
             estimate(None, &tail, &r, None, &inj, &[]) - estimate(None, &tail, &r, None, &[], &[]),
@@ -534,7 +671,6 @@ mod tests {
 
     #[test]
     fn choose_cut_keeps_the_most_context_that_fits() {
-        // W/4 = 16000 tokens = 64000 chars.
         let tail = vec![
             user(1, &"a".repeat(60_000)),
             asst_text(2, "x", None),
@@ -542,7 +678,7 @@ mod tests {
             asst_text(4, "y", None),
             user(5, "c"),
         ];
-        let r = render(&tail, W);
+        let (r, _elided) = render(&tail, W);
         assert_eq!(
             choose_cut(&tail, &r, W),
             Some(1),
@@ -552,15 +688,13 @@ mod tests {
 
     #[test]
     fn choose_cut_falls_back_to_the_smallest_tail_when_nothing_fits() {
-        // User text is render-capped at W/8, so only an (uncapped) assistant
-        // message can make even the smallest tail exceed the W/4 budget.
         let tail = vec![
             user(1, "a"),
             asst_text(2, "x", None),
             user(3, "b"),
             asst_text(4, &"y".repeat(70_000), None),
         ];
-        let r = render(&tail, W);
+        let (r, _elided) = render(&tail, W);
         assert_eq!(
             choose_cut(&tail, &r, W),
             Some(3),
@@ -571,7 +705,7 @@ mod tests {
     #[test]
     fn choose_cut_is_none_when_there_is_no_safe_cut() {
         let tail = vec![user(1, "only")];
-        assert_eq!(choose_cut(&tail, &render(&tail, W), W), None);
+        assert_eq!(choose_cut(&tail, &render(&tail, W).0, W), None);
     }
 
     #[test]

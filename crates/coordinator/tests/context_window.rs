@@ -1513,3 +1513,362 @@ fn the_coordinator_refuses_to_start_below_the_minimum_window() {
         "a window at the minimum must never fail on the window check"
     );
 }
+
+/// F14 (docs/specs/2026-09-24-v2-m2d-findings.md): a row `render` elides
+/// AND whose containing exchange is folded past the cut ends up in
+/// `conversation_summary.retained_message_ids`, AND in the framed
+/// summary's own retained-ids line on the very next prompt. `c1`'s
+/// argument is deliberately huge (mirrors `a_multi_tool_group_survives_a_
+/// cut_intact`'s own engineering above): it inflates the ASSISTANT row
+/// carrying the tool_use (never capped by render) enough that keeping
+/// everything from right after it (`choose_cut`'s first candidate) would
+/// blow the W/4 tail budget, forcing the cut past the whole exchange --
+/// which is exactly what makes the oversized tool_result's own elided id
+/// land BEFORE the cut, not in the kept tail.
+#[tokio::test]
+async fn compaction_over_an_elided_row_retains_its_id_and_a_control_with_no_elided_row_retains_nothing(
+) {
+    let (pool, _container) = test_pool().await;
+
+    // Control FIRST: an ordinary compaction with nothing ever elided.
+    {
+        let (bob, conv) = setup_conv(&pool, "chan-retain-control").await;
+        let fake = Arc::new(FakeLlm::scripted(vec![
+            reply("a", 60_000),
+            summary("SUMMARY: earlier"),
+            reply("b", 10),
+        ]));
+        let sink = Arc::new(RecordingSink::default());
+        let deps = deps_with(&pool, fake.clone(), sink);
+        run(
+            &deps,
+            turn_ctx(conv, bob, "chan-retain-control", "t-1"),
+            "one",
+        )
+        .await;
+        run(
+            &deps,
+            turn_ctx(conv, bob, "chan-retain-control", "t-2"),
+            "two",
+        )
+        .await;
+
+        let retained: Vec<i64> = sqlx::query_scalar(
+            "SELECT retained_message_ids FROM conversation_summary s \
+             JOIN conversation c ON c.id = s.conversation_id \
+             WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1",
+        )
+        .bind("chan-retain-control")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(retained.is_empty(), "nothing was ever elided");
+
+        let reqs = fake.requests();
+        let after = reqs.last().unwrap();
+        assert!(
+            !first_text(after).contains("Full content retained"),
+            "no retained line with nothing to retain"
+        );
+    }
+
+    let (mia, conv) = setup_conv(&pool, "chan-retain").await;
+    insert_tool(&pool, "big_tool").await;
+    grant(&pool, &mia, "chan-retain", "tool:big_tool").await;
+
+    let mut canned = HashMap::new();
+    let oversized = "R".repeat(40_000);
+    canned.insert(
+        "big_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": oversized}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let big_arg = serde_json::json!({"data": "X".repeat(70_000)});
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 1_000,
+            },
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "big_tool".to_string(),
+                arguments: big_arg,
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("first-turn-done", 60_000),
+        summary("SUMMARY: fold"),
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, mia, "chan-retain", "t-1"), "go").await;
+    run(&deps, turn_ctx(conv, mia, "chan-retain", "t-2"), "again").await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+
+    let tool_row_id: i64 = sqlx::query_scalar(
+        "SELECT m.id FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1 AND m.role = 'tool'",
+    )
+    .bind("chan-retain")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let retained: Vec<i64> = sqlx::query_scalar(
+        "SELECT retained_message_ids FROM conversation_summary s \
+         JOIN conversation c ON c.id = s.conversation_id \
+         WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1",
+    )
+    .bind("chan-retain")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retained,
+        vec![tool_row_id],
+        "the elided tool row, folded past the cut, must be retained"
+    );
+
+    let reqs = fake.requests();
+    let after_compaction = reqs.last().unwrap();
+    let text = first_text(after_compaction);
+    assert!(
+        text.contains(&format!(
+            "Full content retained (not shown) for messages: {tool_row_id}"
+        )),
+        "the retained line must name the row: {text}"
+    );
+}
+
+/// F14 control: a row `render` elides but which is STILL IN THE KEPT TAIL
+/// after `choose_cut` (never folded away, because the tail as a whole
+/// still fits W/4 with room to spare) must NOT appear in
+/// `retained_message_ids` yet -- only rows the summary actually covers do.
+#[tokio::test]
+async fn an_elided_row_still_in_the_kept_tail_is_not_yet_retained() {
+    let (pool, _container) = test_pool().await;
+    let (nia, conv) = setup_conv(&pool, "chan-retain-tail").await;
+    insert_tool(&pool, "big_tool").await;
+    grant(&pool, &nia, "chan-retain-tail", "tool:big_tool").await;
+
+    let mut canned = HashMap::new();
+    let oversized = "R".repeat(40_000);
+    canned.insert(
+        "big_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": oversized}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        // Turn 1: a small-usage exchange that puts an oversized tool
+        // result into history WITHOUT crossing the compaction threshold.
+        vec![
+            StreamEvent::Usage { input_tokens: 100 },
+            StreamEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "big_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("first-turn-done", 100),
+        // Turn 2: crosses threshold, so turn 3's `build_prompt` compacts.
+        reply("second-turn-done", 60_000),
+        summary("SUMMARY: fold"),
+        reply("third-done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(&deps, turn_ctx(conv, nia, "chan-retain-tail", "t-1"), "one").await;
+    run(&deps, turn_ctx(conv, nia, "chan-retain-tail", "t-2"), "two").await;
+    run(
+        &deps,
+        turn_ctx(conv, nia, "chan-retain-tail", "t-3"),
+        "three",
+    )
+    .await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+
+    assert_eq!(
+        summary_count(&pool, conv).await,
+        1,
+        "exactly one compaction, triggered by turn 2's usage"
+    );
+
+    let tool_row_id: i64 = sqlx::query_scalar(
+        "SELECT m.id FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1 AND m.role = 'tool'",
+    )
+    .bind("chan-retain-tail")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let retained: Vec<i64> = sqlx::query_scalar(
+        "SELECT retained_message_ids FROM conversation_summary s \
+         JOIN conversation c ON c.id = s.conversation_id \
+         WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1",
+    )
+    .bind("chan-retain-tail")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !retained.contains(&tool_row_id),
+        "a row still in the kept tail (render-capped on every prompt regardless) \
+         must not be listed as retained yet: {retained:?}"
+    );
+}
+
+/// F14: a second compaction keeps the union, never drops the first
+/// compaction's retained ids.
+#[tokio::test]
+async fn a_second_compaction_keeps_the_union_of_retained_ids() {
+    let (pool, _container) = test_pool().await;
+    let (theo, conv) = setup_conv(&pool, "chan-retain-union").await;
+    insert_tool(&pool, "big_tool_a").await;
+    insert_tool(&pool, "big_tool_b").await;
+    grant(&pool, &theo, "chan-retain-union", "tool:big_tool_a").await;
+    grant(&pool, &theo, "chan-retain-union", "tool:big_tool_b").await;
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "big_tool_a".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "A".repeat(40_000)}], "isError": false}),
+        ),
+    );
+    canned.insert(
+        "big_tool_b".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "B".repeat(40_000)}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let big_arg = || serde_json::json!({"data": "X".repeat(70_000)});
+    let fake = Arc::new(FakeLlm::scripted(vec![
+        // First compaction, folding big_tool_a's result.
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 1_000,
+            },
+            StreamEvent::ToolCall {
+                id: "ca".to_string(),
+                name: "big_tool_a".to_string(),
+                arguments: big_arg(),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("a-done", 60_000),
+        summary("SUMMARY: fold-a"),
+        reply("mid", 10),
+        // Second compaction, folding big_tool_b's result.
+        vec![
+            StreamEvent::Usage {
+                input_tokens: 1_000,
+            },
+            StreamEvent::ToolCall {
+                id: "cb".to_string(),
+                name: "big_tool_b".to_string(),
+                arguments: big_arg(),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        reply("b-done", 60_000),
+        summary("SUMMARY: fold-b"),
+        reply("done", 10),
+    ]));
+    let sink = Arc::new(RecordingSink::default());
+    let mut deps = deps_with(&pool, fake.clone(), sink.clone());
+    deps.jobs = jobs;
+    run(
+        &deps,
+        turn_ctx(conv, theo, "chan-retain-union", "t-1"),
+        "go-a",
+    )
+    .await;
+    run(
+        &deps,
+        turn_ctx(conv, theo, "chan-retain-union", "t-2"),
+        "mid",
+    )
+    .await;
+    run(
+        &deps,
+        turn_ctx(conv, theo, "chan-retain-union", "t-3"),
+        "go-b",
+    )
+    .await;
+    run(
+        &deps,
+        turn_ctx(conv, theo, "chan-retain-union", "t-4"),
+        "next",
+    )
+    .await;
+
+    let (_, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(error, None);
+    assert_eq!(summary_count(&pool, conv).await, 2);
+
+    let tool_row_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT m.id FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1 AND m.role = 'tool' \
+         ORDER BY m.id",
+    )
+    .bind("chan-retain-union")
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tool_row_ids.len(), 2, "both oversized tool rows exist");
+
+    let latest_retained: Vec<i64> = sqlx::query_scalar(
+        "SELECT retained_message_ids FROM conversation_summary s \
+         JOIN conversation c ON c.id = s.conversation_id \
+         WHERE c.conversation_ref = 'thread-1' AND c.channel_instance_id = $1 \
+         ORDER BY covers_through_message_id DESC LIMIT 1",
+    )
+    .bind("chan-retain-union")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        latest_retained, tool_row_ids,
+        "the second compaction's retained set must be the UNION, both rows present"
+    );
+}
