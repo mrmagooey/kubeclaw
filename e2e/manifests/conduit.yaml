@@ -125,6 +125,11 @@ spec:
                   key: token
             - name: CONDUIT_ALLOW_FEDERATION
               value: "false"
+            # See the conduit-egress NetworkPolicy comment below: this task
+            # can never succeed under `egress: []`, so it's disabled
+            # outright rather than left to fail forever in the background.
+            - name: CONDUIT_ALLOW_CHECK_FOR_UPDATES
+              value: "false"
           ports:
             - containerPort: 6167
           volumeMounts:
@@ -134,6 +139,11 @@ spec:
               readOnly: true
             - name: data
               mountPath: /var/lib/matrix-conduit
+          # The only manifest in this directory with a resources block:
+          # rocksdb's own footprint (Conduit's storage backend, in-process,
+          # not an external service) is large enough to matter on this
+          # host's constrained memory budget, unlike every other e2e
+          # workload here.
           resources:
             requests:
               memory: 64Mi
@@ -183,16 +193,20 @@ spec:
 # calls -- same as dex. Conduit *does* spawn a background hourly
 # "check for updates" task (`try_handle_updates` in upstream's
 # src/database/mod.rs, hitting https://conduit.rs/check-for-updates/stable)
-# unless CONDUIT_ALLOW_CHECK_FOR_UPDATES=false is set, which this manifest
-# does not set -- so that task's first tick does fire on startup and does
-# fail here (no DNS egress, let alone a route to the public internet).
-# Confirmed live: with `egress: []` applied, the pod's readiness stayed
-# Ready throughout and the register/login/room flow in the header comment
-# above still worked -- that background task's `Result` is swallowed
-# (`let _ = ...`) on failure, so it never touches readiness or the
-# client-facing API. `dnsPolicy: "None"` + the pinned restricted-dns
-# nameserver on the Deployment above is therefore also harmless dead
-# config here, same as dex's.
+# which can never succeed under `egress: []` (no DNS egress, let alone a
+# route to the public internet) -- so the Deployment below sets
+# CONDUIT_ALLOW_CHECK_FOR_UPDATES=false to skip it outright, rather than
+# leave a background task permanently failing for a reason that has
+# nothing to do with this cluster being unhealthy. Before that env var was
+# added, the failing check was harmless anyway (confirmed live: with
+# `egress: []` applied and no CONDUIT_ALLOW_CHECK_FOR_UPDATES override,
+# the pod's readiness stayed Ready throughout and the register/login/room
+# flow in the header comment above still worked -- that background task's
+# `Result` is swallowed (`let _ = ...`) on failure, so it never touches
+# readiness or the client-facing API) -- disabling it is belt-and-braces,
+# not a fix for an observed failure. `dnsPolicy: "None"` + the pinned
+# restricted-dns nameserver on the Deployment above is therefore also
+# harmless dead config here, same as dex's.
 #
 # Ingress: only the broker, on 6167 -- this is what makes the
 # broker-egress comment in networkpolicy.yaml ("never directly") actually
