@@ -130,7 +130,16 @@ pub fn check_event(
         .get("origin_server_ts")
         .and_then(|v| v.as_i64())
         .ok_or(MatrixReject::Malformed)?;
-    let age_ms = now_ms - origin_server_ts;
+    // Checked, not a bare `-`: a misbehaving (or malicious) homeserver can
+    // send an `origin_server_ts` extreme enough (e.g. `i64::MIN`) that
+    // `now_ms - origin_server_ts` overflows `i64` -- a panic in a debug
+    // build, a silent wrap in release. Neither is acceptable for a value
+    // that gates whether a message is trusted; an unrepresentable age is
+    // exactly as untrustworthy as a missing field, so it's `Malformed`, not
+    // a crash and not a wrapped-around `Stale`/not-`Stale` coin flip.
+    let age_ms = now_ms
+        .checked_sub(origin_server_ts)
+        .ok_or(MatrixReject::Malformed)?;
     if age_ms > MATRIX_EVENT_MAX_AGE.as_millis() as i64 || age_ms < -MAX_FUTURE_SKEW_MS {
         return Err(MatrixReject::Stale);
     }
@@ -144,17 +153,41 @@ pub fn check_event(
 /// `$event:example.org`), none of which are safe unescaped in a path
 /// segment -- this is the whole of what's needed for that, so a dependency
 /// for it would be one line of code masquerading as a library.
+///
+/// `.` is deliberately NOT treated as unreserved here, unlike RFC 3986's own
+/// unreserved set: a `reqwest`/`url`-crate URL parser normalizes dot
+/// SEGMENTS (`.`, `..`) in a path per RFC 3986 §5.2.4 before the request
+/// ever goes out (verified against `url::Url` directly: `/rooms/../event/
+/// abc` resolves to `/event/abc`). Room/event ids are adapter-controlled and
+/// land in the path before verification has run, so a room_id or event_id
+/// of exactly `..` would otherwise let a forged inbound delivery redirect
+/// the coordinator's own verification fetch to a different path entirely.
+/// Encoding every literal `.` as `%2E` means an encoded segment can never
+/// equal `.` or `..` again, regardless of what the caller passed in -- this
+/// is defense in depth alongside `MatrixVerifier::verify`'s own explicit
+/// `is_unsafe_path_segment` check below, which rejects such an id outright
+/// before any request is built at all.
 fn percent_encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'~' => {
                 out.push(byte as char);
             }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
+}
+
+/// True for an empty string or a literal dot-segment (`.`, `..`) -- the
+/// first half of this module's defense against a room_id/event_id that
+/// could make a URL parser normalize the request path out from under
+/// `MatrixVerifier::verify` (see `percent_encode_path_segment`'s doc
+/// comment for the mechanism and why encoding `.` alone is not considered
+/// sufficient on its own here).
+fn is_unsafe_path_segment(s: &str) -> bool {
+    s.is_empty() || s == "." || s == ".."
 }
 
 fn now_ms() -> i64 {
@@ -194,20 +227,53 @@ impl MatrixVerifier {
             broker_base_url,
             http: reqwest::Client::builder()
                 .timeout(MATRIX_VERIFY_TIMEOUT)
+                // Never follow a redirect: the request carries the
+                // coordinator's own minted capability token
+                // (`kubeclaw_proto::TOKEN_HEADER`), and `reqwest` forwards
+                // request headers to a redirect target by default -- a
+                // broker or homeserver response (compromised, misconfigured,
+                // or simply an operator's routing mistake) that returns a
+                // 3xx must never cause that token to leak to wherever
+                // `Location` points. With no automatic follow, a 3xx comes
+                // back as this method's own response to handle, and `verify`
+                // below treats anything outside 2xx (3xx included) as a
+                // failure.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("reqwest client with only a timeout set cannot fail to build"),
+                .expect(
+                    "reqwest client with only a timeout and redirect policy cannot fail to build",
+                ),
             keyring,
         }
     }
 
     /// GETs `{base}/_matrix/client/v3/rooms/{room}/event/{event_id}` (both
     /// path segments percent-encoded) and checks the response against
-    /// `claim`. Any HTTP failure (including a non-2xx status, e.g. the
-    /// homeserver returning 404 for an event that doesn't exist), any
-    /// response that doesn't parse as JSON, or a failed `check_event`
-    /// check is `Err` -- there is no fallback identity on any of these
-    /// paths, by design (this module's doc comment).
+    /// `claim`. Any HTTP failure (including a non-2xx status -- a 404 for an
+    /// event that doesn't exist, or a 3xx this client never follows, see
+    /// `new`'s doc comment), any response that doesn't parse as JSON, or a
+    /// failed `check_event` check is `Err` -- there is no fallback identity
+    /// on any of these paths, by design (this module's doc comment).
+    ///
+    /// `claim.room_id` and `event_id` are rejected outright, before any
+    /// request is built, if either is empty or a literal dot-segment (`.`,
+    /// `..`) -- see `percent_encode_path_segment`'s doc comment for why a
+    /// URL parser downstream cannot be trusted to leave such a segment
+    /// alone even once encoded, and why this check exists as a second,
+    /// independent line of defense rather than relying on the encoder
+    /// alone.
     pub async fn verify(&self, claim: &MatrixClaim<'_>, event_id: &str) -> anyhow::Result<()> {
+        if is_unsafe_path_segment(claim.room_id) {
+            anyhow::bail!(
+                "room_id is empty or a dot-segment; refusing to build a request path from it"
+            );
+        }
+        if is_unsafe_path_segment(event_id) {
+            anyhow::bail!(
+                "event_id is empty or a dot-segment; refusing to build a request path from it"
+            );
+        }
+
         let url = format!(
             "{}/_matrix/client/v3/rooms/{}/event/{}",
             self.broker_base_url,
@@ -229,11 +295,18 @@ impl MatrixVerifier {
         let response = request
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("fetching matrix event through the broker: {e}"))?
-            .error_for_status()
-            .map_err(|e| {
-                anyhow::anyhow!("broker/homeserver rejected the matrix event fetch: {e}")
-            })?;
+            .map_err(|e| anyhow::anyhow!("fetching matrix event through the broker: {e}"))?;
+        // Not `error_for_status()`: that only flags 4xx/5xx, and with
+        // redirects disabled (`new`'s doc comment) a 3xx now comes back as
+        // this response directly rather than being followed -- it must be
+        // treated as a failure too, not silently accepted as if `.json()`
+        // below would ever produce a matrix event from it.
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "broker/homeserver responded with a non-success status: {}",
+                response.status()
+            );
+        }
         let event: serde_json::Value = response
             .json()
             .await
@@ -377,6 +450,175 @@ mod check_event_tests {
         assert_eq!(
             check_event(&event, &claim(), fixed_now_ms()),
             Err(MatrixReject::Stale)
+        );
+    }
+
+    /// Fix round 1 (quality review, minor #2): a misbehaving homeserver's
+    /// `origin_server_ts` can be extreme enough that `now_ms -
+    /// origin_server_ts` overflows `i64` -- `i64::MIN` is the sharpest case
+    /// (`now_ms` is a small positive value, so subtracting `i64::MIN`
+    /// overflows toward positive infinity). Before the `checked_sub` fix
+    /// this panicked in a debug build; it must instead be `Malformed`, the
+    /// same outcome any other unrepresentable/untrustworthy field gets.
+    #[test]
+    fn an_origin_server_ts_that_would_overflow_the_age_calculation_is_malformed() {
+        let mut event = valid_event();
+        event["origin_server_ts"] = serde_json::json!(i64::MIN);
+        assert_eq!(
+            check_event(&event, &claim(), fixed_now_ms()),
+            Err(MatrixReject::Malformed)
+        );
+    }
+}
+
+#[cfg(test)]
+mod percent_encode_path_segment_tests {
+    use super::*;
+
+    /// Fix round 1 (quality review, Important #1b): `.` must be encoded
+    /// like any other non-unreserved byte, not passed through -- an encoded
+    /// segment must never again equal a literal dot-segment a URL parser
+    /// downstream could normalize away. `..` -> `%2E%2E` is the sharpest
+    /// case; see `is_unsafe_path_segment_tests` below for `verify`'s own,
+    /// independent rejection of the raw value.
+    #[test]
+    fn a_dot_dot_segment_is_fully_percent_encoded() {
+        assert_eq!(percent_encode_path_segment(".."), "%2E%2E");
+    }
+
+    /// Positive control: a normal Matrix id still encodes exactly the
+    /// characters RFC 3986 requires (`!` and `:`), and nothing else --
+    /// proving the `..` case above fails because of the dots specifically,
+    /// not because the encoder now mangles every input.
+    #[test]
+    fn a_normal_matrix_id_is_encoded_only_where_required() {
+        assert_eq!(
+            percent_encode_path_segment("!room:example.org"),
+            "%21room%3Aexample%2Eorg"
+        );
+    }
+}
+
+#[cfg(test)]
+mod verify_path_safety_tests {
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn claim() -> MatrixClaim<'static> {
+        MatrixClaim {
+            room_id: "!room:example.org",
+            sender: "@alice:example.org",
+            body: "hi there",
+        }
+    }
+
+    fn valid_event_response() -> serde_json::Value {
+        serde_json::json!({
+            "sender": "@alice:example.org",
+            "room_id": "!room:example.org",
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": "hi there" },
+            "origin_server_ts": now_ms(),
+        })
+    }
+
+    /// Fix round 1 (quality review, Important #1a): `verify` refuses a
+    /// dot-segment `room_id` outright, before any request is built --
+    /// proven here by checking the mock homeserver received ZERO requests,
+    /// not merely that `verify` returned `Err` (which a network failure
+    /// would also produce, for the wrong reason).
+    #[tokio::test]
+    async fn a_dot_dot_room_id_is_rejected_with_no_request_reaching_the_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(valid_event_response()))
+            .mount(&server)
+            .await;
+        let verifier = MatrixVerifier::new(server.uri(), None);
+        let unsafe_claim = MatrixClaim {
+            room_id: "..",
+            ..claim()
+        };
+
+        let result = verifier.verify(&unsafe_claim, "$event123").await;
+        assert!(result.is_err(), "a dot-segment room_id must be rejected");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "no request should ever reach the homeserver for an unsafe room_id"
+        );
+    }
+
+    /// Same property, for `event_id`.
+    #[tokio::test]
+    async fn a_dot_dot_event_id_is_rejected_with_no_request_reaching_the_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(valid_event_response()))
+            .mount(&server)
+            .await;
+        let verifier = MatrixVerifier::new(server.uri(), None);
+
+        let result = verifier.verify(&claim(), "..").await;
+        assert!(result.is_err(), "a dot-segment event_id must be rejected");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "no request should ever reach the homeserver for an unsafe event_id"
+        );
+    }
+
+    /// Positive control for both tests above: a normal room_id and
+    /// event_id DO reach the homeserver, exactly once -- proving the
+    /// rejections above are specifically about the dot-segment, not that
+    /// `verify` never calls out at all.
+    #[tokio::test]
+    async fn a_normal_room_and_event_id_makes_exactly_one_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(valid_event_response()))
+            .mount(&server)
+            .await;
+        let verifier = MatrixVerifier::new(server.uri(), None);
+
+        let result = verifier.verify(&claim(), "$event123").await;
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Fix round 1 (quality review, minor #3): a 3xx response must be
+    /// treated as a verification failure and never followed -- proven by
+    /// mounting the `Location` target as its own mock server and asserting
+    /// it never receives a request, not merely that `verify` returned
+    /// `Err` (a network failure to the redirect target would also produce
+    /// that, for the wrong reason).
+    #[tokio::test]
+    async fn a_redirect_is_rejected_and_never_followed_to_its_target() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(valid_event_response()))
+            .mount(&target)
+            .await;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", target.uri().as_str()),
+            )
+            .mount(&server)
+            .await;
+        let verifier = MatrixVerifier::new(server.uri(), None);
+
+        let result = verifier.verify(&claim(), "$event123").await;
+        assert!(
+            result.is_err(),
+            "a 3xx response must be treated as a verification failure"
+        );
+        assert_eq!(
+            target.received_requests().await.unwrap().len(),
+            0,
+            "the redirect target must never be reached"
         );
     }
 }

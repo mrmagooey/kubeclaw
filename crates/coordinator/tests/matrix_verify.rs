@@ -307,6 +307,19 @@ async fn dedupe_row_count(pool: &PgPool, channel_instance_id: &str, dedupe_key: 
     .expect("querying inbound_seen")
 }
 
+async fn message_count(pool: &PgPool, channel_instance_id: &str, conversation_ref: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM message m \
+         JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = $1 AND c.conversation_ref = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(conversation_ref)
+    .fetch_one(pool)
+    .await
+    .expect("querying message count")
+}
+
 fn scripted_reply(text: &str) -> FakeLlm {
     FakeLlm::scripted(vec![vec![
         StreamEvent::TextDelta(text.to_string()),
@@ -518,6 +531,54 @@ async fn a_404_event_fetch_is_rejected() {
     drop(tx);
 }
 
+/// Fix round 1 (quality review, Important #1): a channel-level regression
+/// test for the dot-segment issue `MatrixVerifier::verify` itself already
+/// rejects (`auth::matrix::verify_path_safety_tests`) -- `conversation_ref`
+/// is entirely adapter-controlled and becomes `claim.room_id`, so an
+/// adapter (forged or buggy) that sends `".."` must be refused with no turn,
+/// the same as any other verification failure, never treated specially.
+/// Nothing needs to reach the wiremock server at all for this to be
+/// provably rejected -- no mock is even mounted, so if the coordinator
+/// somehow tried to make the request, `verify` would fail on the response
+/// side too, but this test's real assertion is `end.error`/`end.text`,
+/// exercised through the full channel path Task 4 added.
+#[tokio::test]
+async fn an_inbound_with_a_dot_dot_conversation_ref_is_rejected_with_no_turn() {
+    let (pool, _container) = test_pool().await;
+    let chan = "chan-matrix-dotdot";
+    insert_channel_requiring_matrix_event(&pool, chan, "cred").await;
+
+    let server = MockServer::start().await;
+    let matrix = Arc::new(MatrixVerifier::new(server.uri(), None));
+
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        scripted_reply("should never run"),
+        Some(matrix),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, chan, "cred").await;
+
+    let mut inbound = matrix_inbound("$event-dotdot", "k1");
+    inbound.conversation_ref = "..".to_string();
+    let end = send_inbound_and_await_end(&tx, &mut stream, inbound).await;
+
+    let err = end
+        .error
+        .expect("a dot-segment conversation_ref must be refused");
+    assert_eq!(err.message, "verification failed");
+    assert!(end.text.is_empty(), "the turn must never have run");
+
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        0,
+        "no request should ever reach the homeserver for an unsafe conversation_ref"
+    );
+
+    let _ = registry;
+    drop(tx);
+}
+
 /// Forged-then-genuine: a first delivery claiming event E, but with a
 /// homeserver copy that doesn't match, is rejected -- and crucially does
 /// NOT burn E's dedupe key, so the real, later delivery of the same event
@@ -645,10 +706,17 @@ async fn replaying_the_same_verified_event_with_different_idempotency_keys_runs_
         drop(tx);
     }
 
-    // Same event_id, different idempotency_key: deduplicated -- no
-    // OutboundEnd is ever sent for it, so instead of waiting on the stream
-    // (which would legitimately hang), assert directly on persisted state:
-    // exactly one turn's worth of messages exists for this conversation.
+    // Same event_id, different idempotency_key: deduplicated. A correctly
+    // deduped delivery is an *ack by doing nothing* (`channel/mod.rs`'s own
+    // comment on this) -- no OutboundEnd, no OutboundStart, nothing at all
+    // is ever sent for it, so there is no event to wait on: an event-driven
+    // assertion is not possible here, only a timing-based one. Fix round 1
+    // (quality review, minor #4): a single blind sleep-then-check can pass
+    // vacuously on a slow host that simply hasn't gotten around to running
+    // the (erroneous, if the dedupe regressed) second turn yet by the time
+    // one fixed sleep elapses. Polling repeatedly over the same ~2s budget
+    // and asserting the count STAYS put on every sample makes a slow-but-
+    // eventually-wrong second turn fail this test too, not just a fast one.
     {
         let (tx, stream) = connect_and_register(addr, chan, "cred").await;
         tx.send(ChannelMsg {
@@ -659,28 +727,24 @@ async fn replaying_the_same_verified_event_with_different_idempotency_keys_runs_
         })
         .await
         .unwrap();
-        // Give the coordinator a moment to process (and, if the dedupe
-        // regressed, to actually run a second turn) before checking.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let expected = message_count(&pool, chan, ROOM_ID).await;
+        assert_eq!(
+            expected, 2,
+            "sanity: exactly one turn's worth of messages (1 user + 1 assistant) \
+             must already exist from the first delivery before polling"
+        );
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let count = message_count(&pool, chan, ROOM_ID).await;
+            assert_eq!(
+                count, expected,
+                "a replayed delivery of the same verified event must not run a second turn"
+            );
+        }
         drop(tx);
         drop(stream);
     }
-
-    let message_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM message m \
-         JOIN conversation c ON c.id = m.conversation_id \
-         WHERE c.channel_instance_id = $1 AND c.conversation_ref = $2",
-    )
-    .bind(chan)
-    .bind(ROOM_ID)
-    .fetch_one(&pool)
-    .await
-    .expect("querying message count");
-    assert_eq!(
-        message_count, 2,
-        "a replayed delivery of the same verified event must not run a second turn \
-         (expected exactly 1 user + 1 assistant message from the first turn only)"
-    );
 
     // Control: a genuine, DIFFERENT event F still runs its own second turn --
     // proving dedup is keyed on the event, not "this channel is now closed
