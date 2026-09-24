@@ -52,6 +52,47 @@ fn extract_retained_id(text: &str) -> i64 {
         .unwrap_or_else(|e| panic!("marker id {:?} was not a number: {e}", &rest[..end]))
 }
 
+/// Parses the id list out of `frame_summary`'s (crates/coordinator/src/turn/
+/// context.rs) own `"Full content retained (not shown) for messages: 10, 20,
+/// 30"` line -- optionally followed by `" (and N older)"`, which this strips
+/// before splitting on `", "`. Mirrors `frame_summary`'s own formatting
+/// rather than the pre-compaction render marker `extract_retained_id` reads
+/// (a different line, from a different function, with a different shape).
+///
+/// Uses `rfind`, not `find`: fake-llm's scripted summarizer (its
+/// `SUMMARIZE_SYSTEM_PREFIX` rule) echoes its *entire* input verbatim back
+/// as the new summary's `content` -- so once a SECOND compaction has run
+/// (observed happening here: `PAD_TOKENS`'s own directive stays live in the
+/// still-uncompacted tail across turns, the same dynamic context.rs's own
+/// compaction test tolerates, so a RECALL sent after the first compaction
+/// can itself trigger another), that new content contains the PREVIOUS
+/// summary's own framed text verbatim, marker line and all, nested inside
+/// it with no newline separating it from what follows. `frame_summary`
+/// always appends the CURRENT retained-ids line last, with nothing after
+/// it, so the last occurrence -- never the first, which may be stale,
+/// nested, nonsense -- is the one that reflects the ids this exact prompt's
+/// summary actually carries.
+fn extract_retained_ids_list(text: &str) -> Vec<i64> {
+    let marker = "Full content retained (not shown) for messages: ";
+    let start = text
+        .rfind(marker)
+        .unwrap_or_else(|| panic!("expected a retained-ids line in: {text}"))
+        + marker.len();
+    let rest = &text[start..];
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    let mut line = &rest[..line_end];
+    if let Some(paren) = line.find(" (and ") {
+        line = &line[..paren];
+    }
+    line.split(", ")
+        .map(|s| {
+            s.trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("retained id {s:?} was not a number: {e}"))
+        })
+        .collect()
+}
+
 #[test]
 fn read_message_retrieves_the_elided_middle_and_survives_compaction() -> Result<()> {
     let _ring = broker_and_coordinator();
@@ -162,12 +203,46 @@ fn read_message_retrieves_the_elided_middle_and_survives_compaction() -> Result<
     );
 
     // Force a compaction (same PAD_TOKENS mechanism as context.rs), then
-    // confirm the SAME id still retrieves the sentinel once the marker's
-    // own row has itself been folded into the summary.
+    // confirm the id still retrieves the sentinel once the marker's own row
+    // has itself been folded into the summary.
     send("PAD_TOKENS:200000 padded", "f-4")?;
     send("second", "f-5")?;
 
-    let reply_after_compaction = send(&call_tool, "f-6")?;
+    // F14 (docs/specs/2026-09-24-v2-m2d-findings.md): after compaction,
+    // `splice_prompt` (crates/coordinator/src/turn/mod.rs) pushes
+    // `frame_summary` as messages[0] on every later turn, so RECALL's rule
+    // (fake-llm: last-user-text "RECALL" echoes `messages.first()`) now
+    // returns the framed summary, not the raw first message the way the
+    // pre-compaction RECALL above did (context.rs's own compaction test
+    // establishes the same before/after RECALL contrast). `frame_summary`'s
+    // own retained-ids line is what this test parses the post-compaction id
+    // from -- observed from the real prompt the model was shown, not
+    // assumed to still equal the pre-compaction `message_id`.
+    let recalled_after_compaction = send("RECALL", "f-6")?;
+    assert!(
+        recalled_after_compaction.contains("Full content retained (not shown) for messages:"),
+        "expected the post-compaction summary to carry a retained-ids line: {recalled_after_compaction}"
+    );
+    let retained_ids = extract_retained_ids_list(&recalled_after_compaction);
+    assert!(
+        retained_ids.contains(&message_id),
+        "expected the retained-ids line to include the elided message's id {message_id}: {retained_ids:?}"
+    );
+    let post_compaction_id = *retained_ids
+        .iter()
+        .find(|&&id| id == message_id)
+        .expect("just asserted retained_ids.contains(&message_id)");
+
+    // Built from the id parsed off the retained-ids line above, not by
+    // reusing the pre-compaction `call_tool` string -- this is the whole
+    // point of F14's retrieval-survives-compaction guarantee: the id a
+    // caller would actually have in hand at this point in a real
+    // conversation is the one named in the summary it was just shown, not
+    // one carried over from before the fold.
+    let post_compaction_call_tool = format!(
+        "CALL_TOOL:kubeclaw/read_message:{{\"message_id\": {post_compaction_id}, \"offset\": 80000}}"
+    );
+    let reply_after_compaction = send(&post_compaction_call_tool, "f-7")?;
     assert!(
         reply_after_compaction.contains(SENTINEL),
         "read_message must still retrieve the row after compaction: {reply_after_compaction}"
@@ -181,6 +256,24 @@ fn read_message_retrieves_the_elided_middle_and_survives_compaction() -> Result<
     assert!(
         summary_count.parse::<i64>().unwrap_or(0) >= 1,
         "expected at least one conversation_summary row for {conversation_ref}"
+    );
+
+    // F14's actual persisted contract: the newest summary row's own
+    // `retained_message_ids` column (crates/store/migrations/
+    // 0017_summary_retained_ids.sql), not merely the rendered line above,
+    // must carry the elided id. `conversation_summary_latest_idx` orders by
+    // `covers_through_message_id DESC`, same ordering used here.
+    let retains_message_id = psql_scalar(&format!(
+        "SELECT ({message_id} = ANY(retained_message_ids))::text \
+         FROM conversation_summary s \
+         JOIN conversation c ON c.id = s.conversation_id \
+         WHERE c.conversation_ref = '{conversation_ref}' \
+         ORDER BY s.covers_through_message_id DESC \
+         LIMIT 1"
+    ))?;
+    assert_eq!(
+        retains_message_id, "true",
+        "expected the newest conversation_summary row's retained_message_ids to contain {message_id}"
     );
 
     Ok(())
