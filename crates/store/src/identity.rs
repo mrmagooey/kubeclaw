@@ -359,6 +359,12 @@ fn require_channel_provider(provider: &str) -> Result<(), InvalidProvider> {
 /// silently accepting it would let e.g. a single-space `subject` link
 /// successfully while being indistinguishable from "empty" to every human
 /// operator who looks at it.
+///
+/// This closes only the whitespace-ONLY gap, deliberately not more:
+/// `"sub"` and `" sub "` still trim to non-empty and pass here as two
+/// distinct, unrelated identities (the stored value is never altered), the
+/// same as they always have. Trimming every value would silently conflate
+/// them -- a different, larger design decision this fix does not make.
 fn require_nonempty(field: &'static str, value: &str) -> Result<(), EmptyField> {
     if value.trim().is_empty() {
         Err(EmptyField(field))

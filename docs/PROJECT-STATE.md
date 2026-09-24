@@ -368,23 +368,31 @@ bugs** — they were decided deliberately.
     asserting both return the SAME principal and exactly one `user` row and
     one `identity` row exist; control: a sequential second call still
     resolves to the same id).
-31. **RESOLVED** (M2d part 1 follow-up review). `inbound_seen` (risk 22-29's
-    table) had no pruning — every verified, deduped inbound delivery left a
-    row forever. `kubeclaw_store::inbound::prune_inbound_seen` (a plain
-    `DELETE ... WHERE seen_at < now() - $1`) is now run hourly by
-    `channel::run_inbound_pruner`, spawned from `bin/kubeclaw-coordinator.rs`
-    the same way `schedule::run_scheduler` is. Retention is a fixed 7 days
-    (`channel::INBOUND_SEEN_RETENTION`, not a config knob) — comfortably
-    above both Matrix's 1h freshness window (risk 27; a stale event is
-    already rejected by verification before it would ever reach the dedupe
-    gate) and any realistic adapter redelivery window. Covered by
-    `crates/store/tests/inbound.rs`
+31. **RESOLVED** (M2d part 1 follow-up review, fix round 1). `inbound_seen`
+    (risk 22-29's table) had no pruning — every verified, deduped inbound
+    delivery left a row forever. `kubeclaw_store::inbound::prune_inbound_seen`
+    is now run hourly by `channel::run_inbound_pruner`, spawned from
+    `bin/kubeclaw-coordinator.rs` the same way `schedule::run_scheduler` is.
+    Retention is a fixed 7 days (`channel::INBOUND_SEEN_RETENTION`, not a
+    config knob) — comfortably above both Matrix's 1h freshness window
+    (risk 27; a stale event is already rejected by verification before it
+    would ever reach the dedupe gate) and any realistic adapter redelivery
+    window. Deletes in batches of `PRUNE_BATCH_SIZE` (5000) rows via
+    `ctid IN (SELECT ctid ... LIMIT $2)`, looping until a batch deletes
+    fewer than that, rather than one unbounded `DELETE` over a potentially
+    huge backlog; `crates/store/migrations/0016_inbound_seen_seen_at_idx.sql`
+    adds the `seen_at` index this scan needs (0015 only indexed the primary
+    key). Covered by `crates/store/tests/inbound.rs`
     (`prune_deletes_a_row_older_than_the_window_and_keeps_a_fresh_one` +
-    `prune_with_a_zero_window_deletes_every_existing_row`); the pruner loop
-    itself follows `run_scheduler`'s already-tested panic/error-recovery
-    shape (never crashes the loop; pruned count logged at `debug`, errors
-    at `warn`) rather than repeating that coverage for a second loop with
-    an identical structure.
+    `prune_with_a_zero_window_deletes_every_existing_row` +
+    `prune_batches_across_more_than_one_batch_size_and_keeps_a_fresh_row`,
+    which seeds `PRUNE_BATCH_SIZE + 1` rows via a bulk `generate_series`
+    insert to force at least two loop iterations); the pruner loop itself
+    follows `run_scheduler`'s already-tested panic/error-recovery shape
+    (never crashes the loop; pruned count logged at `debug`, errors and
+    panics at `error`, matching `run_scheduler`'s own failure logging)
+    rather than repeating that coverage for a second loop with an identical
+    structure.
 32. **Deferred.** There is no per-turn principal record — `authz_audit`
     (`crates/policy/src/sql.rs`'s `SqlPolicyEngine`) is written only when
     `authorize()` is actually called, i.e. on a tool call, so there is no

@@ -753,8 +753,9 @@ const INBOUND_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// stays up, every other subsystem keeps working) while this table quietly
 /// grows forever; the count is logged at `debug` (not `info`, unlike the
 /// scheduler's own tick log -- this fires every hour for the life of the
-/// process and reports nothing actionable when it succeeds) and any error
-/// or panic is logged at `warn` and swallowed, never propagated.
+/// process and reports nothing actionable when it succeeds) and, matching
+/// `run_scheduler`'s own failure logging, any error or panic is logged at
+/// `error` and swallowed, never propagated.
 pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
     let mut interval = tokio::time::interval(INBOUND_PRUNE_INTERVAL);
     loop {
@@ -769,8 +770,8 @@ pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
             Ok(Ok(pruned)) => {
                 tracing::debug!(pruned, "inbound_seen prune tick");
             }
-            Ok(Err(e)) => tracing::warn!(error = %e, "prune_inbound_seen failed"),
-            Err(panic) => tracing::warn!(
+            Ok(Err(e)) => tracing::error!(error = %e, "prune_inbound_seen failed"),
+            Err(panic) => tracing::error!(
                 panic = %crate::panic_message(&*panic),
                 "PANIC in inbound_seen prune tick -- recovered, pruner continuing to the next tick"
             ),

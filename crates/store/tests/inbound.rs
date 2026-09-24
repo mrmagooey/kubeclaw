@@ -241,6 +241,28 @@ async fn inbound_seen_row_exists(
     row.is_some()
 }
 
+/// Bulk-inserts `count` old `inbound_seen` rows under `channel_instance_id`,
+/// all stamped with the same `seen_at`, in a single round trip via
+/// `generate_series` -- the only practical way to seed thousands of rows
+/// for the multi-batch prune test below without one INSERT per row.
+async fn seed_many_inbound_seen_at(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    count: i64,
+    seen_at: chrono::DateTime<chrono::Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO inbound_seen (channel_instance_id, dedupe_key, seen_at)
+         SELECT $1, 'bulk-' || gs, $3 FROM generate_series(1, $2) AS gs",
+    )
+    .bind(channel_instance_id)
+    .bind(count)
+    .bind(seen_at)
+    .execute(pool)
+    .await
+    .expect("bulk seed inbound_seen rows");
+}
+
 /// A row older than the retention window is pruned; a fresh row is a
 /// positive control proving `prune_inbound_seen` doesn't just wipe the
 /// whole table -- it must differ from the pruned row only in `seen_at`.
@@ -274,6 +296,53 @@ async fn prune_deletes_a_row_older_than_the_window_and_keeps_a_fresh_one() {
     assert!(
         inbound_seen_row_exists(&pool, "chan-prune", "fresh-event").await,
         "control: a fresh row within the window must survive"
+    );
+}
+
+/// Fix round 1 (quality review): `prune_inbound_seen` batches its `DELETE`
+/// (`PRUNE_BATCH_SIZE` rows per statement in `crates/store/src/inbound.rs`,
+/// looping until a batch deletes fewer than that) instead of one unbounded
+/// `DELETE` over a potentially huge backlog. `5001` -- one more than
+/// `PRUNE_BATCH_SIZE` (5000, a private implementation constant not
+/// reachable from this external integration-test crate; this literal must
+/// be kept in sync with it) -- forces at least two loop iterations, so this
+/// is the load-bearing test for the loop actually looping, not just for a
+/// single batch happening to cover everything. A fresh row is the control
+/// proving the loop still stops at the retention boundary rather than
+/// wiping the whole table regardless of age.
+#[tokio::test]
+async fn prune_batches_across_more_than_one_batch_size_and_keeps_a_fresh_row() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-prune-batch").await;
+
+    const BATCH_PLUS_ONE: i64 = 5001;
+    let old_seen_at = chrono::Utc::now() - chrono::Duration::hours(2);
+    seed_many_inbound_seen_at(&pool, "chan-prune-batch", BATCH_PLUS_ONE, old_seen_at).await;
+
+    let fresh = mark_inbound_seen(&pool, "chan-prune-batch", "fresh-event")
+        .await
+        .expect("mark fresh row");
+    assert!(fresh);
+
+    let pruned = prune_inbound_seen(&pool, Duration::from_secs(3600))
+        .await
+        .expect("prune must succeed");
+    assert_eq!(
+        pruned, BATCH_PLUS_ONE as u64,
+        "every old row across both batches must be counted in the total"
+    );
+
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM inbound_seen WHERE channel_instance_id = $1")
+            .bind("chan-prune-batch")
+            .fetch_one(&pool)
+            .await
+            .expect("count remaining rows");
+    assert_eq!(remaining, 1, "only the fresh row must survive pruning");
+
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-prune-batch", "fresh-event").await,
+        "control: the fresh row specifically must be the survivor, not merely some row"
     );
 }
 
