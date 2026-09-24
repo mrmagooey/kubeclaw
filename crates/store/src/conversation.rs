@@ -20,6 +20,18 @@ pub enum Role {
 }
 
 impl Role {
+    /// The exact lowercase string `message.role` stores/accepts -- the
+    /// forward direction of `from_db_str`, needed by `read_message`'s
+    /// header line (F8, docs/specs/2026-09-24-v2-m2d-findings.md) so it can
+    /// name a row's role without re-deriving the mapping.
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+
     fn from_db_str(s: &str) -> anyhow::Result<Role> {
         match s {
             "user" => Ok(Role::User),
@@ -38,6 +50,13 @@ pub struct Summary {
     pub content: String,
     pub covers_through: i64,
     pub inserted_after: i64,
+    /// F14: ids of rows this summary's own compaction (and every one
+    /// before it) elided -- still fully readable via `kubeclaw/read_message`
+    /// (M2d part 2) even though their content no longer reaches the model
+    /// verbatim. Sorted, deduplicated, append-only across compactions --
+    /// the caller (`turn::compact`) is responsible for both; this layer
+    /// stores exactly what it is given.
+    pub retained_message_ids: Vec<i64>,
 }
 
 /// A single stored `message` row, in the store's own shape (not
@@ -163,8 +182,9 @@ pub async fn append_message(
 /// summary yet, that point is message id 0, so every message comes back --
 /// `load_context_without_a_summary_returns_every_message_in_id_order`.
 pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result<LoadedContext> {
-    let summary: Option<(String, i64, i64)> = sqlx::query_as(
-        "SELECT content, covers_through_message_id, inserted_after_message_id \
+    let summary: Option<(String, i64, i64, Vec<i64>)> = sqlx::query_as(
+        "SELECT content, covers_through_message_id, inserted_after_message_id, \
+                retained_message_ids \
          FROM conversation_summary WHERE conversation_id = $1 \
          ORDER BY covers_through_message_id DESC LIMIT 1",
     )
@@ -192,13 +212,75 @@ pub async fn load_context(pool: &PgPool, conv: ConversationId) -> anyhow::Result
         })
         .collect::<anyhow::Result<_>>()?;
     Ok(LoadedContext {
-        summary: summary.map(|(content, covers_through, inserted_after)| Summary {
-            content,
-            covers_through,
-            inserted_after,
-        }),
+        summary: summary.map(
+            |(content, covers_through, inserted_after, retained_message_ids)| Summary {
+                content,
+                covers_through,
+                inserted_after,
+                retained_message_ids,
+            },
+        ),
         messages,
     })
+}
+
+/// A single row, scoped to its own conversation (F4: a missing id and a
+/// row belonging to a DIFFERENT conversation both come back `None` --
+/// `read_message` turns either into the same generic error, never
+/// distinguishing "wrong conversation" from "never existed").
+pub async fn load_message(
+    pool: &PgPool,
+    conv: ConversationId,
+    message_id: i64,
+) -> anyhow::Result<Option<StoredMessage>> {
+    let row: Option<(i64, String, serde_json::Value, Option<i32>)> = sqlx::query_as(
+        "SELECT id, role, content, prompt_tokens FROM message \
+         WHERE id = $1 AND conversation_id = $2",
+    )
+    .bind(message_id)
+    .bind(conv.0)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|(id, role, content, prompt_tokens)| {
+        Ok(StoredMessage {
+            id,
+            role: Role::from_db_str(&role)?,
+            content,
+            prompt_tokens,
+        })
+    })
+    .transpose()
+}
+
+/// The `name` field of the assistant `tool_use` block with this id, in
+/// THIS conversation -- what `read_message`'s producing-tool
+/// re-authorization (F6) resolves before deciding whether a `Tool`-role
+/// row is still readable. `content @> $2::jsonb` is jsonb array
+/// containment: it matches a `message` row whose `content` array has SOME
+/// element containing `{"type": "tool_use", "id": tool_use_id}` as a
+/// sub-object, without needing a GIN index for this call volume (scoped to
+/// one conversation's assistant rows).
+pub async fn find_tool_use_name(
+    pool: &PgPool,
+    conv: ConversationId,
+    tool_use_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let probe = serde_json::json!([{"type": "tool_use", "id": tool_use_id}]);
+    let content: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'assistant' \
+         AND content @> $2::jsonb LIMIT 1",
+    )
+    .bind(conv.0)
+    .bind(&probe)
+    .fetch_optional(pool)
+    .await?;
+    Ok(content.and_then(|c| {
+        c.as_array()?
+            .iter()
+            .find(|b| b["type"] == "tool_use" && b["id"].as_str() == Some(tool_use_id))
+            .and_then(|b| b["name"].as_str())
+            .map(str::to_string)
+    }))
 }
 
 /// `false` means another turn already compacted at least this far --
@@ -219,6 +301,7 @@ pub async fn insert_summary_if_newer(
     content: &str,
     covers_through: i64,
     trigger_estimate: i32,
+    retained_message_ids: &[i64],
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT id FROM conversation WHERE id = $1 FOR UPDATE")
@@ -243,8 +326,8 @@ pub async fn insert_summary_if_newer(
     let inserted = sqlx::query(
         "INSERT INTO conversation_summary \
            (conversation_id, content, covers_through_message_id, \
-            inserted_after_message_id, trigger_estimate_tokens) \
-         SELECT $1, $2, $3, (SELECT max(id) FROM message WHERE conversation_id = $1), $4 \
+            inserted_after_message_id, trigger_estimate_tokens, retained_message_ids) \
+         SELECT $1, $2, $3, (SELECT max(id) FROM message WHERE conversation_id = $1), $4, $5 \
          WHERE NOT EXISTS (SELECT 1 FROM conversation_summary \
                            WHERE conversation_id = $1 AND covers_through_message_id >= $3)",
     )
@@ -252,6 +335,7 @@ pub async fn insert_summary_if_newer(
     .bind(content.as_ref())
     .bind(covers_through)
     .bind(trigger_estimate)
+    .bind(retained_message_ids)
     .execute(&mut *tx)
     .await?
     .rows_affected()

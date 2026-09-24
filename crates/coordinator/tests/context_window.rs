@@ -1426,7 +1426,7 @@ async fn a_racing_turns_stale_anchor_over_estimates_and_does_not_loop() {
     )
     .await
     .unwrap();
-    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000)
+    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000, &[])
         .await
         .unwrap();
     assert!(won, "the first summary insert must win");

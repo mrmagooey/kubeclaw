@@ -1,6 +1,6 @@
 use kubeclaw_store::conversation::{
-    append_message, insert_summary_if_newer, load_context, load_conversation,
-    load_or_create_conversation, ConversationId, Role,
+    append_message, find_tool_use_name, insert_summary_if_newer, load_context, load_conversation,
+    load_message, load_or_create_conversation, ConversationId, Role,
 };
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
@@ -212,7 +212,7 @@ async fn insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character(
     let (pool, _c) = test_pool().await;
     let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
     assert!(
-        insert_summary_if_newer(&pool, conv, "bad\u{0}summary", ids[0], 10)
+        insert_summary_if_newer(&pool, conv, "bad\u{0}summary", ids[0], 10, &[])
             .await
             .expect("a NUL byte must be scrubbed, not fail the insert")
     );
@@ -233,10 +233,10 @@ async fn load_context_starts_after_the_latest_summary_and_carries_it() {
         ],
     )
     .await;
-    assert!(insert_summary_if_newer(&pool, conv, "S1", ids[0], 10)
+    assert!(insert_summary_if_newer(&pool, conv, "S1", ids[0], 10, &[])
         .await
         .unwrap());
-    assert!(insert_summary_if_newer(&pool, conv, "S2", ids[1], 20)
+    assert!(insert_summary_if_newer(&pool, conv, "S2", ids[1], 20, &[])
         .await
         .unwrap());
     let ctx = load_context(&pool, conv).await.unwrap();
@@ -268,15 +268,19 @@ async fn insert_summary_if_newer_refuses_one_that_does_not_reach_further() {
         ],
     )
     .await;
-    assert!(insert_summary_if_newer(&pool, conv, "far", ids[1], 1)
+    assert!(insert_summary_if_newer(&pool, conv, "far", ids[1], 1, &[])
         .await
         .unwrap());
-    assert!(!insert_summary_if_newer(&pool, conv, "same", ids[1], 1)
-        .await
-        .unwrap());
-    assert!(!insert_summary_if_newer(&pool, conv, "shorter", ids[0], 1)
-        .await
-        .unwrap());
+    assert!(
+        !insert_summary_if_newer(&pool, conv, "same", ids[1], 1, &[])
+            .await
+            .unwrap()
+    );
+    assert!(
+        !insert_summary_if_newer(&pool, conv, "shorter", ids[0], 1, &[])
+            .await
+            .unwrap()
+    );
     assert_eq!(
         load_context(&pool, conv)
             .await
@@ -301,7 +305,7 @@ async fn insert_summary_if_newer_rejects_a_covers_through_from_another_conversat
         .await
         .unwrap();
 
-    let result = insert_summary_if_newer(&pool, conv_a, "bad", foreign_id, 1).await;
+    let result = insert_summary_if_newer(&pool, conv_a, "bad", foreign_id, 1, &[]).await;
     assert!(
         result.is_err(),
         "a covers_through from another conversation must error, never be treated as a lost race"
@@ -314,9 +318,11 @@ async fn insert_summary_if_newer_rejects_a_covers_through_from_another_conversat
     assert_eq!(n, 0, "no summary row written for either conversation");
 
     // Control: the same call with an id from the right conversation succeeds.
-    assert!(insert_summary_if_newer(&pool, conv_a, "good", ids_a[0], 1)
-        .await
-        .unwrap());
+    assert!(
+        insert_summary_if_newer(&pool, conv_a, "good", ids_a[0], 1, &[])
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -334,8 +340,8 @@ async fn concurrent_summary_inserts_for_the_same_reach_have_exactly_one_winner()
             .unwrap();
         let (p1, p2) = (pool.clone(), pool.clone());
         let (a, b) = tokio::join!(
-            insert_summary_if_newer(&p1, conv, "x", reach, round),
-            insert_summary_if_newer(&p2, conv, "y", reach, round),
+            insert_summary_if_newer(&p1, conv, "x", reach, round, &[]),
+            insert_summary_if_newer(&p2, conv, "y", reach, round, &[]),
         );
         let wins = [a.unwrap(), b.unwrap()].iter().filter(|w| **w).count();
         assert_eq!(wins, 1, "round {round}");
@@ -347,4 +353,96 @@ async fn concurrent_summary_inserts_for_the_same_reach_have_exactly_one_winner()
             .await
             .unwrap();
     assert_eq!(n, 20);
+}
+
+#[tokio::test]
+async fn load_message_returns_a_row_scoped_to_its_own_conversation() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("hello"))]).await;
+    let row = load_message(&pool, conv, ids[0])
+        .await
+        .expect("query must succeed")
+        .expect("the row exists in this conversation");
+    assert_eq!(row.id, ids[0]);
+    assert_eq!(row.content, serde_json::json!("hello"));
+}
+
+#[tokio::test]
+async fn load_message_returns_none_for_a_missing_id_and_for_another_conversations_row() {
+    let (pool, _c) = test_pool().await;
+    let (conv_a, ids_a) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+    seed_channel_instance(&pool, "chan-2").await;
+    let conv_b = load_or_create_conversation(&pool, "chan-2", "C-ctx-b")
+        .await
+        .unwrap();
+
+    assert!(
+        load_message(&pool, conv_a, 999_999_999)
+            .await
+            .unwrap()
+            .is_none(),
+        "a missing id must be None, not an error"
+    );
+    assert!(
+        load_message(&pool, conv_b, ids_a[0])
+            .await
+            .unwrap()
+            .is_none(),
+        "conv_a's row must not be visible through conv_b"
+    );
+}
+
+#[tokio::test]
+async fn find_tool_use_name_finds_the_producing_assistant_blocks_name() {
+    let (pool, _c) = test_pool().await;
+    let (conv, _ids) = conv_with(&pool, &[("user", serde_json::json!("q"))]).await;
+    append_message(
+        &pool,
+        conv,
+        "assistant",
+        &serde_json::json!([{"type": "tool_use", "id": "tu-1", "name": "echo_tool", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let name = find_tool_use_name(&pool, conv, "tu-1")
+        .await
+        .unwrap()
+        .expect("the tool_use block exists");
+    assert_eq!(name, "echo_tool");
+
+    // Control: an id that was never emitted returns None, not a wrong name.
+    assert!(find_tool_use_name(&pool, conv, "tu-does-not-exist")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_summarys_retained_message_ids_round_trip_through_insert_and_load() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+    assert!(
+        insert_summary_if_newer(&pool, conv, "S", ids[0], 10, &[7, 3, 3, 9])
+            .await
+            .unwrap()
+    );
+    let s = load_context(&pool, conv).await.unwrap().summary.unwrap();
+    assert_eq!(
+        s.retained_message_ids,
+        vec![7, 3, 3, 9],
+        "stored exactly as given -- sorting/dedup is the caller's job (context.rs's `compact`)"
+    );
+}
+
+#[tokio::test]
+async fn a_summary_with_no_retained_ids_loads_an_empty_list() {
+    let (pool, _c) = test_pool().await;
+    let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
+    assert!(insert_summary_if_newer(&pool, conv, "S", ids[0], 10, &[])
+        .await
+        .unwrap());
+    let s = load_context(&pool, conv).await.unwrap().summary.unwrap();
+    assert!(s.retained_message_ids.is_empty());
 }

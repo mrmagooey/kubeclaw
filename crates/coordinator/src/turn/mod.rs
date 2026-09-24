@@ -535,6 +535,10 @@ async fn compact(
         &text,
         covers_through,
         i32::try_from(estimate).unwrap_or(i32::MAX),
+        // ponytail: no retained ids computed yet -- that's the render-cap
+        // marker-collection work of M2d part 2's later task, not Task 1's
+        // store-layer plumbing.
+        &[],
     )
     .await?;
     if won {
