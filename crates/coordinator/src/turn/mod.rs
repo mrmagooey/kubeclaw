@@ -5,6 +5,7 @@
 
 pub mod context;
 pub mod hooks;
+pub mod read_message;
 pub mod tools;
 
 use crate::auth::matrix::MatrixVerifier;

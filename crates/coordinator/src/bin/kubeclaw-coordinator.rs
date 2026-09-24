@@ -7,7 +7,7 @@ use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
     CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
-    MatrixVerifier, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    MatrixVerifier, ReadMessageBuiltin, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -256,8 +256,17 @@ async fn run_server() -> anyhow::Result<()> {
 
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
 
-    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> =
-        vec![Arc::new(ScheduleTurnBuiltin::new(pool.clone()))];
+    let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
+        Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
+
+    let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
+        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
+        Arc::new(ReadMessageBuiltin::new(
+            pool.clone(),
+            policy.clone(),
+            context_window_tokens,
+        )),
+    ];
 
     let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(CAPABILITY_TIMEOUT));
 
@@ -309,7 +318,7 @@ async fn run_server() -> anyhow::Result<()> {
         });
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
-        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        policy: policy.clone(),
         llm,
         jobs,
         outbound: sink.clone(),
