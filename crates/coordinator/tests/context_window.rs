@@ -233,6 +233,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
         model: "test-model".to_string(),
         context_window_tokens: 64_000,
         oidc: None,
+        matrix: None,
     }
 }
 

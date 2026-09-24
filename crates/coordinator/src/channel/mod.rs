@@ -375,21 +375,102 @@ async fn handle_inbound_body(
             }
         }
         kubeclaw_store::Verification::MatrixEvent => {
-            // M2d task 4 implements `auth::matrix::verify_event` (spec §4/M5).
-            // Until then: fail closed, the same way an unrecognized
-            // verification scheme does above -- never fall back to `none`
-            // or anonymous just because the real check isn't wired up yet.
-            tracing::error!(
-                instance_id = %instance_id,
-                "rejecting turn: matrix_event verification is not configured"
-            );
-            reject(
-                &registry,
-                &instance_id,
-                &turn_id,
-                "this channel requires verified identity, which is not available",
-            );
-            return;
+            // M2d task 4 (spec §4/M5/M6/M14): the coordinator fetches the
+            // claimed event from the homeserver ITSELF, through the broker,
+            // with its own minted token (`deps.matrix`) -- it never trusts
+            // what the adapter claimed on the wire. Three distinct failure
+            // modes share the same generic wire message
+            // ("this channel requires verified identity, which is not
+            // available") as the `OidcJwt` arm's equivalent failures: an
+            // absent/malformed signed_payload and "no verifier configured"
+            // are both "verification could not even be attempted", not
+            // "verification ran and failed". Only an actual
+            // `MatrixVerifier::verify` failure -- the event genuinely didn't
+            // match, or couldn't be fetched -- gets its own message, so an
+            // operator reading logs can tell "misconfigured" apart from
+            // "a forged/stale event was rejected".
+            if inbound.signed_payload.is_empty() {
+                tracing::error!(
+                    instance_id = %instance_id,
+                    "rejecting turn: no matrix event_id (signed_payload) was presented"
+                );
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "this channel requires verified identity, which is not available",
+                );
+                return;
+            }
+            let event_id = match std::str::from_utf8(&inbound.signed_payload) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        instance_id = %instance_id,
+                        "rejecting turn: matrix signed_payload is not valid UTF-8"
+                    );
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "this channel requires verified identity, which is not available",
+                    );
+                    return;
+                }
+            };
+            let Some(verifier) = deps.matrix.as_deref() else {
+                tracing::error!(
+                    instance_id = %instance_id,
+                    "rejecting turn: no Matrix verifier is configured for this coordinator"
+                );
+                reject(
+                    &registry,
+                    &instance_id,
+                    &turn_id,
+                    "this channel requires verified identity, which is not available",
+                );
+                return;
+            };
+
+            let claim = crate::auth::matrix::MatrixClaim {
+                room_id: &inbound.conversation_ref,
+                sender: &inbound.native_identity,
+                body: &inbound.text,
+            };
+            if let Err(e) = verifier.verify(&claim, event_id).await {
+                // Detail to the log (never the event body, which never
+                // appears in this error in the first place -- see
+                // `MatrixVerifier::verify`), a generic message on the wire.
+                tracing::error!(
+                    error = %e,
+                    instance_id = %instance_id,
+                    "rejecting turn: matrix event verification failed"
+                );
+                reject(&registry, &instance_id, &turn_id, "verification failed");
+                return;
+            }
+
+            // M14: the principal is the linked user or anonymous -- never
+            // auto-provisioned. `resolve_principal` only ever reports what
+            // the `identity` table already holds.
+            let provider = format!("channel:{instance_id}");
+            match kubeclaw_store::resolve_principal(&deps.pool, &provider, &inbound.native_identity)
+                .await
+            {
+                Ok(Some(p)) => p,
+                Ok(None) => kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+                Err(e) => {
+                    tracing::error!(error = %e, instance_id = %instance_id, "looking up identity failed");
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "looking up identity failed",
+                    );
+                    return;
+                }
+            }
         }
     };
 

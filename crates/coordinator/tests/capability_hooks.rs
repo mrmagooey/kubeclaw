@@ -192,6 +192,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc: None,
+        matrix: None,
     }
 }
 

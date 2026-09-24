@@ -196,9 +196,11 @@ async fn insert_channel_requiring_oidc_jwt(pool: &PgPool, id: &str, credential: 
 }
 
 /// `insert_channel`, but with the manifest's `verification` set to
-/// `matrix_event` -- M2d's Matrix scheme, whose real check
-/// (`auth::matrix::verify_event`) doesn't exist yet, so the coordinator
-/// must fail closed for it (Task 4 implements the real check).
+/// `matrix_event` -- M2d's Matrix scheme (`auth::matrix::MatrixVerifier`,
+/// Task 4). This file's `spawn_server` never wires a `MatrixVerifier` in, so
+/// every test against a channel created by this helper exercises the
+/// coordinator's fail-closed path for "no verifier configured", not the
+/// real event check itself (see `tests/matrix_verify.rs` for that).
 async fn insert_channel_requiring_matrix_event(pool: &PgPool, id: &str, credential: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
@@ -324,6 +326,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc,
+        matrix: None,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -904,7 +907,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
 //                 |                 | an_inbound_message_from_an_unlinked_identity...,
 //                 |                 | a_none_channel_with_empty_signed_payload_completes_a_turn)
 //   none          | present         | a_none_channel_rejects_a_signed_payload below
-//   matrix_event  | (any)           | a_matrix_event_channel_rejects_because_unimplemented below
+//   matrix_event  | (any)           | a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured below
 
 /// A default `Inbound` for these tests, with `native_identity` and
 /// `signed_payload` overridable per call site -- every other field is
@@ -1275,15 +1278,20 @@ async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
     drop(tx);
 }
 
-/// Row 5 (M2d spec §4): `verification = matrix_event`. Task 4 is what
-/// implements the real check (`auth::matrix::verify_event`, M5); until then
-/// the coordinator must fail closed -- exactly like the M2a placeholder
-/// guard this whole dispatch replaced -- never fall back to `none` or
-/// anonymous just because the real verifier isn't wired up yet. Covers both
-/// an absent and a present signed_payload, since neither is ever inspected
-/// while the scheme is unimplemented.
+/// Row 5 (M2d spec §4): `verification = matrix_event`. Task 4 implements the
+/// real check (`auth::matrix::MatrixVerifier`, M5) -- but this file's
+/// `spawn_server` never wires a `MatrixVerifier` in (it has no parameter
+/// for one, and every `TurnDeps` literal here sets `matrix: None`), so this
+/// test exercises the "no verifier configured" fail-closed path: exactly
+/// like the M2a placeholder guard this whole dispatch replaced, a channel
+/// demanding `matrix_event` verification must never fall back to `none` or
+/// anonymous just because this particular coordinator has no Matrix
+/// verifier configured. Covers both an absent and a present signed_payload,
+/// since neither is ever inspected once `deps.matrix` is `None`. The path
+/// where a `MatrixVerifier` IS configured (valid/forged/stale events, an
+/// unlinked vs. linked mxid, replay) is `tests/matrix_verify.rs`'s job.
 #[tokio::test]
-async fn a_matrix_event_channel_rejects_because_verification_is_not_implemented() {
+async fn a_matrix_event_channel_rejects_when_no_matrix_verifier_is_configured() {
     let (pool, _container) = test_pool().await;
     insert_channel_requiring_matrix_event(&pool, "chan-matrix", "cred").await;
 
@@ -1305,7 +1313,7 @@ async fn a_matrix_event_channel_rejects_because_verification_is_not_implemented(
         .await;
         let err = end
             .error
-            .expect("a matrix_event channel must be refused until Task 4 implements verify_event");
+            .expect("a matrix_event channel with no MatrixVerifier configured must be refused");
         assert!(
             err.message.contains("verified identity"),
             "the refusal should name the reason: {err:?}"

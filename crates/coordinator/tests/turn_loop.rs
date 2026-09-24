@@ -281,6 +281,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc: None,
+        matrix: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -447,6 +448,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc: None,
+        matrix: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -585,6 +587,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc: None,
+        matrix: None,
     };
     let ctx = TurnContext {
         conversation: conv,
@@ -666,6 +669,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         oidc: None,
+        matrix: None,
     };
     let ctx = TurnContext {
         conversation: conv,

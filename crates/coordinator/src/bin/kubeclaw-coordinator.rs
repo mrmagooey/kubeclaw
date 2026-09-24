@@ -7,7 +7,7 @@ use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::{
     admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
     CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
-    RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    MatrixVerifier, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -281,6 +281,16 @@ async fn run_server() -> anyhow::Result<()> {
         _ => None,
     };
 
+    // `KUBECLAW_BROKER_MATRIX_VERIFY_URL` is optional on its own (M2d Task
+    // 4): a deployment with no Matrix channel configured never wires a
+    // `MatrixVerifier`, and a channel manifest declaring `matrix_event`
+    // verification is refused in that case (`channel/mod.rs`'s
+    // `deps.matrix` check), never assumed satisfied.
+    let matrix = config
+        .broker_matrix_verify_url
+        .as_ref()
+        .map(|url| Arc::new(MatrixVerifier::new(url.clone(), Some(keyring.clone()))));
+
     // Both credential types reach the admin surface, per spec §1: local
     // accounts AND OIDC. The M2c whole-branch review found this wired to
     // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
@@ -310,6 +320,7 @@ async fn run_server() -> anyhow::Result<()> {
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         oidc,
+        matrix,
     });
 
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
