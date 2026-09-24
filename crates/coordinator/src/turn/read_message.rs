@@ -21,6 +21,16 @@ pub const READ_MESSAGE_TOOL: &str = "kubeclaw/read_message";
 /// exists elsewhere.
 pub const NO_SUCH_MESSAGE: &str = "no such message in this conversation";
 
+/// F3/F8: `max_page_chars` can be 0 when `render`'s per-result share of the
+/// window, divided across a large parallel tool-call batch (`group_size`),
+/// no longer leaves room for even the fixed `HEADER_MAX_CHARS` allowance
+/// (e.g. the 64k minimum window with `group_size` around 200 or more).
+/// `call()` returns this BEFORE touching the database (see its own
+/// ordering comment), so it reveals nothing about whether `message_id`
+/// exists -- it is a batch-shape problem, not a lookup result.
+pub const TOO_MANY_TOOL_CALLS_TO_PAGE: &str =
+    "too many tool calls in this batch to page a message; call kubeclaw/read_message on its own";
+
 /// F8: bounds the header line's own length regardless of how large `id`,
 /// `offset`, `end`, `total` and the `next_offset` echo get -- worst case is
 /// `[message <19-digit i64::MAX> (assistant) chars <20-digit usize::MAX>..<20> \
@@ -50,7 +60,13 @@ fn max_page_chars(window: u32, group_size: usize) -> usize {
 /// `offset < total` can never come back with `next_offset` equal to the
 /// same `offset` -- which would make a caller that mechanically follows
 /// `next_offset` loop forever instead of making forward progress.
+///
+/// The floor is only reachable when `max_page >= 1` -- `call()` rejects
+/// `max_page == 0` (`TOO_MANY_TOOL_CALLS_TO_PAGE`) before this is ever
+/// called, so flooring at 1 here can never itself exceed `max_page` and
+/// silently reopen the re-capping problem the clamp exists to prevent.
 fn effective_length(requested: Option<u64>, max_page: usize) -> usize {
+    debug_assert!(max_page >= 1, "call() must reject max_page == 0 first");
     requested
         .map(|n| n as usize)
         .unwrap_or(max_page)
@@ -199,11 +215,19 @@ impl BuiltinTool for ReadMessageBuiltin {
         arguments: serde_json::Value,
         meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
+        // Computed FIRST, before any DB query (controller ruling): a batch
+        // too large to leave this call any page budget at all is rejected
+        // here, before `load_message` ever runs, so the rejection reveals
+        // nothing about whether `message_id` exists.
+        let max_page = max_page_chars(self.window, meta.group_size);
+        if max_page == 0 {
+            anyhow::bail!(TOO_MANY_TOOL_CALLS_TO_PAGE);
+        }
+
         let Some(message_id) = arguments["message_id"].as_i64() else {
             anyhow::bail!("message_id is required");
         };
         let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
-        let max_page = max_page_chars(self.window, meta.group_size);
         let length = effective_length(arguments["length"].as_u64(), max_page);
 
         let Some(row) =
@@ -322,6 +346,16 @@ mod tests {
                 per_result_budget - HEADER_MAX_CHARS
             );
         }
+    }
+
+    #[test]
+    fn max_page_chars_is_zero_at_the_minimum_window_with_a_large_group_size() {
+        // render_budget_chars(64_000) == 32_000; at group_size 200 the
+        // per-result share (160) exactly equals HEADER_MAX_CHARS, leaving
+        // no room for any page text at all -- this is the batch shape
+        // call() must reject before touching the database.
+        let window = context::MIN_CONTEXT_WINDOW_TOKENS;
+        assert_eq!(max_page_chars(window, 200), 0);
     }
 
     #[test]

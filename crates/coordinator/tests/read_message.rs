@@ -6,7 +6,9 @@
 use kubeclaw_coordinator::ids::{ConversationId, TurnId};
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::read_message::{ReadMessageBuiltin, NO_SUCH_MESSAGE};
+use kubeclaw_coordinator::turn::read_message::{
+    ReadMessageBuiltin, NO_SUCH_MESSAGE, TOO_MANY_TOOL_CALLS_TO_PAGE,
+};
 use kubeclaw_coordinator::turn::tools::{visible_tool_list, BuiltinTool, CallMeta};
 use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::{FakeCapability, RouteOutcome};
@@ -415,6 +417,53 @@ async fn a_tool_row_whose_producing_tool_use_is_missing_is_the_generic_error() {
         .await
         .expect_err("an orphaned tool_use_id must be the generic error");
     assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
+}
+
+/// F3/F8: at the 64k minimum window, `max_page_chars` hits 0 around
+/// `group_size` 200 (see the unit test
+/// `max_page_chars_is_zero_at_the_minimum_window_with_a_large_group_size`),
+/// which `call()` must reject BEFORE it ever queries the database -- a
+/// message_id that doesn't exist proves nothing here, since the rejection
+/// never gets far enough to look it up.
+#[tokio::test]
+async fn a_batch_too_large_to_leave_any_page_budget_is_rejected_before_touching_the_database() {
+    let (pool, _container) = test_pool().await;
+    let (alice, conv) = setup_conv(&pool, "chan-a").await;
+    let ctx = turn_ctx(conv, alice, "chan-a", "t-1");
+    let builtin = read_message_builtin(&pool);
+
+    let err = builtin
+        .call(
+            &ctx,
+            serde_json::json!({"message_id": 999_999_999_i64}),
+            CallMeta { group_size: 200 },
+        )
+        .await
+        .expect_err("a batch this large must be rejected before any DB lookup");
+    assert_eq!(err.to_string(), TOO_MANY_TOOL_CALLS_TO_PAGE);
+
+    // Control: the SAME builtin, a REAL row, group_size 1 -- succeeds.
+    let row_id = append_message(
+        &pool,
+        conv,
+        "user",
+        &serde_json::json!([{"type": "text", "text": "fits fine at group_size 1"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let ok = builtin
+        .call(
+            &ctx,
+            serde_json::json!({"message_id": row_id}),
+            CallMeta { group_size: 1 },
+        )
+        .await
+        .expect("group_size 1 must have page budget to succeed");
+    assert!(ok["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("fits fine at group_size 1"));
 }
 
 #[tokio::test]
