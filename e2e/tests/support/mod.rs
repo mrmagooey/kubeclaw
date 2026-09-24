@@ -977,15 +977,35 @@ impl ChannelHttpProcess {
         instance_id: &str,
         credential_file: &std::path::Path,
     ) -> Result<ChannelHttpProcess> {
+        Self::start_with_env(binary, coordinator_addr, instance_id, credential_file, &[])
+    }
+
+    /// Same as `start`, plus extra environment variables on the spawned
+    /// process -- added for `findings.rs` (M2d Task 6), which needs to raise
+    /// `KUBECLAW_MAX_MESSAGE_BYTES` past the adapter's 64KiB default so an
+    /// oversized message can reach the coordinator's render cap at all; no
+    /// other caller needs this, so `start` keeps its original 4-arg shape
+    /// rather than every existing call site growing an empty slice.
+    pub fn start_with_env(
+        binary: &std::path::Path,
+        coordinator_addr: &str,
+        instance_id: &str,
+        credential_file: &std::path::Path,
+        extra_env: &[(&str, &str)],
+    ) -> Result<ChannelHttpProcess> {
         let http_port = free_port();
         let http_addr = format!("127.0.0.1:{http_port}");
-        let child = Command::new(binary)
-            .env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
+        let mut cmd = Command::new(binary);
+        cmd.env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
             .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
             .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
             .env("KUBECLAW_HTTP_BIND", &http_addr)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let child = cmd
             .spawn()
             .context("failed to spawn reference channel-http adapter")?;
         let client = reqwest::blocking::Client::new();
