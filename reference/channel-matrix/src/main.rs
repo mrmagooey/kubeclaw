@@ -432,6 +432,79 @@ async fn fetch_sync(
         .map_err(|e| anyhow::anyhow!("sync response was not valid JSON: {e}"))
 }
 
+fn whoami_url(base: &str) -> String {
+    format!("{base}/_matrix/client/v3/account/whoami")
+}
+
+async fn fetch_whoami(
+    http: &reqwest::Client,
+    url: &str,
+    broker_token_file: &str,
+) -> anyhow::Result<String> {
+    let token = read_broker_token(broker_token_file)?;
+    let resp = http
+        .get(url)
+        .header(kubeclaw_proto::TOKEN_HEADER, &token)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("whoami request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("whoami endpoint returned status {status}");
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("whoami response was not valid JSON: {e}"))?;
+    body.get("user_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("whoami response missing a string user_id field"))
+}
+
+/// The decided outcome of comparing the homeserver's own view of this
+/// token's identity (`GET .../account/whoami`) against the configured
+/// `MATRIX_BOT_USER_ID`. A wrong `bot_user_id` would never filter the
+/// bot's own messages out of `messages_from_sync` (M12), so it relays its
+/// own replies back to itself as new inbound turns -- a self-echo loop
+/// bounded only by quota (observed in e2e). `verify_bot_identity` never
+/// produces this from a transient error; only a definite mismatch decides
+/// it.
+enum IdentityCheck {
+    Matches,
+    Mismatch { configured: String, actual: String },
+}
+
+/// Polls whoami until it produces a decisive answer, retrying every
+/// `retry_delay` on any transient failure (network error, non-2xx status, a
+/// malformed body) -- forever, never escalating a blip into `Mismatch`.
+/// Only a homeserver that actually answers, with a `user_id` different from
+/// `cfg.bot_user_id`, decides `Mismatch`. Split out from `main` (which
+/// supplies [`SYNC_RETRY_DELAY`]) so it's unit-testable without
+/// `std::process::exit`.
+async fn verify_bot_identity(
+    cfg: &Config,
+    http: &reqwest::Client,
+    retry_delay: Duration,
+) -> IdentityCheck {
+    let url = whoami_url(&cfg.broker_matrix_url);
+    loop {
+        match fetch_whoami(http, &url, &cfg.broker_token_file).await {
+            Ok(actual) if actual == cfg.bot_user_id => return IdentityCheck::Matches,
+            Ok(actual) => {
+                return IdentityCheck::Mismatch {
+                    configured: cfg.bot_user_id.clone(),
+                    actual,
+                };
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "matrix whoami check failed, retrying");
+                tokio::time::sleep(retry_delay).await;
+            }
+        }
+    }
+}
+
 async fn join_room(
     http: &reqwest::Client,
     broker_matrix_url: &str,
@@ -661,6 +734,24 @@ async fn main() {
         .timeout(Duration::from_secs(60))
         .build()
         .expect("reqwest client with only a timeout set cannot fail to build");
+
+    // Fail fast on a misconfigured MATRIX_BOT_USER_ID, before the sync loop
+    // (and therefore messages_from_sync's own-message filter, M12) ever
+    // starts -- see verify_bot_identity's doc comment for why a wrong id is
+    // dangerous, not just wrong.
+    match verify_bot_identity(&cfg, &http, SYNC_RETRY_DELAY).await {
+        IdentityCheck::Matches => {}
+        IdentityCheck::Mismatch { configured, actual } => {
+            tracing::error!(
+                configured = %configured,
+                actual = %actual,
+                "MATRIX_BOT_USER_ID does not match the homeserver's own identity for this \
+                 broker-fronted token; refusing to start rather than risk relaying the bot's \
+                 own replies back to itself as new inbound turns"
+            );
+            std::process::exit(1);
+        }
+    }
 
     tokio::spawn(sync_loop(cfg.clone(), http.clone(), outbox_tx));
 
@@ -1115,6 +1206,109 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["msgtype"], "m.text");
         assert_eq!(body["body"], "hello back");
+    }
+
+    // ---- bot identity check (fix round 3, item 2) ----
+
+    #[tokio::test]
+    async fn whoami_matching_the_configured_id_proceeds_control_a_different_id_mismatches() {
+        let matching = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"user_id": "@bot:kubeclaw.example"})),
+            )
+            .mount(&matching)
+            .await;
+        let cfg = test_cfg(matching.uri());
+        let http = reqwest::Client::new();
+        let outcome = verify_bot_identity(&cfg, &http, Duration::from_millis(1)).await;
+        assert!(
+            matches!(outcome, IdentityCheck::Matches),
+            "a whoami response matching the configured MATRIX_BOT_USER_ID must proceed"
+        );
+
+        // Positive control's counterpart: an otherwise-identical whoami
+        // response naming a DIFFERENT user_id must be reported as a
+        // mismatch, never silently accepted.
+        let mismatching = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"user_id": "@someone-else:kubeclaw.example"}),
+                ),
+            )
+            .mount(&mismatching)
+            .await;
+        let cfg = test_cfg(mismatching.uri());
+        let outcome = verify_bot_identity(&cfg, &http, Duration::from_millis(1)).await;
+        match outcome {
+            IdentityCheck::Mismatch { configured, actual } => {
+                assert_eq!(configured, "@bot:kubeclaw.example");
+                assert_eq!(actual, "@someone-else:kubeclaw.example");
+            }
+            IdentityCheck::Matches => {
+                panic!("expected a Mismatch when whoami names a different user_id, got Matches")
+            }
+        }
+    }
+
+    /// Responds 500 to the first `fail_first_n` requests, then 200 with a
+    /// fixed `user_id` -- stands in for a homeserver/broker having a
+    /// transient blip before answering for real.
+    struct FlakyThenOk {
+        calls: std::sync::atomic::AtomicU32,
+        fail_first_n: u32,
+        user_id: &'static str,
+    }
+
+    impl wiremock::Respond for FlakyThenOk {
+        fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.fail_first_n {
+                wiremock::ResponseTemplate::new(500)
+            } else {
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"user_id": self.user_id}))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_whoami_failure_is_retried_not_treated_as_a_mismatch() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(FlakyThenOk {
+                calls: std::sync::atomic::AtomicU32::new(0),
+                fail_first_n: 2,
+                user_id: "@bot:kubeclaw.example",
+            })
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        let outcome = verify_bot_identity(&cfg, &http, Duration::from_millis(5)).await;
+        assert!(
+            matches!(outcome, IdentityCheck::Matches),
+            "two transient 500s must be retried, eventually reaching the real \
+             (matching) identity -- never surfaced as a Mismatch"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.len() >= 3,
+            "expected at least 3 requests (2 failures + 1 success), got {}",
+            requests.len()
+        );
     }
 
     // ---- handle_sync_response: a missing next_batch retries without acting (fix round 2, item 1) ----

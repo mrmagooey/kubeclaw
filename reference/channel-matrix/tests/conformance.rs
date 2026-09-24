@@ -247,6 +247,17 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     // ---- broker + homeserver stand-in ----
     let broker = MockServer::start().await;
 
+    // The adapter now verifies its own identity (fix round 3, item 2) before
+    // the sync loop ever starts -- with no mock here it would hang retrying
+    // whoami forever and never reach Register.
+    Mock::given(method("GET"))
+        .and(path("/matrix-client/_matrix/client/v3/account/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"user_id": BOT_USER_ID})),
+        )
+        .mount(&broker)
+        .await;
+
     let initial_sync_body = serde_json::json!({
         "next_batch": "s1",
         "rooms": {
@@ -520,6 +531,16 @@ async fn channel_matrix_conforms_to_the_shared_protocol_suite() {
     let adapter_bin = channel_matrix_binary();
 
     let broker = MockServer::start().await;
+    // Same reasoning as the other test above: the adapter's startup identity
+    // check (fix round 3, item 2) needs a whoami mock or it never reaches
+    // Register at all.
+    Mock::given(method("GET"))
+        .and(path("/matrix-client/_matrix/client/v3/account/whoami"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"user_id": BOT_USER_ID})),
+        )
+        .mount(&broker)
+        .await;
     Mock::given(method("GET"))
         .and(path("/matrix-client/_matrix/client/v3/sync"))
         .respond_with(TwoMessagesThenEmpty {
