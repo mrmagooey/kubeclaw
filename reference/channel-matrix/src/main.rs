@@ -436,30 +436,62 @@ fn whoami_url(base: &str) -> String {
     format!("{base}/_matrix/client/v3/account/whoami")
 }
 
+/// A `fetch_whoami` failure, classified by whether retrying could ever help
+/// (fix round 4, item 2 quality review Critical: the previous version
+/// treated every failure -- including a 4xx that will never stop being a
+/// 4xx -- as transient and retried it forever, with no probe on this pod
+/// and the `KUBECLAW_CHANNEL_MATRIX_STARTED` marker only printed AFTER this
+/// check, making a permanent misconfiguration an invisible hang).
+///
+/// `Fatal`: a permanent misconfiguration, never fixed by retrying --
+/// any 4xx status (the workload token doesn't authorize `matrix-client`, or
+/// the URL/method is simply wrong), a 2xx body that doesn't parse as JSON
+/// or lacks a string `user_id` (a homeserver/broker that will keep
+/// returning the identical malformed body), or an unreadable token file
+/// (a missing/misconfigured mount, not a network blip).
+///
+/// `Transient`: worth retrying -- a network/transport error, or a 5xx
+/// (the broker or homeserver itself is unhealthy right now, which a later
+/// attempt may find recovered).
+enum WhoamiError {
+    Fatal(String),
+    Transient(String),
+}
+
 async fn fetch_whoami(
     http: &reqwest::Client,
     url: &str,
     broker_token_file: &str,
-) -> anyhow::Result<String> {
-    let token = read_broker_token(broker_token_file)?;
+) -> Result<String, WhoamiError> {
+    let token =
+        read_broker_token(broker_token_file).map_err(|e| WhoamiError::Fatal(e.to_string()))?;
     let resp = http
         .get(url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("whoami request failed: {e}"))?;
+        .map_err(|e| WhoamiError::Transient(format!("whoami request failed: {e}")))?;
     let status = resp.status();
+    if status.is_client_error() {
+        return Err(WhoamiError::Fatal(format!(
+            "whoami endpoint returned status {status}"
+        )));
+    }
     if !status.is_success() {
-        anyhow::bail!("whoami endpoint returned status {status}");
+        return Err(WhoamiError::Transient(format!(
+            "whoami endpoint returned status {status}"
+        )));
     }
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| anyhow::anyhow!("whoami response was not valid JSON: {e}"))?;
+        .map_err(|e| WhoamiError::Fatal(format!("whoami response was not valid JSON: {e}")))?;
     body.get("user_id")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("whoami response missing a string user_id field"))
+        .ok_or_else(|| {
+            WhoamiError::Fatal("whoami response missing a string user_id field".to_string())
+        })
 }
 
 /// The decided outcome of comparing the homeserver's own view of this
@@ -468,20 +500,25 @@ async fn fetch_whoami(
 /// bot's own messages out of `messages_from_sync` (M12), so it relays its
 /// own replies back to itself as new inbound turns -- a self-echo loop
 /// bounded only by quota (observed in e2e). `verify_bot_identity` never
-/// produces this from a transient error; only a definite mismatch decides
-/// it.
+/// produces `Matches`/`Mismatch` from a merely transient error; only a
+/// definite mismatch, or a [`WhoamiError::Fatal`] (surfaced here as
+/// `Fatal`), decides a non-`Matches` outcome.
 enum IdentityCheck {
     Matches,
     Mismatch { configured: String, actual: String },
+    Fatal(String),
 }
 
-/// Polls whoami until it produces a decisive answer, retrying every
-/// `retry_delay` on any transient failure (network error, non-2xx status, a
-/// malformed body) -- forever, never escalating a blip into `Mismatch`.
-/// Only a homeserver that actually answers, with a `user_id` different from
-/// `cfg.bot_user_id`, decides `Mismatch`. Split out from `main` (which
-/// supplies [`SYNC_RETRY_DELAY`]) so it's unit-testable without
-/// `std::process::exit`.
+/// Polls whoami until it produces a decisive answer. A [`WhoamiError::
+/// Transient`] (network error or 5xx) is retried every `retry_delay`,
+/// forever, never escalated into `Fatal` or `Mismatch` on its own. A
+/// [`WhoamiError::Fatal`] (any 4xx, a malformed/incomplete 2xx body, or an
+/// unreadable token file) is returned immediately as `IdentityCheck::Fatal`
+/// -- exactly one request is ever made for a fatal failure, since retrying
+/// it can never produce a different answer. Only a homeserver that actually
+/// answers, with a `user_id` different from `cfg.bot_user_id`, decides
+/// `Mismatch`. Split out from `main` (which supplies [`SYNC_RETRY_DELAY`])
+/// so it's unit-testable without `std::process::exit`.
 async fn verify_bot_identity(
     cfg: &Config,
     http: &reqwest::Client,
@@ -497,8 +534,9 @@ async fn verify_bot_identity(
                     actual,
                 };
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "matrix whoami check failed, retrying");
+            Err(WhoamiError::Fatal(reason)) => return IdentityCheck::Fatal(reason),
+            Err(WhoamiError::Transient(reason)) => {
+                tracing::warn!(error = %reason, "matrix whoami check failed, retrying");
                 tokio::time::sleep(retry_delay).await;
             }
         }
@@ -748,6 +786,17 @@ async fn main() {
                 "MATRIX_BOT_USER_ID does not match the homeserver's own identity for this \
                  broker-fronted token; refusing to start rather than risk relaying the bot's \
                  own replies back to itself as new inbound turns"
+            );
+            std::process::exit(1);
+        }
+        // Never the token itself -- WhoamiError::Fatal's reason strings
+        // (status codes, parse errors, a token-file read error) never
+        // include it.
+        IdentityCheck::Fatal(reason) => {
+            tracing::error!(
+                reason = %reason,
+                "matrix whoami check failed with a permanent error; refusing to start rather \
+                 than retry a misconfiguration forever"
             );
             std::process::exit(1);
         }
@@ -1256,7 +1305,106 @@ mod tests {
             IdentityCheck::Matches => {
                 panic!("expected a Mismatch when whoami names a different user_id, got Matches")
             }
+            IdentityCheck::Fatal(reason) => {
+                panic!("expected a Mismatch when whoami names a different user_id, got Fatal({reason})")
+            }
         }
+    }
+
+    // ---- fix round 4, item 2: 4xx and a malformed body are Fatal, never retried ----
+
+    #[tokio::test]
+    async fn a_401_is_fatal_with_exactly_one_request_made() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        // Bounded: a regression to retry-forever must fail, not hang the suite.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            verify_bot_identity(&cfg, &http, Duration::from_millis(5)),
+        )
+        .await
+        .expect("verify_bot_identity retried instead of returning Fatal");
+        assert!(
+            matches!(outcome, IdentityCheck::Fatal(_)),
+            "a 401 is a permanent misconfiguration (the workload token doesn't authorize \
+             matrix-client) and must be Fatal, not retried forever"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a 401 must never be retried: expected exactly one request, got {}",
+            requests.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_403_is_fatal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        // Bounded: a regression to retry-forever must fail, not hang the suite.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            verify_bot_identity(&cfg, &http, Duration::from_millis(5)),
+        )
+        .await
+        .expect("verify_bot_identity retried instead of returning Fatal");
+        assert!(
+            matches!(outcome, IdentityCheck::Fatal(_)),
+            "a 403 must be Fatal, same as a 401"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_2xx_with_a_malformed_body_is_fatal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/_matrix/client/v3/account/whoami",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let cfg = test_cfg(server.uri());
+        let http = reqwest::Client::new();
+
+        // Bounded: a regression to retry-forever must fail, not hang the suite.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            verify_bot_identity(&cfg, &http, Duration::from_millis(5)),
+        )
+        .await
+        .expect("verify_bot_identity retried instead of returning Fatal");
+        assert!(
+            matches!(outcome, IdentityCheck::Fatal(_)),
+            "a 2xx response whose body doesn't parse must be Fatal -- retrying will keep \
+             getting the identical malformed body, never a different answer"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a malformed body must never be retried: expected exactly one request, got {}",
+            requests.len()
+        );
     }
 
     /// Responds 500 to the first `fail_first_n` requests, then 200 with a
