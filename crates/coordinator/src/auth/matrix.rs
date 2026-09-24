@@ -155,18 +155,20 @@ pub fn check_event(
 /// for it would be one line of code masquerading as a library.
 ///
 /// `.` is deliberately NOT treated as unreserved here, unlike RFC 3986's own
-/// unreserved set: a `reqwest`/`url`-crate URL parser normalizes dot
-/// SEGMENTS (`.`, `..`) in a path per RFC 3986 §5.2.4 before the request
-/// ever goes out (verified against `url::Url` directly: `/rooms/../event/
-/// abc` resolves to `/event/abc`). Room/event ids are adapter-controlled and
-/// land in the path before verification has run, so a room_id or event_id
-/// of exactly `..` would otherwise let a forged inbound delivery redirect
-/// the coordinator's own verification fetch to a different path entirely.
-/// Encoding every literal `.` as `%2E` means an encoded segment can never
-/// equal `.` or `..` again, regardless of what the caller passed in -- this
-/// is defense in depth alongside `MatrixVerifier::verify`'s own explicit
-/// `is_unsafe_path_segment` check below, which rejects such an id outright
-/// before any request is built at all.
+/// unreserved set -- so a normal `!room:example.org`-shaped id still only
+/// gets `!`/`:` escaped, but a literal `.`/`..` value is encoded too (see
+/// `a_dot_dot_segment_is_fully_percent_encoded` below). This is cosmetic,
+/// not a defense: encoding `.` as `%2E` does NOT defeat dot-segment
+/// normalization. WHATWG's URL parsing standard (which `url`/`reqwest`
+/// implement) treats a `%2E`/`%2e` path segment as equivalent to a literal
+/// `.` for normalization purposes, so an encoded `..` segment can still
+/// collapse a path the same way an unencoded one would. Room/event ids are
+/// adapter-controlled and land in the path before verification has run, so
+/// a room_id or event_id of exactly `.`/`..` must never reach here in the
+/// first place -- that is what `MatrixVerifier::verify`'s own
+/// `is_unsafe_path_segment` check below actually does: it rejects such an
+/// id outright, before any request is built, and is the sole defense
+/// against this class of path-confusion attack.
 fn percent_encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
@@ -180,12 +182,12 @@ fn percent_encode_path_segment(s: &str) -> String {
     out
 }
 
-/// True for an empty string or a literal dot-segment (`.`, `..`) -- the
-/// first half of this module's defense against a room_id/event_id that
-/// could make a URL parser normalize the request path out from under
-/// `MatrixVerifier::verify` (see `percent_encode_path_segment`'s doc
-/// comment for the mechanism and why encoding `.` alone is not considered
-/// sufficient on its own here).
+/// True for an empty string or a literal dot-segment (`.`, `..`) -- this is
+/// the actual defense against a room_id/event_id that could make a URL
+/// parser normalize the request path out from under `MatrixVerifier::verify`
+/// (see `percent_encode_path_segment`'s doc comment: percent-encoding a `.`
+/// does not itself defeat dot-segment normalization, since WHATWG treats an
+/// encoded `%2E`/`%2e` segment the same as a literal one).
 fn is_unsafe_path_segment(s: &str) -> bool {
     s.is_empty() || s == "." || s == ".."
 }
@@ -476,11 +478,12 @@ mod percent_encode_path_segment_tests {
     use super::*;
 
     /// Fix round 1 (quality review, Important #1b): `.` must be encoded
-    /// like any other non-unreserved byte, not passed through -- an encoded
-    /// segment must never again equal a literal dot-segment a URL parser
-    /// downstream could normalize away. `..` -> `%2E%2E` is the sharpest
-    /// case; see `is_unsafe_path_segment_tests` below for `verify`'s own,
-    /// independent rejection of the raw value.
+    /// like any other non-unreserved byte, not passed through. This is
+    /// cosmetic consistency, not a defense (see `percent_encode_path_segment`'s
+    /// doc comment) -- the actual rejection of a dot-segment id is
+    /// `is_unsafe_path_segment`, exercised independently in
+    /// `verify_path_safety_tests` below. `..` -> `%2E%2E` is the sharpest
+    /// case.
     #[test]
     fn a_dot_dot_segment_is_fully_percent_encoded() {
         assert_eq!(percent_encode_path_segment(".."), "%2E%2E");
