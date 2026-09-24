@@ -116,6 +116,13 @@ pub struct VerifiedOidcIdentity {
 /// whose email matches an existing user logs at `warn` with both ids, so an
 /// administrator can link them on purpose instead of discovering the split
 /// months later.
+///
+/// **Concurrency-safe on a brand-new subject.** Two concurrent first
+/// deliveries for the same never-seen `(provider, subject)` can both miss
+/// the initial lookup and both attempt to provision -- the loser resolves
+/// to the SAME principal the winner created rather than a hard error; see
+/// the race-handling comments inside for the mechanism and why the two
+/// inserts share one transaction.
 pub async fn resolve_or_provision_oidc(
     pool: &PgPool,
     identity: &VerifiedOidcIdentity,
@@ -164,23 +171,97 @@ pub async fn resolve_or_provision_oidc(
     }
 
     let user_id = uuid::Uuid::new_v4();
-    sqlx::query(
+    // Fix round 2 (M2d follow-ups #2): two concurrent first deliveries for
+    // the SAME brand-new (provider, subject) both miss the `resolve_principal`
+    // lookup above (neither has committed yet) and both reach this point.
+    // In practice the race lands here, on `"user".username`'s UNIQUE
+    // constraint, before it ever reaches `identity`'s primary key below:
+    // `username` is `format!("{provider}:{subject}")`, deterministic from
+    // the exact inputs that are racing, so both concurrent calls attempt to
+    // insert the identical username. Postgres blocks the second INSERT on
+    // the first's uncommitted row and then raises a unique-violation once
+    // the first commits (not a silent duplicate) -- so without handling
+    // this, the loser gets a hard `Err` instead of the winner's principal.
+    //
+    // Both inserts happen in this one transaction specifically so that
+    // losing costs nothing to undo: on either unique violation below (this
+    // one, or -- belt and braces -- `identity`'s own PK further down) we
+    // roll the whole transaction back, which means OUR OWN "user" row never
+    // committed and there is no orphan to separately clean up. The
+    // alternative (insert the user row on its own connection/commit,
+    // *then* try the identity row) was rejected: that would leave a real
+    // orphan `user` row on every lost race, needing a second cleanup step
+    // that could itself fail and leak the orphan permanently.
+    let insert_user = sqlx::query(
         r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
     )
     .bind(user_id)
     .bind(format!("{provider}:{subject}"))
     .bind(identity.email.as_deref())
     .execute(&mut *tx)
-    .await?;
-    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
-        .bind(&provider)
-        .bind(&subject)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    .await;
+    if let Err(sqlx::Error::Database(db_err)) = &insert_user {
+        if db_err.code().as_deref() == Some("23505") {
+            tx.rollback().await?;
+            return resolve_or_provision_oidc_race_loser(pool, &provider, &subject).await;
+        }
+    }
+    insert_user?;
 
-    tx.commit().await?;
-    Ok(PrincipalId(user_id))
+    // `ON CONFLICT DO NOTHING`, not a bare INSERT: belt and braces against
+    // the `identity (provider, subject)` primary key too, in case some
+    // future change ever lets two concurrent calls get past the username
+    // race above with the same (provider, subject) -- e.g. `username`
+    // stops being purely deterministic from these two inputs. Today this
+    // arm should be unreachable (the username race above always wins
+    // first), but the recovery is identical either way: roll back and
+    // resolve to whichever row actually won.
+    let won_the_identity_row: Option<uuid::Uuid> = sqlx::query_scalar(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)
+         ON CONFLICT (provider, subject) DO NOTHING
+         RETURNING user_id",
+    )
+    .bind(&provider)
+    .bind(&subject)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match won_the_identity_row {
+        Some(_) => {
+            tx.commit().await?;
+            Ok(PrincipalId(user_id))
+        }
+        None => {
+            tx.rollback().await?;
+            resolve_or_provision_oidc_race_loser(pool, &provider, &subject).await
+        }
+    }
+}
+
+/// Shared tail for both of `resolve_or_provision_oidc`'s race-loser paths:
+/// re-resolves `(provider, subject)` after rolling back our own attempt, so
+/// the loser returns the SAME principal id the concurrent winner created
+/// instead of a hard error. The row must exist by now -- the winner's
+/// transaction is what caused ours to lose in the first place, and a
+/// transaction that caused a unique-violation for another committed before
+/// that violation was raised (Postgres only raises it once the conflicting
+/// row is visible). A missing row here means something impossible happened
+/// between commit and this lookup, so it stays a hard error rather than
+/// silently reprovisioning a second time.
+async fn resolve_or_provision_oidc_race_loser(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+) -> anyhow::Result<PrincipalId> {
+    crate::resolve_principal(pool, provider, subject)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "lost a concurrent first-provision race for {provider}/{subject}, but the \
+                 winner's identity row is not resolvable"
+            )
+        })
 }
 
 /// The outcome of `link_identity`'s create-only insert.

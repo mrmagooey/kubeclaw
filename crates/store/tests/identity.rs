@@ -243,6 +243,77 @@ async fn an_unknown_subject_provisions_a_user_with_zero_grants_and_is_idempotent
     assert_eq!(p, p2, "the same subject must resolve to the same principal");
 }
 
+/// The load-bearing test of the M2d follow-up race fix.
+///
+/// Twenty rounds, each racing two concurrent `resolve_or_provision_oidc`
+/// calls for a FRESH subject that neither has ever seen -- the exact
+/// scenario where both calls miss the initial `resolve_principal` lookup
+/// and both attempt to provision. Before the fix, the loser of each round
+/// hit a hard `Err` (a unique-constraint violation) instead of resolving to
+/// the winner's principal. Both calls must return `Ok` with the SAME
+/// `PrincipalId`, and exactly one `user` row and one `identity` row must
+/// exist for that subject afterward (no orphan `user` row left by the
+/// loser).
+#[tokio::test]
+async fn concurrent_first_deliveries_for_a_fresh_subject_resolve_to_the_same_principal() {
+    let (pool, _c) = test_pool().await;
+
+    for round in 0..20 {
+        let subject = format!("race-sub-{round}");
+        let a_id = oidc("okta", &subject, None);
+        let b_id = oidc("okta", &subject, None);
+
+        let (a, b) = tokio::join!(
+            resolve_or_provision_oidc(&pool, &a_id),
+            resolve_or_provision_oidc(&pool, &b_id),
+        );
+        let a = a.unwrap_or_else(|e| panic!("round {round}: first concurrent call: {e}"));
+        let b = b.unwrap_or_else(|e| panic!("round {round}: second concurrent call: {e}"));
+        assert_eq!(
+            a, b,
+            "round {round}: both concurrent first deliveries must resolve to the same \
+             principal, got a={a:?} b={b:?}"
+        );
+
+        let user_rows: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE id = $1"#)
+            .bind(a.0)
+            .fetch_one(&pool)
+            .await
+            .expect("count user rows");
+        assert_eq!(
+            user_rows, 1,
+            "round {round}: exactly one user row must exist for the winning principal"
+        );
+
+        let identity_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM identity WHERE provider = $1 AND subject = $2",
+        )
+        .bind("oidc:okta")
+        .bind(&subject)
+        .fetch_one(&pool)
+        .await
+        .expect("count identity rows");
+        assert_eq!(
+            identity_rows, 1,
+            "round {round}: exactly one identity row must exist"
+        );
+    }
+
+    // Control: existing behaviour is unchanged for a plain sequential
+    // second call on its own (uncontested) fresh subject.
+    let id = oidc("okta", "race-control-sequential", None);
+    let p1 = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("first sequential call");
+    let p2 = resolve_or_provision_oidc(&pool, &id)
+        .await
+        .expect("second sequential call");
+    assert_eq!(
+        p1, p2,
+        "control: a sequential second call must still resolve to the same id"
+    );
+}
+
 #[tokio::test]
 async fn an_email_collision_provisions_separately_and_never_links() {
     let (pool, _c) = test_pool().await;
