@@ -74,7 +74,8 @@ Plus a follow-up that shaped the whole security design:
 | **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
 | **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Complete on `feat/v2-m2d`** (Tasks 1-7; not yet merged to `v2`) |
-| **M2d part 2** | CIDR-scoped passthrough, findings retention, Slack adapter | **Not started** |
+| **M2d part 2** | Findings retention | **Not started** |
+| **M2d part 3** | CIDR-scoped egress (passthrough) | **Not started** |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
@@ -165,8 +166,12 @@ bugs** — they were decided deliberately.
     `signed_payload` happens to be present; a payload presented on a `none`
     channel is now rejected outright rather than guessed at. `matrix_event`
     is the second concrete scheme this field was built for (see the M2d
-    entries below) — the original Slack-shaped third scheme this risk
-    anticipated is still open, but the mechanism it asked for is in place.
+    entries below). This risk originally anticipated a Slack-shaped third
+    scheme; Slack was dropped from the M2d scope (M2d part 2 is now
+    findings retention, part 3 is CIDR-scoped egress — no new channel
+    adapter is currently planned), so no third scheme is scheduled. The
+    mechanism this risk asked for is in place regardless, ready for
+    whichever scheme (if any) needs it next.
 14. Token expiry vs long-running turns, clock skew, multiple issuers, logout
     and session lifetime, and adapter↔gRPC session bridging are open.
 15. **Anonymous cannot complete any turn until an operator provisions a quota
@@ -345,6 +350,47 @@ bugs** — they were decided deliberately.
     the `conduit` pod itself restarts (`emptyDir` data volume,
     `conduit.yaml`), same as every other piece of this e2e cluster's
     accumulated state.
+30. **RESOLVED** (M2d part 1 follow-up review). `identity::resolve_or_provision_oidc`
+    (`crates/store/src/identity.rs`) had a first-provision race: two
+    concurrent deliveries for the same brand-new OIDC subject could both
+    miss the initial resolve and both attempt to provision, and the loser
+    hard-failed on a unique-constraint violation instead of resolving to
+    the winner's principal. Fixed by doing both the `user` and `identity`
+    inserts in one transaction and rolling the whole thing back on either
+    insert's unique-violation (in practice `"user".username`'s constraint
+    trips first, since `username` is deterministic from `(provider,
+    subject)`; `identity`'s own primary key is handled the same way as a
+    second line of defense), then re-resolving to the winner's row — never
+    leaving an orphan `user` row for the loser to clean up separately.
+    Covered by `crates/store/tests/identity.rs`
+    (`concurrent_first_deliveries_for_a_fresh_subject_resolve_to_the_same_principal`:
+    twenty rounds of two concurrent calls per round for a fresh subject,
+    asserting both return the SAME principal and exactly one `user` row and
+    one `identity` row exist; control: a sequential second call still
+    resolves to the same id).
+31. **RESOLVED** (M2d part 1 follow-up review). `inbound_seen` (risk 22-29's
+    table) had no pruning — every verified, deduped inbound delivery left a
+    row forever. `kubeclaw_store::inbound::prune_inbound_seen` (a plain
+    `DELETE ... WHERE seen_at < now() - $1`) is now run hourly by
+    `channel::run_inbound_pruner`, spawned from `bin/kubeclaw-coordinator.rs`
+    the same way `schedule::run_scheduler` is. Retention is a fixed 7 days
+    (`channel::INBOUND_SEEN_RETENTION`, not a config knob) — comfortably
+    above both Matrix's 1h freshness window (risk 27; a stale event is
+    already rejected by verification before it would ever reach the dedupe
+    gate) and any realistic adapter redelivery window. Covered by
+    `crates/store/tests/inbound.rs`
+    (`prune_deletes_a_row_older_than_the_window_and_keeps_a_fresh_one` +
+    `prune_with_a_zero_window_deletes_every_existing_row`); the pruner loop
+    itself follows `run_scheduler`'s already-tested panic/error-recovery
+    shape (never crashes the loop; pruned count logged at `debug`, errors
+    at `warn`) rather than repeating that coverage for a second loop with
+    an identical structure.
+32. **Deferred.** There is no per-turn principal record — `authz_audit`
+    (`crates/policy/src/sql.rs`'s `SqlPolicyEngine`) is written only when
+    `authorize()` is actually called, i.e. on a tool call, so there is no
+    durable record of who sent a turn that never invoked a tool. Closing
+    this needs a schema change reachable from every channel's turn path,
+    i.e. a new audit feature of its own scope, not a follow-up fix.
 
 ### Matrix bot provisioning runbook (M16)
 
@@ -463,16 +509,14 @@ identity linking (`kubeclaw-admin link-identity`/`unlink-identity`,
 homeserver (`e2e/tests/matrix.rs`) — see §4's new "From M2d part 1" accepted
 risks and the bot provisioning runbook (M16) above.
 
-### 5d. M2d part 2 — CIDR-scoped passthrough, findings retention, Slack
-- **CIDR-scoped passthrough** is what the security-evaluation scenario needs:
-  targeting a network range rather than a catalogued host. The broker's
-  catalog currently names hosts.
-- **Slack** brings a third `channel_manifest.verification` scheme onto the
-  mechanism M2d part 1 built (accepted risk 13's original resolution target;
-  see above) — the field is ready, the scheme itself is not.
-- Findings retention is unscoped; start there in brainstorming.
+### 5d. M2d part 2 — findings retention
+Unscoped; start there in brainstorming.
 
-### 5e. M2e — Signal adapter
+### 5e. M2d part 3 — CIDR-scoped egress (passthrough)
+What the security-evaluation scenario needs: targeting a network range
+rather than a catalogued host. The broker's catalog currently names hosts.
+
+### 5f. M2e — Signal adapter
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
 
