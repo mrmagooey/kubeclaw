@@ -252,6 +252,7 @@ async fn run_one_tool_call(
     visible: &[VisibleTool],
     name: &str,
     arguments: serde_json::Value,
+    meta: tools::CallMeta,
 ) -> anyhow::Result<serde_json::Value> {
     if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
         &deps.pool,
@@ -297,7 +298,7 @@ async fn run_one_tool_call(
     }
 
     match &tool.source {
-        ToolSource::Builtin(b) => match b.call(ctx, arguments).await {
+        ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
             Ok(v) => Ok(v),
             Err(e) => Ok(serde_json::json!({
                 "content": [{"type": "text", "text": format!("{e}")}],
@@ -771,7 +772,11 @@ async fn run_turn_body(
         // model emitting parallel tool calls is a stated but unbuilt
         // upgrade path, not something either JobRunner impl exercises yet.
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone()).await
+            let meta = tools::CallMeta {
+                group_size: tool_calls.len(),
+            };
+            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone(), meta)
+                .await
             {
                 Ok(result) => result,
                 Err(e) => {
