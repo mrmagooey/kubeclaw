@@ -34,7 +34,7 @@ const READ_MESSAGE_DESCRIPTION: &str = "Reads back the full content of a message
      as message <id> ...]\" in place of the missing middle. Call this with that <id> as \
      message_id to retrieve it, paging by character offset if the content is still too large \
      for one call: pass the returned next_offset as your next call's offset. The reply's \
-     first line is a header showing the byte range and total size; the rest is the raw text.";
+     first line is a header showing the char range and total size; the rest is the raw text.";
 
 /// The maximum page text this call can return, given the current turn's
 /// parallel tool-call batch size (F3): `render`'s own per-result budget for
@@ -42,6 +42,20 @@ const READ_MESSAGE_DESCRIPTION: &str = "Reads back the full content of a message
 /// hands back can never itself trip `render`'s cap on a later prompt.
 fn max_page_chars(window: u32, group_size: usize) -> usize {
     (context::render_budget_chars(window) / group_size.max(1)).saturating_sub(HEADER_MAX_CHARS)
+}
+
+/// The `length` this call actually pages with: the caller's request (or
+/// `max_page` when none was given), clamped to `max_page` so a page can
+/// never itself need re-capping, then floored at 1 so `length: 0` with
+/// `offset < total` can never come back with `next_offset` equal to the
+/// same `offset` -- which would make a caller that mechanically follows
+/// `next_offset` loop forever instead of making forward progress.
+fn effective_length(requested: Option<u64>, max_page: usize) -> usize {
+    requested
+        .map(|n| n as usize)
+        .unwrap_or(max_page)
+        .min(max_page)
+        .max(1)
 }
 
 /// Pure paging arithmetic (F2/F7/F8) over `text`'s Unicode scalar chars.
@@ -60,13 +74,21 @@ fn page_of(text: &str, offset: usize, length: usize) -> (String, usize) {
     (page, end)
 }
 
-/// Re-authorizes the tool that PRODUCED a `Tool`-role row (F6) -- the same
-/// registry/built-in -> `tool:<name>` vs capability -> `capability:<name>`
-/// distinction `authorize_tool`/`authorize_capability` already encode, but
-/// resolved here from nothing but `name` and the database: this builtin
-/// captures no `CapabilityClient`/keyring, so it cannot re-list a
-/// capability's tools over the network the way `visible_tool_list` does.
-///
+/// The single place the F8 header line is built, so
+/// `the_header_never_exceeds_header_max_chars` exercises the SAME format
+/// string `call()` actually sends, rather than a hand-maintained copy that
+/// could silently drift out of sync with it. `end >= total` is the
+/// "nothing more to page" signal, formatted as `end` rather than
+/// `next_offset=<end>` -- see `page_of`.
+fn format_header(message_id: i64, role: &str, offset: usize, end: usize, total: usize) -> String {
+    let next_or_end = if end >= total {
+        "end".to_string()
+    } else {
+        format!("next_offset={end}")
+    };
+    format!("[message {message_id} ({role}) chars {offset}..{end} of {total}; {next_or_end}]")
+}
+
 /// A registry or built-in tool's model-visible name is never qualified
 /// (`qualify` -- `turn/tools.rs` -- is called ONLY for a capability tool),
 /// so `name` is capability-produced iff it is an unambiguous
@@ -75,14 +97,37 @@ fn page_of(text: &str, offset: usize, length: usize) -> (String, usize) {
 /// itself apart (two capabilities named `a` and `a__b` could otherwise both
 /// plausibly "explain" `a__b__c`).
 ///
-/// Controller ruling (binding): if ZERO or MORE THAN ONE capability
-/// matches, the row must NOT be treated as authorized through the
-/// capability path -- this falls through to `authorize_tool(name)` instead,
-/// which will then correctly fail for a name that matches no
-/// registry/builtin tool either. That fallback is safe ONLY because no
-/// `tool:<a>__<b>` grant is ever provisioned in this system; it is not a
-/// second authorization path for capability-shaped names, just
-/// fail-closed-on-ambiguity reusing the ordinary tool check.
+/// The pure part of that resolution: `name` matches a capability iff it is
+/// an unambiguous `"<capability>__"` prefix match against EXACTLY ONE entry
+/// of `capabilities` -- `None` on zero matches (not capability produced) or
+/// more than one (ambiguous, fail closed), never on a bare string prefix
+/// without the `__` separator (`"ab"` must not match `"abc__x"`).
+fn unique_capability_prefix<'a>(name: &str, capabilities: &'a [String]) -> Option<&'a str> {
+    let mut matches = capabilities
+        .iter()
+        .filter(|c| name.starts_with(&format!("{c}__")));
+    let only = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(only.as_str())
+}
+
+/// Re-authorizes the tool that PRODUCED a `Tool`-role row (F6) -- the same
+/// registry/built-in -> `tool:<name>` vs capability -> `capability:<name>`
+/// distinction `authorize_tool`/`authorize_capability` already encode, but
+/// resolved here from nothing but `name` and the database: this builtin
+/// captures no `CapabilityClient`/keyring, so it cannot re-list a
+/// capability's tools over the network the way `visible_tool_list` does.
+///
+/// Controller ruling (binding): if `unique_capability_prefix` finds ZERO or
+/// MORE THAN ONE capability match, the row must NOT be treated as
+/// authorized through the capability path -- this falls through to
+/// `authorize_tool(name)` instead, which will then correctly fail for a
+/// name that matches no registry/builtin tool either. That fallback is safe
+/// ONLY because no `tool:<a>__<b>` grant is ever provisioned in this
+/// system; it is not a second authorization path for capability-shaped
+/// names, just fail-closed-on-ambiguity reusing the ordinary tool check.
 async fn producing_tool_still_authorized(
     pool: &sqlx::PgPool,
     policy: &dyn PolicyEngine,
@@ -90,15 +135,11 @@ async fn producing_tool_still_authorized(
     name: &str,
 ) -> anyhow::Result<bool> {
     let capabilities = kubeclaw_store::capability::load_all_capability_manifests(pool).await?;
-    let mut matches = capabilities
-        .iter()
-        .filter(|c| name.starts_with(&format!("{}__", c.name)));
-    if let Some(only) = matches.next() {
-        if matches.next().is_none() {
-            return authorize_capability(policy, ctx, &only.name).await;
-        }
+    let names: Vec<String> = capabilities.into_iter().map(|c| c.name).collect();
+    match unique_capability_prefix(name, &names) {
+        Some(cap_name) => authorize_capability(policy, ctx, cap_name).await,
+        None => authorize_tool(policy, ctx, name).await,
     }
-    authorize_tool(policy, ctx, name).await
 }
 
 pub struct ReadMessageBuiltin {
@@ -163,11 +204,7 @@ impl BuiltinTool for ReadMessageBuiltin {
         };
         let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let max_page = max_page_chars(self.window, meta.group_size);
-        let length = arguments["length"]
-            .as_u64()
-            .map(|n| n as usize)
-            .unwrap_or(max_page)
-            .min(max_page);
+        let length = effective_length(arguments["length"].as_u64(), max_page);
 
         let Some(row) =
             kubeclaw_store::conversation::load_message(&self.pool, ctx.conversation, message_id)
@@ -223,20 +260,7 @@ impl BuiltinTool for ReadMessageBuiltin {
         };
         let total = text.chars().count();
         let (page, end) = page_of(&text, offset, length);
-        let next_or_end = if end >= total {
-            "end".to_string()
-        } else {
-            format!("next_offset={end}")
-        };
-        let header = format!(
-            "[message {} ({}) chars {}..{} of {}; {}]",
-            row.id,
-            row.role.as_db_str(),
-            offset,
-            end,
-            total,
-            next_or_end
-        );
+        let header = format_header(row.id, row.role.as_db_str(), offset, end, total);
         tracing::debug!(
             message_id,
             conversation = %ctx.conversation.0,
@@ -302,18 +326,89 @@ mod tests {
 
     #[test]
     fn the_header_never_exceeds_header_max_chars() {
-        let header = format!(
-            "[message {} (assistant) chars {}..{} of {}; next_offset={}]",
+        // `end < total` is required to hit the longer `next_offset=<n>`
+        // form rather than the shorter `end` one, so `end` is `total - 1`
+        // here rather than `usize::MAX` itself -- both have the same digit
+        // count, so this is still the worst case for length.
+        let header = format_header(
             i64::MAX,
+            "assistant",
             usize::MAX,
+            usize::MAX - 1,
             usize::MAX,
-            usize::MAX,
-            usize::MAX
         );
         assert!(
             header.chars().count() <= HEADER_MAX_CHARS,
             "header was {} chars: {header}",
             header.chars().count()
         );
+    }
+
+    #[test]
+    fn format_header_uses_end_when_there_is_nothing_more_to_page() {
+        let header = format_header(1, "user", 0, 5, 5);
+        assert_eq!(header, "[message 1 (user) chars 0..5 of 5; end]");
+    }
+
+    #[test]
+    fn format_header_uses_next_offset_when_more_remains() {
+        let header = format_header(1, "tool", 0, 5, 20);
+        assert_eq!(header, "[message 1 (tool) chars 0..5 of 20; next_offset=5]");
+    }
+
+    #[test]
+    fn effective_length_defaults_to_max_page_when_not_requested() {
+        assert_eq!(effective_length(None, 100), 100);
+    }
+
+    #[test]
+    fn effective_length_clamps_a_too_large_request_to_max_page() {
+        assert_eq!(effective_length(Some(1_000), 100), 100);
+    }
+
+    #[test]
+    fn effective_length_passes_through_a_request_within_bounds() {
+        assert_eq!(effective_length(Some(50), 100), 50);
+    }
+
+    #[test]
+    fn effective_length_floors_a_zero_request_at_one_so_paging_always_progresses() {
+        assert_eq!(
+            effective_length(Some(0), 100),
+            1,
+            "length: 0 must never produce next_offset == offset, or a caller \
+             that follows next_offset loops forever"
+        );
+    }
+
+    #[test]
+    fn unique_capability_prefix_matches_a_single_candidate() {
+        let capabilities = vec!["echo".to_string()];
+        assert_eq!(
+            unique_capability_prefix("echo__ping", &capabilities),
+            Some("echo")
+        );
+    }
+
+    #[test]
+    fn unique_capability_prefix_is_none_on_zero_matches() {
+        let capabilities = vec!["echo".to_string()];
+        assert_eq!(unique_capability_prefix("secret_tool", &capabilities), None);
+    }
+
+    #[test]
+    fn unique_capability_prefix_is_none_on_ambiguous_matches() {
+        // Both "a" and "a__b" are plausible prefixes of "a__b__c" -- the
+        // controller ruling requires failing closed rather than guessing.
+        let capabilities = vec!["a".to_string(), "a__b".to_string()];
+        assert_eq!(unique_capability_prefix("a__b__c", &capabilities), None);
+    }
+
+    #[test]
+    fn unique_capability_prefix_requires_the_double_underscore_separator() {
+        // "ab" is a string prefix of "abc__x" but not an "ab__"-separated
+        // one, so it must not match.
+        let capabilities = vec!["ab".to_string()];
+        assert_eq!(unique_capability_prefix("abc__x", &capabilities), None);
     }
 }

@@ -354,6 +354,67 @@ async fn a_missing_id_is_the_generic_error() {
         .await
         .expect_err("a missing id must be the generic error");
     assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
+
+    // Control: a real id in the SAME conversation returns content, so the
+    // error above is actually about the id being missing, not some other
+    // reason every call would fail.
+    let row_id = append_message(
+        &pool,
+        conv,
+        "user",
+        &serde_json::json!([{"type": "text", "text": "a real message"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let ok = builtin
+        .call(
+            &ctx,
+            serde_json::json!({"message_id": row_id}),
+            CallMeta { group_size: 1 },
+        )
+        .await
+        .expect("a real id in this conversation must succeed");
+    assert!(ok["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("a real message"));
+}
+
+/// F6's orphan case: a `Tool`-role row whose `tool_use_id` matches no
+/// `tool_use` block anywhere in this conversation (the assistant message
+/// that would have carried it was never written -- e.g. history predating
+/// this builtin, or corrupted state). `find_tool_use_name` returns `None`,
+/// which `call()` treats as "producing tool unknown" -- unauthorized, same
+/// as a revoked grant -- rather than as a coincidental way to bypass F6.
+#[tokio::test]
+async fn a_tool_row_whose_producing_tool_use_is_missing_is_the_generic_error() {
+    let (pool, _container) = test_pool().await;
+    let (alice, conv) = setup_conv(&pool, "chan-a").await;
+    grant(&pool, &alice, "chan-a", "tool:kubeclaw/read_message").await;
+
+    // No assistant "tool_use" message with id "tu-orphan" was ever written.
+    let row_id = append_message(
+        &pool,
+        conv,
+        "tool",
+        &serde_json::json!([{"type": "tool_result", "tool_use_id": "tu-orphan", "content": "orphaned payload", "is_error": false}]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let builtin = read_message_builtin(&pool);
+    let ctx = turn_ctx(conv, alice, "chan-a", "t-1");
+    let err = builtin
+        .call(
+            &ctx,
+            serde_json::json!({"message_id": row_id}),
+            CallMeta { group_size: 1 },
+        )
+        .await
+        .expect_err("an orphaned tool_use_id must be the generic error");
+    assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
 }
 
 #[tokio::test]
@@ -541,6 +602,32 @@ async fn revoking_the_producing_tools_grant_denies_reading_its_result_granting_i
         .await
         .expect_err("revoked: the producing tool's result must be unreadable");
     assert_eq!(err.to_string(), NO_SUCH_MESSAGE);
+
+    // Re-grant the SAME way the fixture originally did, and confirm the
+    // answer flips back -- this is effective access reacting to the
+    // CURRENT grant state, not a one-way trapdoor that stays closed once
+    // tripped.
+    grant_role(
+        &pool,
+        "user",
+        &alice.0.to_string(),
+        "invoke",
+        "tool:secret_tool",
+    )
+    .await;
+
+    let ok_again = builtin
+        .call(
+            &ctx,
+            serde_json::json!({"message_id": row_id}),
+            CallMeta { group_size: 1 },
+        )
+        .await
+        .expect("re-granted: must read the producing tool's result again");
+    assert!(ok_again["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("secret payload"));
 }
 
 #[tokio::test]
