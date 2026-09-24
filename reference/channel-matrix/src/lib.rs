@@ -173,6 +173,23 @@ pub fn server_name_of(user_id: &str) -> Option<&str> {
     user_id.split_once(':').map(|(_, server)| server)
 }
 
+/// True for an empty string or a literal dot-segment (`.`, `..`). Ported
+/// from `crates/coordinator/src/auth/matrix.rs`'s function of the same name:
+/// a WHATWG URL parser (both `reqwest`'s and any homeserver-facing proxy's)
+/// normalizes `.`/`..` PATH SEGMENTS out of a request path before it's ever
+/// sent, per RFC 3986 §5.2.4 -- so a room_id of exactly `..` (room ids are
+/// homeserver-controlled, arriving via this adapter's own `/sync` poll)
+/// could otherwise climb one path level of the broker-fronted URL and land
+/// the request somewhere this adapter never intended. Percent-encoding
+/// alone does not defend against this (a caller could still pass the raw
+/// `..` through to a builder that forgets to encode, or a future builder
+/// added without this check) -- this raw, pre-encoding check is the actual
+/// defense; every URL builder in this crate calls it before building
+/// anything.
+pub fn is_unsafe_path_segment(s: &str) -> bool {
+    s.is_empty() || s == "." || s == ".."
+}
+
 /// Spec §5 mapping: `signed_payload` and `idempotency_key` are both the
 /// Matrix `event_id` -- the event_id is itself the thing M5's coordinator-side
 /// verification fetches and checks, so the adapter asserts nothing beyond
@@ -194,12 +211,20 @@ pub fn to_inbound(m: &MatrixMessage) -> Inbound {
 /// encoding both path segments (M9: `txn = turn_id`, which is what makes a
 /// redelivered `OutboundEnd` land on the exact same URL -- and therefore the
 /// exact same homeserver-side idempotent transaction -- as the first).
-pub fn send_path(room_id: &str, txn_id: &str) -> String {
-    format!(
+///
+/// `None` if either segment is [`is_unsafe_path_segment`] -- room_id comes
+/// from the homeserver's own `/sync` (see that function's doc comment for
+/// the attack this defends against); the caller must never build a request
+/// from a `None`, only log and skip.
+pub fn send_path(room_id: &str, txn_id: &str) -> Option<String> {
+    if is_unsafe_path_segment(room_id) || is_unsafe_path_segment(txn_id) {
+        return None;
+    }
+    Some(format!(
         "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
         utf8_percent_encode(room_id, NON_ALPHANUMERIC),
         utf8_percent_encode(txn_id, NON_ALPHANUMERIC),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -446,6 +471,19 @@ mod tests {
         assert_eq!(inbound.signed_payload, m.event_id.into_bytes());
     }
 
+    // ---- is_unsafe_path_segment ----
+
+    #[test]
+    fn dot_segments_and_empty_are_unsafe_control_a_normal_id_is_not() {
+        assert!(is_unsafe_path_segment(""));
+        assert!(is_unsafe_path_segment("."));
+        assert!(is_unsafe_path_segment(".."));
+        // Positive control: a normal room id, and a string that merely
+        // contains a dot (not a whole dot-segment), are both safe.
+        assert!(!is_unsafe_path_segment("!room:server"));
+        assert!(!is_unsafe_path_segment("kubeclaw.example"));
+    }
+
     // ---- send_path ----
 
     #[test]
@@ -453,7 +491,19 @@ mod tests {
         let path = send_path("!room:server", "txn with spaces/slashes");
         assert_eq!(
             path,
-            "/_matrix/client/v3/rooms/%21room%3Aserver/send/m.room.message/txn%20with%20spaces%2Fslashes"
+            Some(
+                "/_matrix/client/v3/rooms/%21room%3Aserver/send/m.room.message/txn%20with%20spaces%2Fslashes"
+                    .to_string()
+            )
         );
+    }
+
+    #[test]
+    fn send_path_rejects_a_dot_dot_room_id_control_a_normal_room_id_succeeds() {
+        assert_eq!(send_path("..", "turn-1"), None);
+        // Positive control: an otherwise-identical call with a normal
+        // room_id succeeds, proving the rejection above is specifically
+        // about the dot-segment, not some other change to the inputs.
+        assert!(send_path("!room:server", "turn-1").is_some());
     }
 }

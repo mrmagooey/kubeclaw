@@ -370,7 +370,7 @@ async fn channel_matrix_maps_fields_and_routes_replies_by_turn_id() {
     // redelivered End resolves to the same txn ----
     let expected_send_path = format!(
         "/matrix-client{}",
-        kubeclaw_channel_matrix::send_path(ROOM_ID, TURN_ID)
+        kubeclaw_channel_matrix::send_path(ROOM_ID, TURN_ID).unwrap()
     );
 
     // Wait for the first PUT to land.

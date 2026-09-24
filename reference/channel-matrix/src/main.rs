@@ -53,8 +53,8 @@ use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
 
 use kubeclaw_channel_matrix::{
-    encrypted_invites, encrypted_rooms, invites_to_accept, messages_from_sync, send_path,
-    to_inbound, BACKLOG_EVENTS_PER_ROOM,
+    encrypted_invites, encrypted_rooms, invites_to_accept, is_unsafe_path_segment,
+    messages_from_sync, send_path, to_inbound, BACKLOG_EVENTS_PER_ROOM,
 };
 use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, ChannelMsg,
@@ -168,18 +168,30 @@ fn next_sync_url(base: &str, since: &str) -> String {
     )
 }
 
-fn join_url(base: &str, room_id: &str) -> String {
-    format!(
+/// `None` if `room_id` [`is_unsafe_path_segment`] (fix round 3, item 1: a
+/// `..`/`.`/empty room_id -- room ids are homeserver-controlled, from
+/// `/sync` -- must never reach a built URL at all, encoding alone is not
+/// sufficient; see that function's doc comment). Callers must log and skip,
+/// never send, on `None`.
+fn join_url(base: &str, room_id: &str) -> Option<String> {
+    if is_unsafe_path_segment(room_id) {
+        return None;
+    }
+    Some(format!(
         "{base}/_matrix/client/v3/rooms/{}/join",
         percent_encode(room_id)
-    )
+    ))
 }
 
-fn leave_url(base: &str, room_id: &str) -> String {
-    format!(
+/// Same contract as [`join_url`].
+fn leave_url(base: &str, room_id: &str) -> Option<String> {
+    if is_unsafe_path_segment(room_id) {
+        return None;
+    }
+    Some(format!(
         "{base}/_matrix/client/v3/rooms/{}/leave",
         percent_encode(room_id)
-    )
+    ))
 }
 
 /// Spec §5: an `OutboundEnd` that carries an error sends the fixed
@@ -426,9 +438,12 @@ async fn join_room(
     broker_token_file: &str,
     room_id: &str,
 ) -> anyhow::Result<()> {
+    let Some(url) = join_url(broker_matrix_url, room_id) else {
+        anyhow::bail!("room_id is empty or a dot-segment; refusing to build a join URL from it");
+    };
     let token = read_broker_token(broker_token_file)?;
     let resp = http
-        .post(join_url(broker_matrix_url, room_id))
+        .post(url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
         .json(&serde_json::json!({}))
         .send()
@@ -447,9 +462,12 @@ async fn leave_room(
     broker_token_file: &str,
     room_id: &str,
 ) -> anyhow::Result<()> {
+    let Some(url) = leave_url(broker_matrix_url, room_id) else {
+        anyhow::bail!("room_id is empty or a dot-segment; refusing to build a leave URL from it");
+    };
     let token = read_broker_token(broker_token_file)?;
     let resp = http
-        .post(leave_url(broker_matrix_url, room_id))
+        .post(url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
         .json(&serde_json::json!({}))
         .send()
@@ -472,8 +490,13 @@ async fn send_reply(
     txn_id: &str,
     text: &str,
 ) -> anyhow::Result<()> {
+    let Some(path) = send_path(room_id, txn_id) else {
+        anyhow::bail!(
+            "room_id or txn_id is empty or a dot-segment; refusing to build a send URL from it"
+        );
+    };
     let token = read_broker_token(broker_token_file)?;
-    let url = format!("{broker_matrix_url}{}", send_path(room_id, txn_id));
+    let url = format!("{broker_matrix_url}{path}");
     let resp = http
         .put(&url)
         .header(kubeclaw_proto::TOKEN_HEADER, &token)
@@ -717,16 +740,38 @@ mod tests {
     fn join_url_percent_encodes_the_room_id() {
         assert_eq!(
             join_url("http://broker/matrix-client", "!room:server"),
-            "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/join"
+            Some(
+                "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/join"
+                    .to_string()
+            )
         );
+    }
+
+    #[test]
+    fn join_url_rejects_a_dot_dot_room_id_control_a_normal_room_id_succeeds() {
+        assert_eq!(join_url("http://broker/matrix-client", ".."), None);
+        // Positive control: an otherwise-identical call with a normal
+        // room_id succeeds.
+        assert!(join_url("http://broker/matrix-client", "!room:server").is_some());
     }
 
     #[test]
     fn leave_url_percent_encodes_the_room_id() {
         assert_eq!(
             leave_url("http://broker/matrix-client", "!room:server"),
-            "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/leave"
+            Some(
+                "http://broker/matrix-client/_matrix/client/v3/rooms/%21room%3Aserver/leave"
+                    .to_string()
+            )
         );
+    }
+
+    #[test]
+    fn leave_url_rejects_a_dot_dot_room_id_control_a_normal_room_id_succeeds() {
+        assert_eq!(leave_url("http://broker/matrix-client", ".."), None);
+        // Positive control: an otherwise-identical call with a normal
+        // room_id succeeds.
+        assert!(leave_url("http://broker/matrix-client", "!room:server").is_some());
     }
 
     // ---- reply text ----
@@ -904,13 +949,12 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let mut out = std::collections::HashMap::new();
         for (room, turn) in candidates {
-            if let Some(req) = requests.iter().find(|r| {
-                r.url.path()
-                    == format!(
-                        "/matrix-client{}",
-                        kubeclaw_channel_matrix::send_path(room, turn)
-                    )
-            }) {
+            let expected_path = format!(
+                "/matrix-client{}",
+                kubeclaw_channel_matrix::send_path(room, turn)
+                    .expect("test candidates are always safe path segments")
+            );
+            if let Some(req) = requests.iter().find(|r| r.url.path() == expected_path) {
                 let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 out.insert(
                     room.to_string(),
@@ -1032,7 +1076,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let expected_path = format!(
             "/matrix-client{}",
-            kubeclaw_channel_matrix::send_path("!r:s", "turn-1")
+            kubeclaw_channel_matrix::send_path("!r:s", "turn-1").unwrap()
         );
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(&expected_path))
@@ -1204,7 +1248,7 @@ mod tests {
 
         let requests = server.received_requests().await.unwrap();
         let joined_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
-        let path_for = |room_id: &str| format!("/matrix-client{}", join_url("", room_id));
+        let path_for = |room_id: &str| format!("/matrix-client{}", join_url("", room_id).unwrap());
         assert!(
             !joined_paths.contains(&path_for("!encrypted-invite:kubeclaw.example")),
             "must never join an encrypted invite: {joined_paths:#?}"
@@ -1246,7 +1290,7 @@ mod tests {
 
         let requests = server.received_requests().await.unwrap();
         let left_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
-        let path_for = |room_id: &str| format!("/matrix-client{}", leave_url("", room_id));
+        let path_for = |room_id: &str| format!("/matrix-client{}", leave_url("", room_id).unwrap());
         assert!(
             left_paths.contains(&path_for("!encrypted-room:kubeclaw.example")),
             "an encrypted joined room must be left: {left_paths:#?}"
@@ -1255,6 +1299,64 @@ mod tests {
         assert!(
             !left_paths.contains(&path_for("!plain-room:kubeclaw.example")),
             "an unencrypted room must not be left: {left_paths:#?}"
+        );
+    }
+
+    // ---- dot-segment room_id: no HTTP request ever built from it (fix round 3, item 1) ----
+
+    #[tokio::test]
+    async fn a_dot_dot_joined_room_produces_no_http_request_control_a_normal_room_does() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"/leave$"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let cfg = test_cfg(format!("{}/matrix-client", server.uri()));
+        let http = reqwest::Client::new();
+        // Both rooms are joined and encrypted, so both would normally be
+        // left -- the only difference is the room key ".." on one of them.
+        // Room ids come from the homeserver's own /sync, so this fixture
+        // stands in for a homeserver (compromised, buggy, or malicious)
+        // handing back exactly that key.
+        let body = serde_json::json!({
+            "rooms": {
+                "join": {
+                    "..": {
+                        "state": { "events": [ {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}} ] },
+                        "timeline": { "events": [] },
+                    },
+                    "!normal-room:kubeclaw.example": {
+                        "state": { "events": [ {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}} ] },
+                        "timeline": { "events": [] },
+                    },
+                }
+            }
+        });
+
+        handle_rooms(&cfg, &http, &body).await;
+
+        let requests = server.received_requests().await.unwrap();
+        let left_paths: Vec<String> = requests.iter().map(|r| r.url.path().to_string()).collect();
+        let normal_path = format!(
+            "/matrix-client{}",
+            leave_url("", "!normal-room:kubeclaw.example").unwrap()
+        );
+        // Positive control: the normal room's leave request DOES go out --
+        // proving the assertion below is about the dot-segment specifically,
+        // not that handle_rooms stopped making requests altogether.
+        assert!(
+            left_paths.contains(&normal_path),
+            "the normal room must still be left: {left_paths:#?}"
+        );
+        // Exactly one request total: the room keyed ".." never produced a
+        // second one, since leave_url("", "..") returns None and leave_room
+        // bails before any URL is built.
+        assert_eq!(
+            requests.len(),
+            1,
+            "a room keyed \"..\" must never produce an HTTP request built from that room_id: {requests:#?}"
         );
     }
 }
