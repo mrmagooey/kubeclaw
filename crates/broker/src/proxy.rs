@@ -99,6 +99,25 @@ impl SecretStore for FileSecretStore {
     }
 }
 
+/// The one place `.redirect(Policy::none())` and `.no_proxy()` (spec E14)
+/// are set for every outbound `reqwest::Client` this crate's proxy ever
+/// dials upstream with. Both the shipped binary (`kubeclaw-broker.rs`'s
+/// `main()`) and the integration test harness (`tests/proxy.rs`'s
+/// `spawn_broker`) build their client starting from this, so there is
+/// exactly one place either setting could be forgotten -- not two
+/// independently hand-built clients that only agree because they were
+/// written identically.
+///
+/// Returns a `ClientBuilder`, not a built `Client`: a caller that needs an
+/// additional setting the production binary never should (the test
+/// harness's `.danger_accept_invalid_certs(true)`, trusting only its own
+/// freshly-minted self-signed cert) can still chain it before `.build()`.
+pub fn hardened_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
+
 /// Everything a running broker needs to serve a request. Constructed once
 /// at startup and shared (via `Arc`) across every connection.
 pub struct AppState {
@@ -191,7 +210,11 @@ fn opaque_error(
 ///   only ever trails the real ones rather than shadowing them -- but that
 ///   ordering is an undocumented contract a future field addition could
 ///   break. Escaping `=` and space makes the field unambiguous regardless
-///   of where it falls in the line.
+///   of where it falls in the line;
+/// - a literal NUL (`\0`) reaching a line-oriented log consumer (many
+///   truncate a record's visible text at the first NUL, C-string-style)
+///   would let a hostile value hide everything the broker formats after
+///   it -- `entry`/`dest`/`decision` included -- from whoever's reading.
 ///
 /// Escapes the escape character itself first, so a value that legitimately
 /// contains one of these two-character sequences (e.g. the literal text
@@ -202,6 +225,7 @@ fn escape_for_audit_line(s: &str) -> String {
         .replace('\r', "\\r")
         .replace('=', "\\=")
         .replace(' ', "\\ ")
+        .replace('\0', "\\0")
 }
 
 /// One line per request that reached this point with a resolved catalog
@@ -543,6 +567,25 @@ async fn proxy_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_for_audit_line_escapes_every_line_breaking_character() {
+        assert_eq!(escape_for_audit_line("plain"), "plain");
+        assert_eq!(escape_for_audit_line("a\\b"), "a\\\\b");
+        assert_eq!(escape_for_audit_line("a\nb"), "a\\nb");
+        assert_eq!(escape_for_audit_line("a\rb"), "a\\rb");
+        assert_eq!(escape_for_audit_line("a=b"), "a\\=b");
+        assert_eq!(escape_for_audit_line("a b"), "a\\ b");
+        // A NUL reaching a line-oriented log consumer would otherwise
+        // truncate everything after it (many such consumers stop at the
+        // first NUL, C-string-style) -- hiding the trusted entry/dest/
+        // decision fields `audit_line` appends after `principal`.
+        assert_eq!(escape_for_audit_line("a\0b"), "a\\0b");
+        // Escaping the escape character itself first means a value that
+        // legitimately contains the literal two-character text "\n" isn't
+        // conflated with an escaped real newline.
+        assert_eq!(escape_for_audit_line("a\\nb"), "a\\\\nb");
+    }
 
     #[test]
     fn bare_dotdot_segment_is_detected() {

@@ -433,6 +433,32 @@ impl Catalog {
     /// empty, this errors without checking anything else -- a missing
     /// declaration is never read as "nothing to protect" (spec E6).
     ///
+    /// Every `Range` entry in this catalog, in order. Private: the single
+    /// definition of "is this entry a Range" that `has_range_entries` and
+    /// `validate_ranges` both build on, so the two can never independently
+    /// drift -- see `has_range_entries`'s doc for why that matters.
+    fn range_entries(&self) -> Vec<&CatalogEntry> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.destination, Destination::Range { .. }))
+            .collect()
+    }
+
+    /// Whether this catalog has at least one `Range` entry -- the
+    /// predicate spec E6 hangs the mandatory `KUBECLAW_INTERNAL_RANGES`/
+    /// `KUBERNETES_SERVICE_HOST` requirement on. `pub` so a caller outside
+    /// this module (`kubeclaw-broker.rs`'s `main()`, deciding whether a
+    /// present-but-unparseable `KUBERNETES_SERVICE_HOST` must fail
+    /// startup) computes exactly the same thing `validate_ranges` does
+    /// below, instead of hand-copying a `matches!(.., Destination::Range
+    /// { .. })` check into another crate -- two independently typed copies
+    /// of the same match only agree because they were written identically,
+    /// and a future third `Destination` variant that should gate this
+    /// could silently update one site and not the other.
+    pub fn has_range_entries(&self) -> bool {
+        !self.range_entries().is_empty()
+    }
+
     /// Kept `pub` and standalone (not folded into `into_servable`) so a
     /// unit test can exercise the check itself, in isolation, against a
     /// `Catalog` built directly as a plain Rust value -- exactly what the
@@ -444,11 +470,7 @@ impl Catalog {
         internal_ranges: &[ipnet::Ipv4Net],
         api_server: Option<std::net::Ipv4Addr>,
     ) -> anyhow::Result<()> {
-        let range_entries: Vec<&CatalogEntry> = self
-            .entries
-            .iter()
-            .filter(|e| matches!(e.destination, Destination::Range { .. }))
-            .collect();
+        let range_entries = self.range_entries();
         if range_entries.is_empty() {
             return Ok(());
         }
@@ -1008,6 +1030,19 @@ mod tests {
         // anything.
         let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
         assert!(catalog.validate_ranges(&[], None).is_ok());
+    }
+
+    #[test]
+    fn has_range_entries_matches_a_catalog_with_a_range() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        assert!(catalog.has_range_entries());
+    }
+
+    #[test]
+    fn has_range_entries_is_false_for_a_host_only_catalog() {
+        // Positive control for the test above.
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(!catalog.has_range_entries());
     }
 
     #[test]

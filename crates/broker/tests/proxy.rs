@@ -283,12 +283,15 @@ async fn spawn_broker(
         secrets: Arc::new(FileSecretStore {
             base_dir: secret_dir.to_path_buf(),
         }),
-        http: reqwest::Client::builder()
+        // Starts from the same `.redirect(Policy::none())`/`.no_proxy()`
+        // builder the shipped binary uses (`kubeclaw-broker.rs`'s
+        // `build_http_client`), so there is exactly one definition of spec
+        // E14's two settings, not a hand-built test client that could
+        // silently drift from what production actually ships.
+        http: kubeclaw_broker::proxy::hardened_client_builder()
             // Trusting only our own freshly-minted, test-only self-signed
             // cert — never a production setting.
             .danger_accept_invalid_certs(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
             .build()
             .unwrap(),
     });

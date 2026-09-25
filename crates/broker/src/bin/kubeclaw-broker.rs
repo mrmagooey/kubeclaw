@@ -64,21 +64,15 @@ fn resolve_api_server(
 }
 
 /// The broker's one and only outbound `reqwest::Client`, built the same way
-/// in `main()` and in the `no_proxy` mutation test below so the test
-/// exercises the real construction rather than a copy of it that could
-/// drift out of sync.
+/// in `main()` and in the mutation tests below so those tests exercise the
+/// real construction rather than a copy of it that could drift out of
+/// sync. Delegates the actual `.redirect(Policy::none())`/`.no_proxy()`
+/// settings (spec E14) to `kubeclaw_broker::proxy::hardened_client_builder`,
+/// the one place those two settings are defined -- shared with
+/// `tests/proxy.rs`'s `spawn_broker`, which builds its own client starting
+/// from the same function.
 fn build_http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        // Spec E14: never follow a redirect (an upstream inside an
-        // approved range could otherwise redirect this secret-holding
-        // process to an in-cluster address) and never trust proxy
-        // environment variables (an HTTP_PROXY set in this process's env
-        // would hand every request to that proxy instead of the address
-        // that was actually checked). Both are one line on a builder this
-        // feature already touches.
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
+    kubeclaw_broker::proxy::hardened_client_builder().build()
 }
 
 #[tokio::main]
@@ -108,16 +102,14 @@ async fn main() -> anyhow::Result<()> {
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
     // from the well-known in-cluster env var -- not a setting an operator
-    // configures separately. `has_range_entries` determines whether a
-    // present-but-unparseable value is a hard startup error -- see
-    // `resolve_api_server`.
-    let has_range_entries = catalog
-        .entries
-        .iter()
-        .any(|e| matches!(e.destination, kubeclaw_broker::Destination::Range { .. }));
+    // configures separately. `Catalog::has_range_entries` (not a
+    // hand-copied `matches!` here) determines whether a present-but-
+    // unparseable value is a hard startup error -- see `resolve_api_server`
+    // and `Catalog::has_range_entries`'s doc for why this must be the same
+    // predicate `validate_ranges` uses, not an independently typed copy.
     let api_server = resolve_api_server(
         std::env::var("KUBERNETES_SERVICE_HOST").ok(),
-        has_range_entries,
+        catalog.has_range_entries(),
     )?;
     // Validated once here (fails closed before anything else happens if a
     // Range entry overlaps the deny-list or KUBECLAW_INTERNAL_RANGES is
@@ -303,5 +295,47 @@ mod tests {
         let resp =
             resp.expect("request must succeed -- it must never have gone via the bogus HTTP_PROXY");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    /// Spec E14, redirect half, at the level the shipped binary actually
+    /// builds its client. `tests/proxy.rs`'s
+    /// `a_redirect_from_upstream_is_returned_to_the_caller_unfollowed`
+    /// proves the broker as a whole never follows a redirect, but that
+    /// test exercises `spawn_broker`'s own client -- which, before this
+    /// fix round, was a separately hand-built `reqwest::Client` that
+    /// merely declared the same setting, not the client `main()` actually
+    /// constructs. Deleting `.redirect(Policy::none())` from
+    /// `build_http_client()` (or, now, from the
+    /// `hardened_client_builder()` it delegates to) would have left every
+    /// test in the workspace green. This test exercises `build_http_client`
+    /// directly, so a regression there is caught here regardless of
+    /// whether `spawn_broker`'s client construction ever drifts.
+    #[tokio::test]
+    async fn build_http_client_does_not_follow_a_redirect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "http://127.0.0.1:1/internal")],
+            )
+        });
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let client = build_http_client().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(axum::http::header::LOCATION).unwrap(),
+            "http://127.0.0.1:1/internal"
+        );
     }
 }
