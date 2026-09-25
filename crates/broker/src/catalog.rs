@@ -234,8 +234,19 @@ impl CatalogEntry {
     /// the entry id, still `/`-prefixed) against this entry's `cidr` and
     /// `ports` (spec E5/E7). Returns the resolved address, port, and
     /// whatever path segment follows -- `/`-prefixed, ready to use as the
-    /// upstream path. Panics if called on a `Host` entry: callers must
-    /// branch on `self.destination` first, exactly as `proxy_handler` does.
+    /// upstream path.
+    ///
+    /// Panics in two cases, both preconditions the production call path
+    /// guarantees and neither reachable from a request:
+    /// - called on a `Host` entry: callers must branch on `self.destination`
+    ///   first, exactly as `proxy_handler` does;
+    /// - `self.destination`'s `cidr` isn't a parseable IPv4 CIDR: safe only
+    ///   because the only public way to reach a servable entry at all is
+    ///   through `ServableCatalog`, which `Catalog::into_servable` hands out
+    ///   only after `validate_ranges` has already parsed (and validated)
+    ///   every `Range` entry's `cidr` -- see the module doc's Ruling 1. A
+    ///   `Catalog` built directly (as every test in this file does) skips
+    ///   that check and must not call this method with an unvalidated cidr.
     pub fn resolve_range_destination(
         &self,
         rest: &str,

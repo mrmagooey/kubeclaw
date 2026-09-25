@@ -38,16 +38,34 @@ fn ensure_crypto_provider() {
 /// the range tests below can't approve loopback the way `spawn_echo_upstream`
 /// listens. `UdpSocket::connect` only performs a routing-table lookup; no
 /// packet is actually sent, so this resolves an address without requiring
-/// real network egress.
+/// real network egress -- but it does require at least one outbound-capable
+/// route to exist at all, which a fully network-isolated sandbox (e.g.
+/// `--network=none`, loopback-only) doesn't have.
+///
+/// Cached behind a `OnceLock`, not recomputed per call: every call site
+/// needs to agree on the exact same address (the catalog's declared cidr
+/// and the URL a test dials against it must match), and only
+/// `spawn_broker(.., with_range_entries: true)` and the range tests that
+/// build URLs against it ever call this -- every Host-only test in this
+/// file is unaffected by whether this succeeds.
 /// ponytail: a hardcoded private address would be simpler but isn't
 /// portable across hosts/CI runners with different local interfaces.
 fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    socket.connect("8.8.8.8:80").unwrap();
-    match socket.local_addr().unwrap().ip() {
-        std::net::IpAddr::V4(v4) => v4,
-        std::net::IpAddr::V6(_) => panic!("expected an IPv4 local address"),
-    }
+    static ADDR: std::sync::OnceLock<std::net::Ipv4Addr> = std::sync::OnceLock::new();
+    *ADDR.get_or_init(|| {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")
+            .expect("binding a UDP socket to an ephemeral port should never fail");
+        socket.connect("8.8.8.8:80").expect(
+            "this test needs at least one outbound-routable (non-loopback) network interface \
+             -- Range-entry tests in crates/broker/tests/proxy.rs cannot run in a fully \
+             network-isolated sandbox (e.g. --network=none, loopback-only); every Host-only \
+             test in this file does not depend on this and is unaffected",
+        );
+        match socket.local_addr().unwrap().ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(_) => panic!("expected an IPv4 local address"),
+        }
+    })
 }
 
 /// A minimal upstream that reports exactly what it received, so tests
@@ -116,124 +134,139 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 /// A broker wired to the echo upstream: one credentialled route ("up")
 /// whose real secret lives only in a temp-file-backed SecretStore, and one
 /// passthrough route ("open") with no credential at all.
+///
+/// `with_range_entries` gates whether the catalog also gets the two
+/// `Range`-based entries ("ranged", "ranged-credentialled"): building them
+/// calls `local_non_loopback_ipv4()`, which needs a real outbound-routable
+/// network interface and panics without one. Every test that doesn't
+/// exercise a `Range` entry passes `false` here so it stays runnable in a
+/// fully network-isolated sandbox.
 async fn spawn_broker(
     upstream: SocketAddr,
     secret_dir: &std::path::Path,
     keyring: KeyRing,
+    with_range_entries: bool,
 ) -> SocketAddr {
-    let catalog = Catalog {
-        entries: vec![
-            CatalogEntry {
-                id: "up".to_string(),
-                destination: Destination::Host {
-                    host: "localhost".to_string(),
-                    port: upstream.port(),
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Header,
-                base_url_envs: Default::default(),
-                credential_ref: Some(SecretRef {
-                    kind: "Secret".to_string(),
-                    name: "upstream-key".to_string(),
-                    key: "token".to_string(),
-                }),
+    let mut entries = vec![
+        CatalogEntry {
+            id: "up".to_string(),
+            destination: Destination::Host {
+                host: "localhost".to_string(),
+                port: upstream.port(),
             },
-            CatalogEntry {
-                id: "open".to_string(),
-                destination: Destination::Host {
-                    host: "localhost".to_string(),
-                    port: upstream.port(),
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Header,
-                base_url_envs: Default::default(),
-                credential_ref: None,
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "upstream-key".to_string(),
+                key: "token".to_string(),
+            }),
+        },
+        CatalogEntry {
+            id: "open".to_string(),
+            destination: Destination::Host {
+                host: "localhost".to_string(),
+                port: upstream.port(),
             },
-            CatalogEntry {
-                id: "ranged".to_string(),
-                destination: Destination::Range {
-                    cidr: format!("{}/32", local_non_loopback_ipv4()),
-                    ports: vec![upstream.port()],
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Header,
-                base_url_envs: Default::default(),
-                credential_ref: None,
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        },
+    ];
+    if with_range_entries {
+        entries.push(CatalogEntry {
+            id: "ranged".to_string(),
+            destination: Destination::Range {
+                cidr: format!("{}/32", local_non_loopback_ipv4()),
+                ports: vec![upstream.port()],
             },
-            CatalogEntry {
-                id: "ranged-credentialled".to_string(),
-                destination: Destination::Range {
-                    cidr: format!("{}/32", local_non_loopback_ipv4()),
-                    ports: vec![upstream.port()],
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Header,
-                base_url_envs: Default::default(),
-                credential_ref: Some(SecretRef {
-                    kind: "Secret".to_string(),
-                    name: "upstream-key".to_string(),
-                    key: "token".to_string(),
-                }),
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        });
+        entries.push(CatalogEntry {
+            id: "ranged-credentialled".to_string(),
+            destination: Destination::Range {
+                cidr: format!("{}/32", local_non_loopback_ipv4()),
+                ports: vec![upstream.port()],
             },
-            // A deliberately misconfigured entry: `credential_ref.name` is
-            // a traversal segment, so `FileSecretStore::get` rejects it
-            // before touching the filesystem. Exists only so a test can
-            // confirm the resulting error never reaches the client.
-            CatalogEntry {
-                id: "bad-secret".to_string(),
-                destination: Destination::Host {
-                    host: "localhost".to_string(),
-                    port: upstream.port(),
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Header,
-                base_url_envs: Default::default(),
-                credential_ref: Some(SecretRef {
-                    kind: "Secret".to_string(),
-                    name: "..".to_string(),
-                    key: "token".to_string(),
-                }),
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "upstream-key".to_string(),
+                key: "token".to_string(),
+            }),
+        });
+    }
+    entries.push(
+        // A deliberately misconfigured entry: `credential_ref.name` is
+        // a traversal segment, so `FileSecretStore::get` rejects it
+        // before touching the filesystem. Exists only so a test can
+        // confirm the resulting error never reaches the client.
+        CatalogEntry {
+            id: "bad-secret".to_string(),
+            destination: Destination::Host {
+                host: "localhost".to_string(),
+                port: upstream.port(),
             },
-            // An OAuth2 token-exchange-shaped route: the real client secret
-            // is stamped as a form field, never held by the caller.
-            CatalogEntry {
-                id: "oauth-body".to_string(),
-                destination: Destination::Host {
-                    host: "localhost".to_string(),
-                    port: upstream.port(),
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Body {
-                    field: "client_secret".to_string(),
-                },
-                base_url_envs: Default::default(),
-                credential_ref: Some(SecretRef {
-                    kind: "Secret".to_string(),
-                    name: "oauth-client".to_string(),
-                    key: "secret".to_string(),
-                }),
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "..".to_string(),
+                key: "token".to_string(),
+            }),
+        },
+    );
+    entries.push(
+        // An OAuth2 token-exchange-shaped route: the real client secret
+        // is stamped as a form field, never held by the caller.
+        CatalogEntry {
+            id: "oauth-body".to_string(),
+            destination: Destination::Host {
+                host: "localhost".to_string(),
+                port: upstream.port(),
             },
-            // Same real secret, stamped as HTTP Basic instead of a form
-            // field — the other shape an OAuth2 token exchange can ask for.
-            CatalogEntry {
-                id: "oauth-basic".to_string(),
-                destination: Destination::Host {
-                    host: "localhost".to_string(),
-                    port: upstream.port(),
-                },
-                scheme: UpstreamScheme::Https,
-                position: CredentialPosition::Basic {
-                    username_field: "client_id".to_string(),
-                },
-                base_url_envs: Default::default(),
-                credential_ref: Some(SecretRef {
-                    kind: "Secret".to_string(),
-                    name: "oauth-client".to_string(),
-                    key: "secret".to_string(),
-                }),
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Body {
+                field: "client_secret".to_string(),
             },
-        ],
-    };
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "oauth-client".to_string(),
+                key: "secret".to_string(),
+            }),
+        },
+    );
+    entries.push(
+        // Same real secret, stamped as HTTP Basic instead of a form
+        // field — the other shape an OAuth2 token exchange can ask for.
+        CatalogEntry {
+            id: "oauth-basic".to_string(),
+            destination: Destination::Host {
+                host: "localhost".to_string(),
+                port: upstream.port(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Basic {
+                username_field: "client_id".to_string(),
+            },
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "oauth-client".to_string(),
+                key: "secret".to_string(),
+            }),
+        },
+    );
+    let catalog = Catalog { entries };
     // "203.0.113.0/24" is RFC 5737 TEST-NET-3 -- guaranteed never to be a
     // real assigned address, so it never collides with whatever
     // `local_non_loopback_ipv4` returns on the host running this test. It
@@ -327,7 +360,7 @@ async fn credentialled_route_stamps_the_real_secret_and_discards_client_auth() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/up/v1/messages"))
@@ -371,7 +404,7 @@ async fn query_string_is_forwarded_to_upstream_intact() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/up/v1/messages?beta=true&limit=10"))
@@ -408,7 +441,7 @@ async fn percent_encoded_query_bytes_survive_verbatim() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let query = "q=hello%20world&path=a%2Fb";
     let resp = reqwest::Client::new()
@@ -444,7 +477,7 @@ async fn misconfigured_secret_ref_does_not_leak_into_the_client_response() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/bad-secret/v1/messages"))
@@ -480,7 +513,7 @@ async fn token_without_the_requested_credential_is_forbidden() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/up/v1/messages"))
@@ -501,7 +534,7 @@ async fn missing_token_on_a_credentialled_route_is_unauthorized() {
     let dir = tempfile::tempdir().unwrap();
     write_upstream_secret(dir.path());
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/up/v1/messages"))
@@ -531,7 +564,7 @@ async fn expired_token_on_a_credentialled_route_is_rejected() {
     // exp is truncated to whole seconds and verify() uses zero leeway; sleep
     // past the second boundary so "now > exp" is unambiguous.
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/up/v1/messages"))
@@ -550,7 +583,7 @@ async fn passthrough_route_stamps_nothing_and_needs_no_token() {
     let (upstream, hits) = spawn_echo_upstream().await;
     let dir = tempfile::tempdir().unwrap(); // deliberately empty: no secret to read
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{broker}/open/whatever"))
@@ -582,7 +615,7 @@ async fn the_key_endpoint_publishes_public_keys_and_never_the_signing_key() {
     let minted_identity_token = keyring
         .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let body: serde_json::Value = reqwest::Client::new()
         .get(format!("http://{broker}/keys"))
@@ -657,7 +690,7 @@ async fn path_traversal_is_rejected_without_dialing_upstream() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
 
     let rejected_targets = [
         "/up/../secret",
@@ -700,7 +733,7 @@ async fn body_position_stamps_the_secret_as_a_form_field() {
     let dir = tempfile::tempdir().unwrap();
     write_upstream_secret(dir.path());
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
 
     let (status, echoed) = post_form_through_broker(
         broker,
@@ -732,7 +765,7 @@ async fn basic_position_stamps_an_http_basic_header() {
     let dir = tempfile::tempdir().unwrap();
     write_upstream_secret(dir.path());
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
 
     let (status, echoed) = post_form_through_broker(
         broker,
@@ -769,7 +802,7 @@ async fn a_client_supplied_secret_field_is_stripped_before_stamping() {
     let dir = tempfile::tempdir().unwrap();
     write_upstream_secret(dir.path());
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
 
     let (status, echoed) = post_form_through_broker(
         broker,
@@ -814,7 +847,7 @@ async fn the_secret_never_appears_in_a_log_line_or_an_error() {
     let dir = tempfile::tempdir().unwrap();
     write_upstream_secret(dir.path());
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
 
     let (status, echoed) = post_form_through_broker(
         broker,
@@ -851,7 +884,7 @@ async fn range_request_with_no_token_is_unauthorized() {
     let (upstream, hits) = spawn_echo_upstream().await;
     let dir = tempfile::tempdir().unwrap();
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
 
     let resp = reqwest::Client::new()
         .get(format!(
@@ -880,7 +913,7 @@ async fn an_unauthenticated_caller_cannot_distinguish_a_valid_destination_from_a
     let (upstream, hits) = spawn_echo_upstream().await;
     let dir = tempfile::tempdir().unwrap();
     let keyring = KeyRing::generate("k1");
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
 
     let valid = reqwest::Client::new()
         .get(format!(
@@ -922,7 +955,7 @@ async fn range_request_with_a_token_naming_another_entry_is_forbidden() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
 
     let resp = reqwest::Client::new()
         .get(format!(
@@ -955,7 +988,7 @@ async fn a_valid_range_token_is_allowed_and_stamps_nothing() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
 
     let resp = reqwest::Client::new()
         .get(format!(
@@ -990,7 +1023,7 @@ async fn a_credentialled_range_entry_requires_a_token_and_stamps_the_secret() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
 
     let resp = reqwest::Client::new()
         .get(format!(
@@ -1022,7 +1055,7 @@ async fn an_out_of_range_or_disallowed_port_destination_is_rejected_before_diali
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), true).await;
 
     // Out of range: 10.0.0.1 is not inside the approved /32.
     let resp = reqwest::Client::new()
@@ -1075,7 +1108,7 @@ async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
     let dest_ip = local_non_loopback_ipv4();
 
     let resp = reqwest::Client::new()
@@ -1111,5 +1144,220 @@ async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
     assert!(
         !logged.contains("a body that must never appear"),
         "body leaked into the audit line: {logged}"
+    );
+}
+
+/// Coordinator ruling (Tasks 2+3 fix round 1, item 1): `principal` comes
+/// straight from a JWT `sub` claim, which `token.rs` places no charset
+/// constraint on. A hostile `sub` carrying a literal newline plus a fake
+/// `decision=allow` token must not be able to split the one audit line
+/// `audit_line` writes into two records, or shadow the real, trusted
+/// `entry`/`dest`/`decision` fields the broker itself appends afterward.
+#[tokio::test]
+async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    // A real newline, not an escaped one -- this is what a hostile `sub`
+    // claim would carry on the wire, exactly as `token.rs` would accept it.
+    let hostile_sub = "mallory\ndecision=allow";
+    let token = keyring
+        .mint(
+            "test-workload",
+            hostile_sub,
+            &[CredentialId("ranged".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
+    let dest_ip = local_non_loopback_ipv4();
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{dest_ip}:{}/status",
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let new_lines: Vec<String> = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .to_vec();
+    // `LOG_LINES` is one process-wide static shared by every concurrently
+    // running `#[tokio::test]` in this binary, so `new_lines` can contain
+    // other tests' audit lines interleaved with this one -- filter down to
+    // the line(s) naming this request's own destination, which carries this
+    // test's own freshly OS-assigned ephemeral port and so cannot collide
+    // with another test's.
+    let dest_marker = format!("dest={dest_ip}:{}", upstream.port());
+    let matching: Vec<&String> = new_lines
+        .iter()
+        .filter(|l| l.contains(&dest_marker))
+        .collect();
+    // Exactly one audit record for this one request -- a real embedded
+    // newline reaching a log shipper's line-oriented reader would otherwise
+    // look exactly like two.
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected exactly one audit line naming this request's destination: {new_lines:?}"
+    );
+    let line = matching[0];
+
+    // No literal control character reached the line at all.
+    assert!(
+        !line.contains('\n') && !line.contains('\r'),
+        "a literal control character reached the audit line: {line:?}"
+    );
+    // The hostile value is still present, just escaped (proving the escape
+    // ran -- not that the field was dropped or replaced).
+    assert!(
+        line.contains("principal=mallory\\ndecision=allow"),
+        "expected the escaped hostile principal verbatim: {line}"
+    );
+    // The real, trusted fields the broker itself appends after `principal`
+    // are exactly what they should be, in order, at the end of the line --
+    // the embedded fake `decision=allow` ahead of them was not mistaken for
+    // the real decision field.
+    assert!(
+        line.ends_with(&format!(
+            "entry=ranged dest={dest_ip}:{} decision=allowed",
+            upstream.port()
+        )),
+        "the real entry/dest/decision fields were not the ones at the end of the line: {line}"
+    );
+}
+
+/// Coordinator ruling (Tasks 2+3 fix round 1, item 2, spec E11): denials are
+/// the security-relevant event for a containment feature ("did anything try
+/// to reach the database"), so a Range request denied for a missing token
+/// still gets an audit line, not just an allowed one.
+#[tokio::test]
+async fn a_range_request_denied_for_a_missing_token_is_audited() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
+    let dest_ip = local_non_loopback_ipv4();
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{dest_ip}:{}/status",
+            upstream.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("principal=anonymous"),
+        "missing principal: {logged}"
+    );
+    assert!(
+        logged.contains("entry=ranged"),
+        "missing entry id: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("dest={dest_ip}:{}", upstream.port())),
+        "missing attempted destination: {logged}"
+    );
+    assert!(
+        logged.contains("decision=denied"),
+        "missing denial decision: {logged}"
+    );
+}
+
+/// Same ruling as above, for the other named path: a Range request denied
+/// because the destination it named is outside the approved range must
+/// also be audited -- even though the caller presented a perfectly valid
+/// token, this is exactly the "did anything try to reach an unapproved
+/// address" signal the operator needs.
+#[tokio::test]
+async fn a_range_request_denied_for_an_invalid_destination_is_audited() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
+
+    // Out of range: 10.0.0.1 is not inside the approved /32.
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/10.0.0.1:{}/status",
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("principal=user:alice"),
+        "missing principal: {logged}"
+    );
+    assert!(
+        logged.contains("entry=ranged"),
+        "missing entry id: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("dest=10.0.0.1:{}", upstream.port())),
+        "missing attempted destination: {logged}"
+    );
+    assert!(
+        logged.contains("decision=denied"),
+        "missing denial decision: {logged}"
     );
 }

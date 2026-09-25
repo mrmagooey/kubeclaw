@@ -177,19 +177,61 @@ fn opaque_error(
     (status, public_message).into_response()
 }
 
-/// One line per allowed request (spec E11): principal, entry id,
-/// destination address and port, and the decision — never a body, never a
-/// token. `"anonymous"` covers the one case with no principal to report: a
-/// `Host` entry with no `credential_ref`, which needs no token at all
-/// (`auth_required()` is false) and so never produces a `Claims`.
-fn audit_line(principal: &str, entry_id: &str, host: &str, port: u16, decision: &str) {
+/// Escapes the two characters that would let attacker-influenced text
+/// (`principal`, sourced from a JWT `sub` claim that `token.rs` places no
+/// charset constraint on; or `dest`, sourced from an unauthenticated
+/// caller's raw request path in a denial audit line) break the "one audit
+/// line per request" invariant `audit_line` exists to guarantee (spec E11):
+/// a literal `\n`/`\r` in either field would otherwise let a single log
+/// call emit what looks like a second, fully attacker-controlled record.
+/// Escapes the escape character itself first, so a value that legitimately
+/// contains the literal two-character sequence `\n` is never conflated with
+/// an escaped real newline.
+fn escape_for_audit_line(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// One line per request that reached this point with a resolved catalog
+/// entry (spec E11): principal, entry id, destination, and the decision —
+/// never a body, never a token. Every request that resolves to a `Range`
+/// entry gets one line regardless of outcome (`"allowed"` or `"denied"`);
+/// a `Host` entry currently only logs `"allowed"` (its denials already go
+/// through `opaque_error`, and containment risk is what motivates auditing
+/// every attempt here, not the long-established Host/credential path).
+///
+/// `"anonymous"` covers every case with no principal to report: a `Host`
+/// entry with no `credential_ref` (no token needed at all), and a `Range`
+/// denial before a token was ever verified (no token presented, or the one
+/// presented didn't verify) -- there is no `Claims` to take a `sub` from in
+/// either case.
+///
+/// `principal` and `dest` are escaped via `escape_for_audit_line` before
+/// formatting; `entry_id` is operator-authored (a catalog id), never
+/// request-controlled, so it isn't.
+fn audit_line(principal: &str, entry_id: &str, dest: &str, decision: &str) {
+    let principal = escape_for_audit_line(principal);
+    let dest = escape_for_audit_line(dest);
     let line = format!(
-        "kubeclaw-broker: audit principal={principal} entry={entry_id} dest={host}:{port} decision={decision}"
+        "kubeclaw-broker: audit principal={principal} entry={entry_id} dest={dest} decision={decision}"
     );
     if let Some(sink) = LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
     eprintln!("{line}");
+}
+
+/// Best-effort, unvalidated extraction of the leading `<ip>:<port>` segment
+/// a `Range` request named, for a denial audit line only -- mirrors the
+/// trimming `resolve_range_destination` does before it parses, without any
+/// of the validation. Used when a request is denied before (or by)
+/// destination resolution, so the audit trail can still answer "what did
+/// this caller attempt to reach" even though the broker never treated that
+/// attempt as a real, validated destination.
+fn raw_range_target(upstream_path: &str) -> &str {
+    let trimmed = upstream_path.strip_prefix('/').unwrap_or(upstream_path);
+    trimmed.split_once('/').map_or(trimmed, |(seg, _)| seg)
 }
 
 async fn proxy_handler(
@@ -223,24 +265,56 @@ async fn proxy_handler(
     // see the module doc. Resolved before destination resolution below, so
     // an unauthenticated caller never learns anything about an approved
     // range (which addresses/ports it covers) from the shape of the error.
+    //
+    // `is_range_entry` also scopes the denial audit lines below (spec E11,
+    // coordinator ruling on Tasks 2+3 fix round 1): a containment feature's
+    // denials are the security-relevant events an operator needs ("did
+    // anything try to reach the database"), so every Range-entry request
+    // gets an audit line regardless of outcome. The pre-existing Host path
+    // is unchanged -- its denials still go through `opaque_error` only.
+    let is_range_entry = matches!(entry.destination, Destination::Range { .. });
     let mut principal: Option<String> = None;
     if entry.auth_required() {
         let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+            if is_range_entry {
+                audit_line(
+                    "anonymous",
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                );
+            }
             return (StatusCode::UNAUTHORIZED, "missing capability token").into_response();
         };
         let claims = match state.keyring.verify(token) {
             Ok(c) => c,
             Err(e) => {
+                if is_range_entry {
+                    audit_line(
+                        "anonymous",
+                        &entry.id,
+                        raw_range_target(&upstream_path),
+                        "denied",
+                    );
+                }
                 return opaque_error(
                     StatusCode::UNAUTHORIZED,
                     format!("token verification failed: {e}"),
                     "invalid token",
-                )
+                );
             }
         };
         // Fail closed: a *valid* token is necessary but not sufficient — it
         // must specifically name this catalog entry's credential id.
         if !claims.creds.iter().any(|c| c == &entry.id) {
+            if is_range_entry {
+                audit_line(
+                    &claims.sub,
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                );
+            }
             return opaque_error(
                 StatusCode::FORBIDDEN,
                 format!(
@@ -261,11 +335,17 @@ async fn proxy_handler(
         Destination::Range { .. } => match entry.resolve_range_destination(&upstream_path) {
             Ok((addr, port, rest)) => (addr.to_string(), port, rest),
             Err(e) => {
+                audit_line(
+                    principal.as_deref().unwrap_or("anonymous"),
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                );
                 return opaque_error(
                     StatusCode::FORBIDDEN,
                     format!("entry '{}': destination rejected: {e:?}", entry.id),
                     "destination not allowed",
-                )
+                );
             }
         },
     };
@@ -395,8 +475,7 @@ async fn proxy_handler(
     audit_line(
         principal.as_deref().unwrap_or("anonymous"),
         &entry.id,
-        &dial_host,
-        dial_port,
+        &format!("{dial_host}:{dial_port}"),
         "allowed",
     );
 
