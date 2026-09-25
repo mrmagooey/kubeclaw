@@ -37,3 +37,9 @@ cron = "0.12"
 [dev-dependencies]
 testcontainers = "0.23"
 testcontainers-modules = { version = "0.11", features = ["postgres"] }
+# Fix round 1 (migration 0019's NOTICE-leak regression test): captures the
+# NOTICE sqlx relays through `tracing` (target "sqlx::postgres::notice")
+# into a buffer this crate's own test can assert on, instead of stdout.
+# Same version pin crates/coordinator/Cargo.toml already uses for the
+# identical capturing-subscriber pattern (tests/origination.rs).
+tracing-subscriber = "0.3"

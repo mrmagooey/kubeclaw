@@ -101,6 +101,24 @@ fn initial_next_fire_at(trigger: &Trigger) -> anyhow::Result<DateTime<Utc>> {
 /// model-supplied and therefore injectable (M2a spec §6.1's security
 /// crux). `next_fire_at` is computed here, not accepted as an argument, so
 /// a caller cannot desynchronize it from `trigger`.
+///
+/// Fix round 1 (TOCTOU): runs inside a transaction that takes the SAME
+/// `channel_instance:<id>` advisory lock `kubeclaw_store::registry`'s
+/// `put_channel_instance`/`rotate_channel_instance_credential`/
+/// `delete_channel_instance` all take, using the identical key derivation
+/// (`format!("channel_instance:{id}")` -> `hashtextextended`), BEFORE the
+/// INSERT. `schedule.channel_instance_id` carries no FK (migration 0008
+/// dropped it), so without this lock a schedule could be inserted in the
+/// window between `delete_channel_instance`'s own EXISTS-schedule check
+/// and its commit, observing "not in use" and then immediately becoming
+/// the schedule that IS in use against an instance already gone (or about
+/// to be). Taking the same lock here serializes this insert against any
+/// concurrent delete/rotate/put of the same instance: either this
+/// transaction commits first and the delete's EXISTS check (also taken
+/// under the same lock, in its own transaction) sees the new row and
+/// refuses, or the delete commits first and this insert simply targets an
+/// id that's already gone (existing behavior for scheduling against an
+/// unknown/deleted channel -- unrelated to this fix).
 pub async fn create_schedule(
     pool: &PgPool,
     principal: PrincipalId,
@@ -122,6 +140,12 @@ pub async fn create_schedule(
     // created at all.
     let payload = scrub_nul_str(payload);
 
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_instance:{channel_instance}"))
+        .execute(&mut *tx)
+        .await?;
+
     let id: uuid::Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO schedule
@@ -138,9 +162,10 @@ pub async fn create_schedule(
     .bind(cron_expr)
     .bind(run_at)
     .bind(next_fire_at)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(ScheduleId(id))
 }
 

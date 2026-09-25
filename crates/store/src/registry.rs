@@ -609,6 +609,21 @@ pub async fn rotate_channel_instance_credential(
 /// references this instance -- checked and refused BEFORE either delete
 /// runs, inside the same transaction, so a live schedule can never observe
 /// its channel_instance's bindings vanish out from under it.
+///
+/// Fix round 1 (TOCTOU): the EXISTS-schedule check above and this whole
+/// delete run under the `channel_instance:<id>` advisory lock taken at the
+/// top of this function. That lock is what actually closes the race, not
+/// the transaction boundary alone -- `crate::schedule::create_schedule`
+/// takes the SAME lock (same key derivation) before its own INSERT, so a
+/// concurrent schedule creation for this instance is serialized against
+/// this delete rather than merely reading a stale "not in use" verdict:
+/// either it commits first and this function's EXISTS check sees it and
+/// refuses, or this delete commits first and that insert targets an id
+/// that's already gone. Before this fix, `create_schedule` took no lock at
+/// all (`schedule.channel_instance_id` carries no FK -- migration 0008
+/// dropped it), so a schedule could be inserted in the window between the
+/// EXISTS check and this transaction's commit, becoming exactly the kind
+/// of orphaned reference this check exists to prevent.
 pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")

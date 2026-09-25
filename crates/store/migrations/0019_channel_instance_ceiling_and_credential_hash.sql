@@ -22,23 +22,44 @@ ALTER TABLE channel_instance DROP COLUMN ceiling_role_id;
 -- block every OTHER unrelated schema change bundled into the same deploy,
 -- and losing a plaintext test/dev credential is a much smaller blast
 -- radius than losing a real digest-pinned tool image).
+--
+-- Fix round 1 (security): the offending value here, before this migration
+-- runs, is the LIVE PLAINTEXT bearer secret -- unlike 0018's `image`
+-- column, this is not safe to print. The `offender` cursor below is
+-- declared to select `id` ONLY, never `credential_ref`: there is no
+-- variable anywhere in this block bound to the credential's value, so
+-- there is nothing for a `RAISE`/`format()` call to leak even by mistake.
+-- Only the instance id is ever appended to `offenders`, capped at the
+-- first 20 with an exact "...and N more" tail, mirroring 0018's own
+-- offender-summary shape.
 DO $$
 DECLARE
     offender RECORD;
+    offenders text := '';
     offender_count int := 0;
+    shown_count int := 0;
+    max_shown constant int := 20;
 BEGIN
     FOR offender IN
-        SELECT id, credential_ref FROM channel_instance
+        SELECT id FROM channel_instance
             WHERE credential_ref IS NOT NULL
               AND credential_ref !~ '^[a-f0-9]{64}$'
         ORDER BY id
     LOOP
         offender_count := offender_count + 1;
-        RAISE NOTICE 'migration 0019: nulling channel_instance % -- credential_ref is not a 64-hex digest (was: %)',
-            offender.id, offender.credential_ref;
+        IF shown_count < max_shown THEN
+            offenders := offenders || format(E'\n  - %s', offender.id);
+            shown_count := shown_count + 1;
+        END IF;
     END LOOP;
 
+    IF offender_count > shown_count THEN
+        offenders := offenders || format(E'\n  ...and %s more', offender_count - shown_count);
+    END IF;
+
     IF offender_count > 0 THEN
+        RAISE NOTICE 'migration 0019: nulling % channel_instance row(s) whose credential_ref is not a 64-hex digest (values are never logged -- they may be live bearer secrets):%',
+            offender_count, offenders;
         UPDATE channel_instance
             SET credential_ref = NULL
             WHERE credential_ref IS NOT NULL

@@ -2,9 +2,40 @@ use argon2::password_hash::PasswordVerifier;
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::sync::{Arc, Mutex};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ContainerAsync;
+
+/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
+/// lines into a shared buffer instead of stdout. Same shape as
+/// `crates/coordinator/tests/origination.rs`'s identical
+/// `CapturingWriter` (duplicated rather than shared -- each `tests/` file
+/// compiles as its own crate and this repo has no shared `tests/support`
+/// module). Used by the fix-round-1 regression test below to assert on
+/// sqlx's relayed NOTICE text (sqlx logs `NoticeResponse` at target
+/// `"sqlx::postgres::notice"`, `tracing::Level::INFO` for a plain
+/// `RAISE NOTICE`) rather than on nothing -- the alternative would be
+/// unable to prove a secret was NOT logged.
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
 
 /// Starts a fresh Postgres container and returns its connection URL, without
 /// opening an in-process connection. Used by tests that need to hand the
@@ -1091,13 +1122,37 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
     .await
     .expect("insert pre-0019 hashed channel_instance");
 
+    // A distinctive, grep-able stand-in for a live bearer secret -- never a
+    // string that could plausibly appear in the migration's OWN literal
+    // text (unlike, say, "not-a-hash-at-all"), so the assertion below
+    // proves the value is absent from the log for the right reason.
+    let live_plaintext_secret = "super-secret-live-bearer-credential-must-never-be-logged";
     sqlx::query(
         "INSERT INTO channel_instance (id, type, config, credential_ref) \
-         VALUES ('inst-plaintext', 'hashcred', '{}'::jsonb, 'not-a-hash-at-all')",
+         VALUES ('inst-plaintext', 'hashcred', '{}'::jsonb, $1)",
     )
+    .bind(live_plaintext_secret)
     .execute(&pool)
     .await
     .expect("insert pre-0019 plaintext channel_instance (accepted -- no CHECK exists yet)");
+
+    // Fix round 1 (security): migration 0019's nulling loop must never
+    // write the plaintext credential_ref into the Postgres server log.
+    // sqlx relays every NOTICE through `tracing` at target
+    // "sqlx::postgres::notice" (`crates/store/tests/migrations.rs`'s own
+    // `CapturingWriter`, mirroring `tests/origination.rs`'s), so installing
+    // a capturing subscriber for the duration of the migration run and
+    // asserting the secret is absent from it directly observes what would
+    // otherwise land in the server log -- not just an inference from the
+    // SQL text. Mutation that must make this fail: put `offender.credential_ref`
+    // (or any bound variable carrying it) back into the `RAISE NOTICE`
+    // format string.
+    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturingWriter(log_buf.clone()))
+        .with_ansi(false)
+        .finish();
+    let _tracing_guard = tracing::subscriber::set_default(subscriber);
 
     let mut up_to_0019 = sqlx::migrate!("./migrations");
     up_to_0019.migrations = up_to_0019
@@ -1109,6 +1164,14 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
         .into();
     up_to_0019.run(&pool).await.expect(
         "migration 0019 must apply cleanly, nulling the offending row rather than aborting",
+    );
+
+    drop(_tracing_guard);
+    let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    assert!(
+        !log.contains(live_plaintext_secret),
+        "migration 0019's NOTICE must never contain the plaintext credential_ref -- it is a live \
+         bearer secret, not safe to write to the Postgres server log; captured log: {log}"
     );
 
     // Positive control first: the hashed row must be untouched.

@@ -400,3 +400,70 @@ async fn schedule_trigger_kind_must_match_its_populated_columns() {
         "trigger_kind='one_shot' must carry run_at, not cron_expr, per the CHECK constraint"
     );
 }
+
+/// Fix round 1 (TOCTOU) regression test. `delete_channel_instance`
+/// (`kubeclaw_store::registry`) refuses to delete while a `schedule` row
+/// references the instance, checked via `EXISTS` under the
+/// `channel_instance:<id>` advisory lock -- but `schedule.channel_instance_id`
+/// carries no FK (migration 0008 dropped it), so before this fix
+/// `create_schedule` took no lock at all, and a schedule could be inserted
+/// in the window between that EXISTS check and the delete's commit.
+///
+/// A fully deterministic interleaving against a real concurrent
+/// `delete_channel_instance` is hard to force from outside the two
+/// connections involved, so this test observes the mechanism directly
+/// instead: holding the SAME advisory lock open on one connection (without
+/// committing) must block a concurrent `create_schedule` call (which runs
+/// on a second, independent pool connection) until the lock is released.
+/// Mutation that must make this fail: remove the
+/// `pg_advisory_xact_lock`/transaction from `create_schedule` -- the
+/// spawned task would then finish almost immediately, well before the
+/// `is_finished()` check below, because it never contended for the lock at
+/// all.
+#[tokio::test]
+async fn create_schedule_blocks_while_the_channel_instances_advisory_lock_is_held() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-lock").await;
+    let principal = seed_admin(&pool, "lock-admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    // Hold the exact same advisory lock create_schedule/delete_channel_instance
+    // take (same key derivation), on its own connection, without committing.
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("channel_instance:chan-lock")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire advisory lock");
+
+    let pool2 = pool.clone();
+    let handle = tokio::spawn(async move {
+        create_schedule(
+            &pool2,
+            principal,
+            "chan-lock",
+            "C-lock",
+            "payload",
+            Trigger::OneShot(Utc::now() + chrono::Duration::seconds(60)),
+        )
+        .await
+    });
+
+    // create_schedule must still be blocked shortly after: it cannot have
+    // taken the same advisory lock while lock_tx holds it open.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !handle.is_finished(),
+        "create_schedule must block on the channel_instance advisory lock while it is held \
+         elsewhere -- if it already finished, it never took the lock at all"
+    );
+
+    // Release the lock; create_schedule must now proceed and succeed.
+    lock_tx.commit().await.expect("release advisory lock");
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("create_schedule must complete shortly after the lock is released")
+        .expect("task join")
+        .expect("create_schedule must succeed once the lock is free");
+}
