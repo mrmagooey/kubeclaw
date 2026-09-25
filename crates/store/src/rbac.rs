@@ -18,16 +18,22 @@ use crate::PrincipalId;
 /// JIT usernames are `"{provider}:{subject}"`, which contain `:` and are
 /// never validated by this function; they are written directly by
 /// `resolve_or_provision_oidc`, never through `create_user`. This charset
-/// applies only to locally-created users going through this API, and
-/// mirrors the one existing precedent for a reserved, safe charset in this
-/// codebase -- the manifest name pattern (`crates/proto/schemas/manifest-
-/// tool.schema.json`'s `^[a-z0-9_]+$`) -- rather than inventing a second,
-/// looser one.
+/// applies only to locally-created users going through this API.
+///
+/// Lowercase ASCII letters, digits, `_`, `-`, and `.` -- widened from an
+/// initial `[a-z0-9_]`-only draft (mirroring the manifest name pattern,
+/// `crates/proto/schemas/manifest-tool.schema.json`'s `^[a-z0-9_]+$`) once
+/// spec review pointed out that existing seeded and e2e usernames already
+/// use hyphens (`e2e-local-admin`, `e2e-registry-admin`): a charset this
+/// function itself would reject on `create_user` must not be narrower than
+/// names the rest of the system already produces. Still excludes `:` and
+/// `/`, which stay reserved for OIDC/channel-provider namespacing
+/// elsewhere in this crate.
 pub fn valid_username(username: &str) -> bool {
     !username.is_empty()
-        && username
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && username.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' || c == '.'
+        })
 }
 
 /// Shared password validation + Argon2id hashing (A17: "password hashing
@@ -81,7 +87,7 @@ pub async fn create_user(
 ) -> anyhow::Result<CreateUserOutcome> {
     if !valid_username(username) {
         return Err(InvalidUserInput(format!(
-            "{username:?} is not a valid username (must be non-empty, lowercase alphanumeric/underscore only)"
+            "{username:?} is not a valid username (must be non-empty, lowercase alphanumeric, '_', '-', or '.' only)"
         ))
         .into());
     }
@@ -128,13 +134,17 @@ mod tests {
     use argon2::PasswordVerifier;
 
     #[test]
-    fn valid_username_accepts_lowercase_alnum_underscore_and_rejects_everything_else() {
+    fn valid_username_accepts_lowercase_alnum_dash_dot_underscore_and_rejects_everything_else() {
         assert!(valid_username("alice"));
         assert!(valid_username("alice_2"));
+        assert!(valid_username("alice-2"));
+        assert!(valid_username("a.b"));
+        assert!(valid_username("e2e-local-admin"));
         assert!(!valid_username(""));
         assert!(!valid_username("Alice"));
-        assert!(!valid_username("alice-2"));
-        assert!(!valid_username("alice.bob"));
+        assert!(!valid_username("alice bob"));
+        assert!(!valid_username("alice:bob"));
+        assert!(!valid_username("alice/bob"));
     }
 
     #[test]

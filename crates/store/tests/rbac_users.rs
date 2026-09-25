@@ -30,13 +30,17 @@ async fn test_pool() -> (
 }
 
 #[test]
-fn valid_username_accepts_lowercase_alnum_underscore_and_rejects_everything_else() {
+fn valid_username_accepts_lowercase_alnum_dash_dot_underscore_and_rejects_everything_else() {
     assert!(valid_username("alice"));
     assert!(valid_username("alice_2"));
+    assert!(valid_username("alice-2"));
+    assert!(valid_username("a.b"));
+    assert!(valid_username("e2e-local-admin"));
     assert!(!valid_username(""));
     assert!(!valid_username("Alice"));
-    assert!(!valid_username("alice-2"));
-    assert!(!valid_username("alice.bob"));
+    assert!(!valid_username("alice bob"));
+    assert!(!valid_username("alice:bob"));
+    assert!(!valid_username("alice/bob"));
 }
 
 #[tokio::test]
