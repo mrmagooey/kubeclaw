@@ -1,11 +1,12 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-24. **Branch state:** `v2` holds M1,
-M2a, M2b, M2c, context-window management with its follow-up fixes, M2d part 1
-(Matrix channel, merged at `9f90bfb`), and M2d part 2 (findings retention,
-merged at `7677b1b`). `feat/v2-m2d-egress` (branched from `v2` at `7677b1b`,
-not yet merged) holds M2d part 3 (CIDR-scoped egress), complete as of this
-update.
+**Written:** 2026-09-15, updated 2026-09-25. **Branch state:** `v2` holds M1,
+M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
+M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
+merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
+`feat/v2-registry` (branched from `v2` at `ed63ee7`, not merged) holds registry
+cycle 1; the registry milestone merges only once cycle 2 lands (§5g). M2e
+piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -77,7 +78,7 @@ Plus a follow-up that shaped the whole security design:
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
 | **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
 | **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
-| **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Complete on `feat/v2-m2d-egress`** (not yet merged to `v2`) |
+| **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Merged to `v2`** at `ed63ee7` |
 | **Registry cycle 1** | Manifest registration: admin REST + `kubeclaw-admin registry` for tool/capability/channel manifests (`docs/specs/2026-09-24-v2-registry-manifests.md`) | **Complete on `feat/v2-registry`** (not yet merged to `v2` — cycle 2 is a hard pre-condition, see §5g) |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
@@ -631,7 +632,7 @@ accepted risks.
 
 ### 5e. M2d part 3 — CIDR-scoped egress: **complete**
 `docs/specs/2026-09-24-v2-m2d-egress.md`, all tasks, on
-`feat/v2-m2d-egress` (not yet merged to `v2`). `CatalogEntry` gains a
+`feat/v2-m2d-egress`, merged to `v2` at `ed63ee7`. `CatalogEntry` gains a
 `destination` enum -- `Host{host,port}` (today's single-server shape,
 unchanged wire format) or `Range{cidr,ports}` -- enforced as a schema-level
 `oneOf` union so a mixed entry or a stray `auth_required` key is rejected
