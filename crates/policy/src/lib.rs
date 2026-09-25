@@ -9,6 +9,6 @@ mod resource;
 mod sql;
 
 pub use engine::{AuthzRequest, Decision, PolicyEngine};
-pub use permission::{Grant, PermissionSet, Verb};
+pub use permission::{dominates, Grant, PermissionSet, Verb, SUPERUSER};
 pub use resource::ResourceRef;
 pub use sql::SqlPolicyEngine;

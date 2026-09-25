@@ -83,6 +83,200 @@ impl PermissionSet {
     }
 }
 
+/// The one permission that dominates every verb and every kind (A11): the
+/// bootstrap admin's own grant (`crates/store/src/seed.rs` mints exactly
+/// this). Containment of this literal grant in an actor's effective set is
+/// what lets a superuser mint the system's very first `invoke` grant --
+/// without this carve-out, pure same-verb subsumption deadlocks the
+/// bootstrap admin, which holds only `(Admin, "admin:*")`: verbs are
+/// independent (see `allows`'s `g.verb == verb` check) and kinds never
+/// cross (`resource::matches_pattern`), so no dominance check built only
+/// on subsumption could ever let it grant an `invoke` permission to anyone,
+/// including itself.
+pub const SUPERUSER: (Verb, &str) = (Verb::Admin, "admin:*");
+
+/// True iff `actor`'s effective grants "dominate" `target`'s (A9/A10/A11):
+/// every administration-widening action this project guards (a role's
+/// permission set, a target user's grants) requires this to hold before
+/// the actor may act.
+///
+/// Two ways to dominate:
+/// 1. **Superuser carve-out (A11):** `actor` holds the literal `SUPERUSER`
+///    grant `(Admin, "admin:*")`. Dominates everything, including another
+///    superuser's grants -- by construction: `target` holding the literal
+///    `SUPERUSER` grant can only be matched by `actor` ALSO holding it
+///    literally (`resource::matches_pattern("admin:*", "admin:*")`
+///    requires the pattern's own name to be exactly `"*"`, which only the
+///    literal grant supplies), so "a superuser target is dominated only by
+///    a superuser" falls out of the general rule below with no special
+///    case.
+/// 2. **Same-verb, same-kind subsumption (A9/A10) otherwise:** every
+///    `(verb, resource)` grant `target` holds must be covered by some
+///    `actor` grant of the SAME verb whose resource pattern subsumes it,
+///    via the existing `resource::matches_pattern(actor_pattern,
+///    target_pattern)` -- treating `target`'s pattern as the "concrete"
+///    side is exactly right: `matches_pattern` only ever compares kind
+///    equality and `actor_name == "*" || actor_name == target_name`, which
+///    is precisely "does `actor`'s pattern subsume `target`'s".
+///
+/// An empty `target` (e.g. a brand-new user, or a role with no permissions
+/// yet) is trivially dominated by anything -- `all()` over zero elements is
+/// `true`, matching A10's "user create needs no guard: a new user has zero
+/// grants."
+///
+/// This carve-out applies ONLY here, not to `authorize()` or
+/// `PermissionSet::effective`/`allows`: holding `SUPERUSER` still grants no
+/// `invoke` on any tool through the ordinary turn path.
+pub fn dominates(actor: &PermissionSet, target: &PermissionSet) -> bool {
+    let actor_is_superuser = actor
+        .0
+        .iter()
+        .any(|g| g.verb == SUPERUSER.0 && g.resource.0 == SUPERUSER.1);
+    if actor_is_superuser {
+        return true;
+    }
+    target.0.iter().all(|t| {
+        actor
+            .0
+            .iter()
+            .any(|a| a.verb == t.verb && resource::matches_pattern(&a.resource.0, &t.resource.0))
+    })
+}
+
+#[cfg(test)]
+mod dominates_tests {
+    use super::*;
+
+    fn grants(pairs: &[(Verb, &str)]) -> PermissionSet {
+        PermissionSet(
+            pairs
+                .iter()
+                .map(|(v, r)| Grant {
+                    verb: *v,
+                    resource: ResourceRef(r.to_string()),
+                })
+                .collect(),
+        )
+    }
+
+    /// Positive control for the carve-out itself.
+    #[test]
+    fn superuser_dominates_an_unrelated_invoke_grant() {
+        let actor = grants(&[SUPERUSER]);
+        let target = grants(&[(Verb::Invoke, "tool:x")]);
+        assert!(dominates(&actor, &target));
+    }
+
+    /// A11's own named mutation (spec §5): replace the `SUPERUSER`
+    /// containment check with pure same-verb subsumption -- i.e. delete
+    /// the `if actor_is_superuser { return true; }` early return and fall
+    /// straight into the subsumption loop. Under that mutation, the
+    /// bootstrap admin (holding ONLY `(Admin, "admin:*")`) can no longer
+    /// dominate an `Invoke` target of any kind, because `Admin` and
+    /// `Invoke` are different verbs and the subsumption loop requires
+    /// `a.verb == t.verb` -- so this exact positive control (the bootstrap
+    /// admin minting its own first `invoke` grant) is what must start
+    /// failing. This test asserts the CURRENT (correct) behavior; running
+    /// it against the mutated code is the verification step, not
+    /// something this test file can assert on itself.
+    #[test]
+    fn the_bootstrap_admin_dominates_an_invoke_target_only_because_of_the_carve_out() {
+        let bootstrap_admin = grants(&[SUPERUSER]); // (Admin, "admin:*") -- seed_admin's own grant.
+        let first_invoke_grant = grants(&[(Verb::Invoke, "tool:dod_probe")]);
+        assert!(
+            dominates(&bootstrap_admin, &first_invoke_grant),
+            "the bootstrap admin must be able to mint the system's first invoke grant"
+        );
+    }
+
+    /// The property under test: `admin:roles` (a delegated, non-superuser
+    /// admin grant) does NOT dominate a grant of a different verb/resource
+    /// it doesn't itself hold. Mutation that must make this fail: widen
+    /// `dominates`'s subsumption arm to ignore `verb` (match on resource
+    /// pattern alone).
+    #[test]
+    fn a_non_superuser_admin_grant_does_not_dominate_an_unrelated_grant() {
+        let actor = grants(&[(Verb::Admin, "admin:roles")]);
+        let target = grants(&[(Verb::Invoke, "tool:x")]);
+        assert!(!dominates(&actor, &target));
+    }
+
+    /// The property under test: a superuser TARGET can only be dominated
+    /// by another superuser -- a non-superuser actor, even one holding a
+    /// broad-looking `admin:*`-shaped-but-different grant, must not
+    /// dominate it. Mutation that must make this fail: replace the
+    /// `SUPERUSER` containment check with a broader admin-kind check (e.g.
+    /// `g.verb == Verb::Admin && g.resource.0.starts_with("admin:")`).
+    #[test]
+    fn a_superuser_target_is_dominated_only_by_a_superuser() {
+        let target = grants(&[SUPERUSER]);
+
+        let non_superuser_admin = grants(&[(Verb::Admin, "admin:roles")]);
+        assert!(!dominates(&non_superuser_admin, &target));
+
+        let another_superuser = grants(&[SUPERUSER]);
+        assert!(dominates(&another_superuser, &target));
+    }
+
+    /// Subsumption: wildcard vs. concrete, both directions.
+    #[test]
+    fn wildcard_subsumes_concrete_but_not_the_reverse() {
+        let wildcard_actor = grants(&[(Verb::Invoke, "tool:*")]);
+        let concrete_target = grants(&[(Verb::Invoke, "tool:x")]);
+        assert!(dominates(&wildcard_actor, &concrete_target));
+
+        let concrete_actor = grants(&[(Verb::Invoke, "tool:x")]);
+        let wildcard_target = grants(&[(Verb::Invoke, "tool:*")]);
+        assert!(
+            !dominates(&concrete_actor, &wildcard_target),
+            "a concrete grant must never be treated as if it covered a wildcard"
+        );
+    }
+
+    /// Cross-kind never crosses, even with two wildcards.
+    #[test]
+    fn a_wildcard_never_crosses_kinds() {
+        let actor = grants(&[(Verb::Invoke, "tool:*")]);
+        let target = grants(&[(Verb::Invoke, "capability:*")]);
+        assert!(!dominates(&actor, &target));
+    }
+
+    /// Same property, but with a kind that merely shares a string prefix
+    /// with the actor's kind (`tool` vs. `tool_admin`) rather than a wholly
+    /// disjoint one -- this is the case that would actually catch a kind
+    /// comparison degraded from exact equality to `starts_with`, which
+    /// `a_wildcard_never_crosses_kinds` above cannot (`"capability"` does
+    /// not start with `"tool"` either way).
+    #[test]
+    fn a_wildcard_never_crosses_a_kind_that_merely_shares_a_string_prefix() {
+        let actor = grants(&[(Verb::Invoke, "tool:*")]);
+        let target = grants(&[(Verb::Invoke, "tool_admin:x")]);
+        assert!(!dominates(&actor, &target));
+    }
+
+    /// An empty target (a brand-new user, or a role with no permissions
+    /// yet) is dominated by anything, including an actor with no grants at
+    /// all -- A10's "user create needs no guard".
+    #[test]
+    fn an_empty_target_is_dominated_by_anything() {
+        let actor = grants(&[]);
+        let target = grants(&[]);
+        assert!(dominates(&actor, &target));
+    }
+
+    /// The carve-out is scoped to `dominates` only: holding `SUPERUSER`
+    /// must not let `PermissionSet::allows`/`effective` (the ordinary
+    /// `authorize()` path) grant an `invoke` it was never literally given.
+    /// This is the A11 boundary made concrete at the `PermissionSet` level
+    /// that `dominates` itself is built on top of, not a duplicate of the
+    /// `sql.rs` integration test.
+    #[test]
+    fn superuser_grant_alone_does_not_allow_invoke_through_the_ordinary_path() {
+        let superuser = grants(&[SUPERUSER]);
+        assert!(!superuser.allows(Verb::Invoke, "tool:x"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
