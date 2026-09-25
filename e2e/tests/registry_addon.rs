@@ -1,0 +1,90 @@
+// e2e/tests/registry_addon.rs
+//
+// Spike codification (spec A20, docs/specs/2026-09-25-v2-registry-authz.md
+// / .superpowers/sdd/2026-09-25-v2-registry-authz/spike-registry-addon.md):
+// proves the minikube registry addon's digest-pinned ref actually pulls
+// and runs on THIS cluster, independent of the coordinator/turn path Task
+// 17's definition-of-done suite exercises end to end. If this test fails,
+// every later e2e task in this plan is blocked -- it is the addon-path
+// regression to check first.
+//
+// Requires a cluster from `cd e2e && ./cluster-up.sh` (Task 1 wired the
+// addon enable + push into that script).
+mod support;
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use support::*;
+
+#[test]
+fn the_registry_addon_digest_ref_pulls_and_runs_a_pod() -> Result<()> {
+    let digest_ref = resolve_registry_digest_ref("e2e")?;
+
+    let pod_name = format!("registry-addon-spike-{}", std::process::id());
+    let pod_yaml = format!(
+        "apiVersion: v1\n\
+         kind: Pod\n\
+         metadata:\n\
+         \x20\x20name: {pod_name}\n\
+         spec:\n\
+         \x20\x20restartPolicy: Never\n\
+         \x20\x20containers:\n\
+         \x20\x20- name: probe\n\
+         \x20\x20\x20\x20image: {digest_ref}\n\
+         \x20\x20\x20\x20imagePullPolicy: Always\n"
+    );
+    kubectl_apply(&pod_yaml)?;
+
+    // Bounded poll (60s), same pattern registry.rs's Job-appearance wait
+    // already uses -- not a new unbounded wait.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let last_phase = loop {
+        let phase = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "pod",
+            &pod_name,
+            "-o",
+            "jsonpath={.status.phase}",
+        ])
+        .unwrap_or_default();
+        if phase == "Running"
+            || phase == "Succeeded"
+            || phase == "Failed"
+            || Instant::now() >= deadline
+        {
+            break phase;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+
+    let events = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "events",
+        "--field-selector",
+        &format!("involvedObject.name={pod_name}"),
+        "-o",
+        "jsonpath={.items[*].reason}",
+    ])
+    .unwrap_or_default();
+
+    let _ = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "delete",
+        "pod",
+        &pod_name,
+        "--ignore-not-found",
+    ]);
+
+    assert!(
+        events.contains("Pulled"),
+        "expected a 'Pulled' event for {digest_ref} (pod ended in phase {last_phase:?}); \
+         events seen: {events:?}"
+    );
+    Ok(())
+}

@@ -475,6 +475,90 @@ pub fn job_succeeded(name: &str) -> Result<bool> {
     Ok(v["status"]["succeeded"].as_i64().unwrap_or(0) >= 1)
 }
 
+/// Resolves the registry addon's pushed `tool-http-get:<tag>` image to a
+/// digest-pinned ref usable in a Job/Pod spec (spec A20). The addon's
+/// Service ClusterIP is assigned fresh by every `cluster-up.sh` run, so it
+/// is looked up here, never hardcoded (spike finding,
+/// `.superpowers/sdd/2026-09-25-v2-registry-authz/spike-registry-addon.md`).
+///
+/// Reads the digest via `minikube ssh -- docker inspect` on the CLUSTER
+/// NODE's own daemon -- the same daemon `cluster-up.sh` pushed into --
+/// rather than `eval $(minikube docker-env)` from this process, which only
+/// rewires environment variables for a *shell*, not for a
+/// `std::process::Command` built directly the way this function (and every
+/// other helper in this file) does.
+///
+/// The `minikube ssh` call is wrapped in the `timeout` binary: `Command::
+/// output()` on its own blocks until the child exits, with no ceiling if
+/// the node is unreachable, so an explicit bound is added here rather than
+/// relying on the "it'll return eventually" assumption the rest of this
+/// module's helpers make (that existing gap is not this function's to fix,
+/// but this function does not repeat it).
+pub fn resolve_registry_digest_ref(tag: &str) -> Result<String> {
+    let ip = kubectl(&[
+        "-n",
+        "kube-system",
+        "get",
+        "svc",
+        "registry",
+        "-o",
+        "jsonpath={.spec.clusterIP}",
+    ])?;
+    let ip = ip.trim();
+    if ip.is_empty() {
+        bail!(
+            "registry addon Service has no clusterIP - is `minikube addons enable registry` \
+             applied and rolled out?"
+        );
+    }
+    let repo_ref = format!("{ip}:80/tool-http-get:{tag}");
+    // `minikube ssh --` re-joins its trailing args and hands them to a
+    // shell on the node, rather than exec'ing them as an argv array --
+    // passing `--format` and the Go template as separate args gets the
+    // template word-split on the remote end ("unclosed action" from
+    // `text/template`, confirmed empirically). A single pre-quoted command
+    // string is what actually reaches the remote shell intact.
+    let remote_cmd = format!("docker inspect --format '{{{{index .RepoDigests 0}}}}' {repo_ref}");
+    let out = Command::new("timeout")
+        .args([
+            "30",
+            "minikube",
+            "-p",
+            "kubeclaw-v2",
+            "ssh",
+            "--",
+            &remote_cmd,
+        ])
+        .output()
+        .context(
+            "failed to spawn `minikube ssh -- docker inspect` to resolve the pushed image's digest",
+        )?;
+    if !out.status.success() {
+        bail!(
+            "docker inspect on the minikube node failed for {repo_ref} (exit {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let digest_ref = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let hex = digest_ref
+        .split_once("@sha256:")
+        .map(|(_, hex)| hex)
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        });
+    if digest_ref.is_empty() || hex.is_none() {
+        bail!(
+            "unexpected `docker inspect` RepoDigests output for {repo_ref} - expected \
+             `<ref>@sha256:<64 lowercase hex>`, got {digest_ref:?}"
+        );
+    }
+    Ok(digest_ref)
+}
+
 /// Names of every Secret currently in the namespace. Added for the
 /// timed-out-Job cleanup assertion (turn.rs) -- the same "diff two
 /// snapshots" approach `job_names` already uses, since the capability
