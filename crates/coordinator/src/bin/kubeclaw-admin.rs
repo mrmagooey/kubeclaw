@@ -213,6 +213,33 @@ fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.strip_suffix('/').unwrap_or(base), path)
 }
 
+/// Builds `{base}/admin/registry/{segment}[/{name}]`, appending `segment`
+/// and (if given) `name` via `Url::path_segments_mut().push(..)` instead of
+/// string interpolation.
+///
+/// `name` comes from a manifest's own `"name"`/`"type"` field (registry
+/// `put`) or an operator's `--name` flag (`get`/`list`/`delete`) -- both are
+/// attacker-reachable strings, not path syntax, so they must never be
+/// spliced into a URL path directly. `push()` percent-encodes whatever it's
+/// given as a single opaque segment ('/' becomes `%2F`) and never
+/// special-cases `.`/`..` the way `Url::parse`'s own path normalisation
+/// does, so a name like `"../capabilities/evil"` stays one segment under
+/// `segment`'s own route -- it can never reach a sibling kind's route or
+/// escape `/admin/registry` entirely.
+fn registry_url(base: &str, segment: &str, name: Option<&str>) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base).with_context(|| format!("parsing --url {base:?}"))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("--url {base:?} cannot be a base for a path"))?;
+        segments.push("admin").push("registry").push(segment);
+        if let Some(name) = name {
+            segments.push(name);
+        }
+    }
+    Ok(url)
+}
+
 /// Trims exactly one trailing newline, matching `kubeclaw-store`'s
 /// `--admin-password-stdin` handling: `"x\n"` -> `"x"`, `"x"` -> `"x"`,
 /// `"x\n\n"` -> `"x\n"` (only the last newline goes).
@@ -509,10 +536,7 @@ async fn run() -> anyhow::Result<()> {
                     })?
                     .to_string();
                 let resp = client
-                    .put(join_url(
-                        &cli.url,
-                        &format!("/admin/registry/{}/{}", kind.url_segment(), id),
-                    ))
+                    .put(registry_url(&cli.url, kind.url_segment(), Some(&id))?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -529,10 +553,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .get(join_url(
-                        &cli.url,
-                        &format!("/admin/registry/{}/{name}", kind.url_segment()),
-                    ))
+                    .get(registry_url(&cli.url, kind.url_segment(), Some(&name))?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -550,10 +571,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .get(join_url(
-                        &cli.url,
-                        &format!("/admin/registry/{}", kind.url_segment()),
-                    ))
+                    .get(registry_url(&cli.url, kind.url_segment(), None)?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -572,10 +590,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .delete(join_url(
-                        &cli.url,
-                        &format!("/admin/registry/{}/{name}", kind.url_segment()),
-                    ))
+                    .delete(registry_url(&cli.url, kind.url_segment(), Some(&name))?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -631,6 +646,37 @@ mod tests {
             join_url("http://host:9002", "/admin/users"),
             "http://host:9002/admin/users"
         );
+    }
+
+    /// R-g regression: a manifest name containing '/' or "../" must stay a
+    /// single, opaque, percent-encoded path segment under `tools/` -- never
+    /// interpreted as extra path separators or a parent-directory hop that
+    /// could reach `/admin/registry/capabilities/...` from a `tools`-only
+    /// request. Mutation that must make this fail: revert `registry_url` to
+    /// building the path with `format!("/admin/registry/{segment}/{name}")`.
+    #[test]
+    fn registry_url_keeps_a_slash_or_dotdot_containing_name_as_one_encoded_segment() {
+        let url = registry_url("http://host:9002", "tools", Some("evil/../capabilities/x"))
+            .expect("valid base url");
+        let segments: Vec<&str> = url.path_segments().expect("url is a base").collect();
+        assert_eq!(
+            segments,
+            ["admin", "registry", "tools", "evil%2F..%2Fcapabilities%2Fx"],
+            "the name must remain exactly one segment after 'tools', not be split or normalised: {url}"
+        );
+
+        // Positive control: an ordinary name is unaffected.
+        let ok = registry_url("http://host:9002", "tools", Some("http_get")).unwrap();
+        assert_eq!(
+            ok.as_str(),
+            "http://host:9002/admin/registry/tools/http_get"
+        );
+    }
+
+    #[test]
+    fn registry_url_with_no_name_builds_the_list_route() {
+        let url = registry_url("http://host:9002", "capabilities", None).unwrap();
+        assert_eq!(url.as_str(), "http://host:9002/admin/registry/capabilities");
     }
 
     #[test]
