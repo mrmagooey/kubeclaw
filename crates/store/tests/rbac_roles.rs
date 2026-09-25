@@ -81,16 +81,27 @@ fn is_protected_role_name_flags_admin_and_every_schedule_invoke_role() {
     assert!(is_protected_role_name("schedule-invoke-abc123-tool"));
 }
 
+/// Also covers fix round 2's `ORDER BY` on the old-permission fetch: the
+/// first PUT writes two permissions in `(verb, resource)` order that is
+/// NOT alphabetical ("read" before "invoke"), and the update's reported
+/// `old_permissions` must come back re-sorted ("invoke" before "read"),
+/// matching `get_role`'s own ordering -- not insertion order.
 #[tokio::test]
 async fn put_role_creates_then_replaces_the_permission_set_atomically() {
     let (pool, _c) = test_pool().await;
     let outcome = put_role(
         &pool,
         "dod-user",
-        &[Permission {
-            verb: "invoke".into(),
-            resource: "tool:*".into(),
-        }],
+        &[
+            Permission {
+                verb: "read".into(),
+                resource: "tool:z".into(),
+            },
+            Permission {
+                verb: "invoke".into(),
+                resource: "tool:*".into(),
+            },
+        ],
     )
     .await
     .unwrap();
@@ -109,11 +120,18 @@ async fn put_role_creates_then_replaces_the_permission_set_atomically() {
     assert_eq!(
         outcome2,
         RolePutOutcome::Updated {
-            old_permissions: vec![Permission {
-                verb: "invoke".into(),
-                resource: "tool:*".into()
-            }]
-        }
+            old_permissions: vec![
+                Permission {
+                    verb: "invoke".into(),
+                    resource: "tool:*".into()
+                },
+                Permission {
+                    verb: "read".into(),
+                    resource: "tool:z".into()
+                },
+            ]
+        },
+        "old_permissions must be the exact ordered (verb, resource) set, ORDER BY verb, resource"
     );
 
     let role = get_role(&pool, "dod-user").await.unwrap().unwrap();
@@ -126,7 +144,7 @@ async fn put_role_creates_then_replaces_the_permission_set_atomically() {
                 resource: "tool:dod_probe".into()
             }],
         },
-        "the OLD permission must be gone -- PUT replaces atomically, never accumulates"
+        "the OLD permissions must be gone -- PUT replaces atomically, never accumulates"
     );
 }
 
@@ -218,6 +236,65 @@ async fn put_role_rejects_an_invalid_resource_string_and_writes_nothing() {
             },
         ],
         "a refused PUT must leave the previous permission set completely untouched"
+    );
+}
+
+/// Fix round 2: a duplicate `(verb, resource)` pair in one `put_role` call
+/// is refused with a typed `InvalidPermission`, not left to surface as a
+/// raw `role_permission` PK (`23505`) violation from the second `INSERT`.
+/// Rejected outright, not deduped -- a duplicate in the request is caller
+/// error. Positive control: the same list with the duplicate removed
+/// succeeds and both distinct permissions land.
+#[tokio::test]
+async fn put_role_rejects_a_duplicate_permission_pair_and_writes_nothing() {
+    let (pool, _c) = test_pool().await;
+
+    // Positive control: no duplicate, both permissions land.
+    let ok = put_role(
+        &pool,
+        "dup-role",
+        &[
+            Permission {
+                verb: "invoke".into(),
+                resource: "tool:a".into(),
+            },
+            Permission {
+                verb: "read".into(),
+                resource: "tool:b".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok, RolePutOutcome::Created);
+
+    // A brand-new role name, so a raw DB PK violation (not this crate's
+    // check) would otherwise only surface on the SECOND insert of the pair.
+    let err = put_role(
+        &pool,
+        "dup-role-2",
+        &[
+            Permission {
+                verb: "invoke".into(),
+                resource: "tool:c".into(),
+            },
+            Permission {
+                verb: "invoke".into(),
+                resource: "tool:c".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<InvalidPermission>().is_some(),
+        "a duplicate (verb, resource) pair must be refused with the typed error, got: {err}"
+    );
+
+    let role = get_role(&pool, "dup-role-2").await.unwrap();
+    assert!(
+        role.is_none(),
+        "a refused PUT with a duplicate permission must create no row"
     );
 }
 

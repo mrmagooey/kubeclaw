@@ -309,7 +309,13 @@ impl std::error::Error for InvalidRoleName {}
 /// `verb`/`resource` before any write too -- an invalid permission
 /// anywhere in the batch aborts the whole call with `InvalidPermission`,
 /// leaving the existing row (if any) completely untouched (no partial
-/// write). This refusal is
+/// write). Also refuses (still `InvalidPermission`) a batch containing the
+/// same `(verb, resource)` pair twice: `role_permission`'s PK is exactly
+/// that pair (0002_rbac.sql), so an undetected duplicate would otherwise
+/// surface as a raw `23505` unique-violation from the second `INSERT`
+/// instead of a typed 400 -- rejected rather than silently deduped, since
+/// a duplicate in the request is caller error, not something to paper
+/// over. This refusal is
 /// the escalation guard's (A9, Task 13) PARTNER check, not a substitute
 /// for it: this function only protects system-owned roles by NAME, it has
 /// no notion of "does the actor already hold these permissions" (that
@@ -329,6 +335,7 @@ pub async fn put_role(
         ))
         .into());
     }
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for p in permissions {
         if !valid_verb(&p.verb) {
             return Err(InvalidPermission(format!("{:?} is not a valid verb", p.verb)).into());
@@ -337,6 +344,13 @@ pub async fn put_role(
             return Err(InvalidPermission(format!(
                 "{:?} is not a valid resource string (must be \"kind:name\" or \"kind:*\")",
                 p.resource
+            ))
+            .into());
+        }
+        if !seen.insert((p.verb.as_str(), p.resource.as_str())) {
+            return Err(InvalidPermission(format!(
+                "duplicate permission ({:?}, {:?}) in the same put_role call",
+                p.verb, p.resource
             ))
             .into());
         }
@@ -356,7 +370,8 @@ pub async fn put_role(
     let old_permissions: Vec<Permission> = if existed {
         sqlx::query_as::<_, (String, String)>(
             "SELECT rp.verb, rp.resource FROM role_permission rp \
-             JOIN role r ON r.id = rp.role_id WHERE r.name = $1",
+             JOIN role r ON r.id = rp.role_id WHERE r.name = $1 \
+             ORDER BY rp.verb, rp.resource",
         )
         .bind(name)
         .fetch_all(&mut *tx)
