@@ -26,6 +26,43 @@ fn parse_internal_ranges(raw: &str) -> anyhow::Result<Vec<ipnet::Ipv4Net>> {
         .collect()
 }
 
+/// Resolves `KUBERNETES_SERVICE_HOST` into the API server address `spec E6`
+/// says the broker "always denies" -- three cases, not two:
+/// - unset -> `Ok(None)` (nothing declared; the operator's own
+///   `KUBECLAW_INTERNAL_RANGES` is the only protection);
+/// - set and a valid IPv4 literal -> `Ok(Some(addr))`;
+/// - **set but not a valid IPv4 literal** (a hostname, an IPv6 literal on a
+///   dual-stack or IPv6 cluster, garbage) -> refuses to start, but *only*
+///   when the catalog has at least one `Range` entry to protect -- a
+///   host-only catalog has nothing this value would gate, so it must still
+///   start, mirroring `Catalog::validate_ranges`'s own early return.
+///
+/// Fails closed rather than collapsing the third case into the first via
+/// `.ok()`: a present-but-unparseable value is not "nothing declared", and
+/// silently treating it that way would drop the API server out of the
+/// deny-list this feature exists to enforce -- the same fail-open shape
+/// `KUBECLAW_INTERNAL_RANGES` is deliberately hardened against a few lines
+/// away in `Catalog::validate_ranges`. The error names both the offending
+/// value and the remedy, since this is likely an operator's first
+/// encounter with this feature's IPv4-only scope (spec E7).
+fn resolve_api_server(
+    raw: Option<String>,
+    has_range_entries: bool,
+) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.parse::<std::net::Ipv4Addr>() {
+        Ok(addr) => Ok(Some(addr)),
+        Err(_) if !has_range_entries => Ok(None),
+        Err(_) => anyhow::bail!(
+            "KUBERNETES_SERVICE_HOST is set to '{raw}', which is not an IPv4 address (this \
+             feature is IPv4-only). Add the API server's address range to \
+             KUBECLAW_INTERNAL_RANGES explicitly, or unset KUBERNETES_SERVICE_HOST."
+        ),
+    }
+}
+
 /// The broker's one and only outbound `reqwest::Client`, built the same way
 /// in `main()` and in the `no_proxy` mutation test below so the test
 /// exercises the real construction rather than a copy of it that could
@@ -71,10 +108,17 @@ async fn main() -> anyhow::Result<()> {
         parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
     // spec E6: the broker always denies its own API server address, read
     // from the well-known in-cluster env var -- not a setting an operator
-    // configures separately.
-    let api_server = std::env::var("KUBERNETES_SERVICE_HOST")
-        .ok()
-        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+    // configures separately. `has_range_entries` determines whether a
+    // present-but-unparseable value is a hard startup error -- see
+    // `resolve_api_server`.
+    let has_range_entries = catalog
+        .entries
+        .iter()
+        .any(|e| matches!(e.destination, kubeclaw_broker::Destination::Range { .. }));
+    let api_server = resolve_api_server(
+        std::env::var("KUBERNETES_SERVICE_HOST").ok(),
+        has_range_entries,
+    )?;
     // Validated once here (fails closed before anything else happens if a
     // Range entry overlaps the deny-list or KUBECLAW_INTERNAL_RANGES is
     // missing) so the startup log below only ever names ranges that were
@@ -164,6 +208,49 @@ mod tests {
     fn rejects_a_malformed_entry() {
         let err = parse_internal_ranges("not-a-cidr").unwrap_err();
         assert!(err.to_string().contains("not-a-cidr"));
+    }
+
+    #[test]
+    fn unset_api_server_resolves_to_none() {
+        assert_eq!(resolve_api_server(None, true).unwrap(), None);
+        assert_eq!(resolve_api_server(None, false).unwrap(), None);
+    }
+
+    #[test]
+    fn a_valid_ipv4_api_server_is_denied() {
+        // Positive control: a well-formed value is accepted and denied,
+        // whether or not a Range entry is present.
+        let got = resolve_api_server(Some("10.96.0.1".to_string()), true).unwrap();
+        assert_eq!(got, Some("10.96.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_hostname_api_server_with_a_range_entry_fails_closed() {
+        let err = resolve_api_server(Some("kubernetes.default.svc".to_string()), true)
+            .expect_err("a present-but-unparseable KUBERNETES_SERVICE_HOST must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("kubernetes.default.svc"), "{msg}");
+        assert!(msg.contains("KUBECLAW_INTERNAL_RANGES"), "{msg}");
+        assert!(msg.contains("unset KUBERNETES_SERVICE_HOST"), "{msg}");
+    }
+
+    #[test]
+    fn an_ipv6_api_server_with_a_range_entry_fails_closed() {
+        let err = resolve_api_server(Some("::1".to_string()), true)
+            .expect_err("an IPv6 literal must fail closed too -- this feature is IPv4-only");
+        assert!(err.to_string().contains("::1"));
+    }
+
+    #[test]
+    fn an_unparseable_api_server_with_a_host_only_catalog_still_starts() {
+        // Control for the two tests above: the same unparseable value is
+        // fine when there's no Range entry for it to protect -- mirrors
+        // Catalog::validate_ranges's own early return for a Host-only
+        // catalog.
+        assert_eq!(
+            resolve_api_server(Some("kubernetes.default.svc".to_string()), false).unwrap(),
+            None
+        );
     }
 
     /// `std::env::set_var`/`remove_var` are process-global, and Rust runs
