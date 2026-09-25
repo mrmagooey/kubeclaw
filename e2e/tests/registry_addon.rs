@@ -86,5 +86,27 @@ fn the_registry_addon_digest_ref_pulls_and_runs_a_pod() -> Result<()> {
         "expected a 'Pulled' event for {digest_ref} (pod ended in phase {last_phase:?}); \
          events seen: {events:?}"
     );
+    // The test name promises "pulls and runs" -- proving the pull alone
+    // (the assert above) is not proof the container ever executed. The
+    // authoritative "it ran" signal from Kubernetes is the kubelet's
+    // `Started` event, not the terminal Pod phase: this probe container
+    // has no capability token mounted (it is a bare pull-proof pod, not a
+    // real tool invocation) and tool-http-get's own `main` exits 1 the
+    // moment it can't read `/var/run/kubeclaw/token` -- the exact "exited
+    // 1, which is expected with no stdin payload" behavior the spike
+    // record already documented. That takes the Pod to `Failed`, at a
+    // speed that raced this poll's own observations empirically (confirmed
+    // by hand: `last_phase` came back `"Failed"`, `Running` never observed
+    // even at a 500ms poll interval) -- so asserting `last_phase` is
+    // `Running`/`Succeeded` would fail this exact, correct pull-and-run
+    // outcome. `Started` has none of that timing race: it is a durable
+    // event, not a point-in-time phase read, and it fires only once the
+    // container's process has actually begun.
+    assert!(
+        events.contains("Started"),
+        "expected a 'Started' event for {digest_ref} (pod ended in phase {last_phase:?}) -- \
+         'Pulled' alone proves the image was fetched, not that the container ran; \
+         events seen: {events:?}"
+    );
     Ok(())
 }

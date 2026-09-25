@@ -475,6 +475,23 @@ pub fn job_succeeded(name: &str) -> Result<bool> {
     Ok(v["status"]["succeeded"].as_i64().unwrap_or(0) >= 1)
 }
 
+/// Validates a tag against `^[A-Za-z0-9._-]+$` before it is interpolated
+/// into the remote command string `resolve_registry_digest_ref` hands to
+/// `minikube ssh` -- that string is parsed by a shell on the cluster node
+/// (see the `remote_cmd` comment below), so an unvalidated `tag` is a
+/// remote command injection vector, e.g. a caller passing `"e2e'; id"`.
+/// Kept pure (no I/O) so it is unit-testable without a cluster.
+fn validate_registry_tag(tag: &str) -> Result<()> {
+    let valid = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        bail!("invalid registry tag {tag:?} - must match ^[A-Za-z0-9._-]+$");
+    }
+    Ok(())
+}
+
 /// Resolves the registry addon's pushed `tool-http-get:<tag>` image to a
 /// digest-pinned ref usable in a Job/Pod spec (spec A20). The addon's
 /// Service ClusterIP is assigned fresh by every `cluster-up.sh` run, so it
@@ -495,6 +512,7 @@ pub fn job_succeeded(name: &str) -> Result<bool> {
 /// module's helpers make (that existing gap is not this function's to fix,
 /// but this function does not repeat it).
 pub fn resolve_registry_digest_ref(tag: &str) -> Result<String> {
+    validate_registry_tag(tag)?;
     let ip = kubectl(&[
         "-n",
         "kube-system",
@@ -1321,4 +1339,22 @@ pub fn run_admin_cli(
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
     ))
+}
+
+#[cfg(test)]
+mod validate_registry_tag_tests {
+    use super::validate_registry_tag;
+
+    // No cluster required -- validate_registry_tag is pure. Guards against
+    // a tag string reaching `resolve_registry_digest_ref`'s remote shell
+    // command unescaped (fix-round-1 quality review finding).
+    #[test]
+    fn rejects_a_tag_with_shell_metacharacters() {
+        assert!(validate_registry_tag("e2e'; id").is_err());
+    }
+
+    #[test]
+    fn accepts_a_plain_tag() {
+        assert!(validate_registry_tag("e2e").is_ok());
+    }
 }
