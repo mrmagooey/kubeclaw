@@ -476,14 +476,32 @@ pub async fn list_roles(pool: &PgPool) -> anyhow::Result<Vec<Role>> {
 /// CASCADE` to `role`, 0002_rbac.sql) -- deleting a role revokes every
 /// grant and every binding it carried, in one statement, by construction.
 /// Refuses (`ProtectedRole`) for `admin`/`schedule-invoke-*` (A6).
+///
+/// Locked on `role:<name>` (fix round 2, Task 10), the same advisory lock
+/// `put_role`/`create_binding` take, so a concurrent `create_binding` can
+/// never commit its `role` lookup against a row this call is in the middle
+/// of deleting: without this lock, `create_binding` could read `role_id`
+/// as still present, then have this DELETE cascade the row (and every
+/// `role_binding` FK-ing to it) out from under it before its own `INSERT
+/// INTO role_binding` ran -- surfacing as a raw sqlx foreign-key-violation
+/// error instead of the typed `UnknownRole` a caller expects.
 pub async fn delete_role(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
     if is_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("role:{name}"))
+        .execute(&mut *tx)
+        .await?;
+
     let res = sqlx::query("DELETE FROM role WHERE name = $1")
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+
+    tx.commit().await?;
     Ok(res.rows_affected() == 1)
 }
 
@@ -827,7 +845,13 @@ pub async fn delete_binding(
 }
 
 /// A7: "LIST filters by role or subject" -- either filter may be omitted
-/// (`None` matches everything for that column).
+/// (`None` matches everything for that column). `subject_id` is the
+/// RESOLVED id `role_binding.subject_id` actually stores, not the raw
+/// name a caller passed to `create_binding`/`delete_binding`: a user or
+/// group subject's UUID in its text (`Display`) form, or a
+/// `channel_instance`'s own TEXT primary key used directly. Filtering by
+/// this parameter therefore takes that resolved id (e.g. the string form
+/// of a `"user"` row's UUID), never a username or a group name.
 pub async fn list_bindings(
     pool: &PgPool,
     role: Option<&str>,

@@ -477,26 +477,52 @@ async fn a_group_binding_to_admin_never_prevents_the_lockout_guard_from_firing()
     assert!(err.downcast_ref::<AdminLockout>().is_some());
 }
 
-/// Concurrency (A14 must be race-free): two concurrent `delete_binding`
-/// calls against the two remaining direct-user admin bindings must never
-/// both succeed -- under READ COMMITTED without the `role:admin` advisory
-/// lock, both transactions could read "one OTHER binding still exists" at
-/// the same time and both proceed, leaving zero. Fires both deletes
-/// concurrently and asserts at least one direct user binding survives.
-/// Mutation that must make this test fail: remove the
+/// Concurrency (A14 must be race-free), rewritten deterministic (fix round
+/// 2): the previous version fired two concurrent `delete_binding` calls
+/// against two remaining admin bindings and asserted on the pair's
+/// outcome, but that shape is VACUOUS -- with the `role:admin` advisory
+/// lock removed from `delete_binding` entirely, both calls still happened
+/// to interleave (on this scheduler) in an order that left one binding
+/// behind, so the test passed even with the lock deleted.
+///
+/// This version proves the lock is actually taken and actually blocks a
+/// second caller, instead of inferring it from a race's outcome:
+/// connection A opens its own transaction and takes the literal
+/// `role:admin` advisory lock itself (the exact key `delete_binding`
+/// takes for role `admin`). A `delete_binding` call is then spawned on the
+/// shared pool and polled against `pg_locks` -- bounded by a deadline,
+/// never a bare sleep -- for a NOT-granted advisory-lock row: direct proof
+/// the spawned call is blocked waiting on an advisory lock, not merely
+/// slow for some unrelated reason. Only once that is observed does
+/// connection A commit (releasing the lock), and the spawned delete is
+/// asserted to then complete successfully.
+///
+/// The lockout invariant itself is proven immediately after this,
+/// sequentially -- no concurrency needed for this half, it is the same
+/// property `admin_lockout_refuses_deleting_the_last_direct_user_binding_
+/// to_admin` already covers, repeated here so this test is a single
+/// self-contained proof of both halves of A14 (the lock exists AND the
+/// count it protects is right): with two direct-user admin bindings left,
+/// the first delete succeeds and the second is refused with
+/// `AdminLockout`.
+///
+/// Mutation that must make the BLOCKED assertion fail: remove the
 /// `pg_advisory_xact_lock` call from `delete_binding`'s `role_name ==
-/// "admin"` branch.
+/// "admin"` branch -- the spawned delete then never requests any advisory
+/// lock at all, so `pg_locks` never shows a not-granted row and the poll
+/// runs out its deadline with `blocked` still `false`.
 #[tokio::test]
-async fn concurrent_deletes_of_the_last_two_admin_bindings_leave_at_least_one() {
+async fn delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant_holds() {
     let (pool, _c) = test_pool().await;
     let role_id: uuid::Uuid =
         sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
             .fetch_one(&pool)
             .await
             .unwrap();
-    seed_user(&pool, "race-admin-one").await;
-    seed_user(&pool, "race-admin-two").await;
-    for username in ["race-admin-one", "race-admin-two"] {
+    seed_user(&pool, "lock-admin-one").await;
+    seed_user(&pool, "lock-admin-two").await;
+    seed_user(&pool, "lock-admin-three").await;
+    for username in ["lock-admin-one", "lock-admin-two", "lock-admin-three"] {
         let user_id: uuid::Uuid =
             sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
                 .bind(username)
@@ -513,54 +539,71 @@ async fn concurrent_deletes_of_the_last_two_admin_bindings_leave_at_least_one() 
         .unwrap();
     }
 
-    let pool_a = pool.clone();
-    let pool_b = pool.clone();
-    let (r1, r2) = tokio::join!(
-        tokio::spawn(
-            async move { delete_binding(&pool_a, "admin", "user", "race-admin-one").await }
-        ),
-        tokio::spawn(
-            async move { delete_binding(&pool_b, "admin", "user", "race-admin-two").await }
-        ),
-    );
-    let r1 = r1.expect("task must not panic");
-    let r2 = r2.expect("task must not panic");
+    // Connection A: hold the exact role:admin advisory lock delete_binding
+    // takes, on its own transaction, without committing.
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("role:admin")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire the role:admin advisory lock");
 
-    // No by-value bindings in these patterns (`true` and `_` are both
-    // non-binding), so `r1`/`r2` are not moved and remain usable below.
-    let r1_ok = matches!(r1, Ok(true));
-    let r2_ok = matches!(r2, Ok(true));
-    let r1_lockout = r1
-        .as_ref()
-        .err()
-        .is_some_and(|e| e.downcast_ref::<AdminLockout>().is_some());
-    let r2_lockout = r2
-        .as_ref()
-        .err()
-        .is_some_and(|e| e.downcast_ref::<AdminLockout>().is_some());
+    let pool2 = pool.clone();
+    let handle =
+        tokio::spawn(
+            async move { delete_binding(&pool2, "admin", "user", "lock-admin-one").await },
+        );
+
+    // Poll pg_locks for a NOT-granted advisory-lock row -- direct proof the
+    // spawned delete is blocked waiting on an advisory lock, not just slow.
+    // Bounded deadline, never a bare sleep.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut blocked = false;
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
-        r1_ok || r1_lockout,
-        "r1 must be a successful delete or an AdminLockout refusal, got: {r1:?}"
-    );
-    assert!(
-        r2_ok || r2_lockout,
-        "r2 must be a successful delete or an AdminLockout refusal, got: {r2:?}"
-    );
-    let successes = [r1_ok, r2_ok].into_iter().filter(|&b| b).count();
-    assert_eq!(
-        successes, 1,
-        "exactly one of the two concurrent deletes of the last two admin bindings must succeed, got: {r1:?}, {r2:?}"
+        blocked,
+        "delete_binding(\"admin\", ...) must be observed blocked in pg_locks waiting on the \
+         role:admin advisory lock while connection A still holds it"
     );
 
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM role_binding WHERE role_id = $1 AND subject_kind = 'user'",
-    )
-    .bind(role_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        remaining, 1,
-        "at least one direct user binding to admin must survive two concurrent deletes"
+    // Release the lock; the spawned delete must now proceed and succeed.
+    lock_tx
+        .commit()
+        .await
+        .expect("release the role:admin advisory lock");
+    let result: anyhow::Result<bool> =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("delete_binding must complete shortly after the lock is released")
+            .expect("task must not panic");
+    assert!(
+        result.unwrap(),
+        "delete_binding must succeed once the lock is free (two OTHER direct user bindings remain)"
     );
+
+    // The lockout invariant itself, sequential: two direct-user admin
+    // bindings remain (lock-admin-two, lock-admin-three). The first
+    // delete succeeds; the second is refused with AdminLockout.
+    assert!(
+        delete_binding(&pool, "admin", "user", "lock-admin-two")
+            .await
+            .unwrap(),
+        "deleting the second-to-last direct admin binding must succeed"
+    );
+    let err = delete_binding(&pool, "admin", "user", "lock-admin-three")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AdminLockout>().is_some());
 }
