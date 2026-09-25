@@ -186,6 +186,11 @@ async fn run_server() -> anyhow::Result<()> {
         serde_json::from_str(&catalog_raw).context("catalog file was not valid JSON")?;
     let catalog = Catalog::from_json(&catalog_json).context("validating catalog")?;
 
+    let drifted = kubeclaw_coordinator::admin::catalog_drift::find_catalog_drift(&pool, &catalog)
+        .await
+        .context("checking registered manifests for catalog drift")?;
+    kubeclaw_coordinator::admin::catalog_drift::log_catalog_drift(&drifted);
+
     // Load, never generate -- this process shares the broker's own signing
     // key material (architecture spec §5.1); minting a fresh one here would
     // produce tokens the broker can never verify.

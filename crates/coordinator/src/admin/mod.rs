@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, Credentials, Principal};
 
+pub mod catalog_drift;
 mod registry_routes;
 mod validation;
 
