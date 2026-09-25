@@ -409,7 +409,13 @@ bugs** — they were decided deliberately.
     the producing tool's own grant can read another principal's full
     output of that tool. Intended: a shared conversation is shared: any
     principal authorized for both tools involved already saw the render-
-    capped version of the same content.
+    capped version of the same content. `read_message` returns the same
+    generic error for a missing row, another conversation's row, and an
+    unauthorized tool row, but the unauthorized-tool-row path does a few
+    more DB round trips (looking up the producing tool, then its grant)
+    before reaching that error, so there is a theoretical timing
+    difference between the three; accepted because it isn't practically
+    observable through an LLM tool call.
 35. Ids older than the most recent 50 in a summary's retained set are named
     only by count (`"(and K older)"`) in the framed line, though
     `kubeclaw/read_message` can still read any of them directly by id --

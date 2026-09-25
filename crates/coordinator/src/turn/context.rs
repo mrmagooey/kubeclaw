@@ -242,7 +242,7 @@ pub fn render(messages: &[StoredMessage], window: u32) -> (Vec<Message>, Vec<Opt
                             b["content"] =
                                 serde_json::json!(cap_text(text, per_result_budget, m.id));
                         }
-                        capped = over;
+                        capped |= over;
                     }
                 }
                 elided.push(if capped { Some(m.id) } else { None });
@@ -735,5 +735,56 @@ mod tests {
     #[test]
     fn the_summarize_prompt_starts_with_the_tag_fake_llm_keys_on() {
         assert!(SUMMARIZE_SYSTEM_PROMPT.starts_with(SUMMARIZE_TAG));
+    }
+
+    // NOTE: `render`'s per-result `over` check is computed once per row
+    // (from the row's single `extract_text` and shared `per_result_budget`),
+    // not per block -- so within one row every `tool_result` block's `over`
+    // is identical regardless of iteration order. A row with two blocks
+    // where only the first is individually over budget therefore renders
+    // identically to one where both are: this test uses that closest valid
+    // construction (row-level over-budget, multiple blocks present) rather
+    // than a genuinely per-block-differing one, which the current code
+    // cannot produce.
+    #[test]
+    fn a_two_block_tool_row_over_budget_reports_the_row_elided() {
+        let m = vec![
+            user(1, "q"),
+            asst_tools(2, &["a"], None),
+            StoredMessage {
+                id: 3,
+                role: StoreRole::Tool,
+                content: serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "a",
+                     "content": "X".repeat(40_000), "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "b",
+                     "content": "Y".repeat(100), "is_error": false},
+                ]),
+                prompt_tokens: None,
+            },
+        ];
+        let (_, elided) = render(&m, W);
+        assert_eq!(elided, vec![None, None, Some(3)], "row is reported elided");
+    }
+
+    #[test]
+    fn a_two_block_tool_row_within_budget_is_not_elided() {
+        let m = vec![
+            user(1, "q"),
+            asst_tools(2, &["a"], None),
+            StoredMessage {
+                id: 3,
+                role: StoreRole::Tool,
+                content: serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "a",
+                     "content": "X".repeat(100), "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "b",
+                     "content": "Y".repeat(100), "is_error": false},
+                ]),
+                prompt_tokens: None,
+            },
+        ];
+        let (_, elided) = render(&m, W);
+        assert_eq!(elided, vec![None, None, None], "neither block over budget");
     }
 }

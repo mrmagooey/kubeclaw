@@ -171,6 +171,12 @@ fn read_message_retrieves_the_elided_middle_and_survives_compaction() -> Result<
     // split (75_000 head, 25_000 tail chars) keeps the sentinel (at
     // absolute offset 80_000) OUT of both kept ends, squarely inside the
     // elided middle.
+    //
+    // These constants assume the cluster's default
+    // KUBECLAW_CONTEXT_WINDOW_TOKENS (200,000). If that default is
+    // overridden, the render-cap threshold above shifts and the RECALL
+    // control assertion below (sentinel absent from the capped prompt)
+    // fails loudly -- the constants here must be recomputed to match.
     const SENTINEL: &str = "FINDINGS-SENTINEL-7f3a";
     let huge = format!("{}{}{}", "H".repeat(80_000), SENTINEL, "T".repeat(80_000));
     send(&huge, "f-1")?;

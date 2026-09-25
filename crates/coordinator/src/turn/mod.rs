@@ -772,10 +772,10 @@ async fn run_turn_body(
         // Step 9: sequential within a turn (architecture spec §5) -- a
         // model emitting parallel tool calls is a stated but unbuilt
         // upgrade path, not something either JobRunner impl exercises yet.
+        let meta = tools::CallMeta {
+            group_size: tool_calls.len(),
+        };
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let meta = tools::CallMeta {
-                group_size: tool_calls.len(),
-            };
             let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone(), meta)
                 .await
             {
