@@ -1,0 +1,211 @@
+//! `PUT|GET|DELETE /admin/channel-instances/:id`, `GET
+//! /admin/channel-instances`, `POST /admin/channel-instances/:id/credential`
+//! (spec docs/specs/2026-09-25-v2-registry-authz.md, A2/A4). Sibling
+//! submodule of `admin::mod`, same shape as `registry_routes.rs`: per-kind
+//! grant check before any validation or DB access, schema validation via
+//! `kubeclaw_proto::validate` (never `jsonschema::validator_for` directly),
+//! write via `kubeclaw_store::registry`, a structured log line for every
+//! write -- never a credential.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use kubeclaw_proto::{validate, SchemaKind};
+use kubeclaw_store::registry::{
+    self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
+};
+
+use super::{authenticated_principal, require_admin_grant, AdminState};
+
+const GRANT: &str = "admin:channel_instances";
+
+fn no_body(status: StatusCode) -> (StatusCode, String) {
+    (status, String::new())
+}
+
+/// Validates the PUT body against the rewritten schema (Task 11, A2) and
+/// checks the URL id matches the body's own `id`. Returns `(type_,
+/// config)` -- the two fields `put_channel_instance` actually needs.
+fn validate_put_body(
+    url_id: &str,
+    body: &serde_json::Value,
+) -> Result<(String, serde_json::Value), String> {
+    validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
+    let body_id = body["id"]
+        .as_str()
+        .ok_or_else(|| "missing id".to_string())?;
+    if body_id != url_id {
+        return Err(format!(
+            "URL id {url_id:?} does not match body id {body_id:?}"
+        ));
+    }
+    let type_ = body["type"]
+        .as_str()
+        .ok_or_else(|| "missing type".to_string())?
+        .to_string();
+    let config = body["config"].clone();
+    Ok((type_, config))
+}
+
+/// `true` iff `e`'s root cause is `channel_instance.type`'s foreign-key
+/// violation against `channel_manifest.type` (0003_registry.sql) -- i.e.
+/// the PUT body named a `type` with no matching `channel_manifest` row.
+/// `put_channel_instance` does not map this itself (unlike
+/// `delete_channel`'s `InUse`, which is a dedicated error type): the FK
+/// violation's SQLSTATE is the only signal available, so it is checked
+/// here, on the `anyhow::Error` that `?` produced from the underlying
+/// `sqlx::Error`.
+fn is_unknown_type(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .map(|db| db.code().as_deref() == Some("23503"))
+        .unwrap_or(false)
+}
+
+pub async fn put_channel_instance_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    let (type_, config) =
+        validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+    match registry::put_channel_instance(&state.pool, &id, &type_, &config).await {
+        Ok(ChannelInstancePutOutcome::Created { credential }) => {
+            tracing::info!(
+                admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
+                outcome = "created", channel_type = %type_,
+                "admin registry put -- credential minted, never logged"
+            );
+            Ok((
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "credential": credential })),
+            )
+                .into_response())
+        }
+        Ok(ChannelInstancePutOutcome::Updated) => {
+            tracing::info!(
+                admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
+                outcome = "updated", channel_type = %type_,
+                "admin registry put"
+            );
+            Ok(StatusCode::OK.into_response())
+        }
+        Err(e) if e.downcast_ref::<TypeChanged>().is_some() => Err((
+            StatusCode::CONFLICT,
+            "cannot change an existing channel instance's type".to_string(),
+        )),
+        Err(e) if is_unknown_type(&e) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("unknown channel type {type_:?}: no channel_manifest row"),
+        )),
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+pub async fn get_channel_instance_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ChannelInstance>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    registry::get_channel_instance(&state.pool, &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn list_channel_instances_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ChannelInstance>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    Ok(Json(
+        registry::list_channel_instances(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+/// A4-shaped mapping (same pattern as `registry_routes::delete_channel_route`'s
+/// R7 handling of `InUse`): `ScheduleInUse` -> 409, row untouched. The
+/// instance's `type` is read before the delete purely so the audit log line
+/// below can carry it -- `delete_channel_instance` itself returns only
+/// `bool`/`ScheduleInUse`, never the type, and it's gone once the row is.
+pub async fn delete_channel_instance_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+
+    let type_for_log = registry::get_channel_instance(&state.pool, &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|inst| inst.type_)
+        .unwrap_or_default();
+
+    match registry::delete_channel_instance(&state.pool, &id).await {
+        Ok(true) => {
+            tracing::info!(
+                admin = %principal.0, kind = "channel_instance", name = %id, action = "delete",
+                channel_type = %type_for_log,
+                "admin registry delete"
+            );
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(StatusCode::CONFLICT),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// `POST /admin/channel-instances/:id/credential` (A4): mints and returns a
+/// new credential once; the old one is invalid immediately
+/// (`rotate_channel_instance_credential` overwrites the stored hash). Reads
+/// the instance's `type` first, same reason as the delete route above --
+/// purely to put it on the audit log line, never on the response.
+pub async fn rotate_channel_instance_credential_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+
+    let type_for_log = registry::get_channel_instance(&state.pool, &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|inst| inst.type_)
+        .unwrap_or_default();
+
+    let rotated = registry::rotate_channel_instance_credential(&state.pool, &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match rotated {
+        Some(credential) => {
+            tracing::info!(
+                admin = %principal.0, kind = "channel_instance", name = %id, action = "rotate_credential",
+                channel_type = %type_for_log,
+                "admin registry rotate -- credential minted, never logged"
+            );
+            Ok(Json(serde_json::json!({ "credential": credential })))
+        }
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}

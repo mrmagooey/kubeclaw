@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::auth::{Authenticator, Credentials, Principal};
 
 pub mod catalog_drift;
+mod channel_instance_routes;
 mod registry_routes;
 mod validation;
 
@@ -136,6 +137,20 @@ pub fn router(state: Arc<AdminState>) -> Router {
             put(registry_routes::put_channel_route)
                 .get(registry_routes::get_channel_route)
                 .delete(registry_routes::delete_channel_route),
+        )
+        .route(
+            "/admin/channel-instances",
+            get(channel_instance_routes::list_channel_instances_route),
+        )
+        .route(
+            "/admin/channel-instances/:id",
+            put(channel_instance_routes::put_channel_instance_route)
+                .get(channel_instance_routes::get_channel_instance_route)
+                .delete(channel_instance_routes::delete_channel_instance_route),
+        )
+        .route(
+            "/admin/channel-instances/:id/credential",
+            post(channel_instance_routes::rotate_channel_instance_credential_route),
         )
         .with_state(state)
 }
