@@ -1,6 +1,19 @@
-//! Operator-declared catalog of brokered upstreams (spec §5.1). An entry
-//! with no `credential_ref` is a passthrough route (spec §3.1) — the only
-//! way a workload gets arbitrary egress without a NetworkPolicy exception.
+//! Operator-declared catalog of brokered upstreams (spec §5.1). A `Host`
+//! entry with no `credential_ref` is a passthrough route (spec §3.1) — the
+//! only way a workload gets arbitrary egress without a NetworkPolicy
+//! exception. A `Range` entry (M2d part 3, spec E2/E4) is never a
+//! passthrough: it always requires a capability token naming it, regardless
+//! of `credential_ref` — see `CatalogEntry::auth_required()`.
+//!
+//! **Fail-closed by construction, not by convention (Ruling 1 of the M2d
+//! part 3 review):** `Catalog::route` is *not* `pub`. There is no public way
+//! to route a request against a `Catalog` whose `Range` entries have not
+//! passed `validate_ranges` against the deny-list. The only public route is
+//! `ServableCatalog::route`; the only way to obtain a `ServableCatalog` is
+//! `Catalog::into_servable`, which runs `validate_ranges` first and returns
+//! `Err` instead of a value if any `Range` entry fails it. A `Host`-only
+//! catalog pays nothing for this: `into_servable` on a catalog with no
+//! `Range` entries always succeeds, deny-list declared or not.
 
 use std::collections::BTreeMap;
 
@@ -151,15 +164,51 @@ pub struct SecretRef {
     pub key: String,
 }
 
-/// One brokered upstream. `credential_ref: None` makes this a passthrough
-/// route (spec §3.1): the broker forwards bytes without ever touching a
-/// secret. `base_url_envs` are the env vars a workload's SDK reads to point
-/// itself at the broker instead of the real service.
+/// The upstream a `CatalogEntry` may be dialed against. `Host` keeps
+/// today's single-server meaning; `Range` (M2d part 3, spec E2) lets an
+/// operator approve an IPv4 CIDR plus an explicit port list instead of one
+/// server. Flattened onto `CatalogEntry`'s JSON so an existing `host`/
+/// `port` catalog keeps deserialising unchanged. `#[serde(untagged)]` alone
+/// would happily ignore an entry naming fields from both shapes (extra keys
+/// an untagged variant doesn't ask for are just left unread) -- it is
+/// `Catalog::from_json`'s schema validation (a `oneOf` union,
+/// `crates/proto/schemas/catalog.schema.json`), run *before* this enum ever
+/// sees the JSON, that is the actual gate against a mixed entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Destination {
+    Host { host: String, port: u16 },
+    Range { cidr: String, ports: Vec<u16> },
+}
+
+/// Why `CatalogEntry::resolve_range_destination` refused a request's
+/// `<ip>:<port>` path segment. Never surfaced to the client directly --
+/// `proxy.rs` maps every variant to the same generic wire error, logging
+/// this detail server-side only (spec §3's "one generic wire error for
+/// every refusal, with the detail logged").
+#[derive(Debug)]
+pub enum RangeError {
+    /// Not a well-formed `<IPv4>:<port>` segment -- missing, not IPv4
+    /// (an IPv6 literal included), or a non-numeric port.
+    Malformed,
+    /// Parsed fine, but outside the entry's approved `cidr`.
+    AddressNotInRange,
+    /// In range, but the port isn't in the entry's `ports` list.
+    PortNotAllowed,
+}
+
+/// One brokered upstream. `credential_ref: None` on a `Host` entry makes it
+/// a passthrough route (spec §3.1): the broker forwards bytes without ever
+/// touching a secret. A `Range` entry (M2d part 3) is never a passthrough --
+/// it always requires a capability token naming it, regardless of
+/// `credential_ref` -- see `auth_required()`. `base_url_envs` are the env
+/// vars a workload's SDK reads to point itself at the broker instead of the
+/// real service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEntry {
     pub id: String,
-    pub host: String,
-    pub port: u16,
+    #[serde(flatten)]
+    pub destination: Destination,
     #[serde(default)]
     pub scheme: UpstreamScheme,
     pub position: CredentialPosition,
@@ -169,6 +218,66 @@ pub struct CatalogEntry {
     pub credential_ref: Option<SecretRef>,
 }
 
+impl CatalogEntry {
+    /// Whether a request to this entry must carry a verified capability
+    /// token naming it. Deliberately computed, never a JSON field (spec
+    /// E4): a `Range` always requires one (an untokened range would grant
+    /// it to every workload that can reach the broker), and a `Host`
+    /// requires one exactly when it has a `credential_ref` -- unchanged
+    /// from before this feature existed.
+    pub fn auth_required(&self) -> bool {
+        self.credential_ref.is_some() || matches!(self.destination, Destination::Range { .. })
+    }
+
+    /// For a `Range` entry, parses and validates the leading `<IPv4>:<port>`
+    /// segment of `rest` (the path `Catalog::route` already split off after
+    /// the entry id, still `/`-prefixed) against this entry's `cidr` and
+    /// `ports` (spec E5/E7). Returns the resolved address, port, and
+    /// whatever path segment follows -- `/`-prefixed, ready to use as the
+    /// upstream path. Panics if called on a `Host` entry: callers must
+    /// branch on `self.destination` first, exactly as `proxy_handler` does.
+    pub fn resolve_range_destination(
+        &self,
+        rest: &str,
+    ) -> Result<(std::net::Ipv4Addr, u16, String), RangeError> {
+        let Destination::Range { cidr, ports } = &self.destination else {
+            panic!(
+                "resolve_range_destination called on non-Range entry '{}'",
+                self.id
+            );
+        };
+        let trimmed = rest.strip_prefix('/').unwrap_or(rest);
+        let (dest, path_rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+        let (addr_str, port_str) = dest.split_once(':').ok_or(RangeError::Malformed)?;
+        // IPv4-only by construction: `Ipv4Addr::from_str` rejects an IPv6
+        // literal and a hostname alike, so no separate IPv6 check is needed
+        // (spec E7).
+        let addr: std::net::Ipv4Addr = addr_str.parse().map_err(|_| RangeError::Malformed)?;
+        let port: u16 = port_str.parse().map_err(|_| RangeError::Malformed)?;
+        let net: ipnet::Ipv4Net = cidr
+            .parse()
+            .expect("cidr was validated as a parseable IPv4Net at catalog load time");
+        if !net.contains(&addr) {
+            return Err(RangeError::AddressNotInRange);
+        }
+        if !ports.contains(&port) {
+            return Err(RangeError::PortNotAllowed);
+        }
+        Ok((addr, port, format!("/{path_rest}")))
+    }
+}
+
+/// Ruling 1, pinned as a compile-fail doctest (run by `cargo test`, not
+/// just read by a human): `route` is not part of `Catalog`'s public API,
+/// so nothing outside this module -- including `kubeclaw-broker`'s own
+/// proxy handler and binary -- can route a request against an unvalidated
+/// catalog. The only way to route at all is `ServableCatalog::route`,
+/// reachable only via `Catalog::into_servable`.
+///
+/// ```compile_fail
+/// let catalog = kubeclaw_broker::Catalog::default();
+/// catalog.route("/x"); // E0599: no method named `route` found for struct `Catalog`
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub entries: Vec<CatalogEntry>,
@@ -236,6 +345,20 @@ fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<S
     None
 }
 
+/// Loopback, link-local (which includes the cloud metadata address
+/// 169.254.169.254), unspecified, multicast and broadcast (spec E6, "tier
+/// one"). No operator setting can widen this list -- it is not read from
+/// any env var or catalog field.
+fn non_overridable_deny_list() -> Vec<ipnet::Ipv4Net> {
+    vec![
+        "127.0.0.0/8".parse().unwrap(),
+        "169.254.0.0/16".parse().unwrap(),
+        "0.0.0.0/32".parse().unwrap(),
+        "224.0.0.0/4".parse().unwrap(),
+        "255.255.255.255/32".parse().unwrap(),
+    ]
+}
+
 impl Catalog {
     /// Parses and validates operator-authored catalog JSON. Validation runs
     /// against the schema owned by kubeclaw-proto (Task 3) *before* serde
@@ -249,6 +372,13 @@ impl Catalog {
     /// shape) `legible_catalog_entry_error` builds a message naming the
     /// entry's `id` and the offending field(s); anything else falls back to
     /// the raw schema error.
+    ///
+    /// Deliberately does **not** run `validate_ranges` -- this constructor
+    /// takes only the JSON on disk, not the operator-environment input
+    /// (`KUBECLAW_INTERNAL_RANGES`, `KUBERNETES_SERVICE_HOST`) that check
+    /// needs, and a `Host`-only catalog must stay loadable with zero new
+    /// ceremony. What `from_json` alone can never do is *serve* a request:
+    /// see `into_servable` and the module doc for why.
     pub fn from_json(v: &serde_json::Value) -> anyhow::Result<Catalog> {
         if let Err(e) = kubeclaw_proto::validate(kubeclaw_proto::SchemaKind::Catalog, v) {
             let message = legible_catalog_entry_error(v, &e.pointer)
@@ -263,11 +393,124 @@ impl Catalog {
     /// and the path to forward upstream. This is the routing convention
     /// every workload SDK is pointed at via `base_url_envs`:
     /// `route("/anthropic/v1/messages")` -> `(anthropic entry, "/v1/messages")`.
-    pub fn route(&self, path: &str) -> Option<(&CatalogEntry, String)> {
+    ///
+    /// **Not `pub`.** This is Ruling 1's type-system half: nothing outside
+    /// this module can route a request against a `Catalog` whose `Range`
+    /// entries have not passed `validate_ranges`, no matter how a future
+    /// binary is wired, because nothing outside this module can even name
+    /// this method. The only publicly reachable route is
+    /// `ServableCatalog::route`, below.
+    fn route(&self, path: &str) -> Option<(&CatalogEntry, String)> {
         let trimmed = path.strip_prefix('/').unwrap_or(path);
         let (id, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
         let entry = self.entries.iter().find(|e| e.id == id)?;
         Some((entry, format!("/{rest}")))
+    }
+
+    /// Validates every `Range` entry's `cidr` against the mandatory
+    /// deny-list (spec E6): five non-overridable networks, every network in
+    /// `internal_ranges` (the operator's `KUBECLAW_INTERNAL_RANGES`), and
+    /// `api_server` (this cluster's own API server address, from
+    /// `KUBERNETES_SERVICE_HOST`) if given. Rejection is bidirectional
+    /// containment -- refused whether the `Range` nests inside a denied
+    /// block or strictly encloses one. For two CIDR blocks these are the
+    /// only two ways they can overlap at all (a CIDR block's binary-trie
+    /// structure means partial, non-nesting overlap is impossible), so
+    /// `a.contains(b) || b.contains(a)` is a *complete* overlap check.
+    ///
+    /// Fails closed: if any entry is a `Range` and `internal_ranges` is
+    /// empty, this errors without checking anything else -- a missing
+    /// declaration is never read as "nothing to protect" (spec E6).
+    ///
+    /// Kept `pub` and standalone (not folded into `into_servable`) so a
+    /// unit test can exercise the check itself, in isolation, against a
+    /// `Catalog` built directly as a plain Rust value -- exactly what the
+    /// tests below do. The fail-closed *serving* guarantee doesn't come
+    /// from this method being called; it comes from `route` not being
+    /// `pub` and `into_servable` being the only way to a `ServableCatalog`.
+    pub fn validate_ranges(
+        &self,
+        internal_ranges: &[ipnet::Ipv4Net],
+        api_server: Option<std::net::Ipv4Addr>,
+    ) -> anyhow::Result<()> {
+        let range_entries: Vec<&CatalogEntry> = self
+            .entries
+            .iter()
+            .filter(|e| matches!(e.destination, Destination::Range { .. }))
+            .collect();
+        if range_entries.is_empty() {
+            return Ok(());
+        }
+        if internal_ranges.is_empty() {
+            anyhow::bail!(
+                "catalog contains a Range entry but KUBECLAW_INTERNAL_RANGES is unset or empty \
+                 -- refusing to start without a declared cluster range to protect"
+            );
+        }
+
+        let mut denied: Vec<ipnet::Ipv4Net> = non_overridable_deny_list();
+        denied.extend(internal_ranges.iter().copied());
+        if let Some(api) = api_server {
+            denied.push(ipnet::Ipv4Net::new(api, 32).expect("a /32 prefix length is always valid"));
+        }
+
+        for entry in range_entries {
+            let Destination::Range { cidr, .. } = &entry.destination else {
+                unreachable!("filtered to Range entries above")
+            };
+            let net: ipnet::Ipv4Net = cidr.parse().map_err(|e| {
+                anyhow::anyhow!(
+                    "entry '{}': cidr '{cidr}' is not a valid IPv4 CIDR: {e}",
+                    entry.id
+                )
+            })?;
+            for d in &denied {
+                if net.contains(d) || d.contains(&net) {
+                    anyhow::bail!(
+                        "entry '{}': range {net} overlaps denied range {d} -- refusing to load",
+                        entry.id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The **only** way to obtain a `ServableCatalog` (Ruling 1): runs
+    /// `validate_ranges` against the deny-list and, only on success, wraps
+    /// `self`. On a `Host`-only catalog this always succeeds -- there is no
+    /// new ceremony for the common case, since `validate_ranges`
+    /// short-circuits to `Ok(())` when there are no `Range` entries to
+    /// check.
+    pub fn into_servable(
+        self,
+        internal_ranges: &[ipnet::Ipv4Net],
+        api_server: Option<std::net::Ipv4Addr>,
+    ) -> anyhow::Result<ServableCatalog> {
+        self.validate_ranges(internal_ranges, api_server)?;
+        Ok(ServableCatalog(self))
+    }
+}
+
+/// A `Catalog` whose `Range` entries have passed `validate_ranges`. This is
+/// the type the proxy holds and routes against -- see the module doc and
+/// Ruling 1: `Catalog::route` is private, so a `Range` entry can only ever
+/// be reached through here, and the only constructor is
+/// `Catalog::into_servable`, which cannot be skipped.
+///
+/// The wrapped `Catalog` is a private tuple field (not `pub`): a
+/// `ServableCatalog` cannot be built any other way, e.g. by naming the
+/// tuple constructor from outside this module with an unvalidated
+/// `Catalog` -- that constructor simply isn't visible there either.
+#[derive(Debug)]
+pub struct ServableCatalog(Catalog);
+
+impl ServableCatalog {
+    /// See `Catalog::route`. Identical behavior; the only difference is
+    /// that reaching this method at all proves `validate_ranges` already
+    /// ran and passed for every `Range` entry in `self.0`.
+    pub fn route(&self, path: &str) -> Option<(&CatalogEntry, String)> {
+        self.0.route(path)
     }
 }
 
@@ -461,5 +704,340 @@ mod tests {
             err.contains("failed schema validation"),
             "should fall back to the raw schema error; got: {err}"
         );
+    }
+
+    #[test]
+    fn an_entry_with_a_non_string_id_does_not_panic_and_falls_back_to_the_raw_error() {
+        // Same shape of trap as the missing-`id` case above, but here `id`
+        // is present and simply the wrong JSON type -- `.as_str()` must
+        // return `None` rather than the code panicking on an unwrap.
+        let bad = json!({"entries":[{"id":123,"host":"example.com","port":443,
+                                     "cidr":"10.0.0.0/8","ports":[443],
+                                     "position":"header","base_url_envs":{}}]});
+        let err = Catalog::from_json(&bad).unwrap_err().to_string();
+        assert!(
+            err.contains("failed schema validation"),
+            "should fall back to the raw schema error; got: {err}"
+        );
+    }
+
+    /// Ruling 2: `HOST_ONLY_KEYS`, `RANGE_ONLY_KEYS` and
+    /// `CATALOG_ENTRY_ALLOWED_KEYS` are a hand-duplicated summary of
+    /// `catalog.schema.json`'s two `oneOf` branches, used only to build
+    /// legible error prose -- the schema itself is the actual gate. This
+    /// test parses the real schema file and asserts the two never drift:
+    /// adding `Destination::cidr`/`ports` in this task is exactly the kind
+    /// of change that could silently desync them.
+    #[test]
+    fn allowed_key_lists_match_the_schema_exactly() {
+        use std::collections::BTreeSet;
+
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../proto/schemas/catalog.schema.json"))
+                .expect("catalog.schema.json must be valid JSON");
+
+        let branches = schema
+            .pointer("/properties/entries/items/oneOf")
+            .and_then(|v| v.as_array())
+            .expect("schema must have entries.items.oneOf as an array");
+        assert_eq!(
+            branches.len(),
+            2,
+            "expected exactly two oneOf branches (Host, Range); update this test if that changes"
+        );
+
+        let branch_keys = |branch: &serde_json::Value| -> BTreeSet<String> {
+            branch
+                .pointer("/properties")
+                .and_then(|v| v.as_object())
+                .expect("each oneOf branch must have a properties object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let branch_is_required = |branch: &serde_json::Value, key: &str| -> bool {
+            branch
+                .pointer("/required")
+                .and_then(|v| v.as_array())
+                .is_some_and(|req| req.iter().any(|k| k.as_str() == Some(key)))
+        };
+
+        let host_branch = branches
+            .iter()
+            .find(|b| branch_is_required(b, "host"))
+            .expect("one oneOf branch must require 'host'");
+        let range_branch = branches
+            .iter()
+            .find(|b| branch_is_required(b, "cidr"))
+            .expect("one oneOf branch must require 'cidr'");
+
+        let host_keys = branch_keys(host_branch);
+        let range_keys = branch_keys(range_branch);
+
+        let host_only: BTreeSet<String> = host_keys.difference(&range_keys).cloned().collect();
+        let range_only: BTreeSet<String> = range_keys.difference(&host_keys).cloned().collect();
+        let union: BTreeSet<String> = host_keys.union(&range_keys).cloned().collect();
+
+        let expected_host_only: BTreeSet<String> =
+            HOST_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
+        let expected_range_only: BTreeSet<String> =
+            RANGE_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
+        let expected_union: BTreeSet<String> = CATALOG_ENTRY_ALLOWED_KEYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        assert_eq!(
+            host_only, expected_host_only,
+            "HOST_ONLY_KEYS has drifted from catalog.schema.json's Host-only branch properties"
+        );
+        assert_eq!(
+            range_only, expected_range_only,
+            "RANGE_ONLY_KEYS has drifted from catalog.schema.json's Range-only branch properties"
+        );
+        assert_eq!(
+            union, expected_union,
+            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of both oneOf branches' properties"
+        );
+    }
+
+    use std::net::Ipv4Addr;
+
+    fn range_catalog_json(cidr: &str, ports: &[u16]) -> serde_json::Value {
+        json!({
+            "entries": [
+                {
+                    "id": "range-probe",
+                    "cidr": cidr,
+                    "ports": ports,
+                    "position": "header",
+                    "base_url_envs": {}
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_range_entry_parses_and_auth_required_is_true_even_with_no_credential_ref() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let entry = &catalog.entries[0];
+        assert!(entry.credential_ref.is_none());
+        assert!(
+            entry.auth_required(),
+            "a Range entry must require a token regardless of credential_ref (spec E4)"
+        );
+    }
+
+    #[test]
+    fn a_host_entry_with_no_credential_ref_does_not_require_auth() {
+        // Positive control for the test above: auth_required() must not be
+        // universally true, or the assertion above would be meaningless.
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        let web = catalog.entries.iter().find(|e| e.id == "web").unwrap();
+        assert!(!web.auth_required());
+    }
+
+    #[test]
+    fn a_host_entry_with_a_credential_ref_requires_auth() {
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        let anthropic = catalog
+            .entries
+            .iter()
+            .find(|e| e.id == "anthropic")
+            .unwrap();
+        assert!(anthropic.auth_required());
+    }
+
+    #[test]
+    fn resolve_range_destination_accepts_an_in_range_in_ports_address() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let entry = &catalog.entries[0];
+        let (addr, port, rest) = entry
+            .resolve_range_destination("/192.168.49.5:18080/get")
+            .expect("in-range, in-ports destination must resolve");
+        assert_eq!(addr, Ipv4Addr::new(192, 168, 49, 5));
+        assert_eq!(port, 18080);
+        assert_eq!(rest, "/get");
+    }
+
+    #[test]
+    fn resolve_range_destination_rejects_an_address_outside_the_cidr() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let entry = &catalog.entries[0];
+        let err = entry
+            .resolve_range_destination("/10.96.0.1:18080/get")
+            .expect_err("an out-of-range address must be refused");
+        assert!(matches!(err, RangeError::AddressNotInRange));
+    }
+
+    #[test]
+    fn resolve_range_destination_rejects_a_port_outside_the_allowed_list() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let entry = &catalog.entries[0];
+        let err = entry
+            .resolve_range_destination("/192.168.49.5:9999/get")
+            .expect_err("a port not in the entry's ports list must be refused");
+        assert!(matches!(err, RangeError::PortNotAllowed));
+    }
+
+    #[test]
+    fn resolve_range_destination_rejects_an_ipv6_literal() {
+        // Spec E7: IPv4 only, by construction -- Ipv4Addr::from_str simply
+        // doesn't parse an IPv6 literal, so this needs no special-case code.
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let entry = &catalog.entries[0];
+        let err = entry
+            .resolve_range_destination("/[::1]:18080/get")
+            .expect_err("an IPv6 literal must be refused");
+        assert!(matches!(err, RangeError::Malformed));
+    }
+
+    #[test]
+    fn resolve_range_destination_rejects_a_malformed_segment() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let entry = &catalog.entries[0];
+        assert!(entry
+            .resolve_range_destination("/not-an-address/get")
+            .is_err());
+        assert!(entry
+            .resolve_range_destination("/192.168.49.5-no-port/get")
+            .is_err());
+    }
+
+    fn ipv4net(s: &str) -> ipnet::Ipv4Net {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_range_overlapping_loopback_is_refused() {
+        let catalog = Catalog::from_json(&range_catalog_json("127.0.0.0/24", &[80])).unwrap();
+        let err = catalog
+            .validate_ranges(&[ipv4net("172.16.0.0/12")], None)
+            .expect_err("loopback must never be approvable, no matter what's declared");
+        assert!(err.to_string().contains("127.0.0.0/24"));
+    }
+
+    #[test]
+    fn a_range_covering_the_cloud_metadata_address_is_refused() {
+        let catalog = Catalog::from_json(&range_catalog_json("169.254.0.0/16", &[80])).unwrap();
+        assert!(catalog
+            .validate_ranges(&[ipv4net("172.16.0.0/12")], None)
+            .is_err());
+    }
+
+    #[test]
+    fn a_range_outside_every_denied_block_is_accepted() {
+        // Positive control for the two tests above.
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        assert!(catalog
+            .validate_ranges(&[ipv4net("172.16.0.0/12")], None)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_range_nested_inside_a_declared_internal_range_is_refused() {
+        let catalog = Catalog::from_json(&range_catalog_json("10.96.0.0/16", &[80])).unwrap();
+        let err = catalog
+            .validate_ranges(&[ipv4net("10.96.0.0/12")], None)
+            .expect_err("a range nested inside a declared internal range must be refused");
+        assert!(err.to_string().contains("10.96.0.0/16"));
+    }
+
+    #[test]
+    fn a_range_enclosing_a_declared_internal_range_is_refused() {
+        // The spec's own example (E6): approving 10.0.0.0/8 must be refused
+        // because it strictly ENCLOSES the declared 10.96.0.0/12 -- the
+        // mirror image of the nested case above. Both directions must be
+        // checked, or an operator could bypass the deny-list just by
+        // approving something broader than what's declared.
+        let catalog = Catalog::from_json(&range_catalog_json("10.0.0.0/8", &[80])).unwrap();
+        assert!(catalog
+            .validate_ranges(&[ipv4net("10.96.0.0/12")], None)
+            .is_err());
+    }
+
+    #[test]
+    fn the_api_server_address_is_always_denied() {
+        let catalog = Catalog::from_json(&range_catalog_json("10.96.0.0/24", &[80])).unwrap();
+        // internal_ranges deliberately doesn't cover 10.96.0.0/24 itself, so
+        // this failure is isolated to the api_server check, not the general
+        // declared-ranges check.
+        let err = catalog
+            .validate_ranges(
+                &[ipv4net("192.0.2.0/24")],
+                Some(Ipv4Addr::new(10, 96, 0, 1)),
+            )
+            .expect_err("the API server address must always be denied");
+        assert!(err.to_string().contains("10.96.0.1"));
+    }
+
+    #[test]
+    fn a_catalog_with_a_range_entry_and_no_declared_internal_ranges_fails_to_load() {
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let err = catalog
+            .validate_ranges(&[], None)
+            .expect_err("a Range entry with no declared internal ranges must fail closed");
+        assert!(err.to_string().contains("KUBECLAW_INTERNAL_RANGES"));
+    }
+
+    #[test]
+    fn the_same_catalog_with_declared_ranges_set_loads_fine() {
+        // Positive control for the fail-closed test above -- same catalog,
+        // only the presence of a declared range differs.
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        assert!(catalog
+            .validate_ranges(&[ipv4net("172.16.0.0/12")], None)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_catalog_with_only_host_entries_validates_with_no_declared_ranges() {
+        // The fail-closed requirement binds only to Range entries (spec
+        // E6) -- a Host-only catalog must not be forced to declare
+        // anything.
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(catalog.validate_ranges(&[], None).is_ok());
+    }
+
+    #[test]
+    fn from_json_rejects_an_entry_with_both_host_and_cidr() {
+        let bad = json!({"entries":[{"id":"mixed","host":"example.com","port":443,
+                                      "cidr":"10.0.0.0/8","ports":[443],
+                                      "position":"header","base_url_envs":{}}]});
+        assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    // --- Ruling 1: the fail-closed serving property, pinned at runtime ---
+    //
+    // The compile-fail doctest on `Catalog` (above, in the main module)
+    // proves `route` itself is unreachable from outside this module. These
+    // two tests are the runtime half: they prove the *only* public route
+    // (`ServableCatalog::route`) is unobtainable for a catalog whose Range
+    // entries fail the deny-list, with a positive control proving the path
+    // isn't just universally broken.
+
+    #[test]
+    fn into_servable_refuses_a_catalog_whose_range_overlaps_the_deny_list() {
+        let catalog = Catalog::from_json(&range_catalog_json("127.0.0.0/24", &[80])).unwrap();
+        let err = catalog
+            .into_servable(&[ipv4net("172.16.0.0/12")], None)
+            .expect_err("a Range overlapping the deny-list must never become servable");
+        assert!(err.to_string().contains("127.0.0.0/24"));
+    }
+
+    #[test]
+    fn into_servable_succeeds_and_routes_once_validation_passes() {
+        // Positive control: into_servable is not just universally an error,
+        // and once obtained, ServableCatalog::route behaves exactly like
+        // the private Catalog::route it wraps.
+        let catalog = Catalog::from_json(&range_catalog_json("192.168.49.0/24", &[18080])).unwrap();
+        let servable = catalog
+            .into_servable(&[ipv4net("172.16.0.0/12")], None)
+            .expect("a range outside every denied block must become servable");
+        let (entry, rest) = servable
+            .route("/range-probe/192.168.49.5:18080/get")
+            .expect("a servable catalog must still route");
+        assert_eq!(entry.id, "range-probe");
+        assert_eq!(rest, "/192.168.49.5:18080/get");
     }
 }

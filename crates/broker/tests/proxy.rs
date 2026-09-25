@@ -14,8 +14,8 @@ use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
 use base64::Engine;
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
 use kubeclaw_broker::{
-    Catalog, CatalogEntry, CredentialId, CredentialPosition, KeyRing, SecretRef, UpstreamScheme,
-    VerifyingKeyRing,
+    Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, KeyRing, SecretRef,
+    UpstreamScheme, VerifyingKeyRing,
 };
 use rcgen::CertifiedKey;
 
@@ -102,8 +102,10 @@ async fn spawn_broker(
         entries: vec![
             CatalogEntry {
                 id: "up".to_string(),
-                host: "localhost".to_string(),
-                port: upstream.port(),
+                destination: Destination::Host {
+                    host: "localhost".to_string(),
+                    port: upstream.port(),
+                },
                 scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
@@ -115,8 +117,10 @@ async fn spawn_broker(
             },
             CatalogEntry {
                 id: "open".to_string(),
-                host: "localhost".to_string(),
-                port: upstream.port(),
+                destination: Destination::Host {
+                    host: "localhost".to_string(),
+                    port: upstream.port(),
+                },
                 scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
@@ -128,8 +132,10 @@ async fn spawn_broker(
             // confirm the resulting error never reaches the client.
             CatalogEntry {
                 id: "bad-secret".to_string(),
-                host: "localhost".to_string(),
-                port: upstream.port(),
+                destination: Destination::Host {
+                    host: "localhost".to_string(),
+                    port: upstream.port(),
+                },
                 scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
@@ -143,8 +149,10 @@ async fn spawn_broker(
             // is stamped as a form field, never held by the caller.
             CatalogEntry {
                 id: "oauth-body".to_string(),
-                host: "localhost".to_string(),
-                port: upstream.port(),
+                destination: Destination::Host {
+                    host: "localhost".to_string(),
+                    port: upstream.port(),
+                },
                 scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Body {
                     field: "client_secret".to_string(),
@@ -160,8 +168,10 @@ async fn spawn_broker(
             // field — the other shape an OAuth2 token exchange can ask for.
             CatalogEntry {
                 id: "oauth-basic".to_string(),
-                host: "localhost".to_string(),
-                port: upstream.port(),
+                destination: Destination::Host {
+                    host: "localhost".to_string(),
+                    port: upstream.port(),
+                },
                 scheme: UpstreamScheme::Https,
                 position: CredentialPosition::Basic {
                     username_field: "client_id".to_string(),
