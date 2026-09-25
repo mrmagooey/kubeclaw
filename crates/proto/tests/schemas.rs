@@ -120,6 +120,25 @@ fn rejects_a_range_entry_with_a_port_out_of_bounds() {
 }
 
 #[test]
+fn rejects_a_range_entry_with_an_empty_ports_list() {
+    // `minItems: 1` on `ports` -- distinct from the missing-`ports` case
+    // above (that fails `required`, this fails `minItems` on a present but
+    // empty array).
+    let v = json!({"entries":[{"id":"range-probe","cidr":"192.168.49.0/24",
+                               "ports":[],"position":"header","base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn accepts_a_range_entry_with_a_single_port() {
+    // Positive control for the empty-list rejection above: a one-element
+    // `ports` list is the minimum valid case and must still be accepted.
+    let v = json!({"entries":[{"id":"range-probe","cidr":"192.168.49.0/24",
+                               "ports":[18080],"position":"header","base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
 fn rejects_a_channel_manifest_with_an_unknown_credential_mode() {
     let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "credential_mode":"yolo","verification":"none",

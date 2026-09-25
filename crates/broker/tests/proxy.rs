@@ -202,6 +202,30 @@ async fn spawn_broker(
                 key: "token".to_string(),
             }),
         });
+        entries.push(
+            // Same shape as "ranged-credentialled" (a credentialled Range
+            // entry, so it has already passed token verification AND the
+            // CIDR/port check before the secret-stamping block runs), but
+            // `credential_ref.name` is a traversal segment like "bad-secret"
+            // above, so `FileSecretStore::get` fails the lookup. Exists so a
+            // test can confirm this still-security-relevant failure gets an
+            // audit line (spec E11) even though it never dials upstream.
+            CatalogEntry {
+                id: "ranged-credentialled-bad-secret".to_string(),
+                destination: Destination::Range {
+                    cidr: format!("{}/32", local_non_loopback_ipv4()),
+                    ports: vec![upstream.port()],
+                },
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "..".to_string(),
+                    key: "token".to_string(),
+                }),
+            },
+        );
     }
     entries.push(
         // A deliberately misconfigured entry: `credential_ref.name` is
@@ -1376,6 +1400,148 @@ async fn a_range_request_denied_for_an_invalid_destination_is_audited() {
     assert!(
         logged.contains("decision=denied"),
         "missing denial decision: {logged}"
+    );
+}
+
+/// Item 1 follow-up (whole-branch review, "audit coverage for credentialled
+/// Range entries"): a credentialled Range entry that has already passed
+/// token verification AND the CIDR/port check, but then fails inside the
+/// secret-stamping block (here: `FileSecretStore::get` rejecting a
+/// traversal `credential_ref.name`), must still get an audit line -- spec
+/// E11 says every request resolving to a Range entry gets one, regardless
+/// of outcome, because for a containment feature the denials are the
+/// security-relevant events. Before this fix, this path returned an
+/// `opaque_error` with no `audit_line` call at all.
+#[tokio::test]
+async fn a_credentialled_range_entry_with_a_failing_secret_lookup_is_denied_and_audited() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Deliberately do NOT write the upstream secret -- irrelevant here since
+    // the entry's `credential_ref.name` ("..") is rejected before the
+    // filesystem is ever touched, but keeps this test honest about what it's
+    // exercising.
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged-credentialled-bad-secret".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
+    let dest_ip = local_non_loopback_ipv4();
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged-credentialled-bad-secret/{dest_ip}:{}/status",
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+    // Wire response is unchanged by this fix: still an opaque 502, still no
+    // interpolated detail, still never dials upstream.
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let body = resp.text().await.unwrap();
+    assert_eq!(body, "secret unavailable");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("principal=user:alice"),
+        "missing principal: {logged}"
+    );
+    assert!(
+        logged.contains("entry=ranged-credentialled-bad-secret"),
+        "missing entry id: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("dest={dest_ip}:{}", upstream.port())),
+        "missing attempted destination: {logged}"
+    );
+    assert!(
+        logged.contains("decision=denied"),
+        "missing denial decision: {logged}"
+    );
+}
+
+/// Positive control for the test above: the same credentialled-Range shape,
+/// but with a secret lookup that succeeds, must still get exactly one audit
+/// line -- this time `decision=allowed`. Differs from the failing-lookup
+/// test only in whether the secret store finds the secret.
+#[tokio::test]
+async fn a_credentialled_range_entry_with_a_working_secret_is_audited_as_allowed() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged-credentialled".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring, true).await;
+    let dest_ip = local_non_loopback_ipv4();
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged-credentialled/{dest_ip}:{}/status",
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("principal=user:alice"),
+        "missing principal: {logged}"
+    );
+    assert!(
+        logged.contains("entry=ranged-credentialled"),
+        "missing entry id: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("dest={dest_ip}:{}", upstream.port())),
+        "missing destination: {logged}"
+    );
+    assert!(
+        logged.contains("decision=allowed"),
+        "missing allowed decision: {logged}"
     );
 }
 

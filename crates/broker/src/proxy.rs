@@ -39,7 +39,7 @@ use axum::{
     Json, Router,
 };
 
-use crate::catalog::{CredentialPosition, Destination, SecretRef, ServableCatalog};
+use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
 use crate::token::{KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
 
@@ -220,12 +220,29 @@ fn opaque_error(
 /// contains one of these two-character sequences (e.g. the literal text
 /// `\n`) is never conflated with an escaped control character.
 fn escape_for_audit_line(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('=', "\\=")
-        .replace(' ', "\\ ")
-        .replace('\0', "\\0")
+    // Escape the escape character first (see the doc comment above) so an
+    // escape sequence produced below can never be forged by input that
+    // already contains one. `=` and space keep their existing explicit
+    // escapes. `\n`/`\r`/`\0` keep their existing named escapes so
+    // long-standing assertions and log output stay readable and stable.
+    // Every *other* control character -- a tab, or any other C0/C1 byte --
+    // falls through to a generic `is_control()` catch-all instead of being
+    // let through unescaped, so a consumer splitting an audit line on
+    // arbitrary whitespace never sees an extra token.
+    let s = s.replace('\\', "\\\\");
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '=' => out.push_str("\\="),
+            ' ' => out.push_str("\\ "),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// One line per request that reached this point with a resolved catalog
@@ -267,6 +284,134 @@ fn audit_line(principal: &str, entry_id: &str, dest: &str, decision: &str) {
 fn raw_range_target(upstream_path: &str) -> &str {
     let trimmed = upstream_path.strip_prefix('/').unwrap_or(upstream_path);
     trimmed.split_once('/').map_or(trimmed, |(seg, _)| seg)
+}
+
+/// Stamps `entry`'s credential onto `body`/`out_headers` per `entry.position`
+/// (spec §5). Returns the client-facing `Response` to use, unchanged from
+/// before this function was extracted, if any step fails -- a secret-store
+/// lookup error, a `Basic`-position body missing its declared username
+/// field, or an unencodable header value.
+///
+/// A single `Result` return, rather than each branch `return`ing straight
+/// out of `proxy_handler`, is the whole point of this function existing:
+/// `proxy_handler` has exactly one place that inspects the `Err` case (to
+/// decide whether a Range-entry denial needs an audit line, spec E11), so a
+/// future failure branch added inside here -- another credential position,
+/// another secret-store error case -- automatically gets audited too. It
+/// cannot be forgotten at a `return` site because there is no `return` site
+/// left to forget it at.
+// `Response` is ~128 bytes; boxing it would just move that cost onto the
+// heap for a function that runs once per credentialled request and returns
+// `Err` only on an already-rare failure path (secret store down, malformed
+// request body, unencodable header) -- not worth the extra indirection.
+#[allow(clippy::result_large_err)]
+fn stamp_credential(
+    entry: &CatalogEntry,
+    secret_ref: &SecretRef,
+    secrets: &dyn SecretStore,
+    body: &mut Bytes,
+    out_headers: &mut HeaderMap,
+) -> Result<(), Response> {
+    // Check what we'd do with the secret *before* reading it — no branch
+    // below should touch the secret store (and the plaintext it returns)
+    // for a request that was never going to use the result.
+    match &entry.position {
+        CredentialPosition::Body { field } => {
+            let secret = secrets.get(secret_ref).map_err(|e| {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+            // Parse as a form body, DISCARD any caller-supplied value for
+            // the field we're about to stamp — otherwise a compromised
+            // adapter picks its own client_secret and the stamping is
+            // decorative — then insert the real secret and re-encode.
+            // `form_urlencoded::parse` is infallible (lossy
+            // percent-decoding, no error case), so there is no failure
+            // branch here to route through `opaque_error`.
+            let mut pairs: Vec<(String, String)> = form_urlencoded::parse(body)
+                .into_owned()
+                .filter(|(k, _)| k != field)
+                .collect();
+            pairs.push((field.clone(), secret.0));
+            let encoded = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&pairs)
+                .finish();
+            *body = Bytes::from(encoded);
+            // The rewritten body is a different length than the one the
+            // caller's stale Content-Length names; leaving it in place
+            // truncates what the upstream reads (hyper stops at the
+            // declared length). reqwest recomputes it from `body`.
+            out_headers.remove(header::CONTENT_LENGTH);
+        }
+        CredentialPosition::Basic { username_field } => {
+            // The username half is not secret (a client id, not a client
+            // secret) and is supplied by the caller in the form body; only
+            // the secret half comes from the store. Checked before the
+            // secret-store read, same discipline as above.
+            let Some((_, username)) = form_urlencoded::parse(body)
+                .into_owned()
+                .find(|(k, _)| k == username_field)
+            else {
+                return Err(opaque_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "request body missing field '{username_field}' required by entry '{}'",
+                        entry.id
+                    ),
+                    "request malformed",
+                ));
+            };
+            let secret = secrets.get(secret_ref).map_err(|e| {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{username}:{}", secret.0));
+            let value = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| {
+                opaque_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "basic credential for entry '{}' is not a valid header value",
+                        entry.id
+                    ),
+                    "secret unavailable",
+                )
+            })?;
+            out_headers.insert(header::AUTHORIZATION, value);
+        }
+        CredentialPosition::Header => {
+            // `e` may name the catalog's secret ref (e.g. an
+            // `is_safe_path_component` rejection embeds `secret_ref.name`/
+            // `.key`) — operator detail only, never the client's business.
+            // No secret *value* is in play here regardless: this branch
+            // only runs when the read itself failed.
+            let secret = secrets.get(secret_ref).map_err(|e| {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+            let value = HeaderValue::from_str(&format!("Bearer {}", secret.0)).map_err(|_| {
+                opaque_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "secret for entry '{}' is not a valid header value",
+                        entry.id
+                    ),
+                    "secret unavailable",
+                )
+            })?;
+            out_headers.insert(header::AUTHORIZATION, value);
+        }
+    }
+    Ok(())
 }
 
 async fn proxy_handler(
@@ -386,120 +531,28 @@ async fn proxy_handler(
     };
 
     if let Some(secret_ref) = &entry.credential_ref {
-        // Check what we'd do with the secret *before* reading it — no
-        // branch below should touch the secret store (and the plaintext it
-        // returns) for a request that was never going to use the result.
-        match &entry.position {
-            CredentialPosition::Body { field } => {
-                let secret = match state.secrets.get(secret_ref) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return opaque_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                            "secret unavailable",
-                        );
-                    }
-                };
-                // Parse as a form body, DISCARD any caller-supplied value
-                // for the field we're about to stamp — otherwise a
-                // compromised adapter picks its own client_secret and the
-                // stamping is decorative — then insert the real secret and
-                // re-encode. `form_urlencoded::parse` is infallible (lossy
-                // percent-decoding, no error case), so there is no failure
-                // branch here to route through `opaque_error`.
-                let mut pairs: Vec<(String, String)> = form_urlencoded::parse(&body)
-                    .into_owned()
-                    .filter(|(k, _)| k != field)
-                    .collect();
-                pairs.push((field.clone(), secret.0));
-                let encoded = form_urlencoded::Serializer::new(String::new())
-                    .extend_pairs(&pairs)
-                    .finish();
-                body = Bytes::from(encoded);
-                // The rewritten body is a different length than the one the
-                // caller's stale Content-Length names; leaving it in place
-                // truncates what the upstream reads (hyper stops at the
-                // declared length). reqwest recomputes it from `body`.
-                out_headers.remove(header::CONTENT_LENGTH);
+        // All of this block's failure branches funnel through this single
+        // `Err(Response)` exit below, rather than each `return`ing directly
+        // -- see `stamp_credential`'s doc comment for why (spec E11: a
+        // Range entry that reaches here has already passed token
+        // verification and the CIDR/port check, so a failure here is still
+        // a security-relevant event that needs an audit line).
+        if let Err(resp) = stamp_credential(
+            entry,
+            secret_ref,
+            &*state.secrets,
+            &mut body,
+            &mut out_headers,
+        ) {
+            if is_range_entry {
+                audit_line(
+                    principal.as_deref().unwrap_or("anonymous"),
+                    &entry.id,
+                    &format!("{dial_host}:{dial_port}"),
+                    "denied",
+                );
             }
-            CredentialPosition::Basic { username_field } => {
-                // The username half is not secret (a client id, not a
-                // client secret) and is supplied by the caller in the form
-                // body; only the secret half comes from the store. Checked
-                // before the secret-store read, same discipline as above.
-                let Some((_, username)) = form_urlencoded::parse(&body)
-                    .into_owned()
-                    .find(|(k, _)| k == username_field)
-                else {
-                    return opaque_error(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "request body missing field '{username_field}' required by entry '{}'",
-                            entry.id
-                        ),
-                        "request malformed",
-                    );
-                };
-                let secret = match state.secrets.get(secret_ref) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return opaque_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                            "secret unavailable",
-                        );
-                    }
-                };
-                let encoded = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{}", secret.0));
-                let value = match HeaderValue::from_str(&format!("Basic {encoded}")) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return opaque_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!(
-                                "basic credential for entry '{}' is not a valid header value",
-                                entry.id
-                            ),
-                            "secret unavailable",
-                        )
-                    }
-                };
-                out_headers.insert(header::AUTHORIZATION, value);
-            }
-            CredentialPosition::Header => {
-                let secret = match state.secrets.get(secret_ref) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        // `e` may name the catalog's secret ref (e.g. an
-                        // `is_safe_path_component` rejection embeds
-                        // `secret_ref.name`/`.key`) — operator detail only,
-                        // never the client's business. No secret *value* is
-                        // in play here regardless: this branch only runs
-                        // when the read itself failed.
-                        return opaque_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                            "secret unavailable",
-                        );
-                    }
-                };
-                let value = match HeaderValue::from_str(&format!("Bearer {}", secret.0)) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return opaque_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!(
-                                "secret for entry '{}' is not a valid header value",
-                                entry.id
-                            ),
-                            "secret unavailable",
-                        )
-                    }
-                };
-                out_headers.insert(header::AUTHORIZATION, value);
-            }
+            return resp;
         }
     }
     // else: no credential_ref. Nothing was read from the secret store, and
@@ -585,6 +638,18 @@ mod tests {
         // legitimately contains the literal two-character text "\n" isn't
         // conflated with an escaped real newline.
         assert_eq!(escape_for_audit_line("a\\nb"), "a\\\\nb");
+    }
+
+    #[test]
+    fn escape_for_audit_line_escapes_every_control_character_generically() {
+        // A tab isn't one of the explicitly-named escapes (\n, \r, \0) but
+        // is still a control character a whitespace-splitting consumer
+        // would misread as a field separator -- the generic
+        // `char::is_control()` fallback must still catch it.
+        assert_eq!(escape_for_audit_line("a\tb"), "a\\x09b");
+        // Another arbitrary C0 control byte (0x01, SOH), to confirm the
+        // fallback isn't just special-cased for tab.
+        assert_eq!(escape_for_audit_line("a\x01b"), "a\\x01b");
     }
 
     #[test]
