@@ -81,13 +81,16 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- **405 workspace tests** (1 ignored), 0 failures
-  (`./scripts/test.sh --workspace --no-fail-fast -- --test-threads=2`, measured 2026-09-23)
-- **14 e2e tests** across 6 suites: `turn` (3), `egress` (4), `capability` (2),
+- **593 workspace tests** (1 ignored), 0 failures
+  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured 2026-09-24 on
+  `feat/v2-m2d-findings`)
+- **15 e2e tests** across 7 suites: `turn` (3), `egress` (4), `capability` (2),
   `identity` (3), `context` (1, added with context-window management),
   `matrix` (1, added with M2d part 1 — a real Conduit homeserver, verified
   senders, inbound dedupe under a forced adapter restart, and operator
-  linking, all in one live-cluster test; passed twice back-to-back)
+  linking), `findings` (1, added with M2d part 2 — `kubeclaw/read_message`
+  retrieves an elided middle, and still does after compaction via the
+  summary's retained-ids line); all 15 passed in one run on 2026-09-24
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
