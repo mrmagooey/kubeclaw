@@ -709,7 +709,9 @@ async fn tool_manifest_requires_a_real_digest_and_rejects_every_floating_tag() {
     // everything.
     let digest_ok = sqlx::query(
         r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
-           VALUES ('http_get', 'ghcr.io/kubeclaw/http-get@sha256:abc123', 'fetches a URL', '{}'::jsonb, 30)"#,
+           VALUES ('http_get',
+                   'ghcr.io/kubeclaw/http-get@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+                   'fetches a URL', '{}'::jsonb, 30)"#,
     )
     .execute(&pool)
     .await;
@@ -811,4 +813,69 @@ async fn the_anonymous_principal_exists_and_holds_no_grants() {
         count, 1,
         "the anonymous row must not be duplicated by a re-run"
     );
+}
+
+/// Risk 17 (PROJECT-STATE.md #17), closed by migration 0018: a
+/// well-formed-LOOKING image reference with a short or non-hex "digest"
+/// passed the OLD `image LIKE '%@sha256:%'` substring check. Positive
+/// control (a real 64-hex digest) first, so the rejections below cannot
+/// pass merely because the tightened constraint rejects everything.
+/// Mutation that must make this test fail: revert 0018's three
+/// `ADD CONSTRAINT ... CHECK (image ~ ...)` back to
+/// `CHECK (image LIKE '%@sha256:%')`.
+#[tokio::test]
+async fn migration_0018_rejects_a_short_or_non_hex_digest_that_the_old_substring_check_accepted() {
+    let (pool, _container) = test_pool().await;
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let ok = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('real_digest_tool', $1, 'x', '{}'::jsonb, 30)"#,
+    )
+    .bind(format!("ghcr.io/kubeclaw/x@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(ok.is_ok(), "a real 64-hex digest must be accepted: {ok:?}");
+
+    for bad_image in [
+        // 63 hex chars -- one short of a real digest, and exactly the shape
+        // the old substring check could not distinguish from a real one.
+        format!("ghcr.io/kubeclaw/x@sha256:{}", &real_digest[..63]),
+        // Well-formed length, but contains a non-hex character.
+        "ghcr.io/kubeclaw/x@sha256:g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85"
+            .to_string(),
+        // The exact case cited in accepted risk 17's own wording.
+        "ghcr.io/kubeclaw/x@sha256:not-hex".to_string(),
+    ] {
+        let rejected = sqlx::query(
+            r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+               VALUES ('bad_digest_tool', $1, 'x', '{}'::jsonb, 30)"#,
+        )
+        .bind(&bad_image)
+        .execute(&pool)
+        .await;
+        assert!(
+            rejected.is_err(),
+            "a short/non-hex digest must now be rejected: {bad_image:?}"
+        );
+    }
+
+    // capability_manifest and channel_manifest carry the identical
+    // tightened CHECK -- cover both, not just tool_manifest.
+    let capability_rejected = sqlx::query(
+        r#"INSERT INTO capability_manifest (name, image, endpoint)
+           VALUES ('bad_capability', 'ghcr.io/x@sha256:not-hex', 'https://example.com')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(capability_rejected.is_err());
+
+    let channel_rejected = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('bad_channel', 'ghcr.io/x@sha256:not-hex', 'brokered', 'oidc_jwt')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(channel_rejected.is_err());
 }
