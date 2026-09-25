@@ -167,6 +167,23 @@ mod dominates_tests {
         assert!(dominates(&actor, &target));
     }
 
+    /// A11 defines the carve-out as CONTAINMENT of the literal `SUPERUSER`
+    /// grant, not set equality against the actor's whole grant list --
+    /// holding SUPERUSER plus other, unrelated grants must still dominate
+    /// everything. Mutation that must make this fail: tighten the
+    /// `actor_is_superuser` check from containment (`.any(...)`) to set
+    /// equality, e.g. `actor.0.len() == 1 && actor.0[0] == Grant { verb:
+    /// SUPERUSER.0, resource: ResourceRef(SUPERUSER.1.to_string()) }`.
+    #[test]
+    fn superuser_dominates_even_with_an_extra_unrelated_grant() {
+        let actor = grants(&[SUPERUSER, (Verb::Invoke, "tool:y")]);
+        let target = grants(&[(Verb::Invoke, "tool:x")]);
+        assert!(dominates(&actor, &target));
+
+        let admin_target = grants(&[(Verb::Admin, "admin:roles")]);
+        assert!(dominates(&actor, &admin_target));
+    }
+
     /// A11's own named mutation (spec §5): replace the `SUPERUSER`
     /// containment check with pure same-verb subsumption -- i.e. delete
     /// the `if actor_is_superuser { return true; }` early return and fall
