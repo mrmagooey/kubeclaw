@@ -197,3 +197,67 @@ fn rejects_a_tool_name_under_the_reserved_prefix() {
                    "timeout_seconds":30,"needs_workspace":false});
     assert!(validate(SchemaKind::ManifestTool, &v).is_err());
 }
+
+#[test]
+fn accepts_a_valid_channel_instance() {
+    let v = json!({"id":"http-dod","type":"http","config":{"webhook_secret_env":"WEBHOOK_SECRET"}});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
+}
+
+#[test]
+fn accepts_a_channel_instance_with_an_empty_config_object() {
+    let v = json!({"id":"http-empty","type":"http","config":{}});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
+}
+
+/// A2, the property under test: the rewritten schema is `{id, type,
+/// config}` only -- the stale shape's `credential_ref` (a k8s Secret-ref
+/// object) and `ceiling_role` (a name string) are both now unrecognized
+/// properties under `additionalProperties: false`, not merely
+/// wrong-shaped values for fields that no longer exist. Mutation that
+/// must make this fail: drop `additionalProperties: false` from the
+/// rewritten schema.
+#[test]
+fn rejects_the_stale_credential_ref_and_ceiling_role_fields() {
+    let v = json!({
+        "id": "http-stale", "type": "http", "config": {},
+        "credential_ref": {"kind": "Secret", "name": "x", "key": "y"},
+        "ceiling_role": "some-role"
+    });
+    let err = validate(SchemaKind::ManifestChannelInstance, &v).unwrap_err();
+    assert!(
+        err.message.contains("additional")
+            || err.message.contains("credential_ref")
+            || err.message.contains("ceiling_role"),
+        "got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn rejects_a_channel_instance_missing_type() {
+    let v = json!({"id":"http-notype","config":{}});
+    let err = validate(SchemaKind::ManifestChannelInstance, &v).unwrap_err();
+    assert!(err.message.contains("type"), "got: {}", err.message);
+}
+
+#[test]
+fn rejects_a_channel_instance_id_with_an_uppercase_or_underscore_character() {
+    let v = json!({"id":"HTTP_dod","type":"http","config":{}});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err());
+}
+
+#[test]
+fn rejects_a_channel_instance_id_containing_a_slash() {
+    // Positive control for the id pattern differs from the valid case only
+    // in the `id` field: a `/` must be rejected the same way an uppercase
+    // letter is.
+    let v = json!({"id":"http/dod","type":"http","config":{}});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err());
+}
+
+#[test]
+fn rejects_a_channel_instance_with_a_non_object_config() {
+    let v = json!({"id":"http-dod","type":"http","config":"not-an-object"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err());
+}
