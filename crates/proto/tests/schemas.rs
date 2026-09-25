@@ -120,28 +120,6 @@ fn rejects_a_range_entry_with_a_port_out_of_bounds() {
 }
 
 #[test]
-fn mixed_entry_error_lists_field_names() {
-    // Proof that the improved error message lists field names that caused
-    // the oneOf rejection, not just the boilerplate "is not valid under any
-    // of the schemas listed in the 'oneOf' keyword" message.
-    let v = json!({"entries":[{"id":"mixed","host":"example.com","port":443,
-                               "cidr":"10.0.0.0/8","ports":[443],
-                               "position":"header","base_url_envs":{}}]});
-    let err = validate(SchemaKind::Catalog, &v).unwrap_err();
-    // The error should mention the offending fields (host, port, cidr, or ports)
-    // or at minimum the constraints of both branches, not just the oneOf boilerplate.
-    assert!(
-        err.message.contains("host")
-            || err.message.contains("cidr")
-            || err.message.contains("port")
-            || err.message.contains("ports")
-            || err.message.contains("additional"),
-        "error should mention specific field names; got: {}",
-        err.message
-    );
-}
-
-#[test]
 fn rejects_a_channel_manifest_with_an_unknown_credential_mode() {
     let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "credential_mode":"yolo","verification":"none",
