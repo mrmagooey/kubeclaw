@@ -495,7 +495,12 @@ fn missing_or_wrong_token_is_denied() -> Result<()> {
 
 /// Existing single-host entries still work — the control proving this
 /// feature didn't regress the pre-existing routing path, and that a
-/// credential-free Host entry still needs no token.
+/// credential-free Host entry still needs no token. Only checks the status
+/// code, not response content (unlike the Range happy path, which also
+/// checks the body) — that's deliberate, not an oversight: this is a
+/// pre-existing, already-proven route acting purely as a regression
+/// control for this feature, not a new code path this task needs to
+/// characterise in depth.
 #[test]
 fn existing_host_entry_still_works() -> Result<()> {
     let status = probe_status_code(
@@ -508,13 +513,19 @@ fn existing_host_entry_still_works() -> Result<()> {
 }
 
 /// The live cluster's real Postgres ClusterIP, dialed through the approved
-/// range's own port, is denied end to end — proving the address-containment
-/// check against a genuine in-cluster address, not a synthetic one. This is
-/// the containment claim that matters most: `range-probe`'s cidr
-/// (192.168.58.0/24) does not itself cover Postgres's ClusterIP, and even
-/// if an operator ever wrote a broader range that did, `KUBECLAW_INTERNAL_RANGES`
-/// (10.96.0.0/12, which contains every Service ClusterIP in this cluster)
-/// would still refuse it at catalog load.
+/// range's own port, is denied end to end — proving containment against a
+/// genuine, live, security-relevant address rather than a synthetic one.
+///
+/// This does NOT exercise a separate "internal deny-list" check at request
+/// time — there isn't one. `resolve_range_destination` (the per-request
+/// path) only checks the entry's own `cidr`/`ports`; `KUBECLAW_INTERNAL_RANGES`
+/// and `Catalog::validate_ranges` run once, at catalog load, not per
+/// request. Postgres's ClusterIP is denied here for the exact same reason
+/// `out_of_range_address_is_denied` is denied: it is outside `range-probe`'s
+/// own cidr (192.168.58.0/24). What this test adds beyond that one is the
+/// containment claim that matters most in practice — that the one address
+/// an attacker would most want to reach through an approved range is, in
+/// fact, refused, not a synthetic address chosen only for cleanliness.
 #[test]
 fn postgres_cluster_ip_is_denied() -> Result<()> {
     let pg_ip = postgres_cluster_ip()?;
@@ -602,22 +613,31 @@ fn urlencoding_minimal(s: &str) -> String {
     s.replace(':', "%3A").replace('/', "%2F")
 }
 
-/// The broker must refuse to start (never become Ready) if its catalog has
-/// a Range entry and KUBECLAW_INTERNAL_RANGES is unset -- and must recover
-/// once it's set again. This test mutates the shared broker Deployment's
-/// env directly and restores it in every exit path.
-///
-/// This is the one case from the matrix the task's author demonstrated
-/// manually rather than leaving purely as manual evidence: it is
-/// disruptive (it really does take the shared broker Deployment down for
-/// the couple of the test's own duration) but it restores and verifies
-/// health in every path below, so it's encoded as a real regression test
-/// rather than left undocumented.
-#[test]
-fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
-    let _ring = keyring(); // ensure the broker is already up before we break it
+/// RAII guard: as long as one of these is alive, `KUBECLAW_INTERNAL_RANGES`
+/// is (or is about to be) unset on the shared `deployment/broker`. Fix
+/// round 1: the original version of this test called a plain closure named
+/// `restore` at two specific points in the happy path, but every fallible
+/// step between "the env var is unset" and the first such call (a `kubectl
+/// get pods -o json`, a `serde_json::from_str`, two `.ok_or_else` chains)
+/// used `?` -- a transient `kubectl` blip, an unexpected pod-list shape, or
+/// a panic in that window returned/unwound past both call sites and left
+/// the shared cluster's broker crash-looping with no declared internal
+/// ranges. `Drop::drop` cannot be skipped by `?` or a panic (short of
+/// `abort`), so restoration now happens there unconditionally; `restore()`
+/// is `pub(self)`-idempotent (`restored` flag) so the explicit calls this
+/// test still makes at its two natural checkpoints -- once it can prove
+/// fail-closed triggered, and once more before the final positive-control
+/// probe -- don't double up with the `Drop`-time call.
+struct RestoreInternalRanges {
+    restored: bool,
+}
 
-    let restore = || {
+impl RestoreInternalRanges {
+    fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
         let _ = kubectl(&[
             "-n",
             NAMESPACE,
@@ -634,7 +654,31 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
             "deployment/broker",
             "--timeout=60s",
         ]);
-    };
+    }
+}
+
+impl Drop for RestoreInternalRanges {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// The broker must refuse to start (never become Ready) if its catalog has
+/// a Range entry and KUBECLAW_INTERNAL_RANGES is unset -- and must recover
+/// once it's set again. This test mutates the shared broker Deployment's
+/// env directly; `RestoreInternalRanges`'s `Drop` impl is what makes
+/// restoration unconditional, covering the `?`-early-return paths below as
+/// well as the explicit checkpoints and a panic.
+///
+/// This is the one case from the matrix the task's author demonstrated
+/// manually rather than leaving purely as manual evidence: it is
+/// disruptive (it really does take the shared broker Deployment down for
+/// the couple of the test's own duration) but it restores and verifies
+/// health in every path below, so it's encoded as a real regression test
+/// rather than left undocumented.
+#[test]
+fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
+    let _ring = keyring(); // ensure the broker is already up before we break it
 
     kubectl(&[
         "-n",
@@ -645,6 +689,12 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
         "KUBECLAW_INTERNAL_RANGES-",
     ])
     .context("failed to unset KUBECLAW_INTERNAL_RANGES")?;
+    // From this point on the shared broker Deployment is intentionally
+    // broken, so every exit from here -- `?`, `bail!`, a panic, or falling
+    // off the end of the function -- must restore it. Created immediately
+    // after the unset succeeds, before any other fallible step.
+    let mut guard = RestoreInternalRanges { restored: false };
+
     // Expect this to time out or fail -- the broker must never report Ready.
     let rollout = Command::new("kubectl")
         .args([
@@ -658,7 +708,7 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
         .status();
     let never_ready = rollout.map(|s| !s.success()).unwrap_or(true);
     if !never_ready {
-        restore();
+        guard.restore();
         bail!("the broker became Ready with no declared internal ranges and a Range entry present -- fail-closed did not trigger");
     }
 
@@ -702,7 +752,7 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
     let pod_logs = kubectl(&["logs", &pod, "-n", NAMESPACE]).unwrap_or_default();
     let saw_expected_error = pod_logs.contains("KUBECLAW_INTERNAL_RANGES");
 
-    restore();
+    guard.restore();
 
     assert!(
         saw_expected_error,
