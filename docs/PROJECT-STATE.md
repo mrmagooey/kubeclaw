@@ -78,23 +78,27 @@ Plus a follow-up that shaped the whole security design:
 | **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
 | **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
 | **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Complete on `feat/v2-m2d-egress`** (not yet merged to `v2`) |
+| **Registry cycle 1** | Manifest registration: admin REST + `kubeclaw-admin registry` for tool/capability/channel manifests (`docs/specs/2026-09-24-v2-registry-manifests.md`) | **Complete on `feat/v2-registry`** (not yet merged to `v2` — cycle 2 is a hard pre-condition, see §5g) |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **657 workspace tests** (1 ignored), 0 failures
-  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured 2026-09-24 on
-  `feat/v2-m2d-egress`)
-- **23 e2e tests** across 8 suites: `turn` (3), `egress` (4), `capability` (2),
-  `identity` (3), `context` (1, added with context-window management),
-  `matrix` (1, added with M2d part 1), `findings` (1, added with M2d part 2),
-  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path that
-  asserts on body content, an unlisted port denied, an out-of-range address
-  denied, a missing and a wrong-entry token denied, a host-entry regression
-  control, the real Postgres ClusterIP denied, a redirect surfaced to the
-  caller and never dialled, and the fail-closed startup refusal with its
-  recovery control); all 23 passed on 2026-09-24
+- **704 workspace tests** (1 ignored), 0 failures
+  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured
+  2026-09-25 on `sdd/registry` at `f92f8fe`; was 657 at M2d part 3)
+- **24 e2e tests** across 9 suites: `capability` (2), `context` (1, added
+  with context-window management), `egress` (4), `findings` (1, added with
+  M2d part 2), `identity` (3), `matrix` (1, added with M2d part 1),
+  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path
+  that asserts on body content, an unlisted port denied, an out-of-range
+  address denied, a missing and a wrong-entry token denied, a host-entry
+  regression control, the real Postgres ClusterIP denied, a redirect
+  surfaced to the caller and never dialled, and the fail-closed startup
+  refusal with its recovery control), `registry` (1, added with registry
+  cycle 1 — a turn dispatches a Job pinned to an image registered through
+  `kubeclaw-admin`, and the admin API refuses an `:e2e` tag), `turn` (3);
+  all 24 passed on 2026-09-25
 - **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
   `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
   `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
@@ -203,10 +207,13 @@ bugs** — they were decided deliberately.
     risk to the codebase and the reason several defects survived many tasks of
     green tests. Turning it on requires the test-isolation work M2b Task 1
     started (see §7).
-17. Nothing validates that a tool image digest is a *real* digest. The CHECK
-    constraint is `image LIKE '%@sha256:%'` — a substring match. `foo@sha256:`
-    and `foo@sha256:not-hex` both pass. `0003_registry.sql` honestly defers
-    real validation to a manifest JSON Schema that was never built.
+17. **RESOLVED** (registry cycle 1, `feat/v2-registry`). Migration 0018
+    tightens all three manifest tables' image CHECKs from a substring match
+    to `^[^\s]+@sha256:[a-f0-9]{64}$`, matching the JSON Schema's own
+    pattern — `foo@sha256:` and `foo@sha256:not-hex` are now rejected at
+    the database layer, not just deferred to a schema nothing enforced.
+    The admin registry routes additionally validate against that same
+    schema before ever reaching the database.
 
 ### From context-window management
 18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
@@ -462,6 +469,28 @@ bugs** — they were decided deliberately.
     ClusterIP) to catch the common case, but it cannot prove the operator's
     own value is complete.
 
+### From registry cycle 1, `docs/specs/2026-09-24-v2-registry-manifests.md` §6
+41. Cycle 1 alone is not usable in production; addressed by not merging to
+    `v2` until cycle 2 lands (see §5g).
+42. `PUT` can widen an existing tool's credentials with the same grant that
+    registers one; mitigated by an old/new credential-set log line on
+    update.
+43. **Catalog drift:** a registered manifest can reference a credential id
+    that a later catalog edit removes. The coordinator warns at startup
+    (never refuses to start); the tool's broker call is refused. The
+    startup warning path is compile-checked only — no runtime test drives
+    a drifted restart, accepted as disproportionate for a warn-only path.
+44. The e2e database still relaxes `tool_manifest`'s image CHECK for
+    locally built `:e2e` images, confined to the throwaway e2e database;
+    the admin API never accepts them (proven in the registry e2e).
+45. A capability's `endpoint` is not validated at registration; its reach
+    rests entirely on the coordinator-egress NetworkPolicy (selector
+    `kubeclaw.io/role: capability`) — editing that policy widens what
+    `admin:capabilities` can point at.
+46. A channel manifest `PUT` changes `credential_mode`/`verification` for
+    every existing instance of that type on the next turn; logged as an
+    old/new "security posture changed" line, same grant (`admin:channels`).
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -625,6 +654,42 @@ today's single-host entries. Proved live against a real in-cluster address
 case (`e2e/tests/range_egress.rs`). See §4's new "From M2d part 3" accepted
 risks.
 
+### 5g. Registry cycle 1 — manifest registration: complete, cycle 2 is next
+`docs/specs/2026-09-24-v2-registry-manifests.md`. The admin REST routes and
+`kubeclaw-admin registry {put,get,list,delete} {tool,capability,channel}`
+CLI group give tool/capability/channel manifests their first production
+write path (architecture §11's long-promised "real consumer").
+
+**Nothing registered through this is usable in production yet.** Cycle 1
+(manifests — the *types*) is complete on `feat/v2-registry` (commits landed
+on `sdd/registry`, to be fast-forwarded); cycle 2 (channel instances with
+ceilings, roles, permissions, bindings, local-user creation, plus a
+runnable digest-pinned tool image for the definition-of-done e2e — *who may
+use what*) is next. The milestone merges to `v2` only when both cycles are
+done. Until cycle 2 lands, the only production principal is the bootstrap
+admin, and every turn still needs a `channel_instance` (cycle 2's own
+deliverable) to exist at all.
+
+Worth keeping in view:
+- Migration 0018 refuses to run if any `*_manifest` row has a
+  non-digest-pinned image (fail-closed, no `NOT VALID`), naming up to 20
+  offending rows plus an "and N more" count — fix or delete those rows
+  before upgrading a hand-populated DB.
+- `args_json_schema` must be a valid JSON Schema with top-level
+  `"type":"object"` (the Anthropic API requires an object `input_schema`);
+  admin-submitted schemas compile with external `$ref`/`$schema`
+  resolution disabled (`jsonschema` default features off + a refusing
+  retriever) — an SSRF/local-file-read/hang found and fixed in review.
+- Registry writes take a per-name advisory lock so concurrent `PUT`s can't
+  corrupt the credential-change log.
+- Every registry route, reads included, requires its per-kind grant
+  (`admin:tools`/`admin:capabilities`/`admin:channels`; `admin:*` covers
+  all), with cross-kind 403 tests on all 12 routes.
+
+**M2e piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`**, to resume
+once the registry milestone (both cycles) is merged to `v2` — see §1 of the
+registry spec for why it was pulled out.
+
 ### 5f. M2e — Signal adapter
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
@@ -717,6 +782,15 @@ altogether.
 - **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
   not belt-and-braces: two concurrent suites still exhaust Docker even though
   M2b Task 1 fixed the port collisions.
+- **Editing an already-applied migration** (allowed only before merge) makes
+  the live e2e Postgres fail sqlx's checksum; wipe it with `kubectl -n
+  kubeclaw-e2e rollout restart deployment/postgres` (`emptyDir`) before
+  restarting the coordinator.
+- **Known harness debt:** `e2e`'s `support::run_admin_cli` and the kubectl
+  helpers wait on a child process with no timeout, so a hung port-forward
+  can block a test process indefinitely — now also reachable from the
+  registry test's Drop-guard cleanup. A bounded wait is a harness-wide
+  change, not done.
 
 ### Working with subagents here
 **Every implementer subagent dispatched on this project has stalled the same
@@ -733,3 +807,8 @@ for a notification only the *controller* receives. Consequences:
   shipped.
 - Tell them to **measure the test baseline themselves**; a number quoted in a
   brief is an assertion like any other (mine was wrong once: 302 vs 308).
+- **A `Bash` call longer than 120s is moved to the background by the harness
+  unless the tool's own `timeout` parameter is set** — a shell `timeout`
+  inside the command does not prevent this. Root-caused the recurring
+  "subagent waits on its own background run" stalls above; always set the
+  tool-level timeout, not a shell one.
