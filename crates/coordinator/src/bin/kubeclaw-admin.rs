@@ -15,6 +15,7 @@
 
 use std::io::Read;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -57,6 +58,10 @@ enum Command {
     LinkIdentity(LinkIdentityArgs),
     /// Unlink a channel identity. Requires the `admin:users` grant.
     UnlinkIdentity(UnlinkIdentityArgs),
+    /// Register (PUT, upsert by name/type), inspect (GET/LIST) or remove
+    /// (DELETE) a tool, capability or channel manifest (registry cycle 1).
+    /// Requires the matching admin:{tools,capabilities,channels} grant.
+    Registry(RegistryArgs),
 }
 
 #[derive(Args)]
@@ -86,6 +91,83 @@ struct UnlinkIdentityArgs {
     /// The provider-scoped subject, e.g. a Matrix user id.
     #[arg(long)]
     subject: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryArgs {
+    #[command(subcommand)]
+    action: RegistryAction,
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// Upsert a manifest by name (tool/capability) or type (channel), read
+    /// from a JSON file. The file's own "name" (tool/capability) or "type"
+    /// (channel) field is what gets PUT to -- it must be present.
+    Put(RegistryPutArgs),
+    /// Fetch a single manifest by name/type.
+    Get(RegistryIdArgs),
+    /// List every registered manifest of this kind.
+    List(RegistryListArgs),
+    /// Remove a manifest by name/type. A channel manifest still referenced
+    /// by a channel_instance is refused (409).
+    Delete(RegistryIdArgs),
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RegistryKind {
+    Tool,
+    Capability,
+    Channel,
+}
+
+impl RegistryKind {
+    /// The URL path segment this kind's routes live under
+    /// (crates/coordinator/src/admin/mod.rs's `router()`).
+    fn url_segment(self) -> &'static str {
+        match self {
+            RegistryKind::Tool => "tools",
+            RegistryKind::Capability => "capabilities",
+            RegistryKind::Channel => "channels",
+        }
+    }
+
+    /// The manifest's own identifying JSON field -- "name" for a tool or
+    /// capability, "type" for a channel (kubeclaw_store::registry's own
+    /// field names, mirrored by the wire schema).
+    fn id_field(self) -> &'static str {
+        match self {
+            RegistryKind::Tool | RegistryKind::Capability => "name",
+            RegistryKind::Channel => "type",
+        }
+    }
+}
+
+#[derive(Args)]
+struct RegistryPutArgs {
+    kind: RegistryKind,
+    /// Path to the manifest JSON file.
+    #[arg(long)]
+    file: std::path::PathBuf,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryIdArgs {
+    kind: RegistryKind,
+    /// The manifest's name (tool/capability) or type (channel).
+    #[arg(long)]
+    name: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryListArgs {
+    kind: RegistryKind,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -147,6 +229,14 @@ fn render_users(users: &[UserSummary]) -> String {
         .iter()
         .map(|u| format!("{}\t{}\t{}\n", u.id, u.username, u.status))
         .collect()
+}
+
+/// Pretty-prints a manifest (or list of manifests) response body as
+/// indented JSON -- there is no fixed column set to tabulate the way
+/// `render_users` does (three different shapes across the three kinds), so
+/// this is the honest rendering.
+fn render_manifest_json(body: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }
 
 /// The `POST /authenticate` body for a local account. A function, not an
@@ -244,6 +334,23 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
         "no such link".to_string()
     } else if status == reqwest::StatusCode::BAD_REQUEST {
         INVALID_IDENTITY_REQUEST_MESSAGE.to_string()
+    } else {
+        authenticated_error_message(status, body)
+    }
+}
+
+/// Maps a registry route's (non-2xx) response status to an exit message.
+/// 400's body IS the useful part (the schema/semantic validation failure
+/// naming exactly what was wrong with the manifest), unlike every other
+/// mapped message in this file, which is deliberately generic.
+fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        format!("manifest rejected: {body}")
+    } else if status == reqwest::StatusCode::CONFLICT {
+        "in use: a channel_instance still references this channel manifest; delete it first"
+            .to_string()
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        "not found".to_string()
     } else {
         authenticated_error_message(status, body)
     }
@@ -384,6 +491,101 @@ async fn run() -> anyhow::Result<()> {
                 anyhow::bail!(unlink_identity_error_message(status, &body));
             }
         }
+        Command::Registry(RegistryArgs { action }) => match action {
+            RegistryAction::Put(RegistryPutArgs {
+                kind,
+                file,
+                token: TokenArg { token },
+            }) => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading manifest file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let id_field = kind.id_field();
+                let id = body[id_field]
+                    .as_str()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("manifest file has no string {id_field:?} field")
+                    })?
+                    .to_string();
+                let resp = client
+                    .put(join_url(
+                        &cli.url,
+                        &format!("/admin/registry/{}/{}", kind.url_segment(), id),
+                    ))
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+            }
+            RegistryAction::Get(RegistryIdArgs {
+                kind,
+                name,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .get(join_url(
+                        &cli.url,
+                        &format!("/admin/registry/{}/{name}", kind.url_segment()),
+                    ))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                    .context("parsing registry GET response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            RegistryAction::List(RegistryListArgs {
+                kind,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .get(join_url(
+                        &cli.url,
+                        &format!("/admin/registry/{}", kind.url_segment()),
+                    ))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                    .context("parsing registry LIST response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            RegistryAction::Delete(RegistryIdArgs {
+                kind,
+                name,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .delete(join_url(
+                        &cli.url,
+                        &format!("/admin/registry/{}/{name}", kind.url_segment()),
+                    ))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+            }
+        },
     }
 
     Ok(())
@@ -567,5 +769,64 @@ mod tests {
                 "id_token": "a.b.c",
             })
         );
+    }
+
+    #[test]
+    fn registry_kind_maps_to_the_right_url_segment_and_id_field() {
+        assert_eq!(RegistryKind::Tool.url_segment(), "tools");
+        assert_eq!(RegistryKind::Tool.id_field(), "name");
+        assert_eq!(RegistryKind::Capability.url_segment(), "capabilities");
+        assert_eq!(RegistryKind::Capability.id_field(), "name");
+        assert_eq!(RegistryKind::Channel.url_segment(), "channels");
+        // The property under test: channel's id field is "type", not
+        // "name" -- the one place the three kinds genuinely differ.
+        assert_eq!(RegistryKind::Channel.id_field(), "type");
+    }
+
+    #[test]
+    fn a_400_on_a_registry_command_surfaces_the_response_body_not_a_generic_message() {
+        let msg = registry_error_message(reqwest::StatusCode::BAD_REQUEST, "name: reserved prefix");
+        assert!(
+            msg.contains("name: reserved prefix"),
+            "the validation failure text must reach the operator: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_409_on_a_registry_delete_names_the_in_use_reason() {
+        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, "ignored");
+        assert!(msg.contains("channel_instance"));
+    }
+
+    #[test]
+    fn registry_put_requires_kind_file_and_a_token_source() {
+        assert!(
+            Cli::try_parse_from([
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "registry",
+                "put",
+                "tool",
+                "--file",
+                "manifest.json",
+            ])
+            .is_err(),
+            "no token source at all must fail to parse"
+        );
+
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "registry",
+            "put",
+            "tool",
+            "--file",
+            "manifest.json",
+            "--token",
+            "t",
+        ])
+        .is_ok());
     }
 }

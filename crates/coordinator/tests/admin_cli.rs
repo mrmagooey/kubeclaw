@@ -482,3 +482,161 @@ async fn unlink_identity_succeeds_once_and_a_second_unlink_fails_clearly() {
     );
     assert!(!second.stderr.is_empty());
 }
+
+/// `registry put/get/list/delete tool` round-trips through the real
+/// compiled binary against a real admin server (spawn_admin_server here
+/// uses `Catalog::default()`, i.e. an empty catalog -- so the manifest
+/// below must carry no credentials, or `put` would 400 on an unknown
+/// credential id). Also covers the reserved-name rejection: a manifest
+/// named "kubeclaw_evil" must be refused with a 400 whose body text
+/// ("reserved") reaches the CLI's own error output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registry_tool_put_get_list_delete_round_trips_and_a_reserved_name_is_rejected() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let manifest_path =
+        std::env::temp_dir().join(format!("kubeclaw-admin-cli-test-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &manifest_path,
+        serde_json::json!({
+            "name": "http_get",
+            "image": "ghcr.io/x/echo@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "description": "a test tool",
+            "args_json_schema": {},
+            "credentials": [],
+            "resources": {},
+            "timeout_seconds": 30,
+            "needs_workspace": false
+        })
+        .to_string(),
+    )
+    .expect("write temp manifest file");
+
+    let put = run_cli(
+        &[
+            "--url",
+            &url,
+            "registry",
+            "put",
+            "tool",
+            "--file",
+            manifest_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(put.status_ok, "registry put must exit 0: {}", put.stderr);
+
+    let get = run_cli(
+        &[
+            "--url", &url, "registry", "get", "tool", "--name", "http_get", "--token", &token,
+        ],
+        None,
+    );
+    assert!(get.status_ok, "registry get must exit 0: {}", get.stderr);
+    assert!(
+        get.stdout.contains("http_get"),
+        "get output must contain the manifest: {}",
+        get.stdout
+    );
+
+    let list = run_cli(
+        &["--url", &url, "registry", "list", "tool", "--token", &token],
+        None,
+    );
+    assert!(list.status_ok, "registry list must exit 0: {}", list.stderr);
+    assert!(
+        list.stdout.contains("http_get"),
+        "list output must include the put manifest: {}",
+        list.stdout
+    );
+
+    let delete = run_cli(
+        &[
+            "--url", &url, "registry", "delete", "tool", "--name", "http_get", "--token", &token,
+        ],
+        None,
+    );
+    assert!(
+        delete.status_ok,
+        "registry delete must exit 0: {}",
+        delete.stderr
+    );
+
+    let get_after = run_cli(
+        &[
+            "--url", &url, "registry", "get", "tool", "--name", "http_get", "--token", &token,
+        ],
+        None,
+    );
+    assert!(!get_after.status_ok, "get after delete must exit non-zero");
+
+    // Reserved-name rejection: the server's 400 body text must reach the
+    // CLI's own error output, not a generic message.
+    let reserved_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-test-reserved-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &reserved_path,
+        serde_json::json!({
+            "name": "kubeclaw_evil",
+            "image": "ghcr.io/x/echo@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "description": "a test tool",
+            "args_json_schema": {},
+            "credentials": [],
+            "resources": {},
+            "timeout_seconds": 30,
+            "needs_workspace": false
+        })
+        .to_string(),
+    )
+    .expect("write temp reserved-name manifest file");
+
+    let reserved = run_cli(
+        &[
+            "--url",
+            &url,
+            "registry",
+            "put",
+            "tool",
+            "--file",
+            reserved_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        !reserved.status_ok,
+        "a reserved-name manifest must be refused"
+    );
+    assert!(
+        reserved.stderr.contains("reserved"),
+        "the server's validation body must reach the CLI's error output: {}",
+        reserved.stderr
+    );
+
+    let _ = std::fs::remove_file(&manifest_path);
+    let _ = std::fs::remove_file(&reserved_path);
+}
