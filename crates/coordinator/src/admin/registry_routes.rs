@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use kubeclaw_proto::{validate, SchemaKind};
+use kubeclaw_proto::{validate, validate_args_json_schema, SchemaKind};
 use kubeclaw_store::registry::{
     self, CapabilityManifest, ChannelManifest, ChannelPutOutcome, PutOutcome, ToolManifest,
 };
@@ -49,6 +49,12 @@ fn validate_tool_manifest(
             "credentials not present in the broker catalog: {unknown:?}"
         ));
     }
+    // `manifest-tool.schema.json`'s own `args_json_schema` check only
+    // proves the value is a JSON object, not that it is a well-formed
+    // schema declaring "type": "object" -- both of those are required
+    // before this ever reaches the Anthropic API's `input_schema` (see
+    // `kubeclaw_proto::validate_args_json_schema`'s doc comment).
+    validate_args_json_schema(&manifest.args_json_schema)?;
     Ok(manifest)
 }
 
@@ -158,6 +164,13 @@ pub async fn delete_tool_route(
 
 // ---------- capabilities ----------
 
+/// R3. NOTE: `endpoint` itself is not validated here -- no allowlist, no
+/// scheme/host check, nothing. Its safety rests entirely on the
+/// coordinator-egress `NetworkPolicy` (e2e/manifests/coordinator.yaml,
+/// selector `kubeclaw.io/role: capability`), which is what actually
+/// constrains where the coordinator can dial at runtime. An edit to that
+/// policy silently widens what `admin:capabilities` can point `endpoint`
+/// at -- this function would keep accepting it with no error.
 fn validate_capability_manifest(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
@@ -315,6 +328,27 @@ fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &Chann
         outcome = outcome_str, image = %m.image,
         "admin registry put"
     );
+    if let ChannelPutOutcome::Updated {
+        old_credential_mode,
+        old_verification,
+    } = outcome
+    {
+        if let Some(diff) = validation::channel_security_posture_diff_for_log(
+            old_credential_mode,
+            old_verification,
+            &m.credential_mode,
+            &m.verification,
+        ) {
+            tracing::info!(
+                admin = %principal.0, kind = "channel", name = %m.type_,
+                old_credential_mode = %diff.old_credential_mode,
+                new_credential_mode = %diff.new_credential_mode,
+                old_verification = %diff.old_verification,
+                new_verification = %diff.new_verification,
+                "admin registry channel security posture changed"
+            );
+        }
+    }
 }
 
 pub async fn put_channel_route(

@@ -146,7 +146,7 @@ fn tool_json(name: &str, credentials: &[&str]) -> serde_json::Value {
         "name": name,
         "image": format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
         "description": "a test tool",
-        "args_json_schema": {},
+        "args_json_schema": {"type": "object"},
         "credentials": credentials,
         "resources": {},
         "timeout_seconds": 30,
@@ -449,6 +449,52 @@ async fn putting_a_tool_with_an_unknown_credential_id_is_400_control_a_known_id_
     assert_eq!(known.status(), 201);
 }
 
+/// R3/R-l: `args_json_schema` is a schema itself, not just any JSON object
+/// -- a malformed one (here, a nested `"type": "nope"` that
+/// `manifest-tool.schema.json`'s bare `{"type":"object"}` check never
+/// looks inside) would otherwise reach the Anthropic API's `input_schema`
+/// verbatim on every turn. Mutation that must make this fail: delete the
+/// `validate_args_json_schema` call in `validate_tool_manifest`.
+#[tokio::test]
+async fn putting_a_tool_with_a_malformed_args_json_schema_is_400_control_a_well_formed_one_is_201()
+{
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let mut malformed = tool_json("http_get", &[]);
+    malformed["args_json_schema"] =
+        serde_json::json!({"type": "object", "properties": {"x": {"type": "nope"}}});
+    let bad = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&malformed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad.status(),
+        400,
+        "a malformed nested schema must be rejected"
+    );
+
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.status(),
+        201,
+        "a well-formed schema must still be accepted"
+    );
+}
+
 /// R3, the capability hook-name check. Mutation that must make this fail:
 /// delete the `validation::unknown_hooks` check in
 /// `validate_capability_manifest`.
@@ -621,4 +667,215 @@ async fn deleting_a_still_referenced_channel_is_409_and_the_row_survives() {
         200,
         "the row must survive a refused delete"
     );
+}
+
+fn channel_json(type_: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
+        "credential_mode": "brokered", "verification": "none",
+        "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+    })
+}
+
+/// R5, the gap `each_per_kind_grant_gates_only_its_own_kind_and_admin_star_
+/// gates_all_three` above leaves open: that test only exercises the three
+/// PUT routes. GET-single, LIST and DELETE (9 routes total: 3 kinds x 3
+/// route shapes) call `require_admin_grant` too, but nothing proved it --
+/// deleting that call from any one of them would have passed every test in
+/// this file until now, because every read/delete test seeds a principal
+/// holding the matching grant and never tries a wrong one.
+///
+/// Table-driven over the 3 kinds: for each, a principal holding only a
+/// DIFFERENT kind's grant is refused GET-single/LIST/DELETE with 403, and
+/// the identical request with the RIGHT kind's grant (same principal set
+/// created once up front, same tokens reused throughout) succeeds --
+/// 200 for GET/LIST, 204 for DELETE. DELETE runs last per kind since it
+/// consumes the fixture row; the 403 attempt is checked first (row must
+/// still exist), then the 204 attempt actually removes it.
+///
+/// Mutation-verified directly against the handlers (not just described
+/// here): temporarily deleting the `require_admin_grant` call from
+/// `get_tool_route`, from `list_capabilities_route`, and from
+/// `delete_channel_route` each made this test fail (see the implementation
+/// report for the exact failing assertions).
+#[tokio::test]
+async fn read_list_and_delete_routes_each_require_their_own_kinds_grant_not_a_different_kinds() {
+    let (pool, _c) = test_pool().await;
+
+    let superadmin = seed_local_user(&pool, "superadmin", "super password 123").await;
+    grant(&pool, &superadmin, "admin", "admin:*").await;
+    let tools_admin = seed_local_user(&pool, "tools-admin", "tools password 123").await;
+    grant(&pool, &tools_admin, "admin", "admin:tools").await;
+    let capabilities_admin =
+        seed_local_user(&pool, "capabilities-admin", "capabilities password 123").await;
+    grant(&pool, &capabilities_admin, "admin", "admin:capabilities").await;
+    let channels_admin = seed_local_user(&pool, "channels-admin", "channels password 123").await;
+    grant(&pool, &channels_admin, "admin", "admin:channels").await;
+
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let super_token = login(&client, addr, "superadmin", "super password 123").await;
+    let tools_token = login(&client, addr, "tools-admin", "tools password 123").await;
+    let capabilities_token = login(
+        &client,
+        addr,
+        "capabilities-admin",
+        "capabilities password 123",
+    )
+    .await;
+    let channels_token = login(&client, addr, "channels-admin", "channels password 123").await;
+
+    // Seed one manifest of each kind via the superadmin -- `admin:*`
+    // covering every kind's PUT is proven by the test above; reusing it
+    // here to set up fixtures is not what this test is about.
+    for (segment, body) in [
+        ("tools", tool_json("http_get", &[])),
+        ("capabilities", capability_json("echo", &[])),
+        ("channels", channel_json("http")),
+    ] {
+        let resp = client
+            .put(format!(
+                "http://{addr}/admin/registry/{segment}/{}",
+                body["name"].as_str().or(body["type"].as_str()).unwrap()
+            ))
+            .bearer_auth(&super_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            201,
+            "seeding {segment} fixture: {:?}",
+            resp.text().await
+        );
+    }
+
+    struct Case<'a> {
+        kind: &'a str,
+        segment: &'a str,
+        name: &'a str,
+        right_token: &'a str,
+        wrong_token: &'a str,
+    }
+
+    let cases = [
+        Case {
+            kind: "tools",
+            segment: "tools",
+            name: "http_get",
+            right_token: &tools_token,
+            // A capabilities-only grant must not reach the tools routes.
+            wrong_token: &capabilities_token,
+        },
+        Case {
+            kind: "capabilities",
+            segment: "capabilities",
+            name: "echo",
+            right_token: &capabilities_token,
+            // A channels-only grant must not reach the capabilities routes.
+            wrong_token: &channels_token,
+        },
+        Case {
+            kind: "channels",
+            segment: "channels",
+            name: "http",
+            right_token: &channels_token,
+            // A tools-only grant must not reach the channels routes.
+            wrong_token: &tools_token,
+        },
+    ];
+
+    for c in &cases {
+        // GET single.
+        let get_wrong = client
+            .get(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.wrong_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_wrong.status(),
+            403,
+            "{}: GET single must refuse a different kind's grant",
+            c.kind
+        );
+        let get_right = client
+            .get(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.right_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_right.status(),
+            200,
+            "{}: GET single must succeed with its own kind's grant",
+            c.kind
+        );
+
+        // LIST.
+        let list_wrong = client
+            .get(format!("http://{addr}/admin/registry/{}", c.segment))
+            .bearer_auth(c.wrong_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            list_wrong.status(),
+            403,
+            "{}: LIST must refuse a different kind's grant",
+            c.kind
+        );
+        let list_right = client
+            .get(format!("http://{addr}/admin/registry/{}", c.segment))
+            .bearer_auth(c.right_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            list_right.status(),
+            200,
+            "{}: LIST must succeed with its own kind's grant",
+            c.kind
+        );
+
+        // DELETE: wrong grant first (row must survive), then right grant
+        // (actually deletes).
+        let delete_wrong = client
+            .delete(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.wrong_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            delete_wrong.status(),
+            403,
+            "{}: DELETE must refuse a different kind's grant",
+            c.kind
+        );
+        let delete_right = client
+            .delete(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.right_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            delete_right.status(),
+            204,
+            "{}: DELETE must succeed with its own kind's grant",
+            c.kind
+        );
+    }
 }
