@@ -26,6 +26,20 @@ use std::time::Duration;
 // not own it.
 use crate::jobs::ToolManifestRow;
 
+/// Extra, per-call context `BuiltinTool::call` needs beyond `ctx` and its
+/// own `arguments` -- currently just the dispatched batch's size (F3,
+/// docs/specs/2026-09-24-v2-m2d-findings.md), so `read_message`'s page size
+/// can shrink the same way `render`'s per-result budget already does for a
+/// parallel tool-call group, and a page it hands back can never itself need
+/// re-capping. `schedule_turn` ignores this field entirely.
+#[derive(Debug, Clone, Copy)]
+pub struct CallMeta {
+    /// The number of `tool_use` blocks in the assistant message being
+    /// dispatched -- always ≥ 1 (the calling batch includes this very
+    /// call).
+    pub group_size: usize,
+}
+
 /// A coordinator built-in tool (architecture §7 step 6 amendment):
 /// `kubeclaw/schedule_turn` is never a `tool_manifest` row -- that schema
 /// rejects `/` in names -- but the model must still be able to see and call
@@ -41,6 +55,7 @@ pub trait BuiltinTool: Send + Sync {
         &self,
         ctx: &TurnContext,
         arguments: serde_json::Value,
+        meta: CallMeta,
     ) -> anyhow::Result<serde_json::Value>;
 }
 

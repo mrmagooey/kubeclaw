@@ -31,6 +31,7 @@ pub use jobs::{
 };
 pub use llm::{AnthropicProvider, FakeLlm, LlmProvider};
 pub use schedule::ScheduleTurnBuiltin;
+pub use turn::read_message::ReadMessageBuiltin;
 pub use turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 
 /// Renders a caught panic payload as a short string for logging (Task 10

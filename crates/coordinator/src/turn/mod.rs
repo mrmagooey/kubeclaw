@@ -5,6 +5,7 @@
 
 pub mod context;
 pub mod hooks;
+pub mod read_message;
 pub mod tools;
 
 use crate::auth::matrix::MatrixVerifier;
@@ -252,6 +253,7 @@ async fn run_one_tool_call(
     visible: &[VisibleTool],
     name: &str,
     arguments: serde_json::Value,
+    meta: tools::CallMeta,
 ) -> anyhow::Result<serde_json::Value> {
     if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
         &deps.pool,
@@ -297,7 +299,7 @@ async fn run_one_tool_call(
     }
 
     match &tool.source {
-        ToolSource::Builtin(b) => match b.call(ctx, arguments).await {
+        ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
             Ok(v) => Ok(v),
             Err(e) => Ok(serde_json::json!({
                 "content": [{"type": "text", "text": format!("{e}")}],
@@ -423,7 +425,7 @@ fn splice_prompt(
 ) -> Vec<Message> {
     let mut prompt = Vec::new();
     if let Some(s) = &ctxw.summary {
-        prompt.push(context::frame_summary(&s.content));
+        prompt.push(context::frame_summary(&s.content, &s.retained_message_ids));
     }
     let split = ctxw
         .messages
@@ -460,11 +462,11 @@ async fn build_prompt(
     tool_defs: &[ToolDef],
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
-        let rendered = context::render(&ctxw.messages, window);
+        let (rendered, _elided) = context::render(&ctxw.messages, window);
         let summary_msg = ctxw
             .summary
             .as_ref()
-            .map(|s| context::frame_summary(&s.content));
+            .map(|s| context::frame_summary(&s.content, &s.retained_message_ids));
         let e = context::estimate(
             summary_msg.as_ref(),
             &ctxw.messages,
@@ -500,13 +502,13 @@ async fn compact(
     window: u32,
     estimate: u64,
 ) -> anyhow::Result<()> {
-    let rendered = context::render(&ctxw.messages, window);
+    let (rendered, elided) = context::render(&ctxw.messages, window);
     let cut = context::choose_cut(&ctxw.messages, &rendered, window)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
     let mut messages: Vec<Message> = ctxw
         .summary
         .iter()
-        .map(|s| context::frame_summary(&s.content))
+        .map(|s| context::frame_summary(&s.content, &s.retained_message_ids))
         .collect();
     messages.extend(rendered[..cut].iter().cloned());
     messages.push(Message {
@@ -529,12 +531,31 @@ async fn compact(
     }
     anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
     let covers_through = ctxw.messages[cut - 1].id;
+
+    // F14 (docs/specs/2026-09-24-v2-m2d-findings.md): the new retained set
+    // is the previous summary's own set, unioned with the ids `render`
+    // elided among the rows THIS compaction folds away (indices `[..cut]`
+    // -- exactly what the new summary covers). A row still in the kept
+    // tail (`[cut..]`) keeps reaching the model in full via render's own
+    // cap+marker on every later prompt regardless, so it is deliberately
+    // excluded even if `render` happened to cap it on THIS pass -- only
+    // "past the cut" makes a row worth recording here.
+    let mut retained: Vec<i64> = ctxw
+        .summary
+        .as_ref()
+        .map(|s| s.retained_message_ids.clone())
+        .unwrap_or_default();
+    retained.extend(elided[..cut].iter().flatten().copied());
+    retained.sort_unstable();
+    retained.dedup();
+
     let won = insert_summary_if_newer(
         &deps.pool,
         ctx.conversation,
         &text,
         covers_through,
         i32::try_from(estimate).unwrap_or(i32::MAX),
+        &retained,
     )
     .await?;
     if won {
@@ -542,6 +563,7 @@ async fn compact(
             conversation = %ctx.conversation.0,
             covers_through,
             estimate,
+            retained_count = retained.len(),
             "conversation compacted"
         );
     }
@@ -750,8 +772,12 @@ async fn run_turn_body(
         // Step 9: sequential within a turn (architecture spec §5) -- a
         // model emitting parallel tool calls is a stated but unbuilt
         // upgrade path, not something either JobRunner impl exercises yet.
+        let meta = tools::CallMeta {
+            group_size: tool_calls.len(),
+        };
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone()).await
+            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone(), meta)
+                .await
             {
                 Ok(result) => result,
                 Err(e) => {

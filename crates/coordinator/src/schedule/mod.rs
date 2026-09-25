@@ -479,6 +479,7 @@ impl crate::turn::tools::BuiltinTool for ScheduleTurnBuiltin {
         &self,
         ctx: &TurnContext,
         arguments: serde_json::Value,
+        _meta: crate::turn::tools::CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
         handle_schedule_turn(&self.pool, ctx, arguments).await
     }

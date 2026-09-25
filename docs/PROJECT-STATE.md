@@ -1,9 +1,9 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-23. **Branch state:** `v2` holds M1,
-M2a, M2b, M2c, and context-window management with its follow-up fixes.
-`feat/v2-m2d` (not yet merged to `v2`) additionally holds M2d part 1 (Matrix
-channel), complete as of this update.
+**Written:** 2026-09-15, updated 2026-09-24. **Branch state:** `v2` holds M1,
+M2a, M2b, M2c, context-window management with its follow-up fixes, and M2d part 1
+(Matrix channel, merged at `9f90bfb`). `feat/v2-m2d-findings` (not yet merged to `v2`)
+additionally holds M2d part 2 (findings retention), complete as of this update.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -73,21 +73,24 @@ Plus a follow-up that shaped the whole security design:
 | **M2a** | Coordinator runtime: turn loop, LLM provider, Job runner, turn origination, quota | **Merged to `v2`** (`296146f`) |
 | **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
-| **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Complete on `feat/v2-m2d`** (Tasks 1-7; not yet merged to `v2`) |
-| **M2d part 2** | Findings retention | **Not started** |
+| **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
+| **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Complete on `feat/v2-m2d-findings`** (not yet merged to `v2`) |
 | **M2d part 3** | CIDR-scoped egress (passthrough) | **Not started** |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **405 workspace tests** (1 ignored), 0 failures
-  (`./scripts/test.sh --workspace --no-fail-fast -- --test-threads=2`, measured 2026-09-23)
-- **14 e2e tests** across 6 suites: `turn` (3), `egress` (4), `capability` (2),
+- **593 workspace tests** (1 ignored), 0 failures
+  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured 2026-09-24 on
+  `feat/v2-m2d-findings`)
+- **15 e2e tests** across 7 suites: `turn` (3), `egress` (4), `capability` (2),
   `identity` (3), `context` (1, added with context-window management),
   `matrix` (1, added with M2d part 1 — a real Conduit homeserver, verified
   senders, inbound dedupe under a forced adapter restart, and operator
-  linking, all in one live-cluster test; passed twice back-to-back)
+  linking), `findings` (1, added with M2d part 2 — `kubeclaw/read_message`
+  retrieves an elided middle, and still does after compaction via the
+  summary's retained-ids line); all 15 passed in one run on 2026-09-24
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
@@ -400,6 +403,27 @@ bugs** — they were decided deliberately.
     this needs a schema change reachable from every channel's turn path,
     i.e. a new audit feature of its own scope, not a follow-up fix.
 
+### From M2d part 2 (findings retention), `docs/specs/2026-09-24-v2-m2d-findings.md` F15
+33. Message storage grows without bound -- retention is deliberately
+    indefinite (F10: the retained output IS the finding). Upgrade path is
+    an `inbound_seen`-style TTL pruner (see risk 31's `prune_inbound_seen`
+    for the shape) if this ever needs bounding.
+34. In a shared conversation, a principal holding both `read_message` and
+    the producing tool's own grant can read another principal's full
+    output of that tool. Intended: a shared conversation is shared: any
+    principal authorized for both tools involved already saw the render-
+    capped version of the same content. `read_message` returns the same
+    generic error for a missing row, another conversation's row, and an
+    unauthorized tool row, but the unauthorized-tool-row path does a few
+    more DB round trips (looking up the producing tool, then its grant)
+    before reaching that error, so there is a theoretical timing
+    difference between the three; accepted because it isn't practically
+    observable through an LLM tool call.
+35. Ids older than the most recent 50 in a summary's retained set are named
+    only by count (`"(and K older)"`) in the framed line, though
+    `kubeclaw/read_message` can still read any of them directly by id --
+    only the line's own display is bounded, never the tool's own reach.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -507,8 +531,8 @@ See the spec for the full design, the accepted risks (§4 below), and the
 test list.
 
 ### 5c. M2d part 1 — Matrix channel: **complete**
-`docs/specs/2026-09-23-v2-m2d-matrix.md`, Tasks 1-7, all on `feat/v2-m2d`
-(not yet merged to `v2`). Explicit per-scheme `channel_manifest.verification`
+`docs/specs/2026-09-23-v2-m2d-matrix.md`, Tasks 1-7, merged to `v2` at `9f90bfb`.
+Explicit per-scheme `channel_manifest.verification`
 (resolves accepted risk 13), the coordinator's own homeserver-side
 verification of every Matrix sender (`auth/matrix.rs`), inbound dedupe
 (`inbound_seen`), the `reference/channel-matrix` T1 adapter, and operator
@@ -517,8 +541,26 @@ identity linking (`kubeclaw-admin link-identity`/`unlink-identity`,
 homeserver (`e2e/tests/matrix.rs`) — see §4's new "From M2d part 1" accepted
 risks and the bot provisioning runbook (M16) above.
 
-### 5d. M2d part 2 — findings retention
-Unscoped; start there in brainstorming.
+### 5d. M2d part 2 — findings retention: **complete**
+`docs/specs/2026-09-24-v2-m2d-findings.md`, all tasks, on
+`feat/v2-m2d-findings` (not yet merged to `v2`). A new built-in,
+`kubeclaw/read_message`, pages back the full text of a stored row that
+`context::render`'s W/8 cap elided behind its own marker -- including a
+row that has since been folded into a `conversation_summary`, via a new
+`retained_message_ids BIGINT[]` column (migration `0017`) that `compact`
+unions on every pass and `frame_summary` surfaces as a bounded line (the
+most recent 50 ids, `RETAINED_IDS_SHOWN`). Offsets are Unicode-scalar-char
+counts over the exact text `render` caps from (`context::extract_text`,
+now shared between the two). A `Tool`-role row additionally requires the
+producing tool to still be currently authorized, re-derived from nothing
+but the database (no capability network listing) via an unambiguous
+qualified-name prefix match, falling through to `authorize_tool` on any
+ambiguity. The live e2e (e2e/tests/findings.rs) exercises retrieval of an
+oversized USER message. The tool-row path, including producing-tool
+re-authorization, is proven by in-process integration tests
+(crates/coordinator/tests/read_message.rs), because no e2e tool can emit
+more than 100k chars with a planted sentinel. See §4's new "From M2d part 2"
+accepted risks.
 
 ### 5e. M2d part 3 — CIDR-scoped egress (passthrough)
 What the security-evaluation scenario needs: targeting a network range

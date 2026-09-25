@@ -46,7 +46,18 @@ impl Config {
                 .expect("KUBECLAW_CHANNEL_CREDENTIAL_FILE must be set"),
             http_bind: std::env::var("KUBECLAW_HTTP_BIND")
                 .unwrap_or_else(|_| "0.0.0.0:8080".to_string()),
-            max_message_bytes: 65_536,
+            // Deployment knob, same reasoning as `declare_streaming` below: an
+            // operator whose upstream messages legitimately run larger than
+            // the 64KiB default (e.g. to exercise the coordinator's own
+            // render cap, which only engages well above this default) needs
+            // a way to raise it without a rebuild. Unset OR non-numeric both
+            // fall back to the 65,536 default (`.ok()` on the parse discards
+            // the error either way). `0` IS accepted as an explicit value --
+            // not treated as unset -- so it rejects every non-empty message.
+            max_message_bytes: std::env::var("KUBECLAW_MAX_MESSAGE_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(65_536),
             // Deployment knob, not a test-only backdoor: an operator behind a
             // response-buffering gateway, or fronting a transport with no
             // incremental-edit API, legitimately wants streaming: false. Only

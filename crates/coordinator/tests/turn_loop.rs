@@ -163,7 +163,10 @@ impl<L: LlmProvider + Send + Sync> LlmProvider for CapturingLlm<L> {
     }
 }
 
-struct FakeBuiltin;
+#[derive(Default)]
+struct FakeBuiltin {
+    seen_group_sizes: Mutex<Vec<usize>>,
+}
 
 #[async_trait::async_trait]
 impl BuiltinTool for FakeBuiltin {
@@ -180,7 +183,9 @@ impl BuiltinTool for FakeBuiltin {
         &self,
         _ctx: &TurnContext,
         _arguments: serde_json::Value,
+        meta: kubeclaw_coordinator::turn::tools::CallMeta,
     ) -> anyhow::Result<serde_json::Value> {
+        self.seen_group_sizes.lock().unwrap().push(meta.group_size);
         Ok(
             serde_json::json!({"content": [{"type": "text", "text": "builtin ran"}], "isError": false}),
         )
@@ -274,7 +279,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         llm: capturing.clone(),
         jobs,
         outbound: sink.clone(),
-        builtins: vec![Arc::new(FakeBuiltin)],
+        builtins: vec![Arc::new(FakeBuiltin::default())],
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
@@ -703,5 +708,150 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         error.as_deref(),
         Some(TURN_ERROR_MESSAGE),
         "the terminal error must be the fixed generic message, not the LLM's own failure reason, got {error:?}"
+    );
+}
+
+/// F3 (docs/specs/2026-09-24-v2-m2d-findings.md): `group_size` is the
+/// number of `tool_use` blocks in the assistant message being dispatched,
+/// across EVERY tool source in the batch, not just builtins. A solo call
+/// sees 1; the fake builtin batched alongside a registry tool call sees 2.
+#[tokio::test]
+async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
+    let (pool, _container) = test_pool().await;
+    let alice = insert_user(&pool, "carol").await;
+    insert_channel(&pool, "chan-meta").await;
+    insert_tool(&pool, "echo_tool").await;
+    grant_role(
+        &pool,
+        "user",
+        &alice.0.to_string(),
+        "invoke",
+        "tool:echo_tool",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "user",
+        &alice.0.to_string(),
+        "invoke",
+        "tool:kubeclaw/fake_builtin",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-meta",
+        "invoke",
+        "tool:echo_tool",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-meta",
+        "invoke",
+        "tool:kubeclaw/fake_builtin",
+    )
+    .await;
+
+    let conv = load_or_create_conversation(&pool, "chan-meta", "thread-1")
+        .await
+        .expect("load_or_create");
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "echo_tool".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "echoed"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    let fake_builtin = Arc::new(FakeBuiltin::default());
+    let llm = FakeLlm::scripted(vec![
+        // Turn 1: the builtin called alone -- group_size must be 1.
+        vec![
+            StreamEvent::ToolCall {
+                id: "solo".to_string(),
+                name: "kubeclaw/fake_builtin".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("one-done".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+        // Turn 2: the builtin batched with a registry tool call --
+        // group_size must be 2 for BOTH ids in the batch, even though only
+        // the builtin actually records it.
+        vec![
+            StreamEvent::ToolCall {
+                id: "b1".to_string(),
+                name: "kubeclaw/fake_builtin".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "b2".to_string(),
+                name: "echo_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("two-done".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(llm),
+        jobs,
+        outbound: sink.clone(),
+        builtins: vec![fake_builtin.clone()],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+    };
+
+    for (n, turn_id) in [("first", "t-1"), ("second", "t-2")] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_turn(
+                &deps,
+                TurnContext {
+                    conversation: conv,
+                    principal: alice,
+                    channel_instance: "chan-meta".to_string(),
+                    conversation_ref: "thread-1".to_string(),
+                    turn_id: TurnId(turn_id.to_string()),
+                },
+                Some(n.to_string()),
+            ),
+        )
+        .await
+        .expect("run_turn must not hang")
+        .expect("run_turn");
+    }
+
+    assert_eq!(
+        *fake_builtin.seen_group_sizes.lock().unwrap(),
+        vec![1, 2],
+        "solo call saw group_size 1, batched call saw group_size 2"
     );
 }
