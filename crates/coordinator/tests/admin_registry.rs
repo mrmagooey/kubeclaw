@@ -487,6 +487,87 @@ async fn putting_a_capability_with_an_unknown_hook_is_400_control_a_known_hook_i
     assert_eq!(known.status(), 201);
 }
 
+fn capability_json(name: &str, credentials: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "image": format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
+        "endpoint": "http://capability-echo:8080/mcp",
+        "credentials": credentials,
+        "hooks": []
+    })
+}
+
+/// R3, the reserved-namespace check applied to a capability *name* -- the
+/// same `validation::is_reserved_name` call site as the tool-name test
+/// above, but `validate_capability_manifest`'s own call to it, not
+/// `validate_tool_manifest`'s. Mutation that must make this fail: delete
+/// the `validation::is_reserved_name` check in `validate_capability_manifest`.
+#[tokio::test]
+async fn putting_a_capability_named_with_the_reserved_prefix_is_400_control_an_ordinary_name_is_201(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let reserved = client
+        .put(format!(
+            "http://{addr}/admin/registry/capabilities/kubeclaw_evil"
+        ))
+        .bearer_auth(&token)
+        .json(&capability_json("kubeclaw_evil", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved.status(), 400);
+
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 201);
+}
+
+/// R3, the catalog credential-id check applied to a capability manifest --
+/// the same `validation::unknown_credential_ids` call site as the tool
+/// credential-id test above, but `validate_capability_manifest`'s own call
+/// to it. The hook test above always sends `"credentials": []`, so it never
+/// reaches this check. Mutation that must make this fail: delete the
+/// `validation::unknown_credential_ids` check in
+/// `validate_capability_manifest`.
+#[tokio::test]
+async fn putting_a_capability_with_an_unknown_credential_id_is_400_control_a_known_id_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&["echo-passthrough"])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let unknown = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["typo-cred"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400);
+
+    let known = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(known.status(), 201);
+}
+
 /// R7: deleting a still-referenced channel manifest is 409, and the row
 /// survives (proven by a subsequent successful GET). Mutation that must
 /// make this fail: in `delete_channel_route`, change
