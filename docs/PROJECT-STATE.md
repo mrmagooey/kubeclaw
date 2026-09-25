@@ -572,8 +572,8 @@ homeserver (`e2e/tests/matrix.rs`) — see §4's new "From M2d part 1" accepted
 risks and the bot provisioning runbook (M16) above.
 
 ### 5d. M2d part 2 — findings retention: **complete**
-`docs/specs/2026-09-24-v2-m2d-findings.md`, all tasks, on
-`feat/v2-m2d-findings` (not yet merged to `v2`). A new built-in,
+`docs/specs/2026-09-24-v2-m2d-findings.md`, all tasks, merged to `v2` at
+`7677b1b`. A new built-in,
 `kubeclaw/read_message`, pages back the full text of a stored row that
 `context::render`'s W/8 cap elided behind its own marker -- including a
 row that has since been folded into a `conversation_summary`, via a new
