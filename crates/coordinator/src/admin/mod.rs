@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, Credentials, Principal};
 
+// Task 5's registry routes are the caller.
+#[allow(dead_code)]
+mod validation;
+
 /// How long a bearer token issued by `POST /authenticate` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 
