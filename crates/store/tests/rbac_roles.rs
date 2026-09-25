@@ -3,7 +3,8 @@
 
 use kubeclaw_store::rbac::{
     delete_role, get_role, is_protected_role_name, list_roles, put_role, valid_resource_string,
-    valid_verb, InvalidPermission, Permission, ProtectedRole, Role, RolePutOutcome,
+    valid_role_name, valid_verb, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
+    Role, RolePutOutcome,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -56,6 +57,19 @@ fn valid_verb_accepts_exactly_the_three_known_verbs() {
     assert!(valid_verb("admin"));
     assert!(!valid_verb("write"));
     assert!(!valid_verb(""));
+}
+
+#[test]
+fn valid_role_name_accepts_lowercase_alnum_dash_underscore_up_to_64_chars_and_rejects_everything_else(
+) {
+    assert!(valid_role_name("dod-user"));
+    assert!(valid_role_name("a_b"));
+    assert!(valid_role_name(&"a".repeat(64)));
+    assert!(!valid_role_name("Dod-User"));
+    assert!(!valid_role_name("dod user"));
+    assert!(!valid_role_name("dod-user\n"));
+    assert!(!valid_role_name(""));
+    assert!(!valid_role_name(&"a".repeat(65)));
 }
 
 /// Positive control (an ordinary name) plus the property under test.
@@ -204,6 +218,27 @@ async fn put_role_rejects_an_invalid_resource_string_and_writes_nothing() {
             },
         ],
         "a refused PUT must leave the previous permission set completely untouched"
+    );
+}
+
+/// Fix round 1 (controller ruling): `put_role` validates `name` itself, not
+/// just the permission list. Positive control: a well-formed name succeeds.
+/// The malformed name (a space, which `valid_role_name` rejects) must
+/// return `InvalidRoleName` and create no row at all.
+#[tokio::test]
+async fn put_role_rejects_a_malformed_role_name_and_writes_nothing() {
+    let (pool, _c) = test_pool().await;
+
+    let ok = put_role(&pool, "well-formed-name", &[]).await.unwrap();
+    assert_eq!(ok, RolePutOutcome::Created);
+
+    let err = put_role(&pool, "not a valid name", &[]).await.unwrap_err();
+    assert!(err.downcast_ref::<InvalidRoleName>().is_some());
+
+    let role = get_role(&pool, "not a valid name").await.unwrap();
+    assert!(
+        role.is_none(),
+        "a refused PUT for a malformed name must create no row"
     );
 }
 

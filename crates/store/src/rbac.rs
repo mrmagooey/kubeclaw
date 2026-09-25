@@ -220,6 +220,23 @@ pub fn valid_verb(verb: &str) -> bool {
     matches!(verb, "invoke" | "read" | "admin")
 }
 
+/// `^[a-z0-9_-]{1,64}$` (controller ruling, Task 9 fix round 1): `role.name`
+/// itself was never validated before `put_role` wrote it -- `safe_charset`
+/// plus `-` (roles are commonly hyphenated, e.g. `dod-user`, mirroring
+/// `valid_username`'s charset above) and a 64-character length cap, since
+/// `role.name` is `TEXT` with no length constraint at the database layer
+/// (0002_rbac.sql). Does not, by itself, decide whether a name is
+/// PROTECTED (`is_protected_role_name` is the separate, narrower check for
+/// that); a name can be well-formed by this function and still be refused
+/// by `is_protected_role_name`.
+pub fn valid_role_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permission {
     pub verb: String,
@@ -269,14 +286,30 @@ impl std::fmt::Display for InvalidPermission {
 }
 impl std::error::Error for InvalidPermission {}
 
+/// `put_role` refused: `name` itself failed `valid_role_name`. Distinct
+/// from `InvalidPermission` (which is about the permission list) so Task
+/// 13's admin route can tell apart a malformed role name from a malformed
+/// permission, both otherwise a 400.
+#[derive(Debug)]
+pub struct InvalidRoleName(pub String);
+
+impl std::fmt::Display for InvalidRoleName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for InvalidRoleName {}
+
 /// Replaces `name`'s entire permission set atomically (A5: desired state,
 /// not incremental grant/revoke). Locked on `role:<name>` for the same
 /// create/update-race reason every other `put_*` in this crate is locked.
 /// Refuses outright (`ProtectedRole`) for `admin`/`schedule-invoke-*`
-/// before any write, and validates every permission's `verb`/`resource`
-/// before any write too -- an invalid permission anywhere in the batch
-/// aborts the whole call with `InvalidPermission`, leaving the existing
-/// row (if any) completely untouched (no partial write). This refusal is
+/// before any write, validates `name` itself against `valid_role_name`
+/// (`InvalidRoleName` if it fails), and validates every permission's
+/// `verb`/`resource` before any write too -- an invalid permission
+/// anywhere in the batch aborts the whole call with `InvalidPermission`,
+/// leaving the existing row (if any) completely untouched (no partial
+/// write). This refusal is
 /// the escalation guard's (A9, Task 13) PARTNER check, not a substitute
 /// for it: this function only protects system-owned roles by NAME, it has
 /// no notion of "does the actor already hold these permissions" (that
@@ -289,6 +322,12 @@ pub async fn put_role(
 ) -> anyhow::Result<RolePutOutcome> {
     if is_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
+    }
+    if !valid_role_name(name) {
+        return Err(InvalidRoleName(format!(
+            "{name:?} is not a valid role name (must be 1-64 characters, lowercase alphanumeric, '_' or '-' only)"
+        ))
+        .into());
     }
     for p in permissions {
         if !valid_verb(&p.verb) {
