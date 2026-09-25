@@ -31,6 +31,25 @@ fn ensure_crypto_provider() {
     });
 }
 
+/// A real, routable, non-loopback local IPv4 address for this host. Needed
+/// because a `Range` entry's cidr can never fall inside the mandatory
+/// deny-list (spec E6) -- which unconditionally includes `127.0.0.0/8`, no
+/// matter what `internal_ranges` a caller of `into_servable` supplies -- so
+/// the range tests below can't approve loopback the way `spawn_echo_upstream`
+/// listens. `UdpSocket::connect` only performs a routing-table lookup; no
+/// packet is actually sent, so this resolves an address without requiring
+/// real network egress.
+/// ponytail: a hardcoded private address would be simpler but isn't
+/// portable across hosts/CI runners with different local interfaces.
+fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("8.8.8.8:80").unwrap();
+    match socket.local_addr().unwrap().ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(_) => panic!("expected an IPv4 local address"),
+    }
+}
+
 /// A minimal upstream that reports exactly what it received, so tests
 /// assert on what the broker actually forwarded rather than trusting it.
 async fn echo_handler(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
@@ -65,7 +84,11 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     .await
     .unwrap();
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Bound to 0.0.0.0, not 127.0.0.1: this upstream must be reachable both
+    // via "localhost" (every Host-based test entry below) and via the
+    // discovered non-loopback address the Range-based tests dial (loopback
+    // itself can never be an approved Range -- see `local_non_loopback_ipv4`).
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
 
@@ -126,6 +149,32 @@ async fn spawn_broker(
                 base_url_envs: Default::default(),
                 credential_ref: None,
             },
+            CatalogEntry {
+                id: "ranged".to_string(),
+                destination: Destination::Range {
+                    cidr: format!("{}/32", local_non_loopback_ipv4()),
+                    ports: vec![upstream.port()],
+                },
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+            CatalogEntry {
+                id: "ranged-credentialled".to_string(),
+                destination: Destination::Range {
+                    cidr: format!("{}/32", local_non_loopback_ipv4()),
+                    ports: vec![upstream.port()],
+                },
+                scheme: UpstreamScheme::Https,
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(SecretRef {
+                    kind: "Secret".to_string(),
+                    name: "upstream-key".to_string(),
+                    key: "token".to_string(),
+                }),
+            },
             // A deliberately misconfigured entry: `credential_ref.name` is
             // a traversal segment, so `FileSecretStore::get` rejects it
             // before touching the filesystem. Exists only so a test can
@@ -185,6 +234,16 @@ async fn spawn_broker(
             },
         ],
     };
+    // "203.0.113.0/24" is RFC 5737 TEST-NET-3 -- guaranteed never to be a
+    // real assigned address, so it never collides with whatever
+    // `local_non_loopback_ipv4` returns on the host running this test. It
+    // only exists to satisfy `validate_ranges`'s fail-closed "a Range entry
+    // needs a declared internal range" guard; it is not the range under
+    // test.
+    let internal_ranges: Vec<ipnet::Ipv4Net> = vec!["203.0.113.0/24".parse().unwrap()];
+    let catalog = catalog
+        .into_servable(&internal_ranges, None)
+        .expect("test catalog's Range entries should pass validate_ranges");
     let state = Arc::new(AppState {
         catalog,
         keyring,
@@ -195,6 +254,8 @@ async fn spawn_broker(
             // Trusting only our own freshly-minted, test-only self-signed
             // cert — never a production setting.
             .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .unwrap(),
     });
@@ -782,5 +843,273 @@ async fn the_secret_never_appears_in_a_log_line_or_an_error() {
     assert!(
         !logged.contains("the-real-secret"),
         "secret leaked into a log line: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn range_request_with_no_token_is_unauthorized() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{}:{}/status",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Auth must be checked *before* destination resolution (spec E4/module
+/// doc): an unauthenticated caller gets the exact same rejection whether
+/// the `<ip>:<port>` it named is inside the approved range or wildly
+/// outside it. If the ordering were flipped, a valid-but-unauthenticated
+/// destination would fail auth (401) while an invalid one would fail
+/// destination resolution first (403) -- and that status-code difference
+/// alone would let an unauthenticated caller probe which addresses/ports an
+/// entry's range approves, without ever presenting a token.
+#[tokio::test]
+async fn an_unauthenticated_caller_cannot_distinguish_a_valid_destination_from_an_invalid_one() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let valid = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{}:{}/status",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    let invalid = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/10.0.0.1:{}/status",
+            upstream.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(valid.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        valid.status(),
+        invalid.status(),
+        "an unauthenticated caller must not be able to tell a valid destination from an invalid one"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn range_request_with_a_token_naming_another_entry_is_forbidden() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:mallory",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{}:{}/status",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Proves the verify/stamp split did not cross the wires: a Range entry
+/// with no credential_ref requires a valid token (verified above) but
+/// stamps nothing -- the caller's own absent Authorization stays absent.
+#[tokio::test]
+async fn a_valid_range_token_is_allowed_and_stamps_nothing() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{}:{}/status",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["authorization"], serde_json::Value::Null);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// The other half of the split: a Range entry that DOES carry a
+/// credential_ref both requires the token AND stamps the real secret.
+#[tokio::test]
+async fn a_credentialled_range_entry_requires_a_token_and_stamps_the_secret() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged-credentialled".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged-credentialled/{}:{}/status",
+            local_non_loopback_ipv4(),
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echoed["authorization"], "Bearer s3cr3t-upstream-key");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_out_of_range_or_disallowed_port_destination_is_rejected_before_dialing() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone()).await;
+
+    // Out of range: 10.0.0.1 is not inside the approved /32.
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/10.0.0.1:{}/status",
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // In range, wrong port: nothing listens on port 1 here, but it must be
+    // refused before ever trying to dial it.
+    let resp2 = reqwest::Client::new()
+        .get(format!(
+            "http://{broker}/ranged/{}:1/status",
+            local_non_loopback_ipv4()
+        ))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), reqwest::StatusCode::FORBIDDEN);
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Spec E11: one audit line per allowed request, naming the principal,
+/// entry id and destination -- never a body.
+#[tokio::test]
+async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("ranged".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring).await;
+    let dest_ip = local_non_loopback_ipv4();
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://{broker}/ranged/{dest_ip}:{}/status",
+            upstream.port()
+        ))
+        .header("x-kubeclaw-token", token)
+        .body("a body that must never appear in the audit line")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("principal=user:alice"),
+        "missing principal: {logged}"
+    );
+    assert!(
+        logged.contains("entry=ranged"),
+        "missing entry id: {logged}"
+    );
+    assert!(
+        logged.contains(&format!("dest={dest_ip}:{}", upstream.port())),
+        "missing destination: {logged}"
+    );
+    assert!(
+        !logged.contains("a body that must never appear"),
+        "body leaked into the audit line: {logged}"
     );
 }

@@ -2,17 +2,21 @@
 //! read, and the only place a bearer credential is stamped onto a request
 //! (spec §5).
 //!
-//! Two route kinds, selected purely by `CatalogEntry.credential_ref`:
-//!   - credentialled: verify the capability token, check the credential id
-//!     is in its allowed set, read the real secret, stamp it, forward.
-//!   - passthrough (`credential_ref: None`): forward as-is, stamping
-//!     nothing. This is how a tool gets arbitrary web fetch without a
-//!     NetworkPolicy exception (spec §3.1).
+//! Whether a request needs a capability token is decided by
+//! `CatalogEntry::auth_required()`, not by `credential_ref` alone (M2d part
+//! 3, spec E4): a `Host` entry with `credential_ref: None` is a true
+//! passthrough needing no token; a `Host` entry with `credential_ref: Some`
+//! needs a token naming it and has its secret stamped; a `Range` entry
+//! always needs a token naming it (an untokened range would grant it to
+//! every workload that can reach the broker) but is stamped only if it also
+//! carries a `credential_ref`. Verification is driven by `auth_required()`;
+//! stamping is driven by `credential_ref` alone -- the two are checked as
+//! separate steps in `proxy_handler`, not as one combined branch.
 //!
-//! In both cases any client-supplied `Authorization` header is stripped
-//! *before* the route kind is even decided, so a workload can never smuggle
-//! its own credential past the broker and have it survive alongside — or
-//! instead of — the one the broker stamps.
+//! In every case any client-supplied `Authorization` header is stripped
+//! *before* auth is even checked, so a workload can never smuggle its own
+//! credential past the broker and have it survive alongside — or instead
+//! of — the one the broker stamps.
 //!
 //! `Catalog::route` returns the upstream path unsanitized (fine for pure
 //! string splitting, not fine once that path is dialed over the network).
@@ -35,7 +39,7 @@ use axum::{
     Json, Router,
 };
 
-use crate::catalog::{Catalog, CredentialPosition, SecretRef};
+use crate::catalog::{CredentialPosition, Destination, SecretRef, ServableCatalog};
 use crate::token::{KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
 
@@ -98,7 +102,7 @@ impl SecretStore for FileSecretStore {
 /// Everything a running broker needs to serve a request. Constructed once
 /// at startup and shared (via `Arc`) across every connection.
 pub struct AppState {
-    pub catalog: Catalog,
+    pub catalog: ServableCatalog,
     pub keyring: KeyRing,
     pub secrets: Arc<dyn SecretStore>,
     pub http: reqwest::Client,
@@ -173,6 +177,21 @@ fn opaque_error(
     (status, public_message).into_response()
 }
 
+/// One line per allowed request (spec E11): principal, entry id,
+/// destination address and port, and the decision — never a body, never a
+/// token. `"anonymous"` covers the one case with no principal to report: a
+/// `Host` entry with no `credential_ref`, which needs no token at all
+/// (`auth_required()` is false) and so never produces a `Claims`.
+fn audit_line(principal: &str, entry_id: &str, host: &str, port: u16, decision: &str) {
+    let line = format!(
+        "kubeclaw-broker: audit principal={principal} entry={entry_id} dest={host}:{port} decision={decision}"
+    );
+    if let Some(sink) = LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -200,7 +219,12 @@ async fn proxy_handler(
     // upstream, and it never coexists with the broker's stamped one.
     out_headers.remove(header::AUTHORIZATION);
 
-    if let Some(secret_ref) = &entry.credential_ref {
+    // Verification is gated by auth_required(), not by credential_ref --
+    // see the module doc. Resolved before destination resolution below, so
+    // an unauthenticated caller never learns anything about an approved
+    // range (which addresses/ports it covers) from the shape of the error.
+    let mut principal: Option<String> = None;
+    if entry.auth_required() {
         let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
             return (StatusCode::UNAUTHORIZED, "missing capability token").into_response();
         };
@@ -226,7 +250,27 @@ async fn proxy_handler(
                 "credential not authorized",
             );
         }
+        principal = Some(claims.sub);
+    }
 
+    // Resolve the actual dial destination: static for Host, parsed and
+    // validated from the request path for Range (spec E3/E5/E7). Run after
+    // auth, never before -- see the module doc and the comment above.
+    let (dial_host, dial_port, upstream_path) = match &entry.destination {
+        Destination::Host { host, port } => (host.clone(), *port, upstream_path),
+        Destination::Range { .. } => match entry.resolve_range_destination(&upstream_path) {
+            Ok((addr, port, rest)) => (addr.to_string(), port, rest),
+            Err(e) => {
+                return opaque_error(
+                    StatusCode::FORBIDDEN,
+                    format!("entry '{}': destination rejected: {e:?}", entry.id),
+                    "destination not allowed",
+                )
+            }
+        },
+    };
+
+    if let Some(secret_ref) = &entry.credential_ref {
         // Check what we'd do with the secret *before* reading it — no
         // branch below should touch the secret store (and the plaintext it
         // returns) for a request that was never going to use the result.
@@ -343,10 +387,18 @@ async fn proxy_handler(
             }
         }
     }
-    // else: passthrough route. `credential_ref` is None — nothing was read
-    // from the secret store, and nothing beyond the strip above happens to
-    // Authorization. The broker forwards an opaque request it never needed
-    // a secret to serve.
+    // else: no credential_ref. Nothing was read from the secret store, and
+    // nothing beyond the strip above happens to Authorization. A `Host`
+    // entry here is a true passthrough (no token was required either); a
+    // `Range` entry here still required a token above, just no secret.
+
+    audit_line(
+        principal.as_deref().unwrap_or("anonymous"),
+        &entry.id,
+        &dial_host,
+        dial_port,
+        "allowed",
+    );
 
     // Reattach the query string (if any) verbatim. Routing and the
     // traversal check above both operate on `uri.path()`/`upstream_path`
@@ -356,7 +408,7 @@ async fn proxy_handler(
     // component, never to the query that follows `?`.
     let mut upstream_url = format!(
         "{}://{}:{}{}",
-        entry.scheme, entry.host, entry.port, upstream_path
+        entry.scheme, dial_host, dial_port, upstream_path
     );
     if let Some(query) = uri.query() {
         upstream_url.push('?');

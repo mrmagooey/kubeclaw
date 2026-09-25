@@ -31,6 +31,11 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("reading catalog at {catalog_path}: {e}"))?;
     let json: serde_json::Value = serde_json::from_str(&raw)?;
     let catalog = Catalog::from_json(&json)?;
+    // ponytail: KUBECLAW_INTERNAL_RANGES/KUBERNETES_SERVICE_HOST wiring is
+    // Task 4's job. Until then this only serves a Host-only catalog (empty
+    // internal_ranges makes into_servable fail closed on any Range entry,
+    // per validate_ranges) -- never a silent bypass of Ruling 1.
+    let catalog = catalog.into_servable(&[], None)?;
 
     // Load, never generate — see the step's prose above for why a fallback
     // here would be worse than crashing.
