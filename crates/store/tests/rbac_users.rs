@@ -142,3 +142,41 @@ async fn set_password_updates_an_existing_user_and_reports_false_for_an_unknown_
         .await
         .unwrap());
 }
+
+/// (m: remove the anonymous-principal guard) Positive control first: the
+/// same call succeeds on an ordinary user, so the refusal below is
+/// specific to anonymous, not a broken `set_password` in general. Anonymous
+/// (`crate::ANONYMOUS_PRINCIPAL`, migration `0010_anonymous_principal.sql`,
+/// username `"anonymous"`) is the zero-grant fallback every unlinked
+/// channel user resolves to; giving it a password would make it a
+/// loginable account.
+#[tokio::test]
+async fn set_password_on_the_anonymous_principal_is_refused_and_on_an_ordinary_user_succeeds() {
+    let (pool, _c) = test_pool().await;
+
+    create_user(&pool, "dave", Some("initial-password-1"))
+        .await
+        .unwrap();
+    assert!(
+        set_password(&pool, "dave", "brand-new-password-1")
+            .await
+            .unwrap(),
+        "an ordinary user's password must still be settable"
+    );
+
+    let err = set_password(&pool, "anonymous", "whatever-password-1")
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<kubeclaw_store::rbac::AnonymousPrincipalProtected>()
+            .is_some(),
+        "setting a password on anonymous must return the typed refusal, got: {err}"
+    );
+
+    let hash: Option<String> =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE username = 'anonymous'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hash, None, "anonymous's password_hash must stay NULL");
+}

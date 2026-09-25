@@ -42,7 +42,11 @@ pub fn valid_username(username: &str) -> bool {
 /// `seed_admin` always used -- unchanged, just relocated so both the
 /// bootstrap admin and every locally-created user hash the identical way.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
-    if password.len() < 12 {
+    // `chars().count()`, not `len()` -- `len()` counts UTF-8 bytes, so
+    // three four-byte emoji (12 bytes) would pass a `len() < 12` check
+    // while being only 3 characters, far short of a real 12-character
+    // password.
+    if password.chars().count() < 12 {
         anyhow::bail!("password must be at least 12 characters");
     }
     let salt = SaltString::generate(&mut OsRng);
@@ -73,6 +77,23 @@ impl std::fmt::Display for InvalidUserInput {
     }
 }
 impl std::error::Error for InvalidUserInput {}
+
+/// A `set_password` call named the built-in anonymous principal
+/// (`crate::ANONYMOUS_PRINCIPAL`). Distinct from `InvalidUserInput` so the
+/// admin route (Task 15) can map this to 409, not 400 -- see
+/// `set_password`'s doc comment for why this is refused unconditionally.
+#[derive(Debug)]
+pub struct AnonymousPrincipalProtected;
+
+impl std::fmt::Display for AnonymousPrincipalProtected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot set a password on the built-in anonymous principal"
+        )
+    }
+}
+impl std::error::Error for AnonymousPrincipalProtected {}
 
 /// Creates a local user (A16). `password: None` creates a channel-only
 /// user (`password_hash` stays NULL -- cannot log in locally, but is
@@ -116,11 +137,41 @@ pub async fn create_user(
 /// no such user exists (mapped to 404 by the admin route) -- the CALLER
 /// (Task 15's route) is responsible for the target-user dominance guard
 /// (A10) before this is ever invoked; this function itself performs no
-/// authorization, matching every other write function in this module.
+/// authorization beyond the anonymous-principal guard below, matching
+/// every other write function in this module.
+///
+/// **Refuses `crate::ANONYMOUS_PRINCIPAL` unconditionally**, returning
+/// `Err(AnonymousPrincipalProtected)` (mapped to 409 by the admin route,
+/// Task 15), keyed on the resolved principal id rather than on `username`
+/// -- the anonymous principal's username (`"anonymous"`, migration
+/// `0010_anonymous_principal.sql`) is incidental, its id is the fixed,
+/// load-bearing identity. Anonymous is the zero-grant fallback every
+/// unlinked channel user resolves to (`lib.rs`'s `ANONYMOUS_PRINCIPAL` doc
+/// comment); giving it a password would turn it into a loginable account
+/// nobody administers. This cannot be caught by the route-level dominance
+/// guard (A10) alone: anonymous holds zero grants, so it is dominated by
+/// every actor, including one with no business touching it.
+///
+/// OIDC JIT-provisioned users are deliberately NOT covered by this guard
+/// -- setting a local password on one is an accepted fallback login path,
+/// not a bug.
 pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyhow::Result<bool> {
     let hash = hash_password(password).map_err(|e| InvalidUserInput(e.to_string()))?;
-    let res = sqlx::query(r#"UPDATE "user" SET password_hash = $2 WHERE username = $1"#)
-        .bind(username)
+
+    let existing: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(username)
+            .fetch_optional(pool)
+            .await?;
+    let Some(id) = existing else {
+        return Ok(false);
+    };
+    if id == crate::ANONYMOUS_PRINCIPAL {
+        return Err(AnonymousPrincipalProtected.into());
+    }
+
+    let res = sqlx::query(r#"UPDATE "user" SET password_hash = $2 WHERE id = $1"#)
+        .bind(id)
         .bind(&hash)
         .execute(pool)
         .await?;
@@ -155,6 +206,24 @@ mod tests {
     #[test]
     fn hash_password_accepts_a_twelve_character_password() {
         assert!(hash_password("twelve chars").is_ok());
+    }
+
+    /// (m: `len()` instead of `chars().count()`) A four-byte emoji is one
+    /// character but four UTF-8 bytes -- `len()` would count 11 of them as
+    /// 44 "characters" and wrongly accept a string far short of 12 real
+    /// characters. Positive control: the same 12 emoji are accepted.
+    #[test]
+    fn hash_password_counts_multi_byte_characters_not_bytes() {
+        let eleven = "\u{1F600}".repeat(11); // 11 chars, 44 bytes
+        assert!(
+            hash_password(&eleven).is_err(),
+            "11 multi-byte characters must still be rejected as under 12 characters"
+        );
+        let twelve = "\u{1F600}".repeat(12); // 12 chars, 48 bytes
+        assert!(
+            hash_password(&twelve).is_ok(),
+            "12 multi-byte characters must be accepted"
+        );
     }
 
     /// (m1) The stored value must be an argon2 hash that verifies the
