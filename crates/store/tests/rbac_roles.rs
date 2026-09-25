@@ -1,0 +1,315 @@
+//! Integration tests for `kubeclaw_store::rbac`'s role functions (Task 9,
+//! A5/A6).
+
+use kubeclaw_store::rbac::{
+    delete_role, get_role, is_protected_role_name, list_roles, put_role, valid_resource_string,
+    valid_verb, InvalidPermission, Permission, ProtectedRole, Role, RolePutOutcome,
+};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    // max_connections above the default: the concurrent-put race test below
+    // fires ~20 simultaneous put_role calls and needs enough real
+    // connections in flight for the race window to actually open, not to be
+    // serialized by pool exhaustion before it ever reaches the lock (same
+    // reasoning as registry.rs's concurrent_put_tool test).
+    let pool = PgPoolOptions::new()
+        .max_connections(25)
+        .connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+#[test]
+fn valid_resource_string_accepts_kind_name_and_kind_star_and_rejects_malformed_shapes() {
+    assert!(valid_resource_string("tool:x"));
+    assert!(valid_resource_string("tool:*"));
+    assert!(!valid_resource_string("tool"));
+    assert!(!valid_resource_string(":x"));
+    assert!(!valid_resource_string("tool:"));
+    assert!(!valid_resource_string("Tool:x"));
+    assert!(!valid_resource_string("tool:x/y"));
+}
+
+#[test]
+fn valid_verb_accepts_exactly_the_three_known_verbs() {
+    assert!(valid_verb("invoke"));
+    assert!(valid_verb("read"));
+    assert!(valid_verb("admin"));
+    assert!(!valid_verb("write"));
+    assert!(!valid_verb(""));
+}
+
+/// Positive control (an ordinary name) plus the property under test.
+/// Mutation that must make this fail: drop the `starts_with` disjunct.
+#[test]
+fn is_protected_role_name_flags_admin_and_every_schedule_invoke_role() {
+    assert!(!is_protected_role_name("dod-user"));
+    assert!(is_protected_role_name("admin"));
+    assert!(is_protected_role_name("schedule-invoke-abc123-tool"));
+}
+
+#[tokio::test]
+async fn put_role_creates_then_replaces_the_permission_set_atomically() {
+    let (pool, _c) = test_pool().await;
+    let outcome = put_role(
+        &pool,
+        "dod-user",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:*".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, RolePutOutcome::Created);
+
+    let outcome2 = put_role(
+        &pool,
+        "dod-user",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:dod_probe".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome2,
+        RolePutOutcome::Updated {
+            old_permissions: vec![Permission {
+                verb: "invoke".into(),
+                resource: "tool:*".into()
+            }]
+        }
+    );
+
+    let role = get_role(&pool, "dod-user").await.unwrap().unwrap();
+    assert_eq!(
+        role,
+        Role {
+            name: "dod-user".into(),
+            permissions: vec![Permission {
+                verb: "invoke".into(),
+                resource: "tool:dod_probe".into()
+            }],
+        },
+        "the OLD permission must be gone -- PUT replaces atomically, never accumulates"
+    );
+}
+
+/// The security property under test: `admin`/`schedule-invoke-*` refuse
+/// both PUT and DELETE. Positive control: an ordinary role name succeeds at
+/// both. Mutation that must make this fail: drop the
+/// `is_protected_role_name` check from either function.
+#[tokio::test]
+async fn protected_role_names_refuse_put_and_delete() {
+    let (pool, _c) = test_pool().await;
+
+    put_role(&pool, "ordinary-role", &[]).await.unwrap();
+    assert!(delete_role(&pool, "ordinary-role").await.unwrap());
+
+    let put_err = put_role(&pool, "admin", &[]).await.unwrap_err();
+    assert!(put_err.downcast_ref::<ProtectedRole>().is_some());
+
+    let del_err = delete_role(&pool, "schedule-invoke-xyz-tool")
+        .await
+        .unwrap_err();
+    assert!(del_err.downcast_ref::<ProtectedRole>().is_some());
+}
+
+/// Validation happens before any write, and it aborts the WHOLE batch, not
+/// just the bad entry: an update sent with one valid permission and one
+/// resource string with no colon must (a) return the typed error and (b)
+/// leave the role's existing permission set completely untouched -- never
+/// a partial write of just the valid half. Positive control: the same
+/// batch with both permissions valid succeeds and both land.
+#[tokio::test]
+async fn put_role_rejects_an_invalid_resource_string_and_writes_nothing() {
+    let (pool, _c) = test_pool().await;
+
+    // Positive control: two valid permissions both land.
+    let ok = put_role(
+        &pool,
+        "partial-write-role",
+        &[
+            Permission {
+                verb: "read".into(),
+                resource: "tool:a".into(),
+            },
+            Permission {
+                verb: "invoke".into(),
+                resource: "tool:b".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok, RolePutOutcome::Created);
+
+    // One valid, one malformed (no colon) -- the whole call must be refused
+    // and the existing permission set must survive unchanged.
+    let err = put_role(
+        &pool,
+        "partial-write-role",
+        &[
+            Permission {
+                verb: "read".into(),
+                resource: "tool:c".into(),
+            },
+            Permission {
+                verb: "invoke".into(),
+                resource: "no-colon-here".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.downcast_ref::<InvalidPermission>().is_some());
+
+    let role = get_role(&pool, "partial-write-role")
+        .await
+        .unwrap()
+        .unwrap();
+    // get_role orders `ORDER BY verb, resource`, so "invoke" sorts before
+    // "read".
+    assert_eq!(
+        role.permissions,
+        vec![
+            Permission {
+                verb: "invoke".into(),
+                resource: "tool:b".into()
+            },
+            Permission {
+                verb: "read".into(),
+                resource: "tool:a".into()
+            },
+        ],
+        "a refused PUT must leave the previous permission set completely untouched"
+    );
+}
+
+#[tokio::test]
+async fn delete_role_cascades_its_bindings() {
+    let (pool, _c) = test_pool().await;
+    put_role(
+        &pool,
+        "cascade-role",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:x".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let role_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = 'cascade-role'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let user_id: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('cascade-user', 'active') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(user_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(delete_role(&pool, "cascade-role").await.unwrap());
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_binding WHERE role_id = $1")
+        .bind(role_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn list_roles_returns_every_role_with_its_permissions() {
+    let (pool, _c) = test_pool().await;
+    put_role(
+        &pool,
+        "role-a",
+        &[Permission {
+            verb: "read".into(),
+            resource: "tool:*".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    put_role(&pool, "role-b", &[]).await.unwrap();
+    let roles = list_roles(&pool).await.unwrap();
+    let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"role-a"));
+    assert!(names.contains(&"role-b"));
+}
+
+/// Concurrency (put_role must serialise writers on the same name): under
+/// READ COMMITTED, two concurrent `put_role` calls for a name with no
+/// existing row can both read "does not exist" and both report `Created`
+/// unless serialised by the `role:<name>` advisory lock. Fires ~20
+/// concurrent `put_role` calls on one brand-new role name and asserts
+/// exactly one `Created`. Mutation that must make this test fail: remove
+/// the `pg_advisory_xact_lock` line from `put_role`.
+#[tokio::test]
+async fn concurrent_put_role_on_one_new_name_yields_exactly_one_created() {
+    let (pool, _c) = test_pool().await;
+
+    const N: usize = 20;
+    let name = "concurrent-role";
+
+    let mut handles = Vec::with_capacity(N);
+    for i in 0..N {
+        let pool = pool.clone();
+        let perms = vec![Permission {
+            verb: "invoke".into(),
+            resource: format!("tool:t{i}"),
+        }];
+        handles.push(tokio::spawn(
+            async move { put_role(&pool, name, &perms).await },
+        ));
+    }
+
+    let mut created_count = 0;
+    let mut updated_count = 0;
+    for h in handles {
+        match h
+            .await
+            .expect("task must not panic")
+            .expect("put_role must not error")
+        {
+            RolePutOutcome::Created => created_count += 1,
+            RolePutOutcome::Updated { .. } => updated_count += 1,
+        }
+    }
+
+    assert_eq!(
+        created_count, 1,
+        "exactly one of {N} concurrent puts on a brand-new role name must observe no existing row"
+    );
+    assert_eq!(updated_count, N - 1);
+}

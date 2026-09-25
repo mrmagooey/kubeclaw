@@ -178,6 +178,237 @@ pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyh
     Ok(res.rows_affected() == 1)
 }
 
+// ---------- roles (Task 9, A5/A6) ----------
+
+/// `true` for the one role every admin bootstrap depends on (`admin`,
+/// `seed_admin`) and every schedule-owned role (`schedule-invoke-<id>-
+/// <kind>`, `crates/store/src/schedule.rs`'s `grant_schedule_invoke`) --
+/// both are refused for `PUT`/`DELETE`/bind through the admin API (A6).
+/// `admin` is protected because editing it via the API risks locking out
+/// every administrator; schedule roles are owned by schedule lifecycle
+/// code, not an operator. `starts_with` is case-sensitive, and every real
+/// schedule role name is built from a literal lowercase prefix plus a
+/// UUID's lowercase `Display` form (`schedule.rs`), so there is no
+/// differently-cased string that both collides with a real schedule role
+/// and evades this check.
+pub fn is_protected_role_name(name: &str) -> bool {
+    name == "admin" || name.starts_with("schedule-invoke-")
+}
+
+fn safe_charset(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// `"kind:name"` or `"kind:*"`, both halves in the safe charset (A5) --
+/// closes the "free text, no CHECK" gap `role_permission.resource` has had
+/// since 0002_rbac.sql. The wildcard name `"*"` is the one exception to
+/// `safe_charset` on the name half.
+pub fn valid_resource_string(resource: &str) -> bool {
+    match resource.split_once(':') {
+        Some((kind, name)) => safe_charset(kind) && (name == "*" || safe_charset(name)),
+        None => false,
+    }
+}
+
+/// The only three verbs `role_permission.verb`'s own CHECK constraint
+/// allows (0002_rbac.sql) -- duplicated here as a pure function so the
+/// admin route (Task 13) can reject an unknown verb with a 400 naming it,
+/// before ever reaching the database's own CHECK violation.
+pub fn valid_verb(verb: &str) -> bool {
+    matches!(verb, "invoke" | "read" | "admin")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Permission {
+    pub verb: String,
+    pub resource: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    pub name: String,
+    pub permissions: Vec<Permission>,
+}
+
+/// A5: an update logs the old/new permission diff -- `Updated` carries the
+/// pre-write set for the CALLER (Task 13's route) to log, the same shape
+/// `registry::PutOutcome::Updated { old_credentials }` already uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolePutOutcome {
+    Created,
+    Updated { old_permissions: Vec<Permission> },
+}
+
+/// `put_role`/`delete_role` refused: `name` is `admin` or matches
+/// `schedule-invoke-*` (A6).
+#[derive(Debug)]
+pub struct ProtectedRole(pub String);
+
+impl std::fmt::Display for ProtectedRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "role {:?} is protected and cannot be written or deleted via the admin API",
+            self.0
+        )
+    }
+}
+impl std::error::Error for ProtectedRole {}
+
+/// `put_role` refused: a permission's `verb` or `resource` failed
+/// validation. Carries a message naming which one and why.
+#[derive(Debug)]
+pub struct InvalidPermission(pub String);
+
+impl std::fmt::Display for InvalidPermission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for InvalidPermission {}
+
+/// Replaces `name`'s entire permission set atomically (A5: desired state,
+/// not incremental grant/revoke). Locked on `role:<name>` for the same
+/// create/update-race reason every other `put_*` in this crate is locked.
+/// Refuses outright (`ProtectedRole`) for `admin`/`schedule-invoke-*`
+/// before any write, and validates every permission's `verb`/`resource`
+/// before any write too -- an invalid permission anywhere in the batch
+/// aborts the whole call with `InvalidPermission`, leaving the existing
+/// row (if any) completely untouched (no partial write). This refusal is
+/// the escalation guard's (A9, Task 13) PARTNER check, not a substitute
+/// for it: this function only protects system-owned roles by NAME, it has
+/// no notion of "does the actor already hold these permissions" (that
+/// lives in the coordinator layer, calling `kubeclaw_policy::dominates`,
+/// since this crate cannot depend on `kubeclaw_policy`).
+pub async fn put_role(
+    pool: &PgPool,
+    name: &str,
+    permissions: &[Permission],
+) -> anyhow::Result<RolePutOutcome> {
+    if is_protected_role_name(name) {
+        return Err(ProtectedRole(name.to_string()).into());
+    }
+    for p in permissions {
+        if !valid_verb(&p.verb) {
+            return Err(InvalidPermission(format!("{:?} is not a valid verb", p.verb)).into());
+        }
+        if !valid_resource_string(&p.resource) {
+            return Err(InvalidPermission(format!(
+                "{:?} is not a valid resource string (must be \"kind:name\" or \"kind:*\")",
+                p.resource
+            ))
+            .into());
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("role:{name}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let existed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM role WHERE name = $1)")
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let old_permissions: Vec<Permission> = if existed {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT rp.verb, rp.resource FROM role_permission rp \
+             JOIN role r ON r.id = rp.role_id WHERE r.name = $1",
+        )
+        .bind(name)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(verb, resource)| Permission { verb, resource })
+        .collect()
+    } else {
+        Vec::new()
+    };
+
+    let role_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO role (name) VALUES ($1) \
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM role_permission WHERE role_id = $1")
+        .bind(role_id)
+        .execute(&mut *tx)
+        .await?;
+    for p in permissions {
+        sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+            .bind(role_id)
+            .bind(&p.verb)
+            .bind(&p.resource)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(if existed {
+        RolePutOutcome::Updated { old_permissions }
+    } else {
+        RolePutOutcome::Created
+    })
+}
+
+pub async fn get_role(pool: &PgPool, name: &str) -> anyhow::Result<Option<Role>> {
+    let role_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?;
+    let Some(role_id) = role_id else {
+        return Ok(None);
+    };
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = $1 ORDER BY verb, resource",
+    )
+    .bind(role_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+    Ok(Some(Role {
+        name: name.to_string(),
+        permissions,
+    }))
+}
+
+pub async fn list_roles(pool: &PgPool) -> anyhow::Result<Vec<Role>> {
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM role ORDER BY name")
+        .fetch_all(pool)
+        .await?;
+    let mut roles = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(role) = get_role(pool, &name).await? {
+            roles.push(role);
+        }
+    }
+    Ok(roles)
+}
+
+/// Cascades `role_permission` and `role_binding` (both FK `ON DELETE
+/// CASCADE` to `role`, 0002_rbac.sql) -- deleting a role revokes every
+/// grant and every binding it carried, in one statement, by construction.
+/// Refuses (`ProtectedRole`) for `admin`/`schedule-invoke-*` (A6).
+pub async fn delete_role(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
+    if is_protected_role_name(name) {
+        return Err(ProtectedRole(name.to_string()).into());
+    }
+    let res = sqlx::query("DELETE FROM role WHERE name = $1")
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
