@@ -24,6 +24,10 @@ sqlx = { version = "0.8", default-features = false, features = [
 # argon2 and clap are only used by the seed CLI (Task 6). Declared now so
 # this manifest is not edited a second time.
 argon2 = "0.5"
+# Channel-instance credential hashing (Task 3, spec A3): a 256-bit
+# machine-generated bearer secret needs no slow hash (no argon2) -- SHA-256
+# is sufficient and is the ONE hashing primitive this crate adds.
+sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", features = ["clock"] }
 # The `cron` crate's expression format is 6 fields (seconds first), e.g.

@@ -572,12 +572,12 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     .context("inserting channel_manifest")?;
 
     sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
-         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, $3)",
     )
     .bind(&args.channel_instance_id)
     .bind(&args.channel_type)
-    .bind(&credential)
+    .bind(kubeclaw_store::registry::hash_credential(&credential))
     .execute(&mut *tx)
     .await
     .with_context(|| {

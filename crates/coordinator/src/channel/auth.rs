@@ -44,12 +44,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// identically to a wrong credential -- never as "no check configured, let
 /// it through".
 ///
-/// ponytail: `credential_ref` is compared in plaintext, not hashed. It is a
-/// high-entropy, machine-generated bearer secret (never a human-chosen
-/// password), and the only thing that ever reads this column is this
-/// query. Upgrade path: hash it at `seed-e2e-fixture`/instance-creation
-/// time and compare hashes here, if this Postgres database ever sits
-/// behind a weaker trust boundary than the coordinator process itself.
+/// `credential_ref` stores a SHA-256 hex digest of the credential (A3,
+/// `kubeclaw_store::registry::hash_credential` -- minted by
+/// `put_channel_instance`/`rotate_channel_instance_credential`, the same
+/// function this call hashes `presented` with), never the credential
+/// itself: the presented value is hashed here and the two DIGESTS are
+/// compared in constant time, closing the plaintext-secret-at-rest gap the
+/// prior revision's `ponytail:` comment named as its own upgrade path.
 pub async fn verify_channel_credential(
     pool: &sqlx::PgPool,
     instance_id: &str,
@@ -61,7 +62,10 @@ pub async fn verify_channel_credential(
             .fetch_optional(pool)
             .await?;
     Ok(match stored.flatten() {
-        Some(expected) => constant_time_eq(expected.as_bytes(), presented.as_bytes()),
+        Some(expected_hash) => {
+            let presented_hash = kubeclaw_store::registry::hash_credential(presented);
+            constant_time_eq(expected_hash.as_bytes(), presented_hash.as_bytes())
+        }
         None => false,
     })
 }

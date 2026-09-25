@@ -1036,3 +1036,161 @@ async fn migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row()
         .await
         .expect("0018 must apply cleanly when every existing row already conforms");
 }
+
+/// A3, the security property under test, exercised against a REAL
+/// pre-existing non-conforming row (not just the end-state CHECK): using
+/// the same filtered-`Migrator` partial-apply trick as
+/// `migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row`
+/// above, this seeds a plaintext (non-hex-64) `credential_ref` row under
+/// migrations 0001-0018 (which enforce no shape on it at all -- see
+/// 0003_registry.sql), then applies 0019 and asserts the row survived with
+/// `credential_ref` set to NULL, while a hashed row seeded alongside it is
+/// untouched. Positive control (the hashed row) is asserted first, so the
+/// nulling assertion below cannot pass merely because everything got
+/// nulled. Mutation that must make this fail: change the migration's
+/// UPDATE to a no-op (leave non-conforming credential_ref rows untouched
+/// instead of nulling them) -- confirmed by hand: with the UPDATE removed,
+/// `inst-plaintext`'s `credential_ref` stays `'not-a-hash-at-all'` instead
+/// of becoming `NULL`, and this test's `assert_eq!` fails.
+#[tokio::test]
+async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_hashed_one() {
+    let (pool, _container) = test_pool_without_migrating().await;
+
+    let mut up_to_0018 = sqlx::migrate!("./migrations");
+    up_to_0018.migrations = up_to_0018
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 18)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0018
+        .run(&pool)
+        .await
+        .expect("run migrations 0001-0018");
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('hashcred', $1, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(format!("ghcr.io/x/hashcred@sha256:{real_digest}"))
+    .execute(&pool)
+    .await
+    .expect("insert channel_manifest (pre-0019)");
+
+    // Pre-0019, credential_ref carries no shape CHECK at all (0003_registry.sql),
+    // so both a hashed and a plaintext value insert cleanly here.
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-hashed', 'hashcred', '{}'::jsonb, $1)",
+    )
+    .bind(real_digest)
+    .execute(&pool)
+    .await
+    .expect("insert pre-0019 hashed channel_instance");
+
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-plaintext', 'hashcred', '{}'::jsonb, 'not-a-hash-at-all')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert pre-0019 plaintext channel_instance (accepted -- no CHECK exists yet)");
+
+    let mut up_to_0019 = sqlx::migrate!("./migrations");
+    up_to_0019.migrations = up_to_0019
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 19)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0019.run(&pool).await.expect(
+        "migration 0019 must apply cleanly, nulling the offending row rather than aborting",
+    );
+
+    // Positive control first: the hashed row must be untouched.
+    let hashed_after: Option<String> =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-hashed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        hashed_after,
+        Some(real_digest.to_string()),
+        "a conforming (hashed) credential_ref must survive migration 0019 unchanged"
+    );
+
+    // The security property: the plaintext row's credential_ref is nulled,
+    // not left comparable in the clear.
+    let plaintext_after: Option<String> = sqlx::query_scalar(
+        "SELECT credential_ref FROM channel_instance WHERE id = 'inst-plaintext'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        plaintext_after, None,
+        "a non-conforming (plaintext) credential_ref must be NULLED by migration 0019, never left \
+         comparable in the clear"
+    );
+}
+
+/// A3, the END STATE the migration leaves behind: the CHECK constraint
+/// itself, on a fresh database with no pre-existing rows to null. A hashed
+/// value is accepted, a raw plaintext secret is rejected outright by the
+/// same constraint a pre-existing row would have been nulled to satisfy.
+#[tokio::test]
+async fn migration_0019_nulls_a_plaintext_credential_and_keeps_a_hashed_one() {
+    let (pool, _container) = test_pool().await;
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let hashed_ok = sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('hashcred', $1, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(format!("ghcr.io/x/hashcred@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(hashed_ok.is_ok());
+
+    let insert_hashed = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-hashed', 'hashcred', '{}'::jsonb, $1)",
+    )
+    .bind(real_digest)
+    .execute(&pool)
+    .await;
+    assert!(
+        insert_hashed.is_ok(),
+        "a 64-lowercase-hex credential_ref must be accepted: {insert_hashed:?}"
+    );
+
+    let insert_plaintext = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-plaintext', 'hashcred', '{}'::jsonb, 'not-a-hash-at-all')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        insert_plaintext.is_err(),
+        "a plaintext (non-hex-64) credential_ref must be rejected by the post-0019 CHECK, the \
+         same shape a pre-existing plaintext row would have been nulled to reach"
+    );
+
+    // A1, same migration: ceiling_role_id no longer exists at all.
+    let ceiling_col_query = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ('inst-old-shape', 'hashcred', '{}'::jsonb, $1, NULL)",
+    )
+    .bind(real_digest)
+    .execute(&pool)
+    .await;
+    assert!(
+        ceiling_col_query.is_err(),
+        "ceiling_role_id must no longer exist as a column after migration 0019"
+    );
+}

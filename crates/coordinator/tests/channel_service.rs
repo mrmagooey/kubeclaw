@@ -158,12 +158,12 @@ async fn insert_channel(pool: &PgPool, id: &str, credential: &str) {
     .await
     .expect("insert channel_manifest");
     sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
-         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, $3)",
     )
     .bind(id)
     .bind(&ty)
-    .bind(credential)
+    .bind(kubeclaw_store::registry::hash_credential(credential))
     .execute(pool)
     .await
     .expect("insert channel_instance");
@@ -184,12 +184,12 @@ async fn insert_channel_requiring_oidc_jwt(pool: &PgPool, id: &str, credential: 
     .await
     .expect("insert channel_manifest");
     sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
-         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, $3)",
     )
     .bind(id)
     .bind(&ty)
-    .bind(credential)
+    .bind(kubeclaw_store::registry::hash_credential(credential))
     .execute(pool)
     .await
     .expect("insert channel_instance");
@@ -213,12 +213,12 @@ async fn insert_channel_requiring_matrix_event(pool: &PgPool, id: &str, credenti
     .await
     .expect("insert channel_manifest");
     sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
-         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, $3)",
     )
     .bind(id)
     .bind(&ty)
-    .bind(credential)
+    .bind(kubeclaw_store::registry::hash_credential(credential))
     .execute(pool)
     .await
     .expect("insert channel_instance");

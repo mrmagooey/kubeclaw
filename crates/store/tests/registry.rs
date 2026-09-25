@@ -3,9 +3,12 @@
 //! `channel_manifest` in-use delete (R7).
 
 use kubeclaw_store::registry::{
-    delete_capability, delete_channel, delete_tool, get_capability, get_channel, get_tool,
-    list_capabilities, list_channels, list_tools, put_capability, put_channel, put_tool,
-    CapabilityManifest, ChannelManifest, ChannelPutOutcome, InUse, PutOutcome, ToolManifest,
+    delete_capability, delete_channel, delete_channel_instance, delete_tool, get_capability,
+    get_channel, get_channel_instance, get_tool, hash_credential, list_capabilities, list_channels,
+    list_tools, put_capability, put_channel, put_channel_instance, put_tool,
+    rotate_channel_instance_credential, CapabilityManifest, ChannelInstance,
+    ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutOutcome,
+    ScheduleInUse, ToolManifest, TypeChanged,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -306,4 +309,278 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             "an Updated's old_credentials must be a set some caller actually wrote, never a fabricated value: {old:?}"
         );
     }
+}
+
+async fn seed_channel_manifest(pool: &PgPool, type_: &str) {
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(type_)
+    .bind(format!("ghcr.io/kubeclaw/{type_}@sha256:{REAL_DIGEST}"))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+}
+
+#[tokio::test]
+async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+
+    let outcome = put_channel_instance(&pool, "inst-1", "http", &serde_json::json!({"k": "v"}))
+        .await
+        .unwrap();
+    let credential = match outcome {
+        ChannelInstancePutOutcome::Created { credential } => credential,
+        other => panic!("expected Created on a brand-new id, got {other:?}"),
+    };
+    assert_eq!(
+        credential.len(),
+        64,
+        "the plaintext credential is 64 hex chars"
+    );
+
+    let stored_hash: Option<String> =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored_hash,
+        Some(hash_credential(&credential)),
+        "the stored credential_ref must be the hash, never the plaintext"
+    );
+    assert_ne!(
+        stored_hash.unwrap(),
+        credential,
+        "the plaintext credential must never be stored verbatim"
+    );
+
+    let fetched = get_channel_instance(&pool, "inst-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetched,
+        ChannelInstance {
+            id: "inst-1".to_string(),
+            type_: "http".to_string(),
+            config: serde_json::json!({"k": "v"}),
+        }
+    );
+}
+
+/// A4, the security property under test: an UPDATE to an existing instance
+/// never mints or returns a new credential -- the stored hash must be
+/// byte-identical before and after. Positive control: the create's own
+/// return already proves minting happens on create (test above). Mutation
+/// that must make this fail: have the `Some(existing_type)` branch also
+/// mint and overwrite `credential_ref`.
+#[tokio::test]
+async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches_the_credential() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+
+    let created = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({}))
+        .await
+        .unwrap();
+    let original_hash: String =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(matches!(created, ChannelInstancePutOutcome::Created { .. }));
+
+    let updated = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({"new": true}))
+        .await
+        .unwrap();
+    assert_eq!(updated, ChannelInstancePutOutcome::Updated);
+
+    let after_hash: String =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        original_hash, after_hash,
+        "an update must never mint or change the credential"
+    );
+    let fetched = get_channel_instance(&pool, "inst-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.config, serde_json::json!({"new": true}));
+}
+
+#[tokio::test]
+async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    seed_channel_manifest(&pool, "matrix").await;
+
+    put_channel_instance(&pool, "inst-3", "http", &serde_json::json!({}))
+        .await
+        .unwrap();
+
+    let err = put_channel_instance(&pool, "inst-3", "matrix", &serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TypeChanged>().is_some());
+
+    // The row must survive unchanged.
+    let fetched = get_channel_instance(&pool, "inst-3")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.type_, "http");
+}
+
+/// Positive control (rotate on a real instance) plus the property under
+/// test: the OLD hash must differ from the new one, and rotating a
+/// nonexistent instance returns `None`, not an error.
+#[tokio::test]
+async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_for_a_missing_instance(
+) {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    let created = put_channel_instance(&pool, "inst-4", "http", &serde_json::json!({}))
+        .await
+        .unwrap();
+    let ChannelInstancePutOutcome::Created {
+        credential: original,
+    } = created
+    else {
+        panic!("expected Created");
+    };
+
+    let rotated = rotate_channel_instance_credential(&pool, "inst-4")
+        .await
+        .unwrap()
+        .expect("rotating an existing instance must return a new credential");
+    assert_ne!(
+        rotated, original,
+        "rotate must mint a genuinely new credential"
+    );
+
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-4'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_hash, hash_credential(&rotated));
+    assert_ne!(
+        stored_hash,
+        hash_credential(&original),
+        "the OLD credential's hash must no longer be what is stored -- it is invalid immediately"
+    );
+
+    assert_eq!(
+        rotate_channel_instance_credential(&pool, "no-such-instance")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    put_channel_instance(&pool, "inst-5", "http", &serde_json::json!({}))
+        .await
+        .unwrap();
+
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('ceiling-role-1') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'inst-5')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(delete_channel_instance(&pool, "inst-5").await.unwrap());
+    assert_eq!(get_channel_instance(&pool, "inst-5").await.unwrap(), None);
+
+    let remaining_bindings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = 'inst-5'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_bindings, 0,
+        "the ceiling binding must be gone too"
+    );
+
+    assert!(
+        !delete_channel_instance(&pool, "inst-5").await.unwrap(),
+        "deleting an already-gone instance reports false, not an error"
+    );
+}
+
+/// A4, the security property under test: a channel_instance still
+/// referenced by a `schedule` row must refuse to delete, and BOTH the
+/// instance and its bindings must survive untouched. Positive control: an
+/// unreferenced instance (the test above) deletes cleanly. Mutation that
+/// must make this fail: delete the `has_schedule` check (or reorder it
+/// after the two DELETE statements).
+#[tokio::test]
+async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    put_channel_instance(&pool, "inst-6", "http", &serde_json::json!({}))
+        .await
+        .unwrap();
+
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('ceiling-role-2') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'inst-6')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let user_id: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('sched-owner', 'active') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO schedule (principal, channel_instance_id, conversation_ref, payload, trigger_kind, cron_expr, next_fire_at) \
+         VALUES ($1, 'inst-6', 'conv-1', 'payload', 'cron', '0 0 * * * *', now() + interval '1 hour')",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("insert schedule");
+
+    let err = delete_channel_instance(&pool, "inst-6").await.unwrap_err();
+    assert!(err.downcast_ref::<ScheduleInUse>().is_some());
+
+    assert!(get_channel_instance(&pool, "inst-6")
+        .await
+        .unwrap()
+        .is_some());
+    let remaining_bindings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = 'inst-6'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_bindings, 1,
+        "the ceiling binding must survive a refused delete too"
+    );
 }

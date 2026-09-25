@@ -45,7 +45,7 @@ async fn insert_channel(pool: &PgPool, id: &str) {
     sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)")
         .bind(&ty).bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
         .execute(pool).await.expect("insert channel_manifest");
-    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) VALUES ($1, $2, '{}'::jsonb, NULL, NULL)")
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
         .bind(id)
         .bind(&ty)
         .execute(pool)

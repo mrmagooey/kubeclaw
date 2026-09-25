@@ -399,3 +399,253 @@ pub async fn delete_channel(pool: &PgPool, type_: &str) -> anyhow::Result<bool> 
         Err(e) => Err(e.into()),
     }
 }
+
+// ---------- channel_instance (registry cycle 2, A4/A17) ----------
+
+use sha2::{Digest, Sha256};
+
+/// The ONE hashing function every credential-bearing call site uses: this
+/// module's mint/rotate below, and
+/// `crate::channel::auth::verify_channel_credential`'s hash-compare in the
+/// coordinator crate (Task 5), and `seed-e2e-fixture` (Task 6). Two
+/// independent implementations of "how a credential becomes a digest"
+/// would be a silent way for the two to drift.
+pub fn hash_credential(secret: &str) -> String {
+    format!("{:x}", Sha256::digest(secret.as_bytes()))
+}
+
+/// High-entropy, machine-generated bearer credential -- the identical
+/// construction `SessionStore::issue` (crates/coordinator/src/admin/
+/// mod.rs) and the pre-cycle-2 `seed-e2e-fixture` already use for a
+/// bearer secret: two concatenated v4 UUIDs in their `.simple()` (no
+/// dashes) hex form is 64 lowercase hex characters of randomness with no
+/// new dependency. Never stored directly -- always through
+/// `hash_credential` first.
+fn generate_credential() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChannelInstance {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub config: serde_json::Value,
+}
+
+/// The outcome of `put_channel_instance` (A4): a fresh instance gets a
+/// freshly minted credential, returned exactly once, here. An update to an
+/// existing instance's `config` never mints, returns, or changes a
+/// credential -- only `rotate_channel_instance_credential` does that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelInstancePutOutcome {
+    Created { credential: String },
+    Updated,
+}
+
+/// `put_channel_instance` was refused because `id` already exists under a
+/// DIFFERENT `type` (A4: "changing type on update returns 409" -- identities
+/// and schedules are keyed to the instance, and silently reassigning its
+/// type would strand them against a channel adapter that no longer matches).
+#[derive(Debug)]
+pub struct TypeChanged {
+    pub id: String,
+    pub existing_type: String,
+    pub attempted_type: String,
+}
+
+impl std::fmt::Display for TypeChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "channel_instance {:?} already exists with type {:?}; cannot change it to {:?} via PUT",
+            self.id, self.existing_type, self.attempted_type
+        )
+    }
+}
+impl std::error::Error for TypeChanged {}
+
+/// `delete_channel_instance` was refused because a `schedule` row still
+/// references this instance (A4). Checked via an explicit
+/// `SELECT EXISTS(...)`, not a foreign-key violation: migration 0008
+/// dropped `schedule.channel_instance_id`'s FK entirely, so there is no FK
+/// error for this delete to catch.
+#[derive(Debug)]
+pub struct ScheduleInUse(pub String);
+
+impl std::fmt::Display for ScheduleInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} is still referenced by a schedule", self.0)
+    }
+}
+impl std::error::Error for ScheduleInUse {}
+
+/// Upserts `channel_instance` by id (A4). Locked on `channel_instance:<id>`
+/// for the same create/update-race reason `put_tool`'s advisory lock
+/// exists -- two concurrent PUTs of a brand-new id must not both decide
+/// "Created" and mint two different credentials while only one row
+/// survives.
+pub async fn put_channel_instance(
+    pool: &PgPool,
+    id: &str,
+    type_: &str,
+    config: &serde_json::Value,
+) -> anyhow::Result<ChannelInstancePutOutcome> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_instance:{id}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT type FROM channel_instance WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    match existing {
+        Some(existing_type) => {
+            if existing_type != type_ {
+                return Err(TypeChanged {
+                    id: id.to_string(),
+                    existing_type,
+                    attempted_type: type_.to_string(),
+                }
+                .into());
+            }
+            sqlx::query("UPDATE channel_instance SET config = $2 WHERE id = $1")
+                .bind(id)
+                .bind(config)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(ChannelInstancePutOutcome::Updated)
+        }
+        None => {
+            let credential = generate_credential();
+            let hashed = hash_credential(&credential);
+            sqlx::query(
+                "INSERT INTO channel_instance (id, type, config, credential_ref) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(type_)
+            .bind(config)
+            .bind(&hashed)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(ChannelInstancePutOutcome::Created { credential })
+        }
+    }
+}
+
+pub async fn get_channel_instance(
+    pool: &PgPool,
+    id: &str,
+) -> anyhow::Result<Option<ChannelInstance>> {
+    let row: Option<(String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT id, type, config FROM channel_instance WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id, type_, config)| ChannelInstance { id, type_, config }))
+}
+
+pub async fn list_channel_instances(pool: &PgPool) -> anyhow::Result<Vec<ChannelInstance>> {
+    let rows: Vec<(String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT id, type, config FROM channel_instance ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, type_, config)| ChannelInstance { id, type_, config })
+        .collect())
+}
+
+/// Mints a fresh credential for an existing instance and stores its hash;
+/// the OLD hash is simply overwritten, so the old plaintext credential
+/// stops verifying immediately (A4: "the old one is invalid immediately").
+/// `Ok(None)` if `id` does not exist -- callers map that to 404, not 500.
+pub async fn rotate_channel_instance_credential(
+    pool: &PgPool,
+    id: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_instance:{id}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !exists {
+        return Ok(None);
+    }
+
+    let credential = generate_credential();
+    let hashed = hash_credential(&credential);
+    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&hashed)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(credential))
+}
+
+/// Deletes `channel_instance` and every `role_binding` whose subject is it
+/// (A4: `role_binding.subject_id` carries no FK -- 0002_rbac.sql's
+/// deliberate polymorphic-reference design -- so a reused id would
+/// otherwise silently inherit a stale ceiling from bindings nobody meant
+/// to keep). Refuses with `ScheduleInUse` while any `schedule` row still
+/// references this instance -- checked and refused BEFORE either delete
+/// runs, inside the same transaction, so a live schedule can never observe
+/// its channel_instance's bindings vanish out from under it.
+pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_instance:{id}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !exists {
+        return Ok(false);
+    }
+
+    let has_schedule: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schedule WHERE channel_instance_id = $1)")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if has_schedule {
+        return Err(ScheduleInUse(id.to_string()).into());
+    }
+
+    sqlx::query(
+        "DELETE FROM role_binding WHERE subject_kind = 'channel_instance' AND subject_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM channel_instance WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
