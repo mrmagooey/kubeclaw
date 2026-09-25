@@ -1,6 +1,70 @@
 use once_cell::sync::Lazy;
 use serde_json::Value;
 
+/// A `jsonschema::Retrieve` that refuses to resolve any external resource --
+/// no HTTP(S) fetch, no local file read -- for every `.build()` call in this
+/// module, admin-submitted schema or not.
+///
+/// `jsonschema` 0.26.2's own `DefaultRetriever` (used by every call that
+/// doesn't install a custom retriever, including `jsonschema::validator_for`)
+/// resolves `http(s)://` `$ref`/`$schema` targets via
+/// `reqwest::blocking::get` -- with no timeout -- and `file://` targets via
+/// `std::fs::File::open`, whenever the crate's `resolve-http`/`resolve-file`
+/// features are enabled (they are on by default). `validate_args_json_schema`
+/// below compiles an admin-submitted schema synchronously inside an async
+/// axum handler (`crates/coordinator/src/admin/registry_routes.rs`'s
+/// `validate_tool_manifest`); left on `DefaultRetriever`, any principal
+/// holding `admin:tools` could point a `$ref` at an arbitrary URL (SSRF)
+/// or a local path (arbitrary file read) and, since the blocking HTTP
+/// fetch carries no timeout, hang the tokio worker thread it runs on
+/// indefinitely.
+///
+/// This crate's `Cargo.toml` also sets
+/// `jsonschema = { default-features = false }`, which drops
+/// `resolve-http`/`resolve-file` (and the `reqwest` dependency they pull in)
+/// from the build entirely -- that is the actual fix. This retriever is
+/// belt-and-braces on top of it, not a substitute: every `.build()` call in
+/// this file installs it explicitly, so a future accidental re-enabling of
+/// those features elsewhere in the dependency graph would still leave every
+/// schema compiled here refusing to fetch anything, because none of them
+/// fall back to `DefaultRetriever`.
+///
+/// Internal references within the document being compiled (`#/$defs/...`,
+/// `#/definitions/...`) are resolved directly from that document and never
+/// reach this retriever at all; neither do this crate's embedded schemas'
+/// own `"$schema": "https://json-schema.org/draft/2020-12/schema"` values --
+/// `referencing` (jsonschema's dependency) recognises every standard draft
+/// URI as a built-in, locally-known meta-schema and never fetches it. None
+/// of the seven schemas embedded in `crates/proto/schemas/` contain a
+/// `$ref` at all, so none of them need external resolution to compile.
+struct NoExternalResolution;
+
+impl jsonschema::Retrieve for NoExternalResolution {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<&str>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(format!(
+            "external schema resolution is disabled; refused to fetch {}",
+            uri.as_str()
+        )
+        .into())
+    }
+}
+
+/// Compiles `raw` with `NoExternalResolution` installed -- see that type's
+/// doc comment for why every schema this crate compiles goes through this
+/// instead of `jsonschema::validator_for`/`jsonschema::validate`, both of
+/// which use `DefaultRetriever`.
+#[allow(clippy::result_large_err)]
+fn build_validator(
+    raw: &Value,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    jsonschema::options()
+        .with_retriever(NoExternalResolution)
+        .build(raw)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaKind {
     ToolInvocation,
@@ -30,7 +94,7 @@ macro_rules! compiled {
         Lazy::new(|| {
             let raw: Value = serde_json::from_str(include_str!(concat!("../schemas/", $name)))
                 .expect("schema is valid JSON");
-            jsonschema::validator_for(&raw).expect("schema compiles")
+            build_validator(&raw).expect("schema compiles")
         })
     };
 }
@@ -85,13 +149,24 @@ pub fn validate(kind: SchemaKind, value: &Value) -> Result<(), SchemaError> {
 /// turn for every principal who can see the tool, not just the admin who
 /// registered it -- hence catching it at registration instead.
 ///
-/// `jsonschema::validator_for` doubles as the meta-schema check: compiling
-/// a schema validates its own keywords against what each keyword's value is
-/// allowed to be (e.g. `"type"` must be one of the known type names or an
-/// array of them), which is exactly meta-schema validation for the
-/// keywords actually present.
+/// Compiling doubles as the meta-schema check: it validates the schema's own
+/// keywords against what each keyword's value is allowed to be (e.g.
+/// `"type"` must be one of the known type names or an array of them), which
+/// is exactly meta-schema validation for the keywords actually present.
+///
+/// Compilation happens with external resolution disabled (`build_validator`,
+/// via `NoExternalResolution` -- see its doc comment): `schema` is
+/// admin-submitted, arbitrary JSON, so a `$ref`/`$schema` naming an
+/// `http(s)://` or `file://` target must never be fetched or read -- doing
+/// so from inside this synchronous call, made from an async axum handler,
+/// would let any `admin:tools` principal trigger SSRF, local file
+/// disclosure, or hang the worker thread on an unbounded blocking request.
+/// A schema with any external `$ref`, or a `$schema` naming a draft this
+/// crate can't already resolve locally, is rejected as a 400 rather than
+/// fetched; an internal `#/$defs/...`/`#/definitions/...` ref still
+/// resolves, since those never reach the retriever at all.
 pub fn validate_args_json_schema(schema: &Value) -> Result<(), String> {
-    if let Err(e) = jsonschema::validator_for(schema) {
+    if let Err(e) = build_validator(schema) {
         return Err(format!("args_json_schema is not a valid JSON Schema: {e}"));
     }
     if schema.get("type").and_then(Value::as_str) != Some("object") {
@@ -133,8 +208,8 @@ mod tests {
         assert!(err.contains("object"), "got: {err}");
     }
 
-    /// Mutation that must make this fail: drop the `jsonschema::validator_for`
-    /// call and only check the top-level `"type"`.
+    /// Mutation that must make this fail: drop the `build_validator` call
+    /// and only check the top-level `"type"`.
     #[test]
     fn validate_args_json_schema_rejects_a_schema_that_is_malformed_below_the_top_level() {
         let err = validate_args_json_schema(&serde_json::json!({
@@ -143,5 +218,118 @@ mod tests {
         }))
         .expect_err("a nested invalid \"type\" value must be rejected");
         assert!(err.contains("not a valid JSON Schema"), "got: {err}");
+    }
+
+    /// SSRF regression (security review, fix round 1): an admin-submitted
+    /// `args_json_schema` whose `$ref` names an `http://` URL must be
+    /// rejected WITHOUT the coordinator ever dialling it -- not "rejected
+    /// after fetching it and finding it unusable". Binds a real listener on
+    /// an ephemeral loopback port, points a `$ref` at it, and after calling
+    /// `validate_args_json_schema` asserts BOTH that the schema was refused
+    /// AND that the listener's accept queue is empty (`WouldBlock` on a
+    /// non-blocking `accept()`) -- a completed TCP handshake would leave a
+    /// connection sitting in that queue even though this test never calls
+    /// `accept()` while `validate_args_json_schema` is running, so an empty
+    /// queue is proof no connection was ever attempted, not merely that the
+    /// server didn't explicitly accept one.
+    ///
+    /// Guarded against a regression *hanging* rather than failing: the
+    /// compile call runs on its own thread, and the main thread bounds its
+    /// wait with `recv_timeout`. `jsonschema` 0.26.2's `DefaultRetriever`
+    /// resolves `http(s)://` via `reqwest::blocking::get` with NO timeout,
+    /// so if a future regression reinstates it, the TCP handshake against
+    /// this listener still completes (the kernel accepts it into the
+    /// backlog on `listen()`'s say-so, independent of userspace ever
+    /// calling `accept()`) but the HTTP response never arrives -- that
+    /// blocking call would hang forever, and without this guard so would
+    /// `cargo test`'s entire process.
+    #[test]
+    fn validate_args_json_schema_never_dials_out_for_an_external_http_ref() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral loopback port");
+        listener
+            .set_nonblocking(true)
+            .expect("set the listener non-blocking");
+        let port = listener
+            .local_addr()
+            .expect("listener has a local addr")
+            .port();
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "x": { "$ref": format!("http://127.0.0.1:{port}/s.json") } }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(validate_args_json_schema(&schema));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5)).expect(
+            "validate_args_json_schema must return within 5s -- external HTTP resolution \
+                 must be disabled outright, not merely slow",
+        );
+        assert!(
+            result.is_err(),
+            "a schema with an external http $ref must be rejected, never resolved"
+        );
+
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Expected: no connection was ever attempted.
+            }
+            Ok(_) => panic!(
+                "the coordinator must never dial an admin-submitted $ref (SSRF) -- a \
+                 connection reached this listener"
+            ),
+            Err(e) => panic!("unexpected accept() error: {e}"),
+        }
+    }
+
+    /// A `file://` ref to a real, valid, on-disk schema must also be
+    /// rejected, not read -- the same `NoExternalResolution` retriever
+    /// refuses every scheme, not just `http(s)`.
+    #[test]
+    fn validate_args_json_schema_rejects_a_file_ref_even_to_a_valid_schema() {
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-proto-file-ref-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, serde_json::json!({"type": "object"}).to_string())
+            .expect("write a valid schema file for the ref to point at");
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "x": { "$ref": format!("file://{}", path.display()) } }
+        });
+        let result = validate_args_json_schema(&schema);
+
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            result.is_err(),
+            "a file:// ref must be rejected, not read from disk, even when the file holds a \
+             perfectly valid schema"
+        );
+    }
+
+    /// Positive control for the two tests above: a purely internal
+    /// `#/$defs/...` ref (never leaves the document being compiled, so it
+    /// never reaches `NoExternalResolution` at all) must still work --
+    /// proves the retriever swap didn't also break ordinary self-contained
+    /// schemas.
+    #[test]
+    fn validate_args_json_schema_accepts_an_internal_defs_ref() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": { "name": { "type": "string" } },
+            "properties": { "x": { "$ref": "#/$defs/name" } }
+        });
+        assert!(
+            validate_args_json_schema(&schema).is_ok(),
+            "an internal $defs ref must resolve without needing the retriever"
+        );
     }
 }
