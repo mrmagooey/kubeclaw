@@ -280,6 +280,67 @@ async fn create_binding_refuses_a_schedule_invoke_role_the_same_as_a_role_put() 
     assert!(err.downcast_ref::<ProtectedRole>().is_some());
 }
 
+/// Fix round 1, the security property under test: `admin` is NOT refused
+/// outright by `create_binding`'s protected-role check -- only
+/// `schedule-invoke-*` is (A6 refuses `admin` for `PUT`/`DELETE` of the
+/// role itself, never for binding a user to it). Without this carve-out
+/// A14's lockout model is a one-way ratchet: an operator could delete down
+/// to the last direct admin user but never top the role back up.
+///
+/// A `schedule-invoke-*` role must still be refused (unchanged from
+/// before this fix), and binding `admin` to a GROUP must still be refused
+/// via A12(a) -- the `admin` role holds `admin:*` by construction, so the
+/// existing superuser-role check catches it regardless of the protected-
+/// name carve-out.
+///
+/// Mutation that must make this test fail: revert
+/// `is_protected_role_name(role_name) && role_name != "admin"` back to
+/// plain `is_protected_role_name(role_name)`.
+#[tokio::test]
+async fn create_binding_allows_binding_admin_to_a_user_but_still_refuses_a_group_or_a_schedule_role(
+) {
+    let (pool, _c) = test_pool().await;
+    // Seed 'admin' directly, the way the lockout tests do -- put_role
+    // itself refuses to write it.
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_user(&pool, "grace").await;
+
+    // The property under test: binding an ordinary user to `admin` must
+    // succeed, not be refused as a protected role.
+    assert_eq!(
+        create_binding(&pool, "admin", "user", "grace").await.unwrap(),
+        CreateBindingOutcome::Created,
+        "binding a user to admin must succeed -- A6 only protects admin's own PUT/DELETE, not binding a user to it"
+    );
+
+    // Binding admin to a GROUP is still refused, via A12(a) (admin holds
+    // admin:*), unaffected by the protected-name carve-out.
+    let group_err = create_binding(&pool, "admin", "group", "some-admin-group")
+        .await
+        .unwrap_err();
+    assert!(
+        group_err.downcast_ref::<GroupSuperuserRefused>().is_some(),
+        "binding admin to a group must still be refused via A12(a), got: {group_err}"
+    );
+
+    // A schedule-invoke-* role is still refused outright, unchanged.
+    let schedule_err = create_binding(&pool, "schedule-invoke-x-tool", "user", "grace")
+        .await
+        .unwrap_err();
+    assert!(schedule_err.downcast_ref::<ProtectedRole>().is_some());
+}
+
 /// A6, the same refusal on the UNBIND side: `delete_binding` also refuses a
 /// `schedule-invoke-*` role. Positive control: deleting an ordinary
 /// existing binding succeeds.

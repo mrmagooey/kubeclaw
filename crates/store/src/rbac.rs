@@ -600,6 +600,17 @@ impl std::error::Error for AdminLockout {}
 /// cannot depend on `kubeclaw_policy` (circular). It DOES perform the two
 /// checks that are pure SQL over this crate's own tables: A12 (group +
 /// superuser role) and A13 (anonymous).
+///
+/// Refuses (`ProtectedRole`, A6) binding a `schedule-invoke-*` role, but
+/// NOT `admin` (fix round 1) -- A6 only refuses `admin` for `PUT`/`DELETE`
+/// of the role itself, never for binding a user to it. `admin` must stay
+/// bindable on the user side or A14's lockout model is a one-way ratchet:
+/// an operator could delete down to the last direct admin user but could
+/// never top the role back up with a second or replacement one. `admin`
+/// bound to a GROUP is still refused, via the A12 superuser-role check
+/// below (the `admin` role holds `admin:*` by construction), so the
+/// group-facing half of A12 is unaffected by this carve-out. Mirrors
+/// `delete_binding`'s identical `role_name != "admin"` exception below.
 pub async fn create_binding(
     pool: &PgPool,
     role_name: &str,
@@ -609,7 +620,7 @@ pub async fn create_binding(
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
-    if is_protected_role_name(role_name) {
+    if is_protected_role_name(role_name) && role_name != "admin" {
         return Err(ProtectedRole(role_name.to_string()).into());
     }
 
