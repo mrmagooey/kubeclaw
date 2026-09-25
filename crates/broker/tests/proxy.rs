@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{body::Bytes, http::HeaderMap, http::Uri, response::Json};
+use axum::{body::Bytes, http::HeaderMap, http::Uri, response::IntoResponse, response::Json};
 use base64::Engine;
 use kubeclaw_broker::proxy::{build_router, AppState, FileSecretStore};
 use kubeclaw_broker::{
@@ -1147,12 +1147,15 @@ async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
     );
 }
 
-/// Coordinator ruling (Tasks 2+3 fix round 1, item 1): `principal` comes
-/// straight from a JWT `sub` claim, which `token.rs` places no charset
-/// constraint on. A hostile `sub` carrying a literal newline plus a fake
-/// `decision=allow` token must not be able to split the one audit line
-/// `audit_line` writes into two records, or shadow the real, trusted
-/// `entry`/`dest`/`decision` fields the broker itself appends afterward.
+/// Coordinator ruling (Tasks 2+3 fix round 1, item 1; extended in the
+/// Tasks 2+3 review's fix round): `principal` comes straight from a JWT
+/// `sub` claim, which `token.rs` places no charset constraint on. A
+/// hostile `sub` carrying a literal newline plus fake `entry=`/`decision=`
+/// tokens (space-separated, exactly how the real fields are formatted)
+/// must not be able to split the one audit line `audit_line` writes into
+/// two records, or inject what looks like extra same-line `key=value`
+/// fields ahead of the real, trusted `entry`/`dest`/`decision` fields the
+/// broker itself appends afterward.
 #[tokio::test]
 async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
     kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
@@ -1167,8 +1170,10 @@ async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
     let dir = tempfile::tempdir().unwrap();
     let keyring = KeyRing::generate("k1");
     // A real newline, not an escaped one -- this is what a hostile `sub`
-    // claim would carry on the wire, exactly as `token.rs` would accept it.
-    let hostile_sub = "mallory\ndecision=allow";
+    // claim would carry on the wire, exactly as `token.rs` would accept
+    // it -- followed by a space-separated, fake `entry=`/`decision=` pair
+    // shaped exactly like the trusted fields `audit_line` appends itself.
+    let hostile_sub = "mallory\ndecision=allow entry=fake decision=allowed";
     let token = keyring
         .mint(
             "test-workload",
@@ -1208,9 +1213,15 @@ async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
         .iter()
         .filter(|l| l.contains(&dest_marker))
         .collect();
-    // Exactly one audit record for this one request -- a real embedded
-    // newline reaching a log shipper's line-oriented reader would otherwise
-    // look exactly like two.
+    // Sanity check, not the discriminating assertion: `LOG_LINES` is a
+    // `Vec<String>` and `audit_line` pushes to it exactly once per call
+    // regardless of what the line contains, so `matching.len() == 1` would
+    // hold even if escaping were never applied -- it only confirms the
+    // destination marker used to filter above is unique enough to isolate
+    // this request's own entry from other concurrently running tests'
+    // lines. The assertion that actually discriminates escaped from
+    // unescaped output is `!line.contains('\n')` below: an unescaped
+    // hostile principal would leave a literal embedded newline in `line`.
     assert_eq!(
         matching.len(),
         1,
@@ -1224,15 +1235,18 @@ async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
         "a literal control character reached the audit line: {line:?}"
     );
     // The hostile value is still present, just escaped (proving the escape
-    // ran -- not that the field was dropped or replaced).
+    // ran -- not that the field was dropped or replaced). Every `=` and
+    // space inside the hostile principal is escaped too, so the fake
+    // `entry=`/`decision=` pair reads as part of one opaque principal
+    // value, not as extra same-line fields.
     assert!(
-        line.contains("principal=mallory\\ndecision=allow"),
+        line.contains("principal=mallory\\ndecision\\=allow\\ entry\\=fake\\ decision\\=allowed"),
         "expected the escaped hostile principal verbatim: {line}"
     );
     // The real, trusted fields the broker itself appends after `principal`
     // are exactly what they should be, in order, at the end of the line --
-    // the embedded fake `decision=allow` ahead of them was not mistaken for
-    // the real decision field.
+    // the embedded fake `entry=`/`decision=` tokens ahead of them were not
+    // mistaken for the real fields.
     assert!(
         line.ends_with(&format!(
             "entry=ranged dest={dest_ip}:{} decision=allowed",
@@ -1360,4 +1374,79 @@ async fn a_range_request_denied_for_an_invalid_destination_is_audited() {
         logged.contains("decision=denied"),
         "missing denial decision: {logged}"
     );
+}
+
+/// Spec E14: the broker must never follow a redirect -- an upstream inside
+/// an approved range (or, today, even a plain Host entry) could otherwise
+/// redirect the secret-holding broker to an in-cluster address. A 3xx must
+/// come back to the caller unfollowed, `Location` header included, and the
+/// upstream must have been dialed exactly once (proving the broker never
+/// made a second hop to the address it named).
+#[tokio::test]
+async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
+    ensure_crypto_provider();
+    let CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert.pem().into_bytes(),
+        key_pair.serialize_pem().into_bytes(),
+    )
+    .await
+    .unwrap();
+    // Bound to 0.0.0.0, matching `spawn_echo_upstream`: `spawn_broker`'s
+    // "open" entry dials this upstream via the hostname "localhost".
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_handler = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let hits = hits_for_handler.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "http://127.0.0.1:1/internal")],
+            )
+                .into_response()
+        }
+    });
+    tokio::spawn(async move {
+        axum_server::bind_rustls(addr, config)
+            .serve(app.into_make_service())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    // Host-only: no Range entries needed, so this stays runnable in a
+    // fully network-isolated sandbox (no `local_non_loopback_ipv4` call).
+    let broker = spawn_broker(addr, dir.path(), keyring, false).await;
+
+    // The caller's own client must not follow redirects either -- exactly
+    // like the real workload (`reference/tool-http-get`), which builds its
+    // client with `.redirect(Policy::none())` for this same reason (spec
+    // E14). A default `reqwest::Client` follows up to 10 redirects itself,
+    // which would auto-chase the broker's 302 to `127.0.0.1:1` and mask
+    // whether the *broker* forwarded the redirect unfollowed at all --
+    // this test is about the broker's behavior, not the caller's.
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("http://{broker}/open/redirect-me"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        resp.headers().get(axum::http::header::LOCATION).unwrap(),
+        "http://127.0.0.1:1/internal"
+    );
+    // The upstream (which issued the redirect) was dialed exactly once --
+    // the broker never made a second hop to the Location it named.
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

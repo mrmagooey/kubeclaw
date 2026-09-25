@@ -177,20 +177,31 @@ fn opaque_error(
     (status, public_message).into_response()
 }
 
-/// Escapes the two characters that would let attacker-influenced text
+/// Escapes the characters that would let attacker-influenced text
 /// (`principal`, sourced from a JWT `sub` claim that `token.rs` places no
 /// charset constraint on; or `dest`, sourced from an unauthenticated
 /// caller's raw request path in a denial audit line) break the "one audit
 /// line per request" invariant `audit_line` exists to guarantee (spec E11):
-/// a literal `\n`/`\r` in either field would otherwise let a single log
-/// call emit what looks like a second, fully attacker-controlled record.
+/// - a literal `\n`/`\r` in either field would let a single log call emit
+///   what looks like a second, fully attacker-controlled record;
+/// - a literal `=` or space would let a hostile value inject what looks
+///   like extra `key=value` tokens on the *same* line (e.g. a principal of
+///   `"alice entry=fake decision=allowed"`). `entry`/`dest`/`decision` are
+///   trusted values the broker formats last, so today an injected pair
+///   only ever trails the real ones rather than shadowing them -- but that
+///   ordering is an undocumented contract a future field addition could
+///   break. Escaping `=` and space makes the field unambiguous regardless
+///   of where it falls in the line.
+///
 /// Escapes the escape character itself first, so a value that legitimately
-/// contains the literal two-character sequence `\n` is never conflated with
-/// an escaped real newline.
+/// contains one of these two-character sequences (e.g. the literal text
+/// `\n`) is never conflated with an escaped control character.
 fn escape_for_audit_line(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
+        .replace('=', "\\=")
+        .replace(' ', "\\ ")
 }
 
 /// One line per request that reached this point with a resolved catalog
