@@ -172,6 +172,43 @@ async fn a_correct_local_password_authenticates_and_a_wrong_one_does_not() {
     );
 }
 
+/// A user created through `kubeclaw_store::rbac::create_user` (Task 8) must
+/// be indistinguishable, from `LocalAuthenticator`'s point of view, from
+/// one this file's own `seed_local_user` fixture inserts directly -- both
+/// go through the same shared `hash_password`, so the login path must
+/// verify either one.
+#[tokio::test]
+async fn a_user_created_via_rbac_authenticates_through_the_local_authenticator() {
+    let (pool, _c) = test_pool().await;
+    let outcome = kubeclaw_store::rbac::create_user(&pool, "erin", Some("correct-horse-battery"))
+        .await
+        .expect("create_user must succeed");
+    assert!(matches!(
+        outcome,
+        kubeclaw_store::rbac::CreateUserOutcome::Created(_)
+    ));
+
+    let auth = LocalAuthenticator::new(pool.clone());
+
+    assert!(auth
+        .authenticate(&Credentials::Local {
+            username: "erin".into(),
+            password: "correct-horse-battery".into(),
+        })
+        .await
+        .is_ok());
+
+    assert!(
+        auth.authenticate(&Credentials::Local {
+            username: "erin".into(),
+            password: "wrong".into(),
+        })
+        .await
+        .is_err(),
+        "a wrong password must not authenticate"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_username_fails_without_revealing_which_part_was_wrong() {
     let (pool, _c) = test_pool().await;

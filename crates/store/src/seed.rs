@@ -1,17 +1,6 @@
 // crates/store/src/seed.rs
 use crate::ids::PrincipalId;
-use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
-use argon2::Argon2;
 use sqlx::PgPool;
-
-/// Pure guard, checked separately from the DB round trip so it has its own
-/// fast unit test below.
-fn validate_admin_password(password: &str) -> anyhow::Result<()> {
-    if password.len() < 12 {
-        anyhow::bail!("admin password must be at least 12 characters");
-    }
-    Ok(())
-}
 
 /// Creates the local admin account: a `user` row with an argon2 password
 /// hash, a `('local', username)` identity link, and an `admin` role bound
@@ -28,13 +17,8 @@ pub async fn seed_admin(
     username: &str,
     password: &str,
 ) -> anyhow::Result<PrincipalId> {
-    validate_admin_password(password)?;
-
-    let salt = SaltString::generate(&mut OsRng);
-    let password_hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| anyhow::anyhow!("failed to hash admin password: {e}"))?
-        .to_string();
+    let password_hash =
+        crate::rbac::hash_password(password).map_err(|e| anyhow::anyhow!("admin password: {e}"))?;
 
     let mut tx = pool.begin().await?;
 
@@ -89,19 +73,4 @@ pub async fn seed_admin(
 
     tx.commit().await?;
     Ok(PrincipalId(user_id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::validate_admin_password;
-
-    #[test]
-    fn rejects_passwords_under_twelve_characters() {
-        assert!(validate_admin_password("short").is_err());
-    }
-
-    #[test]
-    fn accepts_a_twelve_character_password() {
-        assert!(validate_admin_password("twelve chars").is_ok());
-    }
 }
