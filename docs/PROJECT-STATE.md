@@ -695,6 +695,16 @@ registry spec for why it was pulled out.
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
 
+Signal's transport needs architectural work first, split into two pieces:
+**piece A**, a broker TCP tunnel (CONNECT on 8443, a `Destination::Tunnel`
+catalog entry and a `TYP_TUNNEL` token type minted through a coordinator
+admin route), and **piece B**, per-channel `allowed_entries` plus centralized
+channel-token minting. Piece A's design is final in
+`docs/specs/2026-09-24-v2-m2e-tunnel.md` on `feat/v2-m2e-signal` @ `3c41d42`,
+with no code yet. It is parked because one of its rules reads
+`channel_manifest.credential_mode`, which needs the registry. Resume it once
+the registry milestone merges; piece B follows, then the adapter itself.
+
 ---
 
 ## 6. How this project works (process that has proven to matter)
