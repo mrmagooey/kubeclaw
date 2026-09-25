@@ -71,6 +71,21 @@ pub enum PutOutcome {
     Updated { old_credentials: Vec<String> },
 }
 
+/// The outcome of `put_channel`: like `PutOutcome`, but carries the OLD
+/// `credential_mode`/`verification` on an update rather than a credential
+/// set -- `channel_manifest` has no `credentials` column, but a change to
+/// either of these two DOES take effect for every existing
+/// `channel_instance` of this type on the very next turn (R2's "an update
+/// logs old and new" applies here just as much as to a credential set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelPutOutcome {
+    Created,
+    Updated {
+        old_credential_mode: String,
+        old_verification: String,
+    },
+}
+
 /// A `delete_channel` was refused because a `channel_instance` row still
 /// references this type via its FK (R7). The row was NOT deleted.
 #[derive(Debug)]
@@ -88,6 +103,19 @@ impl std::error::Error for InUse {}
 
 pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutcome> {
     let mut tx = pool.begin().await?;
+    // Transaction-scoped advisory lock, keyed on kind + name, taken BEFORE
+    // the read below: under READ COMMITTED, two concurrent put_tool calls
+    // for the same name could otherwise both read the same stale
+    // pre-image (the audit log then misses a credential change) or both
+    // read no row at all and both report Created. Serialising writers on
+    // this name closes both races; auto-released on commit/rollback, no
+    // explicit unlock needed. Distinct prefix per kind so a tool and a
+    // capability that happen to share a name don't serialise against each
+    // other.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tool:{}", m.name))
+        .execute(&mut *tx)
+        .await?;
     let existing: Option<Vec<String>> =
         sqlx::query_scalar("SELECT credentials FROM tool_manifest WHERE name = $1")
             .bind(&m.name)
@@ -191,6 +219,13 @@ pub async fn delete_tool(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
 
 pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Result<PutOutcome> {
     let mut tx = pool.begin().await?;
+    // See put_tool's identical lock for why -- same create/update races,
+    // same fix, distinct key prefix so tool and capability names never
+    // serialise against each other.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("capability:{}", m.name))
+        .execute(&mut *tx)
+        .await?;
     let existing: Option<Vec<String>> =
         sqlx::query_scalar("SELECT credentials FROM capability_manifest WHERE name = $1")
             .bind(&m.name)
@@ -266,16 +301,27 @@ pub async fn delete_capability(pool: &PgPool, name: &str) -> anyhow::Result<bool
 
 // ---------- channel_manifest ----------
 
-pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<PutOutcome> {
+pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<ChannelPutOutcome> {
     let mut tx = pool.begin().await?;
-    // channel_manifest carries no `credentials` column (0003_registry.sql) --
-    // `old_credentials` is always empty here, kept only so the return type
-    // matches put_tool/put_capability for a uniform admin-route call site.
-    let existed: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_manifest WHERE type = $1)")
-            .bind(&m.type_)
-            .fetch_one(&mut *tx)
-            .await?;
+    // See put_tool's identical lock for why -- same create/update races,
+    // same fix, distinct key prefix so a channel type never serialises
+    // against a tool/capability name.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel:{}", m.type_))
+        .execute(&mut *tx)
+        .await?;
+    // channel_manifest carries no `credentials` column (0003_registry.sql),
+    // but `credential_mode`/`verification` are exactly as load-bearing: a
+    // change to either takes effect for every existing `channel_instance`
+    // of this type on the very next turn, so the OLD values are read here,
+    // under the lock, in the same transaction -- otherwise unrecoverable
+    // once the row is overwritten.
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT credential_mode, verification FROM channel_manifest WHERE type = $1",
+    )
+    .bind(&m.type_)
+    .fetch_optional(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features)
          VALUES ($1, $2, $3, $4, $5)
@@ -291,12 +337,12 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<P
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(if existed {
-        PutOutcome::Updated {
-            old_credentials: Vec::new(),
-        }
-    } else {
-        PutOutcome::Created
+    Ok(match existing {
+        Some((old_credential_mode, old_verification)) => ChannelPutOutcome::Updated {
+            old_credential_mode,
+            old_verification,
+        },
+        None => ChannelPutOutcome::Created,
     })
 }
 

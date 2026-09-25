@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use kubeclaw_proto::{validate, SchemaKind};
 use kubeclaw_store::registry::{
-    self, CapabilityManifest, ChannelManifest, PutOutcome, ToolManifest,
+    self, CapabilityManifest, ChannelManifest, ChannelPutOutcome, PutOutcome, ToolManifest,
 };
 use kubeclaw_store::PrincipalId;
 
@@ -305,10 +305,10 @@ fn validate_channel_manifest(body: &serde_json::Value) -> Result<ChannelManifest
     Ok(manifest)
 }
 
-fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &PutOutcome) {
+fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &ChannelPutOutcome) {
     let outcome_str = match outcome {
-        PutOutcome::Created => "created",
-        PutOutcome::Updated { .. } => "updated",
+        ChannelPutOutcome::Created => "created",
+        ChannelPutOutcome::Updated { .. } => "updated",
     };
     tracing::info!(
         admin = %principal.0, kind = "channel", name = %m.type_, action = "put",
@@ -346,8 +346,8 @@ pub async fn put_channel_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let status = match outcome {
-        PutOutcome::Created => StatusCode::CREATED,
-        PutOutcome::Updated { .. } => StatusCode::OK,
+        ChannelPutOutcome::Created => StatusCode::CREATED,
+        ChannelPutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_channel_put(&principal, &manifest, &outcome);
     Ok(status)
