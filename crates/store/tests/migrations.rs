@@ -862,7 +862,22 @@ async fn migration_0018_rejects_a_short_or_non_hex_digest_that_the_old_substring
     }
 
     // capability_manifest and channel_manifest carry the identical
-    // tightened CHECK -- cover both, not just tool_manifest.
+    // tightened CHECK -- cover both, not just tool_manifest. Positive
+    // control on each table first (differing from the rejected insert only
+    // in the image), so the rejection below cannot pass merely because the
+    // table rejects every insert.
+    let capability_ok = sqlx::query(
+        r#"INSERT INTO capability_manifest (name, image, endpoint)
+           VALUES ('good_capability', $1, 'https://example.com')"#,
+    )
+    .bind(format!("ghcr.io/x@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(
+        capability_ok.is_ok(),
+        "a real 64-hex digest must be accepted by capability_manifest: {capability_ok:?}"
+    );
+
     let capability_rejected = sqlx::query(
         r#"INSERT INTO capability_manifest (name, image, endpoint)
            VALUES ('bad_capability', 'ghcr.io/x@sha256:not-hex', 'https://example.com')"#,
@@ -871,6 +886,18 @@ async fn migration_0018_rejects_a_short_or_non_hex_digest_that_the_old_substring
     .await;
     assert!(capability_rejected.is_err());
 
+    let channel_ok = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('good_channel', $1, 'brokered', 'oidc_jwt')"#,
+    )
+    .bind(format!("ghcr.io/x@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(
+        channel_ok.is_ok(),
+        "a real 64-hex digest must be accepted by channel_manifest: {channel_ok:?}"
+    );
+
     let channel_rejected = sqlx::query(
         r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
            VALUES ('bad_channel', 'ghcr.io/x@sha256:not-hex', 'brokered', 'oidc_jwt')"#,
@@ -878,4 +905,111 @@ async fn migration_0018_rejects_a_short_or_non_hex_digest_that_the_old_substring
     .execute(&pool)
     .await;
     assert!(channel_rejected.is_err());
+}
+
+/// Migration 0018's DO block (risk 17 follow-up): an installation that
+/// already holds a non-conforming row (the old substring check let it in)
+/// must fail the upgrade with a named error, not crash-loop on an opaque
+/// `ADD CONSTRAINT` violation or silently widen with `NOT VALID`. Runs
+/// migrations 0001-0017 only (same `Migrator::migrations` filtering trick
+/// `migration_0014_backfills_verified_identity_into_verification` already
+/// uses), inserts a row the shipped 0003 substring CHECK accepts but the
+/// tightened 0018 regex would not, then applies the remainder (0018 is the
+/// only migration left, so this is equivalent to "apply 0018 alone") via
+/// the crate's normal, unfiltered `run_migrations` and asserts it fails and
+/// names the table, the row and the image. Positive control: the identical
+/// flow with a conforming row applies 0018 successfully. Mutation that must
+/// make this test fail: delete 0018's `DO $$ ... $$` pre-check block.
+#[tokio::test]
+async fn migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row() {
+    let (pool, _container) = test_pool_without_migrating().await;
+
+    let mut up_to_0017 = sqlx::migrate!("./migrations");
+    up_to_0017.migrations = up_to_0017
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 17)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0017
+        .run(&pool)
+        .await
+        .expect("run migrations 0001-0017");
+
+    // Accepted by 0003's loose `image LIKE '%@sha256:%'` substring check,
+    // but not by 0018's tightened regex -- exactly the pre-existing row
+    // shape 0018 must refuse to silently ignore.
+    sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('kubeclaw-e2e-nonexistent-image:e2e', 'kubeclaw-e2e-nonexistent-image:e2e@sha256:not-hex', 'x', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert pre-0018 non-conforming fixture (accepted by the old substring check)");
+
+    // Apply the remaining migrations (0018 is the only one left) the same
+    // way `migration_0014_backfills_verified_identity_into_verification`
+    // does: through the crate's normal, unfiltered `run_migrations`. A
+    // migrator resolved to JUST version 18 refuses to run at all -- sqlx
+    // validates that every already-applied version is present in the
+    // resolved set, and 1-17 would be missing from a version-18-only list.
+    let result = run_migrations(&pool).await;
+
+    let err = result.expect_err(
+        "migration 0018 must refuse to apply while a non-conforming row exists in tool_manifest",
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("tool_manifest"),
+        "the error must name the offending table: {message}"
+    );
+    assert!(
+        message.contains("kubeclaw-e2e-nonexistent-image:e2e"),
+        "the error must name the offending row: {message}"
+    );
+    assert!(
+        message.contains("kubeclaw-e2e-nonexistent-image:e2e@sha256:not-hex"),
+        "the error must name the offending image: {message}"
+    );
+
+    // The constraint must not have been touched by the aborted migration --
+    // still the old loose substring check, so a floating tag with no digest
+    // at all is still (wrongly, but unchanged) accepted.
+    let still_loose = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('still-loose', 'ghcr.io/kubeclaw/x@sha256:not-hex-either', 'x', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        still_loose.is_ok(),
+        "a failed 0018 must leave the OLD constraint in force, not a half-applied NEW one: {still_loose:?}"
+    );
+
+    // Positive control: the identical flow with a conforming row applies
+    // 0018 successfully and the tightened constraint is now live.
+    let (pool2, _container2) = test_pool_without_migrating().await;
+    let mut up_to_0017_again = sqlx::migrate!("./migrations");
+    up_to_0017_again.migrations = up_to_0017_again
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 17)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0017_again
+        .run(&pool2)
+        .await
+        .expect("run migrations 0001-0017 (positive control)");
+    sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('conforming-tool', 'ghcr.io/kubeclaw/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'x', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool2)
+    .await
+    .expect("insert a conforming pre-0018 fixture");
+    run_migrations(&pool2)
+        .await
+        .expect("0018 must apply cleanly when every existing row already conforms");
 }

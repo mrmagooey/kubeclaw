@@ -18,6 +18,43 @@
 -- to admit locally-built `:e2e` images. A renamed constraint here would
 -- silently break that widen-back-down -- the e2e database would end up
 -- back on today's loose substring check with no test failing to say so.
+--
+-- An installation that already holds rows the old substring check let
+-- through (a genuine possibility -- that's the whole point of risk 17)
+-- would otherwise crash-loop on the bare ADD CONSTRAINT below with an
+-- opaque "check constraint is violated by some row" error naming neither
+-- the table nor the offending row. Fail closed but name names: collect
+-- every non-conforming row across all three tables up front and abort with
+-- an explicit list before touching any constraint. Deliberately NOT using
+-- ADD CONSTRAINT ... NOT VALID: that would leave a floating-tag row live
+-- and just stop validating *new* writes -- exactly the hole this migration
+-- exists to close.
+DO $$
+DECLARE
+    offender RECORD;
+    offenders text := '';
+    offender_count int := 0;
+BEGIN
+    FOR offender IN
+        SELECT 'tool_manifest' AS tbl, name AS ident, image FROM tool_manifest
+            WHERE image !~ '^[^\s]+@sha256:[a-f0-9]{64}$'
+        UNION ALL
+        SELECT 'capability_manifest', name, image FROM capability_manifest
+            WHERE image !~ '^[^\s]+@sha256:[a-f0-9]{64}$'
+        UNION ALL
+        SELECT 'channel_manifest', type, image FROM channel_manifest
+            WHERE image !~ '^[^\s]+@sha256:[a-f0-9]{64}$'
+        ORDER BY 1, 2
+    LOOP
+        offender_count := offender_count + 1;
+        offenders := offenders || format(E'\n  - %s %s: image = %L', offender.tbl, offender.ident, offender.image);
+    END LOOP;
+
+    IF offender_count > 0 THEN
+        RAISE EXCEPTION 'migration 0018 cannot tighten the image CHECK: % row(s) have an image that is not a real digest-pinned reference (^[^\s]+@sha256:[a-f0-9]{64}$). Fix or delete these rows before upgrading:%', offender_count, offenders;
+    END IF;
+END $$;
+
 ALTER TABLE tool_manifest DROP CONSTRAINT tool_manifest_image_check;
 ALTER TABLE tool_manifest ADD CONSTRAINT tool_manifest_image_check
     CHECK (image ~ '^[^\s]+@sha256:[a-f0-9]{64}$');
