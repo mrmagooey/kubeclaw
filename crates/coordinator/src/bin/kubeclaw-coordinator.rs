@@ -358,6 +358,7 @@ async fn run_server() -> anyhow::Result<()> {
         )),
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         pool.clone(),
+        Arc::new(catalog.clone()),
     ));
     let admin_bind = config.admin_bind;
     tokio::spawn(async move {

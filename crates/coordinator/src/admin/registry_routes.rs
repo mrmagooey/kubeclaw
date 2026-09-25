@@ -1,0 +1,403 @@
+//! `PUT|GET|DELETE /admin/registry/{tools,capabilities,channels}/:name` and
+//! `GET /admin/registry/{tools,capabilities,channels}` (spec R1/R9). Each
+//! handler: authenticate, per-kind grant check (R5), schema validation then
+//! semantic checks (R3), write via `kubeclaw_store::registry`, a structured
+//! log line (R8/R2). Sibling submodule of `admin::mod` -- reaches its
+//! private `authenticated_principal`/`require_admin_grant` directly, the
+//! same way `link_identity_route` does today from inside `mod.rs` itself.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use kubeclaw_proto::{validate, SchemaKind};
+use kubeclaw_store::registry::{
+    self, CapabilityManifest, ChannelManifest, PutOutcome, ToolManifest,
+};
+use kubeclaw_store::PrincipalId;
+
+use super::validation;
+use super::{authenticated_principal, require_admin_grant, AdminState};
+
+/// Shared tail of every PUT handler once a `(kind, name)` conflict or an
+/// unauthorized/DB-error `StatusCode` needs a body-less error -- mirrors
+/// `(StatusCode, String)`'s empty-body convention used throughout this file
+/// for anything that isn't a validation message.
+fn no_body(status: StatusCode) -> (StatusCode, String) {
+    (status, String::new())
+}
+
+// ---------- tools ----------
+
+fn validate_tool_manifest(
+    body: &serde_json::Value,
+    catalog: &kubeclaw_broker::Catalog,
+) -> Result<ToolManifest, String> {
+    validate(SchemaKind::ManifestTool, body).map_err(|e| e.to_string())?;
+    let manifest: ToolManifest = serde_json::from_value(body.clone())
+        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+    if validation::is_reserved_name(&manifest.name) {
+        return Err(format!(
+            "{:?} uses the reserved 'kubeclaw' namespace",
+            manifest.name
+        ));
+    }
+    let unknown = validation::unknown_credential_ids(&manifest.credentials, catalog);
+    if !unknown.is_empty() {
+        return Err(format!(
+            "credentials not present in the broker catalog: {unknown:?}"
+        ));
+    }
+    Ok(manifest)
+}
+
+fn log_tool_put(principal: &PrincipalId, m: &ToolManifest, outcome: &PutOutcome) {
+    let outcome_str = match outcome {
+        PutOutcome::Created => "created",
+        PutOutcome::Updated { .. } => "updated",
+    };
+    tracing::info!(
+        admin = %principal.0, kind = "tool", name = %m.name, action = "put",
+        outcome = outcome_str, image = %m.image,
+        "admin registry put"
+    );
+    if let PutOutcome::Updated { old_credentials } = outcome {
+        if let Some((old, new)) =
+            validation::credential_diff_for_log(Some(old_credentials), &m.credentials)
+        {
+            tracing::info!(
+                admin = %principal.0, kind = "tool", name = %m.name,
+                old_credentials = ?old, new_credentials = ?new,
+                "admin registry credential set changed"
+            );
+        }
+    }
+}
+
+pub async fn put_tool_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools")
+        .await
+        .map_err(no_body)?;
+
+    let manifest = validate_tool_manifest(&body, &state.catalog)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    if manifest.name != name {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "URL name {name:?} does not match manifest name {:?}",
+                manifest.name
+            ),
+        ));
+    }
+
+    let outcome = registry::put_tool(&state.pool, &manifest)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let status = match outcome {
+        PutOutcome::Created => StatusCode::CREATED,
+        PutOutcome::Updated { .. } => StatusCode::OK,
+    };
+    log_tool_put(&principal, &manifest, &outcome);
+    Ok(status)
+}
+
+pub async fn get_tool_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<ToolManifest>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    registry::get_tool(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn list_tools_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ToolManifest>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    Ok(Json(
+        registry::list_tools(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+pub async fn delete_tool_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:tools").await?;
+    let deleted = registry::delete_tool(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+// ---------- capabilities ----------
+
+fn validate_capability_manifest(
+    body: &serde_json::Value,
+    catalog: &kubeclaw_broker::Catalog,
+) -> Result<CapabilityManifest, String> {
+    validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
+    let manifest: CapabilityManifest = serde_json::from_value(body.clone())
+        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+    if validation::is_reserved_name(&manifest.name) {
+        return Err(format!(
+            "{:?} uses the reserved 'kubeclaw' namespace",
+            manifest.name
+        ));
+    }
+    let unknown_creds = validation::unknown_credential_ids(&manifest.credentials, catalog);
+    if !unknown_creds.is_empty() {
+        return Err(format!(
+            "credentials not present in the broker catalog: {unknown_creds:?}"
+        ));
+    }
+    let unknown_hooks = validation::unknown_hooks(&manifest.hooks);
+    if !unknown_hooks.is_empty() {
+        return Err(format!("unknown hook name(s): {unknown_hooks:?}"));
+    }
+    Ok(manifest)
+}
+
+fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: &PutOutcome) {
+    let outcome_str = match outcome {
+        PutOutcome::Created => "created",
+        PutOutcome::Updated { .. } => "updated",
+    };
+    tracing::info!(
+        admin = %principal.0, kind = "capability", name = %m.name, action = "put",
+        outcome = outcome_str, image = %m.image,
+        "admin registry put"
+    );
+    if let PutOutcome::Updated { old_credentials } = outcome {
+        if let Some((old, new)) =
+            validation::credential_diff_for_log(Some(old_credentials), &m.credentials)
+        {
+            tracing::info!(
+                admin = %principal.0, kind = "capability", name = %m.name,
+                old_credentials = ?old, new_credentials = ?new,
+                "admin registry credential set changed"
+            );
+        }
+    }
+}
+
+pub async fn put_capability_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities")
+        .await
+        .map_err(no_body)?;
+
+    let manifest = validate_capability_manifest(&body, &state.catalog)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    if manifest.name != name {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "URL name {name:?} does not match manifest name {:?}",
+                manifest.name
+            ),
+        ));
+    }
+
+    let outcome = registry::put_capability(&state.pool, &manifest)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let status = match outcome {
+        PutOutcome::Created => StatusCode::CREATED,
+        PutOutcome::Updated { .. } => StatusCode::OK,
+    };
+    log_capability_put(&principal, &manifest, &outcome);
+    Ok(status)
+}
+
+pub async fn get_capability_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<CapabilityManifest>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    registry::get_capability(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn list_capabilities_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CapabilityManifest>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    Ok(Json(
+        registry::list_capabilities(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+pub async fn delete_capability_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    let deleted = registry::delete_capability(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted {
+        tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+// ---------- channels ----------
+
+fn validate_channel_manifest(body: &serde_json::Value) -> Result<ChannelManifest, String> {
+    validate(SchemaKind::ManifestChannel, body).map_err(|e| e.to_string())?;
+    let manifest: ChannelManifest = serde_json::from_value(body.clone())
+        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+    if validation::is_reserved_name(&manifest.type_) {
+        return Err(format!(
+            "{:?} uses the reserved 'kubeclaw' namespace",
+            manifest.type_
+        ));
+    }
+    // channel_manifest carries no `credentials` column (0003_registry.sql) --
+    // there is nothing for unknown_credential_ids to check here.
+    Ok(manifest)
+}
+
+fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &PutOutcome) {
+    let outcome_str = match outcome {
+        PutOutcome::Created => "created",
+        PutOutcome::Updated { .. } => "updated",
+    };
+    tracing::info!(
+        admin = %principal.0, kind = "channel", name = %m.type_, action = "put",
+        outcome = outcome_str, image = %m.image,
+        "admin registry put"
+    );
+}
+
+pub async fn put_channel_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:channels")
+        .await
+        .map_err(no_body)?;
+
+    let manifest =
+        validate_channel_manifest(&body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    if manifest.type_ != name {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "URL name {name:?} does not match manifest type {:?}",
+                manifest.type_
+            ),
+        ));
+    }
+
+    let outcome = registry::put_channel(&state.pool, &manifest)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let status = match outcome {
+        PutOutcome::Created => StatusCode::CREATED,
+        PutOutcome::Updated { .. } => StatusCode::OK,
+    };
+    log_channel_put(&principal, &manifest, &outcome);
+    Ok(status)
+}
+
+pub async fn get_channel_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<ChannelManifest>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    registry::get_channel(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn list_channels_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ChannelManifest>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    Ok(Json(
+        registry::list_channels(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+/// R7: `registry::delete_channel` returns `Err(InUse(_))` when a
+/// `channel_instance` still references this type -- mapped to 409, and the
+/// row is left in place (never deleted, by construction of the FK
+/// violation itself).
+pub async fn delete_channel_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, "admin:channels").await?;
+    match registry::delete_channel(&state.pool, &name).await {
+        Ok(true) => {
+            tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(StatusCode::CONFLICT),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}

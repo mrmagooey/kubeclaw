@@ -7,8 +7,9 @@
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use kubeclaw_broker::Catalog;
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::identity;
 use kubeclaw_store::PrincipalId;
@@ -21,8 +22,7 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, Credentials, Principal};
 
-// Task 5's registry routes are the caller.
-#[allow(dead_code)]
+mod registry_routes;
 mod validation;
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
@@ -76,6 +76,7 @@ pub struct AdminState {
     pub authenticator: Arc<dyn Authenticator>,
     pub policy: Arc<dyn PolicyEngine>,
     pub pool: sqlx::PgPool,
+    pub catalog: Arc<Catalog>,
     sessions: SessionStore,
 }
 
@@ -84,11 +85,13 @@ impl AdminState {
         authenticator: Arc<dyn Authenticator>,
         policy: Arc<dyn PolicyEngine>,
         pool: sqlx::PgPool,
+        catalog: Arc<Catalog>,
     ) -> Self {
         Self {
             authenticator,
             policy,
             pool,
+            catalog,
             sessions: SessionStore::default(),
         }
     }
@@ -102,6 +105,36 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route(
             "/admin/identities",
             post(link_identity_route).delete(unlink_identity_route),
+        )
+        .route(
+            "/admin/registry/tools",
+            get(registry_routes::list_tools_route),
+        )
+        .route(
+            "/admin/registry/tools/:name",
+            put(registry_routes::put_tool_route)
+                .get(registry_routes::get_tool_route)
+                .delete(registry_routes::delete_tool_route),
+        )
+        .route(
+            "/admin/registry/capabilities",
+            get(registry_routes::list_capabilities_route),
+        )
+        .route(
+            "/admin/registry/capabilities/:name",
+            put(registry_routes::put_capability_route)
+                .get(registry_routes::get_capability_route)
+                .delete(registry_routes::delete_capability_route),
+        )
+        .route(
+            "/admin/registry/channels",
+            get(registry_routes::list_channels_route),
+        )
+        .route(
+            "/admin/registry/channels/:name",
+            put(registry_routes::put_channel_route)
+                .get(registry_routes::get_channel_route)
+                .delete(registry_routes::delete_channel_route),
         )
         .with_state(state)
 }
