@@ -391,6 +391,30 @@ pub async fn put_role(
     .fetch_one(&mut *tx)
     .await?;
 
+    // A12, the other direction (controller ruling, Task 10): create_binding
+    // refuses binding a SUPERUSER-containing role to a group, but a role can
+    // just as easily acquire the SUPERUSER grant *after* it already has a
+    // group binding -- a plain PUT that adds `(admin, admin:*)` to a role
+    // some group is already bound to would silently create the same
+    // IdP-controlled-root hole A12 exists to close. Checked under this same
+    // `role:<name>` lock, before the permission-set write, so the two
+    // checks (this one and create_binding's) serialise against each other:
+    // one can never sneak the forbidden state past the other mid-flight.
+    let sets_superuser = permissions
+        .iter()
+        .any(|p| p.verb == "admin" && p.resource == "admin:*");
+    if sets_superuser {
+        let has_group_binding: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM role_binding WHERE role_id = $1 AND subject_kind = 'group')",
+        )
+        .bind(role_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_group_binding {
+            return Err(GroupSuperuserRefused.into());
+        }
+    }
+
     sqlx::query("DELETE FROM role_permission WHERE role_id = $1")
         .bind(role_id)
         .execute(&mut *tx)
@@ -461,6 +485,361 @@ pub async fn delete_role(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
         .execute(pool)
         .await?;
     Ok(res.rows_affected() == 1)
+}
+
+// ---------- bindings (Task 10, A7/A12/A13/A14) ----------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub role: String,
+    pub subject_kind: String,
+    pub subject_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateBindingOutcome {
+    Created,
+    AlreadyExists,
+}
+
+#[derive(Debug)]
+pub struct UnknownRole(pub String);
+impl std::fmt::Display for UnknownRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown role: {}", self.0)
+    }
+}
+impl std::error::Error for UnknownRole {}
+
+#[derive(Debug)]
+pub struct UnknownSubject(pub String);
+impl std::fmt::Display for UnknownSubject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown subject: {}", self.0)
+    }
+}
+impl std::error::Error for UnknownSubject {}
+
+#[derive(Debug)]
+pub struct InvalidSubjectKind(pub String);
+impl std::fmt::Display for InvalidSubjectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} is not a valid subject_kind (must be user, group or channel_instance)",
+            self.0
+        )
+    }
+}
+impl std::error::Error for InvalidSubjectKind {}
+
+/// A13: binding any role to the built-in `anonymous` principal is refused.
+#[derive(Debug)]
+pub struct AnonymousBindingRefused;
+impl std::fmt::Display for AnonymousBindingRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "binding a role to the anonymous principal is refused")
+    }
+}
+impl std::error::Error for AnonymousBindingRefused {}
+
+/// A12: binding a role whose permission set contains the literal
+/// `(admin, admin:*)` grant to `subject_kind='group'` is refused -- OIDC
+/// group sync changes membership outside admin control, so a group-bound
+/// superuser role would make the IdP's group list equivalent to root. This
+/// error is also returned by `put_role` (controller ruling, Task 10) when a
+/// PUT would add the same grant to a role that already has a group binding
+/// -- the same forbidden state, reached from the other direction.
+#[derive(Debug)]
+pub struct GroupSuperuserRefused;
+impl std::fmt::Display for GroupSuperuserRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "binding a superuser-equivalent role to a group is refused"
+        )
+    }
+}
+impl std::error::Error for GroupSuperuserRefused {}
+
+/// A14: deleting a binding that would leave role `admin` with zero DIRECT
+/// `subject_kind='user'` bindings is refused. Group bindings never count
+/// (membership changes outside admin control).
+#[derive(Debug)]
+pub struct AdminLockout;
+impl std::fmt::Display for AdminLockout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to delete the last direct user binding to role 'admin'"
+        )
+    }
+}
+impl std::error::Error for AdminLockout {}
+
+/// Creates a `role_binding` (A7). `subject` is a username (`user`), a
+/// group name (`group` -- upserted, so binding an IdP group that has not
+/// logged in yet still works), or a channel-instance id (`channel_instance`
+/// -- used directly, it is already the table's own TEXT primary key).
+///
+/// Locked on `role:<role_name>` -- the SAME advisory lock key `put_role`
+/// takes (controller ruling, Task 10), not a narrower per-triple key. This
+/// is deliberate: `put_role`'s new group-superuser check (A12, the other
+/// direction) and this function's own group-superuser check both read and
+/// reason about the same two facts -- this role's permission set, and
+/// whether it has a group binding -- and only serialising both functions
+/// on the same lock makes the two checks race-free against each other, not
+/// just internally consistent. A per-triple lock would still stop two
+/// identical concurrent binds from double-inserting, but would let a
+/// concurrent `put_role` slip the SUPERUSER grant onto this role between
+/// this function's own check and its `INSERT`.
+///
+/// This function performs NO escalation/dominance check (A9) -- that is
+/// the caller's job (Task 14's admin route), using
+/// `kubeclaw_policy::dominates` BEFORE ever calling this, since this crate
+/// cannot depend on `kubeclaw_policy` (circular). It DOES perform the two
+/// checks that are pure SQL over this crate's own tables: A12 (group +
+/// superuser role) and A13 (anonymous).
+pub async fn create_binding(
+    pool: &PgPool,
+    role_name: &str,
+    subject_kind: &str,
+    subject: &str,
+) -> anyhow::Result<CreateBindingOutcome> {
+    if !matches!(subject_kind, "user" | "group" | "channel_instance") {
+        return Err(InvalidSubjectKind(subject_kind.to_string()).into());
+    }
+    if is_protected_role_name(role_name) {
+        return Err(ProtectedRole(role_name.to_string()).into());
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("role:{role_name}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let role_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
+        .bind(role_name)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let role_id = role_id.ok_or_else(|| UnknownRole(role_name.to_string()))?;
+
+    let subject_id: String = match subject_kind {
+        "user" => {
+            let user_id: Option<uuid::Uuid> =
+                sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+                    .bind(subject)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let user_id = user_id.ok_or_else(|| UnknownSubject(subject.to_string()))?;
+            // A13, checked by the RESOLVED principal id against
+            // `crate::ANONYMOUS_PRINCIPAL`, not by comparing `subject` to
+            // the literal string `"anonymous"` -- the anonymous principal's
+            // username is incidental (migration `0010_anonymous_principal
+            // .sql`), its fixed id is the load-bearing identity, matching
+            // `set_password`'s existing `AnonymousPrincipalProtected` guard
+            // above.
+            if user_id == crate::ANONYMOUS_PRINCIPAL {
+                return Err(AnonymousBindingRefused.into());
+            }
+            user_id.to_string()
+        }
+        "channel_instance" => {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+                    .bind(subject)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !exists {
+                return Err(UnknownSubject(subject.to_string()).into());
+            }
+            subject.to_string()
+        }
+        "group" => {
+            let group_id: uuid::Uuid = sqlx::query_scalar(
+                r#"INSERT INTO "group" (name) VALUES ($1)
+                   ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+                   RETURNING id"#,
+            )
+            .bind(subject)
+            .fetch_one(&mut *tx)
+            .await?;
+            group_id.to_string()
+        }
+        _ => unreachable!("validated above"),
+    };
+
+    if subject_kind == "group" {
+        let is_superuser_role: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM role_permission WHERE role_id = $1 AND verb = 'admin' AND resource = 'admin:*')",
+        )
+        .bind(role_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if is_superuser_role {
+            return Err(GroupSuperuserRefused.into());
+        }
+    }
+
+    let already: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM role_binding WHERE role_id = $1 AND subject_kind = $2 AND subject_id = $3)",
+    )
+    .bind(role_id)
+    .bind(subject_kind)
+    .bind(&subject_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already {
+        return Ok(CreateBindingOutcome::AlreadyExists);
+    }
+
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(&subject_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(CreateBindingOutcome::Created)
+}
+
+/// Deletes a `role_binding` (A7). Returns `false` (not an error) for a
+/// role, subject, or triple that doesn't exist -- idempotent, matching
+/// every other `delete_*` in this crate. Refuses (`AdminLockout`, A14)
+/// deleting the LAST direct `subject_kind='user'` binding to role `admin`
+/// -- checked and refused before the delete runs, inside the same
+/// transaction, locked on `role:admin` (the literal protected role name,
+/// not `role_name`/`subject` -- this guard only ever fires for role
+/// `admin` itself) so two concurrent deletes of the last two direct admin
+/// bindings cannot both observe "one binding remains" and both proceed.
+/// Also refuses (`ProtectedRole`, A6) unbinding a `schedule-invoke-*` role,
+/// the same protected-name check `put_role`/`delete_role` already apply to
+/// PUT/DELETE.
+pub async fn delete_binding(
+    pool: &PgPool,
+    role_name: &str,
+    subject_kind: &str,
+    subject: &str,
+) -> anyhow::Result<bool> {
+    if is_protected_role_name(role_name) && role_name != "admin" {
+        // `admin` itself is handled by the lockout guard below, not this
+        // blanket refusal -- an admin binding DOES need to be deletable
+        // (that is the whole point of A14's guard existing), just not down
+        // to zero direct user bindings. Only `schedule-invoke-*` names are
+        // refused outright here.
+        return Err(ProtectedRole(role_name.to_string()).into());
+    }
+
+    let mut tx = pool.begin().await?;
+
+    if role_name == "admin" {
+        // Locked on `role:admin` unconditionally (before the row lookups
+        // below), so the lockout count and the delete are atomic with
+        // every other concurrent `delete_binding("admin", "user", _)` --
+        // whichever of two concurrent deletes of the last two direct admin
+        // bindings acquires the lock first sees the other's row still
+        // present, computes `remaining_after == 1`, and proceeds; the
+        // second then sees `remaining_after == 0` and is refused.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind("role:admin")
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let role_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
+        .bind(role_name)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(role_id) = role_id else {
+        return Ok(false);
+    };
+
+    let subject_id: Option<String> = match subject_kind {
+        "user" => {
+            sqlx::query_scalar::<_, uuid::Uuid>(r#"SELECT id FROM "user" WHERE username = $1"#)
+                .bind(subject)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(|u| u.to_string())
+        }
+        "group" => sqlx::query_scalar::<_, uuid::Uuid>(r#"SELECT id FROM "group" WHERE name = $1"#)
+            .bind(subject)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|g| g.to_string()),
+        "channel_instance" => Some(subject.to_string()),
+        _ => None,
+    };
+    let Some(subject_id) = subject_id else {
+        return Ok(false);
+    };
+
+    let existing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM role_binding WHERE role_id = $1 AND subject_kind = $2 AND subject_id = $3)",
+    )
+    .bind(role_id)
+    .bind(subject_kind)
+    .bind(&subject_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !existing {
+        return Ok(false);
+    }
+
+    if role_name == "admin" && subject_kind == "user" {
+        let remaining_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM role_binding \
+             WHERE role_id = $1 AND subject_kind = 'user' AND subject_id != $2",
+        )
+        .bind(role_id)
+        .bind(&subject_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if remaining_after == 0 {
+            return Err(AdminLockout.into());
+        }
+    }
+
+    sqlx::query(
+        "DELETE FROM role_binding WHERE role_id = $1 AND subject_kind = $2 AND subject_id = $3",
+    )
+    .bind(role_id)
+    .bind(subject_kind)
+    .bind(&subject_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// A7: "LIST filters by role or subject" -- either filter may be omitted
+/// (`None` matches everything for that column).
+pub async fn list_bindings(
+    pool: &PgPool,
+    role: Option<&str>,
+    subject_id: Option<&str>,
+) -> anyhow::Result<Vec<Binding>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT r.name, rb.subject_kind, rb.subject_id \
+         FROM role_binding rb JOIN role r ON r.id = rb.role_id \
+         WHERE ($1::text IS NULL OR r.name = $1) AND ($2::text IS NULL OR rb.subject_id = $2) \
+         ORDER BY r.name, rb.subject_kind, rb.subject_id",
+    )
+    .bind(role)
+    .bind(subject_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(role, subject_kind, subject_id)| Binding {
+            role,
+            subject_kind,
+            subject_id,
+        })
+        .collect())
 }
 
 #[cfg(test)]

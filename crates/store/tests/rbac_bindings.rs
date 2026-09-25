@@ -1,0 +1,505 @@
+//! Integration tests for `kubeclaw_store::rbac`'s binding functions (Task
+//! 10, A7/A12/A13/A14).
+
+use kubeclaw_store::rbac::{
+    create_binding, delete_binding, list_bindings, put_role, AdminLockout, AnonymousBindingRefused,
+    CreateBindingOutcome, GroupSuperuserRefused, Permission, ProtectedRole, UnknownSubject,
+};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    // Above the default: the concurrent-delete race test below fires two
+    // simultaneous `delete_binding` calls and needs both to hold their own
+    // real connection at once for the race window to open, not to be
+    // serialized by pool exhaustion before either reaches the lock (same
+    // reasoning as rbac_roles.rs's concurrent_put_role test).
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn seed_user(pool: &PgPool, username: &str) {
+    sqlx::query(r#"INSERT INTO "user" (username, status) VALUES ($1, 'active')"#)
+        .bind(username)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn create_binding_round_trips_and_refuses_a_duplicate_triple() {
+    let (pool, _c) = test_pool().await;
+    put_role(&pool, "role-a", &[]).await.unwrap();
+    seed_user(&pool, "bob").await;
+
+    assert_eq!(
+        create_binding(&pool, "role-a", "user", "bob")
+            .await
+            .unwrap(),
+        CreateBindingOutcome::Created
+    );
+    // A7, the property under test: the SAME triple again returns
+    // AlreadyExists (mapped to 409 by the admin route), never a second row.
+    assert_eq!(
+        create_binding(&pool, "role-a", "user", "bob")
+            .await
+            .unwrap(),
+        CreateBindingOutcome::AlreadyExists
+    );
+
+    let bindings = list_bindings(&pool, Some("role-a"), None).await.unwrap();
+    assert_eq!(bindings.len(), 1);
+}
+
+#[tokio::test]
+async fn create_binding_reports_an_unknown_user_or_channel_instance_subject() {
+    let (pool, _c) = test_pool().await;
+    put_role(&pool, "role-b", &[]).await.unwrap();
+
+    let err = create_binding(&pool, "role-b", "user", "no-such-user")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<UnknownSubject>().is_some());
+
+    let err2 = create_binding(&pool, "role-b", "channel_instance", "no-such-instance")
+        .await
+        .unwrap_err();
+    assert!(err2.downcast_ref::<UnknownSubject>().is_some());
+}
+
+/// A7: a group subject is upserted by name -- binding to an IdP group
+/// that has never logged in still works, and it is reachable afterward.
+#[tokio::test]
+async fn create_binding_upserts_an_unknown_group_by_name() {
+    let (pool, _c) = test_pool().await;
+    put_role(&pool, "role-c", &[]).await.unwrap();
+
+    assert_eq!(
+        create_binding(&pool, "role-c", "group", "never-logged-in-group")
+            .await
+            .unwrap(),
+        CreateBindingOutcome::Created
+    );
+    let group_id: uuid::Uuid =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = 'never-logged-in-group'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let bindings = list_bindings(&pool, Some("role-c"), Some(&group_id.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(bindings.len(), 1);
+}
+
+/// A13, the security property under test. Positive control: binding to an
+/// ordinary user succeeds.
+///
+/// (m1) Mutation that must make this test fail: remove the
+/// `user_id == crate::ANONYMOUS_PRINCIPAL` check from `create_binding`'s
+/// `"user"` arm. With that check removed, the final `assert!(...).is_err()`
+/// line below fails: `create_binding(&pool, "role-d", "user", "anonymous")`
+/// returns `Ok(CreateBindingOutcome::Created)` instead of an error, so
+/// `.unwrap_err()` panics with
+/// `called \`Result::unwrap_err()\` on an \`Ok\` value: Created`.
+#[tokio::test]
+async fn binding_to_anonymous_is_refused_but_an_ordinary_user_is_not() {
+    let (pool, _c) = test_pool().await;
+    put_role(&pool, "role-d", &[]).await.unwrap();
+    seed_user(&pool, "carol").await;
+
+    assert!(create_binding(&pool, "role-d", "user", "carol")
+        .await
+        .is_ok());
+
+    let err = create_binding(&pool, "role-d", "user", "anonymous")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AnonymousBindingRefused>().is_some());
+}
+
+/// A12(a), the security property under test: `create_binding` refuses
+/// binding a role that already carries the SUPERUSER grant to a group.
+/// Positive control: a non-superuser role binds to a group fine.
+///
+/// (m2) Mutation that must make this test fail: drop the
+/// `is_superuser_role` check (and its `if is_superuser_role { return
+/// Err(...) }`) from `create_binding`'s `subject_kind == "group"` branch.
+/// With that check removed, the final `let err = ...unwrap_err()` line
+/// panics: `create_binding(&pool, "superuser-role", "group",
+/// "another-group")` returns `Ok(CreateBindingOutcome::Created)`, so
+/// `.unwrap_err()` panics with
+/// `called \`Result::unwrap_err()\` on an \`Ok\` value: Created`.
+#[tokio::test]
+async fn binding_a_superuser_role_to_a_group_is_refused_but_an_ordinary_role_is_not() {
+    let (pool, _c) = test_pool().await;
+    put_role(
+        &pool,
+        "ordinary-role",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:x".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(
+        create_binding(&pool, "ordinary-role", "group", "some-group")
+            .await
+            .is_ok()
+    );
+
+    put_role(
+        &pool,
+        "superuser-role",
+        &[Permission {
+            verb: "admin".into(),
+            resource: "admin:*".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let err = create_binding(&pool, "superuser-role", "group", "another-group")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<GroupSuperuserRefused>().is_some());
+}
+
+/// A12(b), the controller ruling NOT in the brief: A12 must hold from the
+/// OTHER direction too. A role that already has a group binding must
+/// refuse a `put_role` that would add the SUPERUSER grant to it --
+/// otherwise an operator could reach the exact state A12(a) forbids just by
+/// sequencing the two calls the other way round (bind to a group first,
+/// escalate the role's permissions second).
+///
+/// Positive control: the identical `put_role` sequence succeeds when the
+/// role has only a USER binding (never a group one) -- proves the refusal
+/// is keyed on the group binding, not merely on "this role already
+/// existed" or "this role is being escalated to SUPERUSER".
+///
+/// (m3) Mutation that must make this test fail: remove the
+/// `sets_superuser` / `has_group_binding` check block from `put_role`
+/// (the one added directly before the `DELETE FROM role_permission`
+/// write). With that block removed, the
+/// `let err = put_role(&pool, "group-bound-role", &[SUPERUSER]).await
+/// .unwrap_err();` line panics: the call instead returns
+/// `Ok(RolePutOutcome::Updated { .. })`, so `.unwrap_err()` panics with
+/// `called \`Result::unwrap_err()\` on an \`Ok\` value: Updated { .. }`.
+#[tokio::test]
+async fn put_role_refuses_adding_the_superuser_grant_to_a_role_with_an_existing_group_binding() {
+    let (pool, _c) = test_pool().await;
+
+    // Positive control: a role with only a USER binding may freely be
+    // escalated to SUPERUSER by put_role.
+    put_role(&pool, "user-bound-role", &[]).await.unwrap();
+    seed_user(&pool, "erin").await;
+    assert_eq!(
+        create_binding(&pool, "user-bound-role", "user", "erin")
+            .await
+            .unwrap(),
+        CreateBindingOutcome::Created
+    );
+    let ok = put_role(
+        &pool,
+        "user-bound-role",
+        &[Permission {
+            verb: "admin".into(),
+            resource: "admin:*".into(),
+        }],
+    )
+    .await;
+    assert!(
+        ok.is_ok(),
+        "a role with only a user binding must be freely escalatable to SUPERUSER, got: {ok:?}"
+    );
+
+    // The property under test: the same sequence, but with a GROUP binding
+    // instead, must refuse the escalating put_role.
+    put_role(&pool, "group-bound-role", &[]).await.unwrap();
+    assert_eq!(
+        create_binding(&pool, "group-bound-role", "group", "some-group")
+            .await
+            .unwrap(),
+        CreateBindingOutcome::Created
+    );
+    let err = put_role(
+        &pool,
+        "group-bound-role",
+        &[Permission {
+            verb: "admin".into(),
+            resource: "admin:*".into(),
+        }],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<GroupSuperuserRefused>().is_some(),
+        "put_role must refuse adding SUPERUSER to a role with an existing group binding, got: {err}"
+    );
+}
+
+/// A6, the security property under test: `create_binding` refuses a
+/// `schedule-invoke-*` role the same as `put_role`/`delete_role` do.
+///
+/// (m6) Mutation that must make this test fail: remove the
+/// `is_protected_role_name(role_name)` check from the top of
+/// `create_binding`. With that check removed, the `let err = ...
+/// unwrap_err()` line panics: `create_binding(&pool,
+/// "schedule-invoke-abc-tool", "user", "dave")` returns
+/// `Ok(CreateBindingOutcome::Created)` (the role does not even need to
+/// exist first for THIS particular test to observe a change -- without the
+/// check it would instead fail with `UnknownRole`, still not
+/// `ProtectedRole`), so `.unwrap_err().downcast_ref::<ProtectedRole>()` is
+/// `None` and the final `assert!` panics.
+#[tokio::test]
+async fn create_binding_refuses_a_schedule_invoke_role_the_same_as_a_role_put() {
+    let (pool, _c) = test_pool().await;
+    seed_user(&pool, "dave").await;
+    let err = create_binding(&pool, "schedule-invoke-abc-tool", "user", "dave")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<ProtectedRole>().is_some());
+}
+
+/// A6, the same refusal on the UNBIND side: `delete_binding` also refuses a
+/// `schedule-invoke-*` role. Positive control: deleting an ordinary
+/// existing binding succeeds.
+#[tokio::test]
+async fn delete_binding_refuses_a_schedule_invoke_role() {
+    let (pool, _c) = test_pool().await;
+    put_role(&pool, "role-e", &[]).await.unwrap();
+    seed_user(&pool, "frank").await;
+    assert_eq!(
+        create_binding(&pool, "role-e", "user", "frank")
+            .await
+            .unwrap(),
+        CreateBindingOutcome::Created
+    );
+    assert!(delete_binding(&pool, "role-e", "user", "frank")
+        .await
+        .unwrap());
+
+    let err = delete_binding(&pool, "schedule-invoke-abc-tool", "user", "frank")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<ProtectedRole>().is_some());
+}
+
+/// A14, the security property under test: deleting the SECOND-to-last
+/// direct-user admin binding is fine; deleting the LAST one is refused.
+/// Positive control is the first delete succeeding.
+///
+/// (m4) Mutation that must make this test fail: drop the
+/// `if remaining_after == 0 { return Err(AdminLockout.into()); }` guard
+/// from `delete_binding`. With that guard removed, the
+/// `let err = delete_binding(&pool, "admin", "user",
+/// "admin-two").await.unwrap_err();` line panics: the call instead returns
+/// `Ok(true)`, so `.unwrap_err()` panics with
+/// `called \`Result::unwrap_err()\` on an \`Ok\` value: true`.
+#[tokio::test]
+async fn admin_lockout_refuses_deleting_the_last_direct_user_binding_to_admin() {
+    let (pool, _c) = test_pool().await;
+    // 'admin' is protected -- put_role itself refuses it; seed it directly.
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    seed_user(&pool, "admin-one").await;
+    seed_user(&pool, "admin-two").await;
+    let u1: uuid::Uuid =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'admin-one'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let u2: uuid::Uuid =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'admin-two'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for u in [u1, u2] {
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+        )
+        .bind(role_id)
+        .bind(u.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    assert!(
+        delete_binding(&pool, "admin", "user", "admin-one")
+            .await
+            .unwrap(),
+        "deleting the second-to-last direct admin binding must succeed"
+    );
+
+    let err = delete_binding(&pool, "admin", "user", "admin-two")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AdminLockout>().is_some());
+}
+
+/// The property under test: a GROUP binding to `admin` never counts
+/// toward the lockout guard, even if it is the only OTHER binding left --
+/// deleting the sole direct-user binding must still be refused.
+///
+/// (m5) Mutation that must make this test fail: change the guard's COUNT
+/// query in `delete_binding` from
+/// `WHERE role_id = $1 AND subject_kind = 'user' AND subject_id != $2` to
+/// also count `subject_kind = 'group'` (e.g. drop the `subject_kind =
+/// 'user'` clause entirely). With that change, `remaining_after` counts the
+/// surviving group binding as 1, so the guard's `remaining_after == 0`
+/// check is false and `delete_binding(&pool, "admin", "user",
+/// "sole-admin")` returns `Ok(true)` instead of erroring; the
+/// `let err = ...unwrap_err()` line then panics with
+/// `called \`Result::unwrap_err()\` on an \`Ok\` value: true`.
+#[tokio::test]
+async fn a_group_binding_to_admin_never_prevents_the_lockout_guard_from_firing() {
+    let (pool, _c) = test_pool().await;
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    seed_user(&pool, "sole-admin").await;
+    let user_id: uuid::Uuid =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'sole-admin'"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let group_id: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('some-admins') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(user_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'group', $2)",
+    )
+    .bind(role_id)
+    .bind(group_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let err = delete_binding(&pool, "admin", "user", "sole-admin")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AdminLockout>().is_some());
+}
+
+/// Concurrency (A14 must be race-free): two concurrent `delete_binding`
+/// calls against the two remaining direct-user admin bindings must never
+/// both succeed -- under READ COMMITTED without the `role:admin` advisory
+/// lock, both transactions could read "one OTHER binding still exists" at
+/// the same time and both proceed, leaving zero. Fires both deletes
+/// concurrently and asserts at least one direct user binding survives.
+/// Mutation that must make this test fail: remove the
+/// `pg_advisory_xact_lock` call from `delete_binding`'s `role_name ==
+/// "admin"` branch.
+#[tokio::test]
+async fn concurrent_deletes_of_the_last_two_admin_bindings_leave_at_least_one() {
+    let (pool, _c) = test_pool().await;
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    seed_user(&pool, "race-admin-one").await;
+    seed_user(&pool, "race-admin-two").await;
+    for username in ["race-admin-one", "race-admin-two"] {
+        let user_id: uuid::Uuid =
+            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+                .bind(username)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+        )
+        .bind(role_id)
+        .bind(user_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let pool_a = pool.clone();
+    let pool_b = pool.clone();
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(
+            async move { delete_binding(&pool_a, "admin", "user", "race-admin-one").await }
+        ),
+        tokio::spawn(
+            async move { delete_binding(&pool_b, "admin", "user", "race-admin-two").await }
+        ),
+    );
+    let r1 = r1.expect("task must not panic");
+    let r2 = r2.expect("task must not panic");
+
+    // No by-value bindings in these patterns (`true` and `_` are both
+    // non-binding), so `r1`/`r2` are not moved and remain usable below.
+    let r1_ok = matches!(r1, Ok(true));
+    let r2_ok = matches!(r2, Ok(true));
+    let r1_lockout = r1
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.downcast_ref::<AdminLockout>().is_some());
+    let r2_lockout = r2
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.downcast_ref::<AdminLockout>().is_some());
+    assert!(
+        r1_ok || r1_lockout,
+        "r1 must be a successful delete or an AdminLockout refusal, got: {r1:?}"
+    );
+    assert!(
+        r2_ok || r2_lockout,
+        "r2 must be a successful delete or an AdminLockout refusal, got: {r2:?}"
+    );
+    let successes = [r1_ok, r2_ok].into_iter().filter(|&b| b).count();
+    assert_eq!(
+        successes, 1,
+        "exactly one of the two concurrent deletes of the last two admin bindings must succeed, got: {r1:?}, {r2:?}"
+    );
+
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM role_binding WHERE role_id = $1 AND subject_kind = 'user'",
+    )
+    .bind(role_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining, 1,
+        "at least one direct user binding to admin must survive two concurrent deletes"
+    );
+}
