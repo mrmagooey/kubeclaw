@@ -413,6 +413,21 @@ pub fn job_names() -> Result<Vec<String>> {
         .collect())
 }
 
+/// The `spec.template.spec.containers[0].image` a named Job was created
+/// with -- set at CREATE time, before any pull is attempted
+/// (`K8sJobRunner::run`, crates/coordinator/src/jobs/k8s.rs), so this is
+/// safe to read the instant the Job appears in `job_names()`, regardless
+/// of whether it ever successfully pulls or runs.
+pub fn job_image(name: &str) -> Result<String> {
+    let json = kubectl(&["get", "job", name, "-n", NAMESPACE, "-o", "json"])?;
+    let v: serde_json::Value = serde_json::from_str(&json)
+        .context("job status was not valid JSON - kubectl/apiserver problem, not a test result")?;
+    v["spec"]["template"]["spec"]["containers"][0]["image"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("job {name} has no spec.template.spec.containers[0].image"))
+}
+
 /// Runs a single-value query against the e2e Postgres through `kubectl
 /// exec`, returning the scalar as a trimmed string (`-tAc`: tuple-only,
 /// unaligned, one command).
