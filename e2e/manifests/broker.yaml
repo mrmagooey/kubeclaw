@@ -37,6 +37,18 @@
 # `matrix-client` credential cannot spend `matrix-verify`, and vice versa,
 # even though the broker proxies both to the identical upstream with the
 # identical stamped header.
+#
+# Task 6 (range_egress.rs e2e) fix: `range-probe`'s `scheme: http` was
+# missing when this entry was first added (5822281). `scheme` defaults to
+# `https` (`CatalogEntry::scheme`, catalog.rs) for backward compatibility
+# with pre-scheme catalogs, so an omitted `scheme` on a Range entry is not
+# "unspecified" -- it is "dial TLS". With it omitted here, every request
+# through range-probe failed upstream, surfaced as a 502 to the caller and
+# `upstream request to entry 'range-probe' failed: error sending request
+# for url (https://192.168.58.10:18080/get)` in the broker's own log --
+# range-target-ext (plain HTTP go-httpbin, no TLS) cannot answer an HTTPS
+# handshake. Explicit `"http"` here, exactly like echo-passthrough/
+# echo-credentialed above.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -75,6 +87,7 @@ data:
           "id": "range-probe",
           "cidr": "192.168.58.0/24",
           "ports": [18080],
+          "scheme": "http",
           "position": "header",
           "base_url_envs": {
             "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/range-probe"
