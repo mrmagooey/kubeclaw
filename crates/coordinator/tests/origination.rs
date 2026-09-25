@@ -123,7 +123,7 @@ async fn insert_channel(pool: &PgPool, instance_id: &str) {
     sqlx::query(
         r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
            VALUES ('test-channel',
-                   'ghcr.io/kubeclaw/test-channel@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                   'ghcr.io/kubeclaw/test-channel@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
                    'brokered', 'oidc_jwt')
            ON CONFLICT (type) DO NOTHING"#,
     )
