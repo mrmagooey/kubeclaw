@@ -83,16 +83,24 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- **593 workspace tests** (1 ignored), 0 failures
+- **657 workspace tests** (1 ignored), 0 failures
   (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured 2026-09-24 on
-  `feat/v2-m2d-findings`)
-- **15 e2e tests** across 7 suites: `turn` (3), `egress` (4), `capability` (2),
+  `feat/v2-m2d-egress`)
+- **23 e2e tests** across 8 suites: `turn` (3), `egress` (4), `capability` (2),
   `identity` (3), `context` (1, added with context-window management),
-  `matrix` (1, added with M2d part 1 — a real Conduit homeserver, verified
-  senders, inbound dedupe under a forced adapter restart, and operator
-  linking), `findings` (1, added with M2d part 2 — `kubeclaw/read_message`
-  retrieves an elided middle, and still does after compaction via the
-  summary's retained-ids line); all 15 passed in one run on 2026-09-24
+  `matrix` (1, added with M2d part 1), `findings` (1, added with M2d part 2),
+  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path that
+  asserts on body content, an unlisted port denied, an out-of-range address
+  denied, a missing and a wrong-entry token denied, a host-entry regression
+  control, the real Postgres ClusterIP denied, a redirect surfaced to the
+  caller and never dialled, and the fail-closed startup refusal with its
+  recovery control); all 23 passed on 2026-09-24
+- **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
+  `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
+  `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
+  `channel-web` let cargo rebuild `ring` mid-test, which starved
+  `identity`'s OIDC test until its SSE read timed out; prebuilding it made
+  the same suite pass in 70s instead of failing at 198s.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
