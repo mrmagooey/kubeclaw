@@ -124,10 +124,8 @@ pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) 
     let mut paths = Vec::new();
     let mut from_file_args = Vec::new();
     for (key, bytes) in entries {
-        let path = std::env::temp_dir().join(format!(
-            "kubeclaw-e2e-multi-{}-{key}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("kubeclaw-e2e-multi-{}-{key}", std::process::id()));
         std::fs::write(&path, bytes)
             .context("failed to write temp file for kubectl create secret")?;
         from_file_args.push(format!("{key}={}", path.display()));
@@ -343,9 +341,7 @@ fn wait_for_exactly_one_pod(label_selector: &str, timeout: Duration) -> Result<(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            bail!(
-                "still more than one pod matching '{label_selector}' after {timeout:?}: {names}"
-            );
+            bail!("still more than one pod matching '{label_selector}' after {timeout:?}: {names}");
         }
         std::thread::sleep(Duration::from_millis(500));
     }

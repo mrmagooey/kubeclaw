@@ -105,7 +105,10 @@ fn base64_decode(encoded: &str) -> Result<String> {
         .wait_with_output()
         .context("failed to wait for `base64 -d`")?;
     if !out.status.success() {
-        bail!("`base64 -d` failed: {}", String::from_utf8_lossy(&out.stderr));
+        bail!(
+            "`base64 -d` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -405,9 +408,16 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         .build()?;
     let reg_token = conduit_registration_token()?;
 
-    register_user(&client, &conduit_base, &alice_user, ALICE_PASSWORD, &reg_token)?;
+    register_user(
+        &client,
+        &conduit_base,
+        &alice_user,
+        ALICE_PASSWORD,
+        &reg_token,
+    )?;
     register_user(&client, &conduit_base, &bot_user, BOT_PASSWORD, &reg_token)?;
-    let (alice_token, alice_mxid) = login_user(&client, &conduit_base, &alice_user, ALICE_PASSWORD)?;
+    let (alice_token, alice_mxid) =
+        login_user(&client, &conduit_base, &alice_user, ALICE_PASSWORD)?;
     let (bot_token, bot_mxid) = login_user(&client, &conduit_base, &bot_user, BOT_PASSWORD)?;
     assert!(
         alice_mxid.ends_with(&format!(":{CONDUIT_SERVER_NAME}")),
@@ -543,26 +553,49 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
 
     let baseline = matrix_sync(&client, &conduit_base, &alice_token, None, 0)
         .context("alice's initial /sync")?;
-    let mut cursor = baseline["next_batch"].as_str().unwrap_or_default().to_string();
+    let mut cursor = baseline["next_batch"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     if cursor.is_empty() {
         bail!("HARNESS_BROKEN: alice's initial /sync carried no next_batch");
     }
 
-    poll_sync_until(&client, &conduit_base, &alice_token, &mut cursor, Duration::from_secs(60), |ev| {
-        ev["type"] == "m.room.member"
-            && ev["state_key"] == bot_mxid.as_str()
-            && ev["content"]["membership"] == "join"
-    })
+    poll_sync_until(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &mut cursor,
+        Duration::from_secs(60),
+        |ev| {
+            ev["type"] == "m.room.member"
+                && ev["state_key"] == bot_mxid.as_str()
+                && ev["content"]["membership"] == "join"
+        },
+    )
     .context("the bot never joined alice's room within 60s")?;
 
     // ---------- 7. alice sends "hello"; wait for the bot's echoed reply ----------
-    let hello_event_id =
-        send_text(&client, &conduit_base, &alice_token, &room_id, "txn-hello", "hello")?;
-    poll_sync_until(&client, &conduit_base, &alice_token, &mut cursor, Duration::from_secs(90), |ev| {
-        ev["type"] == "m.room.message"
-            && ev["sender"] == bot_mxid.as_str()
-            && ev["content"]["body"] == "echo: hello"
-    })
+    let hello_event_id = send_text(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &room_id,
+        "txn-hello",
+        "hello",
+    )?;
+    poll_sync_until(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &mut cursor,
+        Duration::from_secs(90),
+        |ev| {
+            ev["type"] == "m.room.message"
+                && ev["sender"] == bot_mxid.as_str()
+                && ev["content"]["body"] == "echo: hello"
+        },
+    )
     .context("the bot never replied to 'hello' within 90s")?;
 
     let inbound_after_hello = psql_scalar(&format!(
@@ -601,8 +634,14 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     // (M7, migration 0015_inbound_seen.sql) holds under exactly the
     // replay it exists for, not merely that a coincidental message count
     // happens to match.
-    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/channel-matrix"])
-        .context("restarting channel-matrix to force a replay of its initial sync")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/channel-matrix",
+    ])
+    .context("restarting channel-matrix to force a replay of its initial sync")?;
     wait_for_ready("channel-matrix")?;
     // Fix round 1 (quality review, Important #2): wait for POSITIVE
     // evidence the restarted adapter actually re-forwarded "hello" --
@@ -632,7 +671,9 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
         pg_pf.local_port
     );
-    psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{admin_username}'"#))?;
+    psql_scalar(&format!(
+        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
+    ))?;
     seed_local_admin(&database_url, admin_username, "matrix-admin-pw-e2e")
         .context("seeding the local admin used to drive link-identity")?;
 
@@ -670,13 +711,26 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         bail!("kubeclaw-admin link-identity failed: {stderr}");
     }
 
-    let again_event_id =
-        send_text(&client, &conduit_base, &alice_token, &room_id, "txn-again", "again")?;
-    poll_sync_until(&client, &conduit_base, &alice_token, &mut cursor, Duration::from_secs(90), |ev| {
-        ev["type"] == "m.room.message"
-            && ev["sender"] == bot_mxid.as_str()
-            && ev["content"]["body"] == "echo: again"
-    })
+    let again_event_id = send_text(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &room_id,
+        "txn-again",
+        "again",
+    )?;
+    poll_sync_until(
+        &client,
+        &conduit_base,
+        &alice_token,
+        &mut cursor,
+        Duration::from_secs(90),
+        |ev| {
+            ev["type"] == "m.room.message"
+                && ev["sender"] == bot_mxid.as_str()
+                && ev["content"]["body"] == "echo: again"
+        },
+    )
     .context("the bot never replied to 'again' within 90s")?;
 
     // The claim under test: the newest turn ran as the LINKED user, not

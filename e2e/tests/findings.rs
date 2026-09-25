@@ -155,9 +155,9 @@ fn read_message_retrieves_the_elided_middle_and_survives_compaction() -> Result<
         );
         let body = resp.text().context("reading SSE body")?;
         let events = parse_sse_events(&body);
-        let done = events.last().unwrap_or_else(|| {
-            panic!("no SSE events at all: {body}")
-        });
+        let done = events
+            .last()
+            .unwrap_or_else(|| panic!("no SSE events at all: {body}"));
         assert_eq!(
             done["done"], true,
             "final rendered event wasn't done:true: {events:#?}"
