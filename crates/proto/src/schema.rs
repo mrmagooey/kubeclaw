@@ -57,16 +57,24 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
     }
 }
 
-/// Validate `value` against `kind`, returning the first error.
+/// Validate `value` against `kind`, returning all validation errors.
 ///
-/// The error message includes the failing property name so callers (and tests)
-/// can assert on *which* constraint failed, not merely that something did.
+/// For `oneOf` failures (e.g., mixed Host/Range entries), collects sub-errors
+/// from each branch so the operator sees which fields caused rejection, not just
+/// the boilerplate "`oneOf` failed" message.
 pub fn validate(kind: SchemaKind, value: &Value) -> Result<(), SchemaError> {
-    match validator(kind).validate(value) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(SchemaError {
-            pointer: e.instance_path.to_string(),
-            message: e.to_string(),
-        }),
+    let errors: Vec<_> = validator(kind).iter_errors(value).collect();
+    if errors.is_empty() {
+        return Ok(());
     }
+    // Format all errors: each on one line with instance path and message.
+    let message = errors
+        .iter()
+        .map(|e| format!("{}: {}", e.instance_path, e))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(SchemaError {
+        pointer: errors[0].instance_path.to_string(),
+        message,
+    })
 }

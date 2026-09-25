@@ -65,7 +65,8 @@
               "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
               "cidr": {
                 "type": "string",
-                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$",
+                "description": "Shape check only (digit groups, not valid octet ranges); Ipv4Net::parse in Rust is the semantic validator."
               },
               "ports": {
                 "type": "array",
