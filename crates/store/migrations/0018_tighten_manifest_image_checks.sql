@@ -29,11 +29,18 @@
 -- ADD CONSTRAINT ... NOT VALID: that would leave a floating-tag row live
 -- and just stop validating *new* writes -- exactly the hole this migration
 -- exists to close.
+-- Offenders beyond the first 20 are summarised as "...and N more" rather
+-- than listed -- an installation with thousands of pre-existing
+-- non-conforming rows must not turn this exception's message into a
+-- multi-megabyte wall of text. `offender_count` itself stays exact (every
+-- row is still counted, just not all of them printed).
 DO $$
 DECLARE
     offender RECORD;
     offenders text := '';
     offender_count int := 0;
+    shown_count int := 0;
+    max_shown constant int := 20;
 BEGIN
     FOR offender IN
         SELECT 'tool_manifest' AS tbl, name AS ident, image FROM tool_manifest
@@ -47,8 +54,15 @@ BEGIN
         ORDER BY 1, 2
     LOOP
         offender_count := offender_count + 1;
-        offenders := offenders || format(E'\n  - %s %s: image = %L', offender.tbl, offender.ident, offender.image);
+        IF shown_count < max_shown THEN
+            offenders := offenders || format(E'\n  - %s %s: image = %L', offender.tbl, offender.ident, offender.image);
+            shown_count := shown_count + 1;
+        END IF;
     END LOOP;
+
+    IF offender_count > shown_count THEN
+        offenders := offenders || format(E'\n  ...and %s more', offender_count - shown_count);
+    END IF;
 
     IF offender_count > 0 THEN
         RAISE EXCEPTION 'migration 0018 cannot tighten the image CHECK: % row(s) have an image that is not a real digest-pinned reference (^[^\s]+@sha256:[a-f0-9]{64}$). Fix or delete these rows before upgrading:%', offender_count, offenders;

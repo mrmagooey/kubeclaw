@@ -914,12 +914,14 @@ async fn migration_0018_rejects_a_short_or_non_hex_digest_that_the_old_substring
 /// migrations 0001-0017 only (same `Migrator::migrations` filtering trick
 /// `migration_0014_backfills_verified_identity_into_verification` already
 /// uses), inserts a row the shipped 0003 substring CHECK accepts but the
-/// tightened 0018 regex would not, then applies the remainder (0018 is the
-/// only migration left, so this is equivalent to "apply 0018 alone") via
-/// the crate's normal, unfiltered `run_migrations` and asserts it fails and
-/// names the table, the row and the image. Positive control: the identical
-/// flow with a conforming row applies 0018 successfully. Mutation that must
-/// make this test fail: delete 0018's `DO $$ ... $$` pre-check block.
+/// tightened 0018 regex would not, then applies the remainder via a SECOND
+/// filtered `Migrator` (`version <= 18`), not the crate's unfiltered
+/// `run_migrations` -- so this test is pinned to exactly "0001-0017, then
+/// 0018" and stays that way even once a future 0019+ migration exists on
+/// disk, and asserts it fails and names the table, the row and the image.
+/// Positive control: the identical flow with a conforming row applies 0018
+/// successfully. Mutation that must make this test fail: delete 0018's
+/// `DO $$ ... $$` pre-check block.
 #[tokio::test]
 async fn migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row() {
     let (pool, _container) = test_pool_without_migrating().await;
@@ -948,13 +950,25 @@ async fn migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row()
     .await
     .expect("insert pre-0018 non-conforming fixture (accepted by the old substring check)");
 
-    // Apply the remaining migrations (0018 is the only one left) the same
-    // way `migration_0014_backfills_verified_identity_into_verification`
-    // does: through the crate's normal, unfiltered `run_migrations`. A
-    // migrator resolved to JUST version 18 refuses to run at all -- sqlx
-    // validates that every already-applied version is present in the
-    // resolved set, and 1-17 would be missing from a version-18-only list.
-    let result = run_migrations(&pool).await;
+    // Apply the remaining migration (0018) through the SAME filtered-
+    // `Migrator` trick used above for 0001-0017, filtered to <= 18 rather
+    // than the crate's normal, unfiltered `run_migrations` -- so this test
+    // stays pinned to exactly "0001-0017, then 0018" even once a future
+    // 0019 (or later) migration exists on disk; the unfiltered path would
+    // silently start applying that too. A migrator resolved to JUST
+    // version 18 refuses to run at all -- sqlx validates that every
+    // already-applied version is present in the resolved set, and 1-17
+    // would be missing from a version-18-only list, hence <= 18 rather
+    // than == 18.
+    let mut up_to_0018 = sqlx::migrate!("./migrations");
+    up_to_0018.migrations = up_to_0018
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 18)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    let result = up_to_0018.run(&pool).await;
 
     let err = result.expect_err(
         "migration 0018 must refuse to apply while a non-conforming row exists in tool_manifest",
@@ -1009,7 +1023,16 @@ async fn migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row()
     .execute(&pool2)
     .await
     .expect("insert a conforming pre-0018 fixture");
-    run_migrations(&pool2)
+    let mut up_to_0018_control = sqlx::migrate!("./migrations");
+    up_to_0018_control.migrations = up_to_0018_control
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 18)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0018_control
+        .run(&pool2)
         .await
         .expect("0018 must apply cleanly when every existing row already conforms");
 }
