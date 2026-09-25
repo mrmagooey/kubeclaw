@@ -1,9 +1,11 @@
 # KubeClaw v2 — project state and handoff
 
 **Written:** 2026-09-15, updated 2026-09-24. **Branch state:** `v2` holds M1,
-M2a, M2b, M2c, context-window management with its follow-up fixes, and M2d part 1
-(Matrix channel, merged at `9f90bfb`). `feat/v2-m2d-findings` (not yet merged to `v2`)
-additionally holds M2d part 2 (findings retention), complete as of this update.
+M2a, M2b, M2c, context-window management with its follow-up fixes, M2d part 1
+(Matrix channel, merged at `9f90bfb`), and M2d part 2 (findings retention,
+merged at `7677b1b`). `feat/v2-m2d-egress` (branched from `v2` at `7677b1b`,
+not yet merged) holds M2d part 3 (CIDR-scoped egress), complete as of this
+update.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -74,23 +76,31 @@ Plus a follow-up that shaped the whole security design:
 | **M2b** | Capabilities: MCP client, hooks, identity passing | **Merged to `v2`** (`6ab299f`) |
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
 | **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
-| **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Complete on `feat/v2-m2d-findings`** (not yet merged to `v2`) |
-| **M2d part 3** | CIDR-scoped egress (passthrough) | **Not started** |
+| **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
+| **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Complete on `feat/v2-m2d-egress`** (not yet merged to `v2`) |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **593 workspace tests** (1 ignored), 0 failures
+- **657 workspace tests** (1 ignored), 0 failures
   (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured 2026-09-24 on
-  `feat/v2-m2d-findings`)
-- **15 e2e tests** across 7 suites: `turn` (3), `egress` (4), `capability` (2),
+  `feat/v2-m2d-egress`)
+- **23 e2e tests** across 8 suites: `turn` (3), `egress` (4), `capability` (2),
   `identity` (3), `context` (1, added with context-window management),
-  `matrix` (1, added with M2d part 1 — a real Conduit homeserver, verified
-  senders, inbound dedupe under a forced adapter restart, and operator
-  linking), `findings` (1, added with M2d part 2 — `kubeclaw/read_message`
-  retrieves an elided middle, and still does after compaction via the
-  summary's retained-ids line); all 15 passed in one run on 2026-09-24
+  `matrix` (1, added with M2d part 1), `findings` (1, added with M2d part 2),
+  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path that
+  asserts on body content, an unlisted port denied, an out-of-range address
+  denied, a missing and a wrong-entry token denied, a host-entry regression
+  control, the real Postgres ClusterIP denied, a redirect surfaced to the
+  caller and never dialled, and the fail-closed startup refusal with its
+  recovery control); all 23 passed on 2026-09-24
+- **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
+  `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
+  `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
+  `channel-web` let cargo rebuild `ring` mid-test, which starved
+  `identity`'s OIDC test until its SSE read timed out; prebuilding it made
+  the same suite pass in 70s instead of failing at 198s.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
@@ -424,6 +434,34 @@ bugs** — they were decided deliberately.
     `kubeclaw/read_message` can still read any of them directly by id --
     only the line's own display is bounded, never the tool's own reach.
 
+### From M2d part 3 (CIDR-scoped egress), `docs/specs/2026-09-24-v2-m2d-egress.md` §5
+36. The approved CIDR lives in two operator-managed places, the catalog and
+    `broker-egress`. They compose by intersection, so a mismatch fails
+    closed, but keeping them aligned is the operator's job. The broker logs
+    each accepted range at startup to make the comparison possible.
+37. An approved range is reachable by any principal granted the entry, not
+    by one named tool. The grant is the unit of authorization, as everywhere
+    else in the system.
+38. HTTP only. This is not a port scanner, and it cannot probe non-HTTP
+    services.
+39. A range containing a cluster node's own address cannot be reached, even when
+    approved. Under Cilium (and CNIs with the same identity model) a node's
+    own IP carries the `reserved:host` identity, which outranks any
+    CIDR-derived identity, so a NetworkPolicy `ipBlock` never matches traffic
+    to it. An operator who approves a range that happens to contain their
+    nodes' addresses will find those addresses silently unreachable while the
+    rest of the range works. This was found while building the e2e (from
+    inside the broker pod, a bridge address in the approved range was
+    reachable while the node's own address was not). It fails closed, so it is
+    a usability trap rather than a hole. The CNI-side remedy, Cilium's
+    `policy-cidr-match-mode=nodes`, is deliberately NOT used here: it changes
+    what every CIDR policy in the cluster means.
+40. An operator can still declare cluster ranges incorrectly. A wrong
+    `KUBECLAW_INTERNAL_RANGES` narrows the protection; the e2e proves the
+    deny-list against a real in-cluster address (the cluster's own Postgres
+    ClusterIP) to catch the common case, but it cannot prove the operator's
+    own value is complete.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -542,8 +580,8 @@ homeserver (`e2e/tests/matrix.rs`) — see §4's new "From M2d part 1" accepted
 risks and the bot provisioning runbook (M16) above.
 
 ### 5d. M2d part 2 — findings retention: **complete**
-`docs/specs/2026-09-24-v2-m2d-findings.md`, all tasks, on
-`feat/v2-m2d-findings` (not yet merged to `v2`). A new built-in,
+`docs/specs/2026-09-24-v2-m2d-findings.md`, all tasks, merged to `v2` at
+`7677b1b`. A new built-in,
 `kubeclaw/read_message`, pages back the full text of a stored row that
 `context::render`'s W/8 cap elided behind its own marker -- including a
 row that has since been folded into a `conversation_summary`, via a new
@@ -562,9 +600,30 @@ re-authorization, is proven by in-process integration tests
 more than 100k chars with a planted sentinel. See §4's new "From M2d part 2"
 accepted risks.
 
-### 5e. M2d part 3 — CIDR-scoped egress (passthrough)
-What the security-evaluation scenario needs: targeting a network range
-rather than a catalogued host. The broker's catalog currently names hosts.
+### 5e. M2d part 3 — CIDR-scoped egress: **complete**
+`docs/specs/2026-09-24-v2-m2d-egress.md`, all tasks, on
+`feat/v2-m2d-egress` (not yet merged to `v2`). `CatalogEntry` gains a
+`destination` enum -- `Host{host,port}` (today's single-server shape,
+unchanged wire format) or `Range{cidr,ports}` -- enforced as a schema-level
+`oneOf` union so a mixed entry or a stray `auth_required` key is rejected
+before any Rust code runs. A `Range` always requires a verified capability
+token naming it (`CatalogEntry::auth_required()`, computed, never a JSON
+field), independent of whether it also stamps a secret. Every `Range`'s
+`cidr` is checked at load time against a mandatory, bidirectional-containment
+deny-list -- five non-overridable networks (loopback, link-local including
+the cloud metadata address, unspecified, multicast, broadcast) plus the
+operator's declared `KUBECLAW_INTERNAL_RANGES` -- and the broker refuses to
+start if any `Range` entry exists with that setting unset. The workload
+names its destination in the path (`/<id>/<ipv4>:<port>/<rest>`), IPv4-only
+by construction (`Ipv4Addr::from_str` simply doesn't parse an IPv6 literal),
+checked against the entry's port list before any dial is attempted. The
+broker's and `tool-http-get`'s outbound clients no longer follow redirects
+or trust proxy environment variables (spec E14) -- both close paths that
+bypass every destination check this feature added, and both also apply to
+today's single-host entries. Proved live against a real in-cluster address
+(the cluster's own Postgres ClusterIP, denied) and a real fail-to-start
+case (`e2e/tests/range_egress.rs`). See §4's new "From M2d part 3" accepted
+risks.
 
 ### 5f. M2e — Signal adapter
 The scenario-1 channel. Disconnection is the normal case for a phone channel,

@@ -2,17 +2,21 @@
 //! read, and the only place a bearer credential is stamped onto a request
 //! (spec §5).
 //!
-//! Two route kinds, selected purely by `CatalogEntry.credential_ref`:
-//!   - credentialled: verify the capability token, check the credential id
-//!     is in its allowed set, read the real secret, stamp it, forward.
-//!   - passthrough (`credential_ref: None`): forward as-is, stamping
-//!     nothing. This is how a tool gets arbitrary web fetch without a
-//!     NetworkPolicy exception (spec §3.1).
+//! Whether a request needs a capability token is decided by
+//! `CatalogEntry::auth_required()`, not by `credential_ref` alone (M2d part
+//! 3, spec E4): a `Host` entry with `credential_ref: None` is a true
+//! passthrough needing no token; a `Host` entry with `credential_ref: Some`
+//! needs a token naming it and has its secret stamped; a `Range` entry
+//! always needs a token naming it (an untokened range would grant it to
+//! every workload that can reach the broker) but is stamped only if it also
+//! carries a `credential_ref`. Verification is driven by `auth_required()`;
+//! stamping is driven by `credential_ref` alone -- the two are checked as
+//! separate steps in `proxy_handler`, not as one combined branch.
 //!
-//! In both cases any client-supplied `Authorization` header is stripped
-//! *before* the route kind is even decided, so a workload can never smuggle
-//! its own credential past the broker and have it survive alongside — or
-//! instead of — the one the broker stamps.
+//! In every case any client-supplied `Authorization` header is stripped
+//! *before* auth is even checked, so a workload can never smuggle its own
+//! credential past the broker and have it survive alongside — or instead
+//! of — the one the broker stamps.
 //!
 //! `Catalog::route` returns the upstream path unsanitized (fine for pure
 //! string splitting, not fine once that path is dialed over the network).
@@ -35,7 +39,7 @@ use axum::{
     Json, Router,
 };
 
-use crate::catalog::{Catalog, CredentialPosition, SecretRef};
+use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
 use crate::token::{KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
 
@@ -95,10 +99,29 @@ impl SecretStore for FileSecretStore {
     }
 }
 
+/// The one place `.redirect(Policy::none())` and `.no_proxy()` (spec E14)
+/// are set for every outbound `reqwest::Client` this crate's proxy ever
+/// dials upstream with. Both the shipped binary (`kubeclaw-broker.rs`'s
+/// `main()`) and the integration test harness (`tests/proxy.rs`'s
+/// `spawn_broker`) build their client starting from this, so there is
+/// exactly one place either setting could be forgotten -- not two
+/// independently hand-built clients that only agree because they were
+/// written identically.
+///
+/// Returns a `ClientBuilder`, not a built `Client`: a caller that needs an
+/// additional setting the production binary never should (the test
+/// harness's `.danger_accept_invalid_certs(true)`, trusting only its own
+/// freshly-minted self-signed cert) can still chain it before `.build()`.
+pub fn hardened_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
+
 /// Everything a running broker needs to serve a request. Constructed once
 /// at startup and shared (via `Arc`) across every connection.
 pub struct AppState {
-    pub catalog: Catalog,
+    pub catalog: ServableCatalog,
     pub keyring: KeyRing,
     pub secrets: Arc<dyn SecretStore>,
     pub http: reqwest::Client,
@@ -173,6 +196,224 @@ fn opaque_error(
     (status, public_message).into_response()
 }
 
+/// Escapes the characters that would let attacker-influenced text
+/// (`principal`, sourced from a JWT `sub` claim that `token.rs` places no
+/// charset constraint on; or `dest`, sourced from an unauthenticated
+/// caller's raw request path in a denial audit line) break the "one audit
+/// line per request" invariant `audit_line` exists to guarantee (spec E11):
+/// - a literal `\n`/`\r` in either field would let a single log call emit
+///   what looks like a second, fully attacker-controlled record;
+/// - a literal `=` or space would let a hostile value inject what looks
+///   like extra `key=value` tokens on the *same* line (e.g. a principal of
+///   `"alice entry=fake decision=allowed"`). `entry`/`dest`/`decision` are
+///   trusted values the broker formats last, so today an injected pair
+///   only ever trails the real ones rather than shadowing them -- but that
+///   ordering is an undocumented contract a future field addition could
+///   break. Escaping `=` and space makes the field unambiguous regardless
+///   of where it falls in the line;
+/// - a literal NUL (`\0`) reaching a line-oriented log consumer (many
+///   truncate a record's visible text at the first NUL, C-string-style)
+///   would let a hostile value hide everything the broker formats after
+///   it -- `entry`/`dest`/`decision` included -- from whoever's reading.
+///
+/// Escapes the escape character itself first, so a value that legitimately
+/// contains one of these two-character sequences (e.g. the literal text
+/// `\n`) is never conflated with an escaped control character.
+fn escape_for_audit_line(s: &str) -> String {
+    // Escape the escape character first (see the doc comment above) so an
+    // escape sequence produced below can never be forged by input that
+    // already contains one. `=` and space keep their existing explicit
+    // escapes. `\n`/`\r`/`\0` keep their existing named escapes so
+    // long-standing assertions and log output stay readable and stable.
+    // Every *other* control character -- a tab, or any other C0/C1 byte --
+    // falls through to a generic `is_control()` catch-all instead of being
+    // let through unescaped, so a consumer splitting an audit line on
+    // arbitrary whitespace never sees an extra token.
+    let s = s.replace('\\', "\\\\");
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '=' => out.push_str("\\="),
+            ' ' => out.push_str("\\ "),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One line per request that reached this point with a resolved catalog
+/// entry (spec E11): principal, entry id, destination, and the decision —
+/// never a body, never a token. Every request that resolves to a `Range`
+/// entry gets one line regardless of outcome (`"allowed"` or `"denied"`);
+/// a `Host` entry currently only logs `"allowed"` (its denials already go
+/// through `opaque_error`, and containment risk is what motivates auditing
+/// every attempt here, not the long-established Host/credential path).
+///
+/// `"anonymous"` covers every case with no principal to report: a `Host`
+/// entry with no `credential_ref` (no token needed at all), and a `Range`
+/// denial before a token was ever verified (no token presented, or the one
+/// presented didn't verify) -- there is no `Claims` to take a `sub` from in
+/// either case.
+///
+/// `principal` and `dest` are escaped via `escape_for_audit_line` before
+/// formatting; `entry_id` is operator-authored (a catalog id), never
+/// request-controlled, so it isn't.
+fn audit_line(principal: &str, entry_id: &str, dest: &str, decision: &str) {
+    let principal = escape_for_audit_line(principal);
+    let dest = escape_for_audit_line(dest);
+    let line = format!(
+        "kubeclaw-broker: audit principal={principal} entry={entry_id} dest={dest} decision={decision}"
+    );
+    if let Some(sink) = LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
+}
+
+/// Best-effort, unvalidated extraction of the leading `<ip>:<port>` segment
+/// a `Range` request named, for a denial audit line only -- mirrors the
+/// trimming `resolve_range_destination` does before it parses, without any
+/// of the validation. Used when a request is denied before (or by)
+/// destination resolution, so the audit trail can still answer "what did
+/// this caller attempt to reach" even though the broker never treated that
+/// attempt as a real, validated destination.
+fn raw_range_target(upstream_path: &str) -> &str {
+    let trimmed = upstream_path.strip_prefix('/').unwrap_or(upstream_path);
+    trimmed.split_once('/').map_or(trimmed, |(seg, _)| seg)
+}
+
+/// Stamps `entry`'s credential onto `body`/`out_headers` per `entry.position`
+/// (spec §5). Returns the client-facing `Response` to use, unchanged from
+/// before this function was extracted, if any step fails -- a secret-store
+/// lookup error, a `Basic`-position body missing its declared username
+/// field, or an unencodable header value.
+///
+/// A single `Result` return, rather than each branch `return`ing straight
+/// out of `proxy_handler`, is the whole point of this function existing:
+/// `proxy_handler` has exactly one place that inspects the `Err` case (to
+/// decide whether a Range-entry denial needs an audit line, spec E11), so a
+/// future failure branch added inside here -- another credential position,
+/// another secret-store error case -- automatically gets audited too. It
+/// cannot be forgotten at a `return` site because there is no `return` site
+/// left to forget it at.
+// `Response` is ~128 bytes; boxing it would just move that cost onto the
+// heap for a function that runs once per credentialled request and returns
+// `Err` only on an already-rare failure path (secret store down, malformed
+// request body, unencodable header) -- not worth the extra indirection.
+#[allow(clippy::result_large_err)]
+fn stamp_credential(
+    entry: &CatalogEntry,
+    secret_ref: &SecretRef,
+    secrets: &dyn SecretStore,
+    body: &mut Bytes,
+    out_headers: &mut HeaderMap,
+) -> Result<(), Response> {
+    // Check what we'd do with the secret *before* reading it — no branch
+    // below should touch the secret store (and the plaintext it returns)
+    // for a request that was never going to use the result.
+    match &entry.position {
+        CredentialPosition::Body { field } => {
+            let secret = secrets.get(secret_ref).map_err(|e| {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+            // Parse as a form body, DISCARD any caller-supplied value for
+            // the field we're about to stamp — otherwise a compromised
+            // adapter picks its own client_secret and the stamping is
+            // decorative — then insert the real secret and re-encode.
+            // `form_urlencoded::parse` is infallible (lossy
+            // percent-decoding, no error case), so there is no failure
+            // branch here to route through `opaque_error`.
+            let mut pairs: Vec<(String, String)> = form_urlencoded::parse(body)
+                .into_owned()
+                .filter(|(k, _)| k != field)
+                .collect();
+            pairs.push((field.clone(), secret.0));
+            let encoded = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&pairs)
+                .finish();
+            *body = Bytes::from(encoded);
+            // The rewritten body is a different length than the one the
+            // caller's stale Content-Length names; leaving it in place
+            // truncates what the upstream reads (hyper stops at the
+            // declared length). reqwest recomputes it from `body`.
+            out_headers.remove(header::CONTENT_LENGTH);
+        }
+        CredentialPosition::Basic { username_field } => {
+            // The username half is not secret (a client id, not a client
+            // secret) and is supplied by the caller in the form body; only
+            // the secret half comes from the store. Checked before the
+            // secret-store read, same discipline as above.
+            let Some((_, username)) = form_urlencoded::parse(body)
+                .into_owned()
+                .find(|(k, _)| k == username_field)
+            else {
+                return Err(opaque_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "request body missing field '{username_field}' required by entry '{}'",
+                        entry.id
+                    ),
+                    "request malformed",
+                ));
+            };
+            let secret = secrets.get(secret_ref).map_err(|e| {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{username}:{}", secret.0));
+            let value = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| {
+                opaque_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "basic credential for entry '{}' is not a valid header value",
+                        entry.id
+                    ),
+                    "secret unavailable",
+                )
+            })?;
+            out_headers.insert(header::AUTHORIZATION, value);
+        }
+        CredentialPosition::Header => {
+            // `e` may name the catalog's secret ref (e.g. an
+            // `is_safe_path_component` rejection embeds `secret_ref.name`/
+            // `.key`) — operator detail only, never the client's business.
+            // No secret *value* is in play here regardless: this branch
+            // only runs when the read itself failed.
+            let secret = secrets.get(secret_ref).map_err(|e| {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("secret store lookup failed for entry '{}': {e}", entry.id),
+                    "secret unavailable",
+                )
+            })?;
+            let value = HeaderValue::from_str(&format!("Bearer {}", secret.0)).map_err(|_| {
+                opaque_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "secret for entry '{}' is not a valid header value",
+                        entry.id
+                    ),
+                    "secret unavailable",
+                )
+            })?;
+            out_headers.insert(header::AUTHORIZATION, value);
+        }
+    }
+    Ok(())
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -200,23 +441,60 @@ async fn proxy_handler(
     // upstream, and it never coexists with the broker's stamped one.
     out_headers.remove(header::AUTHORIZATION);
 
-    if let Some(secret_ref) = &entry.credential_ref {
+    // Verification is gated by auth_required(), not by credential_ref --
+    // see the module doc. Resolved before destination resolution below, so
+    // an unauthenticated caller never learns anything about an approved
+    // range (which addresses/ports it covers) from the shape of the error.
+    //
+    // `is_range_entry` also scopes the denial audit lines below (spec E11,
+    // coordinator ruling on Tasks 2+3 fix round 1): a containment feature's
+    // denials are the security-relevant events an operator needs ("did
+    // anything try to reach the database"), so every Range-entry request
+    // gets an audit line regardless of outcome. The pre-existing Host path
+    // is unchanged -- its denials still go through `opaque_error` only.
+    let is_range_entry = matches!(entry.destination, Destination::Range { .. });
+    let mut principal: Option<String> = None;
+    if entry.auth_required() {
         let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+            if is_range_entry {
+                audit_line(
+                    "anonymous",
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                );
+            }
             return (StatusCode::UNAUTHORIZED, "missing capability token").into_response();
         };
         let claims = match state.keyring.verify(token) {
             Ok(c) => c,
             Err(e) => {
+                if is_range_entry {
+                    audit_line(
+                        "anonymous",
+                        &entry.id,
+                        raw_range_target(&upstream_path),
+                        "denied",
+                    );
+                }
                 return opaque_error(
                     StatusCode::UNAUTHORIZED,
                     format!("token verification failed: {e}"),
                     "invalid token",
-                )
+                );
             }
         };
         // Fail closed: a *valid* token is necessary but not sufficient — it
         // must specifically name this catalog entry's credential id.
         if !claims.creds.iter().any(|c| c == &entry.id) {
+            if is_range_entry {
+                audit_line(
+                    &claims.sub,
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                );
+            }
             return opaque_error(
                 StatusCode::FORBIDDEN,
                 format!(
@@ -226,127 +504,68 @@ async fn proxy_handler(
                 "credential not authorized",
             );
         }
+        principal = Some(claims.sub);
+    }
 
-        // Check what we'd do with the secret *before* reading it — no
-        // branch below should touch the secret store (and the plaintext it
-        // returns) for a request that was never going to use the result.
-        match &entry.position {
-            CredentialPosition::Body { field } => {
-                let secret = match state.secrets.get(secret_ref) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return opaque_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                            "secret unavailable",
-                        );
-                    }
-                };
-                // Parse as a form body, DISCARD any caller-supplied value
-                // for the field we're about to stamp — otherwise a
-                // compromised adapter picks its own client_secret and the
-                // stamping is decorative — then insert the real secret and
-                // re-encode. `form_urlencoded::parse` is infallible (lossy
-                // percent-decoding, no error case), so there is no failure
-                // branch here to route through `opaque_error`.
-                let mut pairs: Vec<(String, String)> = form_urlencoded::parse(&body)
-                    .into_owned()
-                    .filter(|(k, _)| k != field)
-                    .collect();
-                pairs.push((field.clone(), secret.0));
-                let encoded = form_urlencoded::Serializer::new(String::new())
-                    .extend_pairs(&pairs)
-                    .finish();
-                body = Bytes::from(encoded);
-                // The rewritten body is a different length than the one the
-                // caller's stale Content-Length names; leaving it in place
-                // truncates what the upstream reads (hyper stops at the
-                // declared length). reqwest recomputes it from `body`.
-                out_headers.remove(header::CONTENT_LENGTH);
+    // Resolve the actual dial destination: static for Host, parsed and
+    // validated from the request path for Range (spec E3/E5/E7). Run after
+    // auth, never before -- see the module doc and the comment above.
+    let (dial_host, dial_port, upstream_path) = match &entry.destination {
+        Destination::Host { host, port } => (host.clone(), *port, upstream_path),
+        Destination::Range { .. } => match entry.resolve_range_destination(&upstream_path) {
+            Ok((addr, port, rest)) => (addr.to_string(), port, rest),
+            Err(e) => {
+                audit_line(
+                    principal.as_deref().unwrap_or("anonymous"),
+                    &entry.id,
+                    raw_range_target(&upstream_path),
+                    "denied",
+                );
+                return opaque_error(
+                    StatusCode::FORBIDDEN,
+                    format!("entry '{}': destination rejected: {e:?}", entry.id),
+                    "destination not allowed",
+                );
             }
-            CredentialPosition::Basic { username_field } => {
-                // The username half is not secret (a client id, not a
-                // client secret) and is supplied by the caller in the form
-                // body; only the secret half comes from the store. Checked
-                // before the secret-store read, same discipline as above.
-                let Some((_, username)) = form_urlencoded::parse(&body)
-                    .into_owned()
-                    .find(|(k, _)| k == username_field)
-                else {
-                    return opaque_error(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "request body missing field '{username_field}' required by entry '{}'",
-                            entry.id
-                        ),
-                        "request malformed",
-                    );
-                };
-                let secret = match state.secrets.get(secret_ref) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return opaque_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                            "secret unavailable",
-                        );
-                    }
-                };
-                let encoded = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{}", secret.0));
-                let value = match HeaderValue::from_str(&format!("Basic {encoded}")) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return opaque_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!(
-                                "basic credential for entry '{}' is not a valid header value",
-                                entry.id
-                            ),
-                            "secret unavailable",
-                        )
-                    }
-                };
-                out_headers.insert(header::AUTHORIZATION, value);
+        },
+    };
+
+    if let Some(secret_ref) = &entry.credential_ref {
+        // All of this block's failure branches funnel through this single
+        // `Err(Response)` exit below, rather than each `return`ing directly
+        // -- see `stamp_credential`'s doc comment for why (spec E11: a
+        // Range entry that reaches here has already passed token
+        // verification and the CIDR/port check, so a failure here is still
+        // a security-relevant event that needs an audit line).
+        if let Err(resp) = stamp_credential(
+            entry,
+            secret_ref,
+            &*state.secrets,
+            &mut body,
+            &mut out_headers,
+        ) {
+            if is_range_entry {
+                audit_line(
+                    principal.as_deref().unwrap_or("anonymous"),
+                    &entry.id,
+                    &format!("{dial_host}:{dial_port}"),
+                    "denied",
+                );
             }
-            CredentialPosition::Header => {
-                let secret = match state.secrets.get(secret_ref) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        // `e` may name the catalog's secret ref (e.g. an
-                        // `is_safe_path_component` rejection embeds
-                        // `secret_ref.name`/`.key`) — operator detail only,
-                        // never the client's business. No secret *value* is
-                        // in play here regardless: this branch only runs
-                        // when the read itself failed.
-                        return opaque_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("secret store lookup failed for entry '{}': {e}", entry.id),
-                            "secret unavailable",
-                        );
-                    }
-                };
-                let value = match HeaderValue::from_str(&format!("Bearer {}", secret.0)) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return opaque_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!(
-                                "secret for entry '{}' is not a valid header value",
-                                entry.id
-                            ),
-                            "secret unavailable",
-                        )
-                    }
-                };
-                out_headers.insert(header::AUTHORIZATION, value);
-            }
+            return resp;
         }
     }
-    // else: passthrough route. `credential_ref` is None — nothing was read
-    // from the secret store, and nothing beyond the strip above happens to
-    // Authorization. The broker forwards an opaque request it never needed
-    // a secret to serve.
+    // else: no credential_ref. Nothing was read from the secret store, and
+    // nothing beyond the strip above happens to Authorization. A `Host`
+    // entry here is a true passthrough (no token was required either); a
+    // `Range` entry here still required a token above, just no secret.
+
+    audit_line(
+        principal.as_deref().unwrap_or("anonymous"),
+        &entry.id,
+        &format!("{dial_host}:{dial_port}"),
+        "allowed",
+    );
 
     // Reattach the query string (if any) verbatim. Routing and the
     // traversal check above both operate on `uri.path()`/`upstream_path`
@@ -356,7 +575,7 @@ async fn proxy_handler(
     // component, never to the query that follows `?`.
     let mut upstream_url = format!(
         "{}://{}:{}{}",
-        entry.scheme, entry.host, entry.port, upstream_path
+        entry.scheme, dial_host, dial_port, upstream_path
     );
     if let Some(query) = uri.query() {
         upstream_url.push('?');
@@ -401,6 +620,37 @@ async fn proxy_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_for_audit_line_escapes_every_line_breaking_character() {
+        assert_eq!(escape_for_audit_line("plain"), "plain");
+        assert_eq!(escape_for_audit_line("a\\b"), "a\\\\b");
+        assert_eq!(escape_for_audit_line("a\nb"), "a\\nb");
+        assert_eq!(escape_for_audit_line("a\rb"), "a\\rb");
+        assert_eq!(escape_for_audit_line("a=b"), "a\\=b");
+        assert_eq!(escape_for_audit_line("a b"), "a\\ b");
+        // A NUL reaching a line-oriented log consumer would otherwise
+        // truncate everything after it (many such consumers stop at the
+        // first NUL, C-string-style) -- hiding the trusted entry/dest/
+        // decision fields `audit_line` appends after `principal`.
+        assert_eq!(escape_for_audit_line("a\0b"), "a\\0b");
+        // Escaping the escape character itself first means a value that
+        // legitimately contains the literal two-character text "\n" isn't
+        // conflated with an escaped real newline.
+        assert_eq!(escape_for_audit_line("a\\nb"), "a\\\\nb");
+    }
+
+    #[test]
+    fn escape_for_audit_line_escapes_every_control_character_generically() {
+        // A tab isn't one of the explicitly-named escapes (\n, \r, \0) but
+        // is still a control character a whitespace-splitting consumer
+        // would misread as a field separator -- the generic
+        // `char::is_control()` fallback must still catch it.
+        assert_eq!(escape_for_audit_line("a\tb"), "a\\x09b");
+        // Another arbitrary C0 control byte (0x01, SOH), to confirm the
+        // fallback isn't just special-cased for tab.
+        assert_eq!(escape_for_audit_line("a\x01b"), "a\\x01b");
+    }
 
     #[test]
     fn bare_dotdot_segment_is_detected() {

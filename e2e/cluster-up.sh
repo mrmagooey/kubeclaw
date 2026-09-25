@@ -91,6 +91,31 @@ kubectl create secret generic conduit-registration \
   --from-literal=token="$(openssl rand -hex 16)" \
   --dry-run=client -o yaml | kubectl apply -f -
 
+# M2d part 3 (CIDR-scoped egress): the one target an *approved* Range entry
+# can legitimately reach. It is a plain container on the profile's own docker
+# bridge, NOT a Kubernetes pod, and that is deliberate:
+#   * A Range can never approve an address inside the cluster's own pod or
+#     service CIDR -- that is exactly what the mandatory deny-list is for
+#     (spec E6) -- so the target has to live outside them.
+#   * A hostNetwork pod on the node's own IP looks like it fits, but Cilium
+#     classifies the node address as `reserved:host` in its ipcache, and that
+#     identity takes precedence over any CIDR identity, so a NetworkPolicy
+#     `ipBlock` never matches it. Verified live on this cluster: from the
+#     broker pod, 192.168.58.10 (a bridge address) is reachable under the
+#     broker-egress ipBlock while 192.168.58.2 (the node itself) is not.
+#     Cilium's documented workaround, policy-cidr-match-mode=nodes, would
+#     fix it but changes what every CIDR policy in the cluster means and
+#     needs a CNI restart on every bring-up -- too much blast radius for a
+#     test fixture.
+#   * An external address is also the honest scenario: the feature exists to
+#     approve a network range the cluster does not own.
+echo "== starting the external range-egress target on the profile's docker bridge =="
+docker rm -f range-target-ext >/dev/null 2>&1 || true
+docker run -d --name range-target-ext \
+  --network "${PROFILE}" --ip 192.168.58.10 \
+  -e PORT=18080 \
+  mccutchen/go-httpbin:v2.15.0
+
 echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, capability-echo, network policy =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"
 kubectl apply -f "${SCRIPT_DIR}/manifests/echo-upstream.yaml"

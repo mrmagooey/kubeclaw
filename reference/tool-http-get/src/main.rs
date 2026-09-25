@@ -133,6 +133,11 @@ async fn main() -> anyhow::Result<()> {
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        // Spec E14: without this, a 3xx from the broker (or, through the
+        // broker, from an upstream) is silently followed inside `.send()`
+        // and this tool never sees it — the whole point of the broker
+        // returning a redirect unfollowed is defeated one hop later.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("building HTTP client")?;
     let result = do_get(&base_url, &path, &token, &client).await;
@@ -251,5 +256,41 @@ mod tests {
     fn missing_token_file_is_a_readable_error_not_a_panic() {
         let err = read_token("/no/such/path/token").unwrap_err();
         assert!(err.to_string().contains("/no/such/path/token"));
+    }
+
+    /// Spec E14: a 3xx from the broker must surface to this tool, not be
+    /// silently followed inside `.send()` — the whole point of the broker
+    /// returning a redirect unfollowed (rather than dialing it itself) is
+    /// defeated one hop later if this tool's own client just follows it.
+    #[tokio::test]
+    async fn a_redirect_from_the_broker_is_surfaced_not_followed() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "http://127.0.0.1:1/internal"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let result = do_get(&server.uri(), "/status", "tok", &client).await;
+
+        // A 3xx has no is_success() and no body worth reporting as a
+        // successful GET -- do_get's existing branching (status.is_success())
+        // already reports it as isError:true; what this test pins is that
+        // the request landed exactly once (no second hop was attempted).
+        assert!(result.is_error);
+        assert!(result.content[0].text.contains("302"));
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the redirect must not have been followed to a second request"
+        );
     }
 }

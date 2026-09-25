@@ -11,6 +11,13 @@ pkill -f "kubectl port-forward.*${NAMESPACE}" 2>/dev/null || true
 echo "== deleting namespace (drains Jobs, Secrets, everything in it) =="
 kubectl delete namespace "${NAMESPACE}" --ignore-not-found --wait=true --timeout=120s 2>/dev/null || true
 
+# M2d part 3: the external range-egress target lives on the profile's docker
+# bridge, so it has to go before the profile does -- an attached container
+# stops docker from removing the network, which would leave a half-deleted
+# profile behind.
+echo "== removing the external range-egress target =="
+docker rm -f range-target-ext >/dev/null 2>&1 || true
+
 echo "== deleting the whole minikube profile =="
 # The profile is single-purpose and disposable, so this also removes any
 # leaked PersistentVolumes or stray namespaces in one step rather than

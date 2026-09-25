@@ -188,6 +188,22 @@ spec:
       ports:
         - protocol: TCP
           port: 6167
+    # M2d part 3 (CIDR-scoped egress): the broker's own egress must permit
+    # dialing the approved range's addresses directly (spec E9 -- the CIDR
+    # appears in both the catalog, broker.yaml, and here; the two compose
+    # by intersection, so a mismatch fails closed).
+    # 192.168.58.0/24 is this cluster's docker bridge, verified against the
+    # live node. The e2e target is a plain container on that bridge, started
+    # by cluster-up.sh -- NOT a pod, and NOT the node's own .2 address:
+    # Cilium classifies the node IP as `reserved:host`, which takes
+    # precedence over any CIDR identity, so an ipBlock never matches it.
+    # cluster-up.sh's own comment records the live verification.
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.0/24
+      ports:
+        - protocol: TCP
+          port: 18080
     - to:
         - podSelector:
             matchLabels:

@@ -9,6 +9,72 @@ use kubeclaw_broker::{Catalog, KeyRing};
 /// holds the only plaintext private key in the system.
 const KEYRING_PATH: &str = "/etc/kubeclaw/keyring.json";
 
+/// Parses `KUBECLAW_INTERNAL_RANGES` (comma-separated IPv4 CIDRs, e.g.
+/// `"10.244.0.0/16,10.96.0.0/12"`). An unset or empty env var parses to an
+/// empty `Vec` -- `Catalog::validate_ranges` is what turns "empty and a
+/// Range entry exists" into a hard startup failure; this function's job is
+/// only to parse whatever string it's given.
+fn parse_internal_ranges(raw: &str) -> anyhow::Result<Vec<ipnet::Ipv4Net>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<ipnet::Ipv4Net>().map_err(|e| {
+                anyhow::anyhow!("KUBECLAW_INTERNAL_RANGES: '{s}' is not a valid IPv4 CIDR: {e}")
+            })
+        })
+        .collect()
+}
+
+/// Resolves `KUBERNETES_SERVICE_HOST` into the API server address `spec E6`
+/// says the broker "always denies" -- three cases, not two:
+/// - unset -> `Ok(None)` (nothing declared; the operator's own
+///   `KUBECLAW_INTERNAL_RANGES` is the only protection);
+/// - set and a valid IPv4 literal -> `Ok(Some(addr))`;
+/// - **set but not a valid IPv4 literal** (a hostname, an IPv6 literal on a
+///   dual-stack or IPv6 cluster, garbage) -> refuses to start, but *only*
+///   when the catalog has at least one `Range` entry to protect -- a
+///   host-only catalog has nothing this value would gate, so it must still
+///   start, mirroring `Catalog::validate_ranges`'s own early return.
+///
+/// Fails closed rather than collapsing the third case into the first via
+/// `.ok()`: a present-but-unparseable value is not "nothing declared", and
+/// silently treating it that way would drop the API server out of the
+/// deny-list this feature exists to enforce -- the same fail-open shape
+/// `KUBECLAW_INTERNAL_RANGES` is deliberately hardened against a few lines
+/// away in `Catalog::validate_ranges`. The error names both the offending
+/// value and the remedy, since this is likely an operator's first
+/// encounter with this feature's IPv4-only scope (spec E7).
+fn resolve_api_server(
+    raw: Option<String>,
+    has_range_entries: bool,
+) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.parse::<std::net::Ipv4Addr>() {
+        Ok(addr) => Ok(Some(addr)),
+        Err(_) if !has_range_entries => Ok(None),
+        Err(_) => anyhow::bail!(
+            "KUBERNETES_SERVICE_HOST is set to '{raw}', which is not an IPv4 address (this \
+             feature is IPv4-only). Add the API server's address range to \
+             KUBECLAW_INTERNAL_RANGES explicitly, or unset KUBERNETES_SERVICE_HOST."
+        ),
+    }
+}
+
+/// The broker's one and only outbound `reqwest::Client`, built the same way
+/// in `main()` and in the mutation tests below so those tests exercise the
+/// real construction rather than a copy of it that could drift out of
+/// sync. Delegates the actual `.redirect(Policy::none())`/`.no_proxy()`
+/// settings (spec E14) to `kubeclaw_broker::proxy::hardened_client_builder`,
+/// the one place those two settings are defined -- shared with
+/// `tests/proxy.rs`'s `spawn_broker`, which builds its own client starting
+/// from the same function.
+fn build_http_client() -> reqwest::Result<reqwest::Client> {
+    kubeclaw_broker::proxy::hardened_client_builder().build()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -32,6 +98,43 @@ async fn main() -> anyhow::Result<()> {
     let json: serde_json::Value = serde_json::from_str(&raw)?;
     let catalog = Catalog::from_json(&json)?;
 
+    let internal_ranges =
+        parse_internal_ranges(&std::env::var("KUBECLAW_INTERNAL_RANGES").unwrap_or_default())?;
+    // spec E6: the broker always denies its own API server address, read
+    // from the well-known in-cluster env var -- not a setting an operator
+    // configures separately. `Catalog::has_range_entries` (not a
+    // hand-copied `matches!` here) determines whether a present-but-
+    // unparseable value is a hard startup error -- see `resolve_api_server`
+    // and `Catalog::has_range_entries`'s doc for why this must be the same
+    // predicate `validate_ranges` uses, not an independently typed copy.
+    let api_server = resolve_api_server(
+        std::env::var("KUBERNETES_SERVICE_HOST").ok(),
+        catalog.has_range_entries(),
+    )?;
+    // Validated once here (fails closed before anything else happens if a
+    // Range entry overlaps the deny-list or KUBECLAW_INTERNAL_RANGES is
+    // missing) so the startup log below only ever names ranges that were
+    // actually accepted -- never one printed just before the process goes
+    // on to refuse to start over it. `into_servable` re-runs this same
+    // check (it's the only way to get a `ServableCatalog` at all -- Ruling
+    // 1 in catalog.rs -- so this doesn't weaken that guarantee, it's just
+    // called once ahead of time for the log ordering).
+    catalog.validate_ranges(&internal_ranges, api_server)?;
+
+    // Spec E10: the broker has no RBAC to read its own NetworkPolicy, so it
+    // logs each accepted range once at startup -- the one fact an operator
+    // needs to compare against broker-egress by hand.
+    for entry in &catalog.entries {
+        if let kubeclaw_broker::Destination::Range { cidr, ports } = &entry.destination {
+            println!(
+                "kubeclaw-broker: accepted range for entry '{}': {cidr} ports={ports:?}",
+                entry.id
+            );
+        }
+    }
+
+    let catalog = catalog.into_servable(&internal_ranges, api_server)?;
+
     // Load, never generate — see the step's prose above for why a fallback
     // here would be worse than crashing.
     let keyring = KeyRing::load(Path::new(KEYRING_PATH)).map_err(|e| {
@@ -47,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         secrets: Arc::new(FileSecretStore {
             base_dir: PathBuf::from(secrets_dir),
         }),
-        http: reqwest::Client::builder().build()?,
+        http: build_http_client()?,
     });
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8443").await?;
@@ -74,4 +177,165 @@ fn init_keyring(path: &Path) -> anyhow::Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_string_parses_to_no_ranges() {
+        assert_eq!(parse_internal_ranges("").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn parses_a_comma_separated_list() {
+        let got = parse_internal_ranges("10.244.0.0/16, 10.96.0.0/12").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].to_string(), "10.244.0.0/16");
+        assert_eq!(got[1].to_string(), "10.96.0.0/12");
+    }
+
+    #[test]
+    fn rejects_a_malformed_entry() {
+        let err = parse_internal_ranges("not-a-cidr").unwrap_err();
+        assert!(err.to_string().contains("not-a-cidr"));
+    }
+
+    #[test]
+    fn unset_api_server_resolves_to_none() {
+        assert_eq!(resolve_api_server(None, true).unwrap(), None);
+        assert_eq!(resolve_api_server(None, false).unwrap(), None);
+    }
+
+    #[test]
+    fn a_valid_ipv4_api_server_is_denied() {
+        // Positive control: a well-formed value is accepted and denied,
+        // whether or not a Range entry is present.
+        let got = resolve_api_server(Some("10.96.0.1".to_string()), true).unwrap();
+        assert_eq!(got, Some("10.96.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_hostname_api_server_with_a_range_entry_fails_closed() {
+        let err = resolve_api_server(Some("kubernetes.default.svc".to_string()), true)
+            .expect_err("a present-but-unparseable KUBERNETES_SERVICE_HOST must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("kubernetes.default.svc"), "{msg}");
+        assert!(msg.contains("KUBECLAW_INTERNAL_RANGES"), "{msg}");
+        assert!(msg.contains("unset KUBERNETES_SERVICE_HOST"), "{msg}");
+    }
+
+    #[test]
+    fn an_ipv6_api_server_with_a_range_entry_fails_closed() {
+        let err = resolve_api_server(Some("::1".to_string()), true)
+            .expect_err("an IPv6 literal must fail closed too -- this feature is IPv4-only");
+        assert!(err.to_string().contains("::1"));
+    }
+
+    #[test]
+    fn an_unparseable_api_server_with_a_host_only_catalog_still_starts() {
+        // Control for the two tests above: the same unparseable value is
+        // fine when there's no Range entry for it to protect -- mirrors
+        // Catalog::validate_ranges's own early return for a Host-only
+        // catalog.
+        assert_eq!(
+            resolve_api_server(Some("kubernetes.default.svc".to_string()), false).unwrap(),
+            None
+        );
+    }
+
+    /// `std::env::set_var`/`remove_var` are process-global, and Rust runs
+    /// `#[test]`s in this binary concurrently by default. This is the only
+    /// test in this module that touches an env var, but the lock (same
+    /// idiom as `crates/coordinator/src/config.rs`) still guards against a
+    /// future test added here racing it -- and its scope is the smallest
+    /// this test can make it: held only across `set_var`/`build`/
+    /// `remove_var`, released before the `.await`, since clippy correctly
+    /// flags a `std::sync::MutexGuard` held across an await point as a
+    /// stall-everyone-else hazard (and it isn't needed there: once the
+    /// client is built with `.no_proxy()`, its later request behavior
+    /// doesn't depend on `HTTP_PROXY` still being set).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Spec E14, `no_proxy` half: `HTTP_PROXY` in the broker's environment
+    /// must never redirect an outbound request to that proxy -- the
+    /// address that gets dialed must be the one the broker itself checked
+    /// against the deny-list, not whatever a proxy env var names. Proof:
+    /// point `HTTP_PROXY` at an address nothing listens on (so a request
+    /// that *did* honor it would fail to connect), then confirm a request
+    /// to a real local server still succeeds -- which is only possible if
+    /// the bogus proxy was never dialed.
+    #[tokio::test]
+    async fn no_proxy_ignores_http_proxy_env_var() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let app = axum::Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let client = {
+            let _guard = ENV_LOCK.lock().unwrap();
+            // Port 1 on loopback: nothing listens there, so honoring this
+            // proxy would fail the request outright.
+            std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
+            let client = build_http_client().unwrap();
+            std::env::remove_var("HTTP_PROXY");
+            client
+            // `_guard` drops here, before the `.await` below.
+        };
+        let resp = client.get(format!("http://{addr}/")).send().await;
+
+        let resp =
+            resp.expect("request must succeed -- it must never have gone via the bogus HTTP_PROXY");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    /// Spec E14, redirect half, at the level the shipped binary actually
+    /// builds its client. `tests/proxy.rs`'s
+    /// `a_redirect_from_upstream_is_returned_to_the_caller_unfollowed`
+    /// proves the broker as a whole never follows a redirect, but that
+    /// test exercises `spawn_broker`'s own client -- which, before this
+    /// fix round, was a separately hand-built `reqwest::Client` that
+    /// merely declared the same setting, not the client `main()` actually
+    /// constructs. Deleting `.redirect(Policy::none())` from
+    /// `build_http_client()` (or, now, from the
+    /// `hardened_client_builder()` it delegates to) would have left every
+    /// test in the workspace green. This test exercises `build_http_client`
+    /// directly, so a regression there is caught here regardless of
+    /// whether `spawn_broker`'s client construction ever drifts.
+    #[tokio::test]
+    async fn build_http_client_does_not_follow_a_redirect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "http://127.0.0.1:1/internal")],
+            )
+        });
+        tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let client = build_http_client().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(axum::http::header::LOCATION).unwrap(),
+            "http://127.0.0.1:1/internal"
+        );
+    }
 }
