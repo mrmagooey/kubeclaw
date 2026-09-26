@@ -165,7 +165,10 @@ kubectl create secret generic conduit-registration \
 # daemon, so the tcp-echo-ext block below rebuilds it here instead of
 # reusing that nested-daemon image (no k8s Pod ever pulls this image by
 # name, unlike capability-echo/channel-web/channel-matrix above, so it
-# never needed to exist in the nested daemon in the first place).
+# never needed to exist in the nested daemon in the first place). Any
+# future build of an image that Kubernetes schedules must go ABOVE this
+# unset; below it, docker targets the host daemon and the pod fails later
+# with ErrImageNeverPull.
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH MINIKUBE_ACTIVE_DOCKERD
 echo "== starting the external range-egress target on the profile's docker bridge =="
 docker rm -f range-target-ext >/dev/null 2>&1 || true
