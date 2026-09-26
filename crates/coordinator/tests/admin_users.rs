@@ -1,0 +1,760 @@
+//! Integration tests for the user admin routes (Task 15,
+//! docs/specs/2026-09-25-v2-registry-authz.md A16) and the A10 target-user
+//! dominance guard, which this task also adds to the existing
+//! `/admin/identities` link/unlink routes.
+//!
+//! Fixture helpers are copied from `tests/admin_roles.rs` (Task 13, the
+//! freshest model), per that file's own stated convention -- each file
+//! under `tests/` compiles as its own crate, so there is no shared
+//! `tests/support` module to import a common set of helpers from.
+
+use kubeclaw_broker::Catalog;
+use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+// -- fixture helpers, copied from admin_roles.rs's own stated convention --
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert local user");
+    PrincipalId(id)
+}
+
+async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(principal.0.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
+    spawn_admin_server_with_policy(pool.clone(), catalog, Arc::new(SqlPolicyEngine::new(pool)))
+        .await
+}
+
+/// Same as `spawn_admin_server`, but with a caller-supplied `PolicyEngine`
+/// -- lets a test swap in a wrapper that behaves like a real
+/// `SqlPolicyEngine` for `authorize` (so `require_admin_grant` still
+/// passes) while forcing `effective_grants` to fail, to exercise the
+/// target-user dominance guard's own error path.
+async fn spawn_admin_server_with_policy(
+    pool: PgPool,
+    catalog: Catalog,
+    policy: Arc<dyn PolicyEngine>,
+) -> std::net::SocketAddr {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        policy,
+        pool,
+        Arc::new(catalog),
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Delegates `authorize` to a real `SqlPolicyEngine` (so
+/// `require_admin_grant` still passes, using the real DB-backed grant
+/// check) but makes `effective_grants` fail unconditionally -- simulating a
+/// DB error inside a route's OWN `effective_grants` call (the target-user
+/// dominance guard), distinct from `SqlPolicyEngine`'s internal use of its
+/// own `effective_grants` inside `authorize`, which this wrapper leaves
+/// untouched by delegating the whole call.
+struct FailingEffectiveGrants {
+    inner: SqlPolicyEngine,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for FailingEffectiveGrants {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        self.inner.authorize(req).await
+    }
+
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        anyhow::bail!("simulated effective_grants failure")
+    }
+}
+
+async fn login(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    username: &str,
+    password: &str,
+) -> String {
+    client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&json!({ "type": "local", "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn password_hash_of(pool: &PgPool, username: &str) -> Option<String> {
+    sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// -- end shared fixture --
+
+/// (t1) An `admin:users`-only actor cannot reset the bootstrap admin's
+/// password -- 403, and the admin's password hash is unchanged. A
+/// superuser (holding the literal `admin:*` grant) doing the same succeeds.
+/// Mutation that must make this fail: delete the `not_dominated` check from
+/// `set_password_route` (verified directly against the handler: temporarily
+/// replacing the guard's `if let Some(err) = ... { return Err(...) }` with
+/// nothing made `set_password_target_guard_refuses_reset_of_a_more_privileged_admin`
+/// fail with `assertion `left == right` failed ... left: 204, right: 403`,
+/// restored immediately after).
+#[tokio::test]
+async fn set_password_target_guard_refuses_reset_of_a_more_privileged_admin() {
+    let (pool, _c) = test_pool().await;
+    let target = seed_local_user(&pool, "bootstrap-admin", "correct-horse-battery-14").await;
+    grant(&pool, &target, "admin", "admin:*").await;
+
+    let weak_actor = seed_local_user(&pool, "weak-admin", "correct-horse-battery-15").await;
+    grant(&pool, &weak_actor, "admin", "admin:users").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(&client, addr, "weak-admin", "correct-horse-battery-15").await;
+
+    let before_hash = password_hash_of(&pool, "bootstrap-admin").await;
+
+    let refused = client
+        .post(format!(
+            "http://{addr}/admin/users/bootstrap-admin/password"
+        ))
+        .bearer_auth(&weak_token)
+        .json(&json!({"password": "new-password-attempt-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let body = refused.text().await.unwrap();
+    assert!(
+        body.contains("admin") && body.contains("admin:*"),
+        "403 body must name the specific uncovered grant: {body}"
+    );
+
+    let after_hash = password_hash_of(&pool, "bootstrap-admin").await;
+    assert_eq!(
+        before_hash, after_hash,
+        "a refused set-password must not change the target's password hash"
+    );
+
+    // Positive control: a superuser resetting a non-superuser's password.
+    let superuser = seed_local_user(&pool, "root-admin", "correct-horse-battery-16").await;
+    grant(&pool, &superuser, "admin", "admin:*").await;
+    let root_token = login(&client, addr, "root-admin", "correct-horse-battery-16").await;
+    let allowed = client
+        .post(format!("http://{addr}/admin/users/weak-admin/password"))
+        .bearer_auth(&root_token)
+        .json(&json!({"password": "new-password-attempt-2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// User CREATE needs no guard (A10): a brand-new user has zero grants, so
+/// there is nothing for the actor to fail to dominate.
+#[tokio::test]
+async fn create_user_needs_no_dominance_guard() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "plain-user-admin", "correct-horse-battery-17").await;
+    grant(&pool, &actor, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "plain-user-admin",
+        "correct-horse-battery-17",
+    )
+    .await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "brand-new-user", "password": "a-fresh-password-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+}
+
+/// Creating a username that already exists is 409, and an invalid username
+/// (uppercase) or too-short password is 400.
+#[tokio::test]
+async fn create_user_maps_conflict_and_invalid_input() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "create-admin", "correct-horse-battery-33").await;
+    grant(&pool, &actor, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "create-admin", "correct-horse-battery-33").await;
+
+    let first = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "duplicate-user", "password": "a-fresh-password-2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::CREATED);
+
+    let dup = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "duplicate-user", "password": "a-fresh-password-3"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), reqwest::StatusCode::CONFLICT);
+
+    let bad_name = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "Not-Lowercase", "password": "a-fresh-password-4"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_name.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let short_password = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "short-pw-user", "password": "short"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short_password.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Control: no password at all creates a channel-only user.
+    let no_password = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "channel-only-user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_password.status(), reqwest::StatusCode::CREATED);
+}
+
+/// set-password on a username with no `user` row is 404.
+#[tokio::test]
+async fn set_password_on_an_unknown_username_is_404() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "sp-404-admin", "correct-horse-battery-34").await;
+    grant(&pool, &actor, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "sp-404-admin", "correct-horse-battery-34").await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/users/does-not-exist/password"))
+        .bearer_auth(&token)
+        .json(&json!({"password": "a-fresh-password-5"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        "",
+        "a 404 for an unknown username must reveal nothing else"
+    );
+}
+
+/// (t4) Setting a password on `anonymous` is refused with 409, even for a
+/// superuser -- `rbac::set_password`'s own unconditional guard, distinct
+/// from (and evaluated after) the A10 dominance guard: anonymous holds
+/// zero grants, so it is dominated by everyone, including an actor with no
+/// business touching it.
+#[tokio::test]
+async fn set_password_on_anonymous_is_409_even_for_a_superuser() {
+    let (pool, _c) = test_pool().await;
+    let superuser = seed_local_user(&pool, "anon-guard-admin", "correct-horse-battery-35").await;
+    grant(&pool, &superuser, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "anon-guard-admin",
+        "correct-horse-battery-35",
+    )
+    .await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/users/anonymous/password"))
+        .bearer_auth(&token)
+        .json(&json!({"password": "a-fresh-password-6"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+}
+
+/// (t5) A user created via `POST /admin/users` with a password can then log
+/// in through `/authenticate` with that same password; a user created
+/// WITHOUT a password cannot log in at all (there is no hash to check
+/// against).
+#[tokio::test]
+async fn a_created_user_can_authenticate_with_its_password_and_a_passwordless_user_cannot() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "t5-admin", "correct-horse-battery-36").await;
+    grant(&pool, &actor, "admin", "admin:users").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "t5-admin", "correct-horse-battery-36").await;
+
+    let create = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "freshly-logged-in", "password": "log-in-with-this-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+
+    let auth = client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&json!({"type": "local", "username": "freshly-logged-in", "password": "log-in-with-this-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.status(),
+        reqwest::StatusCode::OK,
+        "a created user must be able to log in with the password it was created with"
+    );
+
+    let create_no_pw = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "channel-only-2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_no_pw.status(), reqwest::StatusCode::CREATED);
+
+    let auth_no_pw = client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&json!({"type": "local", "username": "channel-only-2", "password": "anything-at-all-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        auth_no_pw.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a user created without a password must not be able to log in locally"
+    );
+}
+
+/// (t2) `admin:users` alone does not authorize linking a channel identity
+/// to a MORE privileged target -- 403. The same actor linking to a
+/// zero-grant user succeeds -- positive control isolating the refusal to
+/// the target's grants, not to `admin:users` itself. Mutation that must
+/// make this fail: delete the guard block from `link_identity_route`
+/// (verified directly against the handler: removing the `if let Some(target_id) = target_id { ... }`
+/// block made the FORBIDDEN assertion below fail with
+/// `assertion `left == right` failed ... left: 201, right: 403`, restored
+/// immediately after).
+#[tokio::test]
+async fn link_identity_target_guard_refuses_link_to_a_more_privileged_user() {
+    let (pool, _c) = test_pool().await;
+    let target = seed_local_user(&pool, "target-admin", "correct-horse-battery-18").await;
+    grant(&pool, &target, "admin", "admin:*").await;
+    let weak_actor = seed_local_user(&pool, "weak-linker", "correct-horse-battery-19").await;
+    grant(&pool, &weak_actor, "admin", "admin:users").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "weak-linker", "correct-horse-battery-19").await;
+
+    let refused = client
+        .post(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&token)
+        .json(&json!({"provider": "channel:matrix-1", "subject": "attacker-controlled-id", "username": "target-admin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Positive control: the same actor, linking to a zero-grant user, succeeds.
+    let zero_grant_user =
+        seed_local_user(&pool, "zero-grant-user", "correct-horse-battery-37").await;
+    let _ = zero_grant_user; // seeded only so the username exists
+    let allowed = client
+        .post(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&token)
+        .json(&json!({"provider": "channel:matrix-1", "subject": "attacker-controlled-id", "username": "zero-grant-user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::CREATED);
+}
+
+/// (t3) Unlink follows the same rule as link: an actor who does not
+/// dominate the CURRENT owner of a `(provider, subject)` link cannot remove
+/// it. Mutation that must make this fail: delete the guard block from
+/// `unlink_identity_route` (verified directly against the handler: removing
+/// the `if let Some(target_id) = ... { ... }` block made the FORBIDDEN
+/// assertion below fail with `assertion `left == right` failed ... left:
+/// 204, right: 403`, restored immediately after).
+#[tokio::test]
+async fn unlink_identity_target_guard_refuses_unlink_from_a_more_privileged_user() {
+    let (pool, _c) = test_pool().await;
+    let target = seed_local_user(&pool, "unlink-target-admin", "correct-horse-battery-38").await;
+    grant(&pool, &target, "admin", "admin:*").await;
+
+    // Link as the superuser itself first (any actor who dominates the
+    // target may create the link the weak actor will then try to remove).
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let target_token = login(
+        &client,
+        addr,
+        "unlink-target-admin",
+        "correct-horse-battery-38",
+    )
+    .await;
+    let link = client
+        .post(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&target_token)
+        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id", "username": "unlink-target-admin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link.status(), reqwest::StatusCode::CREATED);
+
+    let weak_actor = seed_local_user(&pool, "weak-unlinker", "correct-horse-battery-39").await;
+    grant(&pool, &weak_actor, "admin", "admin:users").await;
+    let weak_token = login(&client, addr, "weak-unlinker", "correct-horse-battery-39").await;
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&weak_token)
+        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Positive control: the dominating actor itself can unlink it.
+    let allowed = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&target_token)
+        .json(&json!({"provider": "channel:matrix-2", "subject": "some-subject-id"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// Controller ruling: every route in this family gets its own cross-kind
+/// 403 test with a positive control -- a principal holding only a
+/// DIFFERENT kind's grant (`admin:roles`) is refused with 403 on each
+/// route, and `admin:users` (or superuser, for the routes needing a
+/// dominated target) succeeds. Covers LIST, CREATE, set-password, link,
+/// unlink -- unlink runs last since it consumes the link the test creates.
+///
+/// Mutation-verified directly against the handlers: temporarily removing
+/// the `require_admin_grant` call from `create_user_route` and, separately,
+/// from `set_password_route`, each made this test fail (see the
+/// implementation report for the exact failing lines).
+#[tokio::test]
+async fn each_user_route_requires_admin_users_not_a_different_kind() {
+    let (pool, _c) = test_pool().await;
+
+    let wrong = seed_local_user(&pool, "wrong-kind-admin4", "correct-horse-battery-20").await;
+    grant(&pool, &wrong, "admin", "admin:roles").await;
+    let right = seed_local_user(&pool, "right-kind-admin4", "correct-horse-battery-40").await;
+    grant(&pool, &right, "admin", "admin:*").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let wrong_token = login(
+        &client,
+        addr,
+        "wrong-kind-admin4",
+        "correct-horse-battery-20",
+    )
+    .await;
+    let right_token = login(
+        &client,
+        addr,
+        "right-kind-admin4",
+        "correct-horse-battery-40",
+    )
+    .await;
+
+    // 1. GET /admin/users (LIST)
+    let list_wrong = client
+        .get(format!("http://{addr}/admin/users"))
+        .bearer_auth(&wrong_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        list_wrong.status(),
+        403,
+        "LIST: admin:roles alone must not authorize"
+    );
+    let list_right = client
+        .get(format!("http://{addr}/admin/users"))
+        .bearer_auth(&right_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_right.status(), 200, "LIST: admin:users must authorize");
+
+    // 2. POST /admin/users (CREATE)
+    let create_wrong = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&wrong_token)
+        .json(&json!({"username": "should-not-be-created"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        create_wrong.status(),
+        403,
+        "CREATE: admin:roles alone must not authorize"
+    );
+    let create_right = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&right_token)
+        .json(&json!({"username": "cross-kind-target", "password": "cross-kind-password-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        create_right.status(),
+        201,
+        "CREATE: admin:users must authorize"
+    );
+
+    // 3. POST /admin/users/:username/password (SET-PASSWORD)
+    let sp_wrong = client
+        .post(format!(
+            "http://{addr}/admin/users/cross-kind-target/password"
+        ))
+        .bearer_auth(&wrong_token)
+        .json(&json!({"password": "cross-kind-password-2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sp_wrong.status(),
+        403,
+        "SET-PASSWORD: admin:roles alone must not authorize"
+    );
+    let sp_right = client
+        .post(format!(
+            "http://{addr}/admin/users/cross-kind-target/password"
+        ))
+        .bearer_auth(&right_token)
+        .json(&json!({"password": "cross-kind-password-3"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        sp_right.status(),
+        204,
+        "SET-PASSWORD: admin:users must authorize"
+    );
+
+    // 4. POST /admin/identities (LINK)
+    let link_wrong = client
+        .post(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&wrong_token)
+        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject", "username": "cross-kind-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        link_wrong.status(),
+        403,
+        "LINK: admin:roles alone must not authorize"
+    );
+    let link_right = client
+        .post(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&right_token)
+        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject", "username": "cross-kind-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(link_right.status(), 201, "LINK: admin:users must authorize");
+
+    // 5. DELETE /admin/identities (UNLINK) -- last, consumes the link.
+    let unlink_wrong = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&wrong_token)
+        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unlink_wrong.status(),
+        403,
+        "UNLINK: admin:roles alone must not authorize"
+    );
+    let unlink_right = client
+        .delete(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&right_token)
+        .json(&json!({"provider": "channel:matrix-3", "subject": "cross-kind-subject"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unlink_right.status(),
+        204,
+        "UNLINK: admin:users must authorize"
+    );
+}
+
+/// Coverage gap (matching admin_roles.rs/admin_bindings.rs's own fix round
+/// 2): `FailingEffectiveGrants` delegates `authorize` to a real
+/// `SqlPolicyEngine` (so `require_admin_grant` still passes) but makes
+/// `effective_grants` always fail, simulating that error occurring
+/// specifically inside the target-user dominance guard. Both set-password
+/// and link must return 500 AND must not have written anything. Mutation
+/// that must make this fail: make either route's `effective_grants` `Err`
+/// arm fail open (proceed to write instead of returning 500).
+#[tokio::test]
+async fn effective_grants_failing_returns_500_and_writes_nothing_for_set_password_and_link() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "broken-grants-admin2", "correct-horse-battery-41").await;
+    grant(&pool, &actor, "admin", "admin:users").await;
+    seed_local_user(&pool, "broken-grants-target", "correct-horse-battery-42").await;
+
+    let before_hash = password_hash_of(&pool, "broken-grants-target").await;
+
+    let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
+        inner: SqlPolicyEngine::new(pool.clone()),
+    });
+    let addr =
+        spawn_admin_server_with_policy(pool.clone(), Catalog { entries: vec![] }, policy).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "broken-grants-admin2",
+        "correct-horse-battery-41",
+    )
+    .await;
+
+    let sp_resp = client
+        .post(format!(
+            "http://{addr}/admin/users/broken-grants-target/password"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"password": "should-never-be-set-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sp_resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let after_hash = password_hash_of(&pool, "broken-grants-target").await;
+    assert_eq!(
+        before_hash, after_hash,
+        "a 500 from a failed effective_grants must not have set the password"
+    );
+
+    let link_resp = client
+        .post(format!("http://{addr}/admin/identities"))
+        .bearer_auth(&token)
+        .json(&json!({"provider": "channel:matrix-4", "subject": "broken-grants-subject", "username": "broken-grants-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        link_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let linked: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2")
+            .bind("channel:matrix-4")
+            .bind("broken-grants-subject")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(
+        linked.is_none(),
+        "a 500 from a failed effective_grants must not have written the identity link"
+    );
+}

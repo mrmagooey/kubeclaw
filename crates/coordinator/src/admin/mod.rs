@@ -28,6 +28,7 @@ mod channel_instance_routes;
 pub(crate) mod escalation;
 mod registry_routes;
 mod role_routes;
+mod user_routes;
 mod validation;
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
@@ -105,7 +106,14 @@ impl AdminState {
 pub fn router(state: Arc<AdminState>) -> Router {
     Router::new()
         .route("/authenticate", post(authenticate))
-        .route("/admin/users", get(list_users))
+        .route(
+            "/admin/users",
+            get(list_users).post(user_routes::create_user_route),
+        )
+        .route(
+            "/admin/users/:username/password",
+            post(user_routes::set_password_route),
+        )
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
@@ -326,6 +334,33 @@ async fn link_identity_route(
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
+    // A10: target-user escalation guard. Resolve the target user (if any --
+    // an unknown username is left to identity::link_identity's own
+    // UnknownUsername -> 404 mapping below, unchanged) BEFORE linking:
+    // linking your own channel identity to a user you do not dominate is
+    // exactly the impersonation path A10 exists to close.
+    let target_id: Option<Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(&req.username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(target_id) = target_id {
+        let actor_grants = state
+            .policy
+            .effective_grants(principal)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let target_grants = state
+            .policy
+            .effective_grants(PrincipalId(target_id))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if escalation::not_dominated(&actor_grants, &target_grants).is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
     match identity::link_identity(&state.pool, &req.provider, &req.subject, &req.username).await {
         Ok(outcome) => {
             // Audit trail for every successful (or already-linked) call --
@@ -372,6 +407,31 @@ async fn unlink_identity_route(
 ) -> Result<StatusCode, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+
+    // A10, symmetric with link_identity_route: resolve who this (provider,
+    // subject) currently links to (if anyone -- no link means nothing to
+    // guard, identity::unlink_identity's own `Ok(false)` -> 404 mapping
+    // below is unchanged) and require the actor to dominate them before the
+    // link is removed.
+    if let Some(target_id) =
+        kubeclaw_store::resolve_principal(&state.pool, &req.provider, &req.subject)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        let actor_grants = state
+            .policy
+            .effective_grants(principal)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let target_grants = state
+            .policy
+            .effective_grants(target_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if escalation::not_dominated(&actor_grants, &target_grants).is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
 
     match identity::unlink_identity(&state.pool, &req.provider, &req.subject).await {
         Ok(true) => {
