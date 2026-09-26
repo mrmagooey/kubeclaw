@@ -313,11 +313,29 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     }
 
     // Step 3: a role granting invoke, plus the narrow ceiling role.
+    //
+    // No "credential:echo-passthrough" permission here (the brief and the
+    // task instructions both called for one) -- dropped after a real
+    // failure against the live cluster: `kubeclaw_store::rbac::
+    // valid_resource_string`'s `safe_charset` allows only
+    // `[a-z0-9_]`, which rejects the hyphen in "echo-passthrough" outright
+    // (`"credential:echo-passthrough" is not a valid resource string`,
+    // 400 from `PUT /admin/roles/:name`), so this permission cannot be
+    // expressed through the admin API at all for this credential id. And
+    // it would be unnecessary even if it could: `run_one_tool_call`
+    // (crates/coordinator/src/turn/mod.rs) only calls `authorize_tool`
+    // (`tool:<name>`) before dispatch, and `JobRunner::run` (crates/
+    // coordinator/src/jobs/k8s.rs) mints the capability token from the
+    // tool manifest's own declared `credentials` unconditionally -- no
+    // `credential:*` RBAC check exists anywhere on this path. The only
+    // place `credential:<id>` grants are written at all is `seed-e2e-
+    // fixture`'s own direct-SQL `grant_resource` helper (kubeclaw-
+    // coordinator.rs), which bypasses `valid_resource_string` entirely and
+    // is exactly what this suite exists to NOT depend on.
     let dod_user_role = write_json_file(
         "dod-user-role",
         &serde_json::json!({"permissions": [
-            {"verb": "invoke", "resource": "tool:*"},
-            {"verb": "invoke", "resource": "credential:echo-passthrough"}
+            {"verb": "invoke", "resource": "tool:*"}
         ]}),
     );
     cleanup.files.push(dod_user_role.clone());
@@ -340,8 +358,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     let dod_ceiling_role = write_json_file(
         "dod-ceiling-role",
         &serde_json::json!({"permissions": [
-            {"verb": "invoke", "resource": "tool:dod_probe"},
-            {"verb": "invoke", "resource": "credential:echo-passthrough"}
+            {"verb": "invoke", "resource": "tool:dod_probe"}
         ]}),
     );
     cleanup.files.push(dod_ceiling_role.clone());
@@ -446,24 +463,64 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         &credential_file,
     )?;
 
+    // Sent on a background thread, polling `job_names()` concurrently while
+    // it's in flight -- found necessary against the live cluster, and a
+    // real disagreement with the brief and this task's own instructions
+    // (both assumed the Job would still be there to inspect once the
+    // synchronous `/message` call returned): the coordinator's own
+    // `JobCleanupGuard` (crates/coordinator/src/jobs/k8s.rs) reaps a
+    // finished Job -- and its capability-token Secret -- via a detached
+    // background task the INSTANT `JobRunner::run` returns, which happens
+    // well before this HTTP call gets a response back (there is still a
+    // second LLM round trip afterward to summarize the tool result into
+    // the rendered reply). A first attempt confirmed this empirically: a
+    // foreground send followed by a `job_names()` diff reported "no new
+    // Job appeared" every time, even though the turn had plainly succeeded
+    // (`done: true`). `e2e/tests/turn.rs`'s own main test hits the
+    // identical race and, per its inline comment, deliberately never
+    // asserts success via `kubectl get job` for exactly this reason ("a
+    // test that fails because the product worked promptly is worse than
+    // no test") -- proving the Job was dispatched with the right image
+    // (below) still needs to observe it before the reaper wins, so that
+    // part is polled for concurrently; proving it ran to SUCCESS is done
+    // afterward from the rendered reply instead, the same way turn.rs does.
     let jobs_before = job_names()?;
-    let client = reqwest::blocking::Client::new();
-    let resp = client
-        .post(format!("http://{}/message", adapter.http_addr))
-        .json(&serde_json::json!({
-            "user": "alice-native", "conversation": "conv-dod",
-            "text": "CALL_TOOL:dod_probe:{\"path\":\"/get\"}",
-            "idempotency_key": "dod-turn-1"
-        }))
-        .timeout(Duration::from_secs(60))
-        .send()
-        .context("POST /message (dod_probe) failed")?;
-    assert!(
-        resp.status().is_success(),
-        "channel-http returned {}",
-        resp.status()
-    );
-    let body = resp.text().context("reading SSE body")?;
+    let http_addr = adapter.http_addr.clone();
+    let sender = std::thread::spawn(move || -> Result<(reqwest::StatusCode, String)> {
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("http://{http_addr}/message"))
+            .json(&serde_json::json!({
+                "user": "alice-native", "conversation": "conv-dod",
+                "text": "CALL_TOOL:dod_probe:{\"path\":\"/get\"}",
+                "idempotency_key": "dod-turn-1"
+            }))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .context("POST /message (dod_probe) failed")?;
+        let status = resp.status();
+        let body = resp.text().context("reading SSE body")?;
+        Ok((status, body))
+    });
+
+    let job_poll_deadline = Instant::now() + Duration::from_secs(45);
+    let mut dispatched_image: Option<String> = None;
+    while Instant::now() < job_poll_deadline && !sender.is_finished() {
+        if let Some(name) = job_names()?.iter().find(|j| !jobs_before.contains(j)) {
+            // Best-effort: `job_image` can itself lose the race to the
+            // reaper between `job_names()` seeing the name and this read --
+            // `dispatched_image` staying `None` is handled below, not
+            // propagated as a hard `?` error here.
+            dispatched_image = job_image(name).ok();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let (status, body) = sender
+        .join()
+        .expect("the dod_probe sender thread panicked")?;
+    assert!(status.is_success(), "channel-http returned {status}");
     let events = parse_sse_events(&body);
     let done = events
         .last()
@@ -473,46 +530,48 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         "final rendered event wasn't done:true: {events:#?}"
     );
 
-    let jobs_after = job_names()?;
-    let new_job = jobs_after
-        .iter()
-        .find(|j| !jobs_before.contains(j))
-        .unwrap_or_else(|| panic!("no new Job appeared for dod_probe"));
-    let dispatched_image = job_image(new_job)?;
+    let dispatched_image = dispatched_image.unwrap_or_else(|| {
+        panic!(
+            "no new Job was observed for dod_probe before the coordinator's JobCleanupGuard \
+             could have reaped it -- either it never dispatched, or this poll lost the race"
+        )
+    });
     assert_eq!(
         dispatched_image, tool_image,
         "the dispatched Job's image must be the registry-addon digest ref, proving the full \
          production path with no relaxation"
     );
 
-    // The Job must run to SUCCESS, not merely be created -- this is what
-    // distinguishes this e2e from cycle 1's registry.rs (which only
-    // proved the Job spec carried the registered image; the Job never ran
-    // there, since it pointed at an unreachable repo).
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if job_succeeded(new_job)? {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!("Job {new_job} never reported succeeded=1 within 30s");
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-
     // The reply carries the tool result: fake-llm's `last_message_has_tool_result`
     // rule turns a successful tool_result into "tool result received: <content>".
+    // This -- not `kubectl get job`'s `status.succeeded` (see above) -- is
+    // what proves the Job ran to SUCCESS, not merely got created: the
+    // rendered content also carries go-httpbin's own `url` field (echo-
+    // upstream, `e2e/manifests/echo-upstream.yaml`, fronted by the broker's
+    // `echo-passthrough` catalog entry), the same fingerprint `turn.rs`'s
+    // `full_turn_calls_fake_llm_and_a_real_tool_job_then_renders_the_reply`
+    // trusts -- a bare `isError` failure result would never contain it.
     let reply_text = done["text"].as_str().unwrap_or_default();
     assert!(
         reply_text.contains("tool result received"),
         "the reply must carry the tool's own result, not just a bare done:true: {reply_text:?}"
+    );
+    assert!(
+        reply_text.to_lowercase().contains("url"),
+        "the summarised tool result doesn't look like it came from a real, successful upstream \
+         call (go-httpbin's /get response always echoes a 'url' field): {reply_text:?}"
     );
 
     // Step 6 (ceiling negative control): dod_other is allowed by alice's
     // OWN role (tool:*) but NOT by the channel's ceiling (dod-ceiling
     // only grants dod_probe) -- it must be INVISIBLE (step 6 of the turn
     // loop never puts it in the visible list), reported as "unknown tool",
-    // never dispatched, in the SAME conversation.
+    // never dispatched, in the SAME conversation. Neither this nor the
+    // anonymous control below ever dispatches a Job, so there is no
+    // reaper race to poll around -- a plain foreground blocking send (with
+    // its own client, since the dod_probe client above was moved into its
+    // sender thread) is enough for both.
+    let client = reqwest::blocking::Client::new();
     let jobs_before_ceiling = job_names()?;
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))
