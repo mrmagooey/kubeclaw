@@ -52,9 +52,10 @@ const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 /// file it writes, built as a Drop guard (rather than cleanup calls at the
 /// end of the test) so it fires on a panic partway through too. Every op
 /// inside `drop` is a `let _ =` -- cleanup must never itself panic or mask
-/// the real assertion failure. Names are unique to this suite (the
-/// `dod`/`http-dod` prefix), so this can never collide with another
-/// suite's fixture rows.
+/// the real assertion failure. Names are unique to this suite (a `dod`
+/// prefix throughout: user `dod-alice`, instance `dod-http`, roles
+/// `dod-user`/`dod-ceiling`, tools `dod_probe`/`dod_other`), so this can
+/// never collide with another suite's fixture rows.
 struct Cleanup {
     admin_binary: std::path::PathBuf,
     admin_addr: String,
@@ -75,7 +76,7 @@ impl Drop for Cleanup {
                 "--subject-kind",
                 "user",
                 "--subject",
-                "alice",
+                "dod-alice",
                 "--token",
                 &self.token,
             ],
@@ -92,7 +93,7 @@ impl Drop for Cleanup {
                 "--subject-kind",
                 "channel_instance",
                 "--subject",
-                "http-dod",
+                "dod-http",
                 "--token",
                 &self.token,
             ],
@@ -104,7 +105,7 @@ impl Drop for Cleanup {
             &[
                 "unlink-identity",
                 "--provider",
-                "channel:http-dod",
+                "channel:dod-http",
                 "--subject",
                 "alice-native",
                 "--token",
@@ -146,7 +147,7 @@ impl Drop for Cleanup {
             &[
                 "channel-instance",
                 "delete",
-                "http-dod",
+                "dod-http",
                 "--token",
                 &self.token,
             ],
@@ -170,6 +171,98 @@ impl Drop for Cleanup {
             let _ = std::fs::remove_file(file);
         }
     }
+}
+
+/// Sends `body` to `POST {http_addr}/message` on a background thread while
+/// polling `job_names()` concurrently for as long as the request is in
+/// flight, plus a short grace period afterward, returning every Job name
+/// observed that was not already in `jobs_before` -- paired with its image
+/// AT THE MOMENT it was first seen (best-effort: `job_image` can itself
+/// lose the race to the reaper between a name appearing in `job_names()`
+/// and this read, so a `None` there is not itself a failure of this
+/// function -- a caller that needs the image, like dod_probe's positive
+/// control below, turns a `None` into its own hard failure).
+///
+/// Exists because the coordinator's own `JobCleanupGuard`
+/// (crates/coordinator/src/jobs/k8s.rs) reaps a finished Job -- and its
+/// capability-token Secret -- via a detached background task the INSTANT
+/// `JobRunner::run` returns, well before this HTTP call ever gets a
+/// response (there is still a second LLM round trip afterward to
+/// summarize the tool result into the rendered reply). A `job_names()`
+/// diff taken only before and after the response, as this suite's first
+/// two live-cluster fix rounds each initially did, can therefore miss a
+/// Job that was created AND reaped entirely inside that window --
+/// invisible for the positive control (which failed loudly: "no new Job
+/// appeared"), but silently WRONG for a negative control expecting no
+/// Job, which would read "no new job" whether or not a regression had
+/// actually dispatched and reaped one. Fix round 1's quality review caught
+/// exactly that: Step 6/7's own foreground-diff checks were reading too
+/// late to ever catch the regression they exist to catch, and Step 7 had
+/// no other assertion backing it up at all -- a failed measurement that
+/// silently reports a passing value.
+///
+/// Any `job_names()` error during the poll is propagated via `?`
+/// immediately -- never read as "no jobs", which would make a real
+/// cluster/kubectl problem indistinguishable from a genuinely clean run.
+type JobSighting = (String, Option<String>);
+
+fn send_and_watch_for_jobs(
+    http_addr: &str,
+    body: serde_json::Value,
+    jobs_before: &[String],
+) -> Result<(reqwest::StatusCode, String, Vec<JobSighting>)> {
+    let http_addr = http_addr.to_string();
+    let sender = std::thread::spawn(move || -> Result<(reqwest::StatusCode, String)> {
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("http://{http_addr}/message"))
+            .json(&body)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .context("POST /message failed")?;
+        let status = resp.status();
+        let text = resp.text().context("reading SSE body")?;
+        Ok((status, text))
+    });
+
+    let mut seen: Vec<(String, Option<String>)> = Vec::new();
+    // An overall safety ceiling well past the sender's own 60s HTTP
+    // timeout, so this loop can never spin forever even if `sender`
+    // somehow never reports finished.
+    let overall_deadline = Instant::now() + Duration::from_secs(90);
+    let mut grace_deadline: Option<Instant> = None;
+    loop {
+        for name in job_names()? {
+            if !jobs_before.contains(&name) && !seen.iter().any(|(n, _)| n == &name) {
+                let image = job_image(&name).ok();
+                seen.push((name, image));
+            }
+        }
+        if sender.is_finished() {
+            // A short grace period past the response, not an immediate
+            // break: a Job dispatched right as the reply is being
+            // rendered must still get at least one more poll tick.
+            let deadline =
+                *grace_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if Instant::now() >= overall_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A thread panic keeps its own message (e2e/tests/registry.rs's own
+    // pattern for its background sender), rather than the `.expect(...)`
+    // wrapper this suite used before fix round 1, which would have
+    // replaced a real panic message with a generic one.
+    let (status, text) = match sender.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }?;
+    Ok((status, text, seen))
 }
 
 #[test]
@@ -197,9 +290,9 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // user_id -> "user"(id) ON DELETE CASCADE), so this suite can always
     // start from a clean slate under its own names without touching any
     // other suite's fixture.
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'alice'"#)?;
+    psql_scalar(r#"DELETE FROM "user" WHERE username = 'dod-alice'"#)?;
     psql_scalar("DELETE FROM role WHERE name IN ('dod-user', 'dod-ceiling')")?;
-    psql_scalar("DELETE FROM channel_instance WHERE id = 'http-dod'")?;
+    psql_scalar("DELETE FROM channel_instance WHERE id = 'dod-http'")?;
 
     let (ok, token, stderr) = run_admin_cli(
         &admin_binary,
@@ -256,7 +349,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // bound in Step 4 below -- capture the minted credential.
     let instance_file = write_json_file(
         "instance",
-        &serde_json::json!({"id": "http-dod", "type": "http-dod-type", "config": {}}),
+        &serde_json::json!({"id": "dod-http", "type": "http-dod-type", "config": {}}),
     );
     cleanup.files.push(instance_file.clone());
     let (ok, out, stderr) = run_admin_cli(
@@ -382,10 +475,17 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     let (ok, _out, stderr) = run_admin_cli(
         &admin_binary,
         &admin_addr,
-        &["user", "create", "--username", "alice", "--token", &token],
+        &[
+            "user",
+            "create",
+            "--username",
+            "dod-alice",
+            "--token",
+            &token,
+        ],
         None,
     )?;
-    assert!(ok, "create user alice must succeed, stderr: {stderr}");
+    assert!(ok, "create user dod-alice must succeed, stderr: {stderr}");
 
     let (ok, _out, stderr) = run_admin_cli(
         &admin_binary,
@@ -398,13 +498,16 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
             "--subject-kind",
             "user",
             "--subject",
-            "alice",
+            "dod-alice",
             "--token",
             &token,
         ],
         None,
     )?;
-    assert!(ok, "bind dod-user -> alice must succeed, stderr: {stderr}");
+    assert!(
+        ok,
+        "bind dod-user -> dod-alice must succeed, stderr: {stderr}"
+    );
 
     let (ok, _out, stderr) = run_admin_cli(
         &admin_binary,
@@ -417,7 +520,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
             "--subject-kind",
             "channel_instance",
             "--subject",
-            "http-dod",
+            "dod-http",
             "--token",
             &token,
         ],
@@ -425,7 +528,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     )?;
     assert!(
         ok,
-        "bind dod-ceiling -> http-dod must succeed, stderr: {stderr}"
+        "bind dod-ceiling -> dod-http must succeed, stderr: {stderr}"
     );
 
     let (ok, _out, stderr) = run_admin_cli(
@@ -434,11 +537,11 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         &[
             "link-identity",
             "--provider",
-            "channel:http-dod",
+            "channel:dod-http",
             "--subject",
             "alice-native",
             "--username",
-            "alice",
+            "dod-alice",
             "--token",
             &token,
         ],
@@ -446,7 +549,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     )?;
     assert!(
         ok,
-        "link identity alice-native -> alice must succeed, stderr: {stderr}"
+        "link identity alice-native -> dod-alice must succeed, stderr: {stderr}"
     );
 
     // Step 5: start channel-http with the minted credential and send the
@@ -459,67 +562,24 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     let adapter = ChannelHttpProcess::start(
         &channel_binary,
         &coordinator_addr,
-        "http-dod",
+        "dod-http",
         &credential_file,
     )?;
 
-    // Sent on a background thread, polling `job_names()` concurrently while
-    // it's in flight -- found necessary against the live cluster, and a
-    // real disagreement with the brief and this task's own instructions
-    // (both assumed the Job would still be there to inspect once the
-    // synchronous `/message` call returned): the coordinator's own
-    // `JobCleanupGuard` (crates/coordinator/src/jobs/k8s.rs) reaps a
-    // finished Job -- and its capability-token Secret -- via a detached
-    // background task the INSTANT `JobRunner::run` returns, which happens
-    // well before this HTTP call gets a response back (there is still a
-    // second LLM round trip afterward to summarize the tool result into
-    // the rendered reply). A first attempt confirmed this empirically: a
-    // foreground send followed by a `job_names()` diff reported "no new
-    // Job appeared" every time, even though the turn had plainly succeeded
-    // (`done: true`). `e2e/tests/turn.rs`'s own main test hits the
-    // identical race and, per its inline comment, deliberately never
-    // asserts success via `kubectl get job` for exactly this reason ("a
-    // test that fails because the product worked promptly is worse than
-    // no test") -- proving the Job was dispatched with the right image
-    // (below) still needs to observe it before the reaper wins, so that
-    // part is polled for concurrently; proving it ran to SUCCESS is done
-    // afterward from the rendered reply instead, the same way turn.rs does.
+    // `send_and_watch_for_jobs` (defined above) is what makes this safe
+    // against `JobCleanupGuard`'s reaper race -- see its own doc comment
+    // for the full reasoning, confirmed empirically against the live
+    // cluster in this suite's earlier fix rounds.
     let jobs_before = job_names()?;
-    let http_addr = adapter.http_addr.clone();
-    let sender = std::thread::spawn(move || -> Result<(reqwest::StatusCode, String)> {
-        let client = reqwest::blocking::Client::new();
-        let resp = client
-            .post(format!("http://{http_addr}/message"))
-            .json(&serde_json::json!({
-                "user": "alice-native", "conversation": "conv-dod",
-                "text": "CALL_TOOL:dod_probe:{\"path\":\"/get\"}",
-                "idempotency_key": "dod-turn-1"
-            }))
-            .timeout(Duration::from_secs(60))
-            .send()
-            .context("POST /message (dod_probe) failed")?;
-        let status = resp.status();
-        let body = resp.text().context("reading SSE body")?;
-        Ok((status, body))
-    });
-
-    let job_poll_deadline = Instant::now() + Duration::from_secs(45);
-    let mut dispatched_image: Option<String> = None;
-    while Instant::now() < job_poll_deadline && !sender.is_finished() {
-        if let Some(name) = job_names()?.iter().find(|j| !jobs_before.contains(j)) {
-            // Best-effort: `job_image` can itself lose the race to the
-            // reaper between `job_names()` seeing the name and this read --
-            // `dispatched_image` staying `None` is handled below, not
-            // propagated as a hard `?` error here.
-            dispatched_image = job_image(name).ok();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    let (status, body) = sender
-        .join()
-        .expect("the dod_probe sender thread panicked")?;
+    let (status, body, seen_jobs) = send_and_watch_for_jobs(
+        &adapter.http_addr,
+        serde_json::json!({
+            "user": "alice-native", "conversation": "conv-dod",
+            "text": "CALL_TOOL:dod_probe:{\"path\":\"/get\"}",
+            "idempotency_key": "dod-turn-1"
+        }),
+        &jobs_before,
+    )?;
     assert!(status.is_success(), "channel-http returned {status}");
     let events = parse_sse_events(&body);
     let done = events
@@ -530,12 +590,16 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         "final rendered event wasn't done:true: {events:#?}"
     );
 
-    let dispatched_image = dispatched_image.unwrap_or_else(|| {
-        panic!(
-            "no new Job was observed for dod_probe before the coordinator's JobCleanupGuard \
-             could have reaped it -- either it never dispatched, or this poll lost the race"
-        )
-    });
+    let dispatched_image = seen_jobs
+        .first()
+        .and_then(|(_, image)| image.clone())
+        .unwrap_or_else(|| {
+            panic!(
+                "no new Job was observed for dod_probe before the coordinator's \
+                 JobCleanupGuard could have reaped it -- either it never dispatched, or \
+                 this poll lost the race"
+            )
+        });
     assert_eq!(
         dispatched_image, tool_image,
         "the dispatched Job's image must be the registry-addon digest ref, proving the full \
@@ -544,10 +608,10 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
 
     // The reply carries the tool result: fake-llm's `last_message_has_tool_result`
     // rule turns a successful tool_result into "tool result received: <content>".
-    // This -- not `kubectl get job`'s `status.succeeded` (see above) -- is
-    // what proves the Job ran to SUCCESS, not merely got created: the
-    // rendered content also carries go-httpbin's own `url` field (echo-
-    // upstream, `e2e/manifests/echo-upstream.yaml`, fronted by the broker's
+    // This -- not `kubectl get job`'s `status.succeeded` -- is what proves
+    // the Job ran to SUCCESS, not merely got created: the rendered content
+    // also carries go-httpbin's own `url` field (echo-upstream,
+    // `e2e/manifests/echo-upstream.yaml`, fronted by the broker's
     // `echo-passthrough` catalog entry), the same fingerprint `turn.rs`'s
     // `full_turn_calls_fake_llm_and_a_real_tool_job_then_renders_the_reply`
     // trusts -- a bare `isError` failure result would never contain it.
@@ -563,28 +627,29 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     );
 
     // Step 6 (ceiling negative control): dod_other is allowed by alice's
-    // OWN role (tool:*) but NOT by the channel's ceiling (dod-ceiling
-    // only grants dod_probe) -- it must be INVISIBLE (step 6 of the turn
-    // loop never puts it in the visible list), reported as "unknown tool",
-    // never dispatched, in the SAME conversation. Neither this nor the
-    // anonymous control below ever dispatches a Job, so there is no
-    // reaper race to poll around -- a plain foreground blocking send (with
-    // its own client, since the dod_probe client above was moved into its
-    // sender thread) is enough for both.
-    let client = reqwest::blocking::Client::new();
+    // OWN role (tool:*) but NOT by the channel's ceiling (dod-ceiling only
+    // grants dod_probe) -- it must be INVISIBLE (step 6 of the turn loop
+    // never puts it in the visible list), reported as "unknown tool",
+    // never dispatched, in the SAME conversation. This DOES need the same
+    // concurrent poll dod_probe above uses, not a plain before/after diff:
+    // a foreground `job_names()` diff taken only before the send and after
+    // the response returns would read "no new Job" whether or not a
+    // regression actually dispatched (and had reaped) one -- it would only
+    // ever be caught by the reply-text check below, which is a coincidence
+    // of THIS regression shape, not a property of the diff itself. (Fix
+    // round 1's quality review caught this reasoning as backwards in an
+    // earlier draft of this comment.)
     let jobs_before_ceiling = job_names()?;
-    let resp = client
-        .post(format!("http://{}/message", adapter.http_addr))
-        .json(&serde_json::json!({
+    let (status, body, seen_jobs_ceiling) = send_and_watch_for_jobs(
+        &adapter.http_addr,
+        serde_json::json!({
             "user": "alice-native", "conversation": "conv-dod",
             "text": "CALL_TOOL:dod_other:{\"path\":\"/get\"}",
             "idempotency_key": "dod-turn-2"
-        }))
-        .timeout(Duration::from_secs(30))
-        .send()
-        .context("POST /message (dod_other, ceiling control) failed")?;
-    assert!(resp.status().is_success());
-    let body = resp.text().context("reading SSE body")?;
+        }),
+        &jobs_before_ceiling,
+    )?;
+    assert!(status.is_success());
     let events = parse_sse_events(&body);
     let done = events
         .last()
@@ -595,31 +660,60 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         "dod_other must be reported invisible under the channel's ceiling, even though alice's \
          own role allows tool:*: {text:?}"
     );
-    let jobs_after_ceiling = job_names()?;
-    assert_eq!(
-        jobs_before_ceiling, jobs_after_ceiling,
-        "no new Job may appear for a tool outside the channel's ceiling"
+    assert!(
+        seen_jobs_ceiling.is_empty(),
+        "no new Job may appear for a tool outside the channel's ceiling, observed: {seen_jobs_ceiling:?}"
     );
 
     // Step 7 (grant negative control): an unlinked sender resolves to the
-    // built-in zero-grant anonymous principal -- no Job either, for a
-    // tool that WOULD be visible under the ceiling.
+    // built-in zero-grant anonymous principal. Real wording confirmed
+    // against the coordinator's own turn path rather than assumed (fix
+    // round 1's instructions expected "unknown tool", the same wording
+    // Step 6 gets -- the real code disagrees, so this follows the real
+    // code): `run_turn_body`'s Step 5 quota gate runs BEFORE Step 6's
+    // tool-visibility check, and `kubeclaw_coordinator::quota::
+    // check_and_consume` has a deliberate, documented fail-closed carve-out
+    // for exactly `ANONYMOUS_PRINCIPAL` with no provisioned quota bucket
+    // (principal or channel) -- unlike a named principal, which defaults
+    // to unrestricted when unprovisioned (ponytail comment in quota.rs).
+    // So an unlinked sender's turn never reaches the tool loop at all; it
+    // is denied with a `QuotaExceeded` error, wrapped as `WireError { code:
+    // "turn_error", message: "quota exceeded; retry after <N>s" }`
+    // (`crates/coordinator/src/channel/sink.rs`), which the reference
+    // channel-http adapter renders into the SSE `text` field verbatim via
+    // `{error:?}` when an error is present (`error.unwrap_or(text)` in
+    // `reference/channel-http/src/main.rs`) -- confirmed empirically
+    // against the live cluster, not guessed. Before fix round 1 this step
+    // had ONLY the before/after Job diff backing it, taken too late to
+    // ever catch a regression that dispatches and gets reaped inside the
+    // request window -- a failed measurement silently reporting a passing
+    // value. Now it gets both the same concurrent poll Step 6 uses AND a
+    // reply-text assertion of its own.
     let jobs_before_anon = job_names()?;
-    let resp = client
-        .post(format!("http://{}/message", adapter.http_addr))
-        .json(&serde_json::json!({
+    let (status, body, seen_jobs_anon) = send_and_watch_for_jobs(
+        &adapter.http_addr,
+        serde_json::json!({
             "user": "totally-unlinked-sender", "conversation": "conv-dod-anon",
             "text": "CALL_TOOL:dod_probe:{\"path\":\"/get\"}",
             "idempotency_key": "dod-turn-3"
-        }))
-        .timeout(Duration::from_secs(30))
-        .send()
-        .context("POST /message (anonymous control) failed")?;
-    assert!(resp.status().is_success());
-    let jobs_after_anon = job_names()?;
-    assert_eq!(
-        jobs_before_anon, jobs_after_anon,
-        "an unlinked (anonymous) sender must never get a Job dispatched"
+        }),
+        &jobs_before_anon,
+    )?;
+    assert!(status.is_success());
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events at all: {body}"));
+    let text = done["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("turn_error") && text.contains("quota exceeded"),
+        "an unlinked (anonymous) sender must be denied at the quota gate (no provisioned \
+         bucket for the built-in anonymous principal, crates/coordinator/src/quota.rs's \
+         fail-closed rule) before the turn loop ever reaches dod_probe: {text:?}"
+    );
+    assert!(
+        seen_jobs_anon.is_empty(),
+        "an unlinked (anonymous) sender must never get a Job dispatched, observed: {seen_jobs_anon:?}"
     );
 
     Ok(())
