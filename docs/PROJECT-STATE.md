@@ -78,16 +78,16 @@ Plus a follow-up that shaped the whole security design:
 | **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
 | **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
 | **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Merged to `v2`** at `ed63ee7` |
-| **Registry cycle 1** | Manifest registration: admin REST + `kubeclaw-admin registry` for tool/capability/channel manifests (`docs/specs/2026-09-24-v2-registry-manifests.md`) | **Complete on `feat/v2-registry`** (not yet merged to `v2` — cycle 2 is a hard pre-condition, see §5g) |
+| **Registry (cycles 1+2)** | Manifest registration + authorization administration (`docs/specs/2026-09-24-v2-registry-manifests.md`, `docs/specs/2026-09-25-v2-registry-authz.md`) | **Merged to `v2`** |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **704 workspace tests** (1 ignored), 0 failures
+- **871 workspace tests** (1 ignored), 0 failures
   (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured
-  2026-09-25 on `sdd/registry` at `f92f8fe`; was 657 at M2d part 3)
-- **24 e2e tests** across 9 suites: `capability` (2), `context` (1, added
+  2026-09-25 on `sdd/registry` at `fe03c9b`; was 704 at registry cycle 1)
+- **28 e2e tests** across 11 suites: `capability` (2), `context` (1, added
   with context-window management), `egress` (4), `findings` (1, added with
   M2d part 2), `identity` (3), `matrix` (1, added with M2d part 1),
   `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path
@@ -97,8 +97,16 @@ Plus a follow-up that shaped the whole security design:
   surfaced to the caller and never dialled, and the fail-closed startup
   refusal with its recovery control), `registry` (1, added with registry
   cycle 1 — a turn dispatches a Job pinned to an image registered through
-  `kubeclaw-admin`, and the admin API refuses an `:e2e` tag), `turn` (3);
-  all 24 passed on 2026-09-25
+  `kubeclaw-admin`, and the admin API refuses an `:e2e` tag),
+  `registry_addon` (3, added with registry cycle 2: the minikube registry
+  addon resolves a pushed tag to a digest-pinned ref, plus registry-tag
+  validation), `registry_authz_dod` (1, added with registry cycle 2: the
+  milestone definition of done, run entirely through `kubeclaw-admin` with
+  no fixture — a channel type and an instance with a narrow ceiling, a
+  tool, a role granting invoke on it, a created and bound user, a message,
+  and the tool dispatched — plus negative controls: a tool outside the
+  ceiling is invisible, and an unlinked sender is refused at the quota
+  gate), `turn` (3); all 28 passed on 2026-09-26 at `27fcff3`
 - **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
   `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
   `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
@@ -471,7 +479,8 @@ bugs** — they were decided deliberately.
 
 ### From registry cycle 1, `docs/specs/2026-09-24-v2-registry-manifests.md` §6
 41. Cycle 1 alone is not usable in production; addressed by not merging to
-    `v2` until cycle 2 lands (see §5g).
+    `v2` until cycle 2 lands (see §5g) (resolved: both cycles merged to
+    `v2` together).
 42. `PUT` can widen an existing tool's credentials with the same grant that
     registers one; mitigated by an old/new credential-set log line on
     update.
@@ -721,7 +730,14 @@ Verified at `fe03c9b`:
 - The DoD e2e itself
   (`the_milestone_definition_of_done_runs_with_no_fixture_at_all`) passes
   live at `fe03c9b`, controller-reproduced: 1 passed.
-- Full e2e suite: <<E2E_RESULT>>
+- Full e2e suite: 28 passed, 0 failed across 11 suites at `27fcff3`
+  (2026-09-26). The first full run at `3237c66` failed the DoD's
+  anonymous-refusal step because `matrix.rs` leaked a global anonymous
+  `llm_turn` quota bucket into the shared Postgres. That was a harness
+  isolation bug, not a product defect: the sender was still refused, one
+  gate later, and no Job was dispatched. Fixed in `27fcff3`: matrix now
+  cleans up its seeded buckets, and the DoD asserts that no anonymous
+  bucket leaked before Step 7.
 - Cycle 2 scope: 52 commits since cycle 1's `ce2afff` (63 files changed,
   +19859/-193); whole milestone vs `v2` (`ed63ee7`) before docs: 76
   commits, 81 files changed, +27199/-275.
@@ -761,10 +777,15 @@ Worth keeping in view, beyond cycle 1's own list above:
   during the send instead.
 - Lock tests must assert via `pg_locks`, or they pass vacuously (the
   operation under test can simply be fast enough to never contend).
+- e2e tests that seed global rows into the shared Postgres (e.g. quota
+  buckets for the built-in anonymous principal) must remove them in a
+  Drop guard. A leaked global row silently changed which gate refused a
+  later suite's anonymous sender. Only a full-suite run exposed it;
+  per-test runs on a fresh DB did not.
 
-**M2e piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`**, to resume
-once the registry milestone (both cycles) is merged to `v2` — see §1 of the
-registry spec for why it was pulled out.
+**M2e piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`**, and resumes
+now that the registry milestone (both cycles) is merged to `v2` — see §1 of
+the registry spec for why it was pulled out.
 
 ### 5f. M2e — Signal adapter
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
@@ -776,9 +797,10 @@ catalog entry and a `TYP_TUNNEL` token type minted through a coordinator
 admin route), and **piece B**, per-channel `allowed_entries` plus centralized
 channel-token minting. Piece A's design is final in
 `docs/specs/2026-09-24-v2-m2e-tunnel.md` on `feat/v2-m2e-signal` @ `3c41d42`,
-with no code yet. It is parked because one of its rules reads
-`channel_manifest.credential_mode`, which needs the registry. Resume it once
-the registry milestone merges; piece B follows, then the adapter itself.
+with no code yet. It was parked because one of its rules reads
+`channel_manifest.credential_mode`, which needed the registry. It resumes
+now that the registry milestone is merged to `v2`; piece B follows, then
+the adapter itself.
 
 ---
 
