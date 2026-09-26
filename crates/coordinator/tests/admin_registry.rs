@@ -103,6 +103,40 @@ fn catalog_with(ids: &[&str]) -> Catalog {
     }
 }
 
+/// A catalog with one ordinary `Host` entry (`echo-passthrough`) and one
+/// `Destination::Tunnel` entry (`tunnel-echo`), for T13(i)'s registration
+/// gate: a tool/capability manifest naming the tunnel entry must be
+/// refused, while one naming the host entry (or none at all) still
+/// succeeds.
+fn catalog_with_a_tunnel_entry() -> Catalog {
+    Catalog {
+        entries: vec![
+            CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: Destination::Tunnel {
+                    tunnel_host: "tcp-echo".to_string(),
+                    tunnel_port: 9000,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+            CatalogEntry {
+                id: "echo-passthrough".to_string(),
+                destination: Destination::Host {
+                    host: "example.com".to_string(),
+                    port: 443,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+        ],
+    }
+}
+
 async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
@@ -451,6 +485,80 @@ async fn putting_a_tool_with_an_unknown_credential_id_is_400_control_a_known_id_
     assert_eq!(known.status(), 201);
 }
 
+/// T13(i), first gate: a tool manifest naming a `Destination::Tunnel`
+/// catalog entry is refused at registration -- the connect handler's
+/// TYP_TUNNEL requirement (Task 3) already makes a tool holding one
+/// structurally unreachable at connect time, but this catches the
+/// mismatch at the operator-facing registration surface instead. Mutation
+/// that must make this fail: delete the `validation::tunnel_credential_ids`
+/// check in `validate_tool_manifest`.
+#[tokio::test]
+async fn putting_a_tool_with_a_tunnel_credential_id_is_400_control_an_ordinary_host_id_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with_a_tunnel_entry()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let tunnel = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["tunnel-echo"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tunnel.status(), 400);
+
+    // Positive control: an ordinary Host-destination credential still
+    // registers fine against the very same catalog.
+    let host = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host.status(), 201);
+}
+
+/// The PUT route has a single validation path for both create and update
+/// (`validate_tool_manifest` runs before `registry::put_tool` ever learns
+/// whether the row exists) -- this pins that an UPDATE cannot smuggle in a
+/// tunnel credential id either. Mutation that must make this fail:
+/// short-circuit the tunnel check on the update branch only.
+#[tokio::test]
+async fn put_tool_update_also_refuses_a_tunnel_credential_id() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with_a_tunnel_entry()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let create = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        create.status(),
+        201,
+        "control: the row exists before the update attempt"
+    );
+
+    let update = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["tunnel-echo"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), 400);
+}
+
 /// R3/R-l: `args_json_schema` is a schema itself, not just any JSON object
 /// -- a malformed one (here, a nested `"type": "nope"` that
 /// `manifest-tool.schema.json`'s bare `{"type":"object"}` check never
@@ -614,6 +722,43 @@ async fn putting_a_capability_with_an_unknown_credential_id_is_400_control_a_kno
         .await
         .unwrap();
     assert_eq!(known.status(), 201);
+}
+
+/// T13(i), first gate, applied to a capability manifest -- the same
+/// `validation::tunnel_credential_ids` call site as the tool test above,
+/// but `validate_capability_manifest`'s own call to it. A T2 capability
+/// has no more business holding a tunnel entry than a T3 tool does; the
+/// architecture's trust tiers give neither one broker-tunnel access.
+/// Mutation that must make this fail: delete the
+/// `validation::tunnel_credential_ids` check in
+/// `validate_capability_manifest`.
+#[tokio::test]
+async fn putting_a_capability_with_a_tunnel_credential_id_is_400_control_an_ordinary_host_id_is_201(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with_a_tunnel_entry()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let tunnel = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["tunnel-echo"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tunnel.status(), 400);
+
+    let host = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host.status(), 201);
 }
 
 /// R7: deleting a still-referenced channel manifest is 409, and the row

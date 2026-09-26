@@ -4,7 +4,7 @@
 //! unit-tested directly here, independent of the HTTP layer and independent
 //! of whatever the JSON Schema also happens to catch.
 
-use kubeclaw_broker::Catalog;
+use kubeclaw_broker::{Catalog, Destination};
 
 /// Names/types reserved for the coordinator's own namespace. Ruling
 /// (docs/plans/2026-09-24-v2-registry-manifests.md): the manifest name
@@ -28,6 +28,30 @@ pub fn unknown_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<
     credentials
         .iter()
         .filter(|id| !catalog.entries.iter().any(|e| &e.id == *id))
+        .cloned()
+        .collect()
+}
+
+/// T13(i), first gate: every credential id a tool/capability manifest
+/// declares that resolves to a `Destination::Tunnel` catalog entry --
+/// checked at registration by both `validate_tool_manifest` and
+/// `validate_capability_manifest` (registry_routes.rs). A tool or
+/// capability may never hold a tunnel entry: T13(ii)'s TYP_TUNNEL
+/// requirement already makes this structurally unreachable at connect
+/// time, but registration is refused here too, so the mismatch is caught
+/// at the operator-facing surface rather than only ever surfacing as a
+/// silent 403 the first time something tries to use it. An id absent from
+/// the catalog entirely is `unknown_credential_ids`'s concern, not this
+/// one's -- this function only speaks to ids that DO resolve.
+pub fn tunnel_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<String> {
+    credentials
+        .iter()
+        .filter(|id| {
+            catalog
+                .entries
+                .iter()
+                .any(|e| &e.id == *id && matches!(e.destination, Destination::Tunnel { .. }))
+        })
         .cloned()
         .collect()
 }
@@ -195,6 +219,67 @@ mod tests {
                 &catalog
             ),
             vec!["typo-cred".to_string(), "typo-cred".to_string()]
+        );
+    }
+
+    fn catalog_with_a_tunnel_and_a_host_entry() -> Catalog {
+        use kubeclaw_broker::{CatalogEntry, CredentialPosition};
+
+        Catalog {
+            entries: vec![
+                CatalogEntry {
+                    id: "tunnel-echo".to_string(),
+                    destination: Destination::Tunnel {
+                        tunnel_host: "tcp-echo".into(),
+                        tunnel_port: 9000,
+                    },
+                    scheme: Default::default(),
+                    position: CredentialPosition::Header,
+                    base_url_envs: Default::default(),
+                    credential_ref: None,
+                },
+                CatalogEntry {
+                    id: "anthropic".to_string(),
+                    destination: Destination::Host {
+                        host: "api.anthropic.com".into(),
+                        port: 443,
+                    },
+                    scheme: Default::default(),
+                    position: CredentialPosition::Header,
+                    base_url_envs: Default::default(),
+                    credential_ref: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn tunnel_credential_ids_reports_a_tunnel_destination_id() {
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        assert_eq!(
+            tunnel_credential_ids(&["tunnel-echo".to_string()], &catalog),
+            vec!["tunnel-echo".to_string()]
+        );
+    }
+
+    #[test]
+    fn tunnel_credential_ids_is_empty_for_an_ordinary_host_credential() {
+        // Positive control for the test above.
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        assert_eq!(
+            tunnel_credential_ids(&["anthropic".to_string()], &catalog),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn tunnel_credential_ids_ignores_an_id_with_no_catalog_entry() {
+        // unknown_credential_ids is the check that catches this case --
+        // tunnel_credential_ids only speaks to ids that DO resolve.
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        assert_eq!(
+            tunnel_credential_ids(&["not-in-catalog".to_string()], &catalog),
+            Vec::<String>::new()
         );
     }
 
