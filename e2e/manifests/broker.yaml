@@ -68,6 +68,26 @@
 # result is a target outside both the pod and service CIDRs, i.e. the
 # same off-cluster docker-bridge placement `range-probe`'s target already
 # uses. See networkpolicy.yaml's matching broker-egress port-9000 clause.
+#
+# M2e piece A (Task 11, spec §4's third/fourth e2e bullets): `tunnel-postgres-ip`
+# and `tunnel-postgres-host` are two throwaway Tunnel entries that exist only
+# to be DENIED, proving T4/T5 live against the cluster's own Postgres --
+# deliberately not the `range-target-ext`/off-cluster placement `tunnel-echo`
+# needs to succeed. `tunnel-postgres-ip` names postgres.yaml's Service
+# ClusterIP as a literal IPv4 address (10.100.200.10, pinned there via
+# `spec.clusterIP` since the catalog here is a static file, not a live
+# lookup) -- proving a tunnel entry can never reach the database directly by
+# IP. `tunnel-postgres-host` names the Service's DNS name instead
+# (`postgres.kubeclaw-e2e.svc.cluster.local`); restricted-dns.yaml's
+# `kubernetes` CoreDNS plugin resolves that name live off the same Service
+# object, to the SAME pinned ClusterIP -- proving T4's "the target may be a
+# hostname resolved at connect time; every resolved address is checked"
+# holds for a name that only becomes denied once resolved, not just for a
+# literal IP typed directly into the catalog. Both are inside
+# KUBECLAW_INTERNAL_RANGES (10.96.0.0/12) below, so `connect.rs::resolve_and_check`
+# refuses both at connect time -- no dial to Postgres is ever attempted (the
+# deny-list check runs before `TcpStream::connect`), so neither entry needs
+# any broker-egress NetworkPolicy clause the way tunnel-echo's does.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -178,6 +198,16 @@ data:
           "id": "tunnel-echo",
           "tunnel_host": "192.168.58.11",
           "tunnel_port": 9000
+        },
+        {
+          "id": "tunnel-postgres-ip",
+          "tunnel_host": "10.100.200.10",
+          "tunnel_port": 5432
+        },
+        {
+          "id": "tunnel-postgres-host",
+          "tunnel_host": "postgres.kubeclaw-e2e.svc.cluster.local",
+          "tunnel_port": 5432
         }
       ]
     }

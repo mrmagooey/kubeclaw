@@ -89,6 +89,25 @@ const CATALOG_ENTRY: &str = "tunnel-echo";
 /// profile's bridge (Task 9), NOT a Kubernetes Service (see this file's own
 /// top-level doc comment, correction 1).
 const TUNNEL_TARGET: &str = "192.168.58.11:9000";
+/// Task 11 (T4/T5, spec §4's third e2e bullet): the entry `broker.yaml`
+/// names by the cluster's own Postgres ClusterIP, a literal IPv4 address
+/// pinned via `postgres.yaml`'s own `spec.clusterIP` (the catalog is a
+/// static file, not a live lookup, so the address has to be fixed rather
+/// than discovered). Inside `KUBECLAW_INTERNAL_RANGES` (10.96.0.0/12), so
+/// `connect.rs::resolve_and_check` must refuse it at every connect.
+const POSTGRES_IP_ENTRY: &str = "tunnel-postgres-ip";
+const POSTGRES_IP_TARGET: &str = "10.100.200.10:5432";
+/// Task 11 (T4/T5, spec §4's fourth e2e bullet): the SAME denied address
+/// as `POSTGRES_IP_TARGET` above, but named by its Kubernetes Service DNS
+/// name instead of a literal IP -- proves the deny-list also applies to an
+/// address that becomes denied only once resolved (T4: "the target may be
+/// a hostname resolved at connect time; every resolved address is
+/// checked"), not just to an entry that names a denied IP directly. The
+/// cluster's restricted CoreDNS (`e2e/manifests/restricted-dns.yaml`)
+/// resolves `cluster.local` names live off the Service object, so this
+/// always resolves to whatever `postgres.yaml` currently pins.
+const POSTGRES_HOST_ENTRY: &str = "tunnel-postgres-host";
+const POSTGRES_HOST_TARGET: &str = "postgres.kubeclaw-e2e.svc.cluster.local:5432";
 const BROKER_CONNECT_ADDR: &str = "broker.kubeclaw-e2e.svc.cluster.local:8443";
 /// A throwaway `credential_mode: local` channel type this suite registers
 /// and tears down itself (correction 5) -- never a row this suite depends
@@ -191,7 +210,15 @@ fn job_logs(name: &str) -> Result<String> {
 /// the given token mounted from a Secret at the probe's default token path
 /// -- mirrors `egress.rs`/`range_egress.rs`'s own token-Secret-mounting
 /// pattern exactly (correction 4). Returns the Job's stdout.
-fn run_tunnel_probe_job(name: &str, token: &str) -> Result<String> {
+///
+/// `target` is the CONNECT authority (`KUBECLAW_TUNNEL_TARGET`, T14) --
+/// Task 11 parametrizes this (it used to be hardcoded to `TUNNEL_TARGET`)
+/// so this same Job shape can also probe the two denied destinations
+/// below, exactly the reuse `reference/channel-local`'s own doc comment
+/// already anticipates ("reused ... as the e2e's generic tunnel-probe
+/// binary for the tool-Job-denied and destination-denied negative tests
+/// (Task 10/11)").
+fn run_tunnel_probe_job(name: &str, token: &str, target: &str) -> Result<String> {
     let secret_name = format!("{name}-token");
     delete_if_exists("secret", &secret_name);
     delete_if_exists("job", name);
@@ -233,7 +260,7 @@ spec:
             - name: KUBECLAW_BROKER_CONNECT_ADDR
               value: "{BROKER_CONNECT_ADDR}"
             - name: KUBECLAW_TUNNEL_TARGET
-              value: "{TUNNEL_TARGET}"
+              value: "{target}"
           volumeMounts:
             - name: token
               mountPath: /var/run/kubeclaw
@@ -393,6 +420,14 @@ fn register_local_channel_type(
 /// (T18: `kubeclaw-admin tunnel-token mint --credential-out <file>`) --
 /// exactly how a real `credential_mode: local` adapter obtains one (T11),
 /// never `KeyRing::mint`.
+///
+/// Task 11: `--principal` is `workload` itself, not a fixed literal --
+/// `connect.rs::audit_tunnel` logs `claims.sub` (the principal, not the
+/// workload) as `principal=` on every tunnel_audit line, and each of this
+/// file's tests already passes `mint_tunnel_token` a distinct `workload`
+/// string, so reusing it as the principal gives every attempt a unique,
+/// grep-able marker in the broker's own log for free -- see
+/// `wait_for_audit_line` below, which several tests key on exactly this.
 fn mint_tunnel_token(
     admin: &AdminSession,
     channel_type: &str,
@@ -416,7 +451,7 @@ fn mint_tunnel_token(
             "--workload",
             workload,
             "--principal",
-            "e2e-tunnel-principal",
+            workload,
             "--token",
             &admin.token,
             "--credential-out",
@@ -479,6 +514,64 @@ fn wait_for_a_new_denial_audit_line(before: usize, timeout: Duration) -> Result<
     }
 }
 
+/// Task 11: bounded poll for a `tunnel_audit` line matched on `event`,
+/// `entry`, `principal` and `decision` -- unlike
+/// `wait_for_a_new_denial_audit_line` above, this disambiguates the
+/// attempt with a per-test `principal` marker (the mint path names the
+/// token's principal after the caller's own `workload` string, see
+/// `mint_tunnel_token`'s doc comment) rather than a before/after COUNT.
+/// Every test below that mints its own `TYP_TUNNEL` token uses this; only
+/// `a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel` still
+/// needs the COUNT form, since a `TYP_BROKER` token never reaches a point
+/// where `claims.sub` can be read (its own doc comment explains why).
+/// Returns the matched line so a caller (the close-line follow-up below)
+/// can also read fields out of it.
+fn wait_for_audit_line(
+    event: &str,
+    entry: &str,
+    principal: &str,
+    decision: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let event_marker = format!("event={event}");
+    let entry_marker = format!("entry={entry}");
+    let principal_marker = format!("principal={principal}");
+    let decision_marker = format!("decision={decision}");
+    let deadline = Instant::now() + timeout;
+    loop {
+        let logs = broker_logs()?;
+        if let Some(line) = logs.lines().find(|l| {
+            l.contains("tunnel_audit")
+                && l.contains(&event_marker)
+                && l.contains(&entry_marker)
+                && l.contains(&principal_marker)
+                && l.contains(&decision_marker)
+        }) {
+            return Ok(line.to_string());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "broker never logged a tunnel_audit {event_marker} {entry_marker} \
+                 {principal_marker} {decision_marker} line within {timeout:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Task 10 follow-up (T7): parses `bytes_sent=<n> bytes_received=<n>` back
+/// out of a `close` audit line's `dest` field. `connect.rs::audit_tunnel`
+/// runs that field through `proxy::escape_for_audit_line` before logging
+/// it, which escapes both `=` and the separating space (`\=`/`\ ` -- see
+/// that function's own doc comment), so this splits on the escaped forms,
+/// not the raw ones -- verified directly against a live broker log line
+/// (see this task's report).
+fn parse_close_bytes(line: &str) -> Option<(u64, u64)> {
+    let sent = line.split("bytes_sent\\=").nth(1)?.split('\\').next()?;
+    let received = line.split("bytes_received\\=").nth(1)?.split('\\').next()?;
+    Some((sent.parse().ok()?, received.parse().ok()?))
+}
+
 // ---------- assertions ----------
 
 /// T11 (live proof): `reference/channel-local` (Task 8) obtains a real
@@ -488,23 +581,38 @@ fn wait_for_a_new_denial_audit_line(before: usize, timeout: Duration) -> Result<
 /// live catalog. Registers its own throwaway `credential_mode: local`
 /// channel type (correction 5) rather than depending on some other
 /// suite's fixture naming one.
+///
+/// Task 11 follow-up (T7): also proves the broker's OWN establishment and
+/// close audit lines for this exact attempt, not just the probe's own
+/// `TUNNEL_OK` -- `wait_for_audit_line` disambiguates both by this test's
+/// unique `workload`/principal marker (`"tunnel-probe-ok-workload"`), and
+/// the close line's parsed byte counts must be non-zero each way (T7:
+/// "audit at establishment ... and at close (bytes each way, duration)").
 #[test]
 fn the_reference_adapter_round_trips_bytes_through_tcp_echo() -> Result<()> {
     let _ring = keyring();
     let admin = admin_session()?;
     let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
 
-    let tunnel_token = mint_tunnel_token(
-        &admin,
-        CHANNEL_TYPE,
-        CATALOG_ENTRY,
-        "tunnel-probe-ok-workload",
-    )?;
+    let workload = "tunnel-probe-ok-workload";
+    let tunnel_token = mint_tunnel_token(&admin, CHANNEL_TYPE, CATALOG_ENTRY, workload)?;
 
-    let logs = run_tunnel_probe_job("tunnel-probe-ok", &tunnel_token)?;
+    let logs = run_tunnel_probe_job("tunnel-probe-ok", &tunnel_token, TUNNEL_TARGET)?;
     assert!(
         logs.contains("TUNNEL_OK: kubeclaw-tunnel-probe"),
         "expected the reference adapter's default payload to round-trip through tcp-echo -- got: {logs}"
+    );
+
+    wait_for_audit_line("connect", CATALOG_ENTRY, workload, "allowed", Duration::from_secs(20))
+        .context("expected a broker tunnel_audit ESTABLISHMENT line for this exact attempt (T7)")?;
+    let close_line = wait_for_audit_line("close", CATALOG_ENTRY, workload, "closed", Duration::from_secs(20))
+        .context("expected a broker tunnel_audit CLOSE line for this exact attempt (T7)")?;
+    let (bytes_sent, bytes_received) = parse_close_bytes(&close_line).with_context(|| {
+        format!("could not parse bytes_sent/bytes_received out of close audit line: {close_line}")
+    })?;
+    assert!(
+        bytes_sent > 0 && bytes_received > 0,
+        "T7's close audit must show non-zero bytes each way for a real round-trip -- got: {close_line}"
     );
     Ok(())
 }
@@ -550,7 +658,7 @@ fn a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel() -> Result<()
     )?;
 
     let before = count_denied_audit_lines(&broker_logs()?);
-    let logs = run_tunnel_probe_job("tunnel-probe-tool-denied", &tool_shaped_token)?;
+    let logs = run_tunnel_probe_job("tunnel-probe-tool-denied", &tool_shaped_token, TUNNEL_TARGET)?;
     assert!(
         logs.contains("TUNNEL_DENIED status=403"),
         "a tool-shaped (TYP_BROKER) token must be refused with exactly a 403 at the CONNECT \
@@ -570,10 +678,140 @@ fn a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel() -> Result<()
         CATALOG_ENTRY,
         "tunnel-probe-control-workload",
     )?;
-    let control_logs = run_tunnel_probe_job("tunnel-probe-control", &real_tunnel_token)?;
+    let control_logs = run_tunnel_probe_job("tunnel-probe-control", &real_tunnel_token, TUNNEL_TARGET)?;
     assert!(
         control_logs.contains("TUNNEL_OK: kubeclaw-tunnel-probe"),
         "control: a real TYP_TUNNEL token against the same entry must succeed -- got: {control_logs}"
     );
     Ok(())
+}
+
+/// Task 11's shared positive control (controller design, binding over the
+/// task-11 brief's own separate third test function): mints a real
+/// `TYP_TUNNEL` token against the ordinary, non-denied `tunnel-echo` entry
+/// and proves it still round-trips, under the identical mint/probe path
+/// each denial test below uses -- differing ONLY in the destination named.
+/// Called INSIDE each denial test (not a standalone test), so a reader
+/// sees the control right alongside the very attempt it is controlling
+/// for, per spec §4's "every negative test has a positive control".
+fn assert_positive_control_round_trip(
+    admin: &AdminSession,
+    workload: &str,
+    job_name: &str,
+) -> Result<()> {
+    let token = mint_tunnel_token(admin, CHANNEL_TYPE, CATALOG_ENTRY, workload)?;
+    let logs = run_tunnel_probe_job(job_name, &token, TUNNEL_TARGET)?;
+    assert!(
+        logs.contains("TUNNEL_OK: kubeclaw-tunnel-probe"),
+        "positive control: an ordinary, non-denied tunnel target must still succeed -- got: {logs}"
+    );
+    Ok(())
+}
+
+/// T4/T5 (live proof, spec §4's third e2e bullet -- "a tunnel to the
+/// database's real ClusterIP is denied"): `tunnel-postgres-ip`
+/// (`broker.yaml`) names the cluster's own Postgres Service by its literal
+/// ClusterIP (`postgres.yaml`'s pinned `spec.clusterIP`, 10.100.200.10,
+/// inside `KUBECLAW_INTERNAL_RANGES`). A valid `TYP_TUNNEL` token naming
+/// this entry is refused at connect time -- `connect.rs::resolve_and_check`
+/// runs the SAME mandatory deny-list against a tunnel's target that a
+/// Range/Host entry is subject to (T5); this is not a registration-time or
+/// token-shape rejection (that is what
+/// `a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel` above
+/// already proves) -- the token here is real, named correctly, and still
+/// refused, purely because of where it points.
+#[test]
+fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
+    let _ring = keyring();
+    let admin = admin_session()?;
+    let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
+
+    let workload = "tunnel-postgres-ip-denied-workload";
+    let token = mint_tunnel_token(&admin, CHANNEL_TYPE, POSTGRES_IP_ENTRY, workload)?;
+    let logs = run_tunnel_probe_job("tunnel-probe-postgres-ip", &token, POSTGRES_IP_TARGET)?;
+    assert!(
+        logs.contains("TUNNEL_DENIED status=403"),
+        "a tunnel entry pointed at the real Postgres ClusterIP must be refused with exactly a \
+         403 at the CONNECT handshake -- TUNNEL_ERROR (a DNS/transport failure) must never be \
+         read as a denial -- got: {logs}"
+    );
+    wait_for_audit_line(
+        "connect",
+        POSTGRES_IP_ENTRY,
+        workload,
+        "denied",
+        Duration::from_secs(20),
+    )
+    .context(
+        "expected a broker tunnel_audit deny-list denial line for this exact attempt \
+         (principal=claims.sub is available here, unlike the TYP_BROKER case above, since a \
+         valid TYP_TUNNEL token's claims are extracted before the deny-list check runs)",
+    )?;
+
+    assert_positive_control_round_trip(
+        &admin,
+        "tunnel-postgres-ip-control-workload",
+        "tunnel-probe-postgres-ip-control",
+    )
+}
+
+/// T4/T5 (live proof, spec §4's fourth e2e bullet -- "a hostname resolving
+/// into a denied range is denied"): `tunnel-postgres-host` (`broker.yaml`)
+/// names the SAME denied Postgres address as the test above, but by its
+/// Kubernetes Service DNS name (`postgres.kubeclaw-e2e.svc.cluster.local`)
+/// rather than a literal IP -- proving T4's "the target may be a hostname
+/// resolved at connect time; every resolved address is checked" actually
+/// holds for the deny-list, not just for an entry that names a denied IP
+/// directly in the catalog.
+///
+/// Live confirmation this is really the deny-list refusing a *resolved*
+/// address, not a DNS failure masquerading as one (this file's own
+/// caution, correction 3): `connect.rs::resolve_and_check`'s DNS-failure
+/// and deny-list-failure paths both produce an identical-shaped
+/// `tunnel_audit` line (`decision=denied`, `dest=<unresolved authority>` --
+/// see `connect.rs`'s own `Err(_detail) =>` arm on this path, which
+/// discards the resolution detail and never logs the resolved address),
+/// so the audit line's content alone cannot distinguish the two. Verified
+/// directly against the live cluster instead, from a Pod using the
+/// broker's OWN `dnsPolicy: None`/`nameservers: ["10.96.0.53"]` override
+/// (`e2e/manifests/restricted-dns.yaml`): `nslookup
+/// postgres.kubeclaw-e2e.svc.cluster.local` against that exact resolver
+/// returned `10.100.200.10` -- `postgres.yaml`'s own pinned ClusterIP, the
+/// identical address the test above already proves the deny-list refuses
+/// directly. That is independent of this test process (recorded in this
+/// task's report), and every other passing entry in this same catalog
+/// (`echo-upstream.kubeclaw-e2e.svc.cluster.local`,
+/// `dex.kubeclaw-e2e.svc.cluster.local`, ...) already depends on this same
+/// restricted-dns instance resolving `*.kubeclaw-e2e.svc.cluster.local`
+/// names correctly, so a DNS failure here would be a harness-wide anomaly,
+/// not a plausible quiet default.
+#[test]
+fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
+    let _ring = keyring();
+    let admin = admin_session()?;
+    let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
+
+    let workload = "tunnel-postgres-host-denied-workload";
+    let token = mint_tunnel_token(&admin, CHANNEL_TYPE, POSTGRES_HOST_ENTRY, workload)?;
+    let logs = run_tunnel_probe_job("tunnel-probe-postgres-host", &token, POSTGRES_HOST_TARGET)?;
+    assert!(
+        logs.contains("TUNNEL_DENIED status=403"),
+        "a tunnel entry whose hostname resolves into KUBECLAW_INTERNAL_RANGES must be refused \
+         with exactly a 403 at the CONNECT handshake -- TUNNEL_ERROR must never be read as a \
+         denial -- got: {logs}"
+    );
+    wait_for_audit_line(
+        "connect",
+        POSTGRES_HOST_ENTRY,
+        workload,
+        "denied",
+        Duration::from_secs(20),
+    )
+    .context("expected a broker tunnel_audit deny-list denial line for this exact attempt")?;
+
+    assert_positive_control_round_trip(
+        &admin,
+        "tunnel-postgres-host-control-workload",
+        "tunnel-probe-postgres-host-control",
+    )
 }
