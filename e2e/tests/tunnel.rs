@@ -108,6 +108,17 @@ const POSTGRES_IP_TARGET: &str = "10.100.200.10:5432";
 /// always resolves to whatever `postgres.yaml` currently pins.
 const POSTGRES_HOST_ENTRY: &str = "tunnel-postgres-host";
 const POSTGRES_HOST_TARGET: &str = "postgres.kubeclaw-e2e.svc.cluster.local:5432";
+/// Task 11 fix round 1: the RESOLVED address `connect.rs::resolve_and_check`
+/// must log on the deny-list audit line for BOTH entries above -- identical
+/// to `POSTGRES_IP_TARGET` for `tunnel-postgres-ip` (already a literal IP),
+/// but for `tunnel-postgres-host` this is what its hostname resolves TO,
+/// not `POSTGRES_HOST_TARGET` (the unresolved authority the probe dials).
+/// Asserting on this, not just `reason=deny_list`, is what proves DNS
+/// resolution actually happened for the hostname entry -- the coordinator's
+/// own fix-round-1 finding was that the audit line alone couldn't
+/// previously tell "denied because resolved-and-checked" apart from
+/// "denied because the resolver errored out".
+const POSTGRES_RESOLVED_DEST: &str = "10.100.200.10:5432";
 const BROKER_CONNECT_ADDR: &str = "broker.kubeclaw-e2e.svc.cluster.local:8443";
 /// A throwaway `credential_mode: local` channel type this suite registers
 /// and tears down itself (correction 5) -- never a row this suite depends
@@ -735,7 +746,7 @@ fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
          403 at the CONNECT handshake -- TUNNEL_ERROR (a DNS/transport failure) must never be \
          read as a denial -- got: {logs}"
     );
-    wait_for_audit_line(
+    let denial_line = wait_for_audit_line(
         "connect",
         POSTGRES_IP_ENTRY,
         workload,
@@ -747,6 +758,18 @@ fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
          (principal=claims.sub is available here, unlike the TYP_BROKER case above, since a \
          valid TYP_TUNNEL token's claims are extracted before the deny-list check runs)",
     )?;
+    // Task 11 fix round 1: `reason=deny_list` (not `reason=dns_failed`)
+    // proves this 403 came from `resolve_and_check`'s deny-list branch, not
+    // its DNS-failure branch -- both used to produce an identical audit
+    // line before `connect.rs`'s `CheckError` split them.
+    assert!(
+        denial_line.contains("reason=deny_list"),
+        "expected reason=deny_list, not a DNS-failure masquerading as one -- got: {denial_line}"
+    );
+    assert!(
+        denial_line.contains(&format!("dest={POSTGRES_RESOLVED_DEST}")),
+        "expected the resolved destination on the audit line -- got: {denial_line}"
+    );
 
     assert_positive_control_round_trip(
         &admin,
@@ -766,25 +789,19 @@ fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
 ///
 /// Live confirmation this is really the deny-list refusing a *resolved*
 /// address, not a DNS failure masquerading as one (this file's own
-/// caution, correction 3): `connect.rs::resolve_and_check`'s DNS-failure
-/// and deny-list-failure paths both produce an identical-shaped
-/// `tunnel_audit` line (`decision=denied`, `dest=<unresolved authority>` --
-/// see `connect.rs`'s own `Err(_detail) =>` arm on this path, which
-/// discards the resolution detail and never logs the resolved address),
-/// so the audit line's content alone cannot distinguish the two. Verified
-/// directly against the live cluster instead, from a Pod using the
-/// broker's OWN `dnsPolicy: None`/`nameservers: ["10.96.0.53"]` override
-/// (`e2e/manifests/restricted-dns.yaml`): `nslookup
-/// postgres.kubeclaw-e2e.svc.cluster.local` against that exact resolver
-/// returned `10.100.200.10` -- `postgres.yaml`'s own pinned ClusterIP, the
-/// identical address the test above already proves the deny-list refuses
-/// directly. That is independent of this test process (recorded in this
-/// task's report), and every other passing entry in this same catalog
-/// (`echo-upstream.kubeclaw-e2e.svc.cluster.local`,
-/// `dex.kubeclaw-e2e.svc.cluster.local`, ...) already depends on this same
-/// restricted-dns instance resolving `*.kubeclaw-e2e.svc.cluster.local`
-/// names correctly, so a DNS failure here would be a harness-wide anomaly,
-/// not a plausible quiet default.
+/// caution, correction 3, and the exact gap the coordinator's Task 11 fix
+/// round 1 closed): `connect.rs::resolve_and_check`'s DNS-failure and
+/// deny-list-failure paths used to produce an identical-shaped
+/// `tunnel_audit` line (`decision=denied`, `dest=<unresolved authority>`),
+/// which is why the FIRST version of this test (a plain `decision=denied`
+/// assertion) would have passed just as vacuously against a broken
+/// resolver as against a real refusal. `connect.rs`'s `CheckError` now
+/// splits the two: this test asserts both `reason=deny_list` (not
+/// `reason=dns_failed`) AND `dest=` the RESOLVED address
+/// (`POSTGRES_RESOLVED_DEST`, not the unresolved `POSTGRES_HOST_TARGET`
+/// authority this test dials) -- seeing the resolved IP on the audit line
+/// is itself the live proof that DNS resolution happened before the
+/// deny-list ever ran.
 #[test]
 fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
     let _ring = keyring();
@@ -800,7 +817,7 @@ fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
          with exactly a 403 at the CONNECT handshake -- TUNNEL_ERROR must never be read as a \
          denial -- got: {logs}"
     );
-    wait_for_audit_line(
+    let denial_line = wait_for_audit_line(
         "connect",
         POSTGRES_HOST_ENTRY,
         workload,
@@ -808,6 +825,20 @@ fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
         Duration::from_secs(20),
     )
     .context("expected a broker tunnel_audit deny-list denial line for this exact attempt")?;
+    // Task 11 fix round 1: the load-bearing pair. `reason=deny_list` rules
+    // out a DNS failure; `dest=` the RESOLVED address (not the requested
+    // hostname authority) proves resolution genuinely happened before the
+    // deny-list ran -- exactly what makes this test non-vacuous.
+    assert!(
+        denial_line.contains("reason=deny_list"),
+        "expected reason=deny_list, not a DNS-failure masquerading as one -- got: {denial_line}"
+    );
+    assert!(
+        denial_line.contains(&format!("dest={POSTGRES_RESOLVED_DEST}")),
+        "expected the RESOLVED destination on the audit line (proving DNS resolution actually \
+         happened before the deny-list ran), not the unresolved requested authority -- \
+         got: {denial_line}"
+    );
 
     assert_positive_control_round_trip(
         &admin,
