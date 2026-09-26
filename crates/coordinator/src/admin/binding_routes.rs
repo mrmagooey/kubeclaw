@@ -32,7 +32,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use kubeclaw_policy::{first_uncovered, Grant, PermissionSet, ResourceRef, Verb};
+use kubeclaw_policy::PermissionSet;
 use kubeclaw_store::rbac::{
     self, AdminLockout, AnonymousBindingRefused, Binding, CreateBindingOutcome,
     GroupSuperuserRefused, InvalidSubjectKind, Permission, ProtectedRole, UnknownRole,
@@ -40,6 +40,7 @@ use kubeclaw_store::rbac::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::escalation::{self, NotDominated};
 use super::{authenticated_principal, require_admin_grant, AdminState};
 
 const GRANT: &str = "admin:roles";
@@ -47,57 +48,6 @@ const GRANT: &str = "admin:roles";
 fn no_body(status: StatusCode) -> (StatusCode, String) {
     (status, String::new())
 }
-
-/// Duplicated from `role_routes.rs` (private per-module, no `pub(crate)`
-/// boundary worth introducing for three small pure functions used by only
-/// one other file) -- see that file's own doc comment for why the wildcard
-/// arm is unreachable.
-fn parse_verb(verb: &str) -> Verb {
-    match verb {
-        "invoke" => Verb::Invoke,
-        "read" => Verb::Read,
-        "admin" => Verb::Admin,
-        other => unreachable!("role_permission.verb CHECK already rejected {other:?}"),
-    }
-}
-
-/// Inverse of `parse_verb`, for naming the missing grant in a 403 body the
-/// same way `role_routes.rs` does (e.g. `"invoke tool:y"`).
-fn verb_str(verb: Verb) -> &'static str {
-    match verb {
-        Verb::Invoke => "invoke",
-        Verb::Read => "read",
-        Verb::Admin => "admin",
-    }
-}
-
-fn to_permission_set(permissions: &[Permission]) -> PermissionSet {
-    PermissionSet(
-        permissions
-            .iter()
-            .map(|p| Grant {
-                verb: parse_verb(&p.verb),
-                resource: ResourceRef(p.resource.clone()),
-            })
-            .collect(),
-    )
-}
-
-/// The escalation guard's own 403, carrying the exact "actor does not hold
-/// {verb} {resource}" message -- same shape as `role_routes.rs`'s
-/// `NotDominated`, duplicated here for the same reason as the helpers
-/// above. Distinct from every `rbac::` error type so the route's `match`
-/// can tell "the store refused this" apart from "the guard closure refused
-/// this".
-#[derive(Debug)]
-struct NotDominated(String);
-
-impl std::fmt::Display for NotDominated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-impl std::error::Error for NotDominated {}
 
 /// Builds the `check` closure both routes pass to `rbac::create_binding`/
 /// `rbac::delete_binding`: given the role's permissions (loaded under the
@@ -107,14 +57,9 @@ fn dominance_check(
     actor_grants: PermissionSet,
 ) -> impl FnOnce(&[Permission]) -> anyhow::Result<()> {
     move |permissions| {
-        let target = to_permission_set(permissions);
-        if let Some(missing) = first_uncovered(&actor_grants, &target) {
-            return Err(NotDominated(format!(
-                "actor does not hold {} {}",
-                verb_str(missing.verb),
-                missing.resource.0
-            ))
-            .into());
+        let target = escalation::to_permission_set(permissions);
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
+            return Err(err.into());
         }
         Ok(())
     }

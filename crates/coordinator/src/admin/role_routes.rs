@@ -9,56 +9,19 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use kubeclaw_policy::{first_uncovered, Grant, PermissionSet, ResourceRef, Verb};
 use kubeclaw_store::rbac::{
     self, GroupSuperuserRefused, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
     Role, RolePutOutcome,
 };
 use serde::{Deserialize, Serialize};
 
+use super::escalation::{self, NotDominated};
 use super::{authenticated_principal, require_admin_grant, AdminState};
 
 const GRANT: &str = "admin:roles";
 
 fn no_body(status: StatusCode) -> (StatusCode, String) {
     (status, String::new())
-}
-
-/// `role_permission.verb`'s CHECK constraint allows exactly these three
-/// strings (0002_rbac.sql); `rbac::valid_verb` already confirmed `verb` is
-/// one of them before this is ever called, so the wildcard arm is
-/// genuinely unreachable, not a silent default.
-fn parse_verb(verb: &str) -> Verb {
-    match verb {
-        "invoke" => Verb::Invoke,
-        "read" => Verb::Read,
-        "admin" => Verb::Admin,
-        other => unreachable!("valid_verb already rejected {other:?}"),
-    }
-}
-
-/// Inverse of `parse_verb`, for rendering a `Grant` named by
-/// `kubeclaw_policy::first_uncovered` back into the wire vocabulary (A9's
-/// 403 body names the missing permission as `"{verb} {resource}"`, e.g.
-/// `"invoke tool:y"` -- the same strings the request body itself uses).
-fn verb_str(verb: Verb) -> &'static str {
-    match verb {
-        Verb::Invoke => "invoke",
-        Verb::Read => "read",
-        Verb::Admin => "admin",
-    }
-}
-
-fn to_permission_set(permissions: &[Permission]) -> PermissionSet {
-    PermissionSet(
-        permissions
-            .iter()
-            .map(|p| Grant {
-                verb: parse_verb(&p.verb),
-                resource: ResourceRef(p.resource.clone()),
-            })
-            .collect(),
-    )
 }
 
 #[derive(Deserialize)]
@@ -143,16 +106,9 @@ pub async fn put_role_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target = to_permission_set(&permissions);
-    if let Some(missing) = first_uncovered(&actor_grants, &target) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "actor does not hold {} {}",
-                verb_str(missing.verb),
-                missing.resource.0
-            ),
-        ));
+    let target = escalation::to_permission_set(&permissions);
+    if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
+        return Err((StatusCode::FORBIDDEN, err.to_string()));
     }
 
     match rbac::put_role(&state.pool, &name, &permissions).await {
@@ -232,22 +188,6 @@ pub async fn list_roles_route(
     ))
 }
 
-/// `delete_role_route`'s closure-based dominance check (A9 fix round 3):
-/// carries the exact "actor does not hold {verb} {resource}" message, the
-/// same body `put_role_route`'s inline check produces, so the route can
-/// map it straight to a 403 with that message. Distinct from
-/// `rbac::ProtectedRole`/an `Ok(false)` missing-role result, which the
-/// route maps to 409/404 respectively.
-#[derive(Debug)]
-struct NotDominated(String);
-
-impl std::fmt::Display for NotDominated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-impl std::error::Error for NotDominated {}
-
 /// A9 fix round 2 (controller ruling): DELETE is guarded by the same
 /// escalation check as PUT -- an actor may only create, change, OR DELETE
 /// a role they dominate. Without this, an `admin:roles`-only holder could
@@ -293,14 +233,9 @@ pub async fn delete_role_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
     let result = rbac::delete_role(&state.pool, &name, move |permissions| {
-        let target = to_permission_set(permissions);
-        if let Some(missing) = first_uncovered(&actor_grants, &target) {
-            return Err(NotDominated(format!(
-                "actor does not hold {} {}",
-                verb_str(missing.verb),
-                missing.resource.0
-            ))
-            .into());
+        let target = escalation::to_permission_set(permissions);
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
+            return Err(err.into());
         }
         Ok(())
     })

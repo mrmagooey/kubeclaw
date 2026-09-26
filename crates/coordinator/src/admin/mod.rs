@@ -25,6 +25,7 @@ use crate::auth::{Authenticator, Credentials, Principal};
 mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
+pub(crate) mod escalation;
 mod registry_routes;
 mod role_routes;
 mod validation;

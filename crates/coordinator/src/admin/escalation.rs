@@ -1,0 +1,81 @@
+//! The shared escalation-guard machinery (A9/A10/A11): "does the actor's
+//! effective grant set dominate a target permission set" is the one check
+//! `role_routes.rs`'s PUT/DELETE, `binding_routes.rs`'s POST/DELETE, and now
+//! `user_routes.rs`'s set-password route (plus `admin::mod`'s
+//! `/admin/identities` link/unlink) all need -- extracted here (Task 15,
+//! controller ruling) once a third call site made the previous
+//! per-file-duplicated copies (each file's own doc comment said so
+//! explicitly) worth collapsing into one. No behavior change from the
+//! extraction itself: every caller's 403 body, downcast type, and control
+//! flow is unchanged, just sourced from here.
+
+use kubeclaw_policy::{first_uncovered, Grant, PermissionSet, ResourceRef, Verb};
+use kubeclaw_store::rbac::Permission;
+
+/// `role_permission.verb`'s CHECK constraint allows exactly these three
+/// strings (0002_rbac.sql); every caller has already confirmed `verb` is
+/// one of them (`rbac::valid_verb`, or the fixed set `Permission` rows are
+/// ever constructed from) before this is ever called, so the wildcard arm
+/// is genuinely unreachable, not a silent default.
+pub(crate) fn parse_verb(verb: &str) -> Verb {
+    match verb {
+        "invoke" => Verb::Invoke,
+        "read" => Verb::Read,
+        "admin" => Verb::Admin,
+        other => unreachable!("valid_verb already rejected {other:?}"),
+    }
+}
+
+/// Inverse of `parse_verb`, for rendering a `Grant` named by
+/// `kubeclaw_policy::first_uncovered` back into the wire vocabulary (a 403
+/// body names the missing permission as `"{verb} {resource}"`, e.g. `"invoke
+/// tool:y"` -- the same strings the request body itself uses).
+pub(crate) fn verb_str(verb: Verb) -> &'static str {
+    match verb {
+        Verb::Invoke => "invoke",
+        Verb::Read => "read",
+        Verb::Admin => "admin",
+    }
+}
+
+pub(crate) fn to_permission_set(permissions: &[Permission]) -> PermissionSet {
+    PermissionSet(
+        permissions
+            .iter()
+            .map(|p| Grant {
+                verb: parse_verb(&p.verb),
+                resource: ResourceRef(p.resource.clone()),
+            })
+            .collect(),
+    )
+}
+
+/// The escalation guard's own error, carrying the exact "actor does not hold
+/// {verb} {resource}" message a 403 body reports. Distinct from every
+/// `rbac::` error type so a caller's `match` can tell "the store refused
+/// this" apart from "the dominance guard refused this".
+#[derive(Debug)]
+pub(crate) struct NotDominated(pub(crate) String);
+
+impl std::fmt::Display for NotDominated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for NotDominated {}
+
+/// The shared rule (A9/A10/A11): `Some(NotDominated(..))` naming the first
+/// grant in `target` that `actor` does not cover, via `first_uncovered`
+/// (which already applies the `SUPERUSER` containment carve-out); `None` iff
+/// `actor` dominates `target` entirely. Every escalation guard in this crate
+/// goes through this one function so the 403 message is worded identically
+/// everywhere.
+pub(crate) fn not_dominated(actor: &PermissionSet, target: &PermissionSet) -> Option<NotDominated> {
+    first_uncovered(actor, target).map(|missing| {
+        NotDominated(format!(
+            "actor does not hold {} {}",
+            verb_str(missing.verb),
+            missing.resource.0
+        ))
+    })
+}
