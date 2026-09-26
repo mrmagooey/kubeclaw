@@ -311,7 +311,7 @@ async fn each_per_kind_grant_gates_only_its_own_kind_and_admin_star_gates_all_th
 
     let channel_body = serde_json::json!({
         "type": "http", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-http@sha256:{REAL_DIGEST}"),
-        "credential_mode": "brokered", "verification": "none",
+        "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
         "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
     });
 
@@ -428,7 +428,7 @@ async fn putting_a_channel_with_a_reserved_type_is_400_control_an_ordinary_type_
     let channel_body = |type_: &str| {
         serde_json::json!({
             "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
-            "credential_mode": "brokered", "verification": "none",
+            "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
             "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
         })
     };
@@ -776,7 +776,7 @@ async fn deleting_a_still_referenced_channel_is_409_and_the_row_survives() {
 
     let body = serde_json::json!({
         "type": "http", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-http@sha256:{REAL_DIGEST}"),
-        "credential_mode": "brokered", "verification": "none",
+        "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
         "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
     });
     let put = client
@@ -819,7 +819,7 @@ async fn deleting_a_still_referenced_channel_is_409_and_the_row_survives() {
 fn channel_json(type_: &str) -> serde_json::Value {
     serde_json::json!({
         "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
-        "credential_mode": "brokered", "verification": "none",
+        "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
         "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
     })
 }

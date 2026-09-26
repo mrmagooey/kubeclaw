@@ -157,7 +157,52 @@ fn a_channel(type_: &str) -> ChannelManifest {
             "streaming": false, "attachments": false, "threads": false,
             "reactions": false, "max_message_bytes": 65536
         }),
+        allowed_entries: vec!["some-credential".to_string()],
     }
+}
+
+/// B1/B2: `allowed_entries` round-trips through a real `put_channel`/
+/// `get_channel`, and an update REPLACES the list rather than merging it --
+/// the same upsert semantics `image`/`credential_mode`/`verification`
+/// already have.
+#[tokio::test]
+async fn channel_allowed_entries_round_trips_through_put_and_get() {
+    let (pool, _c) = test_pool().await;
+    let m = a_channel("signal-rt");
+    put_channel(&pool, &m).await.unwrap();
+    let fetched = get_channel(&pool, "signal-rt").await.unwrap().unwrap();
+    assert_eq!(fetched.allowed_entries, vec!["some-credential".to_string()]);
+
+    let updated = ChannelManifest {
+        allowed_entries: vec!["other-credential".to_string()],
+        ..a_channel("signal-rt")
+    };
+    put_channel(&pool, &updated).await.unwrap();
+    let fetched2 = get_channel(&pool, "signal-rt").await.unwrap().unwrap();
+    assert_eq!(
+        fetched2.allowed_entries,
+        vec!["other-credential".to_string()]
+    );
+}
+
+/// B2: a row inserted with no `allowed_entries` column named at all
+/// (simulating a pre-migration-0020 row surviving the ALTER TABLE)
+/// backfills to an empty list, not NULL and not an error.
+#[tokio::test]
+async fn channel_allowed_entries_defaults_to_empty_for_a_pre_existing_row() {
+    let (pool, _c) = test_pool().await;
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('legacy-signal', $1, 'local', 'none', '{}'::jsonb)",
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/kubeclaw-channel-legacy-signal@sha256:{REAL_DIGEST}"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fetched = get_channel(&pool, "legacy-signal").await.unwrap().unwrap();
+    assert_eq!(fetched.allowed_entries, Vec::<String>::new());
 }
 
 #[tokio::test]

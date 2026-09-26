@@ -395,6 +395,7 @@ fn register_local_channel_type(
             "image": format!("registry.example/{channel_type}@sha256:{FAKE_DIGEST}"),
             "credential_mode": "local",
             "verification": "none",
+            "allowed_entries": [],
             "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 65536}
         }),
     );

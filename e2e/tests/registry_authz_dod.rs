@@ -328,6 +328,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
             "image": format!("registry.example/kubeclaw-channel-http-dod@sha256:{REAL_DIGEST}"),
             "credential_mode": "brokered",
             "verification": "none",
+            "allowed_entries": [],
             "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 65536}
         }),
     );

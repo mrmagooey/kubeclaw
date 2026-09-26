@@ -563,8 +563,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .context("clearing prior e2e-fixture channel_instance")?;
 
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb) \
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb, $3) \
          ON CONFLICT (type) DO NOTHING",
     )
     .bind(&args.channel_type)
@@ -573,6 +573,9 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         args.channel_type,
         "0".repeat(64)
     ))
+    // ponytail: empty, per task-1's controller ruling -- later tasks decide
+    // the e2e-fixture allowed_entries contents.
+    .bind(Vec::<String>::new())
     .execute(&mut *tx)
     .await
     .context("inserting channel_manifest")?;

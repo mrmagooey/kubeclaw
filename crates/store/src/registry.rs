@@ -58,6 +58,8 @@ pub struct ChannelManifest {
     pub verification: String,
     #[serde(default = "default_json_object")]
     pub features: serde_json::Value,
+    #[serde(default)]
+    pub allowed_entries: Vec<String>,
 }
 
 /// The outcome of a `put_*` upsert: whether the row was freshly created, or
@@ -323,17 +325,19 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     .fetch_optional(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (type) DO UPDATE SET
             image = EXCLUDED.image, credential_mode = EXCLUDED.credential_mode,
-            verification = EXCLUDED.verification, features = EXCLUDED.features",
+            verification = EXCLUDED.verification, features = EXCLUDED.features,
+            allowed_entries = EXCLUDED.allowed_entries",
     )
     .bind(&m.type_)
     .bind(&m.image)
     .bind(&m.credential_mode)
     .bind(&m.verification)
     .bind(&m.features)
+    .bind(&m.allowed_entries)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -346,20 +350,29 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     })
 }
 
-type ChannelRow = (String, String, String, String, serde_json::Value);
+type ChannelRow = (
+    String,
+    String,
+    String,
+    String,
+    serde_json::Value,
+    Vec<String>,
+);
 
 fn channel_from_row(row: ChannelRow) -> ChannelManifest {
-    let (type_, image, credential_mode, verification, features) = row;
+    let (type_, image, credential_mode, verification, features, allowed_entries) = row;
     ChannelManifest {
         type_,
         image,
         credential_mode,
         verification,
         features,
+        allowed_entries,
     }
 }
 
-const CHANNEL_COLUMNS: &str = "type, image, credential_mode, verification, features";
+const CHANNEL_COLUMNS: &str =
+    "type, image, credential_mode, verification, features, allowed_entries";
 
 pub async fn get_channel(pool: &PgPool, type_: &str) -> anyhow::Result<Option<ChannelManifest>> {
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
