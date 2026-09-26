@@ -987,4 +987,28 @@ mod tests {
             "KeyRing::mint must never produce a token verify_tunnel accepts"
         );
     }
+
+    #[test]
+    fn a_tunnel_token_cannot_be_used_as_an_identity_token() {
+        let ring = KeyRing::generate("k1");
+        let tunnel_tok = ring
+            .mint_tunnel(
+                "channel-local-1",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // Positive control: it IS a valid tunnel token.
+        assert!(
+            ring.verify_tunnel(&tunnel_tok).is_ok(),
+            "control: a tunnel token must verify as one"
+        );
+        // The claim under test.
+        let vonly = ring.verifying_only();
+        assert!(
+            vonly.verify_identity(&tunnel_tok, "rag").is_err(),
+            "a tunnel token must not satisfy identity verification"
+        );
+    }
 }
