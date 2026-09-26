@@ -2667,22 +2667,26 @@ mod connect_tests {
         );
 
         // Close the pipe from the client side and wait for the close line.
-        // `dest` on the close line is `escape_for_audit_line`-escaped (like
-        // every `dest`/`principal` value `audit_tunnel` formats) -- a
-        // literal `=` becomes `\=`, so the assertions below match the
-        // escaped form, not the raw one.
+        // Follow-up fix (fu-batch item 1): the close event's bytes/duration
+        // are now their own plain, unescaped fields (numbers never need
+        // escaping) -- `dest` is the real dialled address, still escaped
+        // like every other event's `dest`.
         drop(sock);
         let closed_line = wait_for_close_audit_line(lines_before, MARKER_ENTRY).await;
         assert!(
-            closed_line.contains("bytes_sent\\="),
+            closed_line.contains(&format!("dest={}:{echo_port}", local_non_loopback_ipv4())),
+            "missing dialled dest on the close line: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("bytes_sent="),
             "missing bytes_sent: {closed_line}"
         );
         assert!(
-            closed_line.contains("bytes_received\\="),
+            closed_line.contains("bytes_received="),
             "missing bytes_received: {closed_line}"
         );
         assert!(
-            closed_line.contains("duration_ms\\="),
+            closed_line.contains("duration_ms="),
             "missing duration_ms: {closed_line}"
         );
         assert!(

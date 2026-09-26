@@ -570,16 +570,14 @@ fn wait_for_audit_line(
     }
 }
 
-/// Task 10 follow-up (T7): parses `bytes_sent=<n> bytes_received=<n>` back
-/// out of a `close` audit line's `dest` field. `connect.rs::audit_tunnel`
-/// runs that field through `proxy::escape_for_audit_line` before logging
-/// it, which escapes both `=` and the separating space (`\=`/`\ ` -- see
-/// that function's own doc comment), so this splits on the escaped forms,
-/// not the raw ones -- verified directly against a live broker log line
-/// (see this task's report).
+/// Follow-up fix (fu-batch item 1): parses `bytes_sent=<n> bytes_received=<n>`
+/// back out of a `close` audit line. These are now their own plain,
+/// unescaped fields on the line (`connect.rs::audit_tunnel_close`) rather
+/// than stuffed into the escaped `dest` field, so this splits on the plain
+/// `=` and the following space, not an escaped form.
 fn parse_close_bytes(line: &str) -> Option<(u64, u64)> {
-    let sent = line.split("bytes_sent\\=").nth(1)?.split('\\').next()?;
-    let received = line.split("bytes_received\\=").nth(1)?.split('\\').next()?;
+    let sent = line.split("bytes_sent=").nth(1)?.split(' ').next()?;
+    let received = line.split("bytes_received=").nth(1)?.split(' ').next()?;
     Some((sent.parse().ok()?, received.parse().ok()?))
 }
 

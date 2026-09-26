@@ -225,6 +225,36 @@ fn audit_tunnel(
     eprintln!("{line}");
 }
 
+/// Follow-up fix (fu-batch item 1): a separate, small close-audit fn rather
+/// than growing `audit_tunnel`'s own parameter list -- the close event is
+/// the only one with byte/duration metrics to report, and stuffing them
+/// into the shared `dest` field (the previous shape) made
+/// `escape_for_audit_line` backslash-escape every `=`/space in
+/// `"bytes_sent=21 bytes_received=21 duration_ms=1"`, producing
+/// `dest=bytes_sent\=21\ bytes_received\=21\ duration_ms\=1` -- unreadable,
+/// and it discarded the dialled address entirely. `dest` here is the real
+/// dialled address (still escaped, like every other event's `dest`); the
+/// three metrics are plain numbers appended as their own unescaped fields,
+/// since a `u64`/`u128` can never contain a byte that needs escaping.
+fn audit_tunnel_close(
+    principal: &str,
+    entry_id: &str,
+    dest: &str,
+    bytes_sent: u64,
+    bytes_received: u64,
+    duration_ms: u128,
+) {
+    let principal = escape_for_audit_line(principal);
+    let dest = escape_for_audit_line(dest);
+    let line = format!(
+        "kubeclaw-broker: tunnel_audit event=close principal={principal} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-"
+    );
+    if let Some(sink) = crate::proxy::LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
+}
+
 /// Task 11 fix round 1 (T7): `resolve_and_check`'s three distinct failure
 /// shapes, kept apart so `handle`'s audit line can name WHY an attempt was
 /// refused and, for the two shapes that did resolve an address, log that
@@ -540,16 +570,13 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
         let (sent, received) =
             copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout).await;
         drop(permit);
-        audit_tunnel(
-            "close",
+        audit_tunnel_close(
             &principal,
             &entry_id,
-            &format!(
-                "bytes_sent={sent} bytes_received={received} duration_ms={}",
-                started.elapsed().as_millis()
-            ),
-            "closed",
-            "-",
+            &dial_addr.to_string(),
+            sent,
+            received,
+            started.elapsed().as_millis(),
         );
     });
 
