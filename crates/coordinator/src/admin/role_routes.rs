@@ -232,20 +232,61 @@ pub async fn list_roles_route(
     ))
 }
 
+/// A9 fix round 2 (controller ruling): DELETE is guarded by the same
+/// escalation check as PUT -- an actor may only create, change, OR DELETE
+/// a role they dominate. Without this, an `admin:roles`-only holder could
+/// delete privileged roles (and every binding cascading from them) out
+/// from under principals who outrank them. Order: auth, grant, protected-
+/// name refusal, load the role (404 if missing), dominance (403, naming
+/// the uncovered grant via `first_uncovered`), then delete -- the same
+/// "guard before any write" shape `put_role_route` already has.
 pub async fn delete_role_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, StatusCode> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    if rbac::is_protected_role_name(&name) {
+        return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
+    }
+
+    let role = rbac::get_role(&state.pool, &name)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .ok_or_else(|| no_body(StatusCode::NOT_FOUND))?;
+
+    let actor_grants = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let target = to_permission_set(&role.permissions);
+    if let Some(missing) = first_uncovered(&actor_grants, &target) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "actor does not hold {} {}",
+                verb_str(missing.verb),
+                missing.resource.0
+            ),
+        ));
+    }
+
     match rbac::delete_role(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "role", name = %name, action = "delete", "admin rbac delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(StatusCode::NOT_FOUND),
-        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(StatusCode::CONFLICT),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
+            Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }

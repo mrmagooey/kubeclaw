@@ -10,7 +10,8 @@
 
 use kubeclaw_broker::Catalog;
 use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
-use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
+use kubeclaw_store::rbac;
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -89,9 +90,23 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
 }
 
 async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
+    spawn_admin_server_with_policy(pool.clone(), catalog, Arc::new(SqlPolicyEngine::new(pool)))
+        .await
+}
+
+/// Same as `spawn_admin_server`, but with a caller-supplied `PolicyEngine`
+/// -- lets a test swap in a wrapper that behaves like a real
+/// `SqlPolicyEngine` for `authorize` (so `require_admin_grant` still
+/// passes) while forcing `effective_grants` to fail, to exercise the
+/// escalation guard's own error path (fix round 2, coverage gap).
+async fn spawn_admin_server_with_policy(
+    pool: PgPool,
+    catalog: Catalog,
+    policy: Arc<dyn PolicyEngine>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
-        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        policy,
         pool,
         Arc::new(catalog),
     ));
@@ -102,6 +117,28 @@ async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketA
         axum::serve(listener, app).await.unwrap();
     });
     addr
+}
+
+/// Delegates `authorize` to a real `SqlPolicyEngine` (so
+/// `require_admin_grant` still passes, using the real DB-backed grant
+/// check) but makes `effective_grants` fail unconditionally -- simulating
+/// a DB error inside a route's OWN `effective_grants` call (the
+/// escalation guard's dominance check), distinct from `SqlPolicyEngine`'s
+/// internal use of its own `effective_grants` inside `authorize`, which
+/// this wrapper leaves untouched by delegating the whole call.
+struct FailingEffectiveGrants {
+    inner: SqlPolicyEngine,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for FailingEffectiveGrants {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        self.inner.authorize(req).await
+    }
+
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        anyhow::bail!("simulated effective_grants failure")
+    }
 }
 
 async fn login(
@@ -807,5 +844,231 @@ async fn a_refused_put_names_the_specific_missing_permission_in_its_403_body() {
     assert!(
         body.contains("invoke") && body.contains("tool:y"),
         "403 body must name the specific missing verb and resource: {body}"
+    );
+}
+
+/// A9 fix round 2 (controller ruling): DELETE requires the same
+/// escalation guard as PUT -- `dominates(actor, role's current
+/// permissions)`. Positive control: an `admin:roles` + `invoke tool:x`
+/// actor can delete a role granting exactly `invoke tool:x`. Mutation that
+/// must make this fail: skip the delete-side `first_uncovered` check in
+/// `delete_role_route`.
+#[tokio::test]
+async fn delete_allows_a_role_the_actor_dominates() {
+    let (pool, _c) = test_pool().await;
+    let principal =
+        seed_local_user(&pool, "delete-dominates-admin", "correct-horse-battery-27").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    grant(&pool, &principal, "invoke", "tool:x").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "delete-dominates-admin",
+        "correct-horse-battery-27",
+    )
+    .await;
+
+    let create = client
+        .put(format!("http://{addr}/admin/roles/deletable-role"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:x"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+
+    let delete = client
+        .delete(format!("http://{addr}/admin/roles/deletable-role"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// The refusal half of the same property: the actor does NOT hold `invoke
+/// tool:y`, so deleting a role granting it is refused with 403, and the
+/// role must still exist afterward (the guard runs before the delete).
+#[tokio::test]
+async fn delete_refuses_a_role_the_actor_does_not_dominate_and_the_role_survives() {
+    let (pool, _c) = test_pool().await;
+    let owner = seed_local_user(&pool, "role-owner-admin", "correct-horse-battery-28").await;
+    grant(&pool, &owner, "admin", "admin:roles").await;
+    grant(&pool, &owner, "invoke", "tool:y").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let owner_token = login(
+        &client,
+        addr,
+        "role-owner-admin",
+        "correct-horse-battery-28",
+    )
+    .await;
+    let create = client
+        .put(format!("http://{addr}/admin/roles/outranking-role"))
+        .bearer_auth(&owner_token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:y"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+
+    // A second actor holds admin:roles but NOT invoke tool:y.
+    let weak = seed_local_user(&pool, "weak-admin", "correct-horse-battery-29").await;
+    grant(&pool, &weak, "admin", "admin:roles").await;
+    let weak_token = login(&client, addr, "weak-admin", "correct-horse-battery-29").await;
+
+    let delete = client
+        .delete(format!("http://{addr}/admin/roles/outranking-role"))
+        .bearer_auth(&weak_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), reqwest::StatusCode::FORBIDDEN);
+    let body = delete.text().await.unwrap();
+    assert!(
+        body.contains("invoke") && body.contains("tool:y"),
+        "DELETE's 403 body must name the specific uncovered grant too: {body}"
+    );
+
+    let still_there = rbac::get_role(&pool, "outranking-role")
+        .await
+        .unwrap()
+        .expect("a refused DELETE must not remove the role");
+    assert_eq!(still_there.permissions.len(), 1);
+}
+
+/// The superuser carve-out applies to DELETE the same way it does to PUT.
+#[tokio::test]
+async fn delete_allows_a_superuser_to_delete_any_role() {
+    let (pool, _c) = test_pool().await;
+    let owner = seed_local_user(&pool, "role-owner-admin2", "correct-horse-battery-30").await;
+    grant(&pool, &owner, "admin", "admin:roles").await;
+    grant(&pool, &owner, "invoke", "tool:z").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let owner_token = login(
+        &client,
+        addr,
+        "role-owner-admin2",
+        "correct-horse-battery-30",
+    )
+    .await;
+    let create = client
+        .put(format!("http://{addr}/admin/roles/superuser-deletable"))
+        .bearer_auth(&owner_token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:z"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+
+    let superuser = seed_local_user(&pool, "superuser3", "correct-horse-battery-31").await;
+    grant(&pool, &superuser, "admin", "admin:*").await;
+    let superuser_token = login(&client, addr, "superuser3", "correct-horse-battery-31").await;
+
+    let delete = client
+        .delete(format!("http://{addr}/admin/roles/superuser-deletable"))
+        .bearer_auth(&superuser_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// Coverage gap (fix round 2): no test previously drove `effective_grants`
+/// into its `Err` branch -- a fail-OPEN mutation there (skip the guard and
+/// write anyway on `Err`) would have passed the whole suite. `FailingEffectiveGrants`
+/// delegates `authorize` to a real `SqlPolicyEngine` (so `require_admin_grant`
+/// still passes) but makes `effective_grants` always fail, simulating that
+/// error occurring specifically inside the escalation guard. Both PUT and
+/// DELETE must return 500 AND must not have written anything. Mutation that
+/// must make this fail: make either route's `effective_grants` `Err` arm
+/// fail open (proceed to write instead of returning 500).
+#[tokio::test]
+async fn effective_grants_failing_returns_500_and_writes_nothing_for_put_and_delete() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "broken-grants-admin", "correct-horse-battery-32").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    grant(&pool, &principal, "invoke", "tool:x").await;
+
+    // Seed a pre-existing role through a normal, working server, so the
+    // DELETE half of this test has something to fail on top of.
+    let normal_addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let normal_token = login(
+        &client,
+        normal_addr,
+        "broken-grants-admin",
+        "correct-horse-battery-32",
+    )
+    .await;
+    let seed = client
+        .put(format!(
+            "http://{normal_addr}/admin/roles/pre-existing-role"
+        ))
+        .bearer_auth(&normal_token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:x"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed.status(), reqwest::StatusCode::CREATED);
+
+    // A second server, sharing the same pool, whose PolicyEngine makes
+    // `effective_grants` fail unconditionally.
+    let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
+        inner: SqlPolicyEngine::new(pool.clone()),
+    });
+    let broken_addr =
+        spawn_admin_server_with_policy(pool.clone(), Catalog { entries: vec![] }, policy).await;
+    let broken_token = login(
+        &client,
+        broken_addr,
+        "broken-grants-admin",
+        "correct-horse-battery-32",
+    )
+    .await;
+
+    let put_resp = client
+        .put(format!(
+            "http://{broken_addr}/admin/roles/never-created-role"
+        ))
+        .bearer_auth(&broken_token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:x"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        put_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(
+        rbac::get_role(&pool, "never-created-role")
+            .await
+            .unwrap()
+            .is_none(),
+        "a 500 from a failed effective_grants must not have written the role"
+    );
+
+    let delete_resp = client
+        .delete(format!(
+            "http://{broken_addr}/admin/roles/pre-existing-role"
+        ))
+        .bearer_auth(&broken_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(
+        rbac::get_role(&pool, "pre-existing-role")
+            .await
+            .unwrap()
+            .is_some(),
+        "a 500 from a failed effective_grants must not have deleted the role"
     );
 }
