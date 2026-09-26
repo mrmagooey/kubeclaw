@@ -78,6 +78,23 @@ pub async fn put_role_route(
     if rbac::is_protected_role_name(&name) {
         return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
     }
+    // C3 (review follow-up): validate the role name itself here, BEFORE
+    // computing effective grants and running the dominance check --
+    // previously `valid_role_name` only ran inside `rbac::put_role`, AFTER
+    // the escalation guard below, so a malformed name paid for a full
+    // `effective_grants` round-trip (and, for a refused actor, an
+    // escalation-guard warn log naming a role that was never going to be
+    // writable anyway) before ever being rejected. `rbac::put_role`'s own
+    // check stays as defence in depth -- this is a fast-path, not a
+    // replacement for it.
+    if !rbac::valid_role_name(&name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{name:?} is not a valid role name (must be 1-64 characters, lowercase alphanumeric, '_' or '-' only)"
+            ),
+        ));
+    }
     let permissions: Vec<Permission> = body
         .permissions
         .into_iter()
