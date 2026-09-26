@@ -910,14 +910,35 @@ async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
         let buf = log_buf.lock().unwrap();
         String::from_utf8(buf[start..].to_vec()).unwrap()
     };
+
+    // (fu-e3, review follow-up) Positive controls, one per absence check
+    // below: each proves log capture actually captured THIS request's own
+    // audit line before trusting that request's absence assertion. Without
+    // this, a broken `CapturingWriter` install (or a subscriber that never
+    // got set) would make every "must never contain X" check pass
+    // vacuously -- capturing nothing is indistinguishable from capturing a
+    // password-free log. Mutation that must make this fail: stop
+    // installing the writer (e.g. skip `shared_log_buf()`/
+    // `set_global_default`) -- these presence assertions fail first,
+    // before the absence assertions get a chance to pass vacuously.
+    assert!(
+        log_text.contains("admin rbac create") && log_text.contains("fu7-target"),
+        "control: log capture must show the create's own audit line: {log_text}"
+    );
     assert!(
         !log_text.contains(CREATE_PW),
         "no log line may contain the create password: {log_text}"
+    );
+
+    assert!(
+        log_text.contains("admin rbac set-password") && log_text.contains("fu7-target"),
+        "control: log capture must show the set-password's own audit line: {log_text}"
     );
     assert!(
         !log_text.contains(SET_PW),
         "no log line may contain the set-password password: {log_text}"
     );
+
     assert!(
         !log_text.contains(AUTH_PW),
         "no log line may contain the failed-authenticate password: {log_text}"

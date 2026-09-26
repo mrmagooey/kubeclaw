@@ -100,6 +100,24 @@ pub(crate) fn not_dominated(actor: &PermissionSet, target: &PermissionSet) -> Op
 /// hold). NEVER pass a password or credential as any argument here -- none
 /// of today's six call sites have one in scope at the point they call
 /// this.
+///
+/// (fu-e1, review follow-up -- BLOCKING log injection): `kind` and `action`
+/// are always a fixed literal chosen by the caller, but `target` is not --
+/// `binding_routes.rs`'s two call sites build it as `"{role}/{subject_kind}
+/// /{subject}"`, and `subject` is attacker-controlled free text that the
+/// dominance check refuses on BEFORE `rbac::create_binding`/
+/// `delete_binding` ever validate it (see those functions' own doc
+/// comments: the `check` closure runs before the subject lookup). A
+/// `subject` containing a raw newline or a forged `key="value"` fragment
+/// would previously reach this line verbatim (logged with `%`, i.e.
+/// `Display`), letting it inject a fake second log line or fake fields.
+/// `?` (`Debug`) escapes quotes and control characters instead of passing
+/// them through, and is applied to EVERY caller-supplied string here --
+/// `kind`/`action` too, even though today's call sites only ever pass a
+/// fixed literal for those, purely so this stays safe if a future call
+/// site ever passes something less trusted. `target` is additionally
+/// truncated (`truncate_for_log`) before formatting, so a refusal can never
+/// write an unbounded amount of attacker-chosen text into the log either.
 pub(crate) fn log_refusal(
     actor: kubeclaw_store::PrincipalId,
     kind: &str,
@@ -107,12 +125,50 @@ pub(crate) fn log_refusal(
     action: &str,
     err: &NotDominated,
 ) {
+    let target = truncate_for_log(target, 256);
     tracing::warn!(
         actor = %actor.0,
-        kind = kind,
-        target = target,
-        action = action,
+        kind = ?kind,
+        target = ?target,
+        action = ?action,
         missing_grant = %err.missing_grant,
         "admin escalation guard refused"
     );
+}
+
+/// Truncates `s` to at most `max_chars` `char`s (not bytes -- slicing on a
+/// byte offset could land inside a multi-byte UTF-8 codepoint and panic),
+/// appending `"…"` when truncation actually happened. `log_refusal`'s
+/// `target` has no length ceiling of its own before reaching this point --
+/// a refused request could otherwise write an arbitrarily large log line.
+fn truncate_for_log(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut truncated: String = s.chars().take(max_chars).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (fu-e1) `truncate_for_log` leaves a short string untouched and
+    /// truncates a long one to exactly `max_chars` characters plus the `…`
+    /// marker -- `chars().count()`, not `len()`, so this also holds for
+    /// multi-byte input (a boundary a byte-based `s[..n]` slice could panic
+    /// on).
+    #[test]
+    fn truncate_for_log_leaves_short_input_untouched_and_caps_long_input() {
+        assert_eq!(truncate_for_log("short", 256), "short");
+        let long = "x".repeat(300);
+        let truncated = truncate_for_log(&long, 256);
+        assert_eq!(truncated.chars().count(), 257);
+        assert!(truncated.ends_with('…'));
+
+        let multibyte = "é".repeat(10);
+        assert_eq!(truncate_for_log(&multibyte, 5).chars().count(), 6);
+    }
 }

@@ -115,8 +115,12 @@ pub async fn set_password_route(
     match rbac::set_password(&state.pool, &username, &body.password).await {
         Ok(true) => {
             // The credential value itself is never logged, only that the
-            // action happened and to whom.
-            tracing::info!(admin = %principal.0, kind = "user", name = %username, action = "set_password", "admin rbac set-password");
+            // action happened and to whom. (fu-e1, review follow-up) `name`
+            // is `?` (Debug), not `%`: an existing username is not
+            // guaranteed charset-safe -- an OIDC-provisioned one can embed
+            // an unrestricted verified-claim subject (see
+            // `resolve_or_provision_oidc`'s doc comment).
+            tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = "set_password", "admin rbac set-password");
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err((StatusCode::NOT_FOUND, String::new())),

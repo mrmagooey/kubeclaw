@@ -53,7 +53,29 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
-            Err(_rejection) => Err((StatusCode::BAD_REQUEST, "invalid JSON body".to_string())),
+            Err(rejection) => {
+                // (fu-e4, review follow-up) Debug-level, and naming only
+                // the rejection KIND (its axum variant) -- never the
+                // rejection's own `Display`/`Debug` text, which for
+                // `JsonDataError`/`JsonSyntaxError` wraps `serde_json`'s
+                // message and can echo back fragments of the offending
+                // request body (this struct's own doc comment describes
+                // exactly that leak for the *response* body; the same
+                // value must not leak into the log either).
+                let kind = match &rejection {
+                    axum::extract::rejection::JsonRejection::JsonDataError(_) => "json_data_error",
+                    axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => {
+                        "json_syntax_error"
+                    }
+                    axum::extract::rejection::JsonRejection::MissingJsonContentType(_) => {
+                        "missing_json_content_type"
+                    }
+                    axum::extract::rejection::JsonRejection::BytesRejection(_) => "bytes_rejection",
+                    _ => "unknown",
+                };
+                tracing::debug!(kind, "admin json body rejected");
+                Err((StatusCode::BAD_REQUEST, "invalid JSON body".to_string()))
+            }
         }
     }
 }
@@ -408,13 +430,22 @@ async fn link_identity_route(
                 identity::LinkOutcome::Linked => "linked",
                 identity::LinkOutcome::AlreadyLinked => "already_linked",
             };
+            // (fu-e1, review follow-up) `provider`/`subject`/`username` are
+            // `?` (Debug), not `%`: `identity::link_identity` only checks
+            // these for emptiness (`require_nonempty`) and NUL-scrubs them
+            // -- there is no charset restriction, and `username` can be an
+            // OIDC-provisioned `format!("{provider}:{subject}")` built from
+            // an unrestricted verified-claim `subject` (see
+            // `resolve_or_provision_oidc`'s own doc comment). None of the
+            // three is guaranteed free of control characters even on this
+            // success path.
             tracing::info!(
                 admin = %principal.0,
                 action = "link_identity",
                 outcome = outcome_str,
-                provider = %req.provider,
-                subject = %req.subject,
-                username = %req.username,
+                provider = ?req.provider,
+                subject = ?req.subject,
+                username = ?req.username,
                 "admin identity link"
             );
             match outcome {
@@ -479,12 +510,13 @@ async fn unlink_identity_route(
 
     match identity::unlink_identity(&state.pool, &req.provider, &req.subject).await {
         Ok(true) => {
+            // (fu-e1) same reasoning as `link_identity_route`'s log line.
             tracing::info!(
                 admin = %principal.0,
                 action = "unlink_identity",
                 outcome = "unlinked",
-                provider = %req.provider,
-                subject = %req.subject,
+                provider = ?req.provider,
+                subject = ?req.subject,
                 "admin identity unlink"
             );
             Ok(StatusCode::NO_CONTENT)

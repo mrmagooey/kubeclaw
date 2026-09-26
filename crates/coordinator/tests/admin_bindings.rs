@@ -1101,3 +1101,548 @@ async fn binding_create_and_delete_emit_structured_log_lines_with_the_triple_and
         "delete must log the actor, role, subject and operation: {delete_log}"
     );
 }
+
+/// (fu-e1, review follow-up -- BLOCKING log injection regression) The
+/// dominance check that produces a binding-create refusal runs BEFORE
+/// `rbac::create_binding` ever validates `subject` (see this file's own
+/// `create_binding_route` doc comment and `rbac::create_binding`'s: the
+/// `check` closure runs before the subject lookup) -- so a `subject`
+/// containing a raw newline and a forged `key="value"` fragment reaches
+/// `escalation::log_refusal` completely unvalidated. Before the fix,
+/// `target` was logged with `%` (`Display`), so the raw newline split the
+/// captured log stream in two and the forged fragment became indistinguishable
+/// from a real field. Mutation that must make this fail: switch
+/// `log_refusal`'s `target`/`kind`/`action` fields back to `%`.
+#[tokio::test]
+async fn a_refused_binding_create_with_a_newline_in_the_subject_cannot_forge_a_second_log_line() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "fu-e1-actor", "correct-horse-battery-71").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+
+    // A role carrying a permission this actor does not hold -- inserted
+    // directly (bypassing `put_role_route`'s own escalation guard), same
+    // pattern as `binding_escalation_guard_applies_uniformly_...`'s
+    // `wide-role` fixture above.
+    let ceiling_role_id: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('fu-e1-ceiling') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:fu-e1-x')",
+    )
+    .bind(ceiling_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "fu-e1-actor", "correct-horse-battery-71").await;
+
+    let log_buf = shared_log_buf();
+    let start = log_buf.lock().unwrap().len();
+
+    let refused = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "role": "fu-e1-ceiling",
+            "subject_kind": "user",
+            "subject": "evil\nkind=forged admin=x",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let log_text = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start..].to_vec()).unwrap()
+    };
+
+    // The load-bearing assertion: a raw newline from the subject must never
+    // reach the byte stream unescaped -- if it did, "kind=forged" would
+    // start its own physical line right after it.
+    assert!(
+        !log_text.contains("\nkind=forged"),
+        "a raw newline from the subject must never introduce a forged field into the log stream: {log_text:?}"
+    );
+
+    let matching: Vec<&str> = log_text
+        .lines()
+        .filter(|line| {
+            line.contains("admin escalation guard refused") && line.contains("fu-e1-ceiling")
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "the refusal must produce exactly one log line, not split by the subject's embedded newline: {log_text}"
+    );
+    let line = matching[0];
+    assert!(
+        line.contains("\\n"),
+        "the subject's embedded newline must reach the log ESCAPED (Debug), not raw: {line}"
+    );
+    assert!(
+        line.contains("kind=\"binding\"") && line.contains("action=\"create\""),
+        "control: the legitimate kind/action fields must still be present and correctly named: {line}"
+    );
+}
+
+/// (fu-e5, review follow-up) `log_refusal` is called from seven distinct
+/// escalation-guarded routes (role PUT/DELETE, binding create/delete,
+/// set-password, identity link/unlink), but before this test only role PUT
+/// had a warn-line regression test
+/// (`tests/admin_roles.rs::a_refused_put_emits_a_structured_escalation_guard_warn_line_naming_the_missing_grant`).
+/// Table-driven across all seven: for each, an "admin-kind-only" actor
+/// (holding only the route's own `require_admin_grant` resource --
+/// `admin:roles` or `admin:users` -- never the specific permission that
+/// makes it a ceiling) is refused (403) attempting to act on a target that
+/// DOES carry that permission, and emits EXACTLY ONE
+/// "admin escalation guard refused" line naming that route's own `kind`/
+/// `action`. Positive control, per route: an allowed call (a target the
+/// actor genuinely dominates, e.g. an empty-permission role, or itself)
+/// succeeds and emits none. Mutation that must make this fail: delete the
+/// `escalation::log_refusal` call from `delete_binding_route`.
+#[tokio::test]
+async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_naming_its_action() {
+    fn count_refusal_lines(
+        log_buf: &Arc<std::sync::Mutex<Vec<u8>>>,
+        start: usize,
+        kind: &str,
+        action: &str,
+        needle: &str,
+    ) -> usize {
+        let text = {
+            let buf = log_buf.lock().unwrap();
+            String::from_utf8(buf[start..].to_vec()).unwrap()
+        };
+        text.lines()
+            .filter(|line| {
+                line.contains("admin escalation guard refused")
+                    && line.contains(&format!("kind=\"{kind}\""))
+                    && line.contains(&format!("action=\"{action}\""))
+                    && line.contains(needle)
+            })
+            .count()
+    }
+
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "fu-e5-root", "correct-horse-battery-90").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let root_token = login(&client, addr, "fu-e5-root", "correct-horse-battery-90").await;
+    let log_buf = shared_log_buf();
+
+    for route in [
+        "role_put",
+        "role_delete",
+        "binding_create",
+        "binding_delete",
+        "set_password",
+        "link_identity",
+        "unlink_identity",
+    ] {
+        let tag = format!("fu-e5-{route}");
+        let actor_username = format!("{tag}-actor");
+        let actor = seed_local_user(&pool, &actor_username, "correct-horse-battery-77").await;
+        let actor_password = "correct-horse-battery-77";
+
+        match route {
+            "role_put" => {
+                grant(&pool, &actor, "admin", "admin:roles").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .put(format!("http://{addr}/admin/roles/{tag}-allowed"))
+                    .bearer_auth(&token)
+                    .json(&json!({"permissions": []}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::CREATED);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, allowed_start, "role", "put", &tag),
+                    0,
+                    "{tag}: an allowed PUT must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .put(format!("http://{addr}/admin/roles/{tag}-refused"))
+                    .bearer_auth(&token)
+                    .json(&json!({"permissions": [{"verb": "invoke", "resource": format!("tool:{tag}-x")}]}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "role", "put", &tag),
+                    1,
+                    "{tag}: a refused PUT must emit exactly one refusal line naming action=put"
+                );
+            }
+            "role_delete" => {
+                grant(&pool, &actor, "admin", "admin:roles").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-allowed"),
+                    json!([]),
+                )
+                .await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-ceiling"),
+                    json!([{"verb": "invoke", "resource": format!("tool:{tag}-x")}]),
+                )
+                .await;
+
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .delete(format!("http://{addr}/admin/roles/{tag}-allowed"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, allowed_start, "role", "delete", &tag),
+                    0,
+                    "{tag}: an allowed DELETE must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .delete(format!("http://{addr}/admin/roles/{tag}-ceiling"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "role", "delete", &tag),
+                    1,
+                    "{tag}: a refused DELETE must emit exactly one refusal line naming action=delete"
+                );
+            }
+            "binding_create" => {
+                grant(&pool, &actor, "admin", "admin:roles").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-allowed"),
+                    json!([]),
+                )
+                .await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-ceiling"),
+                    json!([{"verb": "invoke", "resource": format!("tool:{tag}-x")}]),
+                )
+                .await;
+
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .post(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&token)
+                    .json(&json!({"role": format!("{tag}-allowed"), "subject_kind": "user", "subject": "fu-e5-root"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::CREATED);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, allowed_start, "binding", "create", &tag),
+                    0,
+                    "{tag}: an allowed binding create must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .post(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&token)
+                    .json(&json!({"role": format!("{tag}-ceiling"), "subject_kind": "user", "subject": format!("{tag}-nonexistent")}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "binding", "create", &tag),
+                    1,
+                    "{tag}: a refused binding create must emit exactly one refusal line naming action=create"
+                );
+            }
+            "binding_delete" => {
+                grant(&pool, &actor, "admin", "admin:roles").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-allowed"),
+                    json!([]),
+                )
+                .await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-ceiling"),
+                    json!([{"verb": "invoke", "resource": format!("tool:{tag}-x")}]),
+                )
+                .await;
+                // Root pre-creates a real binding this actor genuinely
+                // dominates (an empty-permission role), so the allowed
+                // DELETE below has a real row to delete.
+                let seed = client
+                    .post(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&root_token)
+                    .json(&json!({"role": format!("{tag}-allowed"), "subject_kind": "user", "subject": "fu-e5-root"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(seed.status(), reqwest::StatusCode::CREATED);
+
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .delete(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&token)
+                    .json(&json!({"role": format!("{tag}-allowed"), "subject_kind": "user", "subject": "fu-e5-root"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, allowed_start, "binding", "delete", &tag),
+                    0,
+                    "{tag}: an allowed binding delete must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .delete(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&token)
+                    .json(&json!({"role": format!("{tag}-ceiling"), "subject_kind": "user", "subject": format!("{tag}-nonexistent")}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "binding", "delete", &tag),
+                    1,
+                    "{tag}: a refused binding delete must emit exactly one refusal line naming action=delete"
+                );
+            }
+            "set_password" => {
+                grant(&pool, &actor, "admin", "admin:users").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+
+                let target_username = format!("{tag}-target");
+                seed_local_user(&pool, &target_username, "correct-horse-battery-78").await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-ceiling"),
+                    json!([{"verb": "invoke", "resource": format!("tool:{tag}-x")}]),
+                )
+                .await;
+                let bind = client
+                    .post(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&root_token)
+                    .json(&json!({"role": format!("{tag}-ceiling"), "subject_kind": "user", "subject": target_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(bind.status(), reqwest::StatusCode::CREATED);
+
+                // Allowed: an actor may always reset its OWN password --
+                // trivially dominated (target grants == actor grants).
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .post(format!(
+                        "http://{addr}/admin/users/{actor_username}/password"
+                    ))
+                    .bearer_auth(&token)
+                    .json(&json!({"password": "fu-e5-a-new-valid-password-1"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, allowed_start, "user", "set_password", &tag),
+                    0,
+                    "{tag}: resetting one's own password must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .post(format!(
+                        "http://{addr}/admin/users/{target_username}/password"
+                    ))
+                    .bearer_auth(&token)
+                    .json(&json!({"password": "fu-e5-a-new-valid-password-2"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "user", "set_password", &tag),
+                    1,
+                    "{tag}: a refused set-password must emit exactly one refusal line naming action=set_password"
+                );
+            }
+            "link_identity" => {
+                grant(&pool, &actor, "admin", "admin:users").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+
+                let target_username = format!("{tag}-target");
+                seed_local_user(&pool, &target_username, "correct-horse-battery-78").await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-ceiling"),
+                    json!([{"verb": "invoke", "resource": format!("tool:{tag}-x")}]),
+                )
+                .await;
+                let bind = client
+                    .post(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&root_token)
+                    .json(&json!({"role": format!("{tag}-ceiling"), "subject_kind": "user", "subject": target_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(bind.status(), reqwest::StatusCode::CREATED);
+
+                // Allowed: linking a fresh identity to ONESELF is trivially
+                // dominated.
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .post(format!("http://{addr}/admin/identities"))
+                    .bearer_auth(&token)
+                    .json(&json!({"provider": format!("channel:{tag}"), "subject": format!("{tag}-self-subj"), "username": actor_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::CREATED);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, allowed_start, "user", "link_identity", &tag),
+                    0,
+                    "{tag}: linking an identity to oneself must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .post(format!("http://{addr}/admin/identities"))
+                    .bearer_auth(&token)
+                    .json(&json!({"provider": format!("channel:{tag}"), "subject": format!("{tag}-priv-subj"), "username": target_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "user", "link_identity", &tag),
+                    1,
+                    "{tag}: a refused identity link must emit exactly one refusal line naming action=link_identity"
+                );
+            }
+            "unlink_identity" => {
+                grant(&pool, &actor, "admin", "admin:users").await;
+                let token = login(&client, addr, &actor_username, actor_password).await;
+
+                let target_username = format!("{tag}-target");
+                let target =
+                    seed_local_user(&pool, &target_username, "correct-horse-battery-78").await;
+                put_role(
+                    &client,
+                    addr,
+                    &root_token,
+                    &format!("{tag}-ceiling"),
+                    json!([{"verb": "invoke", "resource": format!("tool:{tag}-x")}]),
+                )
+                .await;
+                let bind = client
+                    .post(format!("http://{addr}/admin/bindings"))
+                    .bearer_auth(&root_token)
+                    .json(&json!({"role": format!("{tag}-ceiling"), "subject_kind": "user", "subject": target_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(bind.status(), reqwest::StatusCode::CREATED);
+                // Root pre-links an identity to the privileged target, for
+                // the refused case below.
+                let priv_link = client
+                    .post(format!("http://{addr}/admin/identities"))
+                    .bearer_auth(&root_token)
+                    .json(&json!({"provider": format!("channel:{tag}-priv"), "subject": format!("{tag}-priv-subj"), "username": target_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(priv_link.status(), reqwest::StatusCode::CREATED);
+
+                // Allowed: the actor links, then unlinks, its OWN identity
+                // -- trivially dominated (target == self).
+                let self_link = client
+                    .post(format!("http://{addr}/admin/identities"))
+                    .bearer_auth(&token)
+                    .json(&json!({"provider": format!("channel:{tag}-self"), "subject": format!("{tag}-self-subj"), "username": actor_username}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(self_link.status(), reqwest::StatusCode::CREATED);
+
+                let allowed_start = log_buf.lock().unwrap().len();
+                let allowed = client
+                    .delete(format!("http://{addr}/admin/identities"))
+                    .bearer_auth(&token)
+                    .json(&json!({"provider": format!("channel:{tag}-self"), "subject": format!("{tag}-self-subj")}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+                let actor_id = actor.0.to_string();
+                assert_eq!(
+                    count_refusal_lines(
+                        &log_buf,
+                        allowed_start,
+                        "user",
+                        "unlink_identity",
+                        &actor_id
+                    ),
+                    0,
+                    "{tag}: unlinking one's own identity must emit no refusal line"
+                );
+
+                let refused_start = log_buf.lock().unwrap().len();
+                let refused = client
+                    .delete(format!("http://{addr}/admin/identities"))
+                    .bearer_auth(&token)
+                    .json(&json!({"provider": format!("channel:{tag}-priv"), "subject": format!("{tag}-priv-subj")}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+                let target_id = target.0.to_string();
+                assert_eq!(
+                    count_refusal_lines(&log_buf, refused_start, "user", "unlink_identity", &target_id),
+                    1,
+                    "{tag}: a refused identity unlink must emit exactly one refusal line naming action=unlink_identity"
+                );
+            }
+            other => unreachable!("unhandled route case: {other}"),
+        }
+    }
+}

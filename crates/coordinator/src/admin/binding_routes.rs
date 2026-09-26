@@ -105,9 +105,15 @@ pub async fn create_binding_route(
 
     match result {
         Ok(CreateBindingOutcome::Created) => {
+            // (fu-e1, review follow-up) `subject` is `?` (Debug), not `%`:
+            // for `subject_kind == "group"` it is never charset-validated
+            // (`rbac::create_binding`'s group arm is a bare
+            // `INSERT ... ON CONFLICT` on the caller's raw text, no
+            // pattern check at all), so even on this success path a
+            // newline or control character can still reach here.
             tracing::info!(
                 admin = %principal.0, kind = "binding", role = %body.role,
-                subject_kind = %body.subject_kind, subject = %body.subject, action = "create",
+                subject_kind = %body.subject_kind, subject = ?body.subject, action = "create",
                 "admin rbac binding create"
             );
             Ok(StatusCode::CREATED)
@@ -180,9 +186,12 @@ pub async fn delete_binding_route(
 
     match result {
         Ok(true) => {
+            // (fu-e1) same reasoning as `create_binding_route`'s log line:
+            // `subject` is `?` (Debug) because a `group` subject is never
+            // charset-validated.
             tracing::info!(
                 admin = %principal.0, kind = "binding", role = %body.role,
-                subject_kind = %body.subject_kind, subject = %body.subject, action = "delete",
+                subject_kind = %body.subject_kind, subject = ?body.subject, action = "delete",
                 "admin rbac binding delete"
             );
             Ok(StatusCode::NO_CONTENT)
