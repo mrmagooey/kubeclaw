@@ -4,9 +4,8 @@
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
-`feat/v2-registry` (branched from `v2` at `ed63ee7`, not merged) holds registry
-cycle 1; the registry milestone merges only once cycle 2 lands (§5g). M2e
-piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`.
+The registry milestone (both cycles) is merged to `v2` (§5g). M2e
+piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`, next up.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -492,6 +491,45 @@ bugs** — they were decided deliberately.
     every existing instance of that type on the next turn; logged as an
     old/new "security posture changed" line, same grant (`admin:channels`).
 
+### From registry cycle 2, `docs/specs/2026-09-25-v2-registry-authz.md` §6
+47. **Link-then-grow (A15).** Dominance (A10) is checked only at the
+    moment a link or password is set. If a sufficiently privileged admin
+    later widens the target's grants, whoever controls the linked channel
+    identity or knows the password gains them too. Every widening is
+    itself guarded (A9) and audited.
+48. **Credential rotation as impersonation surface (A15).**
+    `admin:channel_instances` rotating an instance's credential lets the
+    rotator run its own adapter and impersonate that channel's users;
+    bounded by the instance's ceiling, the same shape as architecture §9
+    risk 2.
+49. **No user disable or delete (A16, A22).** `user.status` is enforced
+    only for schedules today, so a disable verb would enforce nothing on
+    local login, OIDC, or channel resolution unless those paths also
+    changed, which this cycle does not do. Removing bindings is the
+    available revocation mechanism.
+50. **Anonymous quota administration gap.** Anonymous identities on a
+    channel have no quota administration yet, so they are refused ("not
+    permitted: this identity has no access on this channel",
+    `QuotaDecision::AnonymousDenied`, fail-closed); anonymous conversation
+    in production needs a future quota-admin surface — next-milestone
+    candidate.
+51. **`revoke_self` cross-session cancellation.** The post-attach
+    credential re-check can spuriously cancel a second session that also
+    holds the same stale (rotated-away) credential — acceptable, that
+    credential is revoked anyway.
+52. **In-flight frame after cancellation.** One frame already in flight
+    when a session is cancelled (rotation/instance delete) may still be
+    delivered.
+53. **`AdminJson` pre-auth body parse.** `AdminJson` parses the request
+    body before authentication (generic 400, never echoes input, logs
+    only the rejection kind), so an unauthenticated caller can distinguish
+    malformed-JSON from auth failure.
+54. **`catalog_drift` credential id logging.** `catalog_drift` logs
+    `credential_id` with `%` Display (not injectable: only ids matching
+    an operator-registered catalog row reach it).
+55. **Harness debt.** e2e `run_admin_cli` and kubectl helpers have no
+    timeout bound.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -655,37 +693,73 @@ today's single-host entries. Proved live against a real in-cluster address
 case (`e2e/tests/range_egress.rs`). See §4's new "From M2d part 3" accepted
 risks.
 
-### 5g. Registry cycle 1 — manifest registration: complete, cycle 2 is next
-`docs/specs/2026-09-24-v2-registry-manifests.md`. The admin REST routes and
-`kubeclaw-admin registry {put,get,list,delete} {tool,capability,channel}`
-CLI group give tool/capability/channel manifests their first production
-write path (architecture §11's long-promised "real consumer").
+### 5g. Registry milestone — both cycles complete, merged to `v2`
+`docs/specs/2026-09-24-v2-registry-manifests.md` (cycle 1, manifests) and
+`docs/specs/2026-09-25-v2-registry-authz.md` (cycle 2, authorization
+administration). The admin REST routes and `kubeclaw-admin` CLI now cover
+the full production write path: tool/capability/channel manifests (cycle
+1), plus channel instances with real enforced ceilings, roles,
+permissions, bindings and local-user creation (cycle 2).
 
-**Nothing registered through this is usable in production yet.** Cycle 1
-(manifests — the *types*) is complete on `feat/v2-registry` (commits landed
-on `sdd/registry`, to be fast-forwarded); cycle 2 (channel instances with
-ceilings, roles, permissions, bindings, local-user creation, plus a
-runnable digest-pinned tool image for the definition-of-done e2e — *who may
-use what*) is next. The milestone merges to `v2` only when both cycles are
-done. Until cycle 2 lands, the only production principal is the bootstrap
-admin, and every turn still needs a `channel_instance` (cycle 2's own
-deliverable) to exist at all.
+**The milestone's definition of done is MET.**
+`e2e/tests/registry_authz_dod.rs`'s
+`the_milestone_definition_of_done_runs_with_no_fixture_at_all` runs the
+whole production-shaped flow through `kubeclaw-admin` with no fixture at
+all: register a channel type and a narrow-ceiling instance, register a
+digest-pinned tool (via the minikube registry addon, A20 —
+`e2e/tests/registry_addon.rs` proves the addon path independently), grant
+`invoke` via a role, create and bind a user, link a channel identity, send
+a message, and see the tool dispatched to a Job that runs to success with
+the result in the reply — plus two negative controls: a tool the user's
+own role allows but the channel's ceiling does not is invisible, and an
+anonymous sender gets nothing. Both cycles are merged to `v2`.
 
-Worth keeping in view:
-- Migration 0018 refuses to run if any `*_manifest` row has a
-  non-digest-pinned image (fail-closed, no `NOT VALID`), naming up to 20
-  offending rows plus an "and N more" count — fix or delete those rows
-  before upgrading a hand-populated DB.
-- `args_json_schema` must be a valid JSON Schema with top-level
-  `"type":"object"` (the Anthropic API requires an object `input_schema`);
-  admin-submitted schemas compile with external `$ref`/`$schema`
-  resolution disabled (`jsonschema` default features off + a refusing
-  retriever) — an SSRF/local-file-read/hang found and fixed in review.
-- Registry writes take a per-name advisory lock so concurrent `PUT`s can't
-  corrupt the credential-change log.
-- Every registry route, reads included, requires its per-kind grant
-  (`admin:tools`/`admin:capabilities`/`admin:channels`; `admin:*` covers
-  all), with cross-kind 403 tests on all 12 routes.
+Verified at `fe03c9b`:
+- Full workspace gate
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`): 871
+  passed, 0 failed, 1 ignored, across 71 test binaries.
+- The DoD e2e itself
+  (`the_milestone_definition_of_done_runs_with_no_fixture_at_all`) passes
+  live at `fe03c9b`, controller-reproduced: 1 passed.
+- Full e2e suite: <<E2E_RESULT>>
+- Cycle 2 scope: 52 commits since cycle 1's `ce2afff`; branch total vs
+  `v2` (`ed63ee7`): 63 files changed, +19859/-193.
+
+Worth keeping in view, beyond cycle 1's own list above:
+- `channel_instance.ceiling_role_id` is dropped (migration 0019); a
+  channel's ceiling is the set of roles bound to it via `role_binding`,
+  and always was in the only code that enforced it.
+- **Migration 0019 operator note:** 0019 also adds a CHECK that
+  `credential_ref` is a 64-char lowercase SHA-256 hex digest, and NULLs
+  any non-conforming `credential_ref` (logging a NOTICE with instance ids
+  only, capped at 20) — operators must re-mint
+  (`kubeclaw-admin channel-instance rotate`) credentials for those
+  instances after upgrading.
+- `channel_instance.credential_ref` is now a SHA-256 hex digest, compared
+  in constant time; a credential is minted once (on create) or via
+  explicit rotation, never re-returned by `GET`/`LIST`.
+- The privilege-escalation guard (`kubeclaw_policy::dominates`, with the
+  named `SUPERUSER` carve-out) guards role `PUT`, every binding
+  `subject_kind`, and the target-user checks on `set-password` and
+  `/admin/identities` link/unlink — without the carve-out, the bootstrap
+  admin could never mint the system's first `invoke` grant.
+- A superuser-equivalent role can only be bound to a direct user, never a
+  group (OIDC group sync is outside admin control).
+- No user disable/delete, no local group membership administration
+  (groups arrive only via OIDC sync or as binding subjects) — out of scope
+  for this milestone (A22).
+
+**Lessons from cycle 2:**
+- Dominance checks on a role's current permissions must run inside the
+  store's `role:<name>` advisory-locked transaction (check closures), not
+  against a pre-read — a pre-read races a concurrent widening.
+- Credential rotation needs both a hash-keyed revoke after commit AND a
+  post-attach re-check, to close both interleavings around the commit.
+- e2e negative controls that diff Jobs after the reply were vacuous
+  because `JobCleanupGuard` reaps finished Jobs first — poll concurrently
+  during the send instead.
+- Lock tests must assert via `pg_locks`, or they pass vacuously (the
+  operation under test can simply be fast enough to never contend).
 
 **M2e piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`**, to resume
 once the registry milestone (both cycles) is merged to `v2` — see §1 of the
