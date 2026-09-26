@@ -1,30 +1,47 @@
-//! Integration tests for `POST /admin/tunnel-tokens`
-//! (crates/coordinator/src/admin/tunnel_routes.rs, T18): a real admin REST
-//! server, a real (testcontainers) Postgres, and a real `Catalog` built
-//! in-process -- same shape as `tests/admin_registry.rs`.
+//! Integration tests for `POST /admin/channel-tokens`
+//! (crates/coordinator/src/admin/channel_token_routes.rs, B5/B6/B8/B9): a
+//! real admin REST server, a real (testcontainers) Postgres, and a real
+//! `Catalog` built in-process -- same shape as `tests/admin_registry.rs`.
 //!
-//! Fixture helpers are copied from `tests/admin_auth.rs`/`admin_registry.rs`
-//! per those files' own stated convention, with `spawn_admin_server` taking
-//! a `KeyRing` parameter these tests need to hold onto (to verify a minted
-//! token independently of the route that minted it) and `seed_channel_manifest`
-//! taking a `credential_mode` these tests need to vary (`admin_cli.rs`'s own
-//! helper of the same name always seeds `'brokered'`).
+//! This file is the migration of `tests/admin_tunnel_tokens.rs` (T18, piece
+//! A) onto the unified route: every case that file had is present here
+//! too, either unchanged, adapted for `allowed_entries`, or (in one case)
+//! inverted because the rule it tested no longer holds. Fixture helpers are
+//! copied from `tests/admin_auth.rs`/`admin_registry.rs`/
+//! `admin_tunnel_tokens.rs` per those files' own stated convention.
 //!
-//! §4's coordinator cases, each mapped to a test below: a `brokered` channel
-//! type is refused (control: `local` succeeds) --
-//! `mint_refuses_a_brokered_channel_type`; a credentialled entry for a
-//! `local` channel is refused (control: a tunnel entry for the same channel
-//! succeeds) -- `mint_refuses_a_credentialled_entry_for_a_local_channel`; a
-//! mixed request is refused (control: the tunnel-only half alone succeeds)
-//! -- `mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry`; the
-//! route requires `admin:tunnel-tokens` (control: a principal holding it
-//! succeeds) -- `mint_requires_admin_tunnel_tokens_grant`; an unknown entry
-//! id is refused (control: a known id succeeds) --
-//! `mint_refuses_an_unknown_entry_id`. `mint_succeeds_for_a_local_channel_
-//! type_naming_only_tunnel_entries` additionally verifies the minted token
-//! with the broker's own `KeyRing::verify_tunnel`, proving the route emits a
-//! working `TYP_TUNNEL` token whose `creds` are exactly the requested
-//! entries -- not just that the HTTP status was 200.
+//! Old name -> new name / status:
+//! - `mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries` ->
+//!   unchanged name, `seed_channel_manifest` gains `allowed_entries`.
+//! - `mint_refuses_a_brokered_channel_type` -> REPLACED (inverted) by
+//!   `mint_succeeds_for_a_brokered_channel_type_naming_only_credentialled_entries`:
+//!   B5 unifies brokered and local, so a brokered channel type is now a
+//!   VALID path that mints TYP_BROKER.
+//! - `mint_refuses_a_credentialled_entry_for_a_local_channel` ->
+//!   `mint_refuses_a_credentialled_entry_named_by_a_local_channels_allowed_entries`:
+//!   B4 already refuses this at registration, so this is now a
+//!   hand-corrupted-row scenario proving B9's mint-time re-check is a real,
+//!   independent gate.
+//! - `mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry` ->
+//!   unchanged name, same hand-corrupted-row scenario (B9 kind re-check,
+//!   not a route-local rule (iii) any more).
+//! - `mint_requires_admin_tunnel_tokens_grant` ->
+//!   `mint_requires_admin_channel_tokens_grant`.
+//! - `mint_refuses_an_unknown_entry_id`,
+//!   `mint_refuses_an_unknown_channel_type`,
+//!   `mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceiling_itself_succeeds`,
+//!   `mint_refuses_an_empty_entries_list`, `mint_refuses_duplicate_entries`,
+//!   `mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds` ->
+//!   unchanged names/intent, `seed_channel_manifest` calls updated for the
+//!   new `allowed_entries` parameter and the grant renamed.
+//!
+//! New, piece-B-specific cases:
+//! - `mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_also_succeeds`
+//!   (B8 default-to-whole-allow-list).
+//! - `mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_succeeds`
+//!   (B8 subset check, distinct from B9's catalog-existence check).
+//! - `mint_refuses_an_empty_allowed_entries_channel_type` (B2/B8 interaction).
+//! - `the_removed_tunnel_tokens_route_returns_404` (B5: the old route is gone).
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
@@ -103,16 +120,23 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
 }
 
 /// Seeds a `channel_manifest` row directly (bypassing `registry put
-/// channel`) with the given `credential_mode` -- `'local'` or `'brokered'`,
-/// the only two the column's CHECK constraint allows.
-async fn seed_channel_manifest(pool: &PgPool, type_: &str, credential_mode: &str) {
+/// channel`) with the given `credential_mode` (`'local'` or `'brokered'`,
+/// the only two the column's CHECK constraint allows) and `allowed_entries`
+/// (B4/B8's authorization boundary).
+async fn seed_channel_manifest(
+    pool: &PgPool,
+    type_: &str,
+    credential_mode: &str,
+    allowed_entries: &[&str],
+) {
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, $3, 'none', '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ($1, $2, $3, 'none', '{}'::jsonb, $4)",
     )
     .bind(type_)
     .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
     .bind(credential_mode)
+    .bind(allowed_entries)
     .execute(pool)
     .await
     .unwrap();
@@ -205,7 +229,7 @@ async fn mint(
     entries: &[&str],
 ) -> reqwest::Response {
     client
-        .post(format!("http://{addr}/admin/tunnel-tokens"))
+        .post(format!("http://{addr}/admin/channel-tokens"))
         .bearer_auth(token)
         .json(&mint_request_body(channel_type, entries))
         .send()
@@ -236,7 +260,7 @@ async fn mint_with_ttl(
     ttl_secs: u64,
 ) -> reqwest::Response {
     client
-        .post(format!("http://{addr}/admin/tunnel-tokens"))
+        .post(format!("http://{addr}/admin/channel-tokens"))
         .bearer_auth(token)
         .json(&mint_request_body_with_ttl(channel_type, entries, ttl_secs))
         .send()
@@ -244,18 +268,16 @@ async fn mint_with_ttl(
         .unwrap()
 }
 
-/// T18 rule (i), positive path, plus the §4 "verify the minted token"
-/// requirement: a `local` channel type naming only `Tunnel` catalog entries
-/// succeeds, and the returned token is a genuine `TYP_TUNNEL` token whose
-/// `creds` are EXACTLY the requested entries (checked via the broker's own
-/// `KeyRing::verify_tunnel`, the same function the connect handler uses --
-/// not just a 200 status).
+/// T18 rule (i)'s positive path (migrated unchanged), plus the §4 "verify
+/// the minted token" requirement: a `local` channel type naming only
+/// `Tunnel` catalog entries succeeds, and the returned token is a genuine
+/// `TYP_TUNNEL` token whose `creds` are EXACTLY the requested entries.
 #[tokio::test]
 async fn mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let keyring = KeyRing::generate("k1");
     let addr = spawn_admin_server(
         pool.clone(),
@@ -286,52 +308,56 @@ async fn mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries() {
     assert_eq!(claims.sub, "channel:signal-1");
 }
 
-/// T18 rule (i): a `brokered` channel type must never get a `TYP_TUNNEL`
-/// token, even naming an otherwise-valid tunnel entry. Positive control in
-/// the same test: an identical request against a `local` channel type
-/// succeeds.
+/// REPLACES (inverts) the old `mint_refuses_a_brokered_channel_type`: B5
+/// unifies brokered and local under the one route, so a brokered channel
+/// type naming only credentialled entries now succeeds and mints a real
+/// `TYP_BROKER` token (verified via `KeyRing::verify`), not `TYP_TUNNEL`.
 #[tokio::test]
-async fn mint_refuses_a_brokered_channel_type() {
+async fn mint_succeeds_for_a_brokered_channel_type_naming_only_credentialled_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "matrix", "brokered").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "matrix", "brokered", &["anthropic"]).await;
+    let keyring = KeyRing::generate("k1");
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
-            entries: vec![tunnel_entry("tunnel-echo")],
+            entries: vec![host_entry("anthropic")],
         },
-        KeyRing::generate("k1"),
+        keyring.clone(),
     )
     .await;
     let client = reqwest::Client::new();
     let token = login(&client, addr, "admin", "admin password 123").await;
 
-    let refused = mint(&client, addr, &token, "matrix", &["tunnel-echo"]).await;
+    let resp = mint(&client, addr, &token, "matrix", &["anthropic"]).await;
     assert_eq!(
-        refused.status(),
-        400,
-        "a brokered channel type must never get a TYP_TUNNEL token"
-    );
-
-    let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
-    assert_eq!(
-        control.status(),
+        resp.status(),
         200,
-        "control: the identical request against a local channel type must succeed"
+        "a brokered channel type naming a credentialled entry must succeed"
     );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let minted = body["token"].as_str().unwrap();
+    let claims = keyring
+        .verify(minted)
+        .expect("must verify as a real TYP_BROKER token");
+    assert_eq!(claims.creds, vec!["anthropic".to_string()]);
+    assert_eq!(claims.typ, kubeclaw_broker::TYP_BROKER);
 }
 
-/// T18 rule (ii): a `local` channel may not be minted a credentialled
-/// (`Host`) entry. Positive control: the same channel type naming a tunnel
-/// entry instead succeeds.
+/// T18 rule (ii), migrated: a `local` channel may not be minted a
+/// credentialled (`Host`) entry. B4 already refuses `allowed_entries`
+/// naming a mismatched entry at registration time, so this scenario is now
+/// reachable only via a hand-corrupted row (seeded with raw SQL, bypassing
+/// B4) -- exactly the case B9's mint-time re-check exists to catch even so.
+/// Positive control: the tunnel entry from the same (corrupted)
+/// `allowed_entries` still succeeds.
 #[tokio::test]
-async fn mint_refuses_a_credentialled_entry_for_a_local_channel() {
+async fn mint_refuses_a_credentialled_entry_named_by_a_local_channels_allowed_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "anthropic"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -347,27 +373,28 @@ async fn mint_refuses_a_credentialled_entry_for_a_local_channel() {
     assert_eq!(
         refused.status(),
         400,
-        "a local channel must never be minted a credentialled entry"
+        "a local channel must never mint a credentialled entry, even if allowed_entries names it"
     );
 
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
         200,
-        "control: the same channel type naming a tunnel entry instead must succeed"
+        "control: the tunnel entry from the same allowed_entries succeeds"
     );
 }
 
-/// T18 rule (iii): a single request naming both a tunnel entry and a
-/// credentialled entry is refused whole. Positive control: the tunnel-only
-/// half of the same request, alone, succeeds -- proving the refusal is
-/// about the MIX, not about "anthropic" or "tunnel-echo" individually.
+/// T18 rule (iii), migrated: a single request naming both a tunnel entry
+/// and a credentialled entry is refused whole -- now via B9's kind re-check
+/// rather than a route-local mixing rule, over the same hand-corrupted-row
+/// scenario as the test above. Positive control: the tunnel-only half of
+/// the same request, alone, succeeds.
 #[tokio::test]
 async fn mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "anthropic"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -401,17 +428,18 @@ async fn mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry() {
     );
 }
 
-/// The route requires `admin:tunnel-tokens`; a per-kind grant it is not
-/// (e.g. `admin:channels`) does not reach it, and neither does holding no
-/// admin grant at all. Positive control: the same request with the grant
+/// Renamed from `mint_requires_admin_tunnel_tokens_grant`: the route
+/// requires `admin:channel-tokens`; a per-kind grant it is not (e.g.
+/// `admin:channels`) does not reach it, and neither does holding no admin
+/// grant at all. Positive control: the same request with the grant
 /// succeeds.
 #[tokio::test]
-async fn mint_requires_admin_tunnel_tokens_grant() {
+async fn mint_requires_admin_channel_tokens_grant() {
     let (pool, _c) = test_pool().await;
     seed_local_user(&pool, "nobody", "nobody password 123").await;
     let granted = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &granted, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &granted, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -428,27 +456,27 @@ async fn mint_requires_admin_tunnel_tokens_grant() {
     assert_eq!(
         refused.status(),
         403,
-        "a principal with no admin:tunnel-tokens grant must be refused"
+        "a principal with no admin:channel-tokens grant must be refused"
     );
 
     let control = mint(&client, addr, &granted_token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
         200,
-        "control: a principal holding admin:tunnel-tokens must succeed"
+        "control: a principal holding admin:channel-tokens must succeed"
     );
 }
 
-/// An entry id that resolves to nothing in the catalog is refused exactly
-/// like a credentialled entry is (rule ii/iii's "not a Tunnel entry"
-/// bucket covers both "wrong kind" and "doesn't exist"). Positive control:
-/// a known tunnel entry id, alone, succeeds.
+/// An entry id absent from the catalog is refused (here it is also outside
+/// `allowed_entries`, so B8's subset check is what actually fires -- still
+/// a 400, same observable outcome as piece A's route-local check).
+/// Positive control: a known tunnel entry id, alone, succeeds.
 #[tokio::test]
 async fn mint_refuses_an_unknown_entry_id() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -483,8 +511,8 @@ async fn mint_refuses_an_unknown_entry_id() {
 async fn mint_refuses_an_unknown_channel_type() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -511,22 +539,20 @@ async fn mint_refuses_an_unknown_channel_type() {
     );
 }
 
-/// BLOCKING fix, spec review round 2: the route bounds `ttl_secs` before
-/// ever touching the keyring. `0` and `MAX_TUNNEL_TOKEN_TTL_SECS + 1` are
-/// both refused; `u64::MAX` -- the value that used to reach
-/// `KeyRing::expiry_secs` and panic on `SystemTime`'s `Add<Duration>`
-/// overflow -- is refused with 400, not a 500, and does not crash the
-/// handler task. Positive control: the ceiling itself (86_400) succeeds,
-/// and the verified token's `exp` is at most `now + 86_400` (+ a few
-/// seconds' slack for wall-clock time elapsed between minting and
-/// checking here).
+/// The route bounds `ttl_secs` before ever touching the keyring. `0` and
+/// `MAX_CHANNEL_TOKEN_TTL_SECS + 1` are both refused; `u64::MAX` -- the
+/// value that used to reach `KeyRing::expiry_secs` and panic on
+/// `SystemTime`'s `Add<Duration>` overflow -- is refused with 400, not a
+/// 500, and does not crash the handler task. Positive control: the ceiling
+/// itself (86_400) succeeds, and the verified token's `exp` is at most
+/// `now + 86_400` (+ a few seconds' slack).
 #[tokio::test]
 async fn mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceiling_itself_succeeds(
 ) {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let keyring = KeyRing::generate("k1");
     let addr = spawn_admin_server(
         pool.clone(),
@@ -580,14 +606,16 @@ async fn mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceil
     );
 }
 
-/// An empty `entries` list is refused with 400. Positive control: the
-/// identical request naming one real tunnel entry succeeds.
+/// An explicit empty `entries` list is refused with 400 (the caller must
+/// omit the field entirely to mint the whole allow-list, not send `[]`).
+/// Positive control: the identical request naming one real tunnel entry
+/// succeeds.
 #[tokio::test]
 async fn mint_refuses_an_empty_entries_list() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -610,15 +638,14 @@ async fn mint_refuses_an_empty_entries_list() {
     );
 }
 
-/// Documented policy (BLOCKING fix, spec review round 2): a request naming
-/// the same entry id twice is refused outright, not silently deduped.
-/// Positive control: the same entry named once succeeds.
+/// A request naming the same entry id twice is refused outright, not
+/// silently deduped. Positive control: the same entry named once succeeds.
 #[tokio::test]
 async fn mint_refuses_duplicate_entries() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
     let addr = spawn_admin_server(
         pool.clone(),
         Catalog {
@@ -648,21 +675,21 @@ async fn mint_refuses_duplicate_entries() {
     );
 }
 
-/// Not in the fix's explicit test list, but the 64-entry cap is a new
-/// boundary this round introduces and deserves its own direct check rather
-/// than staying implicit in the code: 65 distinct tunnel entries is
-/// refused; exactly 64 (the cap itself) succeeds.
+/// The 64-entry cap: 65 distinct tunnel entries is refused; exactly 64 (the
+/// cap itself) succeeds. All 65 ids are named in `allowed_entries` too, so
+/// B8's subset check is not what is under test here.
 #[tokio::test]
 async fn mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
 
     let entries: Vec<CatalogEntry> = (0..65)
         .map(|i| tunnel_entry(&format!("tunnel-{i}")))
         .collect();
     let entry_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let allowed: Vec<&str> = entry_ids.iter().map(|s| s.as_str()).collect();
+    seed_channel_manifest(&pool, "signal", "local", &allowed).await;
     let addr = spawn_admin_server(pool.clone(), Catalog { entries }, KeyRing::generate("k1")).await;
     let client = reqwest::Client::new();
     let token = login(&client, addr, "admin", "admin password 123").await;
@@ -676,5 +703,171 @@ async fn mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds() {
         control.status(),
         200,
         "control: exactly 64 entries (the cap) must succeed"
+    );
+}
+
+/// New (piece B, B8): omitting `entries` entirely mints every entry in
+/// `allowed_entries`. Positive control: an explicit subset also succeeds
+/// and mints exactly that subset.
+#[tokio::test]
+async fn mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_also_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(
+        &pool,
+        "signal",
+        "local",
+        &["tunnel-echo", "tunnel-postgres-ip"],
+    )
+    .await;
+    let keyring = KeyRing::generate("k1");
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![
+                tunnel_entry("tunnel-echo"),
+                CatalogEntry {
+                    id: "tunnel-postgres-ip".to_string(),
+                    destination: Destination::Tunnel {
+                        tunnel_host: "10.0.0.5".into(),
+                        tunnel_port: 5432,
+                    },
+                    scheme: Default::default(),
+                    position: CredentialPosition::Header,
+                    base_url_envs: Default::default(),
+                    credential_ref: None,
+                },
+            ],
+        },
+        keyring.clone(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/channel-tokens"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "channel_type": "signal", "workload": "channel-local-1", "principal": "channel:signal-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "omitting entries must mint the whole allow-list"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let claims = keyring
+        .verify_tunnel(body["token"].as_str().unwrap())
+        .unwrap();
+    let mut creds = claims.creds.clone();
+    creds.sort();
+    assert_eq!(
+        creds,
+        vec!["tunnel-echo".to_string(), "tunnel-postgres-ip".to_string()]
+    );
+
+    // Control: an explicit subset also succeeds and mints exactly that subset.
+    let subset = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    assert_eq!(subset.status(), 200);
+    let subset_body: serde_json::Value = subset.json().await.unwrap();
+    let subset_claims = keyring
+        .verify_tunnel(subset_body["token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(subset_claims.creds, vec!["tunnel-echo".to_string()]);
+}
+
+/// New (piece B, B8): an entry outside `allowed_entries` is refused even
+/// though it is a REAL catalog entry -- proves B8's subset check is
+/// distinct from B9's catalog-existence check. Positive control: an entry
+/// inside `allowed_entries` succeeds.
+#[tokio::test]
+async fn mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![
+                tunnel_entry("tunnel-echo"),
+                tunnel_entry("tunnel-postgres-ip"),
+            ],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    // tunnel-postgres-ip is a REAL catalog entry, just not in this channel
+    // type's own allowed_entries.
+    let refused = mint(&client, addr, &token, "signal", &["tunnel-postgres-ip"]).await;
+    assert_eq!(refused.status(), 400);
+
+    let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    assert_eq!(control.status(), 200);
+}
+
+/// New (piece B, B2/B8 interaction): a channel type with an empty
+/// `allowed_entries` and `entries` omitted has nothing to mint, refused
+/// with 400.
+#[tokio::test]
+async fn mint_refuses_an_empty_allowed_entries_channel_type() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &[]).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog { entries: vec![] },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/channel-tokens"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "channel_type": "signal", "workload": "channel-local-1", "principal": "channel:signal-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "an empty allowed_entries with entries omitted has nothing to mint"
+    );
+}
+
+/// B5: `/admin/tunnel-tokens` must no longer exist.
+#[tokio::test]
+async fn the_removed_tunnel_tokens_route_returns_404() {
+    let (pool, _c) = test_pool().await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog { entries: vec![] },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/admin/tunnel-tokens"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        404,
+        "B5: /admin/tunnel-tokens must no longer exist"
     );
 }

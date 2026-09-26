@@ -26,10 +26,10 @@ use crate::channel::registry::ConnectionRegistry;
 mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
+mod channel_token_routes;
 pub(crate) mod escalation;
 mod registry_routes;
 mod role_routes;
-mod tunnel_routes;
 mod user_routes;
 mod validation;
 
@@ -143,9 +143,10 @@ pub struct AdminState {
     /// T18: the same `KeyRing` the coordinator already loads at startup for
     /// `K8sJobRunner`/`AnthropicProvider` -- the only new field this
     /// milestone adds to `AdminState` (`catalog` and `connections` already
-    /// existed, added by the registry milestone). Lets `tunnel_routes::
-    /// mint_tunnel_token_route` mint a `TYP_TUNNEL` token without a second,
-    /// independently-loaded copy of the broker's signing key.
+    /// existed, added by the registry milestone). Lets `channel_token_routes::
+    /// mint_channel_token_route` mint a `TYP_TUNNEL`/`TYP_BROKER` token
+    /// without a second, independently-loaded copy of the broker's signing
+    /// key.
     pub keyring: KeyRing,
     sessions: SessionStore,
 }
@@ -245,8 +246,8 @@ pub fn router(state: Arc<AdminState>) -> Router {
                 .get(binding_routes::list_bindings_route),
         )
         .route(
-            "/admin/tunnel-tokens",
-            post(tunnel_routes::mint_tunnel_token_route),
+            "/admin/channel-tokens",
+            post(channel_token_routes::mint_channel_token_route),
         )
         .with_state(state)
 }
