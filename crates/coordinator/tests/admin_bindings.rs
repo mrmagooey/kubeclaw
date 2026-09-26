@@ -452,6 +452,170 @@ async fn deleting_a_binding_requires_dominating_the_role_the_same_as_creating_on
     );
 }
 
+/// (fu-5, review follow-up) Same property as
+/// `deleting_a_binding_requires_dominating_the_role_the_same_as_creating_one`,
+/// for subject_kind `group` -- that test only ever covered `user`, leaving
+/// the delete-side dominance guard's `group` path unexercised.
+#[tokio::test]
+async fn deleting_a_group_binding_requires_dominating_the_role_the_same_as_creating_one() {
+    let (pool, _c) = test_pool().await;
+    let role_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (name) VALUES ('narrow-target-role-group') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:y')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let group_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO \"group\" (name) VALUES ('delete-target-group') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'group', $2)",
+    )
+    .bind(role_id)
+    .bind(group_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let weak = seed_local_user(&pool, "weak-deleter-group", "correct-horse-battery-59").await;
+    grant(&pool, &weak, "admin", "admin:roles").await;
+    let strong = seed_local_user(&pool, "strong-deleter-group", "correct-horse-battery-60").await;
+    grant(&pool, &strong, "admin", "admin:roles").await;
+    grant(&pool, &strong, "invoke", "tool:y").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(
+        &client,
+        addr,
+        "weak-deleter-group",
+        "correct-horse-battery-59",
+    )
+    .await;
+    let strong_token = login(
+        &client,
+        addr,
+        "strong-deleter-group",
+        "correct-horse-battery-60",
+    )
+    .await;
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&weak_token)
+        .json(&json!({"role": "narrow-target-role-group", "subject_kind": "group", "subject": "delete-target-group"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "an actor who does not hold invoke tool:y must not be able to unbind a group binding to a role granting it"
+    );
+
+    let allowed = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&strong_token)
+        .json(&json!({"role": "narrow-target-role-group", "subject_kind": "group", "subject": "delete-target-group"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "an actor who holds invoke tool:y must be able to unbind a group binding to a role granting it"
+    );
+}
+
+/// (fu-5, review follow-up) Same property, for subject_kind
+/// `channel_instance` -- the third and last subject kind the delete-side
+/// dominance guard's coverage was missing.
+#[tokio::test]
+async fn deleting_a_channel_instance_binding_requires_dominating_the_role_the_same_as_creating_one()
+{
+    let (pool, _c) = test_pool().await;
+    seed_channel_instance(&pool, "delete-target-inst").await;
+    let role_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO role (name) VALUES ('narrow-target-role-chan') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:y')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', 'delete-target-inst')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let weak = seed_local_user(&pool, "weak-deleter-chan", "correct-horse-battery-61").await;
+    grant(&pool, &weak, "admin", "admin:roles").await;
+    let strong = seed_local_user(&pool, "strong-deleter-chan", "correct-horse-battery-62").await;
+    grant(&pool, &strong, "admin", "admin:roles").await;
+    grant(&pool, &strong, "invoke", "tool:y").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(
+        &client,
+        addr,
+        "weak-deleter-chan",
+        "correct-horse-battery-61",
+    )
+    .await;
+    let strong_token = login(
+        &client,
+        addr,
+        "strong-deleter-chan",
+        "correct-horse-battery-62",
+    )
+    .await;
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&weak_token)
+        .json(&json!({"role": "narrow-target-role-chan", "subject_kind": "channel_instance", "subject": "delete-target-inst"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "an actor who does not hold invoke tool:y must not be able to unbind a channel_instance binding to a role granting it"
+    );
+
+    let allowed = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&strong_token)
+        .json(&json!({"role": "narrow-target-role-chan", "subject_kind": "channel_instance", "subject": "delete-target-inst"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "an actor who holds invoke tool:y must be able to unbind a channel_instance binding to a role granting it"
+    );
+}
+
 /// Only a superuser can unbind role `admin` itself -- the same guard as
 /// `binding_the_admin_role_requires_a_superuser`, from the DELETE side.
 /// Positive control is the superuser's own unbind succeeding.
