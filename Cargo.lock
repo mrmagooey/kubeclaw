@@ -1885,6 +1885,7 @@ name = "kubeclaw-broker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.22.1",

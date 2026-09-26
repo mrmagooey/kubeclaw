@@ -22,13 +22,48 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
 
 use crate::catalog::{ipv4_is_denied, CatalogEntry, Destination, ServableCatalog};
 use crate::proxy::{escape_for_audit_line, AppState};
 use kubeclaw_proto::TOKEN_HEADER;
+
+/// T4 fix round 1, item 3: the seam that makes `resolve_and_check`'s DNS
+/// lookup swappable for a test double. `#[async_trait]` (not a plain
+/// `async fn` in the trait) so this stays object-safe -- `AppState` holds
+/// this behind `Arc<dyn Resolver>`, and a plain trait with an `async fn`
+/// cannot be turned into a trait object at all.
+#[async_trait::async_trait]
+pub trait Resolver: Send + Sync {
+    async fn lookup(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
+}
+
+/// The only resolver the shipped binary ever uses: `tokio::net::lookup_host`,
+/// wrapped so it satisfies the object-safe `Resolver` trait above. Behavior
+/// is byte-for-byte what `resolve_and_check` did before this seam existed.
+pub struct TokioResolver;
+
+#[async_trait::async_trait]
+impl Resolver for TokioResolver {
+    async fn lookup(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    }
+}
+
+/// A test double returning a fixed, canned answer regardless of `host`/
+/// `port` -- what fix round 1's T4 mixed-DNS-answer tests use to construct
+/// an answer containing both a denied and an allowed address without
+/// depending on real DNS or a rebinding-capable name server.
+#[doc(hidden)]
+pub struct FixedResolver(pub Vec<SocketAddr>);
+
+#[async_trait::async_trait]
+impl Resolver for FixedResolver {
+    async fn lookup(&self, _host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(self.0.clone())
+    }
+}
 
 /// T8: no operator has asked this to vary; overridable only because a real
 /// Signal/iMessage keepalive cadence is unknown at design time. Read once
@@ -106,13 +141,24 @@ fn plain_response(status: StatusCode) -> Response {
         .expect("a fixed status with an empty body is always a valid response")
 }
 
+/// T14: strip AT MOST ONE trailing dot -- not `str::trim_end_matches('.')`,
+/// which strips an unbounded run of trailing dots (fix round 1, item 1: a
+/// real bug caught by spec review -- `"example.com..".trim_end_matches('.')`
+/// returns `"example.com"`, silently accepting two trailing dots as if they
+/// were one). `strip_suffix` removes the suffix exactly once if present,
+/// which is what "one trailing dot stripped" literally means.
+fn strip_one_trailing_dot(s: &str) -> &str {
+    s.strip_suffix('.').unwrap_or(s)
+}
+
 /// T14: exact match against `tunnel_host:tunnel_port`, ASCII-lowercased,
 /// one trailing dot stripped. A CONNECT authority always carries an
 /// explicit port (RFC 7230 §5.3.3) -- no default-port inference is
-/// attempted or needed.
+/// attempted or needed; an authority with no `:` (and therefore no parsed
+/// port) is refused (`None`), not treated as a default port.
 fn normalize_authority(authority: &str) -> Option<(String, u16)> {
     let (host, port) = authority.rsplit_once(':')?;
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = strip_one_trailing_dot(host).to_ascii_lowercase();
     let port: u16 = port.parse().ok()?;
     Some((host, port))
 }
@@ -126,7 +172,9 @@ fn find_tunnel_entry<'a>(
         Destination::Tunnel {
             tunnel_host,
             tunnel_port,
-        } => tunnel_host.trim_end_matches('.').to_ascii_lowercase() == host && *tunnel_port == port,
+        } => {
+            strip_one_trailing_dot(tunnel_host).to_ascii_lowercase() == host && *tunnel_port == port
+        }
         _ => false,
     })
 }
@@ -139,12 +187,23 @@ fn find_tunnel_entry<'a>(
 /// constraint on), and `dest` is sourced from an unauthenticated caller's
 /// raw CONNECT authority in a denial audit line, before any token has been
 /// checked.
+///
+/// Fix round 1, item 2 (T7): also pushes into `proxy::LOG_LINES`, exactly
+/// the way `proxy.rs`'s own `audit_line`/`opaque_error` do -- that sink is
+/// what lets a test assert on audit-line *content*, not just infer it from
+/// a passing test's stdout capture. A no-op until some test calls
+/// `LOG_LINES.get_or_init(..)`; production pays nothing beyond the
+/// `.get()` check.
 fn audit_tunnel(event: &str, principal: &str, entry_id: &str, dest: &str, decision: &str) {
     let principal = escape_for_audit_line(principal);
     let dest = escape_for_audit_line(dest);
-    eprintln!(
+    let line = format!(
         "kubeclaw-broker: tunnel_audit event={event} principal={principal} entry={entry_id} dest={dest} decision={decision}"
     );
+    if let Some(sink) = crate::proxy::LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
 }
 
 /// Resolves `host` at connect time and checks EVERY resolved address
@@ -155,15 +214,16 @@ fn audit_tunnel(event: &str, principal: &str, entry_id: &str, dest: &str, decisi
 /// never by re-resolving `host` a second time (closes the TOCTOU where a
 /// second lookup could return a different, unchecked address).
 async fn resolve_and_check(
+    resolver: &dyn Resolver,
     host: &str,
     port: u16,
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<Ipv4Addr>,
 ) -> Result<SocketAddr, String> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let addrs: Vec<SocketAddr> = resolver
+        .lookup(host, port)
         .await
-        .map_err(|e| format!("DNS resolution for '{host}' failed: {e}"))?
-        .collect();
+        .map_err(|e| format!("DNS resolution for '{host}' failed: {e}"))?;
     if addrs.is_empty() {
         return Err(format!("DNS resolution for '{host}' returned no addresses"));
     }
@@ -182,6 +242,78 @@ async fn resolve_and_check(
         first_ipv4.get_or_insert(*addr);
     }
     Ok(first_ipv4.expect("addrs was non-empty and every entry either errored or set first_ipv4"))
+}
+
+/// T8: a byte-opaque (T9) bidirectional copy under a TRUE idle timeout --
+/// torn down only after `idle` elapses with NO activity from either side,
+/// never after `idle` elapses in total. `tokio::select!` builds a fresh
+/// `tokio::time::sleep(idle)` every loop iteration, so the deadline resets
+/// on every read from either direction; a single
+/// `tokio::time::timeout(idle, copy_bidirectional(..))` around the whole
+/// operation (the first-pass implementation this replaces) computes its
+/// deadline ONCE when the timeout is created and does not reset on inner
+/// activity -- that is a max lifetime wearing an idle timeout's name, which
+/// directly contradicts T8's "no max lifetime". Caught by fix round 1's own
+/// idle-timeout control test (an active tunnel must outlive several idle
+/// periods).
+///
+/// Each side's read loop stops (but the other keeps running) once that
+/// side reports EOF or an error, so a half-closed tunnel (one direction
+/// finished, the other still flowing) is not torn down early; the whole
+/// copy ends once both sides are closed or the idle deadline fires.
+async fn copy_with_idle_timeout(
+    upgraded: &mut hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
+    upstream: &mut TcpStream,
+    idle: Duration,
+) -> (u64, u64) {
+    let mut buf_client = [0u8; 8192];
+    let mut buf_upstream = [0u8; 8192];
+    let mut sent: u64 = 0;
+    let mut received: u64 = 0;
+    let mut client_open = true;
+    let mut upstream_open = true;
+
+    while client_open || upstream_open {
+        tokio::select! {
+            res = upgraded.read(&mut buf_client), if client_open => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        client_open = false;
+                        let _ = upstream.shutdown().await;
+                    }
+                    Ok(n) => {
+                        sent += n as u64;
+                        if upstream.write_all(&buf_client[..n]).await.is_err() {
+                            client_open = false;
+                        }
+                    }
+                }
+            }
+            res = upstream.read(&mut buf_upstream), if upstream_open => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        upstream_open = false;
+                        let _ = upgraded.shutdown().await;
+                    }
+                    Ok(n) => {
+                        received += n as u64;
+                        if upgraded.write_all(&buf_upstream[..n]).await.is_err() {
+                            upstream_open = false;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(idle) => {
+                // No read completed on either side within `idle`: this IS
+                // the idle timeout firing, as opposed to either side
+                // reporting a clean close above.
+                break;
+            }
+        }
+    }
+    let _ = upstream.shutdown().await;
+    let _ = upgraded.shutdown().await;
+    (sent, received)
 }
 
 /// The CONNECT handler proper. Reached only via `BrokerService::call`
@@ -252,20 +384,27 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
 
     // T4/T5: resolve at connect time, check every resolved address, dial
     // exactly the address that was checked.
-    let dial_addr =
-        match resolve_and_check(&host, port, &state.internal_ranges, state.api_server).await {
-            Ok(addr) => addr,
-            Err(_detail) => {
-                audit_tunnel(
-                    "connect",
-                    &claims.sub,
-                    &entry_id,
-                    &format!("{host}:{port}"),
-                    "denied",
-                );
-                return plain_response(StatusCode::FORBIDDEN);
-            }
-        };
+    let dial_addr = match resolve_and_check(
+        state.resolver.as_ref(),
+        &host,
+        port,
+        &state.internal_ranges,
+        state.api_server,
+    )
+    .await
+    {
+        Ok(addr) => addr,
+        Err(_detail) => {
+            audit_tunnel(
+                "connect",
+                &claims.sub,
+                &entry_id,
+                &format!("{host}:{port}"),
+                "denied",
+            );
+            return plain_response(StatusCode::FORBIDDEN);
+        }
+    };
 
     // T8: per-entry concurrency cap, checked after the token and the
     // deny-list so a capped-out entry never leaks whether an unauthorized
@@ -322,14 +461,10 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
         };
         let mut upgraded = hyper_util::rt::TokioIo::new(upgraded);
         let mut upstream = upstream;
-        let copy = copy_bidirectional(&mut upgraded, &mut upstream);
-        // T8: idle timeout, no max lifetime -- a long-lived phone-channel
-        // connection is the point, so nothing here bounds total duration.
-        let (sent, received) = match timeout(idle_timeout, copy).await {
-            Ok(Ok((a, b))) => (a, b),
-            Ok(Err(_)) | Err(_) => (0, 0),
-        };
-        let _ = upstream.shutdown().await;
+        // T8: a true idle timeout, not a disguised max lifetime -- see
+        // `copy_with_idle_timeout`'s doc comment.
+        let (sent, received) =
+            copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout).await;
         drop(permit);
         audit_tunnel(
             "close",
@@ -351,13 +486,37 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
 
 /// Test-only entry point: spawns a real broker (`BrokerService`, the exact
 /// dispatch `kubeclaw-broker.rs`'s `main()` runs -- Ruling 2) on an
-/// ephemeral loopback port, returning the bound address.
+/// ephemeral loopback port, returning the bound address. The common case,
+/// using the real `TokioResolver` and the production idle timeout.
 /// `crates/broker/tests/proxy.rs`'s `connect_tests` module is the only
 /// caller.
 #[doc(hidden)]
 pub async fn spawn_test_broker(
     catalog: ServableCatalog,
     keyring: crate::token::KeyRing,
+) -> SocketAddr {
+    spawn_test_broker_with(
+        catalog,
+        keyring,
+        Arc::new(TokioResolver),
+        DEFAULT_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// Fix round 1, items 3/4: the same test-only entry point as
+/// `spawn_test_broker`, but with the resolver and idle timeout injectable
+/// -- what the T4 mixed-DNS-answer tests (a canned `FixedResolver` answer)
+/// and the T8 idle-timeout tests (a short-lived timeout, so a test doesn't
+/// have to wait out the real 300s default) both need. Production
+/// (`kubeclaw-broker.rs`'s `main()`) always uses `TokioResolver` and
+/// `DEFAULT_IDLE_TIMEOUT`; only tests reach for this directly.
+#[doc(hidden)]
+pub async fn spawn_test_broker_with(
+    catalog: ServableCatalog,
+    keyring: crate::token::KeyRing,
+    resolver: Arc<dyn Resolver>,
+    idle_timeout: Duration,
 ) -> SocketAddr {
     let state = Arc::new(AppState {
         catalog,
@@ -368,8 +527,9 @@ pub async fn spawn_test_broker(
         http: crate::proxy::hardened_client_builder().build().unwrap(),
         internal_ranges: vec![],
         api_server: None,
+        resolver,
         tunnel_concurrency: Arc::new(TunnelConcurrency::default()),
-        tunnel_idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        tunnel_idle_timeout: idle_timeout,
     });
     let router = crate::proxy::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

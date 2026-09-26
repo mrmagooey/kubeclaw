@@ -131,6 +131,14 @@ pub struct AppState {
     /// catalog load time.
     pub internal_ranges: Vec<ipnet::Ipv4Net>,
     pub api_server: Option<std::net::Ipv4Addr>,
+    /// T4 fix round 1, item 3: the DNS resolution seam `connect.rs`'s
+    /// `resolve_and_check` calls through, rather than
+    /// `tokio::net::lookup_host` directly -- production always installs
+    /// `connect::TokioResolver` (byte-for-byte the same lookup as before
+    /// this seam existed); tests inject `connect::FixedResolver` to
+    /// exercise a mixed-DNS-answer (some addresses denied, some not)
+    /// without depending on real DNS.
+    pub resolver: Arc<dyn crate::connect::Resolver>,
     /// T8: the per-entry concurrency cap `connect.rs`'s CONNECT handler
     /// enforces. Lives on `AppState`, not as a local to that module, so a
     /// real broker process shares exactly one set of counters across every

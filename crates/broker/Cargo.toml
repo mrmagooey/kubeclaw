@@ -36,9 +36,16 @@ tower = { version = "0.4", default-features = false, features = ["util", "make"]
 # consume a request, not to hand its underlying connection back out.
 hyper = { version = "1", features = ["http1"] }
 # Adapts `hyper::upgrade::Upgraded` (hyper's own `rt::Read`/`Write` traits)
-# to `tokio::io::AsyncRead`/`AsyncWrite`, which `tokio::io::copy_bidirectional`
-# needs for the byte-opaque pipe (T9).
+# to `tokio::io::AsyncRead`/`AsyncWrite`, which the idle-aware byte-opaque
+# copy loop (T9) needs.
 hyper-util = { version = "0.1", features = ["tokio"] }
+# T4 fix round 1, item 3: the object-safe `connect::Resolver` seam (a
+# production impl over `tokio::net::lookup_host`, a test double returning a
+# canned answer) needs `#[async_trait::async_trait]` to be object-safe at
+# all -- an `async fn` in a plain trait isn't. Already a workspace
+# dependency (used by kubeclaw-coordinator/-store/-policy), just not
+# previously needed by this crate.
+async-trait = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

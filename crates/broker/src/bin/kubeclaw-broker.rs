@@ -153,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
         http: build_http_client()?,
         internal_ranges,
         api_server,
+        resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
     });
