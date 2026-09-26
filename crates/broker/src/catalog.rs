@@ -34,18 +34,20 @@ pub struct CredentialId(pub String);
 /// objects instead. Serde's derive can't mix a bare-string variant with
 /// tagged-object variants in one enum, so (de)serialization is hand-written
 /// below via an untagged intermediate representation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CredentialPosition {
+    /// The default: a `Tunnel` entry never has a `position` field (schema
+    /// forbids one -- T2), so serde needs a value to fill in when
+    /// deserializing one. Meaningless for `Tunnel` in practice: `position`
+    /// is only ever read by `proxy.rs`'s HTTP stamping path, which a
+    /// `Tunnel` entry never reaches (see `auth_required`'s doc).
+    #[default]
     Header,
     /// Stamp the secret into a form field of this name, replacing any
     /// caller-supplied value for it.
-    Body {
-        field: String,
-    },
+    Body { field: String },
     /// Stamp `Authorization: Basic base64(<username_field's body value>:<secret>)`.
-    Basic {
-        username_field: String,
-    },
+    Basic { username_field: String },
 }
 
 #[derive(Deserialize)]
@@ -177,8 +179,18 @@ pub struct SecretRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Destination {
-    Host { host: String, port: u16 },
-    Range { cidr: String, ports: Vec<u16> },
+    Host {
+        host: String,
+        port: u16,
+    },
+    Range {
+        cidr: String,
+        ports: Vec<u16>,
+    },
+    Tunnel {
+        tunnel_host: String,
+        tunnel_port: u16,
+    },
 }
 
 /// Why `CatalogEntry::resolve_range_destination` refused a request's
@@ -211,6 +223,7 @@ pub struct CatalogEntry {
     pub destination: Destination,
     #[serde(default)]
     pub scheme: UpstreamScheme,
+    #[serde(default)]
     pub position: CredentialPosition,
     #[serde(default)]
     pub base_url_envs: BTreeMap<String, String>,
@@ -301,12 +314,22 @@ pub struct Catalog {
 /// the schema already caught.
 const HOST_ONLY_KEYS: &[&str] = &["host", "port"];
 const RANGE_ONLY_KEYS: &[&str] = &["cidr", "ports"];
+// ponytail: legible_catalog_entry_error's mixed-shape check below only
+// special-cases Host+Range (a Tunnel-mixed entry still gets a legible
+// message once it has a host or cidr field, and always fails at the schema
+// gate either way -- see the module doc). So today this is read only by the
+// drift-guard test; #[allow(dead_code)] avoids a warning on the production
+// build rather than papering over the constant list itself.
+#[allow(dead_code)]
+const TUNNEL_ONLY_KEYS: &[&str] = &["tunnel_host", "tunnel_port"];
 const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "id",
     "host",
     "port",
     "cidr",
     "ports",
+    "tunnel_host",
+    "tunnel_port",
     "scheme",
     "position",
     "base_url_envs",
@@ -368,6 +391,41 @@ fn non_overridable_deny_list() -> Vec<ipnet::Ipv4Net> {
         "224.0.0.0/4".parse().unwrap(),
         "255.255.255.255/32".parse().unwrap(),
     ]
+}
+
+/// Builds the mandatory deny-list: the five non-overridable networks, every
+/// network in `internal_ranges`, and `api_server` if given. The single place
+/// this list is assembled -- both `ipv4_is_denied` (a single resolved
+/// address, checked one way) and `validate_ranges` (a whole declared CIDR,
+/// checked both ways) call this rather than each building their own copy.
+fn deny_list(
+    internal_ranges: &[ipnet::Ipv4Net],
+    api_server: Option<std::net::Ipv4Addr>,
+) -> Vec<ipnet::Ipv4Net> {
+    let mut denied = non_overridable_deny_list();
+    denied.extend(internal_ranges.iter().copied());
+    if let Some(api) = api_server {
+        denied.push(ipnet::Ipv4Net::new(api, 32).expect("a /32 prefix length is always valid"));
+    }
+    denied
+}
+
+/// Whether a single resolved IPv4 address falls inside the mandatory
+/// deny-list: the five non-overridable networks, every network in
+/// `internal_ranges`, and `api_server` if given. Shared by
+/// `validate_ranges` (a `Range` entry's whole declared CIDR, checked both
+/// ways) and, from Task 3 on, the connect handler's per-resolved-address
+/// check (a single address, checked one way -- containment, never
+/// enclosure, since a `/32` cannot enclose anything) -- see the module doc
+/// and this plan's "Spec deltas" #6 for why one shared list-builder matters.
+pub fn ipv4_is_denied(
+    addr: std::net::Ipv4Addr,
+    internal_ranges: &[ipnet::Ipv4Net],
+    api_server: Option<std::net::Ipv4Addr>,
+) -> bool {
+    deny_list(internal_ranges, api_server)
+        .iter()
+        .any(|d| d.contains(&addr))
 }
 
 impl Catalog {
@@ -481,11 +539,7 @@ impl Catalog {
             );
         }
 
-        let mut denied: Vec<ipnet::Ipv4Net> = non_overridable_deny_list();
-        denied.extend(internal_ranges.iter().copied());
-        if let Some(api) = api_server {
-            denied.push(ipnet::Ipv4Net::new(api, 32).expect("a /32 prefix length is always valid"));
-        }
+        let denied = deny_list(internal_ranges, api_server);
 
         for entry in range_entries {
             let Destination::Range { cidr, .. } = &entry.destination else {
@@ -775,8 +829,8 @@ mod tests {
             .expect("schema must have entries.items.oneOf as an array");
         assert_eq!(
             branches.len(),
-            2,
-            "expected exactly two oneOf branches (Host, Range); update this test if that changes"
+            3,
+            "expected exactly three oneOf branches (Host, Range, Tunnel); update this test if that changes"
         );
 
         let branch_keys = |branch: &serde_json::Value| -> BTreeSet<String> {
@@ -809,16 +863,11 @@ mod tests {
 
         let host_only: BTreeSet<String> = host_keys.difference(&range_keys).cloned().collect();
         let range_only: BTreeSet<String> = range_keys.difference(&host_keys).cloned().collect();
-        let union: BTreeSet<String> = host_keys.union(&range_keys).cloned().collect();
 
         let expected_host_only: BTreeSet<String> =
             HOST_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
         let expected_range_only: BTreeSet<String> =
             RANGE_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
-        let expected_union: BTreeSet<String> = CATALOG_ENTRY_ALLOWED_KEYS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
 
         assert_eq!(
             host_only, expected_host_only,
@@ -828,9 +877,37 @@ mod tests {
             range_only, expected_range_only,
             "RANGE_ONLY_KEYS has drifted from catalog.schema.json's Range-only branch properties"
         );
+
+        let tunnel_branch = branches
+            .iter()
+            .find(|b| branch_is_required(b, "tunnel_host"))
+            .expect("one oneOf branch must require 'tunnel_host'");
+        let tunnel_keys = branch_keys(tunnel_branch);
+        let tunnel_only: BTreeSet<String> = tunnel_keys
+            .difference(&host_keys.union(&range_keys).cloned().collect())
+            .cloned()
+            .collect();
+        let expected_tunnel_only: BTreeSet<String> =
+            TUNNEL_ONLY_KEYS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            tunnel_only, expected_tunnel_only,
+            "TUNNEL_ONLY_KEYS has drifted from catalog.schema.json's Tunnel-only branch properties"
+        );
+
+        let union: BTreeSet<String> = host_keys
+            .union(&range_keys)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .union(&tunnel_keys)
+            .cloned()
+            .collect();
+        let expected_union: BTreeSet<String> = CATALOG_ENTRY_ALLOWED_KEYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(
             union, expected_union,
-            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of both oneOf branches' properties"
+            "CATALOG_ENTRY_ALLOWED_KEYS has drifted from the union of all three oneOf branches' properties"
         );
     }
 
@@ -1085,5 +1162,77 @@ mod tests {
             .expect("a servable catalog must still route");
         assert_eq!(entry.id, "range-probe");
         assert_eq!(rest, "/192.168.49.5:18080/get");
+    }
+
+    fn tunnel_catalog_json(host: &str, port: u16) -> serde_json::Value {
+        json!({"entries": [{"id": "tunnel-echo", "tunnel_host": host, "tunnel_port": port}]})
+    }
+
+    #[test]
+    fn a_tunnel_entry_parses_as_tunnel_never_as_host_or_range() {
+        let catalog = Catalog::from_json(&tunnel_catalog_json("tcp-echo", 9000)).unwrap();
+        let entry = &catalog.entries[0];
+        match &entry.destination {
+            Destination::Tunnel {
+                tunnel_host,
+                tunnel_port,
+            } => {
+                assert_eq!(tunnel_host, "tcp-echo");
+                assert_eq!(*tunnel_port, 9000);
+            }
+            other => panic!("expected Destination::Tunnel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tunnel_entry_never_requires_auth_via_the_generic_path_but_the_connect_handler_requires_a_token(
+    ) {
+        // auth_required() is proxy_handler's own gate (Host/Range over ordinary
+        // HTTP methods) and a Tunnel entry never reaches proxy_handler at all
+        // (Task 3's parallel CONNECT handler intercepts it before routing) --
+        // this pins that a Tunnel entry does not accidentally satisfy the
+        // existing HTTP-path auth_required() check, which would be meaningless
+        // for it either way.
+        let catalog = Catalog::from_json(&tunnel_catalog_json("tcp-echo", 9000)).unwrap();
+        assert!(!catalog.entries[0].auth_required());
+    }
+
+    #[test]
+    fn a_mixed_tunnel_and_range_shaped_entry_is_rejected_by_from_json() {
+        let bad = json!({"entries":[{"id":"mixed","tunnel_host":"x","tunnel_port":9000,
+                                     "cidr":"10.0.0.0/8","ports":[9000]}]});
+        assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn ipv4_is_denied_matches_the_non_overridable_list() {
+        let internal: Vec<ipnet::Ipv4Net> = vec!["10.244.0.0/16".parse().unwrap()];
+        assert!(ipv4_is_denied(
+            "127.0.0.1".parse().unwrap(),
+            &internal,
+            None
+        ));
+        assert!(ipv4_is_denied(
+            "169.254.169.254".parse().unwrap(),
+            &internal,
+            None
+        ));
+        assert!(ipv4_is_denied(
+            "10.244.5.5".parse().unwrap(),
+            &internal,
+            None
+        ));
+        assert!(!ipv4_is_denied("8.8.8.8".parse().unwrap(), &internal, None));
+    }
+
+    #[test]
+    fn ipv4_is_denied_denies_the_api_server_address() {
+        let api: std::net::Ipv4Addr = "10.96.0.1".parse().unwrap();
+        assert!(ipv4_is_denied(api, &[], Some(api)));
+        assert!(!ipv4_is_denied(
+            "10.96.0.2".parse().unwrap(),
+            &[],
+            Some(api)
+        ));
     }
 }

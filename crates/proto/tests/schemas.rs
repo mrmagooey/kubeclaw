@@ -261,3 +261,28 @@ fn rejects_a_channel_instance_with_a_non_object_config() {
     let v = json!({"id":"http-dod","type":"http","config":"not-an-object"});
     assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err());
 }
+
+#[test]
+fn accepts_a_valid_tunnel_entry() {
+    let v = json!({"entries":[{"id":"tunnel-echo","tunnel_host":"tcp-echo.kubeclaw-e2e.svc.cluster.local",
+                               "tunnel_port":9000}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
+fn rejects_a_tunnel_entry_carrying_a_cidr() {
+    // T2: a CIDR tunnel is rejected outright -- naming fields from both the
+    // Tunnel and Range shapes must match neither oneOf branch.
+    let v = json!({"entries":[{"id":"mixed","tunnel_host":"x","tunnel_port":9000,
+                               "cidr":"10.0.0.0/8","ports":[9000]}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn rejects_a_tunnel_entry_carrying_a_credential_ref() {
+    // A tunnel is never stamped -- credential_ref has no meaning here, and
+    // the schema must not silently accept and ignore one.
+    let v = json!({"entries":[{"id":"tunnel-echo","tunnel_host":"x","tunnel_port":9000,
+                               "credential_ref":{"kind":"Secret","name":"n","key":"k"}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}

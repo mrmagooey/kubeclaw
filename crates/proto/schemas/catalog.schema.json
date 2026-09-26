@@ -112,6 +112,16 @@
                 }
               }
             }
+          },
+          {
+            "type": "object",
+            "required": ["id", "tunnel_host", "tunnel_port"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+              "tunnel_host": { "type": "string", "minLength": 1 },
+              "tunnel_port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
           }
         ]
       }

@@ -528,6 +528,21 @@ async fn proxy_handler(
                 );
             }
         },
+        // A `Tunnel` entry is never reachable over ordinary HTTP -- its
+        // whole point is a byte-opaque CONNECT pipe with its own,
+        // parallel handler (Task 3, T3), which intercepts it before
+        // `proxy_handler` ever routes. Until that handler exists, refuse
+        // rather than dial a bogus destination.
+        Destination::Tunnel { .. } => {
+            return opaque_error(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "entry '{}': is a Tunnel destination, not reachable via ordinary HTTP",
+                    entry.id
+                ),
+                "destination not allowed",
+            );
+        }
     };
 
     if let Some(secret_ref) = &entry.credential_ref {
