@@ -27,11 +27,31 @@ pub enum Principal {
 /// wire type (deserialized straight from the request body) and the
 /// in-process argument to `Authenticator::authenticate` -- one type, not a
 /// DTO plus a domain type that could drift apart.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Credentials {
     Local { username: String, password: String },
     Oidc { id_token: String },
+}
+
+/// (fu-8, review follow-up) A derived `Debug` would print `password` in
+/// plaintext -- any `{:?}`-formatted `Credentials` (a log line, a panic
+/// message, a debug assertion) would then leak it. This manual impl
+/// redacts `password` and leaves everything else as a derive would have
+/// printed it.
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credentials::Local { username, .. } => f
+                .debug_struct("Local")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Credentials::Oidc { id_token } => {
+                f.debug_struct("Oidc").field("id_token", id_token).finish()
+            }
+        }
+    }
 }
 
 /// The pluggable seam between "a credential arrived" and "here is a
@@ -135,5 +155,32 @@ impl Authenticator for CompositeAuthenticator {
                 None => anyhow::bail!("authentication failed"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Credentials;
+
+    /// (fu-8) `format!("{:?}", creds)` must never contain the plaintext
+    /// password -- a derived `Debug` would print it verbatim. Positive
+    /// control: the username (not sensitive) still appears, so the
+    /// assertion below is about the password specifically, not about
+    /// `Debug` printing nothing at all.
+    #[test]
+    fn debug_format_of_local_credentials_never_contains_the_password() {
+        let creds = Credentials::Local {
+            username: "alice".to_string(),
+            password: "correct-horse-battery-staple".to_string(),
+        };
+        let debug = format!("{creds:?}");
+        assert!(
+            debug.contains("alice"),
+            "control: the username must still be visible: {debug}"
+        );
+        assert!(
+            !debug.contains("correct-horse-battery-staple"),
+            "the password must never appear in Debug output: {debug}"
+        );
     }
 }
