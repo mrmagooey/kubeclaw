@@ -39,13 +39,40 @@ async fn test_pool() -> (
     (pool, container)
 }
 
+/// e2e definition-of-done follow-up: the NAME half accepts `[a-z0-9_-]+`
+/// (or exactly `*`) -- real resource names are hyphenated (channel_instance
+/// ids, catalog credential ids, and schedule UUIDs), and the original
+/// charset (no `-`) rejected all three, meaning none of them could ever be
+/// granted through the API. The KIND half is unchanged: still
+/// `[a-z0-9_]+`, no hyphen.
 #[test]
 fn valid_resource_string_accepts_kind_name_and_kind_star_and_rejects_malformed_shapes() {
+    // Accepted: a hyphenated name in each of the three real shapes the e2e
+    // suite found could never be granted, plus the existing plain-name and
+    // wildcard-name cases.
+    assert!(valid_resource_string("channel:slack-prod"));
+    assert!(valid_resource_string("credential:echo-passthrough"));
+    assert!(valid_resource_string(
+        "schedule:3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    ));
     assert!(valid_resource_string("tool:x"));
     assert!(valid_resource_string("tool:*"));
-    assert!(!valid_resource_string("tool"));
-    assert!(!valid_resource_string(":x"));
+
+    // Rejected: empty name, empty kind, uppercase in the name, whitespace
+    // in the name, a wildcard KIND (only the name may be `*`), no colon at
+    // all, and a second colon (the "a:b" tail lands in the name half,
+    // which contains `:` and so fails both `name == "*"` and the name
+    // charset).
     assert!(!valid_resource_string("tool:"));
+    assert!(!valid_resource_string(":x"));
+    assert!(!valid_resource_string("tool:X"));
+    assert!(!valid_resource_string("tool:a b"));
+    assert!(!valid_resource_string("*:*"));
+    assert!(!valid_resource_string("tool"));
+    assert!(!valid_resource_string("tool:a:b"));
+
+    // Regression coverage retained from before this fix: uppercase kind,
+    // and `/` (never part of either charset) in the name.
     assert!(!valid_resource_string("Tool:x"));
     assert!(!valid_resource_string("tool:x/y"));
 }

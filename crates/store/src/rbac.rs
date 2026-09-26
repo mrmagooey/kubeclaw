@@ -201,13 +201,30 @@ fn safe_charset(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// `"kind:name"` or `"kind:*"`, both halves in the safe charset (A5) --
-/// closes the "free text, no CHECK" gap `role_permission.resource` has had
-/// since 0002_rbac.sql. The wildcard name `"*"` is the one exception to
-/// `safe_charset` on the name half.
+/// Same charset as `safe_charset` plus `-` (e2e definition-of-done fix:
+/// real resource NAMES already contain hyphens the original charset
+/// rejected -- channel_instance ids (`^[a-z0-9-]+$`), catalog credential
+/// ids (`^[a-z0-9-]+$`), and schedule ids (UUIDs, which are hyphenated).
+/// Used only for the NAME half of a resource string; the KIND half stays
+/// on `safe_charset` unchanged.
+fn safe_name_charset(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// `"kind:name"` or `"kind:*"` (A5) -- closes the "free text, no CHECK" gap
+/// `role_permission.resource` has had since 0002_rbac.sql. `kind` is
+/// `safe_charset` (`[a-z0-9_]+`); `name` is `safe_name_charset`
+/// (`[a-z0-9_-]+`, e2e fix: hyphens are real, e.g. `channel:slack-prod`,
+/// `credential:echo-passthrough`, `schedule:<uuid>`) or exactly the
+/// wildcard `"*"`. `split_once(':')` means a resource with a SECOND colon
+/// (`"tool:a:b"`) puts `"a:b"` into `name`, which contains `:` and so is
+/// rejected by both `name == "*"` and `safe_name_charset` -- no separate
+/// check is needed to refuse a second colon.
 pub fn valid_resource_string(resource: &str) -> bool {
     match resource.split_once(':') {
-        Some((kind, name)) => safe_charset(kind) && (name == "*" || safe_charset(name)),
+        Some((kind, name)) => safe_charset(kind) && (name == "*" || safe_name_charset(name)),
         None => false,
     }
 }
