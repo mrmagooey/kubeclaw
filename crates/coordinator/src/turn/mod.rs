@@ -255,7 +255,7 @@ async fn run_one_tool_call(
     arguments: serde_json::Value,
     meta: tools::CallMeta,
 ) -> anyhow::Result<serde_json::Value> {
-    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+    match quota::check_and_consume(
         &deps.pool,
         &ctx.principal,
         Some(&ctx.channel_instance),
@@ -263,10 +263,21 @@ async fn run_one_tool_call(
     )
     .await?
     {
-        return Ok(serde_json::json!({
-            "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
-            "isError": true,
-        }));
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Ok(serde_json::json!({
+                "content": [{"type": "text", "text": format!("quota exceeded for tool_invocation; retry after {retry_after_secs}s")}],
+                "isError": true,
+            }));
+        }
+        // fu-11: never render this as a numeric retry-after -- see
+        // `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
+        QuotaDecision::AnonymousDenied => {
+            return Ok(serde_json::json!({
+                "content": [{"type": "text", "text": quota::ANONYMOUS_DENIED_MESSAGE}],
+                "isError": true,
+            }));
+        }
     }
 
     let Some(tool) = visible.iter().find(|t| t.name == name) else {
@@ -582,7 +593,7 @@ async fn run_turn_body(
     user_message: Option<String>,
 ) -> anyhow::Result<String> {
     // Step 5: quota.
-    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+    match quota::check_and_consume(
         &deps.pool,
         &ctx.principal,
         Some(&ctx.channel_instance),
@@ -590,7 +601,14 @@ async fn run_turn_body(
     )
     .await?
     {
-        return Err(QuotaExceeded { retry_after_secs }.into());
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Err(QuotaExceeded { retry_after_secs }.into());
+        }
+        // fu-11: a distinct error type, not `QuotaExceeded { retry_after_secs:
+        // u64::MAX }` -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc
+        // comment for why that shape must never reach the wire.
+        QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
     }
 
     if let Some(text) = &user_message {
@@ -895,9 +913,15 @@ pub async fn run_turn(
             // and spec §7 requires it be distinguishable from a crash --
             // otherwise "anonymous has no bucket provisioned" is reported
             // identically to "the database is down".
-            let wire = match e.downcast_ref::<QuotaExceeded>() {
-                Some(q) => q.to_string(),
-                None => TURN_ERROR_MESSAGE.to_string(),
+            let wire = if let Some(q) = e.downcast_ref::<QuotaExceeded>() {
+                q.to_string()
+            } else if e.downcast_ref::<AnonymousQuotaDenied>().is_some() {
+                // fu-11: same distinguishability rule as `QuotaExceeded`
+                // above, for the anonymous fail-closed case specifically --
+                // never a numeric retry-after that was never real.
+                AnonymousQuotaDenied.to_string()
+            } else {
+                TURN_ERROR_MESSAGE.to_string()
             };
             deps.outbound.send_end(&ctx.turn_id.0, "", Some(wire)).await
         }
@@ -951,5 +975,24 @@ impl std::fmt::Display for QuotaExceeded {
 }
 
 impl std::error::Error for QuotaExceeded {}
+
+/// (fu-11, review follow-up) The anonymous-fail-closed quota denial
+/// (`quota::QuotaDecision::AnonymousDenied`), as its own type -- sibling to
+/// `QuotaExceeded` above, never folded into it. There is no
+/// `retry_after_secs` to carry: this principal was never going to be
+/// allowed regardless of how long it waited, so a caller must never
+/// render a numeric wait for it (the bug this follow-up fixes: rendering
+/// it as `QuotaExceeded { retry_after_secs: u64::MAX }` produced "retry
+/// after 18446744073709551615s").
+#[derive(Debug)]
+pub struct AnonymousQuotaDenied;
+
+impl std::fmt::Display for AnonymousQuotaDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", quota::ANONYMOUS_DENIED_MESSAGE)
+    }
+}
+
+impl std::error::Error for AnonymousQuotaDenied {}
 
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";

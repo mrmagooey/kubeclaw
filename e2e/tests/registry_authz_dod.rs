@@ -677,13 +677,17 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // (principal or channel) -- unlike a named principal, which defaults
     // to unrestricted when unprovisioned (ponytail comment in quota.rs).
     // So an unlinked sender's turn never reaches the tool loop at all; it
-    // is denied with a `QuotaExceeded` error, wrapped as `WireError { code:
-    // "turn_error", message: "quota exceeded; retry after <N>s" }`
-    // (`crates/coordinator/src/channel/sink.rs`), which the reference
-    // channel-http adapter renders into the SSE `text` field verbatim via
-    // `{error:?}` when an error is present (`error.unwrap_or(text)` in
-    // `reference/channel-http/src/main.rs`) -- confirmed empirically
-    // against the live cluster, not guessed. Before fix round 1 this step
+    // is denied with an `AnonymousQuotaDenied` error, wrapped as `WireError
+    // { code: "turn_error", message: "not permitted: this identity has no
+    // access on this channel" }` (`crates/coordinator/src/channel/sink.rs`),
+    // which the reference channel-http adapter renders into the SSE `text`
+    // field verbatim via `{error:?}` when an error is present
+    // (`error.unwrap_or(text)` in `reference/channel-http/src/main.rs`).
+    // (fu-11, review follow-up: this used to read "quota exceeded; retry
+    // after 18446744073709551615s" -- `QuotaDecision::Exceeded {
+    // retry_after_secs: u64::MAX }` rendered verbatim -- which is why the
+    // wording below changed from `contains("quota exceeded")` to the
+    // current, permanent-denial phrasing.) Before fix round 1 this step
     // had ONLY the before/after Job diff backing it, taken too late to
     // ever catch a regression that dispatches and gets reaped inside the
     // request window -- a failed measurement silently reporting a passing
@@ -706,7 +710,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         .unwrap_or_else(|| panic!("no SSE events at all: {body}"));
     let text = done["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("turn_error") && text.contains("quota exceeded"),
+        text.contains("turn_error") && text.contains("not permitted"),
         "an unlinked (anonymous) sender must be denied at the quota gate (no provisioned \
          bucket for the built-in anonymous principal, crates/coordinator/src/quota.rs's \
          fail-closed rule) before the turn loop ever reaches dod_probe: {text:?}"

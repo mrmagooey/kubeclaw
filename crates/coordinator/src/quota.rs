@@ -28,8 +28,26 @@ impl QuotaKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum QuotaDecision {
     Allow,
-    Exceeded { retry_after_secs: u64 },
+    Exceeded {
+        retry_after_secs: u64,
+    },
+    /// (fu-11, review follow-up) The anonymous-fail-closed carve-out below
+    /// -- distinct from `Exceeded`, which always means "a real bucket ran
+    /// dry, retry after this many seconds". This principal was never going
+    /// to be allowed regardless of how long it waited (nothing has ever
+    /// provisioned it a bucket), so there is no retry-after to report: a
+    /// caller that rendered this as `Exceeded { retry_after_secs: u64::MAX
+    /// }` (the previous shape) put a nonsense multi-billion-second wait on
+    /// the wire instead of the real reason.
+    AnonymousDenied,
 }
+
+/// The message every quota-consuming call site renders for
+/// `QuotaDecision::AnonymousDenied` -- one shared string so a caller can
+/// never accidentally invent a different (or numeric) wording for the same
+/// case.
+pub const ANONYMOUS_DENIED_MESSAGE: &str =
+    "not permitted: this identity has no access on this channel";
 
 /// Pure token-bucket refill math, isolated from the DB round trip so it has
 /// its own fast unit test below. Capped at `capacity`: a bucket that has
@@ -166,9 +184,7 @@ pub async fn check_and_consume(
     if principal.0 == ANONYMOUS_PRINCIPAL && principal_bucket.is_none() && channel_bucket.is_none()
     {
         tx.rollback().await?;
-        return Ok(QuotaDecision::Exceeded {
-            retry_after_secs: u64::MAX,
-        });
+        return Ok(QuotaDecision::AnonymousDenied);
     }
 
     let mut retry_after: Option<u64> = None;

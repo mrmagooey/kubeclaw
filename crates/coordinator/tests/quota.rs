@@ -117,6 +117,9 @@ async fn exhausting_one_kind_bucket_denies_only_that_kind_for_that_principal() {
         QuotaDecision::Allow => {
             panic!("a zero-refill bucket with capacity 1 must deny its second consumption")
         }
+        QuotaDecision::AnonymousDenied => {
+            panic!("alice is a named principal, not the anonymous fail-closed carve-out")
+        }
     }
 
     // Positive control: a different kind, with its own untouched bucket,
@@ -161,6 +164,9 @@ async fn a_missing_bucket_is_unrestricted_while_an_existing_bucket_for_the_same_
     {
         QuotaDecision::Exceeded { .. } => {}
         QuotaDecision::Allow => panic!("an exhausted, zero-refill schedule_fire bucket must deny"),
+        QuotaDecision::AnonymousDenied => {
+            panic!("bob is a named principal, not the anonymous fail-closed carve-out")
+        }
     }
 }
 
@@ -192,6 +198,9 @@ async fn a_spammy_channel_bucket_cannot_exhaust_a_principals_own_budget_and_deni
         QuotaDecision::Exceeded { .. } => {}
         QuotaDecision::Allow => {
             panic!("an exhausted channel bucket must deny even a well-funded principal")
+        }
+        QuotaDecision::AnonymousDenied => {
+            panic!("carol is a named principal, not the anonymous fail-closed carve-out")
         }
     }
     // Positive control for atomicity: the denied call must not have
