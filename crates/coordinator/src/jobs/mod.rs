@@ -241,6 +241,10 @@ mod tests {
         let err = credential_ids(&tool, &tunnel_catalog())
             .expect_err("must refuse a tunnel-destination credential");
         assert!(err.to_string().contains("tunnel-echo"));
+        // Follow-up fix (fu-batch item 5): the offending tool's own name
+        // must be nameable from the error too, not just the credential id
+        // -- an operator debugging a refusal across many tools needs both.
+        assert!(err.to_string().contains("web_search"));
     }
 
     #[test]
