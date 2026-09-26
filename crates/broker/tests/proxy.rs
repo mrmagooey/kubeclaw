@@ -2248,6 +2248,154 @@ mod connect_tests {
         assert_eq!(denied_hits.load(Ordering::SeqCst), 0);
     }
 
+    // --- Task 11 fix round 1 ---
+
+    /// Spawns a broker with ONE Tunnel entry named `entry_id`, resolved via
+    /// a `FixedResolver` returning exactly `answer` -- the same seam
+    /// `spawn_mixed_dns_tunnel_broker` above uses, parameterized by entry
+    /// id so each of the two tests below (which assert on `LOG_LINES`
+    /// content, a single process-wide static every concurrently running
+    /// test in this binary shares) gets its own unique marker rather than
+    /// risking a collision with `spawn_mixed_dns_tunnel_broker`'s fixed
+    /// `"tunnel-mixed-dns"` id.
+    async fn spawn_reason_test_tunnel_broker(
+        entry_id: &str,
+        answer: Vec<SocketAddr>,
+    ) -> (SocketAddr, KeyRing, String) {
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: entry_id.to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: format!("{entry_id}-host"),
+                    tunnel_port: 9999,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let resolver: Arc<dyn kubeclaw_broker::connect::Resolver> =
+            Arc::new(kubeclaw_broker::connect::FixedResolver(answer));
+        let broker_addr = kubeclaw_broker::connect::spawn_test_broker_with(
+            servable,
+            keyring.clone(),
+            resolver,
+            kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        )
+        .await;
+        (broker_addr, keyring, format!("{entry_id}-host:9999"))
+    }
+
+    #[tokio::test]
+    async fn a_deny_list_hit_is_audited_with_reason_deny_list_and_the_resolved_address() {
+        // Task 11 fix round 1: `resolve_and_check`'s deny-list branch used
+        // to log the identical shape (`decision=denied`, the unresolved
+        // requested authority) as its own DNS-failure branch below --
+        // indistinguishable from the audit line's content alone. Loopback
+        // is unconditionally denied (T5, spec E6), so a `FixedResolver`
+        // answering with it is the smallest fixture that reaches this
+        // exact branch without a real deny-listed network to dial.
+        const ENTRY: &str = "reason-deny-list-marker-9c41a2";
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let denied_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (broker_addr, keyring, authority) =
+            spawn_reason_test_tunnel_broker(ENTRY, vec![denied_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:reason-deny-list-marker-9c41a2",
+                &[CredentialId(ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+
+        let logged: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged.contains(&format!("entry={ENTRY}")) && logged.contains("reason=deny_list"),
+            "missing reason=deny_list: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("dest={denied_addr}")),
+            "expected the RESOLVED denied address on the audit line, not the unresolved \
+             requested authority: {logged}"
+        );
+        assert!(
+            logged.contains("decision=denied"),
+            "missing decision=denied: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resolver_failure_is_audited_with_reason_dns_failed_and_the_unresolved_authority() {
+        // Task 11 fix round 1: the DNS-failure branch (here: a resolver
+        // returning zero addresses -- `FixedResolver`'s own seam has no
+        // way to produce a real `Err`, but an empty answer reaches the
+        // identical `CheckError::Resolution` arm a genuine lookup error
+        // would) must be told apart from a real deny-list hit -- no
+        // address was ever resolved here, so `dest` stays the requested
+        // (unresolved) authority, unlike the test above.
+        const ENTRY: &str = "reason-dns-failed-marker-9c41a2";
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let (broker_addr, keyring, authority) =
+            spawn_reason_test_tunnel_broker(ENTRY, vec![]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:reason-dns-failed-marker-9c41a2",
+                &[CredentialId(ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+
+        let logged: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged.contains(&format!("entry={ENTRY}")) && logged.contains("reason=dns_failed"),
+            "missing reason=dns_failed: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("dest={authority}")),
+            "expected the UNRESOLVED requested authority on the audit line, since no address was \
+             ever resolved: {logged}"
+        );
+        assert!(
+            logged.contains("decision=denied"),
+            "missing decision=denied: {logged}"
+        );
+    }
+
     #[tokio::test]
     async fn the_per_entry_concurrency_cap_refuses_the_n_plus_first_and_closing_one_frees_a_slot() {
         // T8 fix round 1, item 4(a).
@@ -2509,6 +2657,14 @@ mod connect_tests {
             logged_open.contains("decision=allowed"),
             "missing decision: {logged_open}"
         );
+        // Task 11 fix round 1: `reason=` is specific to
+        // `resolve_and_check`'s three outcomes (see `CheckError`'s own doc
+        // comment); an allowed connect never reaches that branch, so this
+        // line's `reason` is the literal placeholder, not a real value.
+        assert!(
+            logged_open.contains("reason=-"),
+            "an allowed connect's reason field should be the \"-\" placeholder: {logged_open}"
+        );
 
         // Close the pipe from the client side and wait for the close line.
         // `dest` on the close line is `escape_for_audit_line`-escaped (like
@@ -2532,6 +2688,10 @@ mod connect_tests {
         assert!(
             closed_line.contains("decision=closed"),
             "missing decision=closed: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("reason=-"),
+            "a close line's reason field should be the \"-\" placeholder too: {closed_line}"
         );
     }
 }

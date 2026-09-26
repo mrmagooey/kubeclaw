@@ -194,16 +194,71 @@ fn find_tunnel_entry<'a>(
 /// a passing test's stdout capture. A no-op until some test calls
 /// `LOG_LINES.get_or_init(..)`; production pays nothing beyond the
 /// `.get()` check.
-fn audit_tunnel(event: &str, principal: &str, entry_id: &str, dest: &str, decision: &str) {
+///
+/// Task 11 fix round 1 (T7): `reason` distinguishes WHY a denial happened
+/// -- `resolve_and_check`'s deny-list hit and its own DNS/resolver failure
+/// used to produce an identical line and an identical 403, which made a
+/// hostname-into-a-denied-range e2e test pass just as well against a
+/// broken resolver as against a real refusal (found in live verification,
+/// not by construction). Every OTHER call site here still passes the
+/// literal `"-"`: this reason vocabulary is specific to
+/// `resolve_and_check`'s three outcomes (see `CheckError` below), not a
+/// general "why was this denied" field for the whole handler -- the
+/// client-visible response stays an opaque 403 across all of them either
+/// way; only this internal audit line's detail changes.
+fn audit_tunnel(
+    event: &str,
+    principal: &str,
+    entry_id: &str,
+    dest: &str,
+    decision: &str,
+    reason: &str,
+) {
     let principal = escape_for_audit_line(principal);
     let dest = escape_for_audit_line(dest);
     let line = format!(
-        "kubeclaw-broker: tunnel_audit event={event} principal={principal} entry={entry_id} dest={dest} decision={decision}"
+        "kubeclaw-broker: tunnel_audit event={event} principal={principal} entry={entry_id} dest={dest} decision={decision} reason={reason}"
     );
     if let Some(sink) = crate::proxy::LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
     eprintln!("{line}");
+}
+
+/// Task 11 fix round 1 (T7): `resolve_and_check`'s three distinct failure
+/// shapes, kept apart so `handle`'s audit line can name WHY an attempt was
+/// refused and, for the two shapes that did resolve an address, log that
+/// resolved address rather than the caller's raw (unresolved) authority --
+/// a plain `Result<SocketAddr, String>` collapsed all three into one
+/// indistinguishable "denied" audit line, which made a hostname-resolves-
+/// into-a-denied-range e2e test pass just as well on a broken resolver as
+/// on a real deny-list hit. The client-facing response is unaffected --
+/// `handle` still returns an opaque 403 for all three; only the internal
+/// audit line's `reason=`/`dest` differ.
+enum CheckError {
+    /// The resolver itself failed, or returned zero addresses -- no
+    /// address was ever resolved, so there is nothing to log but the
+    /// requested (unresolved) authority.
+    Resolution(String),
+    /// A resolved address matched the mandatory deny-list (T5) -- `addr`
+    /// is the actual resolved address that was refused.
+    Denied { addr: SocketAddr },
+    /// A resolved address was not IPv4 -- this feature is IPv4-only;
+    /// `addr` is the actual resolved (non-IPv4) address.
+    NotIpv4 { addr: SocketAddr },
+}
+
+impl CheckError {
+    /// The `reason=` value `handle` logs on the audit line -- see
+    /// `audit_tunnel`'s own doc comment for why every OTHER call site in
+    /// this file just passes the literal `"-"` instead.
+    fn reason(&self) -> &'static str {
+        match self {
+            CheckError::Resolution(_) => "dns_failed",
+            CheckError::Denied { .. } => "deny_list",
+            CheckError::NotIpv4 { .. } => "not_ipv4",
+        }
+    }
 }
 
 /// Resolves `host` at connect time and checks EVERY resolved address
@@ -219,25 +274,23 @@ async fn resolve_and_check(
     port: u16,
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<Ipv4Addr>,
-) -> Result<SocketAddr, String> {
+) -> Result<SocketAddr, CheckError> {
     let addrs: Vec<SocketAddr> = resolver
         .lookup(host, port)
         .await
-        .map_err(|e| format!("DNS resolution for '{host}' failed: {e}"))?;
+        .map_err(|e| CheckError::Resolution(format!("DNS resolution for '{host}' failed: {e}")))?;
     if addrs.is_empty() {
-        return Err(format!("DNS resolution for '{host}' returned no addresses"));
+        return Err(CheckError::Resolution(format!(
+            "DNS resolution for '{host}' returned no addresses"
+        )));
     }
     let mut first_ipv4: Option<SocketAddr> = None;
     for addr in &addrs {
         let SocketAddr::V4(v4) = addr else {
-            return Err(format!(
-                "'{host}' resolved a non-IPv4 address ({addr}) -- this feature is IPv4-only"
-            ));
+            return Err(CheckError::NotIpv4 { addr: *addr });
         };
         if ipv4_is_denied(*v4.ip(), internal_ranges, api_server) {
-            return Err(format!(
-                "'{host}' resolved {addr}, which is in the deny-list -- refusing the whole attempt"
-            ));
+            return Err(CheckError::Denied { addr: *addr });
         }
         first_ipv4.get_or_insert(*addr);
     }
@@ -334,6 +387,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
             "unknown",
             &format!("{host}:{port}"),
             "denied",
+            "-",
         );
         return plain_response(StatusCode::NOT_FOUND);
     };
@@ -355,6 +409,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
             &entry_id,
             &format!("{host}:{port}"),
             "denied",
+            "-",
         );
         return plain_response(StatusCode::UNAUTHORIZED);
     };
@@ -367,6 +422,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
                 &entry_id,
                 &format!("{host}:{port}"),
                 "denied",
+                "-",
             );
             return plain_response(StatusCode::FORBIDDEN);
         }
@@ -378,12 +434,19 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
             &entry_id,
             &format!("{host}:{port}"),
             "denied",
+            "-",
         );
         return plain_response(StatusCode::FORBIDDEN);
     }
 
     // T4/T5: resolve at connect time, check every resolved address, dial
     // exactly the address that was checked.
+    //
+    // Task 11 fix round 1 (T7): `err.reason()` and the resolved `addr`
+    // (when `err` carries one) go straight onto the audit line -- see
+    // `CheckError`'s own doc comment for why a plain `String` error used
+    // to make a deny-list hit and a DNS failure indistinguishable on this
+    // exact path.
     let dial_addr = match resolve_and_check(
         state.resolver.as_ref(),
         &host,
@@ -394,14 +457,22 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
     .await
     {
         Ok(addr) => addr,
-        Err(_detail) => {
-            audit_tunnel(
-                "connect",
-                &claims.sub,
-                &entry_id,
-                &format!("{host}:{port}"),
-                "denied",
-            );
+        Err(err) => {
+            let reason = err.reason();
+            let dest = match &err {
+                // The detail string is operator-diagnostic only (e.g. the
+                // resolver's own I/O error) -- it never leaves this
+                // process (never on the audit line, never in the 403 the
+                // caller gets), but is worth a plain eprintln so a real
+                // resolver failure is debuggable, not just visible as
+                // `reason=dns_failed` with no further context.
+                CheckError::Resolution(detail) => {
+                    eprintln!("kubeclaw-broker: tunnel resolve_and_check failed: {detail}");
+                    format!("{host}:{port}")
+                }
+                CheckError::Denied { addr } | CheckError::NotIpv4 { addr } => addr.to_string(),
+            };
+            audit_tunnel("connect", &claims.sub, &entry_id, &dest, "denied", reason);
             return plain_response(StatusCode::FORBIDDEN);
         }
     };
@@ -416,6 +487,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
             &entry_id,
             &dial_addr.to_string(),
             "denied",
+            "-",
         );
         return plain_response(StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -429,6 +501,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
                 &entry_id,
                 &dial_addr.to_string(),
                 "denied",
+                "-",
             );
             return plain_response(StatusCode::BAD_GATEWAY);
         }
@@ -440,6 +513,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
         &entry_id,
         &dial_addr.to_string(),
         "allowed",
+        "-",
     );
     let principal = claims.sub.clone();
     let idle_timeout = state.tunnel_idle_timeout;
@@ -475,6 +549,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
                 started.elapsed().as_millis()
             ),
             "closed",
+            "-",
         );
     });
 
