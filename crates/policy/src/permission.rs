@@ -95,14 +95,15 @@ impl PermissionSet {
 /// including itself.
 pub const SUPERUSER: (Verb, &str) = (Verb::Admin, "admin:*");
 
-/// True iff `actor`'s effective grants "dominate" `target`'s (A9/A10/A11):
-/// every administration-widening action this project guards (a role's
-/// permission set, a target user's grants) requires this to hold before
-/// the actor may act.
+/// The first grant in `target` that `actor` does NOT cover (A9/A10/A11),
+/// or `None` if `actor` covers all of `target` -- i.e. `None` iff
+/// `dominates(actor, target)` would be `true`. Named so a caller (the
+/// admin routes' 403 body, A9) can report WHICH permission is missing,
+/// not just that one is.
 ///
-/// Two ways to dominate:
+/// Two ways `actor` can cover `target` entirely (yielding `None`):
 /// 1. **Superuser carve-out (A11):** `actor` holds the literal `SUPERUSER`
-///    grant `(Admin, "admin:*")`. Dominates everything, including another
+///    grant `(Admin, "admin:*")`. Covers everything, including another
 ///    superuser's grants -- by construction: `target` holding the literal
 ///    `SUPERUSER` grant can only be matched by `actor` ALSO holding it
 ///    literally (`resource::matches_pattern("admin:*", "admin:*")`
@@ -120,27 +121,38 @@ pub const SUPERUSER: (Verb, &str) = (Verb::Admin, "admin:*");
 ///    is precisely "does `actor`'s pattern subsume `target`'s".
 ///
 /// An empty `target` (e.g. a brand-new user, or a role with no permissions
-/// yet) is trivially dominated by anything -- `all()` over zero elements is
-/// `true`, matching A10's "user create needs no guard: a new user has zero
-/// grants."
+/// yet) is trivially covered by anything -- iterating zero elements never
+/// finds an uncovered one, matching A10's "user create needs no guard: a
+/// new user has zero grants."
 ///
 /// This carve-out applies ONLY here, not to `authorize()` or
 /// `PermissionSet::effective`/`allows`: holding `SUPERUSER` still grants no
 /// `invoke` on any tool through the ordinary turn path.
-pub fn dominates(actor: &PermissionSet, target: &PermissionSet) -> bool {
+pub fn first_uncovered<'a>(actor: &PermissionSet, target: &'a PermissionSet) -> Option<&'a Grant> {
     let actor_is_superuser = actor
         .0
         .iter()
         .any(|g| g.verb == SUPERUSER.0 && g.resource.0 == SUPERUSER.1);
     if actor_is_superuser {
-        return true;
+        return None;
     }
-    target.0.iter().all(|t| {
-        actor
+    target.0.iter().find(|t| {
+        !actor
             .0
             .iter()
             .any(|a| a.verb == t.verb && resource::matches_pattern(&a.resource.0, &t.resource.0))
     })
+}
+
+/// True iff `actor`'s effective grants "dominate" `target`'s (A9/A10/A11):
+/// every administration-widening action this project guards (a role's
+/// permission set, a target user's grants) requires this to hold before
+/// the actor may act. The single rule lives in `first_uncovered` above;
+/// this is just its yes/no projection, kept so call sites that only need
+/// the boolean (not which grant is missing) don't have to spell out
+/// `.is_none()` themselves.
+pub fn dominates(actor: &PermissionSet, target: &PermissionSet) -> bool {
+    first_uncovered(actor, target).is_none()
 }
 
 #[cfg(test)]
@@ -291,6 +303,53 @@ mod dominates_tests {
     fn superuser_grant_alone_does_not_allow_invoke_through_the_ordinary_path() {
         let superuser = grants(&[SUPERUSER]);
         assert!(!superuser.allows(Verb::Invoke, "tool:x"));
+    }
+
+    /// `first_uncovered` is `dominates`'s single implementation, exposed so
+    /// a caller (the admin routes' 403 body, A9) can name which permission
+    /// is missing. A superuser actor covers everything -- `None`, same as
+    /// `dominates` returning `true`.
+    #[test]
+    fn first_uncovered_is_none_for_a_superuser_actor() {
+        let actor = grants(&[SUPERUSER]);
+        let target = grants(&[(Verb::Invoke, "tool:x"), (Verb::Admin, "admin:roles")]);
+        assert_eq!(first_uncovered(&actor, &target), None);
+    }
+
+    /// A fully covered (non-superuser) target also yields `None`.
+    #[test]
+    fn first_uncovered_is_none_when_the_actor_covers_the_whole_target() {
+        let actor = grants(&[(Verb::Invoke, "tool:*")]);
+        let target = grants(&[(Verb::Invoke, "tool:x")]);
+        assert_eq!(first_uncovered(&actor, &target), None);
+    }
+
+    /// Exactly one uncovered grant, out of a target with more than one
+    /// entry: the covered one is skipped, the uncovered one is returned.
+    #[test]
+    fn first_uncovered_returns_the_one_grant_the_actor_does_not_cover() {
+        let actor = grants(&[(Verb::Invoke, "tool:x")]);
+        let target = grants(&[(Verb::Invoke, "tool:x"), (Verb::Invoke, "tool:y")]);
+        let uncovered = first_uncovered(&actor, &target).expect("tool:y must be uncovered");
+        assert_eq!(uncovered.verb, Verb::Invoke);
+        assert_eq!(uncovered.resource.0, "tool:y");
+    }
+
+    /// On a target that is a strict superset of what the actor holds, the
+    /// SPECIFIC uncovered grant is named, not just "something is missing".
+    /// Mutation this guards against: `first_uncovered` returning the first
+    /// element of `target` unconditionally, rather than the first one that
+    /// actually fails the coverage check.
+    #[test]
+    fn first_uncovered_names_the_specific_grant_on_a_superset_target() {
+        let actor = grants(&[(Verb::Admin, "admin:roles")]);
+        let target = grants(&[
+            (Verb::Admin, "admin:roles"),
+            (Verb::Admin, "admin:*"), // the one actor does not hold
+        ]);
+        let uncovered = first_uncovered(&actor, &target).expect("admin:* must be uncovered");
+        assert_eq!(uncovered.verb, Verb::Admin);
+        assert_eq!(uncovered.resource.0, "admin:*");
     }
 }
 

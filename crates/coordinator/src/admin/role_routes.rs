@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use kubeclaw_policy::{dominates, Grant, PermissionSet, ResourceRef, Verb};
+use kubeclaw_policy::{first_uncovered, Grant, PermissionSet, ResourceRef, Verb};
 use kubeclaw_store::rbac::{
     self, GroupSuperuserRefused, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
     Role, RolePutOutcome,
@@ -34,6 +34,18 @@ fn parse_verb(verb: &str) -> Verb {
         "read" => Verb::Read,
         "admin" => Verb::Admin,
         other => unreachable!("valid_verb already rejected {other:?}"),
+    }
+}
+
+/// Inverse of `parse_verb`, for rendering a `Grant` named by
+/// `kubeclaw_policy::first_uncovered` back into the wire vocabulary (A9's
+/// 403 body names the missing permission as `"{verb} {resource}"`, e.g.
+/// `"invoke tool:y"` -- the same strings the request body itself uses).
+fn verb_str(verb: Verb) -> &'static str {
+    match verb {
+        Verb::Invoke => "invoke",
+        Verb::Read => "read",
+        Verb::Admin => "admin",
     }
 }
 
@@ -132,10 +144,14 @@ pub async fn put_role_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let target = to_permission_set(&permissions);
-    if !dominates(&actor_grants, &target) {
+    if let Some(missing) = first_uncovered(&actor_grants, &target) {
         return Err((
             StatusCode::FORBIDDEN,
-            "actor does not hold every permission this role would grant".to_string(),
+            format!(
+                "actor does not hold {} {}",
+                verb_str(missing.verb),
+                missing.resource.0
+            ),
         ));
     }
 

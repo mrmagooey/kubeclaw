@@ -767,3 +767,45 @@ async fn a_refused_put_emits_no_admin_rbac_put_log_line() {
         "a refused PUT must not emit the admin rbac put log line: {log_text}"
     );
 }
+
+/// A9 fix round 1: the 403 body must NAME the missing permission (the verb
+/// and resource of the first target grant `first_uncovered` reports), not
+/// a generic message. Positive control: an allowed PUT (the actor holds
+/// exactly the requested permission) returns 201. Mutation that must make
+/// this fail: revert the route's 403 body back to the generic "actor does
+/// not hold every permission this role would grant" string.
+#[tokio::test]
+async fn a_refused_put_names_the_specific_missing_permission_in_its_403_body() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "named-403-admin", "correct-horse-battery-25").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    grant(&pool, &principal, "invoke", "tool:x").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "named-403-admin", "correct-horse-battery-25").await;
+
+    // Positive control: the actor holds exactly this permission.
+    let allowed = client
+        .put(format!("http://{addr}/admin/roles/holds-tool-x"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:x"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::CREATED);
+
+    // The actor does not hold `invoke tool:y` -- the 403 body must name it.
+    let refused = client
+        .put(format!("http://{addr}/admin/roles/wants-tool-y"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:y"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let body = refused.text().await.unwrap();
+    assert!(
+        body.contains("invoke") && body.contains("tool:y"),
+        "403 body must name the specific missing verb and resource: {body}"
+    );
+}
