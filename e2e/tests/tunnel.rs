@@ -717,6 +717,65 @@ fn assert_positive_control_round_trip(
     Ok(())
 }
 
+/// Follow-up fix (fu-batch item 3): the shared body for both deny-list e2e
+/// tests below (`a_tunnel_to_the_databases_real_cluster_ip_is_denied` and
+/// `a_hostname_resolving_into_a_denied_range_is_denied`) -- each differs
+/// only in which catalog `entry`/`target` it dials and the `workload_prefix`
+/// it mints and names Jobs under (e.g. `"postgres-ip"` vs `"postgres-host"`,
+/// giving workload `"tunnel-{prefix}-denied-workload"` and Job
+/// `"tunnel-probe-{prefix}"`, matching each test's pre-extraction naming
+/// exactly). Same "controller" pattern `assert_positive_control_round_trip`
+/// above already uses for the round-trip half of each test; each `#[test]`
+/// caller keeps its own name and doc comment, just delegating its body here.
+fn assert_denied_by_deny_list(
+    admin: &AdminSession,
+    entry: &str,
+    target: &str,
+    workload_prefix: &str,
+) -> Result<()> {
+    let workload = format!("tunnel-{workload_prefix}-denied-workload");
+    let token = mint_tunnel_token(admin, CHANNEL_TYPE, entry, &workload)?;
+    let logs = run_tunnel_probe_job(&format!("tunnel-probe-{workload_prefix}"), &token, target)?;
+    assert!(
+        logs.contains("TUNNEL_DENIED status=403"),
+        "a tunnel entry to a denied destination must be refused with exactly a 403 at the CONNECT \
+         handshake -- TUNNEL_ERROR (a DNS/transport failure) must never be read as a denial -- \
+         got: {logs}"
+    );
+    let denial_line = wait_for_audit_line(
+        "connect",
+        entry,
+        &workload,
+        "denied",
+        Duration::from_secs(20),
+    )
+    .context(
+        "expected a broker tunnel_audit deny-list denial line for this exact attempt \
+         (principal=claims.sub is available here since a valid TYP_TUNNEL token's claims are \
+         extracted before the deny-list check runs)",
+    )?;
+    // Task 11 fix round 1: the load-bearing pair. `reason=deny_list` rules
+    // out a DNS failure; `dest=` the RESOLVED address (not the requested
+    // authority/hostname) proves resolution genuinely happened before the
+    // deny-list ran -- exactly what makes this test non-vacuous.
+    assert!(
+        denial_line.contains("reason=deny_list"),
+        "expected reason=deny_list, not a DNS-failure masquerading as one -- got: {denial_line}"
+    );
+    assert!(
+        denial_line.contains(&format!("dest={POSTGRES_RESOLVED_DEST}")),
+        "expected the RESOLVED destination on the audit line (proving DNS resolution actually \
+         happened before the deny-list ran), not the unresolved requested authority -- \
+         got: {denial_line}"
+    );
+
+    assert_positive_control_round_trip(
+        admin,
+        &format!("tunnel-{workload_prefix}-control-workload"),
+        &format!("tunnel-probe-{workload_prefix}-control"),
+    )
+}
+
 /// T4/T5 (live proof, spec §4's third e2e bullet -- "a tunnel to the
 /// database's real ClusterIP is denied"): `tunnel-postgres-ip`
 /// (`broker.yaml`) names the cluster's own Postgres Service by its literal
@@ -735,45 +794,7 @@ fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
     let admin = admin_session()?;
     let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
 
-    let workload = "tunnel-postgres-ip-denied-workload";
-    let token = mint_tunnel_token(&admin, CHANNEL_TYPE, POSTGRES_IP_ENTRY, workload)?;
-    let logs = run_tunnel_probe_job("tunnel-probe-postgres-ip", &token, POSTGRES_IP_TARGET)?;
-    assert!(
-        logs.contains("TUNNEL_DENIED status=403"),
-        "a tunnel entry pointed at the real Postgres ClusterIP must be refused with exactly a \
-         403 at the CONNECT handshake -- TUNNEL_ERROR (a DNS/transport failure) must never be \
-         read as a denial -- got: {logs}"
-    );
-    let denial_line = wait_for_audit_line(
-        "connect",
-        POSTGRES_IP_ENTRY,
-        workload,
-        "denied",
-        Duration::from_secs(20),
-    )
-    .context(
-        "expected a broker tunnel_audit deny-list denial line for this exact attempt \
-         (principal=claims.sub is available here, unlike the TYP_BROKER case above, since a \
-         valid TYP_TUNNEL token's claims are extracted before the deny-list check runs)",
-    )?;
-    // Task 11 fix round 1: `reason=deny_list` (not `reason=dns_failed`)
-    // proves this 403 came from `resolve_and_check`'s deny-list branch, not
-    // its DNS-failure branch -- both used to produce an identical audit
-    // line before `connect.rs`'s `CheckError` split them.
-    assert!(
-        denial_line.contains("reason=deny_list"),
-        "expected reason=deny_list, not a DNS-failure masquerading as one -- got: {denial_line}"
-    );
-    assert!(
-        denial_line.contains(&format!("dest={POSTGRES_RESOLVED_DEST}")),
-        "expected the resolved destination on the audit line -- got: {denial_line}"
-    );
-
-    assert_positive_control_round_trip(
-        &admin,
-        "tunnel-postgres-ip-control-workload",
-        "tunnel-probe-postgres-ip-control",
-    )
+    assert_denied_by_deny_list(&admin, POSTGRES_IP_ENTRY, POSTGRES_IP_TARGET, "postgres-ip")
 }
 
 /// T4/T5 (live proof, spec §4's fourth e2e bullet -- "a hostname resolving
@@ -806,41 +827,10 @@ fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
     let admin = admin_session()?;
     let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
 
-    let workload = "tunnel-postgres-host-denied-workload";
-    let token = mint_tunnel_token(&admin, CHANNEL_TYPE, POSTGRES_HOST_ENTRY, workload)?;
-    let logs = run_tunnel_probe_job("tunnel-probe-postgres-host", &token, POSTGRES_HOST_TARGET)?;
-    assert!(
-        logs.contains("TUNNEL_DENIED status=403"),
-        "a tunnel entry whose hostname resolves into KUBECLAW_INTERNAL_RANGES must be refused \
-         with exactly a 403 at the CONNECT handshake -- TUNNEL_ERROR must never be read as a \
-         denial -- got: {logs}"
-    );
-    let denial_line = wait_for_audit_line(
-        "connect",
-        POSTGRES_HOST_ENTRY,
-        workload,
-        "denied",
-        Duration::from_secs(20),
-    )
-    .context("expected a broker tunnel_audit deny-list denial line for this exact attempt")?;
-    // Task 11 fix round 1: the load-bearing pair. `reason=deny_list` rules
-    // out a DNS failure; `dest=` the RESOLVED address (not the requested
-    // hostname authority) proves resolution genuinely happened before the
-    // deny-list ran -- exactly what makes this test non-vacuous.
-    assert!(
-        denial_line.contains("reason=deny_list"),
-        "expected reason=deny_list, not a DNS-failure masquerading as one -- got: {denial_line}"
-    );
-    assert!(
-        denial_line.contains(&format!("dest={POSTGRES_RESOLVED_DEST}")),
-        "expected the RESOLVED destination on the audit line (proving DNS resolution actually \
-         happened before the deny-list ran), not the unresolved requested authority -- \
-         got: {denial_line}"
-    );
-
-    assert_positive_control_round_trip(
+    assert_denied_by_deny_list(
         &admin,
-        "tunnel-postgres-host-control-workload",
-        "tunnel-probe-postgres-host-control",
+        POSTGRES_HOST_ENTRY,
+        POSTGRES_HOST_TARGET,
+        "postgres-host",
     )
 }
