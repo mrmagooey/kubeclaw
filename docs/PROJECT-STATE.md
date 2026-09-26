@@ -722,8 +722,9 @@ Verified at `fe03c9b`:
   (`the_milestone_definition_of_done_runs_with_no_fixture_at_all`) passes
   live at `fe03c9b`, controller-reproduced: 1 passed.
 - Full e2e suite: <<E2E_RESULT>>
-- Cycle 2 scope: 52 commits since cycle 1's `ce2afff`; branch total vs
-  `v2` (`ed63ee7`): 63 files changed, +19859/-193.
+- Cycle 2 scope: 52 commits since cycle 1's `ce2afff` (63 files changed,
+  +19859/-193); whole milestone vs `v2` (`ed63ee7`) before docs: 76
+  commits, 81 files changed, +27199/-275.
 
 Worth keeping in view, beyond cycle 1's own list above:
 - `channel_instance.ceiling_role_id` is dropped (migration 0019); a
@@ -733,7 +734,7 @@ Worth keeping in view, beyond cycle 1's own list above:
   `credential_ref` is a 64-char lowercase SHA-256 hex digest, and NULLs
   any non-conforming `credential_ref` (logging a NOTICE with instance ids
   only, capped at 20) — operators must re-mint
-  (`kubeclaw-admin channel-instance rotate`) credentials for those
+  (`kubeclaw-admin channel-instance rotate-credential`) credentials for those
   instances after upgrading.
 - `channel_instance.credential_ref` is now a SHA-256 hex digest, compared
   in constant time; a credential is minted once (on create) or via
