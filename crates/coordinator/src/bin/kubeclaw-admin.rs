@@ -387,31 +387,22 @@ fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.strip_suffix('/').unwrap_or(base), path)
 }
 
-/// Builds `{base}/admin/registry/{segment}[/{name}]`, appending `segment`
-/// and (if given) `name` via `Url::path_segments_mut().push(..)` instead of
-/// string interpolation.
-///
-/// `name` comes from a manifest's own `"name"`/`"type"` field (registry
-/// `put`) or an operator's `--name` flag (`get`/`list`/`delete`) -- both are
-/// attacker-reachable strings, not path syntax, so they must never be
-/// spliced into a URL path directly. `push()` percent-encodes whatever it's
-/// given as a single opaque segment ('/' becomes `%2F`) and never
-/// special-cases `.`/`..` the way `Url::parse`'s own path normalisation
-/// does, so a name like `"../capabilities/evil"` stays one segment under
-/// `segment`'s own route -- it can never reach a sibling kind's route or
-/// escape `/admin/registry` entirely.
+/// Builds `{base}/admin/registry/{segment}[/{name}]`. `name` comes from a
+/// manifest's own `"name"`/`"type"` field (registry `put`) or an operator's
+/// `--name` flag (`get`/`list`/`delete`) -- both are attacker-reachable
+/// strings, not path syntax, so they must never be spliced into a URL path
+/// directly (a name like `"../capabilities/evil"` must stay one segment
+/// under `segment`'s own route, never reach a sibling kind's route or
+/// escape `/admin/registry` entirely). Delegates to `admin_url` below,
+/// which generalizes this exact segment-push construction (Task 16) --
+/// kept as its own named function since every call site names its
+/// two/three registry-shaped arguments (`segment`, `name`) rather than
+/// building a `&[&str]` slice inline.
 fn registry_url(base: &str, segment: &str, name: Option<&str>) -> anyhow::Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(base).with_context(|| format!("parsing --url {base:?}"))?;
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("--url {base:?} cannot be a base for a path"))?;
-        segments.push("admin").push("registry").push(segment);
-        if let Some(name) = name {
-            segments.push(name);
-        }
+    match name {
+        Some(name) => admin_url(base, &["registry", segment, name]),
+        None => admin_url(base, &["registry", segment]),
     }
-    Ok(url)
 }
 
 /// Builds `{base}/admin/{segments[0]}/{segments[1]}/...`, appending each

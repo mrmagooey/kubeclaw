@@ -730,6 +730,19 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
         "a create PUT must print the minted credential to stdout"
     );
     let created_credential = put.stdout.clone();
+    // The minted credential must never appear on stderr -- the success
+    // path prints nothing there at all (only `main`'s failure branch
+    // writes to stderr, and this run did not fail).
+    assert!(
+        put.stderr.is_empty(),
+        "channel-instance put's success path must print nothing to stderr: {}",
+        put.stderr
+    );
+    assert!(
+        !put.stderr.contains(&created_credential),
+        "the minted credential must never appear on stderr: {}",
+        put.stderr
+    );
 
     // 2. rotate with --credential-out -- the file gets the credential, mode
     // 0600, and stdout carries nothing.
@@ -783,6 +796,18 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
             "--credential-out file must be owner-read/write only"
         );
     }
+    // Same stderr guarantee as the put step above, against the ROTATED
+    // credential this time.
+    assert!(
+        rotate.stderr.is_empty(),
+        "rotate-credential's success path must print nothing to stderr: {}",
+        rotate.stderr
+    );
+    assert!(
+        !rotate.stderr.contains(&rotated_credential),
+        "the rotated credential must never appear on stderr: {}",
+        rotate.stderr
+    );
 
     // 3. role put.
     let role_path = std::env::temp_dir().join(format!(
