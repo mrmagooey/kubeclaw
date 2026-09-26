@@ -167,6 +167,47 @@ async fn password_hash_of(pool: &PgPool, username: &str) -> Option<String> {
         .unwrap()
 }
 
+/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
+/// lines into a shared buffer instead of stdout -- copied from
+/// `tests/admin_roles.rs`'s `CapturingWriter`/`shared_log_buf` (fu-7 needs
+/// it here to prove a submitted password never reaches a log line, on top
+/// of never reaching a response body).
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn shared_log_buf() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOG_BUF: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    LOG_BUF
+        .get_or_init(|| {
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(CapturingWriter(buf.clone()))
+                .with_ansi(false)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buf
+        })
+        .clone()
+}
+
 // -- end shared fixture --
 
 /// (t1) An `admin:users`-only actor cannot reset the bootstrap admin's
@@ -800,4 +841,84 @@ async fn a_malformed_json_body_gets_a_generic_400_that_never_echoes_the_offendin
         .await
         .unwrap();
     assert_eq!(good.status(), reqwest::StatusCode::CREATED);
+}
+
+/// (fu-7, review follow-up) A submitted password must never appear in any
+/// response body or captured log line, across user CREATE, set-password,
+/// and a failed `/authenticate`. Each of the three uses its own
+/// never-reused password string, so a match against the log buffer or a
+/// response body can only be a true positive.
+#[tokio::test]
+async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "fu7-admin", "correct-horse-battery-62").await;
+    grant(&pool, &actor, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "fu7-admin", "correct-horse-battery-62").await;
+
+    const CREATE_PW: &str = "fu7-create-password-zebra-1";
+    const SET_PW: &str = "fu7-set-password-zebra-2";
+    const AUTH_PW: &str = "fu7-wrong-password-zebra-3";
+
+    let log_buf = shared_log_buf();
+    let start = log_buf.lock().unwrap().len();
+
+    let create = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "fu7-target", "password": CREATE_PW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    let create_body = create.text().await.unwrap();
+    assert!(
+        !create_body.contains(CREATE_PW),
+        "the create response must never echo the password: {create_body}"
+    );
+
+    let set = client
+        .post(format!("http://{addr}/admin/users/fu7-target/password"))
+        .bearer_auth(&token)
+        .json(&json!({"password": SET_PW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set.status(), reqwest::StatusCode::NO_CONTENT);
+    let set_body = set.text().await.unwrap();
+    assert!(
+        !set_body.contains(SET_PW),
+        "the set-password response must never echo the password: {set_body}"
+    );
+
+    let auth_fail = client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&json!({"type": "local", "username": "fu7-target", "password": AUTH_PW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_fail.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let auth_body = auth_fail.text().await.unwrap();
+    assert!(
+        !auth_body.contains(AUTH_PW),
+        "a failed /authenticate response must never echo the password: {auth_body}"
+    );
+
+    let log_text = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start..].to_vec()).unwrap()
+    };
+    assert!(
+        !log_text.contains(CREATE_PW),
+        "no log line may contain the create password: {log_text}"
+    );
+    assert!(
+        !log_text.contains(SET_PW),
+        "no log line may contain the set-password password: {log_text}"
+    );
+    assert!(
+        !log_text.contains(AUTH_PW),
+        "no log line may contain the failed-authenticate password: {log_text}"
+    );
 }
