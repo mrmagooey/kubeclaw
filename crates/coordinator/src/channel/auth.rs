@@ -100,22 +100,33 @@ pub async fn verify_channel_credential(
 /// immediately after it attaches.
 ///
 /// Fails closed: the instance no longer existing, its credential having
-/// been cleared (`credential_ref IS NULL`), the hash simply differing, and
-/// the query itself erroring are all indistinguishable "not current"
-/// outcomes here -- there is no case among them where "still fine" is the
-/// correct read. Not constant-time: unlike `verify_channel_credential`,
-/// `verified_hash` is never an external guess an attacker is probing bit
-/// by bit -- it is this same session's own already-verified hash, computed
-/// server-side, being checked for staleness.
+/// been cleared (`credential_ref IS NULL`), and the hash simply differing
+/// are all indistinguishable "not current" (`Ok(false)`) outcomes here --
+/// there is no case among them where "still fine" is the correct read.
+///
+/// (Review follow-up) A query error is deliberately NOT folded into that
+/// same `Ok(false)` anymore: a transient Postgres blip and "the credential
+/// was actually rotated or deleted" are different failure modes, and
+/// collapsing them made a DB hiccup self-revoke the session under a
+/// misleading "already rotated" log, with no error ever recorded. This
+/// returns `Err` instead, matching `verify_channel_credential`'s own
+/// sibling signature; the caller (`channel::mod::handle_connection_body`)
+/// still self-revokes on `Err` -- so the overall behavior stays
+/// fail-closed -- but logs the DB error distinctly via `tracing::error!`
+/// rather than emitting the "rotated/deleted" warning for what may just be
+/// an outage.
+///
+/// Not constant-time: unlike `verify_channel_credential`, `verified_hash`
+/// is never an external guess an attacker is probing bit by bit -- it is
+/// this same session's own already-verified hash, computed server-side,
+/// being checked for staleness.
 pub async fn verified_hash_still_current(
     pool: &sqlx::PgPool,
     instance_id: &str,
     verified_hash: &str,
-) -> bool {
-    matches!(
-        fetch_credential_ref(pool, instance_id).await,
-        Ok(Some(Some(current))) if current == verified_hash
-    )
+) -> anyhow::Result<bool> {
+    let stored = fetch_credential_ref(pool, instance_id).await?;
+    Ok(matches!(stored, Some(Some(current)) if current == verified_hash))
 }
 
 #[cfg(test)]

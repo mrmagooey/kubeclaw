@@ -190,19 +190,41 @@ async fn handle_connection_body(
     // `select!` below handles that); this check is only for the
     // complementary ordering, where `revoke` already ran and found no one
     // home.
-    if !auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash).await {
-        tracing::warn!(
-            instance_id = %instance_id,
-            "self-revoking a Session whose credential was already rotated or deleted before \
-             it finished attaching"
-        );
-        registry.revoke_self(&instance_id, &verified_hash, "stale_on_attach");
-        let _ = tx
-            .send(Err(Status::unauthenticated(
-                "credential did not match this channel instance",
-            )))
-            .await;
-        return;
+    match auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                instance_id = %instance_id,
+                "self-revoking a Session whose credential was already rotated or deleted before \
+                 it finished attaching"
+            );
+            registry.revoke_self(&instance_id, &verified_hash, "stale_on_attach");
+            let _ = tx
+                .send(Err(Status::unauthenticated(
+                    "credential did not match this channel instance",
+                )))
+                .await;
+            return;
+        }
+        Err(e) => {
+            // Distinct from the `Ok(false)` case above (review follow-up):
+            // this is a DB error, not proof the credential actually
+            // rotated or was deleted -- a transient Postgres blip must not
+            // be logged as "already rotated". The session still
+            // self-revokes on either outcome, so this stays fail-closed.
+            tracing::error!(
+                error = %e,
+                instance_id = %instance_id,
+                "post-attach credential re-check failed; failing closed"
+            );
+            registry.revoke_self(&instance_id, &verified_hash, "recheck_query_failed");
+            let _ = tx
+                .send(Err(Status::unauthenticated(
+                    "credential did not match this channel instance",
+                )))
+                .await;
+            return;
+        }
     }
 
     // W2 (review follow-up): a rotated/deleted channel instance's live
@@ -226,12 +248,21 @@ async fn handle_connection_body(
                 // (see the comment on that path above): an explicit error
                 // is what tells a reconnect loop "come back now, with a
                 // fresh credential" rather than "the network blipped,
-                // retry at the usual backoff". Best-effort: if the
-                // channel's full or the peer's already gone, the stream
-                // still ends cleanly once `tx` drops below.
-                let _ = tx.try_send(Err(Status::aborted(
-                    "channel credential rotated or instance deleted; reconnect required",
-                )));
+                // retry at the usual backoff".
+                //
+                // `Unauthenticated`, not `Aborted` (review follow-up):
+                // `reference/channel-http`'s own `backoff_step` only
+                // fast-paths `Code::Unauthenticated` (capped at
+                // `MAX_AUTH_BACKOFF`, 2s) -- `Aborted` falls through to the
+                // generic ceiling (up to 30s), which is wrong for this
+                // case. This ends the session for the same reason a
+                // rejected credential does (the adapter just needs to
+                // re-read its Secret and reconnect), so it must get the
+                // same fast backoff, not wait out a long-outage ceiling.
+                // Best-effort: if the channel's full or the peer's already
+                // gone, the stream still ends cleanly once `tx` drops
+                // below.
+                let _ = tx.try_send(Err(Status::unauthenticated("credential revoked")));
                 break;
             }
             msg = inbound.next() => {

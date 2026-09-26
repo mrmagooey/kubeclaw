@@ -180,12 +180,18 @@ async fn verified_hash_still_current_reports_false_once_the_stored_hash_has_rota
     let old_secret = "old-credential-before-rotation";
     seed_instance(&pool, "chan-rotated", Some(&hash_credential(old_secret))).await;
     let old_hash = hash_credential(old_secret);
-    assert!(verified_hash_still_current(&pool, "chan-rotated", &old_hash).await);
+    assert!(
+        verified_hash_still_current(&pool, "chan-rotated", &old_hash)
+            .await
+            .unwrap()
+    );
 
     rotate_stored_hash(&pool, "chan-rotated", &hash_credential("new-credential")).await;
 
     assert!(
-        !verified_hash_still_current(&pool, "chan-rotated", &old_hash).await,
+        !verified_hash_still_current(&pool, "chan-rotated", &old_hash)
+            .await
+            .unwrap(),
         "the OLD hash must no longer read as current once the row has rotated"
     );
 }
@@ -197,16 +203,49 @@ async fn verified_hash_still_current_reports_true_when_it_matches() {
     let (pool, _c) = test_pool().await;
     let secret = "still-the-current-credential";
     seed_instance(&pool, "chan-current", Some(&hash_credential(secret))).await;
-    assert!(verified_hash_still_current(&pool, "chan-current", &hash_credential(secret)).await);
+    assert!(
+        verified_hash_still_current(&pool, "chan-current", &hash_credential(secret))
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
 async fn verified_hash_still_current_fails_closed_for_a_missing_instance_or_null_credential() {
     let (pool, _c) = test_pool().await;
-    assert!(!verified_hash_still_current(&pool, "no-such-instance", "whatever").await);
+    assert!(
+        !verified_hash_still_current(&pool, "no-such-instance", "whatever")
+            .await
+            .unwrap()
+    );
 
     seed_instance(&pool, "chan-null-cred", None).await;
-    assert!(!verified_hash_still_current(&pool, "chan-null-cred", "whatever").await);
+    assert!(
+        !verified_hash_still_current(&pool, "chan-null-cred", "whatever")
+            .await
+            .unwrap()
+    );
+}
+
+/// (Review follow-up) A DB error must come back as `Err`, not be folded
+/// into the same `Ok(false)` "rotated/deleted" outcome: the caller in
+/// `channel::mod::handle_connection_body` logs a DB error distinctly
+/// (`tracing::error!`, "post-attach credential re-check failed; failing
+/// closed") rather than the misleading "already rotated" warning, and a
+/// query that never ran at all cannot possibly prove a rotation happened.
+/// Mutation that must make this fail: folding `Err` back into `Ok(false)`
+/// at the call site (or here) instead of propagating it.
+#[tokio::test]
+async fn verified_hash_still_current_returns_err_on_a_db_error_instead_of_folding_it_into_false() {
+    let (pool, _c) = test_pool().await;
+    seed_instance(&pool, "chan-db-error", Some(&hash_credential("whatever"))).await;
+    pool.close().await;
+
+    let result = verified_hash_still_current(&pool, "chan-db-error", "whatever").await;
+    assert!(
+        result.is_err(),
+        "a closed pool must surface as Err, not as a silent Ok(false)"
+    );
 }
 
 /// The late-attach scenario fix round 2 exists to close: a session's
@@ -254,7 +293,9 @@ async fn a_session_that_attaches_after_a_rotation_already_ran_self_revokes() {
 
     // The self-check must catch it and self-revoke.
     assert!(
-        !verified_hash_still_current(&pool, "chan-late-attach", &old_hash).await,
+        !verified_hash_still_current(&pool, "chan-late-attach", &old_hash)
+            .await
+            .unwrap(),
         "the OLD hash must no longer be current once the row has rotated"
     );
     assert!(
@@ -293,7 +334,9 @@ async fn a_session_verified_with_the_current_hash_survives_the_self_check() {
     );
 
     assert!(
-        verified_hash_still_current(&pool, "chan-current-live", &hash).await,
+        verified_hash_still_current(&pool, "chan-current-live", &hash)
+            .await
+            .unwrap(),
         "the CURRENT hash must still read as current -- no self-revoke is warranted"
     );
     assert!(!token.is_cancelled());
