@@ -88,12 +88,15 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- <<WS_RESULT>>
+- **950 workspace tests** (2 ignored), 0 failures
   (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, code
   tip `cf02847`; was 871 at the registry milestone). One of the ignored
-  tests is `reference/tcp-echo`'s TEST-NET-2 connect-timeout smoke test
+  tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
-- <<E2E_COUNTS>>
+- **32 e2e tests** across 12 suites: `capability` (2), `context` (1), `egress` (4),
+  `findings` (1), `identity` (3), `matrix` (1), `range_egress` (8), `registry` (1),
+  `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (4, added with M2e piece A),
+  `turn` (3); all 32 passed on 2026-09-26 against a freshly brought-up cluster
 - New with M2e piece A: the `tunnel` suite (4 tests) — the reference
   adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
   the same entry cannot open a tunnel; a tunnel to the database's real
@@ -567,7 +570,7 @@ whole-branch review):
   audit line) count only bytes actually forwarded, exact — a failed
   forwarding write no longer inflates the count (fixed in the pre-merge
   follow-up batch; upgrades spec §5's original "approximate" framing).
-- `reference/tcp-echo`'s TEST-NET-2 connect-timeout smoke test is
+- `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test is
   `#[ignore]` — environment-dependent (it dials a non-routable TEST-NET-2
   address and asserts a connect timeout, which some sandboxed or
   proxy-wrapped networks short-circuit); it is not part of the default
@@ -860,9 +863,10 @@ entry=… dest=… decision=allowed|denied|closed
 reason=deny_list|dns_failed|not_ipv4|-`; the close line additionally
 carries `bytes_sent= bytes_received= duration_ms=`.
 
-Verified before merge, at code tip `cf02847`: <<WS_RESULT>>
+Verified before merge, at code tip `cf02847`: 950 passed, 0 failed, 2 ignored, across 74 test binaries
 (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`).
-<<E2E_RESULT>>
+Full e2e suite on a fresh `cluster-up.sh`: 32 passed, 0 failed across 12 suites
+(2026-09-26); every pre-existing suite stayed green (plan Task 12's regression check).
 Scope: 33 commits since `v2` @ `2153ffb`, 44 files changed, +8797/-57.
 
 Deviations from the plan, and why:
