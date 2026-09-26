@@ -139,6 +139,42 @@ fn accepts_a_range_entry_with_a_single_port() {
 }
 
 #[test]
+fn rejects_a_host_entry_missing_position() {
+    // Coordinator ruling (Task 1 fix round 1, item 2): `CatalogEntry::position`
+    // grew `#[serde(default)]` so a `Tunnel` entry (which never carries one)
+    // can deserialize. That default makes the schema's `required` list the
+    // only remaining gate keeping a Host entry from silently defaulting to
+    // `CredentialPosition::Header` when the operator meant to declare one.
+    let v = json!({"entries":[{"id":"anthropic","host":"api.anthropic.com","port":443,
+                               "base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn accepts_the_same_host_entry_with_position_present() {
+    // Positive control for the rejection above.
+    let v = json!({"entries":[{"id":"anthropic","host":"api.anthropic.com","port":443,
+                               "position":"header","base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
+fn rejects_a_range_entry_missing_position() {
+    // Same concern as the Host case above, for the Range branch.
+    let v = json!({"entries":[{"id":"range-probe","cidr":"192.168.49.0/24",
+                               "ports":[18080],"base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn accepts_the_same_range_entry_with_position_present() {
+    // Positive control for the rejection above.
+    let v = json!({"entries":[{"id":"range-probe","cidr":"192.168.49.0/24",
+                               "ports":[18080],"position":"header","base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
 fn rejects_a_channel_manifest_with_an_unknown_credential_mode() {
     let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "credential_mode":"yolo","verification":"none",

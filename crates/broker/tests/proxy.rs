@@ -290,6 +290,25 @@ async fn spawn_broker(
             }),
         },
     );
+    entries.push(
+        // Coordinator ruling (Task 1 fix round 1, item 1): a `Tunnel` entry
+        // reached over ordinary HTTP (no `Range`/`local_non_loopback_ipv4`
+        // dependency, so this needs no `with_range_entries` gate) must be
+        // refused as a pre-dial policy decision (403), never treated as a
+        // failed upstream dial (502) -- see
+        // `a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials`.
+        CatalogEntry {
+            id: "tunnel-probe".to_string(),
+            destination: Destination::Tunnel {
+                tunnel_host: "localhost".to_string(),
+                tunnel_port: upstream.port(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        },
+    );
     let catalog = Catalog { entries };
     // "203.0.113.0/24" is RFC 5737 TEST-NET-3 -- guaranteed never to be a
     // real assigned address, so it never collides with whatever
@@ -1109,6 +1128,30 @@ async fn an_out_of_range_or_disallowed_port_destination_is_rejected_before_diali
         .unwrap();
     assert_eq!(resp2.status(), reqwest::StatusCode::FORBIDDEN);
 
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Coordinator ruling (Task 1 fix round 1, item 1): the `Destination::Tunnel`
+/// arm in `proxy_handler`'s dial-resolution match is a pre-dial policy
+/// refusal -- the same category as the Range-entry destination-rejected arm
+/// just above it in `proxy.rs` -- not a failed-upstream-dial signal, so it
+/// must answer 403, never 502 (502 is reserved in this file for a dial that
+/// was actually attempted and failed). A `Tunnel` entry needs no token
+/// (`auth_required()` is false for it), so this request is anonymous and
+/// still must be refused before ever reaching the upstream.
+#[tokio::test]
+async fn a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/tunnel-probe/v1/messages"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 

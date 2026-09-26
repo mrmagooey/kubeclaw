@@ -535,7 +535,7 @@ async fn proxy_handler(
         // rather than dial a bogus destination.
         Destination::Tunnel { .. } => {
             return opaque_error(
-                StatusCode::BAD_GATEWAY,
+                StatusCode::FORBIDDEN,
                 format!(
                     "entry '{}': is a Tunnel destination, not reachable via ordinary HTTP",
                     entry.id
