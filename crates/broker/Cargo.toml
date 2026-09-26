@@ -18,6 +18,27 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 percent-encoding = "2"
 form_urlencoded = "1"
 ipnet = "2"
+# T15: the CONNECT tunnel is a hand-rolled `tower::Service`, not an axum
+# route (`crates/broker/src/lib.rs`'s `BrokerService`) -- `tower` is what
+# both that dispatch and `axum::serve`'s own `MakeService` requirement
+# (`tower::make::Shared`) need directly, rather than only reaching it
+# transitively through axum. Pinned to the 0.4 line already resolved in
+# Cargo.lock (pulled in via kubeclaw-proto -> tonic) rather than adding a
+# second tower version: the actual `Service` trait both this crate's and
+# axum's code implement is `tower_service::Service`, a single crate with
+# one version workspace-wide, so `service_fn`/`Shared`/`ServiceExt` from
+# either tower line interoperate with axum's `Router` regardless of which
+# one builds them.
+tower = { version = "0.4", default-features = false, features = ["util", "make"] }
+# T9/T15: `hyper::upgrade::on` is the only way to take the raw TCP IO out
+# from under a CONNECT request once the 200 response has been sent --
+# axum has no equivalent, since its own body/extractor stack is built to
+# consume a request, not to hand its underlying connection back out.
+hyper = { version = "1", features = ["http1"] }
+# Adapts `hyper::upgrade::Upgraded` (hyper's own `rt::Read`/`Write` traits)
+# to `tokio::io::AsyncRead`/`AsyncWrite`, which `tokio::io::copy_bidirectional`
+# needs for the byte-opaque pipe (T9).
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3"

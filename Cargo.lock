@@ -1890,6 +1890,8 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "form_urlencoded",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "kubeclaw-proto",
@@ -1902,6 +1904,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tower 0.4.13",
 ]
 
 [[package]]

@@ -599,6 +599,17 @@ impl ServableCatalog {
     pub fn route(&self, path: &str) -> Option<(&CatalogEntry, String)> {
         self.0.route(path)
     }
+
+    /// A read-only view of every entry, for `connect.rs`'s
+    /// `find_tunnel_entry` (Task 3): a CONNECT authority is matched by
+    /// exact string equality against every `Tunnel` entry (T14), which
+    /// needs to scan the whole catalog rather than route by id/path the
+    /// way an ordinary HTTP request does. `self.0.entries` stays a private
+    /// field -- this is a read-only slice, not a way to reconstruct or
+    /// mutate a `Catalog` from outside this module.
+    pub(crate) fn entries(&self) -> &[CatalogEntry] {
+        &self.0.entries
+    }
 }
 
 #[cfg(test)]

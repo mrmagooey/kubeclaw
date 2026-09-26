@@ -151,11 +151,27 @@ async fn main() -> anyhow::Result<()> {
             base_dir: PathBuf::from(secrets_dir),
         }),
         http: build_http_client()?,
+        internal_ranges,
+        api_server,
+        tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
     });
 
+    let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8443").await?;
     println!("kubeclaw-broker listening on 0.0.0.0:8443");
-    axum::serve(listener, build_router(state)).await?;
+    // T1/T15: `BrokerService` (not `build_router` directly) is what's
+    // actually served -- it branches CONNECT off to the tunnel handler
+    // before axum's `Router` ever sees the request; every other request
+    // still goes through the exact same, unmodified `Router` this binary
+    // has always built. `tower::make::Shared` is the `MakeService` glue
+    // `axum::serve` needs to turn one cloneable `Service` into "produce a
+    // service per accepted connection" -- see `broker_service`'s doc.
+    axum::serve(
+        listener,
+        tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
+    )
+    .await?;
     Ok(())
 }
 

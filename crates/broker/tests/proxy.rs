@@ -337,6 +337,14 @@ async fn spawn_broker(
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap(),
+        // This helper's tests never issue a CONNECT, so these four fields
+        // are never exercised here -- Task 3's own `connect_tests` module
+        // below spawns its broker via `connect::spawn_test_broker` instead,
+        // which builds a state that does exercise them.
+        internal_ranges,
+        api_server: None,
+        tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();
@@ -1661,4 +1669,207 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
     // The upstream (which issued the redirect) was dialed exactly once --
     // the broker never made a second hop to the Location it named.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// Task 3 (T1/T3/T4/T5/T7/T8/T9/T13(ii)/T14/T15/T19): the CONNECT tunnel
+/// handler, exercised over a plain (non-TLS) loopback listener --
+/// unlike every other test in this file, a CONNECT handshake is
+/// unauthenticated-by-transport the same way `proxy_handler` already is:
+/// the capability token, not TLS, is the boundary a tunnel enforces.
+mod connect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// Spawns a real broker (via `connect::spawn_test_broker`, which runs
+    /// the exact same `BrokerService` dispatch the shipped binary does --
+    /// Ruling 2) with one Tunnel entry pointing at a locally bound TCP
+    /// echo listener, and returns (broker_addr, keyring, echo_port).
+    ///
+    /// Bound to a real, routable, non-loopback local address (via
+    /// `local_non_loopback_ipv4`, already used by this file's Range
+    /// tests for the identical reason) rather than `127.0.0.1`: the
+    /// mandatory deny-list (T5, spec E6) refuses loopback
+    /// *unconditionally*, with no `internal_ranges`/`api_server` override
+    /// possible -- a Tunnel entry pointing at loopback would never pass
+    /// `resolve_and_check` and every test that actually opens the pipe
+    /// would 403 before reaching the property under test.
+    async fn spawn_tunnel_broker() -> (SocketAddr, KeyRing, u16) {
+        // A tiny in-process echo listener stands in for tcp-echo here --
+        // Task 9's e2e test proves the real reference/tcp-echo image
+        // instead; this integration test only needs to prove the broker's
+        // OWN behavior (authority match, token check, byte copy), not a
+        // second binary's. Bound to 0.0.0.0 so it's reachable via the
+        // non-loopback address below, mirroring `spawn_echo_upstream`.
+        let echo_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: local_non_loopback_ipv4().to_string(),
+                    tunnel_port: echo_port,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let broker_addr =
+            kubeclaw_broker::connect::spawn_test_broker(servable, keyring.clone()).await;
+        (broker_addr, keyring, echo_port)
+    }
+
+    /// The exact authority string that matches `spawn_tunnel_broker`'s
+    /// declared entry.
+    fn tunnel_authority(echo_port: u16) -> String {
+        format!("{}:{echo_port}", local_non_loopback_ipv4())
+    }
+
+    async fn raw_connect(
+        broker_addr: SocketAddr,
+        authority: &str,
+        token: Option<&str>,
+    ) -> (String, TcpStream) {
+        let mut sock = TcpStream::connect(broker_addr).await.unwrap();
+        let token_line = token
+            .map(|t| format!("x-kubeclaw-token: {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{token_line}\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        (String::from_utf8_lossy(&buf[..n]).to_string(), sock)
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_token_naming_the_entry_opens_a_byte_opaque_pipe_to_the_target() {
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, mut sock) =
+            raw_connect(broker_addr, &tunnel_authority(echo_port), Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+        sock.write_all(b"hello-through-the-tunnel").await.unwrap();
+        let mut echoed = [0u8; 32];
+        let n = sock.read(&mut echoed).await.unwrap();
+        assert_eq!(&echoed[..n], b"hello-through-the-tunnel");
+    }
+
+    #[tokio::test]
+    async fn a_broker_typed_token_is_refused_by_the_connect_handler() {
+        // T13(ii)/T19, independent of the tool-manifest gate (Task 5/6).
+        // Positive control lives in the test above: the identical entry,
+        // reached with a TYP_TUNNEL token instead, opens the pipe.
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let broker_tok = keyring
+            .mint(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, _sock) =
+            raw_connect(broker_addr, &tunnel_authority(echo_port), Some(&broker_tok)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_is_refused() {
+        let (broker_addr, _keyring, echo_port) = spawn_tunnel_broker().await;
+        let (status, _sock) = raw_connect(broker_addr, &tunnel_authority(echo_port), None).await;
+        assert!(status.starts_with("HTTP/1.1 401"), "got: {status}");
+    }
+
+    #[tokio::test]
+    async fn an_authority_matching_no_tunnel_entry_is_refused() {
+        // Positive control: the exact same token against the exact same
+        // catalog, but against an authority that IS the declared entry,
+        // succeeds -- see the opening test in this module.
+        let (broker_addr, keyring, _echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, _sock) = raw_connect(broker_addr, "127.0.0.1:1", Some(&token)).await;
+        assert!(
+            status.starts_with("HTTP/1.1 404") || status.starts_with("HTTP/1.1 403"),
+            "got: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_entry_requires_its_own_credential_id_not_just_any_valid_tunnel_token() {
+        // T3/T19: a valid TYP_TUNNEL token that simply doesn't name this
+        // entry's credential id must be refused exactly like a
+        // structurally wrong token type -- fail-closed is "this token
+        // authorizes this entry", not "this token is a tunnel token".
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("some-other-entry".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, _sock) =
+            raw_connect(broker_addr, &tunnel_authority(echo_port), Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+    }
+
+    #[tokio::test]
+    async fn a_trailing_dot_and_uppercase_authority_still_matches_exactly() {
+        // T14: ASCII-lowercased, one trailing dot stripped -- positive
+        // control for the exact-match rule itself (as opposed to the
+        // "wrong port entirely" case covered above).
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // A trailing dot appended to the real host -- the one part of
+        // T14's normalization this address can actually exercise (an
+        // IPv4 literal has no letter casing to flip).
+        let dotted_authority = format!("{}.:{echo_port}", local_non_loopback_ipv4());
+        let (status, _sock) = raw_connect(broker_addr, &dotted_authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+    }
 }

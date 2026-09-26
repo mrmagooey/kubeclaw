@@ -1,7 +1,8 @@
-//! Capability tokens: broker credential tokens (`KeyRing::mint`/`verify`) and
+//! Capability tokens: broker credential tokens (`KeyRing::mint`/`verify`),
 //! capability identity tokens (`KeyRing::mint_identity`,
-//! `VerifyingKeyRing::verify_identity`). The `typ` claim keeps the two from
-//! being interchangeable even though both are signed by the same key.
+//! `VerifyingKeyRing::verify_identity`), and tunnel tokens
+//! (`KeyRing::mint_tunnel`/`verify_tunnel`). The `typ` claim keeps all three
+//! from being interchangeable even though all are signed by the same key.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
