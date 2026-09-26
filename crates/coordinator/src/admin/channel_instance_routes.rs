@@ -160,8 +160,21 @@ pub async fn delete_channel_instance_route(
         .map(|inst| inst.type_)
         .unwrap_or_default();
 
+    // (W2, review follow-up) Snapshotted BEFORE the delete write, never
+    // after: see `ConnectionRegistry::revoke`'s doc comment for why this
+    // ordering is what makes the revoke below race-safe against a session
+    // that reconnects concurrently.
+    let pre_delete_token = state.connections.current_token(&id);
+
     match registry::delete_channel_instance(&state.pool, &id).await {
         Ok(true) => {
+            // Only after the delete commits: a deleted instance's live
+            // session(s), if any, must be forced to reconnect (and then
+            // fail verification -- the row is gone) rather than keep
+            // working indefinitely.
+            state
+                .connections
+                .revoke(&id, pre_delete_token, "instance_deleted");
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "delete",
                 channel_type = %type_for_log,
@@ -176,10 +189,13 @@ pub async fn delete_channel_instance_route(
 }
 
 /// `POST /admin/channel-instances/:id/credential` (A4): mints and returns a
-/// new credential once; the old one is invalid immediately
-/// (`rotate_channel_instance_credential` overwrites the stored hash). Reads
-/// the instance's `type` first, same reason as the delete route above --
-/// purely to put it on the audit log line, never on the response.
+/// new credential once; the old one is invalid immediately both for a new
+/// connect (`rotate_channel_instance_credential` overwrites the stored
+/// hash) AND for whatever is already connected (W2, review follow-up:
+/// `state.connections.revoke` ends that session, forcing a reconnect that
+/// re-verifies against the new hash). Reads the instance's `type` first,
+/// same reason as the delete route above -- purely to put it on the audit
+/// log line, never on the response.
 pub async fn rotate_channel_instance_credential_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -194,11 +210,24 @@ pub async fn rotate_channel_instance_credential_route(
         .map(|inst| inst.type_)
         .unwrap_or_default();
 
+    // (W2, review follow-up) Snapshotted BEFORE the rotate write, never
+    // after: see `ConnectionRegistry::revoke`'s doc comment for why this
+    // ordering is what makes the revoke below race-safe against a session
+    // that reconnects (with the brand-new credential) concurrently.
+    let pre_rotate_token = state.connections.current_token(&id);
+
     let rotated = registry::rotate_channel_instance_credential(&state.pool, &id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match rotated {
         Some(credential) => {
+            // Only after the new hash commits (A4: "the old one is invalid
+            // immediately") -- a live session that authenticated with the
+            // old credential must be forced to reconnect and re-verify,
+            // never left running on it indefinitely.
+            state
+                .connections
+                .revoke(&id, pre_rotate_token, "credential_rotated");
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "rotate_credential",
                 channel_type = %type_for_log,

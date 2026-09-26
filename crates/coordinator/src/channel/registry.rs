@@ -6,6 +6,7 @@ use kubeclaw_proto::channel::{
     OutboundEnd, OutboundStart,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 type Reply = Result<CoordinatorMsg, Status>;
@@ -56,6 +57,16 @@ type RedeliveredHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct InstanceState {
     sender: Option<mpsc::Sender<Reply>>,
+    /// (W2, review follow-up) The current live session's own cancellation
+    /// token, set fresh by every `attach` -- never reused across
+    /// reconnects, since a cancelled token can never be un-cancelled and a
+    /// stale one must not accidentally read as "still current" for a
+    /// session that has since reconnected. `Arc`-wrapped so `revoke` can
+    /// compare *identity* (`Arc::ptr_eq`), not `CancellationToken` value
+    /// equality (which it doesn't even implement) -- that identity check
+    /// is what makes revoke safe to race against a fresh reconnect: see
+    /// `revoke`'s own doc comment.
+    cancel: Option<Arc<CancellationToken>>,
     features: Features,
     pending: VecDeque<(MsgKey, CoordinatorMsg)>,
     delivered: HashSet<MsgKey>,
@@ -65,6 +76,7 @@ impl InstanceState {
     fn new(features: Features) -> Self {
         InstanceState {
             sender: None,
+            cancel: None,
             features,
             pending: VecDeque::new(),
             delivered: HashSet::new(),
@@ -121,14 +133,27 @@ impl ConnectionRegistry {
     /// Called when a `Session` stream's first message (`Register`) arrives.
     /// Records the declared `Features` and attaches the reply sender,
     /// draining any messages buffered while this instance was disconnected
-    /// -- in queue order, each delivered at most once.
-    pub fn attach(&self, instance_id: String, features: Features, sender: mpsc::Sender<Reply>) {
+    /// -- in queue order, each delivered at most once. Returns a fresh
+    /// `CancellationToken` (W2, review follow-up) that this call's own
+    /// session must select on for the rest of its life: it is what lets
+    /// `revoke` below force a live session to end -- e.g. after a
+    /// credential rotation or instance delete -- rather than only ever
+    /// stopping outbound routing while the inbound read loop keeps running
+    /// forever on the old, now-invalid credential.
+    pub fn attach(
+        &self,
+        instance_id: String,
+        features: Features,
+        sender: mpsc::Sender<Reply>,
+    ) -> Arc<CancellationToken> {
         let mut instances = self.instances.lock().unwrap();
         let state = instances
             .entry(instance_id)
             .or_insert_with(|| InstanceState::new(features));
         state.features = features;
         state.sender = Some(sender.clone());
+        let token = Arc::new(CancellationToken::new());
+        state.cancel = Some(token.clone());
 
         while let Some((key, msg)) = state.pending.pop_front() {
             // best-effort: try_send rather than an async send while holding
@@ -152,6 +177,69 @@ impl ConnectionRegistry {
                 }
             }
         }
+        token
+    }
+
+    /// The instance's current live session's token, if it has ever been
+    /// attached -- a snapshot for a caller (e.g. an admin route) to later
+    /// pass back into `revoke` so that call only ever ends the session that
+    /// was live *at snapshot time*, never one that reconnected afterward.
+    pub fn current_token(&self, instance_id: &str) -> Option<Arc<CancellationToken>> {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .and_then(|s| s.cancel.clone())
+    }
+
+    /// Ends the instance's live session -- cancels its token (which the
+    /// session's own read loop selects on and exits from) and detaches the
+    /// sender immediately, so no further routing reaches it while its task
+    /// unwinds. Used after a credential rotation or instance delete
+    /// commits, to force the connected adapter to reconnect and
+    /// re-verify (W2, review follow-up) rather than keep working
+    /// indefinitely on a credential that is no longer valid.
+    ///
+    /// `expected` must be a token this caller obtained from `current_token`
+    /// (or `attach`) *before* the write that makes this call necessary --
+    /// never the result of a fresh `current_token` call made right before
+    /// this one. That ordering is what makes this race-safe: if a new
+    /// session has already reconnected (necessarily with the newly-written
+    /// credential, since verification always reads the latest row) between
+    /// the caller's snapshot and this call, its `attach` has already
+    /// installed a *different* token, the identity check below fails, and
+    /// this is a no-op -- the new, legitimate session is left running.
+    /// Only when the live token is still the one snapshotted beforehand
+    /// does this actually cancel anything.
+    ///
+    /// Returns `true` iff a session was actually revoked (for tests and
+    /// audit-adjacent logging elsewhere to distinguish "revoked a live
+    /// session" from "nothing to do -- already superseded or never
+    /// connected").
+    pub fn revoke(
+        &self,
+        instance_id: &str,
+        expected: Option<Arc<CancellationToken>>,
+        reason: &str,
+    ) -> bool {
+        let mut instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get_mut(instance_id) else {
+            return false;
+        };
+        let still_current = match (&state.cancel, &expected) {
+            (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
+            (None, None) => false, // nothing was ever attached -- nothing to revoke
+            _ => false,
+        };
+        if !still_current {
+            return false;
+        }
+        if let Some(token) = state.cancel.take() {
+            token.cancel();
+        }
+        state.sender = None;
+        tracing::info!(instance_id, reason, "revoking live channel session");
+        true
     }
 
     /// Called when a `Session` stream ends (client disconnect, transport
@@ -425,5 +513,112 @@ mod tests {
             registry.features("chan-1").unwrap().max_message_bytes,
             65_536
         );
+    }
+
+    // -- W2 (review follow-up): `current_token`/`revoke` --
+
+    #[test]
+    fn revoke_cancels_the_current_session_and_detaches_the_sender() {
+        let registry = ConnectionRegistry::new();
+        let (tx, _rx) = mpsc::channel(4);
+        let token = registry.attach("chan-1".to_string(), features(), tx);
+        assert!(!token.is_cancelled());
+
+        let snapshot = registry.current_token("chan-1");
+        assert!(
+            snapshot.is_some(),
+            "current_token must see the session attach just registered"
+        );
+
+        assert!(
+            registry.revoke("chan-1", snapshot, "test"),
+            "revoke must report that it actually ended a live session"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the session's own token must observe the cancellation"
+        );
+
+        // Detached immediately: no further routing reaches the dead sender.
+        assert_eq!(
+            registry.route_end(
+                "chan-1",
+                OutboundEnd {
+                    turn_id: "t1".to_string(),
+                    text: "x".to_string(),
+                    attachments: vec![],
+                    error: None,
+                },
+            ),
+            RouteOutcome::Buffered,
+            "a revoked instance's sender must be cleared, not still live"
+        );
+    }
+
+    /// The race the whole design exists to close: a caller must never end a
+    /// session that reconnected (necessarily with a NEW credential, since
+    /// verification always reads the latest row) between the caller's
+    /// `current_token` snapshot and its later `revoke` call.
+    #[test]
+    fn revoke_is_a_noop_against_a_session_that_already_reconnected() {
+        let registry = ConnectionRegistry::new();
+        let (tx1, _rx1) = mpsc::channel(4);
+        let token1 = registry.attach("chan-1".to_string(), features(), tx1);
+        let stale_snapshot = registry.current_token("chan-1");
+
+        // A legitimate reconnect happens BEFORE the caller gets around to
+        // calling revoke with its now-stale snapshot -- e.g. the admin
+        // route's DB write committed, and the adapter reconnected with the
+        // freshly rotated credential, before the route's own `revoke` call
+        // ran.
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let token2 = registry.attach("chan-1".to_string(), features(), tx2);
+        assert!(
+            !Arc::ptr_eq(&token1, &token2),
+            "every attach must mint a fresh token, never reuse the previous one"
+        );
+
+        assert!(
+            !registry.revoke("chan-1", stale_snapshot, "test"),
+            "revoke must be a no-op once a newer session has taken over"
+        );
+        assert!(
+            !token2.is_cancelled(),
+            "the NEW session must survive a revoke racing against its own reconnect"
+        );
+
+        // The new session must still be fully live and routable.
+        assert_eq!(
+            registry.route_end(
+                "chan-1",
+                OutboundEnd {
+                    turn_id: "t1".to_string(),
+                    text: "x".to_string(),
+                    attachments: vec![],
+                    error: None,
+                },
+            ),
+            RouteOutcome::Delivered,
+            "the new session must still receive routed messages after the stale revoke"
+        );
+        assert!(rx2.try_recv().is_ok());
+    }
+
+    #[test]
+    fn revoke_on_an_unknown_instance_is_a_noop() {
+        let registry = ConnectionRegistry::new();
+        assert!(!registry.revoke("never-registered", None, "test"));
+    }
+
+    #[test]
+    fn revoke_with_no_snapshot_against_a_live_session_is_a_noop() {
+        // `expected: None` means "nothing was attached when snapshotted" --
+        // a caller that never actually saw a live session must not
+        // accidentally end one that showed up later.
+        let registry = ConnectionRegistry::new();
+        let (tx, _rx) = mpsc::channel(4);
+        let token = registry.attach("chan-1".to_string(), features(), tx);
+        assert!(!registry.revoke("chan-1", None, "test"));
+        assert!(!token.is_cancelled());
     }
 }

@@ -16,7 +16,7 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
 use kubeclaw_broker::Catalog;
-use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
@@ -103,6 +103,7 @@ async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
         Arc::new(SqlPolicyEngine::new(pool.clone())),
         pool,
         Arc::new(Catalog::default()),
+        Arc::new(ConnectionRegistry::new()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

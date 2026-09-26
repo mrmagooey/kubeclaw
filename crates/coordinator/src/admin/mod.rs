@@ -21,6 +21,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::auth::{Authenticator, Credentials, Principal};
+use crate::channel::registry::ConnectionRegistry;
 
 mod binding_routes;
 pub mod catalog_drift;
@@ -109,6 +110,13 @@ pub struct AdminState {
     pub policy: Arc<dyn PolicyEngine>,
     pub pool: sqlx::PgPool,
     pub catalog: Arc<Catalog>,
+    /// (W2, review follow-up) The SAME `ConnectionRegistry` the gRPC
+    /// `ChannelService` uses -- not a second, independent one. This is what
+    /// lets `channel_instance_routes::rotate_channel_instance_credential_route`/
+    /// `delete_channel_instance_route` force a live session to end: there is
+    /// exactly one registry per coordinator process, and the admin surface
+    /// and the channel gRPC service both hold their own `Arc` clone of it.
+    pub connections: Arc<ConnectionRegistry>,
     sessions: SessionStore,
 }
 
@@ -118,12 +126,14 @@ impl AdminState {
         policy: Arc<dyn PolicyEngine>,
         pool: sqlx::PgPool,
         catalog: Arc<Catalog>,
+        connections: Arc<ConnectionRegistry>,
     ) -> Self {
         Self {
             authenticator,
             policy,
             pool,
             catalog,
+            connections,
             sessions: SessionStore::default(),
         }
     }

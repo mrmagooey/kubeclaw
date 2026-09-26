@@ -21,6 +21,11 @@ tokio = { workspace = true }
 # lets spawn_server serve a listener it bound itself instead of a
 # bind-then-close-then-rebind-by-port-number race.
 tokio-stream = { version = "0.1", features = ["net"] }
+# W2 (registry cycle 2 review follow-up): `CancellationToken` is what lets
+# a live channel `Session` be force-closed on credential rotation/instance
+# delete -- already present transitively (several other workspace crates
+# pull it in), this just names it directly for `channel::registry`.
+tokio-util = "0.7"
 anyhow = { workspace = true }
 uuid = { workspace = true }
 tracing = "0.1"

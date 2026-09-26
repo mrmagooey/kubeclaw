@@ -121,7 +121,7 @@ async fn handle_connection_body(
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
 ) {
-    let instance_id = match inbound.next().await {
+    let (instance_id, cancel) = match inbound.next().await {
         Some(Ok(ChannelMsg {
             payload: Some(ChannelPayload::Register(register)),
         })) => {
@@ -160,32 +160,69 @@ async fn handle_connection_body(
                     return;
                 }
             }
-            registry.attach(
+            let token = registry.attach(
                 register.instance_id.clone(),
                 register.features.unwrap_or_default(),
-                tx,
+                tx.clone(),
             );
-            register.instance_id
+            (register.instance_id, token)
         }
         _ => return, // non-conforming first frame: nothing to attach, connection dropped
     };
 
-    while let Some(msg) = inbound.next().await {
-        let Ok(msg) = msg else { break };
-        if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
-            // Each Inbound runs its own turn concurrently -- this loop's
-            // only job is reading the next frame off the wire, never
-            // blocking on one turn's completion before the next Inbound
-            // (possibly for a different conversation) can start.
-            tokio::spawn(handle_inbound(
-                registry.clone(),
-                deps.clone(),
-                sink.clone(),
-                instance_id.clone(),
-                inbound_msg,
-            ));
+    // W2 (review follow-up): a rotated/deleted channel instance's live
+    // session must not keep processing frames on the old credential
+    // forever -- `registry::revoke` cancels `cancel` after such a write
+    // commits, and this select is what turns that into the read loop
+    // actually stopping (and, via `tx` being dropped when this function
+    // returns, the outbound stream ending too) rather than just outbound
+    // routing going quiet while inbound frames keep being handled.
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::info!(
+                    instance_id = %instance_id,
+                    "ending a live channel session: its credential was rotated or the \
+                     instance was deleted; the adapter must reconnect and re-verify"
+                );
+                // A revoke must not look like a clean disconnect on the
+                // wire, for the same reason a credential mismatch doesn't
+                // (see the comment on that path above): an explicit error
+                // is what tells a reconnect loop "come back now, with a
+                // fresh credential" rather than "the network blipped,
+                // retry at the usual backoff". Best-effort: if the
+                // channel's full or the peer's already gone, the stream
+                // still ends cleanly once `tx` drops below.
+                let _ = tx.try_send(Err(Status::aborted(
+                    "channel credential rotated or instance deleted; reconnect required",
+                )));
+                break;
+            }
+            msg = inbound.next() => {
+                match msg {
+                    Some(Ok(msg)) => {
+                        if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
+                            // Each Inbound runs its own turn concurrently --
+                            // this loop's only job is reading the next frame
+                            // off the wire, never blocking on one turn's
+                            // completion before the next Inbound (possibly
+                            // for a different conversation) can start.
+                            tokio::spawn(handle_inbound(
+                                registry.clone(),
+                                deps.clone(),
+                                sink.clone(),
+                                instance_id.clone(),
+                                inbound_msg,
+                            ));
+                        }
+                        // Ack/Error: read and discarded, matching Task 1's
+                        // original scope.
+                    }
+                    _ => break, // stream error or clean EOF from the peer
+                }
+            }
         }
-        // Ack/Error: read and discarded, matching Task 1's original scope.
     }
     registry.disconnect(&instance_id);
 }

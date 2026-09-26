@@ -9,13 +9,29 @@
 //! common set of helpers from.
 
 use kubeclaw_broker::Catalog;
-use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
+use kubeclaw_coordinator::channel::auth::CRED_HEADER;
+use kubeclaw_coordinator::channel::ChannelServiceImpl;
+use kubeclaw_coordinator::turn::TurnDeps;
+use kubeclaw_coordinator::{
+    admin_router, AdminState, ConnectionRegistry, FakeCapability, FakeJobRunner, FakeLlm,
+    LocalAuthenticator, RegistryOutboundSink, RouteOutcome,
+};
 use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
+use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
+use kubeclaw_proto::channel::{channel_msg, ChannelMsg, Features, Inbound, OutboundEnd, Register};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Server;
+use tonic::Request;
 use uuid::Uuid;
 
 // -- fixture helpers, copied from admin_registry.rs's own stated convention --
@@ -88,12 +104,17 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
     .unwrap();
 }
 
-async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
+async fn spawn_admin_server(
+    pool: PgPool,
+    catalog: Catalog,
+    connections: Arc<ConnectionRegistry>,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
         pool,
         Arc::new(catalog),
+        connections,
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -153,10 +174,361 @@ async fn setup(
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, username, password).await;
     grant(&pool, &principal, "admin", "admin:channel_instances").await;
-    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog { entries: vec![] },
+        Arc::new(ConnectionRegistry::new()),
+    )
+    .await;
     let client = reqwest::Client::new();
     let token = login(&client, addr, username, password).await;
     (pool, addr, client, token, container)
+}
+
+// -- W2 (review follow-up) fixtures: a real channel gRPC service sharing
+// the SAME `ConnectionRegistry` the admin server's `AdminState` holds, so
+// a credential rotation/instance delete can be proven to end a live
+// session -- not just possible to invoke. --
+
+/// Same `Register` shape `tests/channel_service.rs`'s own `register_msg`
+/// builds -- duplicated per this file's own stated top-of-file convention
+/// (no shared `tests/support` module).
+fn register_msg(instance_id: &str) -> ChannelMsg {
+    ChannelMsg {
+        payload: Some(channel_msg::Payload::Register(Register {
+            instance_id: instance_id.to_string(),
+            channel_type: "test".to_string(),
+            version: "0.0.0".to_string(),
+            features: Some(Features {
+                streaming: false,
+                attachments: false,
+                threads: false,
+                reactions: false,
+                max_message_bytes: 65_536,
+            }),
+        })),
+    }
+}
+
+/// Starts a real `ChannelService` gRPC server bound to `registry` -- the
+/// same one the caller's admin server was built with. `TurnDeps` here is
+/// otherwise inert: no test in this file ever lets an `Inbound` frame
+/// actually reach `handle_inbound` (a revoked session's read loop exits
+/// before it ever gets there, which is exactly the property under test),
+/// so the LLM/job/capability fields are unexercised placeholders, same
+/// shape `tests/channel_service.rs`'s own `spawn_server` uses.
+async fn spawn_channel_grpc(
+    pool: PgPool,
+    registry: Arc<ConnectionRegistry>,
+) -> std::net::SocketAddr {
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+    let deps = Arc::new(TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(SqlPolicyEngine::new(pool)),
+        llm: Arc::new(FakeLlm::scripted(vec![])),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink.clone(),
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+    });
+    let service = ChannelServiceImpl::new(registry, deps, sink);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(ChannelServiceServer::new(service))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    addr
+}
+
+/// `setup`, but ALSO starts the channel gRPC service sharing one registry
+/// with the admin server -- the property the revocation tests below
+/// depend on, the same way `kubeclaw-coordinator`'s own `main.rs` wires
+/// both onto a single `Arc<ConnectionRegistry>`.
+#[allow(clippy::type_complexity)]
+async fn setup_with_channel_service(
+    username: &str,
+    password: &str,
+) -> (
+    PgPool,
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    Arc<ConnectionRegistry>,
+    reqwest::Client,
+    String,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let (pool, container) = test_pool().await;
+    let principal = seed_local_user(&pool, username, password).await;
+    grant(&pool, &principal, "admin", "admin:channel_instances").await;
+
+    let registry = Arc::new(ConnectionRegistry::new());
+    let admin_addr =
+        spawn_admin_server(pool.clone(), Catalog { entries: vec![] }, registry.clone()).await;
+    let grpc_addr = spawn_channel_grpc(pool.clone(), registry.clone()).await;
+
+    let client = reqwest::Client::new();
+    let token = login(&client, admin_addr, username, password).await;
+    (
+        pool, admin_addr, grpc_addr, registry, client, token, container,
+    )
+}
+
+/// Opens a registered `Session` against `grpc_addr` for `instance_id`,
+/// presenting `credential`. Returns the client's own send half and the
+/// server's reply stream, same shape as `channel_service.rs`'s
+/// `connect_and_register`.
+async fn connect_and_register(
+    grpc_addr: std::net::SocketAddr,
+    instance_id: &str,
+    credential: &str,
+) -> (
+    mpsc::Sender<ChannelMsg>,
+    tonic::Streaming<kubeclaw_proto::channel::CoordinatorMsg>,
+) {
+    let mut client = ChannelServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg(instance_id)).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert(CRED_HEADER, MetadataValue::try_from(credential).unwrap());
+    let stream = client.session(req).await.unwrap().into_inner();
+    (tx, stream)
+}
+
+/// A2/A4/W2: rotating a channel instance's credential must not just make a
+/// FUTURE connect with the old credential fail -- an adapter ALREADY
+/// connected on that credential must be forced to reconnect too, or
+/// rotation is useless as incident response for a leaked credential.
+#[tokio::test]
+async fn rotating_a_credential_ends_the_live_session_and_a_reconnect_with_the_new_one_works() {
+    let (pool, admin_addr, grpc_addr, registry, client, token, _c) =
+        setup_with_channel_service("ci-admin-revoke", "correct-horse-battery-11").await;
+    seed_channel_manifest(&pool, "http").await;
+
+    let create: Value = client
+        .put(format!(
+            "http://{admin_addr}/admin/channel-instances/inst-revoke"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-revoke", "type": "http", "config": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_credential = create["credential"].as_str().unwrap().to_string();
+
+    // Positive control: connect with credential A and prove the session is
+    // live and routable BEFORE any rotation.
+    let (tx, mut stream) = connect_and_register(grpc_addr, "inst-revoke", &old_credential).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        registry.route_end(
+            "inst-revoke",
+            OutboundEnd {
+                turn_id: "before-rotate".to_string(),
+                text: "x".to_string(),
+                attachments: vec![],
+                error: None,
+            },
+        ),
+        RouteOutcome::Delivered,
+        "positive control: the session must be live and routable before rotation"
+    );
+    // Drain the positive control's own message off the stream -- otherwise
+    // it sits queued and the very next `stream.message()` below (checking
+    // that revocation ends the stream) would read THIS stale message
+    // instead of observing the revoke.
+    stream
+        .message()
+        .await
+        .expect("positive control message must not error")
+        .expect("positive control message must be present");
+
+    let rotate: Value = client
+        .post(format!(
+            "http://{admin_addr}/admin/channel-instances/inst-revoke/credential"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_credential = rotate["credential"].as_str().unwrap().to_string();
+    assert_ne!(new_credential, old_credential);
+
+    // The old session's stream must end -- an error or a clean EOF, either
+    // is acceptable -- within a bounded time, not hang forever.
+    let ended = tokio::time::timeout(Duration::from_secs(5), stream.message()).await;
+    assert!(
+        matches!(ended, Ok(Ok(None)) | Ok(Err(_))),
+        "the rotated instance's live session must end within the bounded timeout: {ended:?}"
+    );
+
+    // A frame sent after revocation must never be processed: there is no
+    // reader left on the coordinator's end of `tx` (its read loop already
+    // exited above `ended`'s check), so no turn/conversation is ever
+    // created for it.
+    let _ = tx.try_send(ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "post-rotate-conv".to_string(),
+            native_identity: "native".to_string(),
+            text: "hello".to_string(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "post-rotate-key".to_string(),
+            ts: 0,
+            signed_payload: vec![],
+        })),
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let conv_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind("inst-revoke")
+    .bind("post-rotate-conv")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        conv_count, 0,
+        "an Inbound frame sent after revocation must never be dispatched to a turn"
+    );
+
+    // Outbound routing must not still reach the dead session either.
+    assert_ne!(
+        registry.route_end(
+            "inst-revoke",
+            OutboundEnd {
+                turn_id: "after-rotate".to_string(),
+                text: "y".to_string(),
+                attachments: vec![],
+                error: None,
+            },
+        ),
+        RouteOutcome::Delivered,
+        "outbound routing must not still be able to reach the revoked session"
+    );
+
+    // Reconnecting with the NEW credential must work.
+    let (_tx2, _stream2) = connect_and_register(grpc_addr, "inst-revoke", &new_credential).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        registry.route_end(
+            "inst-revoke",
+            OutboundEnd {
+                turn_id: "after-reconnect".to_string(),
+                text: "z".to_string(),
+                attachments: vec![],
+                error: None,
+            },
+        ),
+        RouteOutcome::Delivered,
+        "reconnecting with the new credential must attach a fresh, live session"
+    );
+}
+
+/// A2/A4/W2, symmetric with the rotation test above: deleting a channel
+/// instance must also end its live session(s), not just make a future
+/// connect fail (which it always did, since verification queries the
+/// row and finds nothing once it's gone).
+#[tokio::test]
+async fn deleting_a_channel_instance_ends_its_live_session() {
+    let (pool, admin_addr, grpc_addr, registry, client, token, _c) =
+        setup_with_channel_service("ci-admin-revoke-delete", "correct-horse-battery-12").await;
+    seed_channel_manifest(&pool, "http").await;
+
+    let create: Value = client
+        .put(format!(
+            "http://{admin_addr}/admin/channel-instances/inst-revoke-del"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"id": "inst-revoke-del", "type": "http", "config": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let credential = create["credential"].as_str().unwrap().to_string();
+
+    let (_tx, mut stream) = connect_and_register(grpc_addr, "inst-revoke-del", &credential).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        registry.route_end(
+            "inst-revoke-del",
+            OutboundEnd {
+                turn_id: "before-delete".to_string(),
+                text: "x".to_string(),
+                attachments: vec![],
+                error: None,
+            },
+        ),
+        RouteOutcome::Delivered,
+        "positive control: the session must be live and routable before delete"
+    );
+    // Drain the positive control's own message -- see the identical
+    // comment in the rotation test above.
+    stream
+        .message()
+        .await
+        .expect("positive control message must not error")
+        .expect("positive control message must be present");
+
+    let del = client
+        .delete(format!(
+            "http://{admin_addr}/admin/channel-instances/inst-revoke-del"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), stream.message()).await;
+    assert!(
+        matches!(ended, Ok(Ok(None)) | Ok(Err(_))),
+        "the deleted instance's live session must end within the bounded timeout: {ended:?}"
+    );
+
+    // A reconnect attempt with the (now orphaned) old credential must be
+    // rejected -- the row is gone, so there is nothing left to verify it
+    // against.
+    let mut client2 = ChannelServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    let (tx2, rx2) = mpsc::channel(8);
+    tx2.send(register_msg("inst-revoke-del")).await.unwrap();
+    let mut req2 = Request::new(ReceiverStream::new(rx2));
+    req2.metadata_mut().insert(
+        CRED_HEADER,
+        MetadataValue::try_from(credential.as_str()).unwrap(),
+    );
+    let mut stream2 = client2.session(req2).await.unwrap().into_inner();
+    let reconnect_result = tokio::time::timeout(Duration::from_secs(5), stream2.message()).await;
+    assert!(
+        matches!(reconnect_result, Ok(Err(_))),
+        "reconnecting after the instance is deleted must be rejected: {reconnect_result:?}"
+    );
 }
 
 #[tokio::test]
@@ -484,7 +856,12 @@ async fn each_of_the_five_routes_requires_its_own_kinds_grant_not_a_different_ki
     let right = seed_local_user(&pool, "right-kind-admin", "correct-horse-battery-11").await;
     grant(&pool, &right, "admin", "admin:channel_instances").await;
 
-    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog { entries: vec![] },
+        Arc::new(ConnectionRegistry::new()),
+    )
+    .await;
     let client = reqwest::Client::new();
     let wrong_token = login(&client, addr, "wrong-kind-admin", "correct-horse-battery-4").await;
     let right_token = login(

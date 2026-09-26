@@ -9,7 +9,7 @@
 //! `tests/support` module to import a common set of helpers from.
 
 use kubeclaw_broker::Catalog;
-use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -107,6 +107,7 @@ async fn spawn_admin_server_with_policy(
         policy,
         pool,
         Arc::new(catalog),
+        Arc::new(ConnectionRegistry::new()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

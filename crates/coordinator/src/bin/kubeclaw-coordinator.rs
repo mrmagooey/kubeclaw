@@ -337,6 +337,10 @@ async fn run_server() -> anyhow::Result<()> {
         matrix,
     });
 
+    // (W2, review follow-up) Cloned before the move into `service` below --
+    // the admin surface needs the SAME registry the gRPC service uses, so
+    // a credential rotation/instance delete can revoke a live session.
+    let registry_for_admin = registry.clone();
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
@@ -364,6 +368,7 @@ async fn run_server() -> anyhow::Result<()> {
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         pool.clone(),
         Arc::new(catalog.clone()),
+        registry_for_admin,
     ));
     let admin_bind = config.admin_bind;
     tokio::spawn(async move {
