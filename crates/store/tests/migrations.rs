@@ -1174,6 +1174,25 @@ async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_has
          bearer secret, not safe to write to the Postgres server log; captured log: {log}"
     );
 
+    // Positive control (fu-2, review follow-up): the assertion above only
+    // proves the secret is ABSENT from `log`, which would pass just as
+    // well if `CapturingWriter` silently stopped capturing anything at all
+    // (e.g. sqlx's NOTICE relay stopped reaching this subscriber, or the
+    // subscriber's writer got swapped/dropped) -- an empty `log` contains
+    // no secret either. This proves capture is actually live: the NOTICE's
+    // own text and the offending row's id must BOTH be present. Mutation
+    // that must make this fail: filter out target "sqlx::postgres::notice"
+    // from the subscriber above (e.g. via an `EnvFilter`/`with_max_level`
+    // that drops that target) -- the NOTICE would then never reach
+    // `log_buf` at all, `log` would be empty, the secret-absence assertion
+    // above would keep passing vacuously, and this assertion would fail.
+    assert!(
+        log.contains("migration 0019") && log.contains("inst-plaintext"),
+        "captured log must contain migration 0019's NOTICE text and the offending instance id \
+         (inst-plaintext) -- an empty or unrelated log would make the secret-absence assertion \
+         above pass vacuously; captured log: {log}"
+    );
+
     // Positive control first: the hashed row must be untouched.
     let hashed_after: Option<String> =
         sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-hashed'")
