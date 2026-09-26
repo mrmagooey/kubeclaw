@@ -18,7 +18,7 @@ use kubeclaw_store::registry::{
 use kubeclaw_store::PrincipalId;
 
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 /// Shared tail of every PUT handler once a `(kind, name)` conflict or an
 /// unauthorized/DB-error `StatusCode` needs a body-less error -- mirrors
@@ -85,7 +85,7 @@ pub async fn put_tool_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
@@ -224,7 +224,7 @@ pub async fn put_capability_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
@@ -355,7 +355,7 @@ pub async fn put_channel_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await

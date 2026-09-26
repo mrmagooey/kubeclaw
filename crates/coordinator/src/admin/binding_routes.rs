@@ -41,7 +41,7 @@ use kubeclaw_store::rbac::{
 use serde::{Deserialize, Serialize};
 
 use super::escalation::{self, NotDominated};
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:roles";
 
@@ -79,7 +79,7 @@ pub(crate) struct BindingRequest {
 pub async fn create_binding_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(body): Json<BindingRequest>,
+    AdminJson(body): AdminJson<BindingRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
@@ -154,7 +154,7 @@ pub async fn create_binding_route(
 pub async fn delete_binding_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(body): Json<BindingRequest>,
+    AdminJson(body): AdminJson<BindingRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await

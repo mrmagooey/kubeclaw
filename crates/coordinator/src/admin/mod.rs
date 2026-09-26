@@ -5,7 +5,7 @@
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
 
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -30,6 +30,32 @@ mod registry_routes;
 mod role_routes;
 mod user_routes;
 mod validation;
+
+/// (fu-4, review follow-up) A drop-in replacement for `axum::Json<T>` on
+/// every admin route: axum's own `JsonRejection` renders a 400 whose body
+/// echoes the specific offending token verbatim (e.g. `{"password":
+/// 12345678901234}` -- a number where a string was expected -- produces a
+/// body containing `12345678901234`). Fine for a debugging tool, not fine
+/// for a surface whose bodies can carry a password. This maps ANY
+/// `JsonRejection` to a flat 400 with a fixed, generic body instead, and is
+/// used in place of `Json<T>` in every admin route that takes one.
+pub(crate) struct AdminJson<T>(pub(crate) T);
+
+#[async_trait::async_trait]
+impl<T, S> FromRequest<S> for AdminJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, String);
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(_rejection) => Err((StatusCode::BAD_REQUEST, "invalid JSON body".to_string())),
+        }
+    }
+}
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
@@ -191,7 +217,7 @@ struct AuthenticateResponse {
 /// stringifies whatever the failing check said) ever reaches the wire.
 async fn authenticate(
     State(state): State<Arc<AdminState>>,
-    Json(creds): Json<Credentials>,
+    AdminJson(creds): AdminJson<Credentials>,
 ) -> Result<Json<AuthenticateResponse>, StatusCode> {
     let Principal::User(id) = state
         .authenticator
@@ -329,7 +355,7 @@ fn is_bad_request(e: &anyhow::Error) -> bool {
 async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(req): Json<LinkIdentityRequest>,
+    AdminJson(req): AdminJson<LinkIdentityRequest>,
 ) -> Result<StatusCode, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
@@ -404,7 +430,7 @@ struct UnlinkIdentityRequest {
 async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(req): Json<UnlinkIdentityRequest>,
+    AdminJson(req): AdminJson<UnlinkIdentityRequest>,
 ) -> Result<StatusCode, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;

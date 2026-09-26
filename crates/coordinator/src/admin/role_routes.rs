@@ -16,7 +16,7 @@ use kubeclaw_store::rbac::{
 use serde::{Deserialize, Serialize};
 
 use super::escalation::{self, NotDominated};
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:roles";
 
@@ -66,7 +66,7 @@ pub async fn put_role_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<PutRoleRequest>,
+    AdminJson(body): AdminJson<PutRoleRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await

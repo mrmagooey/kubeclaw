@@ -9,13 +9,12 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::Json;
 use kubeclaw_store::rbac::{self, CreateUserOutcome, InvalidUserInput};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::escalation;
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:users";
 
@@ -34,7 +33,7 @@ pub(crate) struct CreateUserRequest {
 pub async fn create_user_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(body): Json<CreateUserRequest>,
+    AdminJson(body): AdminJson<CreateUserRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
@@ -79,7 +78,7 @@ pub async fn set_password_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-    Json(body): Json<SetPasswordRequest>,
+    AdminJson(body): AdminJson<SetPasswordRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await

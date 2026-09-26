@@ -18,7 +18,7 @@ use kubeclaw_store::registry::{
     self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
 };
 
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:channel_instances";
 
@@ -69,7 +69,7 @@ pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await

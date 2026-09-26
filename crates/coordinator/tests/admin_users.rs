@@ -758,3 +758,46 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_set_passwor
         "a 500 from a failed effective_grants must not have written the identity link"
     );
 }
+
+/// (fu-4, review follow-up) axum's default `JsonRejection` echoes the
+/// specific offending token back verbatim -- a non-string `password` (a
+/// bare number here) would otherwise put that number in the 400 body.
+/// `AdminJson` maps every rejection to a fixed, generic body instead.
+/// Positive control: a well-formed body still succeeds. Mutation that must
+/// make this fail: revert `create_user_route`'s `AdminJson<CreateUserRequest>`
+/// parameter back to plain `Json<CreateUserRequest>`.
+#[tokio::test]
+async fn a_malformed_json_body_gets_a_generic_400_that_never_echoes_the_offending_token() {
+    let (pool, _c) = test_pool().await;
+    let actor = seed_local_user(&pool, "fu4-admin", "correct-horse-battery-61").await;
+    grant(&pool, &actor, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "fu4-admin", "correct-horse-battery-61").await;
+
+    // password is a number, not a string -- CreateUserRequest::password is
+    // `Option<String>`, so this fails to deserialize.
+    let bad = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "x", "password": 12345678901234u64}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body = bad.text().await.unwrap();
+    assert!(
+        !body.contains("12345678901234"),
+        "the generic 400 body must never echo the offending token: {body}"
+    );
+
+    // Positive control: a well-formed body still succeeds.
+    let good = client
+        .post(format!("http://{addr}/admin/users"))
+        .bearer_auth(&token)
+        .json(&json!({"username": "fu4-good-user", "password": "a-well-formed-password-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good.status(), reqwest::StatusCode::CREATED);
+}
