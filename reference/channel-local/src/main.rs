@@ -442,6 +442,7 @@ mod tests {
     /// silently-dropped SYN) keeps this test fast and deterministic rather
     /// than waiting out the real 10s default.
     #[tokio::test]
+    #[ignore = "environment-dependent smoke test: run manually where TEST-NET-2 (198.51.100.0/24) is black-holed"]
     async fn run_probe_reports_error_when_the_broker_address_never_answers() {
         let outcome = run_probe_with_timeout(
             "198.51.100.1:9",
