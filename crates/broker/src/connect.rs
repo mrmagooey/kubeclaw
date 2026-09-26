@@ -22,7 +22,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::catalog::{ipv4_is_denied, CatalogEntry, Destination, ServableCatalog};
@@ -350,11 +350,15 @@ async fn resolve_and_check(
 /// side reports EOF or an error, so a half-closed tunnel (one direction
 /// finished, the other still flowing) is not torn down early; the whole
 /// copy ends once both sides are closed or the idle deadline fires.
-async fn copy_with_idle_timeout(
-    upgraded: &mut hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
-    upstream: &mut TcpStream,
+async fn copy_with_idle_timeout<A, B>(
+    upgraded: &mut A,
+    upstream: &mut B,
     idle: Duration,
-) -> (u64, u64) {
+) -> (u64, u64)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let mut buf_client = [0u8; 8192];
     let mut buf_upstream = [0u8; 8192];
     let mut sent: u64 = 0;
@@ -652,4 +656,157 @@ pub async fn spawn_test_broker_with(
         .await;
     });
     addr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Follow-up fix (item 7): `copy_with_idle_timeout`'s generic bounds
+    // (`AsyncRead + AsyncWrite + Unpin`, not the concrete
+    // `TokioIo<Upgraded>`/`TcpStream` pair the production call site uses)
+    // let these tests drive it directly with `tokio::io::duplex` pairs --
+    // no real hyper upgrade or TCP socket needed. Each `duplex` pair models
+    // one side of the tunnel: the `_near` half is what `copy_with_idle_timeout`
+    // itself reads/writes; the `_far` half is the test's own hand on the
+    // other end of that pipe (standing in for the real client / upstream).
+
+    /// (a): the positive control for the failed-write test below -- both
+    /// directions deliver cleanly, and the returned counters equal exactly
+    /// what was written each way.
+    #[tokio::test]
+    async fn bytes_flow_both_ways_and_the_counters_equal_what_was_delivered() {
+        let (mut client_near, mut client_far) = tokio::io::duplex(1024);
+        let (mut upstream_near, mut upstream_far) = tokio::io::duplex(1024);
+
+        let copy = tokio::spawn(async move {
+            copy_with_idle_timeout(
+                &mut client_near,
+                &mut upstream_near,
+                Duration::from_millis(300),
+            )
+            .await
+        });
+
+        client_far.write_all(b"hello-upstream").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = upstream_far.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello-upstream");
+
+        upstream_far.write_all(b"hi-client").await.unwrap();
+        let n = client_far.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hi-client");
+
+        drop(client_far);
+        drop(upstream_far);
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("copy_with_idle_timeout must return once both sides are closed")
+            .unwrap();
+        assert_eq!(sent, "hello-upstream".len() as u64);
+        assert_eq!(received, "hi-client".len() as u64);
+    }
+
+    /// (b): the negative counterpart to the test above -- the upstream
+    /// side's peer (its `_far` half) is dropped before the copy loop ever
+    /// runs, so every client -> upstream forwarding write is guaranteed to
+    /// fail. The `sent` counter must stay at zero: this is exactly the bug
+    /// fu-batch item 4 fixed (bytes used to be counted as soon as they were
+    /// READ from the client, before the forwarding write's own result was
+    /// known).
+    #[tokio::test]
+    async fn a_failed_forwarding_write_does_not_count_the_bytes_that_never_delivered() {
+        let (mut client_near, mut client_far) = tokio::io::duplex(1024);
+        let (mut upstream_near, upstream_far) = tokio::io::duplex(1024);
+        drop(upstream_far);
+
+        let copy = tokio::spawn(async move {
+            copy_with_idle_timeout(
+                &mut client_near,
+                &mut upstream_near,
+                Duration::from_millis(300),
+            )
+            .await
+        });
+
+        client_far.write_all(b"never-arrives").await.unwrap();
+        drop(client_far);
+
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("copy_with_idle_timeout must return once both sides are closed")
+            .unwrap();
+        assert_eq!(
+            sent, 0,
+            "a failed forwarding write must not be counted as delivered"
+        );
+        assert_eq!(received, 0);
+    }
+
+    /// (c)'s positive control: sending faster than the idle timeout keeps
+    /// the pipe open across several idle periods, with an exact byte count
+    /// -- the unit-level equivalent of `crates/broker/tests/proxy.rs`'s
+    /// `an_idle_tunnel_is_torn_down_after_the_timeout_while_active_traffic_keeps_it_open`,
+    /// exercising `copy_with_idle_timeout` directly rather than through a
+    /// live broker.
+    #[tokio::test]
+    async fn active_traffic_keeps_the_pipe_open_across_several_idle_periods() {
+        let idle = Duration::from_millis(80);
+        let (mut client_near, mut client_far) = tokio::io::duplex(1024);
+        let (mut upstream_near, mut upstream_far) = tokio::io::duplex(1024);
+
+        let copy = tokio::spawn(async move {
+            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle).await
+        });
+
+        let mut buf = [0u8; 8];
+        for _ in 0..5 {
+            tokio::time::sleep(idle / 4).await;
+            client_far.write_all(b"a").await.unwrap();
+            let n = upstream_far.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"a");
+        }
+        drop(client_far);
+        drop(upstream_far);
+
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("copy_with_idle_timeout must return once both sides are closed")
+            .unwrap();
+        assert_eq!(
+            sent, 5,
+            "each of the 5 sends, spaced under the idle timeout, should have been forwarded and counted"
+        );
+        assert_eq!(received, 0);
+    }
+
+    /// (c): the negative -- once activity stops, the idle timeout tears the
+    /// pipe down on its own (neither side ever signals EOF, and neither
+    /// `_far` half is ever dropped), and the counters returned reflect only
+    /// what was actually delivered before the timeout fired.
+    #[tokio::test]
+    async fn an_idle_timeout_tears_the_pipe_down_and_counts_only_what_was_delivered() {
+        let idle = Duration::from_millis(80);
+        let (mut client_near, mut client_far) = tokio::io::duplex(1024);
+        let (mut upstream_near, mut upstream_far) = tokio::io::duplex(1024);
+
+        let copy = tokio::spawn(async move {
+            copy_with_idle_timeout(&mut client_near, &mut upstream_near, idle).await
+        });
+
+        client_far.write_all(b"only-this-much").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = upstream_far.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"only-this-much");
+
+        // Neither side sends anything else, and neither `_far` half is
+        // dropped -- the idle timeout is the ONLY thing that can end this
+        // copy.
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("the idle timeout must tear the pipe down on its own")
+            .unwrap();
+        assert_eq!(sent, "only-this-much".len() as u64);
+        assert_eq!(received, 0);
+    }
 }
