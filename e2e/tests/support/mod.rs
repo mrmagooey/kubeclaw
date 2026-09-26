@@ -124,10 +124,8 @@ pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) 
     let mut paths = Vec::new();
     let mut from_file_args = Vec::new();
     for (key, bytes) in entries {
-        let path = std::env::temp_dir().join(format!(
-            "kubeclaw-e2e-multi-{}-{key}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("kubeclaw-e2e-multi-{}-{key}", std::process::id()));
         std::fs::write(&path, bytes)
             .context("failed to write temp file for kubectl create secret")?;
         from_file_args.push(format!("{key}={}", path.display()));
@@ -343,9 +341,7 @@ fn wait_for_exactly_one_pod(label_selector: &str, timeout: Duration) -> Result<(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            bail!(
-                "still more than one pod matching '{label_selector}' after {timeout:?}: {names}"
-            );
+            bail!("still more than one pod matching '{label_selector}' after {timeout:?}: {names}");
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -413,6 +409,21 @@ pub fn job_names() -> Result<Vec<String>> {
         .collect())
 }
 
+/// The `spec.template.spec.containers[0].image` a named Job was created
+/// with -- set at CREATE time, before any pull is attempted
+/// (`K8sJobRunner::run`, crates/coordinator/src/jobs/k8s.rs), so this is
+/// safe to read the instant the Job appears in `job_names()`, regardless
+/// of whether it ever successfully pulls or runs.
+pub fn job_image(name: &str) -> Result<String> {
+    let json = kubectl(&["get", "job", name, "-n", NAMESPACE, "-o", "json"])?;
+    let v: serde_json::Value = serde_json::from_str(&json)
+        .context("job status was not valid JSON - kubectl/apiserver problem, not a test result")?;
+    v["spec"]["template"]["spec"]["containers"][0]["image"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("job {name} has no spec.template.spec.containers[0].image"))
+}
+
 /// Runs a single-value query against the e2e Postgres through `kubectl
 /// exec`, returning the scalar as a trimmed string (`-tAc`: tuple-only,
 /// unaligned, one command).
@@ -462,6 +473,111 @@ pub fn job_succeeded(name: &str) -> Result<bool> {
     let v: serde_json::Value = serde_json::from_str(&json)
         .context("job status was not valid JSON - kubectl/apiserver problem, not a test result")?;
     Ok(v["status"]["succeeded"].as_i64().unwrap_or(0) >= 1)
+}
+
+/// Validates a tag against `^[A-Za-z0-9._-]+$` before it is interpolated
+/// into the remote command string `resolve_registry_digest_ref` hands to
+/// `minikube ssh` -- that string is parsed by a shell on the cluster node
+/// (see the `remote_cmd` comment below), so an unvalidated `tag` is a
+/// remote command injection vector, e.g. a caller passing `"e2e'; id"`.
+/// Kept pure (no I/O) so it is unit-testable without a cluster. Its
+/// `#[cfg(test)]` unit tests live in `registry_addon.rs`, the one suite
+/// that owns this helper -- keeping them here would compile and run them
+/// into every e2e test binary that declares `mod support;`.
+pub(crate) fn validate_registry_tag(tag: &str) -> Result<()> {
+    let valid = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        bail!("invalid registry tag {tag:?} - must match ^[A-Za-z0-9._-]+$");
+    }
+    Ok(())
+}
+
+/// Resolves the registry addon's pushed `tool-http-get:<tag>` image to a
+/// digest-pinned ref usable in a Job/Pod spec (spec A20). The addon's
+/// Service ClusterIP is assigned fresh by every `cluster-up.sh` run, so it
+/// is looked up here, never hardcoded (spike finding,
+/// `.superpowers/sdd/2026-09-25-v2-registry-authz/spike-registry-addon.md`).
+///
+/// Reads the digest via `minikube ssh -- docker inspect` on the CLUSTER
+/// NODE's own daemon -- the same daemon `cluster-up.sh` pushed into --
+/// rather than `eval $(minikube docker-env)` from this process, which only
+/// rewires environment variables for a *shell*, not for a
+/// `std::process::Command` built directly the way this function (and every
+/// other helper in this file) does.
+///
+/// The `minikube ssh` call is wrapped in the `timeout` binary: `Command::
+/// output()` on its own blocks until the child exits, with no ceiling if
+/// the node is unreachable, so an explicit bound is added here rather than
+/// relying on the "it'll return eventually" assumption the rest of this
+/// module's helpers make (that existing gap is not this function's to fix,
+/// but this function does not repeat it).
+pub fn resolve_registry_digest_ref(tag: &str) -> Result<String> {
+    validate_registry_tag(tag)?;
+    let ip = kubectl(&[
+        "-n",
+        "kube-system",
+        "get",
+        "svc",
+        "registry",
+        "-o",
+        "jsonpath={.spec.clusterIP}",
+    ])?;
+    let ip = ip.trim();
+    if ip.is_empty() {
+        bail!(
+            "registry addon Service has no clusterIP - is `minikube addons enable registry` \
+             applied and rolled out?"
+        );
+    }
+    let repo_ref = format!("{ip}:80/tool-http-get:{tag}");
+    // `minikube ssh --` re-joins its trailing args and hands them to a
+    // shell on the node, rather than exec'ing them as an argv array --
+    // passing `--format` and the Go template as separate args gets the
+    // template word-split on the remote end ("unclosed action" from
+    // `text/template`, confirmed empirically). A single pre-quoted command
+    // string is what actually reaches the remote shell intact.
+    let remote_cmd = format!("docker inspect --format '{{{{index .RepoDigests 0}}}}' {repo_ref}");
+    let out = Command::new("timeout")
+        .args([
+            "30",
+            "minikube",
+            "-p",
+            "kubeclaw-v2",
+            "ssh",
+            "--",
+            &remote_cmd,
+        ])
+        .output()
+        .context(
+            "failed to spawn `minikube ssh -- docker inspect` to resolve the pushed image's digest",
+        )?;
+    if !out.status.success() {
+        bail!(
+            "docker inspect on the minikube node failed for {repo_ref} (exit {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let digest_ref = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let hex = digest_ref
+        .split_once("@sha256:")
+        .map(|(_, hex)| hex)
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        });
+    if digest_ref.is_empty() || hex.is_none() {
+        bail!(
+            "unexpected `docker inspect` RepoDigests output for {repo_ref} - expected \
+             `<ref>@sha256:<64 lowercase hex>`, got {digest_ref:?}"
+        );
+    }
+    Ok(digest_ref)
 }
 
 /// Names of every Secret currently in the namespace. Added for the

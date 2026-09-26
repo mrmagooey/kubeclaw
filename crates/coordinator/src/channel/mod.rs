@@ -113,6 +113,34 @@ async fn handle_connection(
     }
 }
 
+/// (Review follow-up) The three outcomes `handle_connection_body`'s
+/// post-attach credential re-check must act on, split out as a pure
+/// function of `auth::verified_hash_still_current`'s own result -- so a
+/// unit test can drive all three inputs (including `Err`, which needs no
+/// live Postgres connection to fail on demand) without the fail-open
+/// mutation this exists to catch ever compiling silently back in.
+#[derive(Debug, PartialEq, Eq)]
+enum PostAttachDecision {
+    /// `Ok(true)`: the session's already-verified hash is still current --
+    /// keep it running.
+    Keep,
+    /// `Ok(false)`: the credential was rotated or deleted before this
+    /// session finished attaching.
+    RevokeStale,
+    /// `Err`: the re-check query itself failed. A different reason from
+    /// `RevokeStale` -- logged distinctly by the caller -- but still
+    /// fail-closed, never `Keep`.
+    RevokeDbError,
+}
+
+fn post_attach_decision(result: &anyhow::Result<bool>) -> PostAttachDecision {
+    match result {
+        Ok(true) => PostAttachDecision::Keep,
+        Ok(false) => PostAttachDecision::RevokeStale,
+        Err(_) => PostAttachDecision::RevokeDbError,
+    }
+}
+
 async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -121,7 +149,7 @@ async fn handle_connection_body(
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
 ) {
-    let instance_id = match inbound.next().await {
+    let (instance_id, cancel, verified_hash) = match inbound.next().await {
         Some(Ok(ChannelMsg {
             payload: Some(ChannelPayload::Register(register)),
         })) => {
@@ -160,32 +188,136 @@ async fn handle_connection_body(
                     return;
                 }
             }
-            registry.attach(
+            // W2 fix round 1 (review follow-up): the EXACT value
+            // `verify_channel_credential` just compared `credential`
+            // against, recomputed here rather than threaded back out of
+            // that call -- `registry::hash_credential` is pure and cheap,
+            // and this keeps `verify_channel_credential`'s own signature
+            // (bool) unchanged. `ConnectionRegistry::revoke`'s doc comment
+            // explains why keying on this hash, not on token identity, is
+            // what closes the verify-then-attach race.
+            let verified_hash = kubeclaw_store::registry::hash_credential(&credential);
+            let token = registry.attach(
                 register.instance_id.clone(),
                 register.features.unwrap_or_default(),
-                tx,
+                tx.clone(),
+                verified_hash.clone(),
             );
-            register.instance_id
+            (register.instance_id, token, verified_hash)
         }
         _ => return, // non-conforming first frame: nothing to attach, connection dropped
     };
 
-    while let Some(msg) = inbound.next().await {
-        let Ok(msg) = msg else { break };
-        if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
-            // Each Inbound runs its own turn concurrently -- this loop's
-            // only job is reading the next frame off the wire, never
-            // blocking on one turn's completion before the next Inbound
-            // (possibly for a different conversation) can start.
-            tokio::spawn(handle_inbound(
-                registry.clone(),
-                deps.clone(),
-                sink.clone(),
-                instance_id.clone(),
-                inbound_msg,
-            ));
+    // W2 fix round 2 (review follow-up): closes the ordering gap where
+    // this session's `attach` above lands AFTER a rotate/delete already
+    // committed AND already called `revoke` -- which, finding nothing
+    // attached yet, cancelled nothing, so this session would otherwise
+    // never see any revoke for the rest of its life. Attach FIRST (above),
+    // THEN re-check: if the rotate's own `revoke` instead runs strictly
+    // after this attach, it will find and cancel this session by hash (the
+    // `select!` below handles that); this check is only for the
+    // complementary ordering, where `revoke` already ran and found no one
+    // home.
+    let recheck = auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash).await;
+    match post_attach_decision(&recheck) {
+        PostAttachDecision::Keep => {}
+        PostAttachDecision::RevokeStale => {
+            tracing::warn!(
+                instance_id = %instance_id,
+                "self-revoking a Session whose credential was already rotated or deleted before \
+                 it finished attaching"
+            );
+            registry.revoke_self(&instance_id, &verified_hash, "stale_on_attach");
+            let _ = tx
+                .send(Err(Status::unauthenticated(
+                    "credential did not match this channel instance",
+                )))
+                .await;
+            return;
         }
-        // Ack/Error: read and discarded, matching Task 1's original scope.
+        PostAttachDecision::RevokeDbError => {
+            // Distinct from `RevokeStale` above (review follow-up): this
+            // is a DB error, not proof the credential actually rotated or
+            // was deleted -- a transient Postgres blip must not be logged
+            // as "already rotated". The session still self-revokes on
+            // either outcome, so this stays fail-closed.
+            tracing::error!(
+                error = %recheck.as_ref().unwrap_err(),
+                instance_id = %instance_id,
+                "post-attach credential re-check failed; failing closed"
+            );
+            registry.revoke_self(&instance_id, &verified_hash, "recheck_query_failed");
+            let _ = tx
+                .send(Err(Status::unauthenticated(
+                    "credential did not match this channel instance",
+                )))
+                .await;
+            return;
+        }
+    }
+
+    // W2 (review follow-up): a rotated/deleted channel instance's live
+    // session must not keep processing frames on the old credential
+    // forever -- `registry::revoke` cancels `cancel` after such a write
+    // commits, and this select is what turns that into the read loop
+    // actually stopping (and, via `tx` being dropped when this function
+    // returns, the outbound stream ending too) rather than just outbound
+    // routing going quiet while inbound frames keep being handled.
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::info!(
+                    instance_id = %instance_id,
+                    "ending a live channel session: its credential was rotated or the \
+                     instance was deleted; the adapter must reconnect and re-verify"
+                );
+                // A revoke must not look like a clean disconnect on the
+                // wire, for the same reason a credential mismatch doesn't
+                // (see the comment on that path above): an explicit error
+                // is what tells a reconnect loop "come back now, with a
+                // fresh credential" rather than "the network blipped,
+                // retry at the usual backoff".
+                //
+                // `Unauthenticated`, not `Aborted` (review follow-up):
+                // `reference/channel-http`'s own `backoff_step` only
+                // fast-paths `Code::Unauthenticated` (capped at
+                // `MAX_AUTH_BACKOFF`, 2s) -- `Aborted` falls through to the
+                // generic ceiling (up to 30s), which is wrong for this
+                // case. This ends the session for the same reason a
+                // rejected credential does (the adapter just needs to
+                // re-read its Secret and reconnect), so it must get the
+                // same fast backoff, not wait out a long-outage ceiling.
+                // Best-effort: if the channel's full or the peer's already
+                // gone, the stream still ends cleanly once `tx` drops
+                // below.
+                let _ = tx.try_send(Err(Status::unauthenticated("credential revoked")));
+                break;
+            }
+            msg = inbound.next() => {
+                match msg {
+                    Some(Ok(msg)) => {
+                        if let Some(ChannelPayload::Inbound(inbound_msg)) = msg.payload {
+                            // Each Inbound runs its own turn concurrently --
+                            // this loop's only job is reading the next frame
+                            // off the wire, never blocking on one turn's
+                            // completion before the next Inbound (possibly
+                            // for a different conversation) can start.
+                            tokio::spawn(handle_inbound(
+                                registry.clone(),
+                                deps.clone(),
+                                sink.clone(),
+                                instance_id.clone(),
+                                inbound_msg,
+                            ));
+                        }
+                        // Ack/Error: read and discarded, matching Task 1's
+                        // original scope.
+                    }
+                    _ => break, // stream error or clean EOF from the peer
+                }
+            }
+        }
     }
     registry.disconnect(&instance_id);
 }
@@ -795,6 +927,46 @@ fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, messa
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod post_attach_decision_tests {
+    use super::{post_attach_decision, PostAttachDecision};
+
+    #[test]
+    fn ok_true_is_kept() {
+        assert_eq!(post_attach_decision(&Ok(true)), PostAttachDecision::Keep);
+    }
+
+    #[test]
+    fn ok_false_revokes_as_stale() {
+        assert_eq!(
+            post_attach_decision(&Ok(false)),
+            PostAttachDecision::RevokeStale
+        );
+    }
+
+    /// The case a fail-open mutation collapses into `Keep`: a DB error
+    /// must revoke, not be treated as "still current". Mutation that must
+    /// make this fail: `Err(_) => PostAttachDecision::Keep` in
+    /// `post_attach_decision`.
+    #[test]
+    fn err_revokes_as_a_db_error() {
+        assert_eq!(
+            post_attach_decision(&Err(anyhow::anyhow!("db blip"))),
+            PostAttachDecision::RevokeDbError
+        );
+    }
+
+    /// The property under test, stated directly: of the three possible
+    /// inputs, ONLY `Ok(true)` may keep the session running.
+    #[test]
+    fn only_ok_true_keeps_the_session() {
+        let non_keeping_inputs: [anyhow::Result<bool>; 2] = [Ok(false), Err(anyhow::anyhow!("x"))];
+        for input in non_keeping_inputs {
+            assert_ne!(post_attach_decision(&input), PostAttachDecision::Keep);
+        }
+    }
 }
 
 #[cfg(test)]

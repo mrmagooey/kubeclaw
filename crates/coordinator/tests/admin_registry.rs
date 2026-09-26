@@ -1,0 +1,882 @@
+//! Integration tests for the registry admin routes
+//! (crates/coordinator/src/admin/registry_routes.rs): a real admin REST
+//! server, a real (testcontainers) Postgres, and a real `Catalog` built
+//! in-process (no JSON file on disk needed -- `Catalog { entries }` is a
+//! plain public struct).
+//!
+//! Fixture helpers are copied from `tests/admin_auth.rs`, per that file's
+//! own stated convention, with `spawn_admin_server` taking a `Catalog`
+//! parameter these tests need to vary.
+
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::Argon2;
+use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::sync::Arc;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert local user");
+    PrincipalId(id)
+}
+
+async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(principal.0.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn catalog_with(ids: &[&str]) -> Catalog {
+    Catalog {
+        entries: ids
+            .iter()
+            .map(|id| CatalogEntry {
+                id: id.to_string(),
+                destination: Destination::Host {
+                    host: "example.com".to_string(),
+                    port: 443,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            })
+            .collect(),
+    }
+}
+
+async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+        Arc::new(catalog),
+        Arc::new(ConnectionRegistry::new()),
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+async fn login(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    username: &str,
+    password: &str,
+) -> String {
+    client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&serde_json::json!({ "type": "local", "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn tool_json(name: &str, credentials: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "image": format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
+        "description": "a test tool",
+        "args_json_schema": {"type": "object"},
+        "credentials": credentials,
+        "resources": {},
+        "timeout_seconds": 30,
+        "needs_workspace": false
+    })
+}
+
+#[tokio::test]
+async fn put_tool_then_get_then_list_then_delete_round_trips() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&["echo-passthrough"])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let body = tool_json("http_get", &["echo-passthrough"]);
+    let put = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        put.status(),
+        201,
+        "a fresh PUT must be 201: {:?}",
+        put.text().await
+    );
+
+    let get = client
+        .get(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), 200);
+    let fetched: serde_json::Value = get.json().await.unwrap();
+    assert_eq!(fetched["name"], "http_get");
+
+    let list = client
+        .get(format!("http://{addr}/admin/registry/tools"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let listed: Vec<serde_json::Value> = list.json().await.unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let delete = client
+        .delete(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 204);
+
+    let get_after = client
+        .get(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_after.status(), 404);
+}
+
+#[tokio::test]
+async fn put_replaces_an_existing_tool_and_reports_200_not_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&["echo-passthrough"])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let put1 = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put1.status(), 201, "control: the first PUT creates");
+
+    let put2 = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        put2.status(),
+        200,
+        "a PUT that replaces an existing row must be 200, not 201"
+    );
+
+    let list = client
+        .get(format!("http://{addr}/admin/registry/tools"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let listed: Vec<serde_json::Value> = list.json().await.unwrap();
+    assert_eq!(listed.len(), 1, "an upsert must not create a second row");
+}
+
+/// R5: each per-kind grant gates its own kind and not the others; `admin:*`
+/// gates all three. Mutation that must make this fail: change
+/// `require_admin_grant(..., "admin:tools")` in `put_capability_route` (or
+/// any other kind's handler) to check `"admin:tools"` instead of its own
+/// kind's grant string.
+#[tokio::test]
+async fn each_per_kind_grant_gates_only_its_own_kind_and_admin_star_gates_all_three() {
+    let (pool, _c) = test_pool().await;
+    let tools_only = seed_local_user(&pool, "tools-admin", "tools password 123").await;
+    grant(&pool, &tools_only, "admin", "admin:tools").await;
+    let superadmin = seed_local_user(&pool, "superadmin", "super password 123").await;
+    grant(&pool, &superadmin, "admin", "admin:*").await;
+
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let tools_token = login(&client, addr, "tools-admin", "tools password 123").await;
+    let super_token = login(&client, addr, "superadmin", "super password 123").await;
+
+    let channel_body = serde_json::json!({
+        "type": "http", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-http@sha256:{REAL_DIGEST}"),
+        "credential_mode": "brokered", "verification": "none",
+        "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+    });
+
+    // The property under test: a tools-only grant does not reach channels.
+    let denied = client
+        .put(format!("http://{addr}/admin/registry/channels/http"))
+        .bearer_auth(&tools_token)
+        .json(&channel_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    // Positive control, same request, admin:* principal: succeeds.
+    let allowed = client
+        .put(format!("http://{addr}/admin/registry/channels/http"))
+        .bearer_auth(&super_token)
+        .json(&channel_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        201,
+        "admin:* must cover every kind: {:?}",
+        allowed.text().await
+    );
+}
+
+/// R3/R4: the API must never accept a floating-tag or `:e2e` image, even
+/// though the e2e-only DB relaxation admits `:e2e` in the throwaway e2e
+/// database. Mutation that must make this fail: delete the
+/// `validate(SchemaKind::ManifestTool, body)` call in
+/// `validate_tool_manifest`.
+#[tokio::test]
+async fn putting_a_tool_with_an_e2e_tag_or_a_floating_tag_is_400() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    // Positive control: a real digest-pinned image is accepted.
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 201);
+
+    for bad_image in ["tool-http-get:e2e", "ghcr.io/kubeclaw/other:latest"] {
+        let mut body = tool_json("other_tool", &[]);
+        body["image"] = serde_json::json!(bad_image);
+        let resp = client
+            .put(format!("http://{addr}/admin/registry/tools/other_tool"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad_image:?} must be rejected");
+    }
+}
+
+/// R3, the reserved-namespace check. Mutation that must make this fail:
+/// delete the `validation::is_reserved_name` check in
+/// `validate_tool_manifest`.
+#[tokio::test]
+async fn putting_a_tool_named_with_the_reserved_prefix_is_400_control_an_ordinary_name_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let reserved = client
+        .put(format!("http://{addr}/admin/registry/tools/kubeclaw_evil"))
+        .bearer_auth(&token)
+        .json(&tool_json("kubeclaw_evil", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved.status(), 400);
+
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 201);
+}
+
+/// R3, the reserved-namespace check applied to a channel *type* (not just
+/// tool/capability names) -- `validate_channel_manifest` has its own call
+/// to `validation::is_reserved_name`, separate from the tool/capability
+/// call sites the test above exercises. Mutation that must make this fail:
+/// delete the `validation::is_reserved_name` check in
+/// `validate_channel_manifest`.
+#[tokio::test]
+async fn putting_a_channel_with_a_reserved_type_is_400_control_an_ordinary_type_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let channel_body = |type_: &str| {
+        serde_json::json!({
+            "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
+            "credential_mode": "brokered", "verification": "none",
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        })
+    };
+
+    let reserved = client
+        .put(format!(
+            "http://{addr}/admin/registry/channels/kubeclaw-evil"
+        ))
+        .bearer_auth(&token)
+        .json(&channel_body("kubeclaw-evil"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved.status(), 400);
+
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/channels/http"))
+        .bearer_auth(&token)
+        .json(&channel_body("http"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 201);
+}
+
+/// R3, the catalog credential-id check. Mutation that must make this fail:
+/// delete the `validation::unknown_credential_ids` check in
+/// `validate_tool_manifest`.
+#[tokio::test]
+async fn putting_a_tool_with_an_unknown_credential_id_is_400_control_a_known_id_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&["echo-passthrough"])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let unknown = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["typo-cred"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400);
+
+    let known = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(known.status(), 201);
+}
+
+/// R3/R-l: `args_json_schema` is a schema itself, not just any JSON object
+/// -- a malformed one (here, a nested `"type": "nope"` that
+/// `manifest-tool.schema.json`'s bare `{"type":"object"}` check never
+/// looks inside) would otherwise reach the Anthropic API's `input_schema`
+/// verbatim on every turn. Mutation that must make this fail: delete the
+/// `validate_args_json_schema` call in `validate_tool_manifest`.
+#[tokio::test]
+async fn putting_a_tool_with_a_malformed_args_json_schema_is_400_control_a_well_formed_one_is_201()
+{
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let mut malformed = tool_json("http_get", &[]);
+    malformed["args_json_schema"] =
+        serde_json::json!({"type": "object", "properties": {"x": {"type": "nope"}}});
+    let bad = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&malformed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad.status(),
+        400,
+        "a malformed nested schema must be rejected"
+    );
+
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.status(),
+        201,
+        "a well-formed schema must still be accepted"
+    );
+}
+
+/// R3, the capability hook-name check. Mutation that must make this fail:
+/// delete the `validation::unknown_hooks` check in
+/// `validate_capability_manifest`.
+#[tokio::test]
+async fn putting_a_capability_with_an_unknown_hook_is_400_control_a_known_hook_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let cap = |hooks: &[&str]| {
+        serde_json::json!({
+            "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{REAL_DIGEST}"),
+            "endpoint": "http://capability-echo:8080/mcp", "credentials": [], "hooks": hooks
+        })
+    };
+
+    let unknown = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&cap(&["kubeclaw/on_bogus"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400);
+
+    let known = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&cap(&["kubeclaw/on_turn_pre"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(known.status(), 201);
+}
+
+fn capability_json(name: &str, credentials: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "image": format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
+        "endpoint": "http://capability-echo:8080/mcp",
+        "credentials": credentials,
+        "hooks": []
+    })
+}
+
+/// R3, the reserved-namespace check applied to a capability *name* -- the
+/// same `validation::is_reserved_name` call site as the tool-name test
+/// above, but `validate_capability_manifest`'s own call to it, not
+/// `validate_tool_manifest`'s. Mutation that must make this fail: delete
+/// the `validation::is_reserved_name` check in `validate_capability_manifest`.
+#[tokio::test]
+async fn putting_a_capability_named_with_the_reserved_prefix_is_400_control_an_ordinary_name_is_201(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let reserved = client
+        .put(format!(
+            "http://{addr}/admin/registry/capabilities/kubeclaw_evil"
+        ))
+        .bearer_auth(&token)
+        .json(&capability_json("kubeclaw_evil", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved.status(), 400);
+
+    let ok = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &[]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 201);
+}
+
+/// R3, the catalog credential-id check applied to a capability manifest --
+/// the same `validation::unknown_credential_ids` call site as the tool
+/// credential-id test above, but `validate_capability_manifest`'s own call
+/// to it. The hook test above always sends `"credentials": []`, so it never
+/// reaches this check. Mutation that must make this fail: delete the
+/// `validation::unknown_credential_ids` check in
+/// `validate_capability_manifest`.
+#[tokio::test]
+async fn putting_a_capability_with_an_unknown_credential_id_is_400_control_a_known_id_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&["echo-passthrough"])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let unknown = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["typo-cred"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400);
+
+    let known = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(known.status(), 201);
+}
+
+/// R7: deleting a still-referenced channel manifest is 409, and the row
+/// survives (proven by a subsequent successful GET). Mutation that must
+/// make this fail: in `delete_channel_route`, change
+/// `Err(StatusCode::CONFLICT)` to `Err(StatusCode::INTERNAL_SERVER_ERROR)`.
+#[tokio::test]
+async fn deleting_a_still_referenced_channel_is_409_and_the_row_survives() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let body = serde_json::json!({
+        "type": "http", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-http@sha256:{REAL_DIGEST}"),
+        "credential_mode": "brokered", "verification": "none",
+        "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+    });
+    let put = client
+        .put(format!("http://{addr}/admin/registry/channels/http"))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ('http-main', 'http', '{}'::jsonb)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let delete = client
+        .delete(format!("http://{addr}/admin/registry/channels/http"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 409);
+
+    let survives = client
+        .get(format!("http://{addr}/admin/registry/channels/http"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        survives.status(),
+        200,
+        "the row must survive a refused delete"
+    );
+}
+
+fn channel_json(type_: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
+        "credential_mode": "brokered", "verification": "none",
+        "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+    })
+}
+
+/// R5, the gap `each_per_kind_grant_gates_only_its_own_kind_and_admin_star_
+/// gates_all_three` above leaves open: that test only exercises the three
+/// PUT routes. GET-single, LIST and DELETE (9 routes total: 3 kinds x 3
+/// route shapes) call `require_admin_grant` too, but nothing proved it --
+/// deleting that call from any one of them would have passed every test in
+/// this file until now, because every read/delete test seeds a principal
+/// holding the matching grant and never tries a wrong one.
+///
+/// Table-driven over the 3 kinds: for each, a principal holding only a
+/// DIFFERENT kind's grant is refused GET-single/LIST/DELETE with 403, and
+/// the identical request with the RIGHT kind's grant (same principal set
+/// created once up front, same tokens reused throughout) succeeds --
+/// 200 for GET/LIST, 204 for DELETE. DELETE runs last per kind since it
+/// consumes the fixture row; the 403 attempt is checked first (row must
+/// still exist), then the 204 attempt actually removes it.
+///
+/// Mutation-verified directly against the handlers (not just described
+/// here): temporarily deleting the `require_admin_grant` call from
+/// `get_tool_route`, from `list_capabilities_route`, and from
+/// `delete_channel_route` each made this test fail (see the implementation
+/// report for the exact failing assertions).
+#[tokio::test]
+async fn read_list_and_delete_routes_each_require_their_own_kinds_grant_not_a_different_kinds() {
+    let (pool, _c) = test_pool().await;
+
+    let superadmin = seed_local_user(&pool, "superadmin", "super password 123").await;
+    grant(&pool, &superadmin, "admin", "admin:*").await;
+    let tools_admin = seed_local_user(&pool, "tools-admin", "tools password 123").await;
+    grant(&pool, &tools_admin, "admin", "admin:tools").await;
+    let capabilities_admin =
+        seed_local_user(&pool, "capabilities-admin", "capabilities password 123").await;
+    grant(&pool, &capabilities_admin, "admin", "admin:capabilities").await;
+    let channels_admin = seed_local_user(&pool, "channels-admin", "channels password 123").await;
+    grant(&pool, &channels_admin, "admin", "admin:channels").await;
+
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let super_token = login(&client, addr, "superadmin", "super password 123").await;
+    let tools_token = login(&client, addr, "tools-admin", "tools password 123").await;
+    let capabilities_token = login(
+        &client,
+        addr,
+        "capabilities-admin",
+        "capabilities password 123",
+    )
+    .await;
+    let channels_token = login(&client, addr, "channels-admin", "channels password 123").await;
+
+    // Seed one manifest of each kind via the superadmin -- `admin:*`
+    // covering every kind's PUT is proven by the test above; reusing it
+    // here to set up fixtures is not what this test is about.
+    for (segment, body) in [
+        ("tools", tool_json("http_get", &[])),
+        ("capabilities", capability_json("echo", &[])),
+        ("channels", channel_json("http")),
+    ] {
+        let resp = client
+            .put(format!(
+                "http://{addr}/admin/registry/{segment}/{}",
+                body["name"].as_str().or(body["type"].as_str()).unwrap()
+            ))
+            .bearer_auth(&super_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            201,
+            "seeding {segment} fixture: {:?}",
+            resp.text().await
+        );
+    }
+
+    struct Case<'a> {
+        kind: &'a str,
+        segment: &'a str,
+        name: &'a str,
+        right_token: &'a str,
+        wrong_token: &'a str,
+    }
+
+    let cases = [
+        Case {
+            kind: "tools",
+            segment: "tools",
+            name: "http_get",
+            right_token: &tools_token,
+            // A capabilities-only grant must not reach the tools routes.
+            wrong_token: &capabilities_token,
+        },
+        Case {
+            kind: "capabilities",
+            segment: "capabilities",
+            name: "echo",
+            right_token: &capabilities_token,
+            // A channels-only grant must not reach the capabilities routes.
+            wrong_token: &channels_token,
+        },
+        Case {
+            kind: "channels",
+            segment: "channels",
+            name: "http",
+            right_token: &channels_token,
+            // A tools-only grant must not reach the channels routes.
+            wrong_token: &tools_token,
+        },
+    ];
+
+    for c in &cases {
+        // GET single.
+        let get_wrong = client
+            .get(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.wrong_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_wrong.status(),
+            403,
+            "{}: GET single must refuse a different kind's grant",
+            c.kind
+        );
+        let get_right = client
+            .get(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.right_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_right.status(),
+            200,
+            "{}: GET single must succeed with its own kind's grant",
+            c.kind
+        );
+
+        // LIST.
+        let list_wrong = client
+            .get(format!("http://{addr}/admin/registry/{}", c.segment))
+            .bearer_auth(c.wrong_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            list_wrong.status(),
+            403,
+            "{}: LIST must refuse a different kind's grant",
+            c.kind
+        );
+        let list_right = client
+            .get(format!("http://{addr}/admin/registry/{}", c.segment))
+            .bearer_auth(c.right_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            list_right.status(),
+            200,
+            "{}: LIST must succeed with its own kind's grant",
+            c.kind
+        );
+
+        // DELETE: wrong grant first (row must survive), then right grant
+        // (actually deletes).
+        let delete_wrong = client
+            .delete(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.wrong_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            delete_wrong.status(),
+            403,
+            "{}: DELETE must refuse a different kind's grant",
+            c.kind
+        );
+        let delete_right = client
+            .delete(format!(
+                "http://{addr}/admin/registry/{}/{}",
+                c.segment, c.name
+            ))
+            .bearer_auth(c.right_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            delete_right.status(),
+            204,
+            "{}: DELETE must succeed with its own kind's grant",
+            c.kind
+        );
+    }
+}

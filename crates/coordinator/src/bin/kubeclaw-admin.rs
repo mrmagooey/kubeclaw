@@ -15,6 +15,7 @@
 
 use std::io::Read;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -57,6 +58,32 @@ enum Command {
     LinkIdentity(LinkIdentityArgs),
     /// Unlink a channel identity. Requires the `admin:users` grant.
     UnlinkIdentity(UnlinkIdentityArgs),
+    /// Register (PUT, upsert by name/type), inspect (GET/LIST) or remove
+    /// (DELETE) a tool, capability or channel manifest (registry cycle 1).
+    /// Requires the matching admin:{tools,capabilities,channels} grant.
+    Registry(RegistryArgs),
+    /// Create a local user, or set/reset one's password (A16). Requires
+    /// admin:users. `create` needs no escalation guard -- a brand-new user
+    /// starts with zero grants -- but `set-password` is guarded (A10): the
+    /// actor must already dominate the target's effective grants, since
+    /// resetting a password is exactly as much an impersonation path as
+    /// linking a channel identity to that user.
+    User(UserArgs),
+    /// Register (PUT), inspect (GET/LIST) or remove (DELETE) a role's
+    /// permission set (A5/A6). Requires admin:roles. PUT and DELETE are both
+    /// escalation-guarded (A9): the actor must dominate every permission the
+    /// role would hold (PUT: the post-write set; DELETE: the current one).
+    Role(RoleArgs),
+    /// Create, remove or list role bindings (A7). Requires admin:roles.
+    /// Create and delete are both escalation-guarded (A9) against the
+    /// target role's permission set, uniformly across every subject kind.
+    Binding(BindingArgs),
+    /// Register (PUT, upsert), inspect (GET/LIST), remove (DELETE) or
+    /// rotate the credential of (ROTATE-CREDENTIAL) a channel instance
+    /// (A2/A4). Requires admin:channel_instances. A credential is minted
+    /// and printed ONLY on create (PUT of a new id) and on rotate; an
+    /// updating PUT never mints or prints one.
+    ChannelInstance(ChannelInstanceArgs),
 }
 
 #[derive(Args)]
@@ -88,6 +115,235 @@ struct UnlinkIdentityArgs {
     subject: String,
     #[command(flatten)]
     token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryArgs {
+    #[command(subcommand)]
+    action: RegistryAction,
+}
+
+#[derive(Subcommand)]
+enum RegistryAction {
+    /// Upsert a manifest by name (tool/capability) or type (channel), read
+    /// from a JSON file. The file's own "name" (tool/capability) or "type"
+    /// (channel) field is what gets PUT to -- it must be present.
+    Put(RegistryPutArgs),
+    /// Fetch a single manifest by name/type.
+    Get(RegistryIdArgs),
+    /// List every registered manifest of this kind.
+    List(RegistryListArgs),
+    /// Remove a manifest by name/type. A channel manifest still referenced
+    /// by a channel_instance is refused (409).
+    Delete(RegistryIdArgs),
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RegistryKind {
+    Tool,
+    Capability,
+    Channel,
+}
+
+impl RegistryKind {
+    /// The URL path segment this kind's routes live under
+    /// (crates/coordinator/src/admin/mod.rs's `router()`).
+    fn url_segment(self) -> &'static str {
+        match self {
+            RegistryKind::Tool => "tools",
+            RegistryKind::Capability => "capabilities",
+            RegistryKind::Channel => "channels",
+        }
+    }
+
+    /// The manifest's own identifying JSON field -- "name" for a tool or
+    /// capability, "type" for a channel (kubeclaw_store::registry's own
+    /// field names, mirrored by the wire schema).
+    fn id_field(self) -> &'static str {
+        match self {
+            RegistryKind::Tool | RegistryKind::Capability => "name",
+            RegistryKind::Channel => "type",
+        }
+    }
+}
+
+#[derive(Args)]
+struct RegistryPutArgs {
+    kind: RegistryKind,
+    /// Path to the manifest JSON file.
+    #[arg(long)]
+    file: std::path::PathBuf,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryIdArgs {
+    kind: RegistryKind,
+    /// The manifest's name (tool/capability) or type (channel).
+    #[arg(long)]
+    name: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct RegistryListArgs {
+    kind: RegistryKind,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct UserArgs {
+    #[command(subcommand)]
+    action: UserAction,
+}
+
+#[derive(Subcommand)]
+enum UserAction {
+    /// Create a local user. Password is optional -- omit
+    /// `--password-stdin` for a channel-only user (reachable only via a
+    /// linked identity, never a local login). There is deliberately no
+    /// argv `--password` flag: a password belongs on stdin or nowhere,
+    /// matching `kubeclaw-store seed`'s posture.
+    Create {
+        #[arg(long)]
+        username: String,
+        /// Read the password from stdin (trimmed of a single trailing
+        /// newline). Omit for a channel-only user.
+        #[arg(long)]
+        password_stdin: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Set (or reset) an existing user's password. Stdin-only, same
+    /// reasoning as `create`.
+    SetPassword {
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct RoleArgs {
+    #[command(subcommand)]
+    action: RoleAction,
+}
+
+#[derive(Subcommand)]
+enum RoleAction {
+    /// Replace a role's permission set atomically, read from a JSON file
+    /// shaped `{"permissions": [{"verb": "...", "resource": "..."}]}`.
+    Put {
+        name: String,
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    Get {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    List(TokenArg),
+    Delete {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct BindingArgs {
+    #[command(subcommand)]
+    action: BindingAction,
+}
+
+#[derive(Subcommand)]
+enum BindingAction {
+    Create {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        subject_kind: String,
+        #[arg(long)]
+        subject: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    Delete {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        subject_kind: String,
+        #[arg(long)]
+        subject: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// `role`/`subject` filter the listing; either, both or neither may be
+    /// given.
+    List {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        subject: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+/// Writes a minted/rotated credential exactly once (A18): to stdout, or to
+/// `--credential-out <file>` with mode 0600 if given. Never both, and never
+/// on stderr or in an error message.
+#[derive(Args)]
+struct CredentialOutArg {
+    #[arg(long)]
+    credential_out: Option<std::path::PathBuf>,
+}
+
+#[derive(Args)]
+struct ChannelInstanceArgs {
+    #[command(subcommand)]
+    action: ChannelInstanceAction,
+}
+
+#[derive(Subcommand)]
+enum ChannelInstanceAction {
+    /// Upsert a channel instance from a JSON file shaped `{"id", "type",
+    /// "config"}`. A credential is minted and printed ONLY on create.
+    Put {
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[command(flatten)]
+        token: TokenArg,
+        #[command(flatten)]
+        credential_out: CredentialOutArg,
+    },
+    Get {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    List(TokenArg),
+    Delete {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Mints and prints a new credential for this instance; the old one is
+    /// invalid immediately.
+    RotateCredential {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+        #[command(flatten)]
+        credential_out: CredentialOutArg,
+    },
 }
 
 /// Exactly one of these two must be supplied -- enforced by clap's
@@ -131,6 +387,48 @@ fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.strip_suffix('/').unwrap_or(base), path)
 }
 
+/// Builds `{base}/admin/registry/{segment}[/{name}]`. `name` comes from a
+/// manifest's own `"name"`/`"type"` field (registry `put`) or an operator's
+/// `--name` flag (`get`/`list`/`delete`) -- both are attacker-reachable
+/// strings, not path syntax, so they must never be spliced into a URL path
+/// directly (a name like `"../capabilities/evil"` must stay one segment
+/// under `segment`'s own route, never reach a sibling kind's route or
+/// escape `/admin/registry` entirely). Delegates to `admin_url` below,
+/// which generalizes this exact segment-push construction (Task 16) --
+/// kept as its own named function since every call site names its
+/// two/three registry-shaped arguments (`segment`, `name`) rather than
+/// building a `&[&str]` slice inline.
+fn registry_url(base: &str, segment: &str, name: Option<&str>) -> anyhow::Result<reqwest::Url> {
+    match name {
+        Some(name) => admin_url(base, &["registry", segment, name]),
+        None => admin_url(base, &["registry", segment]),
+    }
+}
+
+/// Builds `{base}/admin/{segments[0]}/{segments[1]}/...`, appending each
+/// element of `segments` via `Url::path_segments_mut().push(..)` -- same
+/// rationale as `registry_url` above: a role name, username or
+/// channel-instance id is attacker-reachable data (an operator's `--name`/
+/// `--username`/positional id, or a value pulled out of a manifest file),
+/// never path syntax, so it must never be spliced into a URL path via
+/// `format!`. `push()` treats each element as one opaque, percent-encoded
+/// segment ('/' becomes `%2F`) and never special-cases `.`/`..`, so a value
+/// like `"../roles/admin"` stays a single segment under its own route and
+/// can never reach a sibling route or escape `/admin` entirely.
+fn admin_url(base: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base).with_context(|| format!("parsing --url {base:?}"))?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("--url {base:?} cannot be a base for a path"))?;
+        path_segments.push("admin");
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
 /// Trims exactly one trailing newline, matching `kubeclaw-store`'s
 /// `--admin-password-stdin` handling: `"x\n"` -> `"x"`, `"x"` -> `"x"`,
 /// `"x\n\n"` -> `"x\n"` (only the last newline goes).
@@ -147,6 +445,14 @@ fn render_users(users: &[UserSummary]) -> String {
         .iter()
         .map(|u| format!("{}\t{}\t{}\n", u.id, u.username, u.status))
         .collect()
+}
+
+/// Pretty-prints a manifest (or list of manifests) response body as
+/// indented JSON -- there is no fixed column set to tabulate the way
+/// `render_users` does (three different shapes across the three kinds), so
+/// this is the honest rendering.
+fn render_manifest_json(body: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }
 
 /// The `POST /authenticate` body for a local account. A function, not an
@@ -244,6 +550,102 @@ fn unlink_identity_error_message(status: reqwest::StatusCode, body: &str) -> Str
         "no such link".to_string()
     } else if status == reqwest::StatusCode::BAD_REQUEST {
         INVALID_IDENTITY_REQUEST_MESSAGE.to_string()
+    } else {
+        authenticated_error_message(status, body)
+    }
+}
+
+/// Maps a registry route's (non-2xx) response status to an exit message.
+/// 400's body IS the useful part (the schema/semantic validation failure
+/// naming exactly what was wrong with the manifest), unlike every other
+/// mapped message in this file, which is deliberately generic.
+fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        format!("manifest rejected: {body}")
+    } else if status == reqwest::StatusCode::CONFLICT {
+        "in use: a channel_instance still references this channel manifest; delete it first"
+            .to_string()
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        "not found".to_string()
+    } else {
+        authenticated_error_message(status, body)
+    }
+}
+
+/// Writes a minted/rotated credential exactly once, per A18: to
+/// `--credential-out <file>` (mode 0600, so a shared filesystem never
+/// leaves it world- or group-readable even for an instant), or to stdout
+/// if no file was given. Never both.
+fn output_credential(credential: &str, out: &CredentialOutArg) -> anyhow::Result<()> {
+    match &out.credential_out {
+        Some(path) => {
+            use std::io::Write as _;
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut f = opts
+                .open(path)
+                .with_context(|| format!("opening --credential-out {}", path.display()))?;
+            // `OpenOptionsExt::mode(0o600)` above only applies when this
+            // `open()` call is the one that CREATES the inode. If `path`
+            // already exists -- the normal `rotate-credential
+            // --credential-out <same-file>` workflow, rotating into a file
+            // a previous `put`/`rotate` already created -- the file keeps
+            // whatever mode it already had (e.g. 0644), and `mode()` is
+            // silently a no-op. Explicitly re-chmod the open handle (an
+            // `fchmod` on the fd, not a path-based `chmod` -- no TOCTOU
+            // window against a symlink swap) to 0600 before writing a
+            // single byte, so the credential is never written into a file
+            // readable by anyone but the owner, regardless of the mode the
+            // path had before this call touched it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("chmod 0600 on --credential-out {}", path.display())
+                    })?;
+            }
+            writeln!(f, "{credential}")?;
+        }
+        None => println!("{credential}"),
+    }
+    Ok(())
+}
+
+/// Maps a user/role/binding/channel-instance route's (non-2xx) response
+/// status to an exit message. Unlike `registry_error_message`, a 403 here
+/// can carry a body too: the shared escalation guard (A9/A10, `admin::
+/// escalation::not_dominated`) reports the exact missing grant as text
+/// (e.g. "actor does not hold invoke tool:y"), distinct from a bare missing-
+/// admin-grant 403 (`require_admin_grant`), which carries no body at all.
+/// Showing the body when present, and falling back to a generic message
+/// when it is empty, surfaces the escalation reason to the operator without
+/// inventing text the server never sent.
+fn rbac_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        if body.is_empty() {
+            "rejected".to_string()
+        } else {
+            format!("rejected: {body}")
+        }
+    } else if status == reqwest::StatusCode::FORBIDDEN {
+        if body.is_empty() {
+            "not authorized: this account lacks the required admin grant".to_string()
+        } else {
+            format!("not authorized: {body}")
+        }
+    } else if status == reqwest::StatusCode::CONFLICT {
+        if body.is_empty() {
+            "conflict".to_string()
+        } else {
+            format!("conflict: {body}")
+        }
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        "not found".to_string()
     } else {
         authenticated_error_message(status, body)
     }
@@ -384,6 +786,370 @@ async fn run() -> anyhow::Result<()> {
                 anyhow::bail!(unlink_identity_error_message(status, &body));
             }
         }
+        Command::Registry(RegistryArgs { action }) => match action {
+            RegistryAction::Put(RegistryPutArgs {
+                kind,
+                file,
+                token: TokenArg { token },
+            }) => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading manifest file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let id_field = kind.id_field();
+                let id = body[id_field]
+                    .as_str()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("manifest file has no string {id_field:?} field")
+                    })?
+                    .to_string();
+                let resp = client
+                    .put(registry_url(&cli.url, kind.url_segment(), Some(&id))?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+            }
+            RegistryAction::Get(RegistryIdArgs {
+                kind,
+                name,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .get(registry_url(&cli.url, kind.url_segment(), Some(&name))?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                    .context("parsing registry GET response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            RegistryAction::List(RegistryListArgs {
+                kind,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .get(registry_url(&cli.url, kind.url_segment(), None)?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                    .context("parsing registry LIST response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            RegistryAction::Delete(RegistryIdArgs {
+                kind,
+                name,
+                token: TokenArg { token },
+            }) => {
+                let resp = client
+                    .delete(registry_url(&cli.url, kind.url_segment(), Some(&name))?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+            }
+        },
+        Command::User(UserArgs { action }) => match action {
+            UserAction::Create {
+                username,
+                password_stdin,
+                token: TokenArg { token },
+            } => {
+                let password = if password_stdin {
+                    Some(read_password_stdin()?)
+                } else {
+                    None
+                };
+                let resp = client
+                    .post(admin_url(&cli.url, &["users"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "username": username, "password": password }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            UserAction::SetPassword {
+                username,
+                token: TokenArg { token },
+            } => {
+                let password = read_password_stdin()?;
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "password"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "password": password }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+        },
+        Command::Role(RoleArgs { action }) => match action {
+            RoleAction::Put {
+                name,
+                file,
+                token: TokenArg { token },
+            } => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading role file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let resp = client
+                    .put(admin_url(&cli.url, &["roles", &name])?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &response_body));
+                }
+            }
+            RoleAction::Get {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["roles", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            RoleAction::List(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["roles"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            RoleAction::Delete {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["roles", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+        },
+        Command::Binding(BindingArgs { action }) => match action {
+            BindingAction::Create {
+                role,
+                subject_kind,
+                subject,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["bindings"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({
+                        "role": role, "subject_kind": subject_kind, "subject": subject
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            BindingAction::Delete {
+                role,
+                subject_kind,
+                subject,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["bindings"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({
+                        "role": role, "subject_kind": subject_kind, "subject": subject
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            BindingAction::List {
+                role,
+                subject,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["bindings"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(r) = &role {
+                        q.append_pair("role", r);
+                    }
+                    if let Some(s) = &subject {
+                        q.append_pair("subject", s);
+                    }
+                }
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
+        Command::ChannelInstance(ChannelInstanceArgs { action }) => match action {
+            ChannelInstanceAction::Put {
+                file,
+                token: TokenArg { token },
+                credential_out,
+            } => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading channel-instance file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let id = body["id"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("channel-instance file has no string \"id\" field")
+                    })?
+                    .to_string();
+                let resp = client
+                    .put(admin_url(&cli.url, &["channel-instances", &id])?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &response_body));
+                }
+                // Only a CREATE (201) mints a credential; an UPDATE (200)
+                // carries no body at all -- never attempt to parse one.
+                if status == reqwest::StatusCode::CREATED {
+                    let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                        .context("parsing channel-instance create response")?;
+                    let credential = parsed["credential"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("create response carried no credential"))?;
+                    output_credential(credential, &credential_out)?;
+                }
+            }
+            ChannelInstanceAction::Get {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["channel-instances", &id])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ChannelInstanceAction::List(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["channel-instances"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ChannelInstanceAction::Delete {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["channel-instances", &id])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            ChannelInstanceAction::RotateCredential {
+                id,
+                token: TokenArg { token },
+                credential_out,
+            } => {
+                let resp = client
+                    .post(admin_url(
+                        &cli.url,
+                        &["channel-instances", &id, "credential"],
+                    )?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                    .context("parsing rotate-credential response")?;
+                let credential = parsed["credential"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("rotate response carried no credential"))?;
+                output_credential(credential, &credential_out)?;
+            }
+        },
     }
 
     Ok(())
@@ -429,6 +1195,37 @@ mod tests {
             join_url("http://host:9002", "/admin/users"),
             "http://host:9002/admin/users"
         );
+    }
+
+    /// R-g regression: a manifest name containing '/' or "../" must stay a
+    /// single, opaque, percent-encoded path segment under `tools/` -- never
+    /// interpreted as extra path separators or a parent-directory hop that
+    /// could reach `/admin/registry/capabilities/...` from a `tools`-only
+    /// request. Mutation that must make this fail: revert `registry_url` to
+    /// building the path with `format!("/admin/registry/{segment}/{name}")`.
+    #[test]
+    fn registry_url_keeps_a_slash_or_dotdot_containing_name_as_one_encoded_segment() {
+        let url = registry_url("http://host:9002", "tools", Some("evil/../capabilities/x"))
+            .expect("valid base url");
+        let segments: Vec<&str> = url.path_segments().expect("url is a base").collect();
+        assert_eq!(
+            segments,
+            ["admin", "registry", "tools", "evil%2F..%2Fcapabilities%2Fx"],
+            "the name must remain exactly one segment after 'tools', not be split or normalised: {url}"
+        );
+
+        // Positive control: an ordinary name is unaffected.
+        let ok = registry_url("http://host:9002", "tools", Some("http_get")).unwrap();
+        assert_eq!(
+            ok.as_str(),
+            "http://host:9002/admin/registry/tools/http_get"
+        );
+    }
+
+    #[test]
+    fn registry_url_with_no_name_builds_the_list_route() {
+        let url = registry_url("http://host:9002", "capabilities", None).unwrap();
+        assert_eq!(url.as_str(), "http://host:9002/admin/registry/capabilities");
     }
 
     #[test]
@@ -567,5 +1364,332 @@ mod tests {
                 "id_token": "a.b.c",
             })
         );
+    }
+
+    #[test]
+    fn registry_kind_maps_to_the_right_url_segment_and_id_field() {
+        assert_eq!(RegistryKind::Tool.url_segment(), "tools");
+        assert_eq!(RegistryKind::Tool.id_field(), "name");
+        assert_eq!(RegistryKind::Capability.url_segment(), "capabilities");
+        assert_eq!(RegistryKind::Capability.id_field(), "name");
+        assert_eq!(RegistryKind::Channel.url_segment(), "channels");
+        // The property under test: channel's id field is "type", not
+        // "name" -- the one place the three kinds genuinely differ.
+        assert_eq!(RegistryKind::Channel.id_field(), "type");
+    }
+
+    #[test]
+    fn a_400_on_a_registry_command_surfaces_the_response_body_not_a_generic_message() {
+        let msg = registry_error_message(reqwest::StatusCode::BAD_REQUEST, "name: reserved prefix");
+        assert!(
+            msg.contains("name: reserved prefix"),
+            "the validation failure text must reach the operator: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_409_on_a_registry_delete_names_the_in_use_reason() {
+        let msg = registry_error_message(reqwest::StatusCode::CONFLICT, "ignored");
+        assert!(msg.contains("channel_instance"));
+    }
+
+    #[test]
+    fn registry_put_requires_kind_file_and_a_token_source() {
+        assert!(
+            Cli::try_parse_from([
+                "kubeclaw-admin",
+                "--url",
+                "http://x",
+                "registry",
+                "put",
+                "tool",
+                "--file",
+                "manifest.json",
+            ])
+            .is_err(),
+            "no token source at all must fail to parse"
+        );
+
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "registry",
+            "put",
+            "tool",
+            "--file",
+            "manifest.json",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn admin_url_keeps_a_slash_or_dotdot_containing_id_as_one_encoded_segment() {
+        let url = admin_url("http://host:9002", &["roles", "evil/../users/x"]).expect("valid base");
+        let segments: Vec<&str> = url.path_segments().expect("url is a base").collect();
+        assert_eq!(
+            segments,
+            ["admin", "roles", "evil%2F..%2Fusers%2Fx"],
+            "the id must remain exactly one segment after 'roles', not be split or normalised: {url}"
+        );
+
+        // Positive control: an ordinary id is unaffected.
+        let ok = admin_url("http://host:9002", &["channel-instances", "http-1"]).unwrap();
+        assert_eq!(
+            ok.as_str(),
+            "http://host:9002/admin/channel-instances/http-1"
+        );
+    }
+
+    #[test]
+    fn admin_url_with_no_extra_segments_builds_the_bare_admin_route() {
+        let url = admin_url("http://host:9002", &["bindings"]).unwrap();
+        assert_eq!(url.as_str(), "http://host:9002/admin/bindings");
+    }
+
+    #[test]
+    fn admin_url_supports_multiple_segments_after_the_id_like_set_password() {
+        let url = admin_url("http://host:9002", &["users", "alice", "password"]).unwrap();
+        assert_eq!(url.as_str(), "http://host:9002/admin/users/alice/password");
+    }
+
+    #[test]
+    fn output_credential_with_no_out_arg_is_a_noop_error_free_path() {
+        // stdout printing has no observable return value to assert on
+        // here; this just proves it doesn't error with no file given.
+        let out = CredentialOutArg {
+            credential_out: None,
+        };
+        assert!(output_credential("abc123", &out).is_ok());
+    }
+
+    #[test]
+    fn output_credential_writes_to_the_given_file_with_owner_only_permissions() {
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-admin-cred-out-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out = CredentialOutArg {
+            credential_out: Some(path.clone()),
+        };
+        output_credential("the-plaintext-credential", &out).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.trim(), "the-plaintext-credential");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credential file must be owner-read/write only");
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Fix round 1 regression: `--credential-out` pointed at a file that
+    /// ALREADY EXISTS with a world-readable mode (the normal `rotate-
+    /// credential --credential-out <same file>` workflow, rotating into a
+    /// path a previous `put`/`rotate` created). `OpenOptionsExt::mode`
+    /// only applies when `open()` itself creates the inode, so without an
+    /// explicit re-chmod after opening, the new credential would land in a
+    /// file still readable by everyone. Mutation that must make this fail:
+    /// remove the `f.set_permissions(..0o600..)` call this test guards.
+    #[cfg(unix)]
+    #[test]
+    fn output_credential_forces_an_existing_world_readable_file_down_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-admin-cred-out-preexisting-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "stale junk content from a previous run").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let out = CredentialOutArg {
+            credential_out: Some(path.clone()),
+        };
+        output_credential("the-freshly-rotated-credential", &out).unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            contents.trim(),
+            "the-freshly-rotated-credential",
+            "the stale junk must be gone, replaced by exactly the new credential"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "a pre-existing file's mode must be forced to 0600, not left at whatever it was"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rbac_error_message_400_surfaces_the_response_body() {
+        let msg = rbac_error_message(reqwest::StatusCode::BAD_REQUEST, "\"invoke\" is not valid");
+        assert!(msg.contains("\"invoke\" is not valid"), "{msg}");
+    }
+
+    #[test]
+    fn rbac_error_message_403_with_a_body_surfaces_the_missing_grant() {
+        // The escalation guard's own 403 body, e.g. from role/binding PUT
+        // or set-password -- distinct from a bare missing-admin-grant 403,
+        // which carries no body at all.
+        let msg = rbac_error_message(
+            reqwest::StatusCode::FORBIDDEN,
+            "actor does not hold invoke tool:y",
+        );
+        assert!(msg.contains("actor does not hold invoke tool:y"), "{msg}");
+    }
+
+    #[test]
+    fn rbac_error_message_403_with_no_body_is_the_generic_missing_grant_message() {
+        let msg = rbac_error_message(reqwest::StatusCode::FORBIDDEN, "");
+        assert_eq!(
+            msg,
+            "not authorized: this account lacks the required admin grant"
+        );
+    }
+
+    #[test]
+    fn rbac_error_message_409_surfaces_the_response_body_when_present() {
+        let msg = rbac_error_message(reqwest::StatusCode::CONFLICT, "binding already exists");
+        assert!(msg.contains("binding already exists"), "{msg}");
+    }
+
+    #[test]
+    fn user_create_has_no_argv_password_flag_only_password_stdin() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "user",
+            "create",
+            "--username",
+            "alice",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+
+        // The property under test: no `--password` flag exists on this
+        // subcommand at all -- a password arrives only via stdin, matching
+        // `kubeclaw-store seed`'s posture. This must be a parse error, not
+        // merely ignored.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "user",
+            "create",
+            "--username",
+            "alice",
+            "--password",
+            "hunter2",
+            "--token",
+            "t",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn user_create_requires_a_username_and_a_token() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "user",
+            "create",
+            "--username",
+            "alice",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "user",
+            "create",
+            "--token",
+            "t",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn channel_instance_put_and_rotate_accept_credential_out() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "channel-instance",
+            "put",
+            "--file",
+            "instance.json",
+            "--token",
+            "t",
+            "--credential-out",
+            "/tmp/cred",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "channel-instance",
+            "rotate-credential",
+            "inst-a",
+            "--token",
+            "t",
+            "--credential-out",
+            "/tmp/cred",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn binding_create_requires_role_subject_kind_subject_and_a_token() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "binding",
+            "create",
+            "--role",
+            "r",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "s",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "binding",
+            "create",
+            "--role",
+            "r",
+            "--token",
+            "t",
+        ])
+        .is_err());
     }
 }

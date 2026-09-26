@@ -1,0 +1,77 @@
+//! Startup catalog-drift check (spec R3, accepted risk 3): the broker
+//! `Catalog` is a ConfigMap loaded once at process start, so an operator
+//! edit that removes a credential id a REGISTERED manifest still declares
+//! cannot be caught by the registry's own validation (that only runs at
+//! `put` time, against whatever catalog was loaded then). This warns at
+//! startup instead of refusing to start -- a catalog edit must not brick
+//! the coordinator; the degraded behaviour is that the affected tool/
+//! capability stays visible and its broker call is refused (no secret is
+//! ever exposed either way).
+
+use kubeclaw_broker::Catalog;
+use sqlx::PgPool;
+
+/// One registered manifest's reference to a credential id the currently
+/// loaded catalog does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftedCredential {
+    pub kind: &'static str,
+    pub name: String,
+    pub credential_id: String,
+}
+
+/// Queries every `tool_manifest`/`capability_manifest` row (channel
+/// manifests have no `credentials` column) and returns every
+/// `(kind, name, credential_id)` triple whose `credential_id` is not
+/// present in `catalog`. Pure query + compare, no logging -- kept separate
+/// from `log_catalog_drift` so a test can assert on the data without
+/// capturing `tracing` output.
+pub async fn find_catalog_drift(
+    pool: &PgPool,
+    catalog: &Catalog,
+) -> anyhow::Result<Vec<DriftedCredential>> {
+    let known: std::collections::HashSet<&str> =
+        catalog.entries.iter().map(|e| e.id.as_str()).collect();
+
+    let mut drifted = Vec::new();
+    for tool in kubeclaw_store::registry::list_tools(pool).await? {
+        for credential_id in &tool.credentials {
+            if !known.contains(credential_id.as_str()) {
+                drifted.push(DriftedCredential {
+                    kind: "tool",
+                    name: tool.name.clone(),
+                    credential_id: credential_id.clone(),
+                });
+            }
+        }
+    }
+    for capability in kubeclaw_store::registry::list_capabilities(pool).await? {
+        for credential_id in &capability.credentials {
+            if !known.contains(credential_id.as_str()) {
+                drifted.push(DriftedCredential {
+                    kind: "capability",
+                    name: capability.name.clone(),
+                    credential_id: credential_id.clone(),
+                });
+            }
+        }
+    }
+    Ok(drifted)
+}
+
+/// Emits one `tracing::warn!` per drifted credential. Never returns an
+/// error and never refuses anything -- by construction, since it has no
+/// `Result` to fail with; `run_server` calling this after
+/// `find_catalog_drift` has already succeeded is what makes "does not
+/// refuse to start" hold.
+pub fn log_catalog_drift(drifted: &[DriftedCredential]) {
+    for d in drifted {
+        tracing::warn!(
+            kind = d.kind,
+            name = %d.name,
+            credential_id = %d.credential_id,
+            "registered manifest references a credential id absent from the loaded catalog; \
+             its broker calls will be refused until either the manifest or the catalog is fixed"
+        );
+    }
+}

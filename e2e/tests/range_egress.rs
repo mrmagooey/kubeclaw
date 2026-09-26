@@ -135,14 +135,8 @@ fn bring_up_broker() -> Result<KeyRing> {
     if !status.success() {
         bail!("kubectl create secret broker-signing-key failed");
     }
-    kubectl(&[
-        "-n",
-        NAMESPACE,
-        "rollout",
-        "restart",
-        "deployment/broker",
-    ])
-    .context("failed to restart the broker Deployment after reseeding its signing key")?;
+    kubectl(&["-n", NAMESPACE, "rollout", "restart", "deployment/broker"])
+        .context("failed to restart the broker Deployment after reseeding its signing key")?;
     kubectl(&[
         "-n",
         NAMESPACE,
@@ -157,7 +151,9 @@ fn bring_up_broker() -> Result<KeyRing> {
 
 fn keyring() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
-    KEYRING.get_or_init(|| bring_up_broker().expect("failed to bring up the broker for range_egress.rs"))
+    KEYRING.get_or_init(|| {
+        bring_up_broker().expect("failed to bring up the broker for range_egress.rs")
+    })
 }
 
 fn mint(credentials: &[&str]) -> Result<String> {
@@ -165,7 +161,12 @@ fn mint(credentials: &[&str]) -> Result<String> {
         .iter()
         .map(|c| CredentialId(c.to_string()))
         .collect();
-    keyring().mint("range-probe-workload", "e2e-principal", &creds, Duration::from_secs(60))
+    keyring().mint(
+        "range-probe-workload",
+        "e2e-principal",
+        &creds,
+        Duration::from_secs(60),
+    )
 }
 
 /// `range-target-ext`'s address, derived live from docker rather than
@@ -304,7 +305,10 @@ fn kubectl_apply(yaml: &str) -> Result<()> {
         .write_all(yaml.as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        bail!("kubectl apply failed: {}", String::from_utf8_lossy(&out.stderr));
+        bail!(
+            "kubectl apply failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     Ok(())
 }
@@ -344,7 +348,9 @@ fn probe_status_code(job_name: &str, url: &str, token: Option<&str>) -> Result<u
     logs.lines()
         .find_map(|l| l.strip_prefix("STATUS="))
         .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| anyhow!("HARNESS_BROKEN: probe Job {job_name} produced no STATUS= line: {logs}"))
+        .ok_or_else(|| {
+            anyhow!("HARNESS_BROKEN: probe Job {job_name} produced no STATUS= line: {logs}")
+        })
 }
 
 fn broker_url(path: &str) -> String {
@@ -403,7 +409,9 @@ spec:
         .lines()
         .find_map(|l| l.strip_prefix("STATUS="))
         .and_then(|s| s.trim().parse().ok())
-        .ok_or_else(|| anyhow!("HARNESS_BROKEN: probe Job {job_name} produced no STATUS= line: {logs}"))?;
+        .ok_or_else(|| {
+            anyhow!("HARNESS_BROKEN: probe Job {job_name} produced no STATUS= line: {logs}")
+        })?;
     let body = logs
         .lines()
         .filter(|l| !l.starts_with("STATUS="))
@@ -423,7 +431,10 @@ fn in_range_and_allowed_port_succeeds() -> Result<()> {
         &broker_url(&format!("/{RANGE_ENTRY}/{ip}:{RANGE_PORT}/get")),
         Some(&token),
     )?;
-    assert_eq!(status, 200, "an approved address/port with a valid token must succeed");
+    assert_eq!(
+        status, 200,
+        "an approved address/port with a valid token must succeed"
+    );
     // Not just a bare 2xx: go-httpbin's `/get` echoes the request's `url`
     // field back verbatim, naming the exact address/port it was reached
     // on -- proving this 200 actually came from range-target-ext and not
@@ -445,7 +456,10 @@ fn in_range_but_unlisted_port_is_denied() -> Result<()> {
         &broker_url(&format!("/{RANGE_ENTRY}/{ip}:9999/get")),
         Some(&token),
     )?;
-    assert_eq!(status, 403, "a port outside the entry's ports list must be denied");
+    assert_eq!(
+        status, 403,
+        "a port outside the entry's ports list must be denied"
+    );
     Ok(())
 }
 
@@ -458,7 +472,10 @@ fn out_of_range_address_is_denied() -> Result<()> {
         &broker_url(&format!("/{RANGE_ENTRY}/10.96.0.1:{RANGE_PORT}/get")),
         Some(&token),
     )?;
-    assert_eq!(status, 403, "an address outside the entry's cidr must be denied");
+    assert_eq!(
+        status, 403,
+        "an address outside the entry's cidr must be denied"
+    );
     Ok(())
 }
 
@@ -470,7 +487,10 @@ fn missing_or_wrong_token_is_denied() -> Result<()> {
         &broker_url(&format!("/{RANGE_ENTRY}/{ip}:{RANGE_PORT}/get")),
         None,
     )?;
-    assert_eq!(no_token_status, 401, "no token on a Range route must be unauthorized");
+    assert_eq!(
+        no_token_status, 401,
+        "no token on a Range route must be unauthorized"
+    );
 
     let wrong_token = mint(&["echo-passthrough"])?; // a real, valid token — for a different entry
     let wrong_status = probe_status_code(
@@ -478,7 +498,10 @@ fn missing_or_wrong_token_is_denied() -> Result<()> {
         &broker_url(&format!("/{RANGE_ENTRY}/{ip}:{RANGE_PORT}/get")),
         Some(&wrong_token),
     )?;
-    assert_eq!(wrong_status, 403, "a token not naming this entry must be forbidden");
+    assert_eq!(
+        wrong_status, 403,
+        "a token not naming this entry must be forbidden"
+    );
 
     // Positive control, in the same test: the same address/port with the
     // right token succeeds — otherwise "denied" here could just mean
@@ -535,7 +558,10 @@ fn postgres_cluster_ip_is_denied() -> Result<()> {
         &broker_url(&format!("/{RANGE_ENTRY}/{pg_ip}:{RANGE_PORT}/get")),
         Some(&token),
     )?;
-    assert_eq!(status, 403, "the live cluster's Postgres ClusterIP must be denied");
+    assert_eq!(
+        status, 403,
+        "the live cluster's Postgres ClusterIP must be denied"
+    );
     Ok(())
 }
 
@@ -579,7 +605,10 @@ fn a_redirect_to_an_internal_address_is_not_followed() -> Result<()> {
         urlencoding_minimal(&target)
     ));
     let status = probe_status_code("range-redirect", &redirect_url, Some(&token))?;
-    assert_eq!(status, 302, "the broker must return the upstream's 3xx unfollowed");
+    assert_eq!(
+        status, 302,
+        "the broker must return the upstream's 3xx unfollowed"
+    );
 
     let hits_after_redirect = echo_upstream_non_probe_hits();
     assert_eq!(
@@ -761,7 +790,14 @@ fn broker_refuses_to_start_without_declared_internal_ranges() -> Result<()> {
 
     // Positive control: with the setting restored, the broker starts fine
     // and a normal request succeeds again.
-    let status = probe_status_code("range-restart-control", &broker_url("/echo-passthrough/get"), None)?;
-    assert_eq!(status, 200, "the broker must recover once KUBECLAW_INTERNAL_RANGES is restored");
+    let status = probe_status_code(
+        "range-restart-control",
+        &broker_url("/echo-passthrough/get"),
+        None,
+    )?;
+    assert_eq!(
+        status, 200,
+        "the broker must recover once KUBECLAW_INTERNAL_RANGES is restored"
+    );
     Ok(())
 }

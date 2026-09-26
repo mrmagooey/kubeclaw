@@ -45,7 +45,7 @@ async fn insert_channel(pool: &PgPool, id: &str) {
     sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)")
         .bind(&ty).bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
         .execute(pool).await.expect("insert channel_manifest");
-    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) VALUES ($1, $2, '{}'::jsonb, NULL, NULL)")
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
         .bind(id)
         .bind(&ty)
         .execute(pool)
@@ -117,6 +117,9 @@ async fn exhausting_one_kind_bucket_denies_only_that_kind_for_that_principal() {
         QuotaDecision::Allow => {
             panic!("a zero-refill bucket with capacity 1 must deny its second consumption")
         }
+        QuotaDecision::AnonymousDenied => {
+            panic!("alice is a named principal, not the anonymous fail-closed carve-out")
+        }
     }
 
     // Positive control: a different kind, with its own untouched bucket,
@@ -161,6 +164,9 @@ async fn a_missing_bucket_is_unrestricted_while_an_existing_bucket_for_the_same_
     {
         QuotaDecision::Exceeded { .. } => {}
         QuotaDecision::Allow => panic!("an exhausted, zero-refill schedule_fire bucket must deny"),
+        QuotaDecision::AnonymousDenied => {
+            panic!("bob is a named principal, not the anonymous fail-closed carve-out")
+        }
     }
 }
 
@@ -192,6 +198,9 @@ async fn a_spammy_channel_bucket_cannot_exhaust_a_principals_own_budget_and_deni
         QuotaDecision::Exceeded { .. } => {}
         QuotaDecision::Allow => {
             panic!("an exhausted channel bucket must deny even a well-funded principal")
+        }
+        QuotaDecision::AnonymousDenied => {
+            panic!("carol is a named principal, not the anonymous fail-closed carve-out")
         }
     }
     // Positive control for atomicity: the denied call must not have

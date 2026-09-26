@@ -5,10 +5,11 @@
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
 
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use kubeclaw_broker::Catalog;
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::identity;
 use kubeclaw_store::PrincipalId;
@@ -20,6 +21,64 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::auth::{Authenticator, Credentials, Principal};
+use crate::channel::registry::ConnectionRegistry;
+
+mod binding_routes;
+pub mod catalog_drift;
+mod channel_instance_routes;
+pub(crate) mod escalation;
+mod registry_routes;
+mod role_routes;
+mod user_routes;
+mod validation;
+
+/// (fu-4, review follow-up) A drop-in replacement for `axum::Json<T>` on
+/// every admin route: axum's own `JsonRejection` renders a 400 whose body
+/// echoes the specific offending token verbatim (e.g. `{"password":
+/// 12345678901234}` -- a number where a string was expected -- produces a
+/// body containing `12345678901234`). Fine for a debugging tool, not fine
+/// for a surface whose bodies can carry a password. This maps ANY
+/// `JsonRejection` to a flat 400 with a fixed, generic body instead, and is
+/// used in place of `Json<T>` in every admin route that takes one.
+pub(crate) struct AdminJson<T>(pub(crate) T);
+
+#[async_trait::async_trait]
+impl<T, S> FromRequest<S> for AdminJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, String);
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => {
+                // (fu-e4, review follow-up) Debug-level, and naming only
+                // the rejection KIND (its axum variant) -- never the
+                // rejection's own `Display`/`Debug` text, which for
+                // `JsonDataError`/`JsonSyntaxError` wraps `serde_json`'s
+                // message and can echo back fragments of the offending
+                // request body (this struct's own doc comment describes
+                // exactly that leak for the *response* body; the same
+                // value must not leak into the log either).
+                let kind = match &rejection {
+                    axum::extract::rejection::JsonRejection::JsonDataError(_) => "json_data_error",
+                    axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => {
+                        "json_syntax_error"
+                    }
+                    axum::extract::rejection::JsonRejection::MissingJsonContentType(_) => {
+                        "missing_json_content_type"
+                    }
+                    axum::extract::rejection::JsonRejection::BytesRejection(_) => "bytes_rejection",
+                    _ => "unknown",
+                };
+                tracing::debug!(kind, "admin json body rejected");
+                Err((StatusCode::BAD_REQUEST, "invalid JSON body".to_string()))
+            }
+        }
+    }
+}
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
@@ -72,6 +131,14 @@ pub struct AdminState {
     pub authenticator: Arc<dyn Authenticator>,
     pub policy: Arc<dyn PolicyEngine>,
     pub pool: sqlx::PgPool,
+    pub catalog: Arc<Catalog>,
+    /// (W2, review follow-up) The SAME `ConnectionRegistry` the gRPC
+    /// `ChannelService` uses -- not a second, independent one. This is what
+    /// lets `channel_instance_routes::rotate_channel_instance_credential_route`/
+    /// `delete_channel_instance_route` force a live session to end: there is
+    /// exactly one registry per coordinator process, and the admin surface
+    /// and the channel gRPC service both hold their own `Arc` clone of it.
+    pub connections: Arc<ConnectionRegistry>,
     sessions: SessionStore,
 }
 
@@ -80,11 +147,15 @@ impl AdminState {
         authenticator: Arc<dyn Authenticator>,
         policy: Arc<dyn PolicyEngine>,
         pool: sqlx::PgPool,
+        catalog: Arc<Catalog>,
+        connections: Arc<ConnectionRegistry>,
     ) -> Self {
         Self {
             authenticator,
             policy,
             pool,
+            catalog,
+            connections,
             sessions: SessionStore::default(),
         }
     }
@@ -93,11 +164,75 @@ impl AdminState {
 pub fn router(state: Arc<AdminState>) -> Router {
     Router::new()
         .route("/authenticate", post(authenticate))
-        .route("/admin/users", get(list_users))
+        .route(
+            "/admin/users",
+            get(list_users).post(user_routes::create_user_route),
+        )
+        .route(
+            "/admin/users/:username/password",
+            post(user_routes::set_password_route),
+        )
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
             post(link_identity_route).delete(unlink_identity_route),
+        )
+        .route(
+            "/admin/registry/tools",
+            get(registry_routes::list_tools_route),
+        )
+        .route(
+            "/admin/registry/tools/:name",
+            put(registry_routes::put_tool_route)
+                .get(registry_routes::get_tool_route)
+                .delete(registry_routes::delete_tool_route),
+        )
+        .route(
+            "/admin/registry/capabilities",
+            get(registry_routes::list_capabilities_route),
+        )
+        .route(
+            "/admin/registry/capabilities/:name",
+            put(registry_routes::put_capability_route)
+                .get(registry_routes::get_capability_route)
+                .delete(registry_routes::delete_capability_route),
+        )
+        .route(
+            "/admin/registry/channels",
+            get(registry_routes::list_channels_route),
+        )
+        .route(
+            "/admin/registry/channels/:name",
+            put(registry_routes::put_channel_route)
+                .get(registry_routes::get_channel_route)
+                .delete(registry_routes::delete_channel_route),
+        )
+        .route(
+            "/admin/channel-instances",
+            get(channel_instance_routes::list_channel_instances_route),
+        )
+        .route(
+            "/admin/channel-instances/:id",
+            put(channel_instance_routes::put_channel_instance_route)
+                .get(channel_instance_routes::get_channel_instance_route)
+                .delete(channel_instance_routes::delete_channel_instance_route),
+        )
+        .route(
+            "/admin/channel-instances/:id/credential",
+            post(channel_instance_routes::rotate_channel_instance_credential_route),
+        )
+        .route("/admin/roles", get(role_routes::list_roles_route))
+        .route(
+            "/admin/roles/:name",
+            put(role_routes::put_role_route)
+                .get(role_routes::get_role_route)
+                .delete(role_routes::delete_role_route),
+        )
+        .route(
+            "/admin/bindings",
+            post(binding_routes::create_binding_route)
+                .delete(binding_routes::delete_binding_route)
+                .get(binding_routes::list_bindings_route),
         )
         .with_state(state)
 }
@@ -114,7 +249,7 @@ struct AuthenticateResponse {
 /// stringifies whatever the failing check said) ever reaches the wire.
 async fn authenticate(
     State(state): State<Arc<AdminState>>,
-    Json(creds): Json<Credentials>,
+    AdminJson(creds): AdminJson<Credentials>,
 ) -> Result<Json<AuthenticateResponse>, StatusCode> {
     let Principal::User(id) = state
         .authenticator
@@ -252,10 +387,38 @@ fn is_bad_request(e: &anyhow::Error) -> bool {
 async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(req): Json<LinkIdentityRequest>,
+    AdminJson(req): AdminJson<LinkIdentityRequest>,
 ) -> Result<StatusCode, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
+
+    // A10: target-user escalation guard. Resolve the target user (if any --
+    // an unknown username is left to identity::link_identity's own
+    // UnknownUsername -> 404 mapping below, unchanged) BEFORE linking:
+    // linking your own channel identity to a user you do not dominate is
+    // exactly the impersonation path A10 exists to close.
+    let target_id: Option<Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(&req.username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(target_id) = target_id {
+        let actor_grants = state
+            .policy
+            .effective_grants(principal)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let target_grants = state
+            .policy
+            .effective_grants(PrincipalId(target_id))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+            escalation::log_refusal(principal, "user", &req.username, "link_identity", &err);
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
 
     match identity::link_identity(&state.pool, &req.provider, &req.subject, &req.username).await {
         Ok(outcome) => {
@@ -267,13 +430,22 @@ async fn link_identity_route(
                 identity::LinkOutcome::Linked => "linked",
                 identity::LinkOutcome::AlreadyLinked => "already_linked",
             };
+            // (fu-e1, review follow-up) `provider`/`subject`/`username` are
+            // `?` (Debug), not `%`: `identity::link_identity` only checks
+            // these for emptiness (`require_nonempty`) and NUL-scrubs them
+            // -- there is no charset restriction, and `username` can be an
+            // OIDC-provisioned `format!("{provider}:{subject}")` built from
+            // an unrestricted verified-claim `subject` (see
+            // `resolve_or_provision_oidc`'s own doc comment). None of the
+            // three is guaranteed free of control characters even on this
+            // success path.
             tracing::info!(
                 admin = %principal.0,
                 action = "link_identity",
                 outcome = outcome_str,
-                provider = %req.provider,
-                subject = %req.subject,
-                username = %req.username,
+                provider = ?req.provider,
+                subject = ?req.subject,
+                username = ?req.username,
                 "admin identity link"
             );
             match outcome {
@@ -299,19 +471,52 @@ struct UnlinkIdentityRequest {
 async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(req): Json<UnlinkIdentityRequest>,
+    AdminJson(req): AdminJson<UnlinkIdentityRequest>,
 ) -> Result<StatusCode, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:users").await?;
 
+    // A10, symmetric with link_identity_route: resolve who this (provider,
+    // subject) currently links to (if anyone -- no link means nothing to
+    // guard, identity::unlink_identity's own `Ok(false)` -> 404 mapping
+    // below is unchanged) and require the actor to dominate them before the
+    // link is removed.
+    if let Some(target_id) =
+        kubeclaw_store::resolve_principal(&state.pool, &req.provider, &req.subject)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        let actor_grants = state
+            .policy
+            .effective_grants(principal)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let target_grants = state
+            .policy
+            .effective_grants(target_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+            escalation::log_refusal(
+                principal,
+                "user",
+                &target_id.0.to_string(),
+                "unlink_identity",
+                &err,
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
     match identity::unlink_identity(&state.pool, &req.provider, &req.subject).await {
         Ok(true) => {
+            // (fu-e1) same reasoning as `link_identity_route`'s log line.
             tracing::info!(
                 admin = %principal.0,
                 action = "unlink_identity",
                 outcome = "unlinked",
-                provider = %req.provider,
-                subject = %req.subject,
+                provider = ?req.provider,
+                subject = ?req.subject,
                 "admin identity unlink"
             );
             Ok(StatusCode::NO_CONTENT)

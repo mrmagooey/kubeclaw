@@ -92,7 +92,7 @@ pub async fn handle_schedule_turn(
     // otherwise a model holding this tool could create unbounded recurring
     // work at zero marginal cost to itself. Checked before anything else in
     // this handler so a principal over quota never even gets a row written.
-    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+    match quota::check_and_consume(
         pool,
         &ctx.principal,
         Some(&ctx.channel_instance),
@@ -100,9 +100,17 @@ pub async fn handle_schedule_turn(
     )
     .await?
     {
-        anyhow::bail!(
-            "{SCHEDULE_TURN_TOOL}: quota exceeded for schedule_create; retry after {retry_after_secs}s"
-        );
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            anyhow::bail!(
+                "{SCHEDULE_TURN_TOOL}: quota exceeded for schedule_create; retry after {retry_after_secs}s"
+            );
+        }
+        // fu-11: never a numeric retry-after for the anonymous fail-closed
+        // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
+        QuotaDecision::AnonymousDenied => {
+            anyhow::bail!("{SCHEDULE_TURN_TOOL}: {}", quota::ANONYMOUS_DENIED_MESSAGE);
+        }
     }
 
     let args: ScheduleTurnArgs = serde_json::from_value(arguments)
@@ -272,7 +280,7 @@ async fn fire_one(
     // cases below, a quota-exceeded firing never reaches `authorize()`, so
     // it is audited directly here via `deny`, exactly like the other three
     // deny cases that never call `authorize()`.
-    if let QuotaDecision::Exceeded { retry_after_secs } = quota::check_and_consume(
+    match quota::check_and_consume(
         &deps.pool,
         &row.principal,
         Some(&row.channel_instance),
@@ -280,12 +288,20 @@ async fn fire_one(
     )
     .await?
     {
-        return deny(
-            deps,
-            row,
-            &format!("quota exceeded for schedule_fire; retry after {retry_after_secs}s"),
-        )
-        .await;
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return deny(
+                deps,
+                row,
+                &format!("quota exceeded for schedule_fire; retry after {retry_after_secs}s"),
+            )
+            .await;
+        }
+        // fu-11: never a numeric retry-after for the anonymous fail-closed
+        // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
+        QuotaDecision::AnonymousDenied => {
+            return deny(deps, row, quota::ANONYMOUS_DENIED_MESSAGE).await;
+        }
     }
 
     // Property 4: an originated turn has no wire payload -- there is no

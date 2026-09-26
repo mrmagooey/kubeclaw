@@ -7,8 +7,9 @@
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
+use kubeclaw_broker::Catalog;
 use kubeclaw_coordinator::{
-    admin_router, AdminState, Authenticator, Credentials, LocalAuthenticator,
+    admin_router, AdminState, Authenticator, ConnectionRegistry, Credentials, LocalAuthenticator,
 };
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::PrincipalId;
@@ -99,6 +100,8 @@ async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
         Arc::new(LocalAuthenticator::new(pool.clone())),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
         pool,
+        Arc::new(Catalog::default()),
+        Arc::new(ConnectionRegistry::new()),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -162,6 +165,43 @@ async fn a_correct_local_password_authenticates_and_a_wrong_one_does_not() {
     assert!(
         auth.authenticate(&Credentials::Local {
             username: "alice".into(),
+            password: "wrong".into(),
+        })
+        .await
+        .is_err(),
+        "a wrong password must not authenticate"
+    );
+}
+
+/// A user created through `kubeclaw_store::rbac::create_user` (Task 8) must
+/// be indistinguishable, from `LocalAuthenticator`'s point of view, from
+/// one this file's own `seed_local_user` fixture inserts directly -- both
+/// go through the same shared `hash_password`, so the login path must
+/// verify either one.
+#[tokio::test]
+async fn a_user_created_via_rbac_authenticates_through_the_local_authenticator() {
+    let (pool, _c) = test_pool().await;
+    let outcome = kubeclaw_store::rbac::create_user(&pool, "erin", Some("correct-horse-battery"))
+        .await
+        .expect("create_user must succeed");
+    assert!(matches!(
+        outcome,
+        kubeclaw_store::rbac::CreateUserOutcome::Created(_)
+    ));
+
+    let auth = LocalAuthenticator::new(pool.clone());
+
+    assert!(auth
+        .authenticate(&Credentials::Local {
+            username: "erin".into(),
+            password: "correct-horse-battery".into(),
+        })
+        .await
+        .is_ok());
+
+    assert!(
+        auth.authenticate(&Credentials::Local {
+            username: "erin".into(),
             password: "wrong".into(),
         })
         .await

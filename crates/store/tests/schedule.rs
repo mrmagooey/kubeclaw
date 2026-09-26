@@ -32,7 +32,7 @@ async fn seed_channel_instance(pool: &PgPool, instance_id: &str) {
     sqlx::query(
         r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
            VALUES ('test-channel',
-                   'ghcr.io/kubeclaw/test@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+                   'ghcr.io/kubeclaw/test@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
                    'brokered', 'none')
            ON CONFLICT DO NOTHING"#,
     )
@@ -399,4 +399,97 @@ async fn schedule_trigger_kind_must_match_its_populated_columns() {
         bad_one_shot.is_err(),
         "trigger_kind='one_shot' must carry run_at, not cron_expr, per the CHECK constraint"
     );
+}
+
+/// Fix round 1 (TOCTOU) regression test. `delete_channel_instance`
+/// (`kubeclaw_store::registry`) refuses to delete while a `schedule` row
+/// references the instance, checked via `EXISTS` under the
+/// `channel_instance:<id>` advisory lock -- but `schedule.channel_instance_id`
+/// carries no FK (migration 0008 dropped it), so before this fix
+/// `create_schedule` took no lock at all, and a schedule could be inserted
+/// in the window between that EXISTS check and the delete's commit.
+///
+/// A fully deterministic interleaving against a real concurrent
+/// `delete_channel_instance` is hard to force from outside the two
+/// connections involved, so this test observes the mechanism directly
+/// instead: holding the SAME advisory lock open on one connection (without
+/// committing) must block a concurrent `create_schedule` call (which runs
+/// on a second, independent pool connection) until the lock is released.
+///
+/// fu-3 (review follow-up): rewritten deterministic, mirroring
+/// `crates/store/tests/rbac_bindings.rs`'s
+/// `delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant_holds`
+/// -- the previous version only asserted `!handle.is_finished()` after a
+/// bare 300ms sleep ("still blocked after 300ms" is timing, not proof), so
+/// a slow-but-lock-free `create_schedule` could pass by coincidence on a
+/// loaded box. This version instead polls `pg_locks` (bounded 5s, never a
+/// bare sleep) for a NOT-granted advisory-lock row -- direct proof the
+/// spawned call is blocked waiting on an advisory lock, not merely slow for
+/// some unrelated reason. Mutation that must make the BLOCKED assertion
+/// fail: remove the `pg_advisory_xact_lock`/transaction from
+/// `create_schedule` -- the spawned task then never requests any advisory
+/// lock at all, so `pg_locks` never shows a not-granted row and the poll
+/// runs out its deadline with `blocked` still `false`.
+#[tokio::test]
+async fn create_schedule_blocks_while_the_channel_instances_advisory_lock_is_held() {
+    let (pool, _container) = test_pool().await;
+    seed_channel_instance(&pool, "chan-lock").await;
+    let principal = seed_admin(&pool, "lock-admin", "correct horse battery staple")
+        .await
+        .unwrap();
+
+    // Hold the exact same advisory lock create_schedule/delete_channel_instance
+    // take (same key derivation), on its own connection, without committing.
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("channel_instance:chan-lock")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire advisory lock");
+
+    let pool2 = pool.clone();
+    let handle = tokio::spawn(async move {
+        create_schedule(
+            &pool2,
+            principal,
+            "chan-lock",
+            "C-lock",
+            "payload",
+            Trigger::OneShot(Utc::now() + chrono::Duration::seconds(60)),
+        )
+        .await
+    });
+
+    // Poll pg_locks for a NOT-granted advisory-lock row -- direct proof the
+    // spawned create_schedule is blocked waiting on an advisory lock, not
+    // just slow. Bounded deadline, never a bare sleep.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut blocked = false;
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        blocked,
+        "create_schedule must be observed blocked in pg_locks waiting on the channel_instance \
+         advisory lock while it is held elsewhere -- if it never shows up, it never took the \
+         lock at all"
+    );
+
+    // Release the lock; create_schedule must now proceed and succeed.
+    lock_tx.commit().await.expect("release advisory lock");
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("create_schedule must complete shortly after the lock is released")
+        .expect("task join")
+        .expect("create_schedule must succeed once the lock is free");
 }

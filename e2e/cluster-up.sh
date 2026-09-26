@@ -53,6 +53,26 @@ eval "$(minikube -p "${PROFILE}" docker-env)"
 docker build -t kubeclaw-broker:e2e -f "${REPO_ROOT}/${BROKER_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 docker build -t kubeclaw-coordinator:e2e -f "${REPO_ROOT}/${COORDINATOR_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 docker build -t tool-http-get:e2e -f "${REPO_ROOT}/${TOOL_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_CRATE_DIR}"
+
+echo "== enabling the minikube registry addon and pushing tool-http-get by digest (A20) =="
+minikube addons enable registry -p "${PROFILE}"
+kubectl -n kube-system rollout status deployment/registry --timeout=120s
+REGISTRY_IP="$(kubectl -n kube-system get svc registry -o jsonpath='{.spec.clusterIP}')"
+if [ -z "${REGISTRY_IP}" ]; then
+  echo "registry addon Service has no clusterIP after rollout" >&2
+  exit 1
+fi
+# localhost:5000 does NOT work under this Cilium/docker-driver setup (spike
+# finding, .superpowers/sdd/2026-09-25-v2-registry-authz/
+# spike-registry-addon.md) -- the node's dockerd never listens there. The
+# Service ClusterIP on port 80 does: the node trusts 10.96.0.0/12 (the
+# service CIDR) as an insecure registry, so push and kubelet pull-by-digest
+# both work against it with no TLS setup. The IP is assigned fresh per
+# cluster and is read again at test time (never hardcoded) by
+# e2e/tests/support/mod.rs's `resolve_registry_digest_ref`.
+docker tag tool-http-get:e2e "${REGISTRY_IP}:80/tool-http-get:e2e"
+docker push "${REGISTRY_IP}:80/tool-http-get:e2e"
+
 docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
 docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 # reference/channel-web path-depends on kubeclaw-proto (TOKEN_HEADER, the

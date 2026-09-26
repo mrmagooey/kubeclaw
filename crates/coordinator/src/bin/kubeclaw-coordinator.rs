@@ -186,6 +186,11 @@ async fn run_server() -> anyhow::Result<()> {
         serde_json::from_str(&catalog_raw).context("catalog file was not valid JSON")?;
     let catalog = Catalog::from_json(&catalog_json).context("validating catalog")?;
 
+    let drifted = kubeclaw_coordinator::admin::catalog_drift::find_catalog_drift(&pool, &catalog)
+        .await
+        .context("checking registered manifests for catalog drift")?;
+    kubeclaw_coordinator::admin::catalog_drift::log_catalog_drift(&drifted);
+
     // Load, never generate -- this process shares the broker's own signing
     // key material (architecture spec §5.1); minting a fresh one here would
     // produce tokens the broker can never verify.
@@ -332,6 +337,10 @@ async fn run_server() -> anyhow::Result<()> {
         matrix,
     });
 
+    // (W2, review follow-up) Cloned before the move into `service` below --
+    // the admin surface needs the SAME registry the gRPC service uses, so
+    // a credential rotation/instance delete can revoke a live session.
+    let registry_for_admin = registry.clone();
     let service = ChannelServiceImpl::new(registry, deps.clone(), sink);
 
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
@@ -358,6 +367,8 @@ async fn run_server() -> anyhow::Result<()> {
         )),
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
         pool.clone(),
+        Arc::new(catalog.clone()),
+        registry_for_admin,
     ));
     let admin_bind = config.admin_bind;
     tokio::spawn(async move {
@@ -566,12 +577,12 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     .context("inserting channel_manifest")?;
 
     sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
-         VALUES ($1, $2, '{}'::jsonb, $3, NULL)",
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, $3)",
     )
     .bind(&args.channel_instance_id)
     .bind(&args.channel_type)
-    .bind(&credential)
+    .bind(kubeclaw_store::registry::hash_credential(&credential))
     .execute(&mut *tx)
     .await
     .with_context(|| {

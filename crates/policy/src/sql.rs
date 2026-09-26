@@ -135,7 +135,7 @@ impl PolicyEngine for SqlPolicyEngine {
         let principal_id = req.principal.0.to_string();
         let resource = req.resource.0.as_str();
 
-        let user_grants = self.load_user_and_group_grants(&principal_id).await?;
+        let user_grants = self.effective_grants(req.principal).await?;
 
         let ceiling = match &req.channel {
             Some(channel) => Some(self.load_channel_ceiling(&channel.0).await?),
@@ -172,5 +172,16 @@ impl PolicyEngine for SqlPolicyEngine {
             .await?;
 
         Ok(decision)
+    }
+
+    /// No audit row: this is a read used by administration guards (A9/A10),
+    /// not an authorization decision (`authorize` is the only call site
+    /// that writes `authz_audit`).
+    async fn effective_grants(
+        &self,
+        principal: kubeclaw_store::PrincipalId,
+    ) -> anyhow::Result<PermissionSet> {
+        self.load_user_and_group_grants(&principal.0.to_string())
+            .await
     }
 }

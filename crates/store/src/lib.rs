@@ -6,6 +6,8 @@ pub mod capability;
 pub mod conversation;
 pub mod identity;
 pub mod inbound;
+pub mod rbac;
+pub mod registry;
 pub mod schedule;
 
 pub use ids::{ChannelInstanceId, PrincipalId};

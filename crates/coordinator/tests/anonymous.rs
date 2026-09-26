@@ -62,8 +62,8 @@ async fn insert_channel(pool: &PgPool, id: &str) {
     .await
     .expect("insert channel_manifest");
     sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
-         VALUES ($1, $2, '{}'::jsonb, NULL, NULL)",
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, NULL)",
     )
     .bind(id)
     .bind(&ty)
@@ -287,7 +287,7 @@ async fn anonymous_is_denied_when_no_quota_bucket_exists() {
     .await
     .unwrap();
     assert!(
-        matches!(decision, QuotaDecision::Exceeded { .. }),
+        matches!(decision, QuotaDecision::AnonymousDenied),
         "anonymous with no bucket must be denied, not unrestricted: {decision:?}"
     );
 
@@ -360,5 +360,30 @@ async fn a_quota_denial_is_reported_distinctly_from_an_internal_error() {
             .downcast_ref::<kubeclaw_coordinator::turn::QuotaExceeded>()
             .is_none(),
         "an unrelated error must not be mistaken for a quota denial"
+    );
+}
+
+/// fu-11 (review follow-up): before this, the anonymous fail-closed carve-out
+/// above rendered as `QuotaExceeded { retry_after_secs: u64::MAX }`, i.e.
+/// "quota exceeded; retry after 18446744073709551615s" on the wire -- a
+/// number nobody could act on, standing in for what is actually a permanent
+/// "you have no access here", not a real rate limit. `AnonymousQuotaDenied`
+/// is the distinct type that replaces it.
+#[test]
+fn an_anonymous_quota_denial_states_the_reason_not_a_huge_number() {
+    let rendered = kubeclaw_coordinator::turn::AnonymousQuotaDenied.to_string();
+
+    assert!(
+        !rendered.chars().any(|c| c.is_ascii_digit()),
+        "must carry no numeric retry-after at all: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("not permitted") && rendered.contains("no access"),
+        "must state the real reason plainly: {rendered:?}"
+    );
+    assert_ne!(
+        rendered,
+        kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE,
+        "an anonymous denial must not be indistinguishable from a crash either"
     );
 }

@@ -2,9 +2,40 @@ use argon2::password_hash::PasswordVerifier;
 use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::sync::{Arc, Mutex};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ContainerAsync;
+
+/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
+/// lines into a shared buffer instead of stdout. Same shape as
+/// `crates/coordinator/tests/origination.rs`'s identical
+/// `CapturingWriter` (duplicated rather than shared -- each `tests/` file
+/// compiles as its own crate and this repo has no shared `tests/support`
+/// module). Used by the fix-round-1 regression test below to assert on
+/// sqlx's relayed NOTICE text (sqlx logs `NoticeResponse` at target
+/// `"sqlx::postgres::notice"`, `tracing::Level::INFO` for a plain
+/// `RAISE NOTICE`) rather than on nothing -- the alternative would be
+/// unable to prove a secret was NOT logged.
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
 
 /// Starts a fresh Postgres container and returns its connection URL, without
 /// opening an in-process connection. Used by tests that need to hand the
@@ -709,7 +740,9 @@ async fn tool_manifest_requires_a_real_digest_and_rejects_every_floating_tag() {
     // everything.
     let digest_ok = sqlx::query(
         r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
-           VALUES ('http_get', 'ghcr.io/kubeclaw/http-get@sha256:abc123', 'fetches a URL', '{}'::jsonb, 30)"#,
+           VALUES ('http_get',
+                   'ghcr.io/kubeclaw/http-get@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+                   'fetches a URL', '{}'::jsonb, 30)"#,
     )
     .execute(&pool)
     .await;
@@ -810,5 +843,436 @@ async fn the_anonymous_principal_exists_and_holds_no_grants() {
     assert_eq!(
         count, 1,
         "the anonymous row must not be duplicated by a re-run"
+    );
+}
+
+/// Risk 17 (PROJECT-STATE.md #17), closed by migration 0018: a
+/// well-formed-LOOKING image reference with a short or non-hex "digest"
+/// passed the OLD `image LIKE '%@sha256:%'` substring check. Positive
+/// control (a real 64-hex digest) first, so the rejections below cannot
+/// pass merely because the tightened constraint rejects everything.
+/// Mutation that must make this test fail: revert 0018's three
+/// `ADD CONSTRAINT ... CHECK (image ~ ...)` back to
+/// `CHECK (image LIKE '%@sha256:%')`.
+#[tokio::test]
+async fn migration_0018_rejects_a_short_or_non_hex_digest_that_the_old_substring_check_accepted() {
+    let (pool, _container) = test_pool().await;
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let ok = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('real_digest_tool', $1, 'x', '{}'::jsonb, 30)"#,
+    )
+    .bind(format!("ghcr.io/kubeclaw/x@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(ok.is_ok(), "a real 64-hex digest must be accepted: {ok:?}");
+
+    for bad_image in [
+        // 63 hex chars -- one short of a real digest, and exactly the shape
+        // the old substring check could not distinguish from a real one.
+        format!("ghcr.io/kubeclaw/x@sha256:{}", &real_digest[..63]),
+        // Well-formed length, but contains a non-hex character.
+        "ghcr.io/kubeclaw/x@sha256:g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85"
+            .to_string(),
+        // The exact case cited in accepted risk 17's own wording.
+        "ghcr.io/kubeclaw/x@sha256:not-hex".to_string(),
+    ] {
+        let rejected = sqlx::query(
+            r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+               VALUES ('bad_digest_tool', $1, 'x', '{}'::jsonb, 30)"#,
+        )
+        .bind(&bad_image)
+        .execute(&pool)
+        .await;
+        assert!(
+            rejected.is_err(),
+            "a short/non-hex digest must now be rejected: {bad_image:?}"
+        );
+    }
+
+    // capability_manifest and channel_manifest carry the identical
+    // tightened CHECK -- cover both, not just tool_manifest. Positive
+    // control on each table first (differing from the rejected insert only
+    // in the image), so the rejection below cannot pass merely because the
+    // table rejects every insert.
+    let capability_ok = sqlx::query(
+        r#"INSERT INTO capability_manifest (name, image, endpoint)
+           VALUES ('good_capability', $1, 'https://example.com')"#,
+    )
+    .bind(format!("ghcr.io/x@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(
+        capability_ok.is_ok(),
+        "a real 64-hex digest must be accepted by capability_manifest: {capability_ok:?}"
+    );
+
+    let capability_rejected = sqlx::query(
+        r#"INSERT INTO capability_manifest (name, image, endpoint)
+           VALUES ('bad_capability', 'ghcr.io/x@sha256:not-hex', 'https://example.com')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(capability_rejected.is_err());
+
+    let channel_ok = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('good_channel', $1, 'brokered', 'oidc_jwt')"#,
+    )
+    .bind(format!("ghcr.io/x@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(
+        channel_ok.is_ok(),
+        "a real 64-hex digest must be accepted by channel_manifest: {channel_ok:?}"
+    );
+
+    let channel_rejected = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('bad_channel', 'ghcr.io/x@sha256:not-hex', 'brokered', 'oidc_jwt')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(channel_rejected.is_err());
+}
+
+/// Migration 0018's DO block (risk 17 follow-up): an installation that
+/// already holds a non-conforming row (the old substring check let it in)
+/// must fail the upgrade with a named error, not crash-loop on an opaque
+/// `ADD CONSTRAINT` violation or silently widen with `NOT VALID`. Runs
+/// migrations 0001-0017 only (same `Migrator::migrations` filtering trick
+/// `migration_0014_backfills_verified_identity_into_verification` already
+/// uses), inserts a row the shipped 0003 substring CHECK accepts but the
+/// tightened 0018 regex would not, then applies the remainder via a SECOND
+/// filtered `Migrator` (`version <= 18`), not the crate's unfiltered
+/// `run_migrations` -- so this test is pinned to exactly "0001-0017, then
+/// 0018" and stays that way even once a future 0019+ migration exists on
+/// disk, and asserts it fails and names the table, the row and the image.
+/// Positive control: the identical flow with a conforming row applies 0018
+/// successfully. Mutation that must make this test fail: delete 0018's
+/// `DO $$ ... $$` pre-check block.
+#[tokio::test]
+async fn migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row() {
+    let (pool, _container) = test_pool_without_migrating().await;
+
+    let mut up_to_0017 = sqlx::migrate!("./migrations");
+    up_to_0017.migrations = up_to_0017
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 17)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0017
+        .run(&pool)
+        .await
+        .expect("run migrations 0001-0017");
+
+    // Accepted by 0003's loose `image LIKE '%@sha256:%'` substring check,
+    // but not by 0018's tightened regex -- exactly the pre-existing row
+    // shape 0018 must refuse to silently ignore.
+    sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('kubeclaw-e2e-nonexistent-image:e2e', 'kubeclaw-e2e-nonexistent-image:e2e@sha256:not-hex', 'x', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert pre-0018 non-conforming fixture (accepted by the old substring check)");
+
+    // Apply the remaining migration (0018) through the SAME filtered-
+    // `Migrator` trick used above for 0001-0017, filtered to <= 18 rather
+    // than the crate's normal, unfiltered `run_migrations` -- so this test
+    // stays pinned to exactly "0001-0017, then 0018" even once a future
+    // 0019 (or later) migration exists on disk; the unfiltered path would
+    // silently start applying that too. A migrator resolved to JUST
+    // version 18 refuses to run at all -- sqlx validates that every
+    // already-applied version is present in the resolved set, and 1-17
+    // would be missing from a version-18-only list, hence <= 18 rather
+    // than == 18.
+    let mut up_to_0018 = sqlx::migrate!("./migrations");
+    up_to_0018.migrations = up_to_0018
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 18)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    let result = up_to_0018.run(&pool).await;
+
+    let err = result.expect_err(
+        "migration 0018 must refuse to apply while a non-conforming row exists in tool_manifest",
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("tool_manifest"),
+        "the error must name the offending table: {message}"
+    );
+    assert!(
+        message.contains("kubeclaw-e2e-nonexistent-image:e2e"),
+        "the error must name the offending row: {message}"
+    );
+    assert!(
+        message.contains("kubeclaw-e2e-nonexistent-image:e2e@sha256:not-hex"),
+        "the error must name the offending image: {message}"
+    );
+
+    // The constraint must not have been touched by the aborted migration --
+    // still the old loose substring check, so a floating tag with no digest
+    // at all is still (wrongly, but unchanged) accepted.
+    let still_loose = sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('still-loose', 'ghcr.io/kubeclaw/x@sha256:not-hex-either', 'x', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        still_loose.is_ok(),
+        "a failed 0018 must leave the OLD constraint in force, not a half-applied NEW one: {still_loose:?}"
+    );
+
+    // Positive control: the identical flow with a conforming row applies
+    // 0018 successfully and the tightened constraint is now live.
+    let (pool2, _container2) = test_pool_without_migrating().await;
+    let mut up_to_0017_again = sqlx::migrate!("./migrations");
+    up_to_0017_again.migrations = up_to_0017_again
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 17)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0017_again
+        .run(&pool2)
+        .await
+        .expect("run migrations 0001-0017 (positive control)");
+    sqlx::query(
+        r#"INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds)
+           VALUES ('conforming-tool', 'ghcr.io/kubeclaw/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'x', '{}'::jsonb, 30)"#,
+    )
+    .execute(&pool2)
+    .await
+    .expect("insert a conforming pre-0018 fixture");
+    let mut up_to_0018_control = sqlx::migrate!("./migrations");
+    up_to_0018_control.migrations = up_to_0018_control
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 18)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0018_control
+        .run(&pool2)
+        .await
+        .expect("0018 must apply cleanly when every existing row already conforms");
+}
+
+/// A3, the security property under test, exercised against a REAL
+/// pre-existing non-conforming row (not just the end-state CHECK): using
+/// the same filtered-`Migrator` partial-apply trick as
+/// `migration_0018_fails_closed_and_names_a_preexisting_nonconforming_row`
+/// above, this seeds a plaintext (non-hex-64) `credential_ref` row under
+/// migrations 0001-0018 (which enforce no shape on it at all -- see
+/// 0003_registry.sql), then applies 0019 and asserts the row survived with
+/// `credential_ref` set to NULL, while a hashed row seeded alongside it is
+/// untouched. Positive control (the hashed row) is asserted first, so the
+/// nulling assertion below cannot pass merely because everything got
+/// nulled. Mutation that must make this fail: change the migration's
+/// UPDATE to a no-op (leave non-conforming credential_ref rows untouched
+/// instead of nulling them) -- confirmed by hand: with the UPDATE removed,
+/// `inst-plaintext`'s `credential_ref` stays `'not-a-hash-at-all'` instead
+/// of becoming `NULL`, and this test's `assert_eq!` fails.
+#[tokio::test]
+async fn migration_0019_nulls_a_preexisting_plaintext_credential_and_keeps_a_hashed_one() {
+    let (pool, _container) = test_pool_without_migrating().await;
+
+    let mut up_to_0018 = sqlx::migrate!("./migrations");
+    up_to_0018.migrations = up_to_0018
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 18)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0018
+        .run(&pool)
+        .await
+        .expect("run migrations 0001-0018");
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('hashcred', $1, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(format!("ghcr.io/x/hashcred@sha256:{real_digest}"))
+    .execute(&pool)
+    .await
+    .expect("insert channel_manifest (pre-0019)");
+
+    // Pre-0019, credential_ref carries no shape CHECK at all (0003_registry.sql),
+    // so both a hashed and a plaintext value insert cleanly here.
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-hashed', 'hashcred', '{}'::jsonb, $1)",
+    )
+    .bind(real_digest)
+    .execute(&pool)
+    .await
+    .expect("insert pre-0019 hashed channel_instance");
+
+    // A distinctive, grep-able stand-in for a live bearer secret -- never a
+    // string that could plausibly appear in the migration's OWN literal
+    // text (unlike, say, "not-a-hash-at-all"), so the assertion below
+    // proves the value is absent from the log for the right reason.
+    let live_plaintext_secret = "super-secret-live-bearer-credential-must-never-be-logged";
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-plaintext', 'hashcred', '{}'::jsonb, $1)",
+    )
+    .bind(live_plaintext_secret)
+    .execute(&pool)
+    .await
+    .expect("insert pre-0019 plaintext channel_instance (accepted -- no CHECK exists yet)");
+
+    // Fix round 1 (security): migration 0019's nulling loop must never
+    // write the plaintext credential_ref into the Postgres server log.
+    // sqlx relays every NOTICE through `tracing` at target
+    // "sqlx::postgres::notice" (`crates/store/tests/migrations.rs`'s own
+    // `CapturingWriter`, mirroring `tests/origination.rs`'s), so installing
+    // a capturing subscriber for the duration of the migration run and
+    // asserting the secret is absent from it directly observes what would
+    // otherwise land in the server log -- not just an inference from the
+    // SQL text. Mutation that must make this fail: put `offender.credential_ref`
+    // (or any bound variable carrying it) back into the `RAISE NOTICE`
+    // format string.
+    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturingWriter(log_buf.clone()))
+        .with_ansi(false)
+        .finish();
+    let _tracing_guard = tracing::subscriber::set_default(subscriber);
+
+    let mut up_to_0019 = sqlx::migrate!("./migrations");
+    up_to_0019.migrations = up_to_0019
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 19)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0019.run(&pool).await.expect(
+        "migration 0019 must apply cleanly, nulling the offending row rather than aborting",
+    );
+
+    drop(_tracing_guard);
+    let log = String::from_utf8(log_buf.lock().unwrap().clone()).expect("utf8 log output");
+    assert!(
+        !log.contains(live_plaintext_secret),
+        "migration 0019's NOTICE must never contain the plaintext credential_ref -- it is a live \
+         bearer secret, not safe to write to the Postgres server log; captured log: {log}"
+    );
+
+    // Positive control (fu-2, review follow-up): the assertion above only
+    // proves the secret is ABSENT from `log`, which would pass just as
+    // well if `CapturingWriter` silently stopped capturing anything at all
+    // (e.g. sqlx's NOTICE relay stopped reaching this subscriber, or the
+    // subscriber's writer got swapped/dropped) -- an empty `log` contains
+    // no secret either. This proves capture is actually live: the NOTICE's
+    // own text and the offending row's id must BOTH be present. Mutation
+    // that must make this fail: filter out target "sqlx::postgres::notice"
+    // from the subscriber above (e.g. via an `EnvFilter`/`with_max_level`
+    // that drops that target) -- the NOTICE would then never reach
+    // `log_buf` at all, `log` would be empty, the secret-absence assertion
+    // above would keep passing vacuously, and this assertion would fail.
+    assert!(
+        log.contains("migration 0019") && log.contains("inst-plaintext"),
+        "captured log must contain migration 0019's NOTICE text and the offending instance id \
+         (inst-plaintext) -- an empty or unrelated log would make the secret-absence assertion \
+         above pass vacuously; captured log: {log}"
+    );
+
+    // Positive control first: the hashed row must be untouched.
+    let hashed_after: Option<String> =
+        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = 'inst-hashed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        hashed_after,
+        Some(real_digest.to_string()),
+        "a conforming (hashed) credential_ref must survive migration 0019 unchanged"
+    );
+
+    // The security property: the plaintext row's credential_ref is nulled,
+    // not left comparable in the clear.
+    let plaintext_after: Option<String> = sqlx::query_scalar(
+        "SELECT credential_ref FROM channel_instance WHERE id = 'inst-plaintext'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        plaintext_after, None,
+        "a non-conforming (plaintext) credential_ref must be NULLED by migration 0019, never left \
+         comparable in the clear"
+    );
+}
+
+/// A3, the END STATE the migration leaves behind: the CHECK constraint
+/// itself, on a fresh database with no pre-existing rows to null. A hashed
+/// value is accepted, a raw plaintext secret is rejected outright by the
+/// same constraint a pre-existing row would have been nulled to satisfy.
+#[tokio::test]
+async fn migration_0019_nulls_a_plaintext_credential_and_keeps_a_hashed_one() {
+    let (pool, _container) = test_pool().await;
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let hashed_ok = sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('hashcred', $1, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(format!("ghcr.io/x/hashcred@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(hashed_ok.is_ok());
+
+    let insert_hashed = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-hashed', 'hashcred', '{}'::jsonb, $1)",
+    )
+    .bind(real_digest)
+    .execute(&pool)
+    .await;
+    assert!(
+        insert_hashed.is_ok(),
+        "a 64-lowercase-hex credential_ref must be accepted: {insert_hashed:?}"
+    );
+
+    let insert_plaintext = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ('inst-plaintext', 'hashcred', '{}'::jsonb, 'not-a-hash-at-all')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        insert_plaintext.is_err(),
+        "a plaintext (non-hex-64) credential_ref must be rejected by the post-0019 CHECK, the \
+         same shape a pre-existing plaintext row would have been nulled to reach"
+    );
+
+    // A1, same migration: ceiling_role_id no longer exists at all.
+    let ceiling_col_query = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, ceiling_role_id) \
+         VALUES ('inst-old-shape', 'hashcred', '{}'::jsonb, $1, NULL)",
+    )
+    .bind(real_digest)
+    .execute(&pool)
+    .await;
+    assert!(
+        ceiling_col_query.is_err(),
+        "ceiling_role_id must no longer exist as a column after migration 0019"
     );
 }

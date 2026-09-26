@@ -399,6 +399,16 @@ channel_manifest    type, image@digest, credential_mode(brokered|local),
 channel_instance    id, type, config, credential_ref, ceiling_role_id
 ```
 
+**Amended (registry cycle 2, `docs/specs/2026-09-25-v2-registry-authz.md`
+A1):** the `channel_instance` row above still lists `ceiling_role_id` —
+that column is DROPPED by migration 0019. It was always dead: nothing
+read it, and the policy engine's ceiling was already computed from
+`role_binding` rows with `subject_kind='channel_instance'`. A channel's
+ceiling is the set of roles bound to its instance via `role_binding`, not
+a column on `channel_instance` itself. `credential_ref` is unchanged in
+shape (still a single TEXT column) but now holds a SHA-256 hex digest of
+the bearer credential, not the credential itself.
+
 No `egress_hosts` field anywhere — see §3.1.
 
 `description` and `args_json_schema` are what the model sees, so adding a tool

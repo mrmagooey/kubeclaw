@@ -115,8 +115,12 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
     // clear the row a prior run left behind, or `seed` itself would fail.
     psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-local-admin'"#)?;
 
-    seed_local_admin(&database_url, "e2e-local-admin", "correct-horse-battery-staple")
-        .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
+    seed_local_admin(
+        &database_url,
+        "e2e-local-admin",
+        "correct-horse-battery-staple",
+    )
+    .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
 
     let admin_pf = PortForward::start("coordinator", 9002)?;
     let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
@@ -148,7 +152,11 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
         .bearer_auth(&token)
         .send()
         .context("GET /admin/whoami failed")?;
-    assert!(whoami.status().is_success(), "whoami returned {}", whoami.status());
+    assert!(
+        whoami.status().is_success(),
+        "whoami returned {}",
+        whoami.status()
+    );
     let whoami_body: serde_json::Value = whoami.json()?;
     assert_eq!(whoami_body["username"], "e2e-local-admin");
 
@@ -255,7 +263,12 @@ fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
     let (ok, stdout, stderr) = run_admin_cli(
         &binary,
         &admin_addr,
-        &["login", "--username", "e2e-admin-cli-user", "--password-stdin"],
+        &[
+            "login",
+            "--username",
+            "e2e-admin-cli-user",
+            "--password-stdin",
+        ],
         Some("cli-correct-horse-battery\n"),
     )?;
     assert!(ok, "login --password-stdin must exit 0, stderr: {stderr}");
@@ -264,8 +277,12 @@ fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
 
     // That token actually works: `users` includes the seeded admin (its
     // seeded account carries the admin:* grant, same as test 1).
-    let (ok, stdout, stderr) = run_admin_cli(&binary, &admin_addr, &["users", "--token", &token], None)?;
-    assert!(ok, "users with a valid granted token must exit 0, stderr: {stderr}");
+    let (ok, stdout, stderr) =
+        run_admin_cli(&binary, &admin_addr, &["users", "--token", &token], None)?;
+    assert!(
+        ok,
+        "users with a valid granted token must exit 0, stderr: {stderr}"
+    );
     assert!(
         stdout.contains("e2e-admin-cli-user"),
         "users output must contain the seeded admin: {stdout}"
@@ -277,11 +294,20 @@ fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
     let (ok, stdout, stderr) = run_admin_cli(
         &binary,
         &admin_addr,
-        &["login", "--username", "e2e-admin-cli-user", "--password", "definitely-wrong"],
+        &[
+            "login",
+            "--username",
+            "e2e-admin-cli-user",
+            "--password",
+            "definitely-wrong",
+        ],
         None,
     )?;
     assert!(!ok, "login with a wrong password must exit non-zero");
-    assert!(stdout.is_empty(), "stdout must be empty on a failed login: {stdout}");
+    assert!(
+        stdout.is_empty(),
+        "stdout must be empty on a failed login: {stdout}"
+    );
     assert_eq!(stderr, "authentication failed");
 
     Ok(())
@@ -389,7 +415,9 @@ fn login_via_dex(
         resp.status(),
         resp.text().unwrap_or_default()
     );
-    let body: serde_json::Value = resp.json().context("parsing channel-web /callback response")?;
+    let body: serde_json::Value = resp
+        .json()
+        .context("parsing channel-web /callback response")?;
     body["id_token"]
         .as_str()
         .map(str::to_string)
@@ -593,7 +621,11 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
         "CALL_TOOL:echo__echo:{\"text\":\"hi\"}",
         "turn-identity-granted",
     )?;
-    assert!(resp.status().is_success(), "channel-web returned {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "channel-web returned {}",
+        resp.status()
+    );
     let body = resp.text().context("reading channel-web SSE body")?;
     let events = parse_sse_events(&body);
     let done = events
@@ -625,9 +657,16 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     let mut tampered = id_token.clone();
     let sig_start = tampered.rfind('.').map(|i| i + 1).unwrap_or(0);
     let last = tampered.len() - 1;
-    let flipped = if tampered.as_bytes()[last] == b'A' { 'B' } else { 'A' };
+    let flipped = if tampered.as_bytes()[last] == b'A' {
+        'B'
+    } else {
+        'A'
+    };
     tampered.replace_range(last..=last, &flipped.to_string());
-    assert!(sig_start < last, "sanity: the id_token must have a non-empty signature segment");
+    assert!(
+        sig_start < last,
+        "sanity: the id_token must have a non-empty signature segment"
+    );
 
     let bad_resp = post_message(
         &client,
@@ -641,7 +680,11 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // bad token (it forwards whatever Bearer value it received) -- the
     // rejection happens one hop further in, at the coordinator, and comes
     // back as the turn's own terminal SSE event.
-    assert!(bad_resp.status().is_success(), "channel-web returned {}", bad_resp.status());
+    assert!(
+        bad_resp.status().is_success(),
+        "channel-web returned {}",
+        bad_resp.status()
+    );
     let bad_body = bad_resp.text().context("reading tampered-token SSE body")?;
     let bad_events = parse_sse_events(&bad_body);
     let bad_done = bad_events

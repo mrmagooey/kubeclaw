@@ -1,11 +1,11 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-24. **Branch state:** `v2` holds M1,
-M2a, M2b, M2c, context-window management with its follow-up fixes, M2d part 1
-(Matrix channel, merged at `9f90bfb`), and M2d part 2 (findings retention,
-merged at `7677b1b`). `feat/v2-m2d-egress` (branched from `v2` at `7677b1b`,
-not yet merged) holds M2d part 3 (CIDR-scoped egress), complete as of this
-update.
+**Written:** 2026-09-15, updated 2026-09-25. **Branch state:** `v2` holds M1,
+M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
+M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
+merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
+The registry milestone (both cycles) is merged to `v2` (§5g). M2e
+piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`, next up.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -77,24 +77,36 @@ Plus a follow-up that shaped the whole security design:
 | **M2c** | Identity: local accounts, OIDC, admin surface, web channel | **Merged to `v2`** |
 | **M2d part 1** | Matrix channel adapter: sender verification, inbound dedupe, operator linking (`docs/specs/2026-09-23-v2-m2d-matrix.md`) | **Merged to `v2`** (`9f90bfb`) |
 | **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
-| **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Complete on `feat/v2-m2d-egress`** (not yet merged to `v2`) |
+| **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Merged to `v2`** at `ed63ee7` |
+| **Registry (cycles 1+2)** | Manifest registration + authorization administration (`docs/specs/2026-09-24-v2-registry-manifests.md`, `docs/specs/2026-09-25-v2-registry-authz.md`) | **Merged to `v2`** |
 | **M2e** | Signal adapter | **Not started** |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **657 workspace tests** (1 ignored), 0 failures
-  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured 2026-09-24 on
-  `feat/v2-m2d-egress`)
-- **23 e2e tests** across 8 suites: `turn` (3), `egress` (4), `capability` (2),
-  `identity` (3), `context` (1, added with context-window management),
-  `matrix` (1, added with M2d part 1), `findings` (1, added with M2d part 2),
-  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path that
-  asserts on body content, an unlisted port denied, an out-of-range address
-  denied, a missing and a wrong-entry token denied, a host-entry regression
-  control, the real Postgres ClusterIP denied, a redirect surfaced to the
-  caller and never dialled, and the fail-closed startup refusal with its
-  recovery control); all 23 passed on 2026-09-24
+- **871 workspace tests** (1 ignored), 0 failures
+  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured
+  2026-09-25 on `sdd/registry` at `fe03c9b`; was 704 at registry cycle 1)
+- **28 e2e tests** across 11 suites: `capability` (2), `context` (1, added
+  with context-window management), `egress` (4), `findings` (1, added with
+  M2d part 2), `identity` (3), `matrix` (1, added with M2d part 1),
+  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path
+  that asserts on body content, an unlisted port denied, an out-of-range
+  address denied, a missing and a wrong-entry token denied, a host-entry
+  regression control, the real Postgres ClusterIP denied, a redirect
+  surfaced to the caller and never dialled, and the fail-closed startup
+  refusal with its recovery control), `registry` (1, added with registry
+  cycle 1 — a turn dispatches a Job pinned to an image registered through
+  `kubeclaw-admin`, and the admin API refuses an `:e2e` tag),
+  `registry_addon` (3, added with registry cycle 2: the minikube registry
+  addon resolves a pushed tag to a digest-pinned ref, plus registry-tag
+  validation), `registry_authz_dod` (1, added with registry cycle 2: the
+  milestone definition of done, run entirely through `kubeclaw-admin` with
+  no fixture — a channel type and an instance with a narrow ceiling, a
+  tool, a role granting invoke on it, a created and bound user, a message,
+  and the tool dispatched — plus negative controls: a tool outside the
+  ceiling is invisible, and an unlinked sender is refused at the quota
+  gate), `turn` (3); all 28 passed on 2026-09-26 at `27fcff3`
 - **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
   `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
   `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
@@ -203,10 +215,13 @@ bugs** — they were decided deliberately.
     risk to the codebase and the reason several defects survived many tasks of
     green tests. Turning it on requires the test-isolation work M2b Task 1
     started (see §7).
-17. Nothing validates that a tool image digest is a *real* digest. The CHECK
-    constraint is `image LIKE '%@sha256:%'` — a substring match. `foo@sha256:`
-    and `foo@sha256:not-hex` both pass. `0003_registry.sql` honestly defers
-    real validation to a manifest JSON Schema that was never built.
+17. **RESOLVED** (registry cycle 1, `feat/v2-registry`). Migration 0018
+    tightens all three manifest tables' image CHECKs from a substring match
+    to `^[^\s]+@sha256:[a-f0-9]{64}$`, matching the JSON Schema's own
+    pattern — `foo@sha256:` and `foo@sha256:not-hex` are now rejected at
+    the database layer, not just deferred to a schema nothing enforced.
+    The admin registry routes additionally validate against that same
+    schema before ever reaching the database.
 
 ### From context-window management
 18. **RESOLVED** (branch `fix/cw-followups`). A `JobRunner`/quota/
@@ -462,6 +477,68 @@ bugs** — they were decided deliberately.
     ClusterIP) to catch the common case, but it cannot prove the operator's
     own value is complete.
 
+### From registry cycle 1, `docs/specs/2026-09-24-v2-registry-manifests.md` §6
+41. Cycle 1 alone is not usable in production; addressed by not merging to
+    `v2` until cycle 2 lands (see §5g) (resolved: both cycles merged to
+    `v2` together).
+42. `PUT` can widen an existing tool's credentials with the same grant that
+    registers one; mitigated by an old/new credential-set log line on
+    update.
+43. **Catalog drift:** a registered manifest can reference a credential id
+    that a later catalog edit removes. The coordinator warns at startup
+    (never refuses to start); the tool's broker call is refused. The
+    startup warning path is compile-checked only — no runtime test drives
+    a drifted restart, accepted as disproportionate for a warn-only path.
+44. The e2e database still relaxes `tool_manifest`'s image CHECK for
+    locally built `:e2e` images, confined to the throwaway e2e database;
+    the admin API never accepts them (proven in the registry e2e).
+45. A capability's `endpoint` is not validated at registration; its reach
+    rests entirely on the coordinator-egress NetworkPolicy (selector
+    `kubeclaw.io/role: capability`) — editing that policy widens what
+    `admin:capabilities` can point at.
+46. A channel manifest `PUT` changes `credential_mode`/`verification` for
+    every existing instance of that type on the next turn; logged as an
+    old/new "security posture changed" line, same grant (`admin:channels`).
+
+### From registry cycle 2, `docs/specs/2026-09-25-v2-registry-authz.md` §6
+47. **Link-then-grow (A15).** Dominance (A10) is checked only at the
+    moment a link or password is set. If a sufficiently privileged admin
+    later widens the target's grants, whoever controls the linked channel
+    identity or knows the password gains them too. Every widening is
+    itself guarded (A9) and audited.
+48. **Credential rotation as impersonation surface (A15).**
+    `admin:channel_instances` rotating an instance's credential lets the
+    rotator run its own adapter and impersonate that channel's users;
+    bounded by the instance's ceiling, the same shape as architecture §9
+    risk 2.
+49. **No user disable or delete (A16, A22).** `user.status` is enforced
+    only for schedules today, so a disable verb would enforce nothing on
+    local login, OIDC, or channel resolution unless those paths also
+    changed, which this cycle does not do. Removing bindings is the
+    available revocation mechanism.
+50. **Anonymous quota administration gap.** Anonymous identities on a
+    channel have no quota administration yet, so they are refused ("not
+    permitted: this identity has no access on this channel",
+    `QuotaDecision::AnonymousDenied`, fail-closed); anonymous conversation
+    in production needs a future quota-admin surface — next-milestone
+    candidate.
+51. **`revoke_self` cross-session cancellation.** The post-attach
+    credential re-check can spuriously cancel a second session that also
+    holds the same stale (rotated-away) credential — acceptable, that
+    credential is revoked anyway.
+52. **In-flight frame after cancellation.** One frame already in flight
+    when a session is cancelled (rotation/instance delete) may still be
+    delivered.
+53. **`AdminJson` pre-auth body parse.** `AdminJson` parses the request
+    body before authentication (generic 400, never echoes input, logs
+    only the rejection kind), so an unauthenticated caller can distinguish
+    malformed-JSON from auth failure.
+54. **`catalog_drift` credential id logging.** `catalog_drift` logs
+    `credential_id` with `%` Display (not injectable: only ids matching
+    an operator-registered catalog row reach it).
+55. **Harness debt.** e2e `run_admin_cli` and kubectl helpers have no
+    timeout bound.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -602,7 +679,7 @@ accepted risks.
 
 ### 5e. M2d part 3 — CIDR-scoped egress: **complete**
 `docs/specs/2026-09-24-v2-m2d-egress.md`, all tasks, on
-`feat/v2-m2d-egress` (not yet merged to `v2`). `CatalogEntry` gains a
+`feat/v2-m2d-egress`, merged to `v2` at `ed63ee7`. `CatalogEntry` gains a
 `destination` enum -- `Host{host,port}` (today's single-server shape,
 unchanged wire format) or `Range{cidr,ports}` -- enforced as a schema-level
 `oneOf` union so a mixed entry or a stray `auth_required` key is rejected
@@ -625,9 +702,105 @@ today's single-host entries. Proved live against a real in-cluster address
 case (`e2e/tests/range_egress.rs`). See §4's new "From M2d part 3" accepted
 risks.
 
+### 5g. Registry milestone — both cycles complete, merged to `v2`
+`docs/specs/2026-09-24-v2-registry-manifests.md` (cycle 1, manifests) and
+`docs/specs/2026-09-25-v2-registry-authz.md` (cycle 2, authorization
+administration). The admin REST routes and `kubeclaw-admin` CLI now cover
+the full production write path: tool/capability/channel manifests (cycle
+1), plus channel instances with real enforced ceilings, roles,
+permissions, bindings and local-user creation (cycle 2).
+
+**The milestone's definition of done is MET.**
+`e2e/tests/registry_authz_dod.rs`'s
+`the_milestone_definition_of_done_runs_with_no_fixture_at_all` runs the
+whole production-shaped flow through `kubeclaw-admin` with no fixture at
+all: register a channel type and a narrow-ceiling instance, register a
+digest-pinned tool (via the minikube registry addon, A20 —
+`e2e/tests/registry_addon.rs` proves the addon path independently), grant
+`invoke` via a role, create and bind a user, link a channel identity, send
+a message, and see the tool dispatched to a Job that runs to success with
+the result in the reply — plus two negative controls: a tool the user's
+own role allows but the channel's ceiling does not is invisible, and an
+anonymous sender gets nothing. Both cycles are merged to `v2`.
+
+Verified at `fe03c9b`:
+- Full workspace gate
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`): 871
+  passed, 0 failed, 1 ignored, across 71 test binaries.
+- The DoD e2e itself
+  (`the_milestone_definition_of_done_runs_with_no_fixture_at_all`) passes
+  live at `fe03c9b`, controller-reproduced: 1 passed.
+- Full e2e suite: 28 passed, 0 failed across 11 suites at `27fcff3`
+  (2026-09-26). The first full run at `3237c66` failed the DoD's
+  anonymous-refusal step because `matrix.rs` leaked a global anonymous
+  `llm_turn` quota bucket into the shared Postgres. That was a harness
+  isolation bug, not a product defect: the sender was still refused, one
+  gate later, and no Job was dispatched. Fixed in `27fcff3`: matrix now
+  cleans up its seeded buckets, and the DoD asserts that no anonymous
+  bucket leaked before Step 7.
+- Cycle 2 scope: 52 commits since cycle 1's `ce2afff` (63 files changed,
+  +19859/-193); whole milestone vs `v2` (`ed63ee7`) before docs: 76
+  commits, 81 files changed, +27199/-275.
+
+Worth keeping in view, beyond cycle 1's own list above:
+- `channel_instance.ceiling_role_id` is dropped (migration 0019); a
+  channel's ceiling is the set of roles bound to it via `role_binding`,
+  and always was in the only code that enforced it.
+- **Migration 0019 operator note:** 0019 also adds a CHECK that
+  `credential_ref` is a 64-char lowercase SHA-256 hex digest, and NULLs
+  any non-conforming `credential_ref` (logging a NOTICE with instance ids
+  only, capped at 20) — operators must re-mint
+  (`kubeclaw-admin channel-instance rotate-credential`) credentials for those
+  instances after upgrading.
+- `channel_instance.credential_ref` is now a SHA-256 hex digest, compared
+  in constant time; a credential is minted once (on create) or via
+  explicit rotation, never re-returned by `GET`/`LIST`.
+- The privilege-escalation guard (`kubeclaw_policy::dominates`, with the
+  named `SUPERUSER` carve-out) guards role `PUT`, every binding
+  `subject_kind`, and the target-user checks on `set-password` and
+  `/admin/identities` link/unlink — without the carve-out, the bootstrap
+  admin could never mint the system's first `invoke` grant.
+- A superuser-equivalent role can only be bound to a direct user, never a
+  group (OIDC group sync is outside admin control).
+- No user disable/delete, no local group membership administration
+  (groups arrive only via OIDC sync or as binding subjects) — out of scope
+  for this milestone (A22).
+
+**Lessons from cycle 2:**
+- Dominance checks on a role's current permissions must run inside the
+  store's `role:<name>` advisory-locked transaction (check closures), not
+  against a pre-read — a pre-read races a concurrent widening.
+- Credential rotation needs both a hash-keyed revoke after commit AND a
+  post-attach re-check, to close both interleavings around the commit.
+- e2e negative controls that diff Jobs after the reply were vacuous
+  because `JobCleanupGuard` reaps finished Jobs first — poll concurrently
+  during the send instead.
+- Lock tests must assert via `pg_locks`, or they pass vacuously (the
+  operation under test can simply be fast enough to never contend).
+- e2e tests that seed global rows into the shared Postgres (e.g. quota
+  buckets for the built-in anonymous principal) must remove them in a
+  Drop guard. A leaked global row silently changed which gate refused a
+  later suite's anonymous sender. Only a full-suite run exposed it;
+  per-test runs on a fresh DB did not.
+
+**M2e piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`**, and resumes
+now that the registry milestone (both cycles) is merged to `v2` — see §1 of
+the registry spec for why it was pulled out.
+
 ### 5f. M2e — Signal adapter
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
+
+Signal's transport needs architectural work first, split into two pieces:
+**piece A**, a broker TCP tunnel (CONNECT on 8443, a `Destination::Tunnel`
+catalog entry and a `TYP_TUNNEL` token type minted through a coordinator
+admin route), and **piece B**, per-channel `allowed_entries` plus centralized
+channel-token minting. Piece A's design is final in
+`docs/specs/2026-09-24-v2-m2e-tunnel.md` on `feat/v2-m2e-signal` @ `3c41d42`,
+with no code yet. It was parked because one of its rules reads
+`channel_manifest.credential_mode`, which needed the registry. It resumes
+now that the registry milestone is merged to `v2`; piece B follows, then
+the adapter itself.
 
 ---
 
@@ -717,6 +890,15 @@ altogether.
 - **`scripts/test.sh`** wraps a workspace run in `flock`. It is load-bearing,
   not belt-and-braces: two concurrent suites still exhaust Docker even though
   M2b Task 1 fixed the port collisions.
+- **Editing an already-applied migration** (allowed only before merge) makes
+  the live e2e Postgres fail sqlx's checksum; wipe it with `kubectl -n
+  kubeclaw-e2e rollout restart deployment/postgres` (`emptyDir`) before
+  restarting the coordinator.
+- **Known harness debt:** `e2e`'s `support::run_admin_cli` and the kubectl
+  helpers wait on a child process with no timeout, so a hung port-forward
+  can block a test process indefinitely — now also reachable from the
+  registry test's Drop-guard cleanup. A bounded wait is a harness-wide
+  change, not done.
 
 ### Working with subagents here
 **Every implementer subagent dispatched on this project has stalled the same
@@ -733,3 +915,8 @@ for a notification only the *controller* receives. Consequences:
   shipped.
 - Tell them to **measure the test baseline themselves**; a number quoted in a
   brief is an assertion like any other (mine was wrong once: 302 vs 308).
+- **A `Bash` call longer than 120s is moved to the background by the harness
+  unless the tool's own `timeout` parameter is set** — a shell `timeout`
+  inside the command does not prevent this. Root-caused the recurring
+  "subagent waits on its own background run" stalls above; always set the
+  tool-level timeout, not a shell one.

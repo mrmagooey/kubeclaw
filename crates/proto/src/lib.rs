@@ -6,7 +6,7 @@ pub mod channel {
 }
 
 mod schema;
-pub use schema::{validate, SchemaError, SchemaKind};
+pub use schema::{validate, validate_args_json_schema, SchemaError, SchemaKind};
 
 /// HTTP header carrying a workload's capability token to the broker.
 ///

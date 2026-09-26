@@ -1,4 +1,4 @@
-use crate::{ResourceRef, Verb};
+use crate::{PermissionSet, ResourceRef, Verb};
 use kubeclaw_store::{ChannelInstanceId, PrincipalId};
 
 /// A single authorization question: can `principal` `verb` `resource`,
@@ -39,4 +39,13 @@ pub enum Decision {
 #[async_trait::async_trait]
 pub trait PolicyEngine: Send + Sync {
     async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision>;
+
+    /// The principal's raw effective grants (own + every group it belongs
+    /// to), with NO ceiling intersection -- `channel=None`'s meaning for
+    /// `authorize`, exposed as its own call so the coordinator's
+    /// administration guards (A9/A10) can feed both an actor's and a
+    /// target's grants into `dominates` without going through a yes/no
+    /// `authorize` decision for every single grant. This is a read used by
+    /// guards, not an authorization decision: it writes no audit row.
+    async fn effective_grants(&self, principal: PrincipalId) -> anyhow::Result<PermissionSet>;
 }
