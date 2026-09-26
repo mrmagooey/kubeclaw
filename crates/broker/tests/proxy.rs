@@ -2344,6 +2344,58 @@ mod connect_tests {
     }
 
     #[tokio::test]
+    async fn a_non_ipv4_answer_is_audited_with_reason_not_ipv4_and_the_resolved_address() {
+        // Follow-up fix (fu-batch item 2): the third `CheckError` shape --
+        // `resolve_and_check` refuses a resolved address that isn't IPv4
+        // (this feature is IPv4-only) -- had no direct unit test naming it,
+        // unlike its `deny_list`/`dns_failed` siblings just above/below.
+        // Same `FixedResolver` seam as the deny-list test above, answering
+        // with an IPv6 address instead of a loopback IPv4 one.
+        const ENTRY: &str = "reason-not-ipv4-marker-9c41a2";
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let v6_addr: SocketAddr = "[::1]:9999".parse().unwrap();
+        let (broker_addr, keyring, authority) =
+            spawn_reason_test_tunnel_broker(ENTRY, vec![v6_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:reason-not-ipv4-marker-9c41a2",
+                &[CredentialId(ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+
+        let logged: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged.contains(&format!("entry={ENTRY}")) && logged.contains("reason=not_ipv4"),
+            "missing reason=not_ipv4: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("dest={v6_addr}")),
+            "expected the RESOLVED (non-IPv4) address on the audit line: {logged}"
+        );
+        assert!(
+            logged.contains("decision=denied"),
+            "missing decision=denied: {logged}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_resolver_failure_is_audited_with_reason_dns_failed_and_the_unresolved_authority() {
         // Task 11 fix round 1: the DNS-failure branch (here: a resolver
         // returning zero addresses -- `FixedResolver`'s own seam has no
