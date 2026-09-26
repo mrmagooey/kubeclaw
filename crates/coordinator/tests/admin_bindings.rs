@@ -606,6 +606,55 @@ async fn deleting_the_last_admin_binding_returns_409_through_the_route() {
     assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
 }
 
+/// C1 (review follow-up): `rbac::delete_binding` previously had no
+/// `subject_kind` guard at all -- unlike `create_binding`, it fell through
+/// an unrecognized kind to `Ok(false)`, which the route maps to 404,
+/// silently treating "no such kind" the same as "no such binding". It now
+/// rejects with `InvalidSubjectKind`, mapped by `delete_binding_route` to
+/// 400. Positive control: a VALID subject_kind with no matching binding
+/// still returns plain 404 -- the new guard must reject only bad kinds,
+/// not every delete.
+#[tokio::test]
+async fn deleting_a_binding_with_an_invalid_subject_kind_returns_400_through_the_route() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "delete-kind-admin", "correct-horse-battery-13").await;
+    grant(&pool, &principal, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "delete-kind-admin",
+        "correct-horse-battery-13",
+    )
+    .await;
+    put_role(&client, addr, &token, "kind-check-role", json!([])).await;
+
+    let bad_kind = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "kind-check-role", "subject_kind": "robot", "subject": "whatever"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_kind.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "an invalid subject_kind must be rejected with 400, not silently treated as a missing binding"
+    );
+
+    // Positive control: a VALID subject_kind with no matching binding is a
+    // plain 404, not 400 -- the new guard must not reject everything.
+    let no_such_binding = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "kind-check-role", "subject_kind": "user", "subject": "nobody-here"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_such_binding.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
 /// Controller ruling: every one of the three routes gets its own cross-kind
 /// 403 test with a positive control -- a principal holding only a
 /// DIFFERENT kind's grant (`admin:channel_instances`) is refused with 403

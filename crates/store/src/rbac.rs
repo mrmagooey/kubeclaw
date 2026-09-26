@@ -883,6 +883,9 @@ pub async fn delete_binding<F>(
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
 {
+    if !matches!(subject_kind, "user" | "group" | "channel_instance") {
+        return Err(InvalidSubjectKind(subject_kind.to_string()).into());
+    }
     if is_protected_role_name(role_name) && role_name != "admin" {
         // `admin` itself is handled by the lockout guard below, not this
         // blanket refusal -- an admin binding DOES need to be deletable

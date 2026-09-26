@@ -4,7 +4,8 @@
 
 use kubeclaw_store::rbac::{
     create_binding, delete_binding, list_bindings, put_role, AdminLockout, AnonymousBindingRefused,
-    CreateBindingOutcome, GroupSuperuserRefused, Permission, ProtectedRole, UnknownSubject,
+    CreateBindingOutcome, GroupSuperuserRefused, InvalidSubjectKind, Permission, ProtectedRole,
+    UnknownSubject,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -390,6 +391,37 @@ async fn delete_binding_refuses_a_schedule_invoke_role() {
     .await
     .unwrap_err();
     assert!(err.downcast_ref::<ProtectedRole>().is_some());
+}
+
+/// C1 (review follow-up): unlike `create_binding`, `delete_binding` had no
+/// `subject_kind` guard at all -- an unrecognized kind fell through the
+/// resolution `match` to `subject_id = None` and returned `Ok(false)`,
+/// indistinguishable from "no such binding". It must instead refuse with
+/// `InvalidSubjectKind`, the same as `create_binding`. Positive control: a
+/// VALID subject_kind with no matching binding still returns `Ok(false)` --
+/// the new guard must reject only bad kinds, not every delete.
+#[tokio::test]
+async fn delete_binding_rejects_an_invalid_subject_kind_but_still_returns_ok_false_for_a_valid_one_with_no_binding(
+) {
+    let (pool, _c) = test_pool().await;
+    put_role(&pool, "role-kind-check", &[]).await.unwrap();
+
+    let err = delete_binding(&pool, "role-kind-check", "robot", "whatever", |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<InvalidSubjectKind>().is_some(),
+        "an unrecognized subject_kind must be refused with InvalidSubjectKind, not fall through \
+         to Ok(false): {err:?}"
+    );
+
+    let found = delete_binding(&pool, "role-kind-check", "user", "nobody-here", |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(
+        !found,
+        "a VALID subject_kind with no matching binding must still return Ok(false)"
+    );
 }
 
 /// A14, the security property under test: deleting the SECOND-to-last

@@ -194,6 +194,9 @@ pub async fn delete_binding_route(
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
             Err((StatusCode::CONFLICT, e.to_string()))
         }
+        Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
