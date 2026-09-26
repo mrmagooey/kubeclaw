@@ -20,8 +20,8 @@ pub struct DriftedCredential {
     pub credential_id: String,
 }
 
-/// Queries every `tool_manifest`/`capability_manifest` row (channel
-/// manifests have no `credentials` column) and returns every
+/// Queries every `tool_manifest`/`capability_manifest` row and every
+/// `channel_manifest` row's `allowed_entries` (B10) and returns every
 /// `(kind, name, credential_id)` triple whose `credential_id` is not
 /// present in `catalog`. Pure query + compare, no logging -- kept separate
 /// from `log_catalog_drift` so a test can assert on the data without
@@ -51,6 +51,17 @@ pub async fn find_catalog_drift(
                 drifted.push(DriftedCredential {
                     kind: "capability",
                     name: capability.name.clone(),
+                    credential_id: credential_id.clone(),
+                });
+            }
+        }
+    }
+    for channel in kubeclaw_store::registry::list_channels(pool).await? {
+        for credential_id in &channel.allowed_entries {
+            if !known.contains(credential_id.as_str()) {
+                drifted.push(DriftedCredential {
+                    kind: "channel",
+                    name: channel.type_.clone(),
                     credential_id: credential_id.clone(),
                 });
             }
