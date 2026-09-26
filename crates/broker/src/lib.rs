@@ -10,4 +10,6 @@ pub use catalog::{
     ServableCatalog, UpstreamScheme,
 };
 pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
-pub use token::{Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY};
+pub use token::{
+    Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY, TYP_TUNNEL,
+};

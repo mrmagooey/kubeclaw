@@ -16,8 +16,11 @@ use crate::catalog::CredentialId;
 
 /// Existing broker credential tokens get `typ: "broker"`.
 /// Capability identity tokens get `typ: "identity"` plus `aud`.
+/// Tunnel tokens get `typ: "tunnel"` — same `Claims` shape as a broker
+/// token, minted only via the coordinator's admin surface (never offline).
 pub const TYP_BROKER: &str = "broker";
 pub const TYP_IDENTITY: &str = "identity";
+pub const TYP_TUNNEL: &str = "tunnel";
 
 /// The claims embedded in a capability token. `creds` is a list of catalog
 /// entry ids the bearer may spend — never a secret. Exfiltrating a token
@@ -337,6 +340,32 @@ impl KeyRing {
         self.sign(&claims)
     }
 
+    /// Mints a tunnel token -- structurally identical to `mint` (same
+    /// `Claims` payload: `sub`/`workload`/`creds`/`exp`), differing only in
+    /// `typ`. No separate claims struct (unlike `mint_identity`'s
+    /// `IdentityTokenClaims`): a tunnel token names credential ids exactly
+    /// like a broker token does, it is only checked at a different
+    /// endpoint (T13(ii), T19) against a different required `typ`.
+    /// Reachable only from the coordinator's admin mint route (T18) -- the
+    /// offline `mint-workload-token` CLI calls `mint`, never this.
+    pub fn mint_tunnel(
+        &self,
+        workload: &str,
+        principal: &str,
+        creds: &[CredentialId],
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
+        let exp = Self::expiry_secs(ttl)?;
+        let claims = Claims {
+            sub: principal.to_string(),
+            workload: workload.to_string(),
+            creds: creds.iter().map(|c| c.0.clone()).collect(),
+            exp,
+            typ: TYP_TUNNEL.to_string(),
+        };
+        self.sign(&claims)
+    }
+
     /// Public keys only — the `kid -> base64url public key` half of this
     /// ring, with no `active_kid` and no `SigningKey`. Safe to hand to a T2
     /// capability (via `GET /keys`): it can verify identity tokens, and
@@ -412,6 +441,31 @@ impl KeyRing {
         let data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
         if data.claims.typ != TYP_BROKER {
             anyhow::bail!("token typ '{}' is not a broker token", data.claims.typ);
+        }
+        Ok(data.claims)
+    }
+
+    /// Mirrors `verify` exactly except for the required `typ` -- see that
+    /// function's doc comment for the fail-closed discipline (unknown kid,
+    /// bad signature, expiry, wrong typ are all `Err`, never a `Claims`
+    /// built from a token that failed any one of those checks).
+    pub fn verify_tunnel(&self, token: &str) -> anyhow::Result<Claims> {
+        let header = jsonwebtoken::decode_header(token)?;
+        let kid = header
+            .kid
+            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
+        let verifying_key_bytes = self
+            .verifying_keys
+            .get(&kid)
+            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
+        let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
+        let decoding_key = DecodingKey::from_ed_components(&x)
+            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        let data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
+        if data.claims.typ != TYP_TUNNEL {
+            anyhow::bail!("token typ '{}' is not a tunnel token", data.claims.typ);
         }
         Ok(data.claims)
     }
@@ -816,5 +870,121 @@ mod tests {
             )
             .unwrap();
         assert!(ring.verify(&genuine).is_ok());
+    }
+
+    #[test]
+    fn a_freshly_minted_tunnel_token_verifies_and_carries_the_requested_creds() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint_tunnel(
+                "channel-local-1",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .expect("mint_tunnel should succeed");
+        let claims = ring
+            .verify_tunnel(&token)
+            .expect("a fresh tunnel token must verify");
+        assert_eq!(claims.creds, vec!["tunnel-echo".to_string()]);
+        assert_eq!(claims.typ, TYP_TUNNEL);
+    }
+
+    #[test]
+    fn a_broker_token_is_rejected_by_verify_tunnel() {
+        let ring = KeyRing::generate("k1");
+        let broker_tok = ring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // Positive control: it IS a valid broker token.
+        assert!(
+            ring.verify(&broker_tok).is_ok(),
+            "control: a broker token must verify as one"
+        );
+        assert!(
+            ring.verify_tunnel(&broker_tok).is_err(),
+            "a broker token (typ=broker) must not satisfy tunnel verification"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_token_is_rejected_by_verify() {
+        let ring = KeyRing::generate("k1");
+        let tunnel_tok = ring
+            .mint_tunnel(
+                "channel-local-1",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // Positive control: it IS a valid tunnel token.
+        assert!(
+            ring.verify_tunnel(&tunnel_tok).is_ok(),
+            "control: a tunnel token must verify as one"
+        );
+        assert!(
+            ring.verify(&tunnel_tok).is_err(),
+            "a tunnel token (typ=tunnel) must not satisfy broker verification"
+        );
+    }
+
+    #[test]
+    fn a_typ_flipped_but_otherwise_well_formed_tunnel_token_is_rejected() {
+        // Same discipline as the existing broker/identity typ-flip tests: a
+        // Claims-shaped, correctly-signed token differing ONLY in typ must be
+        // caught by the typ check specifically, not by a structural mismatch
+        // (Claims is the SAME struct for a broker and a tunnel token, so there
+        // is no structural difference to accidentally catch this instead).
+        let ring = KeyRing::generate("k1");
+        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        let forged = ring
+            .sign(&Claims {
+                sub: "channel:signal-1".to_string(),
+                workload: "channel-local-1".to_string(),
+                creds: vec!["tunnel-echo".to_string()],
+                exp,
+                typ: TYP_BROKER.to_string(),
+            })
+            .unwrap();
+        assert!(
+            ring.verify_tunnel(&forged).is_err(),
+            "a correctly-shaped, correctly-signed token with typ=\"broker\" must still be rejected by verify_tunnel"
+        );
+        let genuine = ring
+            .mint_tunnel(
+                "channel-local-1",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(ring.verify_tunnel(&genuine).is_ok());
+    }
+
+    #[test]
+    fn mint_workload_token_style_mint_never_produces_a_tunnel_token() {
+        // T16: KeyRing::mint (the function backing the offline
+        // mint-workload-token CLI) keeps hardcoding TYP_BROKER -- confirmed
+        // structurally, not just by reading the source, so a future edit that
+        // parameterized `typ` would be caught here.
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        assert!(
+            ring.verify_tunnel(&token).is_err(),
+            "KeyRing::mint must never produce a token verify_tunnel accepts"
+        );
     }
 }
