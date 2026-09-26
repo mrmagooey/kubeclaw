@@ -84,6 +84,11 @@ enum Command {
     /// and printed ONLY on create (PUT of a new id) and on rotate; an
     /// updating PUT never mints or prints one.
     ChannelInstance(ChannelInstanceArgs),
+    /// Mint a TYP_TUNNEL token for a credential_mode=local channel type
+    /// (T18). Requires admin:tunnel-tokens. The minted token is printed
+    /// exactly once (A18), same as channel-instance's credential handling:
+    /// to stdout, or to `--credential-out <file>` at mode 0600.
+    TunnelToken(TunnelTokenArgs),
 }
 
 #[derive(Args)]
@@ -339,6 +344,36 @@ enum ChannelInstanceAction {
     /// invalid immediately.
     RotateCredential {
         id: String,
+        #[command(flatten)]
+        token: TokenArg,
+        #[command(flatten)]
+        credential_out: CredentialOutArg,
+    },
+}
+
+#[derive(Args)]
+struct TunnelTokenArgs {
+    #[command(subcommand)]
+    action: TunnelTokenAction,
+}
+
+#[derive(Subcommand)]
+enum TunnelTokenAction {
+    /// Mint a TYP_TUNNEL token for a credential_mode=local channel type,
+    /// naming one or more Tunnel catalog entries (T18).
+    Mint {
+        #[arg(long)]
+        channel_type: String,
+        /// Repeatable -- a catalog entry id this token authorizes; every
+        /// one must resolve to a Destination::Tunnel entry.
+        #[arg(long = "entry", required = true)]
+        entries: Vec<String>,
+        #[arg(long)]
+        workload: String,
+        #[arg(long)]
+        principal: String,
+        #[arg(long, default_value_t = 86400)]
+        ttl_secs: u64,
         #[command(flatten)]
         token: TokenArg,
         #[command(flatten)]
@@ -1148,6 +1183,41 @@ async fn run() -> anyhow::Result<()> {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("rotate response carried no credential"))?;
                 output_credential(credential, &credential_out)?;
+            }
+        },
+        Command::TunnelToken(TunnelTokenArgs { action }) => match action {
+            TunnelTokenAction::Mint {
+                channel_type,
+                entries,
+                workload,
+                principal,
+                ttl_secs,
+                token: TokenArg { token },
+                credential_out,
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["tunnel-tokens"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({
+                        "channel_type": channel_type,
+                        "entries": entries,
+                        "workload": workload,
+                        "principal": principal,
+                        "ttl_secs": ttl_secs,
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&response_body)
+                    .context("parsing tunnel-token mint response")?;
+                let minted = parsed["token"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("mint response carried no token"))?;
+                output_credential(minted, &credential_out)?;
             }
         },
     }

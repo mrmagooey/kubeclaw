@@ -8,7 +8,7 @@
 //! under `tests/` compiles as its own crate, so there is no shared
 //! `tests/support` module to import a common set of helpers from.
 
-use kubeclaw_broker::Catalog;
+use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
 use kubeclaw_store::PrincipalId;
@@ -108,6 +108,7 @@ async fn spawn_admin_server_with_policy(
         pool,
         Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
+        KeyRing::generate("k1"),
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
