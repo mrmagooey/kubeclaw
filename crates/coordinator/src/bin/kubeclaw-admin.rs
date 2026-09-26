@@ -514,6 +514,36 @@ fn oidc_credentials(id_token: &str) -> serde_json::Value {
     })
 }
 
+/// The `POST /admin/channel-tokens` body (Task 3's route contract, B8).
+/// `entries` empty means "omit the field entirely from the body" -- an
+/// explicit `"entries": []` means something different server-side (a
+/// channel type with an empty `allowed_entries` still refuses that), so
+/// this must never synthesize one. `ttl_secs: None` omits that field the
+/// same way, letting the server apply its own default rather than this CLI
+/// re-deciding it; `kubeclaw-admin`'s own `--ttl-secs` flag always carries a
+/// value (`default_value_t`), so the call site always passes `Some`, but the
+/// option keeps this function's own contract honest independent of that.
+fn channel_token_request(
+    channel_type: &str,
+    workload: &str,
+    principal: &str,
+    entries: &[String],
+    ttl_secs: Option<u64>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "channel_type": channel_type,
+        "workload": workload,
+        "principal": principal,
+    });
+    if !entries.is_empty() {
+        body["entries"] = serde_json::json!(entries);
+    }
+    if let Some(ttl_secs) = ttl_secs {
+        body["ttl_secs"] = serde_json::json!(ttl_secs);
+    }
+    body
+}
+
 #[derive(serde::Deserialize)]
 struct UserSummary {
     id: String,
@@ -1197,19 +1227,13 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
                 credential_out,
             } => {
-                // Spec delta #6: an empty Vec (no --entry given at all)
-                // means "omit entries from the request body", never
-                // "entries": [] -- those mean different things server-side
-                // (B8).
-                let mut request = serde_json::json!({
-                    "channel_type": channel_type,
-                    "workload": workload,
-                    "principal": principal,
-                    "ttl_secs": ttl_secs,
-                });
-                if !entries.is_empty() {
-                    request["entries"] = serde_json::json!(entries);
-                }
+                let request = channel_token_request(
+                    &channel_type,
+                    &workload,
+                    &principal,
+                    &entries,
+                    Some(ttl_secs),
+                );
                 let resp = client
                     .post(admin_url(&cli.url, &["channel-tokens"])?)
                     .bearer_auth(&token)
@@ -1442,6 +1466,48 @@ mod tests {
                 "type": "oidc",
                 "id_token": "a.b.c",
             })
+        );
+    }
+
+    /// Spec delta #6 / requirement 1: omitting `--entry` entirely must
+    /// produce a request body with NO `"entries"` key at all, never
+    /// `"entries": []` -- those mean different things server-side (B8: an
+    /// explicit empty list is refused outright, an absent field defaults to
+    /// the whole allow-list). This is the direct, route-body-level
+    /// assertion of that property; the CLI-level version lives in
+    /// `admin_cli.rs`'s channel-token mint test.
+    #[test]
+    fn channel_token_request_omits_the_entries_key_entirely_when_entry_was_never_given() {
+        let body = channel_token_request(
+            "signal",
+            "channel-local-1",
+            "channel:signal-1",
+            &[],
+            Some(86400),
+        );
+        assert!(
+            body.get("entries").is_none(),
+            "an empty entries slice must omit the key, not send an empty array: {body}"
+        );
+    }
+
+    /// Positive control for the test above: one or more `--entry` flags
+    /// produce a present `"entries"` key carrying exactly those values, in
+    /// order.
+    #[test]
+    fn channel_token_request_carries_entries_verbatim_when_entry_was_given() {
+        let entries = vec!["tunnel-echo".to_string(), "tunnel-echo-2".to_string()];
+        let body = channel_token_request(
+            "signal",
+            "channel-local-1",
+            "channel:signal-1",
+            &entries,
+            Some(86400),
+        );
+        assert_eq!(
+            body["entries"],
+            serde_json::json!(["tunnel-echo", "tunnel-echo-2"]),
+            "a non-empty entries slice must reach the body exactly: {body}"
         );
     }
 

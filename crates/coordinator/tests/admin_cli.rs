@@ -1002,24 +1002,31 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
 }
 
 /// `channel-token mint` (B5/B8), driven end to end through the real compiled
-/// binary. Catalog carries a Tunnel entry (`tunnel-echo`) and a Host entry
-/// (`anthropic`), matching "signal"'s (`local`) and "matrix"'s (`brokered`)
-/// respective `allowed_entries`:
-/// (a) a `local` channel type naming its one allowed tunnel entry mints,
-///     writes the token to `--credential-out` at mode 0600, and the file's
-///     contents verify against the SAME `KeyRing` instance the admin server
-///     minted with (`KeyRing::verify_tunnel`) as a real `TYP_TUNNEL` token
-///     naming exactly the requested entry -- proving the CLI carried a real,
-///     working token to disk, not just that the process exited 0;
+/// binary. Catalog carries two Tunnel entries (`tunnel-echo`,
+/// `tunnel-echo-2`) and a Host entry (`anthropic`), matching "signal"'s
+/// (`local`, `allowed_entries = [tunnel-echo, tunnel-echo-2]`) and
+/// "matrix"'s (`brokered`, `allowed_entries = [anthropic]`) respective
+/// allow-lists:
+/// (a) a `local` channel type naming one of its two allowed tunnel entries
+///     mints, writes the token to `--credential-out` at mode 0600, and the
+///     file's contents verify against the SAME `KeyRing` instance the admin
+///     server minted with (`KeyRing::verify_tunnel`) as a real `TYP_TUNNEL`
+///     token naming exactly the requested entry (also this test's control
+///     for the explicit-subset half of (c) below) -- proving the CLI
+///     carried a real, working token to disk, not just that the process
+///     exited 0;
 /// (b) a `brokered` channel type naming its one allowed Host entry mints (to
 ///     stdout, no `--credential-out`), and verifies via `KeyRing::verify` as
 ///     a real `TYP_BROKER` token -- inverted from piece A, since brokered is
 ///     now a valid mint target (Spec delta #4);
 /// (c) `--entry` omitted entirely for the same local channel type mints
-///     every entry in its `allowed_entries` (here a single-entry allow-list,
-///     so the omitted-vs-explicit outputs coincide, but this proves the CLI
-///     genuinely omits the JSON field rather than sending `"entries": []`,
-///     which the server refuses outright);
+///     EVERY entry in its `allowed_entries` -- asserted as a set (both
+///     `tunnel-echo` and `tunnel-echo-2`, order-independent) so a two-entry
+///     allow-list can actually distinguish "the whole list" from "the first
+///     or only entry" (fix round 1: a single-entry allow-list couldn't).
+///     This also proves the CLI genuinely omits the JSON `"entries"` field
+///     rather than sending `"entries": []`, which the server refuses
+///     outright;
 /// (d) an entry that IS a real catalog entry but is NOT in the target
 ///     channel type's `allowed_entries` (naming "anthropic" against
 ///     "signal", which also carries the wrong kind for `local` -- either
@@ -1034,7 +1041,7 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
     grant(&pool, &admin, "admin", "admin:channel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo", "tunnel-echo-2"]).await;
     seed_channel_manifest(&pool, "matrix", "brokered", &["anthropic"]).await;
 
     let keyring = KeyRing::generate("k1");
@@ -1045,6 +1052,17 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
                 destination: Destination::Tunnel {
                     tunnel_host: "tcp-echo".into(),
                     tunnel_port: 9000,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+            CatalogEntry {
+                id: "tunnel-echo-2".to_string(),
+                destination: Destination::Tunnel {
+                    tunnel_host: "tcp-echo-2".into(),
+                    tunnel_port: 9001,
                 },
                 scheme: Default::default(),
                 position: CredentialPosition::Header,
@@ -1240,10 +1258,14 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
     let omitted_claims = keyring
         .verify_tunnel(&omitted_minted)
         .expect("the CLI-printed token must verify");
+    let mut omitted_creds = omitted_claims.creds.clone();
+    omitted_creds.sort();
     assert_eq!(
-        omitted_claims.creds,
-        vec!["tunnel-echo".to_string()],
-        "creds must equal the full allowed_entries, not an empty or partial list"
+        omitted_creds,
+        vec!["tunnel-echo".to_string(), "tunnel-echo-2".to_string()],
+        "creds must equal the full (two-entry) allowed_entries, compared as a \
+         set since order is not part of the contract -- not an empty or \
+         partial list"
     );
     assert!(
         omitted_mint.stderr.is_empty(),
@@ -1254,6 +1276,46 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
         !omitted_mint.stderr.contains(&omitted_minted),
         "the omitted-entry minted token must never appear on stderr: {}",
         omitted_mint.stderr
+    );
+
+    // Control (fix round 1): an explicit --entry naming just ONE of the two
+    // allowed entries mints exactly that one, not the whole list -- proves
+    // the omitted-vs-explicit distinction actually depends on the flag
+    // being given, not on some server-side coincidence. Uses the OTHER
+    // entry ("tunnel-echo-2") from (a)'s explicit mint above, so between the
+    // two this test names both individual entries as well as the omitted
+    // full set.
+    let explicit_subset_mint = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-token",
+            "mint",
+            "--channel-type",
+            "signal",
+            "--entry",
+            "tunnel-echo-2",
+            "--workload",
+            "channel-local-1",
+            "--principal",
+            "channel:signal-1",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        explicit_subset_mint.status_ok,
+        "an explicit --entry naming one allowed entry must exit 0: {}",
+        explicit_subset_mint.stderr
+    );
+    let explicit_subset_claims = keyring
+        .verify_tunnel(explicit_subset_mint.stdout.trim())
+        .expect("the CLI-printed token must verify");
+    assert_eq!(
+        explicit_subset_claims.creds,
+        vec!["tunnel-echo-2".to_string()],
+        "naming exactly one entry must mint exactly that one, not the whole allow-list"
     );
 
     // (d) negative: "anthropic" is a real catalog entry, just not in
