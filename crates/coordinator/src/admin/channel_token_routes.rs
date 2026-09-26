@@ -72,6 +72,10 @@ pub async fn mint_channel_token_route(
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are
     // both attacker-controlled and must never reach the keyring unbounded.
     if body.ttl_secs == 0 || body.ttl_secs > MAX_CHANNEL_TOKEN_TTL_SECS {
+        tracing::info!(
+            admin = %admin.0, channel_type = ?body.channel_type, ttl_secs = ?body.ttl_secs,
+            "admin channel-token mint refused: ttl_secs out of bounds"
+        );
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
@@ -82,12 +86,20 @@ pub async fn mint_channel_token_route(
     }
     if let Some(entries) = &body.entries {
         if entries.is_empty() {
+            tracing::info!(
+                admin = %admin.0, channel_type = ?body.channel_type,
+                "admin channel-token mint refused: entries was an empty list"
+            );
             return Err((
                 StatusCode::BAD_REQUEST,
                 "entries must not be an empty list -- omit the field entirely to mint the whole allow-list".to_string(),
             ));
         }
         if entries.len() > MAX_CHANNEL_TOKEN_ENTRIES {
+            tracing::info!(
+                admin = %admin.0, channel_type = ?body.channel_type, entries_len = ?entries.len(),
+                "admin channel-token mint refused: entries exceeded the cap"
+            );
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -103,6 +115,10 @@ pub async fn mint_channel_token_route(
         let mut seen = HashSet::with_capacity(entries.len());
         for id in entries {
             if !seen.insert(id.as_str()) {
+                tracing::info!(
+                    admin = %admin.0, channel_type = ?body.channel_type, duplicate_id = ?id,
+                    "admin channel-token mint refused: entries contained a duplicate id"
+                );
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!("entries must not contain a duplicate id: {id:?}"),
@@ -115,6 +131,10 @@ pub async fn mint_channel_token_route(
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?
         .ok_or_else(|| {
+            tracing::info!(
+                admin = %admin.0, channel_type = ?body.channel_type,
+                "admin channel-token mint refused: no such channel type"
+            );
             (
                 StatusCode::BAD_REQUEST,
                 format!("no such channel type: {:?}", body.channel_type),
@@ -132,6 +152,10 @@ pub async fn mint_channel_token_route(
                 .filter(|id| !manifest.allowed_entries.contains(id))
                 .collect();
             if !outside.is_empty() {
+                tracing::info!(
+                    admin = %admin.0, channel_type = ?body.channel_type, outside = ?outside,
+                    "admin channel-token mint refused: entries named an id outside allowed_entries"
+                );
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!(
@@ -145,6 +169,10 @@ pub async fn mint_channel_token_route(
         None => manifest.allowed_entries.clone(),
     };
     if requested.is_empty() {
+        tracing::info!(
+            admin = %admin.0, channel_type = ?body.channel_type,
+            "admin channel-token mint refused: channel type has an empty allowed_entries, nothing to mint"
+        );
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
@@ -157,25 +185,38 @@ pub async fn mint_channel_token_route(
     // B9: re-check the effective entry list against the CURRENT catalog --
     // it may have drifted since this manifest was registered. Reuses the
     // SAME two validators B4's registration gate runs (Controller ruling:
-    // no second, route-local copy of the kind-vs-mode check). Any failure
-    // (unknown id, or kind now mismatching credential_mode) refuses the
-    // whole request, never a partial mint.
+    // no second, route-local copy of the kind-vs-mode check). Each of the
+    // two validators gets its own refusal branch (and its own info-level
+    // log line, piece-A parity) rather than one combined message, so a
+    // "known but wrong-kind" refusal reads distinctly from an "unknown to
+    // the catalog" one; either refuses the whole request, never a partial
+    // mint.
     let unknown = validation::unknown_allowed_entries(&requested, &state.catalog);
+    if !unknown.is_empty() {
+        tracing::info!(
+            admin = %admin.0, channel_type = ?body.channel_type, unknown = ?unknown,
+            "admin channel-token mint refused: entries unknown to the current catalog"
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("entries unknown to the current catalog: {unknown:?}"),
+        ));
+    }
     let mismatched = validation::mode_mismatched_allowed_entries(
         &requested,
         &manifest.credential_mode,
         &state.catalog,
     );
-    if !unknown.is_empty() || !mismatched.is_empty() {
-        tracing::debug!(
-            admin = %admin.0, channel_type = ?body.channel_type, unknown = ?unknown, mismatched = ?mismatched,
-            "admin channel-token mint refused: entry unknown or mismatched against the live catalog"
+    if !mismatched.is_empty() {
+        tracing::info!(
+            admin = %admin.0, channel_type = ?body.channel_type, mismatched = ?mismatched,
+            "admin channel-token mint refused: entries mismatched against credential_mode in the current catalog"
         );
-        let mut bad: Vec<String> = unknown;
-        bad.extend(mismatched);
         return Err((
             StatusCode::BAD_REQUEST,
-            format!("entries unknown to, or mismatched against, the current catalog: {bad:?}"),
+            format!(
+                "entries mismatched against credential_mode in the current catalog: {mismatched:?}"
+            ),
         ));
     }
 

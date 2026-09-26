@@ -40,8 +40,24 @@
 //!   (B8 default-to-whole-allow-list).
 //! - `mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_succeeds`
 //!   (B8 subset check, distinct from B9's catalog-existence check).
-//! - `mint_refuses_an_empty_allowed_entries_channel_type` (B2/B8 interaction).
+//! - `mint_refuses_an_empty_allowed_entries_channel_type` (B2/B8 interaction;
+//!   fix round 1 added a positive control to this one -- the same channel
+//!   type re-seeded with a non-empty `allowed_entries` mints).
 //! - `the_removed_tunnel_tokens_route_returns_404` (B5: the old route is gone).
+//!
+//! Fix round 1 (spec review + one controller ruling) additionally added:
+//! - `mint_refuses_an_allowed_entry_absent_from_the_live_catalog_control_present_succeeds`:
+//!   B9's unknown-entry branch was untested on its own -- every prior
+//!   "absent from the catalog" case was ALSO absent from `allowed_entries`,
+//!   so B8's subset check always fired first. This one names an id that
+//!   IS in `allowed_entries` but is missing from the live `Catalog`
+//!   (catalog drift after registration), isolating B9's own check.
+//! - `mint_refused_by_the_b8_subset_check_emits_an_info_refusal_line`:
+//!   every refusal branch after authn/the grant now logs at
+//!   `tracing::info!` (piece A parity) instead of only the final B9 branch
+//!   at debug; this asserts one such line for the B8 subset-check refusal
+//!   specifically, using the same `CapturingWriter`/`shared_log_buf`
+//!   pattern `tests/admin_channel_instances.rs`/`tests/admin_roles.rs` use.
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
@@ -55,10 +71,52 @@ use std::sync::Arc;
 use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 
+/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
+/// lines into a shared buffer instead of stdout -- same pattern as
+/// `tests/admin_channel_instances.rs`'s `CapturingWriter`/`shared_log_buf`
+/// (see that file's doc comment for why this is a process-wide GLOBAL
+/// default rather than a per-test scoped one).
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn shared_log_buf() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOG_BUF: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    LOG_BUF
+        .get_or_init(|| {
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(CapturingWriter(buf.clone()))
+                .with_ansi(false)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buf
+        })
+        .clone()
+}
+
 async fn test_pool() -> (
     PgPool,
     testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
 ) {
+    shared_log_buf();
     let container = Postgres::default()
         .start()
         .await
@@ -816,7 +874,11 @@ async fn mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_s
 
 /// New (piece B, B2/B8 interaction): a channel type with an empty
 /// `allowed_entries` and `entries` omitted has nothing to mint, refused
-/// with 400.
+/// with 400. Positive control (fix round 1): the SAME channel type,
+/// re-seeded with a non-empty `allowed_entries` (and a catalog carrying
+/// that entry), mints successfully -- proving the refusal above is
+/// specific to the empty allow-list, not the route or channel type
+/// generally.
 #[tokio::test]
 async fn mint_refuses_an_empty_allowed_entries_channel_type() {
     let (pool, _c) = test_pool().await;
@@ -845,6 +907,138 @@ async fn mint_refuses_an_empty_allowed_entries_channel_type() {
         resp.status(),
         400,
         "an empty allowed_entries with entries omitted has nothing to mint"
+    );
+
+    // Control: re-seed "signal" with a real, non-empty allowed_entries and
+    // spawn a fresh server whose catalog carries that entry -- the same
+    // channel type now mints.
+    sqlx::query("UPDATE channel_manifest SET allowed_entries = $2 WHERE type = $1")
+        .bind("signal")
+        .bind(&["tunnel-echo"][..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let addr2 = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let token2 = login(&client, addr2, "admin", "admin password 123").await;
+    let control = mint(&client, addr2, &token2, "signal", &["tunnel-echo"]).await;
+    assert_eq!(
+        control.status(),
+        200,
+        "control: the same channel type re-seeded with a non-empty allow-list must succeed"
+    );
+}
+
+/// New (fix round 1, required finding #1): B9's unknown-entry branch was
+/// untested on its own -- every prior "absent from the catalog" case was
+/// ALSO absent from `allowed_entries`, so B8's subset check always fired
+/// first. This names an entry that IS in `allowed_entries` (so B8 passes)
+/// but is missing from the live `Catalog` the admin server was spawned
+/// with, modelling catalog drift after registration: the manifest row is
+/// fixed, only the live catalog served by each spawned instance differs.
+/// Positive control: the identical request against a server whose catalog
+/// DOES carry the entry succeeds.
+#[tokio::test]
+async fn mint_refuses_an_allowed_entry_absent_from_the_live_catalog_control_present_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+
+    let addr_drifted = spawn_admin_server(
+        pool.clone(),
+        Catalog { entries: vec![] },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token_drifted = login(&client, addr_drifted, "admin", "admin password 123").await;
+    let refused = mint(
+        &client,
+        addr_drifted,
+        &token_drifted,
+        "signal",
+        &["tunnel-echo"],
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        400,
+        "an allowed_entries id absent from the live catalog must be refused by B9's own re-check, even though B8's subset check passes"
+    );
+
+    let addr_present = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let token_present = login(&client, addr_present, "admin", "admin password 123").await;
+    let control = mint(
+        &client,
+        addr_present,
+        &token_present,
+        "signal",
+        &["tunnel-echo"],
+    )
+    .await;
+    assert_eq!(
+        control.status(),
+        200,
+        "control: the same entry with the catalog present must succeed"
+    );
+}
+
+/// New (fix round 1, required finding #3, controller ruling): every
+/// refusal branch after authn/the grant now logs at `tracing::info!`
+/// (piece A parity). This asserts one such line for the B8 subset-check
+/// refusal specifically, using the `CapturingWriter`/`shared_log_buf` this
+/// file installs at the top (same pattern as
+/// `tests/admin_channel_instances.rs`/`tests/admin_roles.rs`).
+#[tokio::test]
+async fn mint_refused_by_the_b8_subset_check_emits_an_info_refusal_line() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![
+                tunnel_entry("tunnel-echo"),
+                tunnel_entry("tunnel-postgres-ip"),
+            ],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let log_buf = shared_log_buf();
+    let start = log_buf.lock().unwrap().len();
+
+    // tunnel-postgres-ip is a real catalog entry, just not in "signal"'s
+    // own allowed_entries -- the B8 subset check, not B9, must refuse it.
+    let refused = mint(&client, addr, &token, "signal", &["tunnel-postgres-ip"]).await;
+    assert_eq!(refused.status(), 400);
+
+    let log_text = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start..].to_vec()).unwrap()
+    };
+    assert!(
+        log_text.contains("admin channel-token mint refused")
+            && log_text.contains("outside allowed_entries"),
+        "a B8 subset-check refusal must emit an info-level log line naming the reason: {log_text}"
     );
 }
 
