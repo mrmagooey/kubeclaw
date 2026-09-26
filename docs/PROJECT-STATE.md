@@ -88,11 +88,10 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- **950 workspace tests** (2 ignored), 0 failures
-  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`,
-  measured 2026-09-26 on `feat/v2-m2e-signal` at `d657789`, across 74 test
-  binaries; was 871 at the registry milestone). One of the 2 ignored is
-  `reference/tcp-echo`'s TEST-NET-2 connect-timeout smoke test
+- <<WS_RESULT>>
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, code
+  tip `cf02847`; was 871 at the registry milestone). One of the ignored
+  tests is `reference/tcp-echo`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
 - <<E2E_COUNTS>>
 - New with M2e piece A: the `tunnel` suite (4 tests) — the reference
@@ -861,9 +860,9 @@ entry=… dest=… decision=allowed|denied|closed
 reason=deny_list|dns_failed|not_ipv4|-`; the close line additionally
 carries `bytes_sent= bytes_received= duration_ms=`.
 
-Verified at `d657789` before merge: the full workspace gate
-(`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`) gave 950
-passed, 0 failed, 2 ignored, across 74 test binaries. <<E2E_RESULT>>
+Verified before merge, at code tip `cf02847`: <<WS_RESULT>>
+(`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`).
+<<E2E_RESULT>>
 Scope: 33 commits since `v2` @ `2153ffb`, 44 files changed, +8797/-57.
 
 Deviations from the plan, and why:
