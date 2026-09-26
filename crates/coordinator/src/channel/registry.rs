@@ -255,13 +255,55 @@ impl ConnectionRegistry {
         if !should_cancel {
             return false;
         }
+        Self::cancel_and_detach(state);
+        tracing::info!(instance_id, reason, "revoking live channel session");
+        true
+    }
+
+    /// (W2 fix round 2, review follow-up) A session's own post-attach
+    /// self-check (`channel::mod::handle_connection_body`, right after
+    /// `attach`) calls this when `auth::verified_hash_still_current`
+    /// reports its just-attached `hash` is already stale -- closing the
+    /// ordering gap where that session's `attach` landed strictly AFTER
+    /// the rotate/delete write that should have revoked it (and that
+    /// write's own `revoke` call, finding nothing attached yet, cancelled
+    /// nothing).
+    ///
+    /// Deliberately NOT the same comparison `revoke` above makes: `revoke`
+    /// cancels a session whose hash DIFFERS from a freshly-written one
+    /// (the rotate/delete caller knows what's now current and wants to end
+    /// anything that ISN'T that). This cancels a session whose hash still
+    /// EQUALS `hash` -- the caller here only knows its OWN hash is stale,
+    /// not what (if anything) is now current, so it must only ever cancel
+    /// itself, never a different, newer session that has since taken over
+    /// the live slot (e.g. a fresh reconnect that raced this same check).
+    ///
+    /// Returns `true` iff this session was still the live one and was
+    /// cancelled; `false` means a newer session already replaced it, in
+    /// which case there is nothing left for this call to do.
+    pub fn revoke_self(&self, instance_id: &str, hash: &str, reason: &str) -> bool {
+        let mut instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get_mut(instance_id) else {
+            return false;
+        };
+        if state.verified_hash.as_deref() != Some(hash) {
+            return false;
+        }
+        Self::cancel_and_detach(state);
+        tracing::info!(instance_id, reason, "revoking live channel session");
+        true
+    }
+
+    /// Shared by `revoke` and `revoke_self`: cancels the live token (which
+    /// the session's own read loop selects on and exits from) and detaches
+    /// the sender and hash immediately, so no further routing reaches it
+    /// while its task unwinds.
+    fn cancel_and_detach(state: &mut InstanceState) {
         if let Some(token) = state.cancel.take() {
             token.cancel();
         }
         state.sender = None;
         state.verified_hash = None;
-        tracing::info!(instance_id, reason, "revoking live channel session");
-        true
     }
 
     /// Called when a `Session` stream ends (client disconnect, transport
@@ -679,5 +721,76 @@ mod tests {
         let registry = ConnectionRegistry::new();
         assert!(!registry.revoke("never-registered", None, "test"));
         assert!(!registry.revoke("never-registered", Some("any-hash"), "test"));
+    }
+
+    // -- W2 fix round 2 (review follow-up): `revoke_self` --
+
+    #[test]
+    fn revoke_self_cancels_a_session_that_still_holds_the_given_hash() {
+        let registry = ConnectionRegistry::new();
+        let (tx, _rx) = mpsc::channel(4);
+        let token = registry.attach("chan-1".to_string(), features(), tx, "hash-a".to_string());
+
+        assert!(registry.revoke_self("chan-1", "hash-a", "test"));
+        assert!(token.is_cancelled());
+        assert_eq!(
+            registry.route_end(
+                "chan-1",
+                OutboundEnd {
+                    turn_id: "t1".to_string(),
+                    text: "x".to_string(),
+                    attachments: vec![],
+                    error: None,
+                },
+            ),
+            RouteOutcome::Buffered,
+            "a self-revoked instance's sender must be cleared, not still live"
+        );
+    }
+
+    /// The property `revoke_self` exists to preserve, distinct from
+    /// `revoke`'s own race safety: a session's self-check only knows its
+    /// OWN hash is stale, never what (if anything) has since taken over
+    /// the live slot -- so it must cancel ONLY a session that still holds
+    /// exactly that hash, never a different, newer session that raced
+    /// ahead of it (e.g. a fresh, legitimate reconnect).
+    #[test]
+    fn revoke_self_does_not_cancel_a_different_newer_session() {
+        let registry = ConnectionRegistry::new();
+        let (tx1, _rx1) = mpsc::channel(4);
+        let token1 = registry.attach("chan-1".to_string(), features(), tx1, "hash-a".to_string());
+
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let token2 = registry.attach("chan-1".to_string(), features(), tx2, "hash-b".to_string());
+
+        assert!(
+            !registry.revoke_self("chan-1", "hash-a", "test"),
+            "a stale self-check for hash-a must not touch a session now holding hash-b"
+        );
+        assert!(!token1.is_cancelled());
+        assert!(
+            !token2.is_cancelled(),
+            "the newer session must survive a stale self-check racing against it"
+        );
+        assert_eq!(
+            registry.route_end(
+                "chan-1",
+                OutboundEnd {
+                    turn_id: "t1".to_string(),
+                    text: "x".to_string(),
+                    attachments: vec![],
+                    error: None,
+                },
+            ),
+            RouteOutcome::Delivered,
+            "the newer session must still receive routed messages"
+        );
+        assert!(rx2.try_recv().is_ok());
+    }
+
+    #[test]
+    fn revoke_self_on_an_unknown_instance_is_a_noop() {
+        let registry = ConnectionRegistry::new();
+        assert!(!registry.revoke_self("never-registered", "any-hash", "test"));
     }
 }

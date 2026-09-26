@@ -36,6 +36,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// The one query both `verify_channel_credential` and
+/// `verified_hash_still_current` need: `channel_instance.credential_ref`,
+/// the stored SHA-256 hex digest, or `None` if the instance itself doesn't
+/// exist. Factored out purely so the two callers can't drift onto two
+/// slightly different queries of the same fact.
+async fn fetch_credential_ref(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = $1")
+        .bind(instance_id)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Verifies a connection's presented credential against the
 /// `channel_instance` row's own bearer secret in Postgres -- the "value"
 /// half of the check `require_credential` above deliberately left for a
@@ -56,11 +71,7 @@ pub async fn verify_channel_credential(
     instance_id: &str,
     presented: &str,
 ) -> anyhow::Result<bool> {
-    let stored: Option<Option<String>> =
-        sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = $1")
-            .bind(instance_id)
-            .fetch_optional(pool)
-            .await?;
+    let stored = fetch_credential_ref(pool, instance_id).await?;
     Ok(match stored.flatten() {
         Some(expected_hash) => {
             let presented_hash = kubeclaw_store::registry::hash_credential(presented);
@@ -68,6 +79,43 @@ pub async fn verify_channel_credential(
         }
         None => false,
     })
+}
+
+/// (W2 fix round 2, review follow-up) Reports whether `verified_hash` --
+/// the hash a channel `Session`'s `Register` frame was already verified
+/// against, at `attach` time -- still equals this instance's CURRENTLY
+/// stored credential hash. Called once, immediately after `attach`, by the
+/// session itself (`channel::mod::handle_connection_body`), which
+/// self-revokes if this reports `false`.
+///
+/// Closes an ordering gap `ConnectionRegistry::revoke` alone cannot:
+/// `revoke` only ever runs pinned to the specific rotate/delete write that
+/// produced it. If an adapter's `verify_channel_credential` call reads the
+/// OLD hash an instant before a rotation commits, and its `attach` lands
+/// AFTER both that commit AND the rotation's own `revoke` call (which,
+/// finding nothing attached yet, cancelled nothing), that session would
+/// otherwise never see ANY revoke for the rest of its life and would run
+/// forever on a credential that is already invalid. This call is what
+/// gives that specific session one more chance to notice, on its own,
+/// immediately after it attaches.
+///
+/// Fails closed: the instance no longer existing, its credential having
+/// been cleared (`credential_ref IS NULL`), the hash simply differing, and
+/// the query itself erroring are all indistinguishable "not current"
+/// outcomes here -- there is no case among them where "still fine" is the
+/// correct read. Not constant-time: unlike `verify_channel_credential`,
+/// `verified_hash` is never an external guess an attacker is probing bit
+/// by bit -- it is this same session's own already-verified hash, computed
+/// server-side, being checked for staleness.
+pub async fn verified_hash_still_current(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+    verified_hash: &str,
+) -> bool {
+    matches!(
+        fetch_credential_ref(pool, instance_id).await,
+        Ok(Some(Some(current))) if current == verified_hash
+    )
 }
 
 #[cfg(test)]

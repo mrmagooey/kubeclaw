@@ -121,7 +121,7 @@ async fn handle_connection_body(
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
 ) {
-    let (instance_id, cancel) = match inbound.next().await {
+    let (instance_id, cancel, verified_hash) = match inbound.next().await {
         Some(Ok(ChannelMsg {
             payload: Some(ChannelPayload::Register(register)),
         })) => {
@@ -173,12 +173,37 @@ async fn handle_connection_body(
                 register.instance_id.clone(),
                 register.features.unwrap_or_default(),
                 tx.clone(),
-                verified_hash,
+                verified_hash.clone(),
             );
-            (register.instance_id, token)
+            (register.instance_id, token, verified_hash)
         }
         _ => return, // non-conforming first frame: nothing to attach, connection dropped
     };
+
+    // W2 fix round 2 (review follow-up): closes the ordering gap where
+    // this session's `attach` above lands AFTER a rotate/delete already
+    // committed AND already called `revoke` -- which, finding nothing
+    // attached yet, cancelled nothing, so this session would otherwise
+    // never see any revoke for the rest of its life. Attach FIRST (above),
+    // THEN re-check: if the rotate's own `revoke` instead runs strictly
+    // after this attach, it will find and cancel this session by hash (the
+    // `select!` below handles that); this check is only for the
+    // complementary ordering, where `revoke` already ran and found no one
+    // home.
+    if !auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash).await {
+        tracing::warn!(
+            instance_id = %instance_id,
+            "self-revoking a Session whose credential was already rotated or deleted before \
+             it finished attaching"
+        );
+        registry.revoke_self(&instance_id, &verified_hash, "stale_on_attach");
+        let _ = tx
+            .send(Err(Status::unauthenticated(
+                "credential did not match this channel instance",
+            )))
+            .await;
+        return;
+    }
 
     // W2 (review follow-up): a rotated/deleted channel instance's live
     // session must not keep processing frames on the old credential
