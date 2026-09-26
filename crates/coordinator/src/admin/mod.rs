@@ -25,6 +25,7 @@ use crate::auth::{Authenticator, Credentials, Principal};
 pub mod catalog_drift;
 mod channel_instance_routes;
 mod registry_routes;
+mod role_routes;
 mod validation;
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
@@ -151,6 +152,13 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route(
             "/admin/channel-instances/:id/credential",
             post(channel_instance_routes::rotate_channel_instance_credential_route),
+        )
+        .route("/admin/roles", get(role_routes::list_roles_route))
+        .route(
+            "/admin/roles/:name",
+            put(role_routes::put_role_route)
+                .get(role_routes::get_role_route)
+                .delete(role_routes::delete_role_route),
         )
         .with_state(state)
 }

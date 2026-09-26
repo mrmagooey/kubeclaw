@@ -1,0 +1,235 @@
+//! `PUT|GET|DELETE /admin/roles/:name`, `GET /admin/roles` (spec A5/A6/A9).
+//! `PUT`'s escalation guard is the property this file exists to enforce:
+//! creating or replacing a role's permission set requires the actor to
+//! already, effectively, hold every permission the role would grant --
+//! otherwise any `admin:roles` holder could mint `admin:*` for themselves.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use kubeclaw_policy::{dominates, Grant, PermissionSet, ResourceRef, Verb};
+use kubeclaw_store::rbac::{
+    self, GroupSuperuserRefused, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
+    Role, RolePutOutcome,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{authenticated_principal, require_admin_grant, AdminState};
+
+const GRANT: &str = "admin:roles";
+
+fn no_body(status: StatusCode) -> (StatusCode, String) {
+    (status, String::new())
+}
+
+/// `role_permission.verb`'s CHECK constraint allows exactly these three
+/// strings (0002_rbac.sql); `rbac::valid_verb` already confirmed `verb` is
+/// one of them before this is ever called, so the wildcard arm is
+/// genuinely unreachable, not a silent default.
+fn parse_verb(verb: &str) -> Verb {
+    match verb {
+        "invoke" => Verb::Invoke,
+        "read" => Verb::Read,
+        "admin" => Verb::Admin,
+        other => unreachable!("valid_verb already rejected {other:?}"),
+    }
+}
+
+fn to_permission_set(permissions: &[Permission]) -> PermissionSet {
+    PermissionSet(
+        permissions
+            .iter()
+            .map(|p| Grant {
+                verb: parse_verb(&p.verb),
+                resource: ResourceRef(p.resource.clone()),
+            })
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PutRoleRequest {
+    permissions: Vec<PermissionWire>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PermissionWire {
+    verb: String,
+    resource: String,
+}
+
+fn log_role_put(
+    admin: &kubeclaw_store::PrincipalId,
+    name: &str,
+    outcome: &RolePutOutcome,
+    new: &[Permission],
+) {
+    let outcome_str = match outcome {
+        RolePutOutcome::Created => "created",
+        RolePutOutcome::Updated { .. } => "updated",
+    };
+    tracing::info!(admin = %admin.0, kind = "role", name = %name, action = "put", outcome = outcome_str, "admin rbac put");
+    if let RolePutOutcome::Updated { old_permissions } = outcome {
+        if old_permissions != new {
+            tracing::info!(
+                admin = %admin.0, kind = "role", name = %name,
+                old_permissions = ?old_permissions, new_permissions = ?new,
+                "admin rbac permission diff"
+            );
+        }
+    }
+}
+
+/// A9: the escalation guard. `permissions` is the DESIRED (post-write)
+/// permission set -- `dominates` is checked against what the role WOULD
+/// grant, not what it grants today, since a PUT can both widen and narrow
+/// in the same call. The guard runs (and can refuse with 403) before
+/// `rbac::put_role` is ever called, so a refused PUT never touches the row.
+pub async fn put_role_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<PutRoleRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    if rbac::is_protected_role_name(&name) {
+        return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
+    }
+    let permissions: Vec<Permission> = body
+        .permissions
+        .into_iter()
+        .map(|p| Permission {
+            verb: p.verb,
+            resource: p.resource,
+        })
+        .collect();
+    for p in &permissions {
+        if !rbac::valid_verb(&p.verb) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("{:?} is not a valid verb", p.verb),
+            ));
+        }
+        if !rbac::valid_resource_string(&p.resource) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("{:?} is not a valid resource string", p.resource),
+            ));
+        }
+    }
+
+    let actor_grants = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let target = to_permission_set(&permissions);
+    if !dominates(&actor_grants, &target) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "actor does not hold every permission this role would grant".to_string(),
+        ));
+    }
+
+    match rbac::put_role(&state.pool, &name, &permissions).await {
+        Ok(outcome) => {
+            let status = match outcome {
+                RolePutOutcome::Created => StatusCode::CREATED,
+                RolePutOutcome::Updated { .. } => StatusCode::OK,
+            };
+            log_role_put(&principal, &name, &outcome, &permissions);
+            Ok(status)
+        }
+        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
+            Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))
+        }
+        Err(e) if e.downcast_ref::<InvalidPermission>().is_some() => {
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
+        Err(e) if e.downcast_ref::<InvalidRoleName>().is_some() => {
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
+        Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
+            Err((StatusCode::CONFLICT, e.to_string()))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct RoleResponse {
+    name: String,
+    permissions: Vec<PermissionWire>,
+}
+
+impl From<Role> for RoleResponse {
+    fn from(r: Role) -> Self {
+        RoleResponse {
+            name: r.name,
+            permissions: r
+                .permissions
+                .into_iter()
+                .map(|p| PermissionWire {
+                    verb: p.verb,
+                    resource: p.resource,
+                })
+                .collect(),
+        }
+    }
+}
+
+pub async fn get_role_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<RoleResponse>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    rbac::get_role(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|r| Json(r.into()))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn list_roles_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RoleResponse>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    Ok(Json(
+        rbac::list_roles(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .map(RoleResponse::from)
+            .collect(),
+    ))
+}
+
+pub async fn delete_role_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    match rbac::delete_role(&state.pool, &name).await {
+        Ok(true) => {
+            tracing::info!(admin = %principal.0, kind = "role", name = %name, action = "delete", "admin rbac delete");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(StatusCode::CONFLICT),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
