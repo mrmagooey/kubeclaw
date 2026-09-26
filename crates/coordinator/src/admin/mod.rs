@@ -356,7 +356,8 @@ async fn link_identity_route(
             .effective_grants(PrincipalId(target_id))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if escalation::not_dominated(&actor_grants, &target_grants).is_some() {
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+            escalation::log_refusal(principal, "user", &req.username, "link_identity", &err);
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -428,7 +429,14 @@ async fn unlink_identity_route(
             .effective_grants(target_id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if escalation::not_dominated(&actor_grants, &target_grants).is_some() {
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+            escalation::log_refusal(
+                principal,
+                "user",
+                &target_id.0.to_string(),
+                "unlink_identity",
+                &err,
+            );
             return Err(StatusCode::FORBIDDEN);
         }
     }

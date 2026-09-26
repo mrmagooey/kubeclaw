@@ -50,32 +50,69 @@ pub(crate) fn to_permission_set(permissions: &[Permission]) -> PermissionSet {
     )
 }
 
-/// The escalation guard's own error, carrying the exact "actor does not hold
-/// {verb} {resource}" message a 403 body reports. Distinct from every
-/// `rbac::` error type so a caller's `match` can tell "the store refused
-/// this" apart from "the dominance guard refused this".
+/// The escalation guard's own error. Distinct from every `rbac::` error
+/// type so a caller's `match` can tell "the store refused this" apart from
+/// "the dominance guard refused this". `missing_grant` is the specific
+/// `"{verb} {resource}"` pair the actor does not hold (e.g. `"invoke
+/// tool:y"`) -- both `Display`'s 403-body sentence and `log_refusal`'s
+/// (W1) structured `missing_grant` field are built from this one value, so
+/// they can never drift apart.
 #[derive(Debug)]
-pub(crate) struct NotDominated(pub(crate) String);
+pub(crate) struct NotDominated {
+    pub(crate) missing_grant: String,
+}
 
 impl std::fmt::Display for NotDominated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "actor does not hold {}", self.missing_grant)
     }
 }
 impl std::error::Error for NotDominated {}
 
-/// The shared rule (A9/A10/A11): `Some(NotDominated(..))` naming the first
-/// grant in `target` that `actor` does not cover, via `first_uncovered`
-/// (which already applies the `SUPERUSER` containment carve-out); `None` iff
-/// `actor` dominates `target` entirely. Every escalation guard in this crate
-/// goes through this one function so the 403 message is worded identically
-/// everywhere.
+/// The shared rule (A9/A10/A11): `Some(NotDominated { .. })` naming the
+/// first grant in `target` that `actor` does not cover, via
+/// `first_uncovered` (which already applies the `SUPERUSER` containment
+/// carve-out); `None` iff `actor` dominates `target` entirely. Every
+/// escalation guard in this crate goes through this one function so the
+/// 403 message is worded identically everywhere.
 pub(crate) fn not_dominated(actor: &PermissionSet, target: &PermissionSet) -> Option<NotDominated> {
-    first_uncovered(actor, target).map(|missing| {
-        NotDominated(format!(
-            "actor does not hold {} {}",
-            verb_str(missing.verb),
-            missing.resource.0
-        ))
+    first_uncovered(actor, target).map(|missing| NotDominated {
+        missing_grant: format!("{} {}", verb_str(missing.verb), missing.resource.0),
     })
+}
+
+/// W1 (review follow-up): every escalation-guard refusal must leave a
+/// trace. Before this, the 403s from `not_dominated`/`NotDominated` in role
+/// PUT/DELETE, binding create/delete, set-password, and identity
+/// link/unlink emitted no log line at all -- `authz_audit` only records the
+/// coarse per-kind `require_admin_grant` allow (did the actor hold
+/// `admin:roles`/`admin:users`?), which says nothing about a refused
+/// escalation ATTEMPT. This is the one place that warning is written, so
+/// every one of those six call sites goes through it instead of each
+/// inventing its own log line (and risking one being forgotten).
+///
+/// Fields: `actor` (the principal who was refused), `kind` (the resource
+/// family -- `"role"`/`"binding"`/`"user"`), `target` (the role name, the
+/// `role/subject_kind/subject` binding triple, or the target username the
+/// actor tried to act on), `action` (`"put"`/`"delete"`/`"create"`/
+/// `"set_password"`/`"link_identity"`/`"unlink_identity"`), and
+/// `missing_grant` (the specific `"{verb} {resource}"` the actor does not
+/// hold). NEVER pass a password or credential as any argument here -- none
+/// of today's six call sites have one in scope at the point they call
+/// this.
+pub(crate) fn log_refusal(
+    actor: kubeclaw_store::PrincipalId,
+    kind: &str,
+    target: &str,
+    action: &str,
+    err: &NotDominated,
+) {
+    tracing::warn!(
+        actor = %actor.0,
+        kind = kind,
+        target = target,
+        action = action,
+        missing_grant = %err.missing_grant,
+        "admin escalation guard refused"
+    );
 }

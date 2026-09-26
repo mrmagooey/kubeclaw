@@ -108,6 +108,7 @@ pub async fn put_role_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let target = escalation::to_permission_set(&permissions);
     if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
+        escalation::log_refusal(principal, "role", &name, "put", &err);
         return Err((StatusCode::FORBIDDEN, err.to_string()));
     }
 
@@ -248,7 +249,9 @@ pub async fn delete_role_route(
         }
         Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
-            Err((StatusCode::FORBIDDEN, e.to_string()))
+            let err = e.downcast_ref::<NotDominated>().unwrap();
+            escalation::log_refusal(principal, "role", &name, "delete", err);
+            Err((StatusCode::FORBIDDEN, err.to_string()))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
             Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))

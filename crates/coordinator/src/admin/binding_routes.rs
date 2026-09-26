@@ -116,7 +116,10 @@ pub async fn create_binding_route(
             Err((StatusCode::CONFLICT, "binding already exists".to_string()))
         }
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
-            Err((StatusCode::FORBIDDEN, e.to_string()))
+            let err = e.downcast_ref::<NotDominated>().unwrap();
+            let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
+            escalation::log_refusal(principal, "binding", &target, "create", err);
+            Err((StatusCode::FORBIDDEN, err.to_string()))
         }
         Err(e) if e.downcast_ref::<UnknownRole>().is_some() => {
             Err((StatusCode::NOT_FOUND, e.to_string()))
@@ -186,7 +189,10 @@ pub async fn delete_binding_route(
         }
         Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
-            Err((StatusCode::FORBIDDEN, e.to_string()))
+            let err = e.downcast_ref::<NotDominated>().unwrap();
+            let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
+            escalation::log_refusal(principal, "binding", &target, "delete", err);
+            Err((StatusCode::FORBIDDEN, err.to_string()))
         }
         Err(e) if e.downcast_ref::<AdminLockout>().is_some() => {
             Err((StatusCode::CONFLICT, e.to_string()))

@@ -109,6 +109,7 @@ pub async fn set_password_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+        escalation::log_refusal(principal, "user", &username, "set_password", &err);
         return Err((StatusCode::FORBIDDEN, err.to_string()));
     }
 

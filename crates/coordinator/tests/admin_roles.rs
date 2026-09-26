@@ -799,9 +799,16 @@ async fn a_refused_put_emits_no_admin_rbac_put_log_line() {
         let buf = log_buf.lock().unwrap();
         String::from_utf8(buf[start..].to_vec()).unwrap()
     };
+    // Scoped to lines naming THIS test's own role ("never-created"): the
+    // shared log buffer is process-wide, so an unscoped "contains no
+    // 'admin rbac put' anywhere" check is flaky under parallel test
+    // execution -- some OTHER concurrently running test's own successful
+    // PUT legitimately logs that exact line during this window.
     assert!(
-        !log_text.contains("admin rbac put"),
-        "a refused PUT must not emit the admin rbac put log line: {log_text}"
+        !log_text
+            .lines()
+            .any(|line| line.contains("admin rbac put") && line.contains("never-created")),
+        "a refused PUT must not emit the admin rbac put log line naming its own role: {log_text}"
     );
 }
 
@@ -844,6 +851,89 @@ async fn a_refused_put_names_the_specific_missing_permission_in_its_403_body() {
     assert!(
         body.contains("invoke") && body.contains("tool:y"),
         "403 body must name the specific missing verb and resource: {body}"
+    );
+}
+
+/// W1 (review follow-up): a refused PUT emits a structured
+/// `tracing::warn!` line naming the missing grant -- distinct from (and in
+/// addition to) the 403 body's own message, so a privilege-escalation
+/// ATTEMPT leaves a trace even when nobody reads the response body.
+/// Positive control: an allowed PUT emits no such line. Mutation that must
+/// make this fail: delete the `escalation::log_refusal` call from
+/// `put_role_route`.
+#[tokio::test]
+async fn a_refused_put_emits_a_structured_escalation_guard_warn_line_naming_the_missing_grant() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "warn-line-admin", "correct-horse-battery-26").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    grant(&pool, &principal, "invoke", "tool:x").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "warn-line-admin", "correct-horse-battery-26").await;
+
+    let log_buf = shared_log_buf();
+
+    // Positive control first: an allowed PUT emits no escalation-guard
+    // warning at all.
+    let allowed_start = log_buf.lock().unwrap().len();
+    let allowed = client
+        .put(format!("http://{addr}/admin/roles/warn-allowed-role"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:x"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::CREATED);
+    // Scoped to lines naming THIS test's own role: the shared log buffer is
+    // process-wide and other tests' concurrent refusals also land in it, so
+    // a blanket "contains no refusal at all" check would be flaky under
+    // parallel test execution.
+    let allowed_log = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[allowed_start..].to_vec()).unwrap()
+    };
+    assert!(
+        !allowed_log
+            .lines()
+            .any(|line| line.contains("admin escalation guard refused")
+                && line.contains("warn-allowed-role")),
+        "an allowed PUT must not emit an escalation-guard warn line naming its own role: {allowed_log}"
+    );
+
+    // The refusal under test: the actor does not hold `invoke tool:z`.
+    let refused_start = log_buf.lock().unwrap().len();
+    let refused = client
+        .put(format!("http://{addr}/admin/roles/warn-refused-role"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:z"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let refused_log = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[refused_start..].to_vec()).unwrap()
+    };
+    let refusal_line = refused_log
+        .lines()
+        .find(|line| {
+            line.contains("admin escalation guard refused") && line.contains("warn-refused-role")
+        })
+        .unwrap_or_else(|| {
+            panic!("a refused PUT must emit the escalation-guard warn line naming its own role: {refused_log}")
+        });
+    assert!(
+        refusal_line.contains("invoke") && refusal_line.contains("tool:z"),
+        "the warn line must name the missing grant: {refusal_line}"
+    );
+    let actor_id = principal.0.to_string();
+    assert!(
+        refusal_line.contains(&actor_id),
+        "the warn line must name the actor: {refusal_line}"
+    );
+    assert!(
+        refusal_line.contains("role"),
+        "the warn line must name the kind: {refusal_line}"
     );
 }
 
