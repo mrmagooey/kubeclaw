@@ -598,6 +598,26 @@ fn output_credential(credential: &str, out: &CredentialOutArg) -> anyhow::Result
             let mut f = opts
                 .open(path)
                 .with_context(|| format!("opening --credential-out {}", path.display()))?;
+            // `OpenOptionsExt::mode(0o600)` above only applies when this
+            // `open()` call is the one that CREATES the inode. If `path`
+            // already exists -- the normal `rotate-credential
+            // --credential-out <same-file>` workflow, rotating into a file
+            // a previous `put`/`rotate` already created -- the file keeps
+            // whatever mode it already had (e.g. 0644), and `mode()` is
+            // silently a no-op. Explicitly re-chmod the open handle (an
+            // `fchmod` on the fd, not a path-based `chmod` -- no TOCTOU
+            // window against a symlink swap) to 0600 before writing a
+            // single byte, so the credential is never written into a file
+            // readable by anyone but the owner, regardless of the mode the
+            // path had before this call touched it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("chmod 0600 on --credential-out {}", path.display())
+                    })?;
+            }
             writeln!(f, "{credential}")?;
         }
         None => println!("{credential}"),
@@ -1477,6 +1497,50 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "credential file must be owner-read/write only");
         }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Fix round 1 regression: `--credential-out` pointed at a file that
+    /// ALREADY EXISTS with a world-readable mode (the normal `rotate-
+    /// credential --credential-out <same file>` workflow, rotating into a
+    /// path a previous `put`/`rotate` created). `OpenOptionsExt::mode`
+    /// only applies when `open()` itself creates the inode, so without an
+    /// explicit re-chmod after opening, the new credential would land in a
+    /// file still readable by everyone. Mutation that must make this fail:
+    /// remove the `f.set_permissions(..0o600..)` call this test guards.
+    #[cfg(unix)]
+    #[test]
+    fn output_credential_forces_an_existing_world_readable_file_down_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "kubeclaw-admin-cred-out-preexisting-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "stale junk content from a previous run").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let out = CredentialOutArg {
+            credential_out: Some(path.clone()),
+        };
+        output_credential("the-freshly-rotated-credential", &out).unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            contents.trim(),
+            "the-freshly-rotated-credential",
+            "the stale junk must be gone, replaced by exactly the new credential"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "a pre-existing file's mode must be forced to 0600, not left at whatever it was"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
