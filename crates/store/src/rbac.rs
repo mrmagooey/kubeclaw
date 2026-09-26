@@ -524,7 +524,11 @@ pub async fn list_roles(pool: &PgPool) -> anyhow::Result<Vec<Role>> {
 /// just pass `|_| Ok(())`. Returns `Ok(false)` (not calling `check` at
 /// all) when the role does not exist -- nothing to check permissions
 /// against, matching every other `delete_*`'s missing-row semantics in
-/// this crate.
+/// this crate. Running `check` before the `DELETE` below is fail-fast and
+/// cheaper (an actor who fails it never pays for a delete that would just
+/// be undone), but that ordering is NOT the safety mechanism: SAFETY comes
+/// from `tx` never being committed on `Err` (see the inline comment above
+/// `check(&permissions)?` below).
 pub async fn delete_role<F>(pool: &PgPool, name: &str, check: F) -> anyhow::Result<bool>
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
@@ -557,6 +561,11 @@ where
     .map(|(verb, resource)| Permission { verb, resource })
     .collect();
 
+    // Ordered before the DELETE below for fail-fast/cheaper reasons only
+    // (see this function's own doc comment) -- SAFETY rests on `tx` never
+    // being committed: `?` returns early on `Err`, `tx` is dropped without
+    // a `commit()`, and sqlx rolls it back, undoing any write already
+    // issued on it.
     check(&permissions)?;
 
     let res = sqlx::query("DELETE FROM role WHERE id = $1")
@@ -733,8 +742,14 @@ where
     let role_id = role_id.ok_or_else(|| UnknownRole(role_name.to_string()))?;
 
     // TOCTOU-safe dominance check (see this function's own doc comment):
-    // loaded under the `role:<role_name>` lock just acquired, before any
-    // write below.
+    // loaded under the `role:<role_name>` lock just acquired. Running it
+    // before the writes below is fail-fast and cheaper (an actor who fails
+    // `check` never pays for the writes it would otherwise trigger) -- it
+    // is NOT what makes this safe. SAFETY comes from `tx` never being
+    // committed: `check(&permissions)?`'s `?` returns early on `Err`, `tx`
+    // is dropped without a `commit()`, and sqlx rolls it back, undoing any
+    // write already issued on it. The same would hold if a write were
+    // (accidentally or deliberately) ordered before this check.
     let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
         "SELECT verb, resource FROM role_permission WHERE role_id = $1 ORDER BY verb, resource",
     )
@@ -892,9 +907,14 @@ where
         return Ok(false);
     };
 
-    // TOCTOU-safe dominance check, loaded under the lock just acquired,
-    // before any existence/lockout check or write below -- see this
-    // function's own doc comment.
+    // TOCTOU-safe dominance check, loaded under the lock just acquired --
+    // see this function's own doc comment. Running it before the
+    // existence/lockout checks and the write below is fail-fast and
+    // cheaper (nothing else here runs for an actor who fails `check`), but
+    // that ordering is NOT the safety mechanism. SAFETY comes from `tx`
+    // never being committed: `check(&permissions)?`'s `?` returns early on
+    // `Err`, `tx` is dropped without a `commit()`, and sqlx rolls it back,
+    // undoing any write already issued on it.
     let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
         "SELECT verb, resource FROM role_permission WHERE role_id = $1 ORDER BY verb, resource",
     )
