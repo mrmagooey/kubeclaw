@@ -102,11 +102,11 @@ async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
 }
 
 /// Same as `spawn_admin_server`, but lets a caller supply the `Catalog` and
-/// `KeyRing` -- needed by the tunnel-token test below, which must hold onto
+/// `KeyRing` -- needed by the channel-token test below, which must hold onto
 /// the SAME `KeyRing` instance the admin server mints against, to verify a
-/// minted token independently via `KeyRing::verify_tunnel` (proving the
-/// token that reached disk is a real, working one, not just that the CLI
-/// exited 0).
+/// minted token independently via `KeyRing::verify_tunnel`/`KeyRing::verify`
+/// (proving the token that reached disk is a real, working one, not just
+/// that the CLI exited 0).
 async fn spawn_admin_server_with(
     pool: PgPool,
     catalog: Catalog,
@@ -663,15 +663,23 @@ async fn registry_tool_put_get_list_delete_round_trips_and_a_reserved_name_is_re
 /// exist, and this test's focus is the user/role/binding/channel-instance
 /// groups added by Task 16, not the registry group Task 16 leaves alone.
 /// `credential_mode` is a parameter (not hardcoded `'brokered'`) so the
-/// tunnel-token test below can seed both a `local` and a `brokered` type.
-async fn seed_channel_manifest(pool: &PgPool, type_: &str, credential_mode: &str) {
+/// channel-token test below can seed both a `local` and a `brokered` type.
+/// `allowed_entries` is Task 3's own B4/B8 authorization boundary (this
+/// file's own copy of the fixture, distinct from `admin_channel_tokens.rs`'s).
+async fn seed_channel_manifest(
+    pool: &PgPool,
+    type_: &str,
+    credential_mode: &str,
+    allowed_entries: &[&str],
+) {
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, $3, 'none', '{}'::jsonb)",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ($1, $2, $3, 'none', '{}'::jsonb, $4)",
     )
     .bind(type_)
     .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
     .bind(credential_mode)
+    .bind(allowed_entries)
     .execute(pool)
     .await
     .unwrap();
@@ -695,7 +703,7 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
     // "admin:*")) -- covers every admin:* grant check AND dominates any
     // target permission set the escalation guard could ever compute.
     grant(&pool, &root, "admin", "admin:*").await;
-    seed_channel_manifest(&pool, "http", "brokered").await;
+    seed_channel_manifest(&pool, "http", "brokered", &[]).await;
 
     let addr = spawn_admin_server(pool.clone()).await;
     let url = format!("http://{addr}");
@@ -993,39 +1001,68 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
     let _ = std::fs::remove_file(&escalation_role_path);
 }
 
-/// `tunnel-token mint` (T18), driven end to end through the real compiled
-/// binary: (a) a `local` channel type naming a real `Destination::Tunnel`
-/// catalog entry mints successfully, writes the token to `--credential-out`
-/// at mode 0600, and the file's contents verify against the SAME `KeyRing`
-/// instance the admin server minted with (`KeyRing::verify_tunnel`), naming
-/// exactly the requested entry -- proving the CLI carried a real, working
-/// `TYP_TUNNEL` token to disk, not just that the process exited 0; (b) the
-/// minted token never appears on stderr, on either the success or the
-/// refusal path; (c) the identical request against a `brokered` channel
-/// type is refused (exit non-zero, empty stdout), with (a) as its positive
-/// control -- same catalog, same admin token, same entry, only the channel
-/// type's `credential_mode` differs.
+/// `channel-token mint` (B5/B8), driven end to end through the real compiled
+/// binary. Catalog carries a Tunnel entry (`tunnel-echo`) and a Host entry
+/// (`anthropic`), matching "signal"'s (`local`) and "matrix"'s (`brokered`)
+/// respective `allowed_entries`:
+/// (a) a `local` channel type naming its one allowed tunnel entry mints,
+///     writes the token to `--credential-out` at mode 0600, and the file's
+///     contents verify against the SAME `KeyRing` instance the admin server
+///     minted with (`KeyRing::verify_tunnel`) as a real `TYP_TUNNEL` token
+///     naming exactly the requested entry -- proving the CLI carried a real,
+///     working token to disk, not just that the process exited 0;
+/// (b) a `brokered` channel type naming its one allowed Host entry mints (to
+///     stdout, no `--credential-out`), and verifies via `KeyRing::verify` as
+///     a real `TYP_BROKER` token -- inverted from piece A, since brokered is
+///     now a valid mint target (Spec delta #4);
+/// (c) `--entry` omitted entirely for the same local channel type mints
+///     every entry in its `allowed_entries` (here a single-entry allow-list,
+///     so the omitted-vs-explicit outputs coincide, but this proves the CLI
+///     genuinely omits the JSON field rather than sending `"entries": []`,
+///     which the server refuses outright);
+/// (d) an entry that IS a real catalog entry but is NOT in the target
+///     channel type's `allowed_entries` (naming "anthropic" against
+///     "signal", which also carries the wrong kind for `local` -- either
+///     violation alone would refuse it) is refused with a non-zero exit and
+///     a non-empty stderr message, with (a) as its positive control -- same
+///     catalog, same admin token, only the channel type/entry pairing
+///     differs;
+/// (e) the minted token never appears on stderr, on any of the above paths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type_is_refused() {
+async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses_outside_allowed_entries(
+) {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;
-    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
-    seed_channel_manifest(&pool, "signal", "local").await;
-    seed_channel_manifest(&pool, "matrix", "brokered").await;
+    grant(&pool, &admin, "admin", "admin:channel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local", &["tunnel-echo"]).await;
+    seed_channel_manifest(&pool, "matrix", "brokered", &["anthropic"]).await;
 
     let keyring = KeyRing::generate("k1");
     let catalog = Catalog {
-        entries: vec![CatalogEntry {
-            id: "tunnel-echo".to_string(),
-            destination: Destination::Tunnel {
-                tunnel_host: "tcp-echo".into(),
-                tunnel_port: 9000,
+        entries: vec![
+            CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: Destination::Tunnel {
+                    tunnel_host: "tcp-echo".into(),
+                    tunnel_port: 9000,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
             },
-            scheme: Default::default(),
-            position: CredentialPosition::Header,
-            base_url_envs: Default::default(),
-            credential_ref: None,
-        }],
+            CatalogEntry {
+                id: "anthropic".to_string(),
+                destination: Destination::Host {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+        ],
     };
     let addr = spawn_admin_server_with(pool.clone(), catalog, keyring.clone()).await;
     let url = format!("http://{addr}");
@@ -1045,17 +1082,18 @@ async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type
     assert!(login.status_ok, "{}", login.stderr);
     let token = login.stdout;
 
-    // (a) positive control: a local channel type naming a real tunnel entry
-    // mints, and the token lands in --credential-out at mode 0600.
+    // (a) positive control: a local channel type naming its one allowed
+    // tunnel entry mints, and the token lands in --credential-out at mode
+    // 0600.
     let cred_out_path = std::env::temp_dir().join(format!(
-        "kubeclaw-admin-cli-tunnel-token-{}",
+        "kubeclaw-admin-cli-channel-token-{}",
         Uuid::new_v4()
     ));
     let mint = run_cli(
         &[
             "--url",
             &url,
-            "tunnel-token",
+            "channel-token",
             "mint",
             "--channel-type",
             "signal",
@@ -1074,7 +1112,7 @@ async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type
     );
     assert!(
         mint.status_ok,
-        "tunnel-token mint for a local channel type must exit 0: {}",
+        "channel-token mint for a local channel type must exit 0: {}",
         mint.stderr
     );
     assert!(
@@ -1106,10 +1144,10 @@ async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type
         );
     }
 
-    // (b) nothing secret ever reaches stderr on the success path.
+    // (e), success-path half: nothing secret ever reaches stderr.
     assert!(
         mint.stderr.is_empty(),
-        "tunnel-token mint's success path must print nothing to stderr: {}",
+        "channel-token mint's success path must print nothing to stderr: {}",
         mint.stderr
     );
     assert!(
@@ -1125,20 +1163,113 @@ async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type
         .verify_tunnel(&minted)
         .expect("the CLI-written token must verify as a real tunnel token");
     assert_eq!(claims.creds, vec!["tunnel-echo".to_string()]);
+    assert_eq!(claims.typ, kubeclaw_broker::TYP_TUNNEL);
 
-    // (c) negative: the identical request against a brokered channel type is
-    // refused and exits non-zero; nothing is printed to stdout, and (per (b))
-    // nothing secret to stderr either since nothing was minted to leak.
-    let refused = run_cli(
+    // (b) a brokered channel type naming its one allowed Host entry mints
+    // (to stdout this time -- no --credential-out), and verifies via
+    // KeyRing::verify as a real TYP_BROKER token.
+    let brokered_mint = run_cli(
         &[
             "--url",
             &url,
-            "tunnel-token",
+            "channel-token",
             "mint",
             "--channel-type",
             "matrix",
             "--entry",
-            "tunnel-echo",
+            "anthropic",
+            "--workload",
+            "channel-brokered-1",
+            "--principal",
+            "channel:matrix-1",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        brokered_mint.status_ok,
+        "channel-token mint for a brokered channel type must exit 0 (Spec delta #4): {}",
+        brokered_mint.stderr
+    );
+    let brokered_minted = brokered_mint.stdout.clone();
+    assert!(
+        !brokered_minted.is_empty(),
+        "with no --credential-out, stdout must carry the minted token"
+    );
+    assert!(
+        brokered_mint.stderr.is_empty(),
+        "the brokered mint's success path must print nothing to stderr: {}",
+        brokered_mint.stderr
+    );
+    assert!(
+        !brokered_mint.stderr.contains(&brokered_minted),
+        "the brokered minted token must never appear on stderr: {}",
+        brokered_mint.stderr
+    );
+    let brokered_claims = keyring
+        .verify(&brokered_minted)
+        .expect("the CLI-printed token must verify as a real TYP_BROKER token");
+    assert_eq!(brokered_claims.creds, vec!["anthropic".to_string()]);
+    assert_eq!(brokered_claims.typ, kubeclaw_broker::TYP_BROKER);
+
+    // (c) --entry omitted entirely mints every entry in allowed_entries.
+    let omitted_mint = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-token",
+            "mint",
+            "--channel-type",
+            "signal",
+            "--workload",
+            "channel-local-1",
+            "--principal",
+            "channel:signal-1",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        omitted_mint.status_ok,
+        "omitting --entry entirely must mint the whole allow-list: {}",
+        omitted_mint.stderr
+    );
+    let omitted_minted = omitted_mint.stdout.clone();
+    let omitted_claims = keyring
+        .verify_tunnel(&omitted_minted)
+        .expect("the CLI-printed token must verify");
+    assert_eq!(
+        omitted_claims.creds,
+        vec!["tunnel-echo".to_string()],
+        "creds must equal the full allowed_entries, not an empty or partial list"
+    );
+    assert!(
+        omitted_mint.stderr.is_empty(),
+        "the omitted-entry mint's success path must print nothing to stderr: {}",
+        omitted_mint.stderr
+    );
+    assert!(
+        !omitted_mint.stderr.contains(&omitted_minted),
+        "the omitted-entry minted token must never appear on stderr: {}",
+        omitted_mint.stderr
+    );
+
+    // (d) negative: "anthropic" is a real catalog entry, just not in
+    // "signal"'s own allowed_entries (and also the wrong kind for a local
+    // channel) -- refused, with (a) as the positive control proving the
+    // same channel type/token otherwise mints successfully.
+    let refused = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-token",
+            "mint",
+            "--channel-type",
+            "signal",
+            "--entry",
+            "anthropic",
             "--workload",
             "channel-local-1",
             "--principal",
@@ -1150,7 +1281,7 @@ async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type
     );
     assert!(
         !refused.status_ok,
-        "a brokered channel type must be refused a tunnel token"
+        "an entry outside allowed_entries must be refused"
     );
     assert!(
         refused.stdout.is_empty(),
@@ -1160,6 +1291,14 @@ async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type
     assert!(
         !refused.stderr.is_empty(),
         "a refused mint must report a clear, non-empty error"
+    );
+    // (e), refusal-path half: nothing was minted, so there is nothing secret
+    // to leak, but the refusal message itself must not echo anything from
+    // the (a) positive control's already-minted token either.
+    assert!(
+        !refused.stderr.contains(&minted),
+        "a refusal must never echo a previously minted token: {}",
+        refused.stderr
     );
 
     let _ = std::fs::remove_file(&cred_out_path);

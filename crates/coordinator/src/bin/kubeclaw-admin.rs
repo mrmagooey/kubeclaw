@@ -84,11 +84,12 @@ enum Command {
     /// and printed ONLY on create (PUT of a new id) and on rotate; an
     /// updating PUT never mints or prints one.
     ChannelInstance(ChannelInstanceArgs),
-    /// Mint a TYP_TUNNEL token for a credential_mode=local channel type
-    /// (T18). Requires admin:tunnel-tokens. The minted token is printed
-    /// exactly once (A18), same as channel-instance's credential handling:
-    /// to stdout, or to `--credential-out <file>` at mode 0600.
-    TunnelToken(TunnelTokenArgs),
+    /// Mint a channel adapter token -- brokered or local, chosen by the
+    /// channel type's own credential_mode (B5). Requires
+    /// admin:channel-tokens. The minted token is printed exactly once (A18),
+    /// same as channel-instance's credential handling: to stdout, or to
+    /// `--credential-out <file>` at mode 0600.
+    ChannelToken(ChannelTokenArgs),
 }
 
 #[derive(Args)]
@@ -352,21 +353,22 @@ enum ChannelInstanceAction {
 }
 
 #[derive(Args)]
-struct TunnelTokenArgs {
+struct ChannelTokenArgs {
     #[command(subcommand)]
-    action: TunnelTokenAction,
+    action: ChannelTokenAction,
 }
 
 #[derive(Subcommand)]
-enum TunnelTokenAction {
-    /// Mint a TYP_TUNNEL token for a credential_mode=local channel type,
-    /// naming one or more Tunnel catalog entries (T18).
+enum ChannelTokenAction {
+    /// Mint a channel token for `channel_type`. Omit `--entry` entirely
+    /// to mint every entry the type's allowed_entries names; give one or
+    /// more `--entry` flags to mint exactly that subset (B8).
     Mint {
         #[arg(long)]
         channel_type: String,
-        /// Repeatable -- a catalog entry id this token authorizes; every
-        /// one must resolve to a Destination::Tunnel entry.
-        #[arg(long = "entry", required = true)]
+        /// Repeatable, optional -- omitted means "every entry
+        /// allowed_entries names".
+        #[arg(long = "entry")]
         entries: Vec<String>,
         #[arg(long)]
         workload: String,
@@ -1185,8 +1187,8 @@ async fn run() -> anyhow::Result<()> {
                 output_credential(credential, &credential_out)?;
             }
         },
-        Command::TunnelToken(TunnelTokenArgs { action }) => match action {
-            TunnelTokenAction::Mint {
+        Command::ChannelToken(ChannelTokenArgs { action }) => match action {
+            ChannelTokenAction::Mint {
                 channel_type,
                 entries,
                 workload,
@@ -1195,16 +1197,23 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
                 credential_out,
             } => {
+                // Spec delta #6: an empty Vec (no --entry given at all)
+                // means "omit entries from the request body", never
+                // "entries": [] -- those mean different things server-side
+                // (B8).
+                let mut request = serde_json::json!({
+                    "channel_type": channel_type,
+                    "workload": workload,
+                    "principal": principal,
+                    "ttl_secs": ttl_secs,
+                });
+                if !entries.is_empty() {
+                    request["entries"] = serde_json::json!(entries);
+                }
                 let resp = client
-                    .post(admin_url(&cli.url, &["tunnel-tokens"])?)
+                    .post(admin_url(&cli.url, &["channel-tokens"])?)
                     .bearer_auth(&token)
-                    .json(&serde_json::json!({
-                        "channel_type": channel_type,
-                        "entries": entries,
-                        "workload": workload,
-                        "principal": principal,
-                        "ttl_secs": ttl_secs,
-                    }))
+                    .json(&request)
                     .send()
                     .await?;
                 let status = resp.status();
@@ -1213,7 +1222,7 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &response_body));
                 }
                 let parsed: serde_json::Value = serde_json::from_str(&response_body)
-                    .context("parsing tunnel-token mint response")?;
+                    .context("parsing channel-token mint response")?;
                 let minted = parsed["token"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("mint response carried no token"))?;
