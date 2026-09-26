@@ -160,10 +160,20 @@ async fn handle_connection_body(
                     return;
                 }
             }
+            // W2 fix round 1 (review follow-up): the EXACT value
+            // `verify_channel_credential` just compared `credential`
+            // against, recomputed here rather than threaded back out of
+            // that call -- `registry::hash_credential` is pure and cheap,
+            // and this keeps `verify_channel_credential`'s own signature
+            // (bool) unchanged. `ConnectionRegistry::revoke`'s doc comment
+            // explains why keying on this hash, not on token identity, is
+            // what closes the verify-then-attach race.
+            let verified_hash = kubeclaw_store::registry::hash_credential(&credential);
             let token = registry.attach(
                 register.instance_id.clone(),
                 register.features.unwrap_or_default(),
                 tx.clone(),
+                verified_hash,
             );
             (register.instance_id, token)
         }

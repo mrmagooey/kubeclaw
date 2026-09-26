@@ -577,7 +577,12 @@ async fn a_delivered_result_clears_pending_delivery_and_the_schedule_fires_again
 
     let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    registry.attach(channel.clone(), test_features(), tx);
+    registry.attach(
+        channel.clone(),
+        test_features(),
+        tx,
+        "test-hash".to_string(),
+    );
     let sink: Arc<dyn OutboundSink> =
         Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry));
 
@@ -638,7 +643,12 @@ async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
     // disconnected" case this test exists to protect.
     let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    registry.attach(channel.clone(), test_features(), tx);
+    registry.attach(
+        channel.clone(),
+        test_features(),
+        tx,
+        "test-hash".to_string(),
+    );
     registry.disconnect(&channel);
     drop(rx);
     let sink: Arc<dyn OutboundSink> =
@@ -704,7 +714,12 @@ async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_aga
     // the schedule fires below, so `route_end` (inside `fire_one`) answers
     // `Buffered`, never `Delivered`.
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    registry.attach(channel.clone(), test_features(), tx);
+    registry.attach(
+        channel.clone(),
+        test_features(),
+        tx,
+        "test-hash".to_string(),
+    );
     registry.disconnect(&channel);
     drop(rx);
 
@@ -726,7 +741,12 @@ async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_aga
     // loop redelivers the buffered OutboundEnd and, per Fix A, fires the
     // hook registered above.
     let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
-    registry.attach(channel.clone(), test_features(), tx2);
+    registry.attach(
+        channel.clone(),
+        test_features(),
+        tx2,
+        "test-hash".to_string(),
+    );
 
     // Positive control: the reconnected channel really did receive the
     // buffered OutboundEnd -- not just a fake claiming it did.

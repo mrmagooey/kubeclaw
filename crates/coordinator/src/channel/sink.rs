@@ -152,7 +152,12 @@ mod tests {
     async fn routes_a_turns_messages_to_the_instance_it_was_bound_to() {
         let registry = Arc::new(ConnectionRegistry::new());
         let (tx, mut rx) = mpsc::channel(8);
-        registry.attach("chan-1".to_string(), features(), tx);
+        registry.attach(
+            "chan-1".to_string(),
+            features(),
+            tx,
+            "test-hash".to_string(),
+        );
 
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("turn-1", "chan-1");
@@ -190,7 +195,12 @@ mod tests {
     async fn send_end_releases_the_binding_so_the_map_does_not_grow_unbounded() {
         let registry = Arc::new(ConnectionRegistry::new());
         let (tx, _rx) = mpsc::channel(8);
-        registry.attach("chan-1".to_string(), features(), tx);
+        registry.attach(
+            "chan-1".to_string(),
+            features(),
+            tx,
+            "test-hash".to_string(),
+        );
 
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("turn-1", "chan-1");
