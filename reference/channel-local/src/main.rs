@@ -110,40 +110,140 @@ fn classify_non_200(code: u16) -> Outcome {
     }
 }
 
-async fn run_probe(broker_addr: &str, tunnel_target: &str, token: &str, payload: &str) -> Outcome {
-    let mut sock = match TcpStream::connect(broker_addr).await {
+/// The default real-world timeout for every network step below: dialing
+/// the broker, reading its CONNECT response headers, and reading the
+/// echoed payload. Fix round 1, item 1: `run_probe` used to dial the
+/// broker with no timeout at all -- a black-holed `broker_addr` (dropped
+/// packets, no RST) hung the probe forever instead of ever reaching
+/// `TUNNEL_ERROR`. Every step now shares this same bound via `with_timeout`
+/// below, `run_probe`'s only public entry point fixes it at this constant,
+/// and tests inject a much shorter one through `run_probe_with_timeout` so
+/// they don't have to wait out a real 10s to prove the mapping.
+const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A CONNECT response's header block (status line + any other headers)
+/// must arrive within this many bytes of a `\r\n\r\n` terminator or the
+/// probe gives up -- fix round 1, item 2: bounds how much of a
+/// pathological or malicious response `read_connect_response` will ever
+/// buffer while hunting for the terminator.
+const MAX_HEADER_BYTES: usize = 8192;
+
+/// Races `fut` against `timeout`, collapsing both an inner I/O error and
+/// an elapsed deadline into a single `Outcome::Error` -- the one seam this
+/// binary's every network step (connect, each header read, the payload
+/// echo read) shares, so the "what were we doing" text and the timeout
+/// bound live in exactly one place.
+async fn with_timeout<T>(
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+    timeout: Duration,
+    what: &str,
+) -> Result<T, Outcome> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(Outcome::Error(format!("{what}: {e}"))),
+        Err(_) => Err(Outcome::Error(format!("timed out {what}"))),
+    }
+}
+
+/// Reads the raw response byte-by-chunk until a `\r\n\r\n` header
+/// terminator is found (fix round 1, item 2: the previous version read
+/// ONE `sock.read` call and assumed the whole header block -- including
+/// the terminator -- landed in it, which a response split across TCP
+/// segments, or a slow/chunked writer, can violate). Returns the parsed
+/// status code plus whatever bytes arrived *after* the terminator in the
+/// same read(s): those are already the start of the tunnel payload and
+/// must be handed back rather than discarded, since a fast peer may pack
+/// the upgrade response and the first payload bytes into the same segment.
+async fn read_connect_response(
+    sock: &mut TcpStream,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), Outcome> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match with_timeout(sock.read(&mut chunk), timeout, "reading CONNECT response").await
+        {
+            Ok(0) => {
+                return Err(Outcome::Error(
+                    "broker closed the connection with no response".to_string(),
+                ))
+            }
+            Ok(n) => n,
+            Err(outcome) => return Err(outcome),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(Outcome::Error(format!(
+                "CONNECT response header exceeded {MAX_HEADER_BYTES} bytes without a blank line"
+            )));
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_text = String::from_utf8_lossy(&buf[..pos]).to_string();
+            let leftover = buf[pos + 4..].to_vec();
+            return match parse_status_line(&header_text) {
+                Some(status) => Ok((status, leftover)),
+                None => Err(Outcome::Error(format!(
+                    "unparseable CONNECT response: {header_text:?}"
+                ))),
+            };
+        }
+    }
+}
+
+/// The same probe `run_probe` runs, but with an injectable per-step
+/// timeout -- exists so tests can prove the timeout-handling paths without
+/// waiting out `DEFAULT_STEP_TIMEOUT`'s real 10 seconds.
+async fn run_probe_with_timeout(
+    broker_addr: &str,
+    tunnel_target: &str,
+    token: &str,
+    payload: &str,
+    timeout: Duration,
+) -> Outcome {
+    let mut sock = match with_timeout(
+        TcpStream::connect(broker_addr),
+        timeout,
+        &format!("connecting to broker at {broker_addr}"),
+    )
+    .await
+    {
         Ok(s) => s,
-        Err(e) => return Outcome::Error(format!("connecting to broker at {broker_addr}: {e}")),
+        Err(outcome) => return outcome,
     };
     let req = connect_request(tunnel_target, token);
     if let Err(e) = sock.write_all(req.as_bytes()).await {
         return Outcome::Error(format!("sending CONNECT request: {e}"));
     }
-    let mut buf = vec![0u8; 4096];
-    let n = match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        Ok(Ok(_)) => {
-            return Outcome::Error("broker closed the connection with no response".to_string())
-        }
-        Ok(Err(e)) => return Outcome::Error(format!("reading CONNECT response: {e}")),
-        Err(_) => return Outcome::Error("timed out waiting for a CONNECT response".to_string()),
+
+    let (status, leftover) = match read_connect_response(&mut sock, timeout).await {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
     };
-    let resp = String::from_utf8_lossy(&buf[..n]).to_string();
-    match parse_status_line(&resp) {
-        Some(200) => {}
-        Some(code) => return classify_non_200(code),
-        None => return Outcome::Error(format!("unparseable CONNECT response: {resp:?}")),
+    match status {
+        200 => {}
+        code => return classify_non_200(code),
     }
 
     if let Err(e) = sock.write_all(payload.as_bytes()).await {
         return Outcome::Error(format!("writing probe payload after upgrade: {e}"));
     }
-    let mut echoed = vec![0u8; payload.len()];
-    match tokio::time::timeout(Duration::from_secs(10), sock.read_exact(&mut echoed)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => return Outcome::Error(format!("reading echoed payload: {e}")),
-        Err(_) => return Outcome::Error("timed out waiting for the echoed payload".to_string()),
+    // Bytes already captured after the header terminator (`leftover`) are
+    // the start of the echoed payload -- start from those instead of
+    // discarding them, then keep reading only as much more as is needed.
+    let mut echoed = leftover;
+    while echoed.len() < payload.len() {
+        let mut chunk = vec![0u8; payload.len() - echoed.len()];
+        match with_timeout(sock.read(&mut chunk), timeout, "reading the echoed payload").await {
+            Ok(0) => {
+                return Outcome::Error(
+                    "broker closed the connection before the echoed payload arrived".to_string(),
+                )
+            }
+            Ok(n) => echoed.extend_from_slice(&chunk[..n]),
+            Err(outcome) => return outcome,
+        }
     }
+    echoed.truncate(payload.len());
     let echoed = String::from_utf8_lossy(&echoed).to_string();
     if echoed == payload {
         Outcome::Ok(echoed)
@@ -154,9 +254,19 @@ async fn run_probe(broker_addr: &str, tunnel_target: &str, token: &str, payload:
     }
 }
 
+async fn run_probe(broker_addr: &str, tunnel_target: &str, token: &str, payload: &str) -> Outcome {
+    run_probe_with_timeout(
+        broker_addr,
+        tunnel_target,
+        token,
+        payload,
+        DEFAULT_STEP_TIMEOUT,
+    )
+    .await
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
     let broker_addr = std::env::var("KUBECLAW_BROKER_CONNECT_ADDR")
         .expect("KUBECLAW_BROKER_CONNECT_ADDR must be set");
     let tunnel_target =
@@ -313,6 +423,129 @@ mod tests {
         let outcome = run_probe(&addr.to_string(), "tcp-echo:9000", "tok", "hello").await;
         match outcome {
             Outcome::Error(detail) => assert!(detail.contains("connecting to broker")),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// Fix round 1, item 1: `TcpStream::connect` must be bounded by a
+    /// timeout, not left to hang forever against a broker address that
+    /// never answers. `198.51.100.1` is RFC 5737 TEST-NET-2 -- reserved
+    /// for documentation/examples and never assigned to a real host --
+    /// and empirically, on this host, a connect to it is routed out the
+    /// default gateway and silently dropped rather than immediately
+    /// rejected (unlike RFC 1918 private addresses off this host's own
+    /// subnets, which come back instantly as "No route to host" and would
+    /// hit the connection-refused path above, not the timeout path). Port
+    /// 9 (discard) keeps this test from accidentally depending on which
+    /// service, if any, happens to run there. A short injected timeout
+    /// (well under the OS's own multi-second connect timeout for a
+    /// silently-dropped SYN) keeps this test fast and deterministic rather
+    /// than waiting out the real 10s default.
+    #[tokio::test]
+    async fn run_probe_reports_error_when_the_broker_address_never_answers() {
+        let outcome = run_probe_with_timeout(
+            "198.51.100.1:9",
+            "tcp-echo:9000",
+            "tok",
+            "hello",
+            Duration::from_millis(200),
+        )
+        .await;
+        match outcome {
+            Outcome::Error(detail) => assert!(
+                detail.contains("timed out") && detail.contains("connecting to broker"),
+                "unexpected detail: {detail}"
+            ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// Fix round 1, item 1 (unit-level companion to the network test
+    /// above): proves `with_timeout`'s own mapping in isolation, with zero
+    /// network dependency at all -- a future that never resolves
+    /// (`std::future::pending`) against a short timeout must map to
+    /// `Outcome::Error` mentioning both "timed out" and the caller-supplied
+    /// `what` description.
+    #[tokio::test]
+    async fn with_timeout_maps_a_never_resolving_future_to_a_timeout_error() {
+        let fut = std::future::pending::<std::io::Result<()>>();
+        let result = with_timeout(fut, Duration::from_millis(10), "waiting for nothing").await;
+        match result {
+            Err(Outcome::Error(detail)) => {
+                assert!(detail.contains("timed out"));
+                assert!(detail.contains("waiting for nothing"));
+            }
+            other => panic!("expected a timeout Error, got {other:?}"),
+        }
+    }
+
+    /// Fix round 1, item 2: the CONNECT status line may arrive split
+    /// across more than one TCP segment/write -- `read_connect_response`
+    /// must accumulate across reads and only parse once the `\r\n\r\n`
+    /// terminator has actually been seen, not assume a single `read` call
+    /// carries the whole header block.
+    #[tokio::test]
+    async fn run_probe_reports_ok_when_the_status_line_arrives_in_two_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("CONNECT "));
+            sock.write_all(b"HTTP/1.1 20").await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.write_all(b"0 OK\r\n\r\n").await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+        });
+        let outcome = run_probe(&addr.to_string(), "tcp-echo:9000", "tok", "hello").await;
+        assert_eq!(outcome, Outcome::Ok("hello".to_string()));
+    }
+
+    /// Fix round 1, item 2: leftover bytes read past the `\r\n\r\n`
+    /// terminator in the SAME read as the header block (a fast peer that
+    /// packs the upgrade response and the first payload bytes into one
+    /// segment) must be kept as the start of the tunnel payload, not
+    /// dropped.
+    #[tokio::test]
+    async fn run_probe_reports_ok_when_header_and_payload_arrive_in_one_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // The header terminator AND the full echoed payload in one
+            // single write -- `read_connect_response`'s first `read` call
+            // will see all of it at once.
+            sock.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+        let outcome = run_probe(&addr.to_string(), "tcp-echo:9000", "tok", "hello").await;
+        assert_eq!(outcome, Outcome::Ok("hello".to_string()));
+    }
+
+    /// Fix round 1, item 2: a response that never produces a `\r\n\r\n`
+    /// terminator within `MAX_HEADER_BYTES` must give up with an `Error`,
+    /// not buffer an unbounded amount of attacker- or bug-controlled data.
+    #[tokio::test]
+    async fn run_probe_reports_error_when_the_header_block_exceeds_the_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // Over MAX_HEADER_BYTES of junk, no blank line anywhere in it.
+            let junk = vec![b'x'; MAX_HEADER_BYTES + 1];
+            let _ = sock.write_all(&junk).await;
+        });
+        let outcome = run_probe(&addr.to_string(), "tcp-echo:9000", "tok", "hello").await;
+        match outcome {
+            Outcome::Error(detail) => assert!(detail.contains("exceeded")),
             other => panic!("expected Error, got {other:?}"),
         }
     }
