@@ -640,3 +640,311 @@ async fn registry_tool_put_get_list_delete_round_trips_and_a_reserved_name_is_re
     let _ = std::fs::remove_file(&manifest_path);
     let _ = std::fs::remove_file(&reserved_path);
 }
+
+/// Seeds a `channel_manifest` row directly (bypassing `registry put
+/// channel`), matching `tests/admin_channel_instances.rs`'s own fixture --
+/// `channel-instance put`'s FK to `channel_manifest.type` needs a row to
+/// exist, and this test's focus is the user/role/binding/channel-instance
+/// groups added by Task 16, not the registry group Task 16 leaves alone.
+async fn seed_channel_manifest(pool: &PgPool, type_: &str) {
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(type_)
+    .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Task 16's own mini-flow (A18), driven end to end through the real
+/// compiled binary as a superuser (granted the same `(admin, admin:*)`
+/// permission the real `admin` role holds, per `kubeclaw_policy::
+/// SUPERUSER`): channel-instance put mints and prints a credential; rotate
+/// with `--credential-out` writes it to a mode-0600 file instead of stdout;
+/// role put registers a role; user create makes a local user (stdin-only
+/// password); binding create binds the role to that user; binding list
+/// shows it. Plus one negative: an `admin:roles`-only actor's role put that
+/// would grant a permission they do not hold is refused, and the CLI's own
+/// error output names the missing grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_escalation_negative() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root", "root password 123").await;
+    // The literal SUPERUSER grant (kubeclaw_policy::SUPERUSER == (Admin,
+    // "admin:*")) -- covers every admin:* grant check AND dominates any
+    // target permission set the escalation guard could ever compute.
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_manifest(&pool, "http").await;
+
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "root",
+            "--password",
+            "root password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    // 1. channel-instance put -- credential printed to stdout.
+    let instance_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-mini-flow-instance-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &instance_path,
+        serde_json::json!({"id": "inst-cli", "type": "http", "config": {}}).to_string(),
+    )
+    .expect("write channel-instance file");
+
+    let put = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-instance",
+            "put",
+            "--file",
+            instance_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        put.status_ok,
+        "channel-instance put must exit 0: {}",
+        put.stderr
+    );
+    assert!(
+        !put.stdout.is_empty(),
+        "a create PUT must print the minted credential to stdout"
+    );
+    let created_credential = put.stdout.clone();
+
+    // 2. rotate with --credential-out -- the file gets the credential, mode
+    // 0600, and stdout carries nothing.
+    let cred_out_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-mini-flow-cred-{}",
+        Uuid::new_v4()
+    ));
+    let rotate = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-instance",
+            "rotate-credential",
+            "inst-cli",
+            "--token",
+            &token,
+            "--credential-out",
+            cred_out_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        rotate.status_ok,
+        "rotate-credential must exit 0: {}",
+        rotate.stderr
+    );
+    assert!(
+        rotate.stdout.is_empty(),
+        "with --credential-out given, stdout must carry nothing: {}",
+        rotate.stdout
+    );
+    let rotated_credential = std::fs::read_to_string(&cred_out_path)
+        .expect("--credential-out file must exist")
+        .trim()
+        .to_string();
+    assert!(!rotated_credential.is_empty());
+    assert_ne!(
+        rotated_credential, created_credential,
+        "rotate must mint a NEW credential, not repeat the create one"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cred_out_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "--credential-out file must be owner-read/write only"
+        );
+    }
+
+    // 3. role put.
+    let role_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-mini-flow-role-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &role_path,
+        serde_json::json!({
+            "permissions": [{"verb": "invoke", "resource": "tool:dod_probe"}]
+        })
+        .to_string(),
+    )
+    .expect("write role file");
+    let role_put = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "put",
+            "mini-flow-role",
+            "--file",
+            role_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        role_put.status_ok,
+        "role put must exit 0: {}",
+        role_put.stderr
+    );
+
+    // 4. user create with --password-stdin.
+    let user_create = run_cli(
+        &[
+            "--url",
+            &url,
+            "user",
+            "create",
+            "--username",
+            "mini-flow-alice",
+            "--password-stdin",
+            "--token",
+            &token,
+        ],
+        Some("alice's password\n"),
+    );
+    assert!(
+        user_create.status_ok,
+        "user create must exit 0: {}",
+        user_create.stderr
+    );
+
+    // 5. binding create.
+    let binding_create = run_cli(
+        &[
+            "--url",
+            &url,
+            "binding",
+            "create",
+            "--role",
+            "mini-flow-role",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "mini-flow-alice",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        binding_create.status_ok,
+        "binding create must exit 0: {}",
+        binding_create.stderr
+    );
+
+    // 6. binding list shows it. `BindingResponse::subject` carries the
+    // resolved subject id, not the username the operator passed in (Task
+    // 14's `create_binding` resolves "user" subjects by username but
+    // stores the user's id) -- so the assertion checks the role name and
+    // alice's actual id, not the username string.
+    let alice_id: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+        .bind("mini-flow-alice")
+        .fetch_one(&pool)
+        .await
+        .expect("mini-flow-alice must exist after user create");
+
+    let binding_list = run_cli(&["--url", &url, "binding", "list", "--token", &token], None);
+    assert!(
+        binding_list.status_ok,
+        "binding list must exit 0: {}",
+        binding_list.stderr
+    );
+    assert!(
+        binding_list.stdout.contains("mini-flow-role")
+            && binding_list.stdout.contains(&alice_id.to_string()),
+        "binding list must show the just-created binding: {}",
+        binding_list.stdout
+    );
+
+    // Negative: an admin:roles-only actor (no invoke/tool grant of any
+    // kind) attempts a role put that would grant `invoke tool:something-
+    // else` -- refused, and the CLI's own error output names the missing
+    // grant, not a generic message.
+    let limited = seed_local_user(&pool, "limited-roles-admin", "limited password 123").await;
+    grant(&pool, &limited, "admin", "admin:roles").await;
+    let limited_login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "limited-roles-admin",
+            "--password",
+            "limited password 123",
+        ],
+        None,
+    );
+    assert!(limited_login.status_ok, "{}", limited_login.stderr);
+    let limited_token = limited_login.stdout;
+
+    let escalation_role_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-mini-flow-escalation-role-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &escalation_role_path,
+        serde_json::json!({
+            "permissions": [{"verb": "invoke", "resource": "tool:something_else"}]
+        })
+        .to_string(),
+    )
+    .expect("write escalation role file");
+    let escalation = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "put",
+            "escalation-attempt-role",
+            "--file",
+            escalation_role_path.to_str().unwrap(),
+            "--token",
+            &limited_token,
+        ],
+        None,
+    );
+    assert!(
+        !escalation.status_ok,
+        "an admin:roles-only actor must not be able to grant a permission it does not hold"
+    );
+    assert!(
+        escalation.stderr.contains("does not hold"),
+        "the error must name the missing grant: {}",
+        escalation.stderr
+    );
+
+    let _ = std::fs::remove_file(&instance_path);
+    let _ = std::fs::remove_file(&cred_out_path);
+    let _ = std::fs::remove_file(&role_path);
+    let _ = std::fs::remove_file(&escalation_role_path);
+}
