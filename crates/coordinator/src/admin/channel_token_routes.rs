@@ -225,15 +225,29 @@ pub async fn mint_channel_token_route(
         .map(|id| CredentialId(id.clone()))
         .collect();
     let ttl = Duration::from_secs(body.ttl_secs);
+    // Explicit three-arm match, not `"local" => mint_tunnel, _ => mint`:
+    // B9's mode_mismatched_allowed_entries re-check above already refuses an
+    // unknown credential_mode before this point, but this match's own
+    // fail-closed behaviour must not depend on that check running first (or
+    // running at all, if this route is ever refactored) -- an unrecognized
+    // mode is refused right here too, not silently treated as "brokered".
     let token = match manifest.credential_mode.as_str() {
+        "brokered" => state
+            .keyring
+            .mint(&body.workload, &body.principal, &creds, ttl)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new())),
         "local" => state
             .keyring
-            .mint_tunnel(&body.workload, &body.principal, &creds, ttl),
-        _ => state
-            .keyring
-            .mint(&body.workload, &body.principal, &creds, ttl),
-    }
-    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?;
+            .mint_tunnel(&body.workload, &body.principal, &creds, ttl)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new())),
+        other => {
+            tracing::info!(
+                admin = %admin.0, channel_type = ?body.channel_type, credential_mode = ?other,
+                "admin channel-token mint refused: unrecognized credential_mode"
+            );
+            Err((StatusCode::INTERNAL_SERVER_ERROR, String::new()))
+        }
+    }?;
 
     // (never log `token` itself -- it is a bearer credential.)
     tracing::info!(
