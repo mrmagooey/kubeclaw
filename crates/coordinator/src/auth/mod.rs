@@ -34,11 +34,15 @@ pub enum Credentials {
     Oidc { id_token: String },
 }
 
-/// (fu-8, review follow-up) A derived `Debug` would print `password` in
-/// plaintext -- any `{:?}`-formatted `Credentials` (a log line, a panic
-/// message, a debug assertion) would then leak it. This manual impl
-/// redacts `password` and leaves everything else as a derive would have
-/// printed it.
+/// (fu-8, review follow-up; fu-e2 fix -- BLOCKING) A derived `Debug` would
+/// print `password`/`id_token` in plaintext -- any `{:?}`-formatted
+/// `Credentials` (a log line, a panic message, a debug assertion) would
+/// then leak it. This manual impl redacts both and leaves everything else
+/// as a derive would have printed it. `id_token` is bearer-equivalent --
+/// anyone holding it can authenticate as the token's subject exactly like
+/// anyone holding `password` can -- so the original fu-8 fix only closing
+/// the `password` half left an equally sensitive credential going out in
+/// clear text.
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -47,9 +51,10 @@ impl std::fmt::Debug for Credentials {
                 .field("username", username)
                 .field("password", &"<redacted>")
                 .finish(),
-            Credentials::Oidc { id_token } => {
-                f.debug_struct("Oidc").field("id_token", id_token).finish()
-            }
+            Credentials::Oidc { .. } => f
+                .debug_struct("Oidc")
+                .field("id_token", &"<redacted>")
+                .finish(),
         }
     }
 }
@@ -181,6 +186,26 @@ mod tests {
         assert!(
             !debug.contains("correct-horse-battery-staple"),
             "the password must never appear in Debug output: {debug}"
+        );
+    }
+
+    /// (fu-e2, review follow-up) `format!("{:?}", creds)` must never
+    /// contain an OIDC id token -- it is bearer-equivalent, exactly like a
+    /// password. Positive control: the variant name (not sensitive) still
+    /// appears, so the assertion below is about the token specifically.
+    #[test]
+    fn debug_format_of_oidc_credentials_never_contains_the_id_token() {
+        let creds = Credentials::Oidc {
+            id_token: "eyJ-a-very-real-looking-jwt-payload-secret".to_string(),
+        };
+        let debug = format!("{creds:?}");
+        assert!(
+            debug.contains("Oidc"),
+            "control: the variant name must still be visible: {debug}"
+        );
+        assert!(
+            !debug.contains("eyJ-a-very-real-looking-jwt-payload-secret"),
+            "the id token must never appear in Debug output: {debug}"
         );
     }
 }
