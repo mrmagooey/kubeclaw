@@ -213,6 +213,37 @@ async fn mint(
         .unwrap()
 }
 
+fn mint_request_body_with_ttl(
+    channel_type: &str,
+    entries: &[&str],
+    ttl_secs: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "channel_type": channel_type,
+        "entries": entries,
+        "workload": "channel-local-1",
+        "principal": "channel:signal-1",
+        "ttl_secs": ttl_secs,
+    })
+}
+
+async fn mint_with_ttl(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: &str,
+    channel_type: &str,
+    entries: &[&str],
+    ttl_secs: u64,
+) -> reqwest::Response {
+    client
+        .post(format!("http://{addr}/admin/tunnel-tokens"))
+        .bearer_auth(token)
+        .json(&mint_request_body_with_ttl(channel_type, entries, ttl_secs))
+        .send()
+        .await
+        .unwrap()
+}
+
 /// T18 rule (i), positive path, plus the §4 "verify the minted token"
 /// requirement: a `local` channel type naming only `Tunnel` catalog entries
 /// succeeds, and the returned token is a genuine `TYP_TUNNEL` token whose
@@ -477,5 +508,173 @@ async fn mint_refuses_an_unknown_channel_type() {
         control.status(),
         200,
         "control: a registered local channel type must succeed"
+    );
+}
+
+/// BLOCKING fix, spec review round 2: the route bounds `ttl_secs` before
+/// ever touching the keyring. `0` and `MAX_TUNNEL_TOKEN_TTL_SECS + 1` are
+/// both refused; `u64::MAX` -- the value that used to reach
+/// `KeyRing::expiry_secs` and panic on `SystemTime`'s `Add<Duration>`
+/// overflow -- is refused with 400, not a 500, and does not crash the
+/// handler task. Positive control: the ceiling itself (86_400) succeeds,
+/// and the verified token's `exp` is at most `now + 86_400` (+ a few
+/// seconds' slack for wall-clock time elapsed between minting and
+/// checking here).
+#[tokio::test]
+async fn mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceiling_itself_succeeds(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local").await;
+    let keyring = KeyRing::generate("k1");
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        keyring.clone(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let zero = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 0).await;
+    assert_eq!(zero.status(), 400, "ttl_secs=0 must be refused");
+
+    let over_ceiling =
+        mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 86_401).await;
+    assert_eq!(
+        over_ceiling.status(),
+        400,
+        "ttl_secs one over the ceiling must be refused"
+    );
+
+    let huge = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], u64::MAX).await;
+    assert_eq!(
+        huge.status(),
+        400,
+        "ttl_secs=u64::MAX must be refused with 400, not crash into a 500"
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let control = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 86_400).await;
+    assert_eq!(
+        control.status(),
+        200,
+        "control: the ceiling itself (86_400) must succeed"
+    );
+    let body: serde_json::Value = control.json().await.unwrap();
+    let minted = body["token"].as_str().expect("response must carry a token");
+    let claims = keyring
+        .verify_tunnel(minted)
+        .expect("the minted token must verify");
+    assert!(
+        claims.exp <= now + 86_400 + 5,
+        "exp ({}) must be at most now + ttl (+ small slack) ({})",
+        claims.exp,
+        now + 86_400 + 5
+    );
+}
+
+/// An empty `entries` list is refused with 400. Positive control: the
+/// identical request naming one real tunnel entry succeeds.
+#[tokio::test]
+async fn mint_refuses_an_empty_entries_list() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local").await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let empty = mint(&client, addr, &token, "signal", &[]).await;
+    assert_eq!(empty.status(), 400, "an empty entries list must be refused");
+
+    let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    assert_eq!(
+        control.status(),
+        200,
+        "control: a single real tunnel entry must succeed"
+    );
+}
+
+/// Documented policy (BLOCKING fix, spec review round 2): a request naming
+/// the same entry id twice is refused outright, not silently deduped.
+/// Positive control: the same entry named once succeeds.
+#[tokio::test]
+async fn mint_refuses_duplicate_entries() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local").await;
+    let addr = spawn_admin_server(
+        pool.clone(),
+        Catalog {
+            entries: vec![tunnel_entry("tunnel-echo")],
+        },
+        KeyRing::generate("k1"),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let dup = mint(
+        &client,
+        addr,
+        &token,
+        "signal",
+        &["tunnel-echo", "tunnel-echo"],
+    )
+    .await;
+    assert_eq!(dup.status(), 400, "a duplicate entry id must be refused");
+
+    let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
+    assert_eq!(
+        control.status(),
+        200,
+        "control: the same entry named once must succeed"
+    );
+}
+
+/// Not in the fix's explicit test list, but the 64-entry cap is a new
+/// boundary this round introduces and deserves its own direct check rather
+/// than staying implicit in the code: 65 distinct tunnel entries is
+/// refused; exactly 64 (the cap itself) succeeds.
+#[tokio::test]
+async fn mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local").await;
+
+    let entries: Vec<CatalogEntry> = (0..65)
+        .map(|i| tunnel_entry(&format!("tunnel-{i}")))
+        .collect();
+    let entry_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries }, KeyRing::generate("k1")).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let ids: Vec<&str> = entry_ids.iter().map(|s| s.as_str()).collect();
+    let over = mint(&client, addr, &token, "signal", &ids).await;
+    assert_eq!(over.status(), 400, "65 entries must be refused (cap is 64)");
+
+    let control = mint(&client, addr, &token, "signal", &ids[..64]).await;
+    assert_eq!(
+        control.status(),
+        200,
+        "control: exactly 64 entries (the cap) must succeed"
     );
 }

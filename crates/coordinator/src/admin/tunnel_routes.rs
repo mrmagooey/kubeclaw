@@ -27,8 +27,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
 
+/// ponytail: fixed ceilings, not configurable per install. Upgrade path if a
+/// real deployment ever needs a longer-lived or larger-fanout tunnel token:
+/// promote both to a coordinator config value instead of a compile-time
+/// const.
+const MAX_TUNNEL_TOKEN_TTL_SECS: u64 = 86_400;
+const MAX_TUNNEL_TOKEN_ENTRIES: usize = 64;
+
 fn default_ttl_secs() -> u64 {
-    86400
+    MAX_TUNNEL_TOKEN_TTL_SECS
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +64,55 @@ pub async fn mint_tunnel_token_route(
     require_admin_grant(state.policy.as_ref(), admin, "admin:tunnel-tokens")
         .await
         .map_err(|s| (s, String::new()))?;
+
+    // Bound the request shape before touching the database or the keyring
+    // (BLOCKING fix, spec review round 2): `ttl_secs`/`entries` are both
+    // attacker-controlled and must never reach `mint_tunnel` unbounded. A
+    // `ttl_secs` of `u64::MAX` would otherwise reach `KeyRing::expiry_secs`
+    // (crates/broker/src/token.rs), which used to panic on the
+    // `SystemTime` overflow -- fixed at that layer too (fail-closed
+    // defense in depth), but this is the cheap, first-line refusal that
+    // keeps an oversized ttl from ever reaching the keyring at all, and
+    // additionally caps how long-lived a token this route will ever mint.
+    if body.ttl_secs == 0 || body.ttl_secs > MAX_TUNNEL_TOKEN_TTL_SECS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "ttl_secs must be between 1 and {MAX_TUNNEL_TOKEN_TTL_SECS} inclusive, got {}",
+                body.ttl_secs
+            ),
+        ));
+    }
+    if body.entries.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "entries must name at least one tunnel entry".to_string(),
+        ));
+    }
+    if body.entries.len() > MAX_TUNNEL_TOKEN_ENTRIES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "entries: at most {MAX_TUNNEL_TOKEN_ENTRIES} allowed, got {}",
+                body.entries.len()
+            ),
+        ));
+    }
+    // Duplicates are rejected, not silently deduped: an operator naming the
+    // same entry id twice almost certainly made a mistake, and a loud 400
+    // is a safer failure mode than silently minting a token for a set the
+    // caller didn't literally ask for.
+    {
+        let mut seen = std::collections::HashSet::with_capacity(body.entries.len());
+        for id in &body.entries {
+            if !seen.insert(id.as_str()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("entries must not contain a duplicate id: {id:?}"),
+                ));
+            }
+        }
+    }
 
     // Rule (i): the channel type must exist and declare
     // credential_mode = 'local'. Reuses `registry::get_channel` (the same
@@ -90,13 +146,6 @@ pub async fn mint_tunnel_token_route(
                 format!("no such channel type: {:?}", body.channel_type),
             ));
         }
-    }
-
-    if body.entries.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "entries must name at least one tunnel entry".to_string(),
-        ));
     }
 
     // Rules (ii)/(iii): every named entry must resolve to a Tunnel catalog

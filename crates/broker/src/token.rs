@@ -382,12 +382,33 @@ impl KeyRing {
     }
 
     /// `SystemTime::now() + ttl`, truncated to whole Unix seconds — the `exp`
-    /// claim shape both `mint` and `mint_identity` need.
+    /// claim shape `mint`, `mint_identity` and `mint_tunnel` all need.
+    ///
+    /// Fails closed instead of panicking on an oversized `ttl` (BLOCKING,
+    /// spec review round 2): `SystemTime`'s `Add<Duration>` impl (what the
+    /// old `SystemTime::now() + ttl` used) panics on overflow, and `ttl` is
+    /// caller-supplied all the way from the admin tunnel-token mint route
+    /// (T18) -- a request naming `ttl_secs: u64::MAX` must not be able to
+    /// crash the handler task. `checked_add` turns that overflow into an
+    /// `Err` instead. The route itself additionally caps `ttl_secs` well
+    /// below anything that could overflow, but this is the library-level
+    /// backstop for every caller of `mint`/`mint_identity`/`mint_tunnel`,
+    /// not just this one route.
+    ///
+    /// The trailing `as i64` cast had the same class of bug one level down:
+    /// `.as_secs()` is `u64`, and a value at or beyond `i64::MAX` seconds
+    /// would silently wrap to a negative `exp` instead of erroring.
+    /// `i64::try_from` turns that into a checked, explicit failure too.
     fn expiry_secs(ttl: Duration) -> anyhow::Result<i64> {
-        Ok((SystemTime::now() + ttl)
+        let expiry = SystemTime::now()
+            .checked_add(ttl)
+            .ok_or_else(|| anyhow::anyhow!("ttl {ttl:?} added to the current time overflows"))?;
+        let secs = expiry
             .duration_since(UNIX_EPOCH)
             .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
-            .as_secs() as i64)
+            .as_secs();
+        i64::try_from(secs)
+            .map_err(|_| anyhow::anyhow!("expiry of {secs} seconds since the epoch overflows i64"))
     }
 
     /// Shared signing step for `mint` and `mint_identity`: everything about
@@ -1011,5 +1032,60 @@ mod tests {
             vonly.verify_identity(&tunnel_tok, "rag").is_err(),
             "a tunnel token must not satisfy identity verification"
         );
+    }
+
+    /// BLOCKING fix, spec review round 2: `expiry_secs` used to compute
+    /// `SystemTime::now() + ttl` directly, which panics on overflow --
+    /// reachable from `mint`/`mint_tunnel` with a caller-supplied `ttl` (the
+    /// admin tunnel-token mint route, T18, accepts one straight from the
+    /// request body). `Duration::from_secs(u64::MAX)` is about as far past
+    /// `SystemTime`'s representable range as a `Duration` can express; this
+    /// must return `Err`, not panic, from both `mint` and `mint_tunnel` --
+    /// confirming the fix lives in the shared `expiry_secs` helper both call
+    /// through, not duplicated (or missed) in one of the two callers.
+    /// Positive control: an ordinary 60s ttl still succeeds for both.
+    #[test]
+    fn a_huge_ttl_is_rejected_not_panicked_by_mint_and_mint_tunnel() {
+        let ring = KeyRing::generate("k1");
+        let huge = Duration::from_secs(u64::MAX);
+
+        assert!(
+            ring.mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                huge,
+            )
+            .is_err(),
+            "mint must reject a ttl that would overflow SystemTime, not panic"
+        );
+        assert!(
+            ring.mint_tunnel(
+                "channel-local-1",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                huge,
+            )
+            .is_err(),
+            "mint_tunnel must reject a ttl that would overflow SystemTime, not panic"
+        );
+
+        // Positive control: a 60s ttl succeeds for both.
+        assert!(ring
+            .mint(
+                "job-1",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                Duration::from_secs(60),
+            )
+            .is_ok());
+        assert!(ring
+            .mint_tunnel(
+                "channel-local-1",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .is_ok());
     }
 }
