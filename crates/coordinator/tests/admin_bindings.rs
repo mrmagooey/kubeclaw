@@ -1,0 +1,889 @@
+//! Integration tests for the binding admin routes (Task 14,
+//! docs/specs/2026-09-25-v2-registry-authz.md A7/A9/A12/A13/A14).
+//!
+//! Fixture helpers are copied from `tests/admin_roles.rs` (Task 13, the
+//! freshest model), per that file's own stated convention -- each file
+//! under `tests/` compiles as its own crate, so there is no shared
+//! `tests/support` module to import a common set of helpers from.
+
+use kubeclaw_broker::Catalog;
+use kubeclaw_coordinator::{admin_router, AdminState, LocalAuthenticator};
+use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, SqlPolicyEngine};
+use kubeclaw_store::rbac;
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+// -- fixture helpers, copied from admin_roles.rs's own stated convention --
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    shared_log_buf();
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::Argon2;
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    let id: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#,
+    )
+    .bind(username)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert local user");
+    PrincipalId(id)
+}
+
+async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(principal.0.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
+    spawn_admin_server_with_policy(pool.clone(), catalog, Arc::new(SqlPolicyEngine::new(pool)))
+        .await
+}
+
+/// Same as `spawn_admin_server`, but with a caller-supplied `PolicyEngine`
+/// -- lets a test swap in a wrapper that behaves like a real
+/// `SqlPolicyEngine` for `authorize` (so `require_admin_grant` still
+/// passes) while forcing `effective_grants` to fail, to exercise the
+/// escalation guard's own error path.
+async fn spawn_admin_server_with_policy(
+    pool: PgPool,
+    catalog: Catalog,
+    policy: Arc<dyn PolicyEngine>,
+) -> std::net::SocketAddr {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        policy,
+        pool,
+        Arc::new(catalog),
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Delegates `authorize` to a real `SqlPolicyEngine` (so
+/// `require_admin_grant` still passes, using the real DB-backed grant
+/// check) but makes `effective_grants` fail unconditionally -- simulating a
+/// DB error inside a route's OWN `effective_grants` call (the escalation
+/// guard's dominance check).
+struct FailingEffectiveGrants {
+    inner: SqlPolicyEngine,
+}
+
+#[async_trait::async_trait]
+impl PolicyEngine for FailingEffectiveGrants {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        self.inner.authorize(req).await
+    }
+
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        anyhow::bail!("simulated effective_grants failure")
+    }
+}
+
+async fn login(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    username: &str,
+    password: &str,
+) -> String {
+    client
+        .post(format!("http://{addr}/authenticate"))
+        .json(&json!({ "type": "local", "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
+/// lines into a shared buffer instead of stdout -- copied from
+/// `tests/admin_roles.rs`'s `CapturingWriter`/`shared_log_buf`, same reason:
+/// every test here drives the same `tracing::info!` call sites in
+/// `binding_routes.rs`, and `tracing-core`'s per-call-site `Interest`
+/// caching makes a per-test scoped subscriber flaky under parallel tests.
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn shared_log_buf() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOG_BUF: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    LOG_BUF
+        .get_or_init(|| {
+            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(CapturingWriter(buf.clone()))
+                .with_ansi(false)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            buf
+        })
+        .clone()
+}
+
+async fn put_role(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    token: &str,
+    name: &str,
+    permissions: Value,
+) {
+    let resp = client
+        .put(format!("http://{addr}/admin/roles/{name}"))
+        .bearer_auth(token)
+        .json(&json!({ "permissions": permissions }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "seeding role {name} failed: {:?}",
+        resp.status()
+    );
+}
+
+/// Seeds a `channel_manifest`/`channel_instance` row pair directly (the
+/// registry routes are out of scope for this task) so a test has a real
+/// `channel_instance` subject to bind against.
+async fn seed_channel_instance(pool: &PgPool, id: &str) {
+    let image = format!("ghcr.io/x/http@sha256:{}", "0".repeat(64));
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('http', $1, 'brokered', 'none', '{}'::jsonb) ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(&image)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config) VALUES ($1, 'http', '{}'::jsonb)")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// -- end shared fixture --
+
+/// A9, the escalation guard for `POST /admin/bindings`, checked uniformly
+/// across all three subject kinds (the property under test: `user` and
+/// `group` are grantors that could otherwise circumvent the same guard
+/// `channel_instance` is checked against). For each kind, a FRESH
+/// `admin:roles`-only actor is refused (403) binding a role granting
+/// `invoke tool:x` -- which the actor does not hold -- and then, once
+/// granted `invoke tool:x` directly, succeeds (positive control). Mutation
+/// that must make this fail: delete the `dominance_check` closure from
+/// `create_binding_route`.
+#[tokio::test]
+async fn binding_escalation_guard_applies_uniformly_to_user_group_and_channel_instance_subjects() {
+    let (pool, _c) = test_pool().await;
+
+    // A single wide-role every kind binds to, minted by a superuser fixture
+    // row directly (put_role_route's own escalation guard would otherwise
+    // block even creating this role from a non-superuser actor).
+    let wide_role_id: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('wide-role') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:*')",
+    )
+    .bind(wide_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    seed_channel_instance(&pool, "inst-guard").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+
+    for (kind, subject, username) in [
+        ("user", "guard-target-user".to_string(), "guard-actor-user"),
+        (
+            "group",
+            "guard-target-group".to_string(),
+            "guard-actor-group",
+        ),
+        (
+            "channel_instance",
+            "inst-guard".to_string(),
+            "guard-actor-channel",
+        ),
+    ] {
+        if kind == "user" {
+            seed_local_user(&pool, &subject, "correct-horse-battery-99").await;
+        }
+        let principal = seed_local_user(&pool, username, "correct-horse-battery-98").await;
+        grant(&pool, &principal, "admin", "admin:roles").await;
+        let token = login(&client, addr, username, "correct-horse-battery-98").await;
+
+        let refused = client
+            .post(format!("http://{addr}/admin/bindings"))
+            .bearer_auth(&token)
+            .json(&json!({"role": "wide-role", "subject_kind": kind, "subject": subject}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "kind {kind}: an admin:roles-only actor must not be able to bind a role granting invoke tool:*"
+        );
+
+        grant(&pool, &principal, "invoke", "tool:*").await;
+        let allowed = client
+            .post(format!("http://{addr}/admin/bindings"))
+            .bearer_auth(&token)
+            .json(&json!({"role": "wide-role", "subject_kind": kind, "subject": subject}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed.status(),
+            reqwest::StatusCode::CREATED,
+            "kind {kind}: an actor who holds invoke tool:* must be able to bind it"
+        );
+    }
+}
+
+/// A11/A12, the security property under test: only a superuser (holding
+/// the literal `admin:*` grant) can bind role `admin` to a user; an
+/// `admin:roles`-only actor is refused with 403. Positive control is the
+/// superuser's own bind succeeding.
+#[tokio::test]
+async fn binding_the_admin_role_requires_a_superuser() {
+    let (pool, _c) = test_pool().await;
+    let admin_role_id: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(admin_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let weak = seed_local_user(&pool, "weak-binder", "correct-horse-battery-40").await;
+    grant(&pool, &weak, "admin", "admin:roles").await;
+    let superuser = seed_local_user(&pool, "super-binder", "correct-horse-battery-41").await;
+    grant(&pool, &superuser, "admin", "admin:*").await;
+
+    seed_local_user(&pool, "future-admin-1", "correct-horse-battery-42").await;
+    seed_local_user(&pool, "future-admin-2", "correct-horse-battery-43").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(&client, addr, "weak-binder", "correct-horse-battery-40").await;
+    let super_token = login(&client, addr, "super-binder", "correct-horse-battery-41").await;
+
+    let refused = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&weak_token)
+        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "future-admin-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a non-superuser admin:roles holder must not be able to bind the admin role"
+    );
+
+    let allowed = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&super_token)
+        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "future-admin-2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        reqwest::StatusCode::CREATED,
+        "a superuser must be able to bind the admin role"
+    );
+}
+
+/// The DELETE-side half of A9 (controller ruling: deleting a binding is
+/// escalation-guarded the same as creating one). An actor who does not
+/// dominate the role's permissions is refused (403) deleting a binding to
+/// it; an actor who does dominate it (positive control) succeeds.
+#[tokio::test]
+async fn deleting_a_binding_requires_dominating_the_role_the_same_as_creating_one() {
+    let (pool, _c) = test_pool().await;
+    let role_id: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('narrow-target-role') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:y')",
+    )
+    .bind(role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let target = seed_local_user(&pool, "delete-target-user", "correct-horse-battery-44").await;
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role_id)
+    .bind(target.0.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let weak = seed_local_user(&pool, "weak-deleter", "correct-horse-battery-45").await;
+    grant(&pool, &weak, "admin", "admin:roles").await;
+    let strong = seed_local_user(&pool, "strong-deleter", "correct-horse-battery-46").await;
+    grant(&pool, &strong, "admin", "admin:roles").await;
+    grant(&pool, &strong, "invoke", "tool:y").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(&client, addr, "weak-deleter", "correct-horse-battery-45").await;
+    let strong_token = login(&client, addr, "strong-deleter", "correct-horse-battery-46").await;
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&weak_token)
+        .json(&json!({"role": "narrow-target-role", "subject_kind": "user", "subject": "delete-target-user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "an actor who does not hold invoke tool:y must not be able to unbind a role granting it"
+    );
+
+    let allowed = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&strong_token)
+        .json(&json!({"role": "narrow-target-role", "subject_kind": "user", "subject": "delete-target-user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "an actor who holds invoke tool:y must be able to unbind a role granting it"
+    );
+}
+
+/// Only a superuser can unbind role `admin` itself -- the same guard as
+/// `binding_the_admin_role_requires_a_superuser`, from the DELETE side.
+/// Positive control is the superuser's own unbind succeeding.
+#[tokio::test]
+async fn deleting_a_binding_to_the_admin_role_requires_a_superuser() {
+    let (pool, _c) = test_pool().await;
+    let admin_role_id: Uuid =
+        sqlx::query_scalar("INSERT INTO role (name) VALUES ('admin') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(admin_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Three direct-user admin bindings (none of them the ACTOR under test)
+    // so a successful delete never trips A14's lockout guard.
+    let target1 = seed_local_user(&pool, "unbind-target-1", "correct-horse-battery-48").await;
+    let target2 = seed_local_user(&pool, "unbind-target-2", "correct-horse-battery-49").await;
+    let target3 = seed_local_user(&pool, "unbind-target-3", "correct-horse-battery-56").await;
+    for u in [&target1, &target2, &target3] {
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+        )
+        .bind(admin_role_id)
+        .bind(u.0.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // The weak actor holds admin:roles ONLY -- critically, NOT bound to the
+    // admin role itself (binding it there would make it a superuser via the
+    // very role it is trying to unbind, defeating the point of this test).
+    let weak = seed_local_user(&pool, "weak-unbinder", "correct-horse-battery-47").await;
+    grant(&pool, &weak, "admin", "admin:roles").await;
+    let superuser = seed_local_user(&pool, "super-unbinder", "correct-horse-battery-50").await;
+    grant(&pool, &superuser, "admin", "admin:*").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let weak_token = login(&client, addr, "weak-unbinder", "correct-horse-battery-47").await;
+    let super_token = login(&client, addr, "super-unbinder", "correct-horse-battery-50").await;
+
+    let refused = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&weak_token)
+        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "unbind-target-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a non-superuser admin:roles holder must not be able to unbind the admin role"
+    );
+
+    let allowed = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&super_token)
+        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "unbind-target-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "a superuser must be able to unbind the admin role"
+    );
+}
+
+/// A13, exercised through the HTTP route. Positive control: an ordinary
+/// user subject succeeds.
+#[tokio::test]
+async fn binding_to_anonymous_returns_409_through_the_route() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "superuser3b", "correct-horse-battery-10").await;
+    grant(&pool, &principal, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "superuser3b", "correct-horse-battery-10").await;
+    put_role(&client, addr, &token, "narrow-role", json!([])).await;
+    seed_local_user(&pool, "ordinary-target", "correct-horse-battery-11").await;
+
+    let ok = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "narrow-role", "subject_kind": "user", "subject": "ordinary-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+
+    let refused = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "narrow-role", "subject_kind": "user", "subject": "anonymous"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+}
+
+/// A14, exercised through the HTTP route: deleting the last direct-user
+/// `admin` binding returns 409. The deleting actor is itself a superuser
+/// (holds `admin:*`), so the escalation guard passes and the lockout guard
+/// is what actually fires.
+#[tokio::test]
+async fn deleting_the_last_admin_binding_returns_409_through_the_route() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "sole-admin-http", "correct-horse-battery-12").await;
+    grant(&pool, &principal, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "sole-admin-http", "correct-horse-battery-12").await;
+
+    // grant() above already bound this principal to a role granting
+    // admin:* -- but the lockout guard specifically watches role NAME
+    // "admin", so bind that literal role too.
+    sqlx::query("INSERT INTO role (name) VALUES ('admin') ON CONFLICT (name) DO NOTHING")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let admin_role_id: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = 'admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*') ON CONFLICT DO NOTHING")
+        .bind(admin_role_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(admin_role_id)
+    .bind(principal.0.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let resp = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "admin", "subject_kind": "user", "subject": "sole-admin-http"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+}
+
+/// Controller ruling: every one of the three routes gets its own cross-kind
+/// 403 test with a positive control -- a principal holding only a
+/// DIFFERENT kind's grant (`admin:channel_instances`) is refused with 403
+/// on every route, and a superuser (the right kind, plus dominance for the
+/// write routes) succeeds. DELETE runs last since it consumes the fixture
+/// row.
+///
+/// Mutation-verified directly against the handlers: temporarily removing
+/// the `require_admin_grant` call from `create_binding_route` and,
+/// separately, from `delete_binding_route`, each made this test fail (see
+/// the implementation report).
+#[tokio::test]
+async fn each_of_the_three_binding_routes_requires_admin_roles_not_a_different_kind() {
+    let (pool, _c) = test_pool().await;
+
+    let wrong = seed_local_user(&pool, "wrong-kind-binder", "correct-horse-battery-51").await;
+    grant(&pool, &wrong, "admin", "admin:channel_instances").await;
+    let right = seed_local_user(&pool, "right-kind-binder", "correct-horse-battery-52").await;
+    grant(&pool, &right, "admin", "admin:*").await;
+    seed_local_user(&pool, "cross-kind-target", "correct-horse-battery-53").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let wrong_token = login(
+        &client,
+        addr,
+        "wrong-kind-binder",
+        "correct-horse-battery-51",
+    )
+    .await;
+    let right_token = login(
+        &client,
+        addr,
+        "right-kind-binder",
+        "correct-horse-battery-52",
+    )
+    .await;
+    put_role(&client, addr, &right_token, "cross-kind-role", json!([])).await;
+
+    // 1. POST /admin/bindings
+    let body =
+        json!({"role": "cross-kind-role", "subject_kind": "user", "subject": "cross-kind-target"});
+    let post_wrong = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&wrong_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_wrong.status(),
+        403,
+        "POST: admin:channel_instances alone must not authorize"
+    );
+    let post_right = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&right_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_right.status(), 201, "POST: admin:roles must authorize");
+
+    // 2. GET /admin/bindings
+    let get_wrong = client
+        .get(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&wrong_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        get_wrong.status(),
+        403,
+        "GET: admin:channel_instances alone must not authorize"
+    );
+    let get_right = client
+        .get(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&right_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_right.status(), 200, "GET: admin:roles must authorize");
+
+    // 3. DELETE /admin/bindings -- last, consumes the row.
+    let delete_wrong = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&wrong_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_wrong.status(),
+        403,
+        "DELETE: admin:channel_instances alone must not authorize"
+    );
+    let delete_right = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&right_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_right.status(),
+        204,
+        "DELETE: admin:roles must authorize"
+    );
+}
+
+/// Coverage gap parity with `admin_roles.rs`: no test previously drove
+/// `effective_grants` into its `Err` branch for the binding routes -- a
+/// fail-OPEN mutation there (skip the guard and write anyway on `Err`)
+/// would have passed the whole suite otherwise. `FailingEffectiveGrants`
+/// delegates `authorize` to a real `SqlPolicyEngine` (so
+/// `require_admin_grant` still passes) but makes `effective_grants` always
+/// fail. Both POST and DELETE must return 500 AND must not have written
+/// anything. Mutation that must make this fail: make either route's
+/// `effective_grants` `Err` arm fail open.
+#[tokio::test]
+async fn effective_grants_failing_returns_500_and_writes_nothing_for_post_and_delete_bindings() {
+    let (pool, _c) = test_pool().await;
+    let principal =
+        seed_local_user(&pool, "broken-grants-binder", "correct-horse-battery-54").await;
+    grant(&pool, &principal, "admin", "admin:roles").await;
+    grant(&pool, &principal, "invoke", "tool:x").await;
+
+    // Seed a pre-existing role and binding through a normal, working
+    // server, so the DELETE half of this test has something to fail on top
+    // of.
+    let normal_addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let normal_token = login(
+        &client,
+        normal_addr,
+        "broken-grants-binder",
+        "correct-horse-battery-54",
+    )
+    .await;
+    put_role(
+        &client,
+        normal_addr,
+        &normal_token,
+        "pre-existing-bind-role",
+        json!([{"verb": "invoke", "resource": "tool:x"}]),
+    )
+    .await;
+    seed_local_user(
+        &pool,
+        "pre-existing-bind-target",
+        "correct-horse-battery-55",
+    )
+    .await;
+    let seed = client
+        .post(format!("http://{normal_addr}/admin/bindings"))
+        .bearer_auth(&normal_token)
+        .json(&json!({"role": "pre-existing-bind-role", "subject_kind": "user", "subject": "pre-existing-bind-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed.status(), reqwest::StatusCode::CREATED);
+
+    // A second server, sharing the same pool, whose PolicyEngine makes
+    // `effective_grants` fail unconditionally.
+    let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
+        inner: SqlPolicyEngine::new(pool.clone()),
+    });
+    let broken_addr =
+        spawn_admin_server_with_policy(pool.clone(), Catalog { entries: vec![] }, policy).await;
+    let broken_token = login(
+        &client,
+        broken_addr,
+        "broken-grants-binder",
+        "correct-horse-battery-54",
+    )
+    .await;
+
+    seed_local_user(&pool, "never-bound-target", "correct-horse-battery-56").await;
+    let post_resp = client
+        .post(format!("http://{broken_addr}/admin/bindings"))
+        .bearer_auth(&broken_token)
+        .json(&json!({"role": "pre-existing-bind-role", "subject_kind": "user", "subject": "never-bound-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let bindings_after_failed_post =
+        rbac::list_bindings(&pool, Some("pre-existing-bind-role"), None)
+            .await
+            .unwrap();
+    assert_eq!(
+        bindings_after_failed_post.len(),
+        1,
+        "a 500 from a failed effective_grants must not have written a new binding"
+    );
+
+    let delete_resp = client
+        .delete(format!("http://{broken_addr}/admin/bindings"))
+        .bearer_auth(&broken_token)
+        .json(&json!({"role": "pre-existing-bind-role", "subject_kind": "user", "subject": "pre-existing-bind-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let bindings_after_failed_delete =
+        rbac::list_bindings(&pool, Some("pre-existing-bind-role"), None)
+            .await
+            .unwrap();
+    assert_eq!(
+        bindings_after_failed_delete.len(),
+        1,
+        "a 500 from a failed effective_grants must not have deleted the existing binding"
+    );
+}
+
+/// A19: every successful bind/unbind emits a structured log line naming the
+/// actor, the full triple, and the operation.
+#[tokio::test]
+async fn binding_create_and_delete_emit_structured_log_lines_with_the_triple_and_operation() {
+    let (pool, _c) = test_pool().await;
+    let principal = seed_local_user(&pool, "log-binder", "correct-horse-battery-57").await;
+    grant(&pool, &principal, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "log-binder", "correct-horse-battery-57").await;
+    put_role(&client, addr, &token, "log-role", json!([])).await;
+    seed_local_user(&pool, "log-target", "correct-horse-battery-58").await;
+
+    let log_buf = shared_log_buf();
+    let start = log_buf.lock().unwrap().len();
+
+    let create = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "log-role", "subject_kind": "user", "subject": "log-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+
+    let create_log = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start..].to_vec()).unwrap()
+    };
+    let actor_id = principal.0.to_string();
+    assert!(
+        create_log.contains(&actor_id)
+            && create_log.contains("log-role")
+            && create_log.contains("log-target")
+            && create_log.contains("create"),
+        "create must log the actor, role, subject and operation: {create_log}"
+    );
+
+    let start2 = log_buf.lock().unwrap().len();
+    let delete = client
+        .delete(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "log-role", "subject_kind": "user", "subject": "log-target"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let delete_log = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start2..].to_vec()).unwrap()
+    };
+    assert!(
+        delete_log.contains(&actor_id)
+            && delete_log.contains("log-role")
+            && delete_log.contains("log-target")
+            && delete_log.contains("delete"),
+        "delete must log the actor, role, subject and operation: {delete_log}"
+    );
+}

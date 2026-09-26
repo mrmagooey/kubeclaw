@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticator, Credentials, Principal};
 
+mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
 mod registry_routes;
@@ -159,6 +160,12 @@ pub fn router(state: Arc<AdminState>) -> Router {
             put(role_routes::put_role_route)
                 .get(role_routes::get_role_route)
                 .delete(role_routes::delete_role_route),
+        )
+        .route(
+            "/admin/bindings",
+            post(binding_routes::create_binding_route)
+                .delete(binding_routes::delete_binding_route)
+                .get(binding_routes::list_bindings_route),
         )
         .with_state(state)
 }

@@ -1,5 +1,6 @@
 //! Integration tests for `kubeclaw_store::rbac`'s binding functions (Task
-//! 10, A7/A12/A13/A14).
+//! 10, A7/A12/A13/A14), plus Task 14's `check`-closure TOCTOU fix on
+//! `create_binding`/`delete_binding` (mirroring `delete_role`'s own fix).
 
 use kubeclaw_store::rbac::{
     create_binding, delete_binding, list_bindings, put_role, AdminLockout, AnonymousBindingRefused,
@@ -53,7 +54,7 @@ async fn create_binding_round_trips_and_refuses_a_duplicate_triple() {
     seed_user(&pool, "bob").await;
 
     assert_eq!(
-        create_binding(&pool, "role-a", "user", "bob")
+        create_binding(&pool, "role-a", "user", "bob", |_| Ok(()))
             .await
             .unwrap(),
         CreateBindingOutcome::Created
@@ -61,7 +62,7 @@ async fn create_binding_round_trips_and_refuses_a_duplicate_triple() {
     // A7, the property under test: the SAME triple again returns
     // AlreadyExists (mapped to 409 by the admin route), never a second row.
     assert_eq!(
-        create_binding(&pool, "role-a", "user", "bob")
+        create_binding(&pool, "role-a", "user", "bob", |_| Ok(()))
             .await
             .unwrap(),
         CreateBindingOutcome::AlreadyExists
@@ -76,14 +77,20 @@ async fn create_binding_reports_an_unknown_user_or_channel_instance_subject() {
     let (pool, _c) = test_pool().await;
     put_role(&pool, "role-b", &[]).await.unwrap();
 
-    let err = create_binding(&pool, "role-b", "user", "no-such-user")
+    let err = create_binding(&pool, "role-b", "user", "no-such-user", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<UnknownSubject>().is_some());
 
-    let err2 = create_binding(&pool, "role-b", "channel_instance", "no-such-instance")
-        .await
-        .unwrap_err();
+    let err2 = create_binding(
+        &pool,
+        "role-b",
+        "channel_instance",
+        "no-such-instance",
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_err();
     assert!(err2.downcast_ref::<UnknownSubject>().is_some());
 }
 
@@ -95,9 +102,15 @@ async fn create_binding_upserts_an_unknown_group_by_name() {
     put_role(&pool, "role-c", &[]).await.unwrap();
 
     assert_eq!(
-        create_binding(&pool, "role-c", "group", "never-logged-in-group")
-            .await
-            .unwrap(),
+        create_binding(
+            &pool,
+            "role-c",
+            "group",
+            "never-logged-in-group",
+            |_| Ok(())
+        )
+        .await
+        .unwrap(),
         CreateBindingOutcome::Created
     );
     let group_id: uuid::Uuid =
@@ -117,7 +130,7 @@ async fn create_binding_upserts_an_unknown_group_by_name() {
 /// (m1) Mutation that must make this test fail: remove the
 /// `user_id == crate::ANONYMOUS_PRINCIPAL` check from `create_binding`'s
 /// `"user"` arm. With that check removed, the final `assert!(...).is_err()`
-/// line below fails: `create_binding(&pool, "role-d", "user", "anonymous")`
+/// line below fails: `create_binding(&pool, "role-d", "user", "anonymous", |_| Ok(()))`
 /// returns `Ok(CreateBindingOutcome::Created)` instead of an error, so
 /// `.unwrap_err()` panics with
 /// `called \`Result::unwrap_err()\` on an \`Ok\` value: Created`.
@@ -127,11 +140,11 @@ async fn binding_to_anonymous_is_refused_but_an_ordinary_user_is_not() {
     put_role(&pool, "role-d", &[]).await.unwrap();
     seed_user(&pool, "carol").await;
 
-    assert!(create_binding(&pool, "role-d", "user", "carol")
+    assert!(create_binding(&pool, "role-d", "user", "carol", |_| Ok(()))
         .await
         .is_ok());
 
-    let err = create_binding(&pool, "role-d", "user", "anonymous")
+    let err = create_binding(&pool, "role-d", "user", "anonymous", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<AnonymousBindingRefused>().is_some());
@@ -146,7 +159,7 @@ async fn binding_to_anonymous_is_refused_but_an_ordinary_user_is_not() {
 /// Err(...) }`) from `create_binding`'s `subject_kind == "group"` branch.
 /// With that check removed, the final `let err = ...unwrap_err()` line
 /// panics: `create_binding(&pool, "superuser-role", "group",
-/// "another-group")` returns `Ok(CreateBindingOutcome::Created)`, so
+/// "another-group", |_| Ok(()))` returns `Ok(CreateBindingOutcome::Created)`, so
 /// `.unwrap_err()` panics with
 /// `called \`Result::unwrap_err()\` on an \`Ok\` value: Created`.
 #[tokio::test]
@@ -163,7 +176,7 @@ async fn binding_a_superuser_role_to_a_group_is_refused_but_an_ordinary_role_is_
     .await
     .unwrap();
     assert!(
-        create_binding(&pool, "ordinary-role", "group", "some-group")
+        create_binding(&pool, "ordinary-role", "group", "some-group", |_| Ok(()))
             .await
             .is_ok()
     );
@@ -178,9 +191,15 @@ async fn binding_a_superuser_role_to_a_group_is_refused_but_an_ordinary_role_is_
     )
     .await
     .unwrap();
-    let err = create_binding(&pool, "superuser-role", "group", "another-group")
-        .await
-        .unwrap_err();
+    let err = create_binding(
+        &pool,
+        "superuser-role",
+        "group",
+        "another-group",
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_err();
     assert!(err.downcast_ref::<GroupSuperuserRefused>().is_some());
 }
 
@@ -213,7 +232,7 @@ async fn put_role_refuses_adding_the_superuser_grant_to_a_role_with_an_existing_
     put_role(&pool, "user-bound-role", &[]).await.unwrap();
     seed_user(&pool, "erin").await;
     assert_eq!(
-        create_binding(&pool, "user-bound-role", "user", "erin")
+        create_binding(&pool, "user-bound-role", "user", "erin", |_| Ok(()))
             .await
             .unwrap(),
         CreateBindingOutcome::Created
@@ -236,7 +255,7 @@ async fn put_role_refuses_adding_the_superuser_grant_to_a_role_with_an_existing_
     // instead, must refuse the escalating put_role.
     put_role(&pool, "group-bound-role", &[]).await.unwrap();
     assert_eq!(
-        create_binding(&pool, "group-bound-role", "group", "some-group")
+        create_binding(&pool, "group-bound-role", "group", "some-group", |_| Ok(()))
             .await
             .unwrap(),
         CreateBindingOutcome::Created
@@ -264,7 +283,7 @@ async fn put_role_refuses_adding_the_superuser_grant_to_a_role_with_an_existing_
 /// `is_protected_role_name(role_name)` check from the top of
 /// `create_binding`. With that check removed, the `let err = ...
 /// unwrap_err()` line panics: `create_binding(&pool,
-/// "schedule-invoke-abc-tool", "user", "dave")` returns
+/// "schedule-invoke-abc-tool", "user", "dave", |_| Ok(()))` returns
 /// `Ok(CreateBindingOutcome::Created)` (the role does not even need to
 /// exist first for THIS particular test to observe a change -- without the
 /// check it would instead fail with `UnknownRole`, still not
@@ -274,9 +293,15 @@ async fn put_role_refuses_adding_the_superuser_grant_to_a_role_with_an_existing_
 async fn create_binding_refuses_a_schedule_invoke_role_the_same_as_a_role_put() {
     let (pool, _c) = test_pool().await;
     seed_user(&pool, "dave").await;
-    let err = create_binding(&pool, "schedule-invoke-abc-tool", "user", "dave")
-        .await
-        .unwrap_err();
+    let err = create_binding(
+        &pool,
+        "schedule-invoke-abc-tool",
+        "user",
+        "dave",
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_err();
     assert!(err.downcast_ref::<ProtectedRole>().is_some());
 }
 
@@ -319,14 +344,14 @@ async fn create_binding_allows_binding_admin_to_a_user_but_still_refuses_a_group
     // The property under test: binding an ordinary user to `admin` must
     // succeed, not be refused as a protected role.
     assert_eq!(
-        create_binding(&pool, "admin", "user", "grace").await.unwrap(),
+        create_binding(&pool, "admin", "user", "grace", |_| Ok(())).await.unwrap(),
         CreateBindingOutcome::Created,
         "binding a user to admin must succeed -- A6 only protects admin's own PUT/DELETE, not binding a user to it"
     );
 
     // Binding admin to a GROUP is still refused, via A12(a) (admin holds
     // admin:*), unaffected by the protected-name carve-out.
-    let group_err = create_binding(&pool, "admin", "group", "some-admin-group")
+    let group_err = create_binding(&pool, "admin", "group", "some-admin-group", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(
@@ -335,7 +360,7 @@ async fn create_binding_allows_binding_admin_to_a_user_but_still_refuses_a_group
     );
 
     // A schedule-invoke-* role is still refused outright, unchanged.
-    let schedule_err = create_binding(&pool, "schedule-invoke-x-tool", "user", "grace")
+    let schedule_err = create_binding(&pool, "schedule-invoke-x-tool", "user", "grace", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(schedule_err.downcast_ref::<ProtectedRole>().is_some());
@@ -350,18 +375,20 @@ async fn delete_binding_refuses_a_schedule_invoke_role() {
     put_role(&pool, "role-e", &[]).await.unwrap();
     seed_user(&pool, "frank").await;
     assert_eq!(
-        create_binding(&pool, "role-e", "user", "frank")
+        create_binding(&pool, "role-e", "user", "frank", |_| Ok(()))
             .await
             .unwrap(),
         CreateBindingOutcome::Created
     );
-    assert!(delete_binding(&pool, "role-e", "user", "frank")
+    assert!(delete_binding(&pool, "role-e", "user", "frank", |_| Ok(()))
         .await
         .unwrap());
 
-    let err = delete_binding(&pool, "schedule-invoke-abc-tool", "user", "frank")
-        .await
-        .unwrap_err();
+    let err = delete_binding(&pool, "schedule-invoke-abc-tool", "user", "frank", |_| {
+        Ok(())
+    })
+    .await
+    .unwrap_err();
     assert!(err.downcast_ref::<ProtectedRole>().is_some());
 }
 
@@ -373,7 +400,7 @@ async fn delete_binding_refuses_a_schedule_invoke_role() {
 /// `if remaining_after == 0 { return Err(AdminLockout.into()); }` guard
 /// from `delete_binding`. With that guard removed, the
 /// `let err = delete_binding(&pool, "admin", "user",
-/// "admin-two").await.unwrap_err();` line panics: the call instead returns
+/// "admin-two", |_| Ok(())).await.unwrap_err();` line panics: the call instead returns
 /// `Ok(true)`, so `.unwrap_err()` panics with
 /// `called \`Result::unwrap_err()\` on an \`Ok\` value: true`.
 #[tokio::test]
@@ -409,13 +436,13 @@ async fn admin_lockout_refuses_deleting_the_last_direct_user_binding_to_admin() 
     }
 
     assert!(
-        delete_binding(&pool, "admin", "user", "admin-one")
+        delete_binding(&pool, "admin", "user", "admin-one", |_| Ok(()))
             .await
             .unwrap(),
         "deleting the second-to-last direct admin binding must succeed"
     );
 
-    let err = delete_binding(&pool, "admin", "user", "admin-two")
+    let err = delete_binding(&pool, "admin", "user", "admin-two", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<AdminLockout>().is_some());
@@ -432,7 +459,7 @@ async fn admin_lockout_refuses_deleting_the_last_direct_user_binding_to_admin() 
 /// 'user'` clause entirely). With that change, `remaining_after` counts the
 /// surviving group binding as 1, so the guard's `remaining_after == 0`
 /// check is false and `delete_binding(&pool, "admin", "user",
-/// "sole-admin")` returns `Ok(true)` instead of erroring; the
+/// "sole-admin", |_| Ok(()))` returns `Ok(true)` instead of erroring; the
 /// `let err = ...unwrap_err()` line then panics with
 /// `called \`Result::unwrap_err()\` on an \`Ok\` value: true`.
 #[tokio::test]
@@ -471,7 +498,7 @@ async fn a_group_binding_to_admin_never_prevents_the_lockout_guard_from_firing()
     .await
     .unwrap();
 
-    let err = delete_binding(&pool, "admin", "user", "sole-admin")
+    let err = delete_binding(&pool, "admin", "user", "sole-admin", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<AdminLockout>().is_some());
@@ -549,10 +576,9 @@ async fn delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant
         .expect("acquire the role:admin advisory lock");
 
     let pool2 = pool.clone();
-    let handle =
-        tokio::spawn(
-            async move { delete_binding(&pool2, "admin", "user", "lock-admin-one").await },
-        );
+    let handle = tokio::spawn(async move {
+        delete_binding(&pool2, "admin", "user", "lock-admin-one", |_| Ok(())).await
+    });
 
     // Poll pg_locks for a NOT-granted advisory-lock row -- direct proof the
     // spawned delete is blocked waiting on an advisory lock, not just slow.
@@ -574,7 +600,7 @@ async fn delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant
     }
     assert!(
         blocked,
-        "delete_binding(\"admin\", ...) must be observed blocked in pg_locks waiting on the \
+        "delete_binding(\"admin\", ..., |_| Ok(())) must be observed blocked in pg_locks waiting on the \
          role:admin advisory lock while connection A still holds it"
     );
 
@@ -597,13 +623,137 @@ async fn delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant
     // bindings remain (lock-admin-two, lock-admin-three). The first
     // delete succeeds; the second is refused with AdminLockout.
     assert!(
-        delete_binding(&pool, "admin", "user", "lock-admin-two")
+        delete_binding(&pool, "admin", "user", "lock-admin-two", |_| Ok(()))
             .await
             .unwrap(),
         "deleting the second-to-last direct admin binding must succeed"
     );
-    let err = delete_binding(&pool, "admin", "user", "lock-admin-three")
+    let err = delete_binding(&pool, "admin", "user", "lock-admin-three", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(err.downcast_ref::<AdminLockout>().is_some());
+}
+
+/// Task 14's TOCTOU fix under direct test (the `create_binding` half;
+/// `delete_role_checks_the_permissions_as_of_the_lock_not_a_stale_read` in
+/// `rbac_roles.rs` is the model this is copied from): `create_binding`'s
+/// `check` closure must see the permission set AS OF the `role:<role_name>`
+/// lock, not a caller-side read taken beforehand. Connection A holds the
+/// lock and widens the role's permissions (without committing) while a
+/// spawned `create_binding` is observed blocked in `pg_locks`; only once
+/// connection A commits does the spawned call proceed, and its `check`
+/// closure must then observe the WIDENED set, recorded here via a shared
+/// cell. Mutation that must make this fail: move the `check(&permissions)?`
+/// call in `create_binding` to BEFORE the `pg_advisory_xact_lock` line (or
+/// have the caller read the role separately and pass a closure over that
+/// stale read instead) -- either way `check` would then see the
+/// pre-widen permission set.
+#[tokio::test]
+async fn create_binding_checks_the_permissions_as_of_the_lock_not_a_stale_read() {
+    let (pool, _c) = test_pool().await;
+    put_role(
+        &pool,
+        "toctou-bind-role",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:x".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE name = 'toctou-bind-role'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    seed_user(&pool, "toctou-bind-target").await;
+
+    // Connection A: hold the exact role:toctou-bind-role advisory lock
+    // create_binding takes, on its own transaction, and widen the role's
+    // permissions inside that same (uncommitted) transaction.
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("role:toctou-bind-role")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire the role:toctou-bind-role advisory lock");
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role_id)
+    .execute(&mut *lock_tx)
+    .await
+    .expect("widen the role's permissions under the lock, uncommitted");
+
+    let seen: std::sync::Arc<std::sync::Mutex<Option<Vec<Permission>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen2 = seen.clone();
+    let pool2 = pool.clone();
+    let handle = tokio::spawn(async move {
+        create_binding(
+            &pool2,
+            "toctou-bind-role",
+            "user",
+            "toctou-bind-target",
+            move |permissions| {
+                *seen2.lock().unwrap() = Some(permissions.to_vec());
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    // Poll pg_locks for a NOT-granted advisory-lock row -- direct proof the
+    // spawned create is blocked waiting on an advisory lock, not just slow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut blocked = false;
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        blocked,
+        "create_binding(\"toctou-bind-role\", ...) must be observed blocked in pg_locks waiting \
+         on the role:toctou-bind-role advisory lock while connection A still holds it"
+    );
+
+    // Commit the widening and release the lock; the spawned create must
+    // now proceed, load the WIDENED permissions under its own lock
+    // acquisition, and pass them to `check`.
+    lock_tx
+        .commit()
+        .await
+        .expect("commit the widened permissions and release the lock");
+    let result: anyhow::Result<CreateBindingOutcome> =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("create_binding must complete shortly after the lock is released")
+            .expect("task must not panic");
+    assert_eq!(
+        result.unwrap(),
+        CreateBindingOutcome::Created,
+        "create_binding must succeed once the lock is free"
+    );
+
+    let observed = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the check closure must have been called");
+    assert!(
+        observed
+            .iter()
+            .any(|p| p.verb == "admin" && p.resource == "admin:*"),
+        "create_binding's check closure must see the WIDENED permission set (the one committed \
+         under the lock), not a stale pre-widen read: {observed:?}"
+    );
 }

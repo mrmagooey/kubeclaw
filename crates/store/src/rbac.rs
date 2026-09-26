@@ -658,12 +658,23 @@ impl std::error::Error for AdminLockout {}
 /// concurrent `put_role` slip the SUPERUSER grant onto this role between
 /// this function's own check and its `INSERT`.
 ///
-/// This function performs NO escalation/dominance check (A9) -- that is
-/// the caller's job (Task 14's admin route), using
-/// `kubeclaw_policy::dominates` BEFORE ever calling this, since this crate
-/// cannot depend on `kubeclaw_policy` (circular). It DOES perform the two
-/// checks that are pure SQL over this crate's own tables: A12 (group +
-/// superuser role) and A13 (anonymous).
+/// This function performs NO escalation/dominance check itself in the sense
+/// of computing the ACTOR's grants (A9) -- that is the caller's job (Task
+/// 14's admin route), using `kubeclaw_policy::dominates`/`first_uncovered`,
+/// since this crate cannot depend on `kubeclaw_policy` (circular). What it
+/// DOES do is run the caller-supplied `check` closure (A9 fix round 3's
+/// TOCTOU pattern, the same one `delete_role` established): `check` runs
+/// INSIDE this transaction, against the role's CURRENT permissions as
+/// loaded AFTER the `role:<role_name>` lock above has been acquired -- not
+/// against a `get_role` read the caller took beforehand. A caller-side read
+/// would be a TOCTOU: a concurrent `put_role` widening this same role could
+/// commit in the gap between that read and this function's own lock
+/// acquisition, letting a binding through for a role the actor never
+/// actually dominated. `check` is generic, not typed to
+/// `PermissionSet`/`dominates`, so the coordinator supplies its own
+/// policy-aware closure while this crate's own tests can just pass `|_|
+/// Ok(())`. It ALSO performs the two checks that are pure SQL over this
+/// crate's own tables: A12 (group + superuser role) and A13 (anonymous).
 ///
 /// Refuses (`ProtectedRole`, A6) binding a `schedule-invoke-*` role, but
 /// NOT `admin` (fix round 1) -- A6 only refuses `admin` for `PUT`/`DELETE`
@@ -675,12 +686,16 @@ impl std::error::Error for AdminLockout {}
 /// below (the `admin` role holds `admin:*` by construction), so the
 /// group-facing half of A12 is unaffected by this carve-out. Mirrors
 /// `delete_binding`'s identical `role_name != "admin"` exception below.
-pub async fn create_binding(
+pub async fn create_binding<F>(
     pool: &PgPool,
     role_name: &str,
     subject_kind: &str,
     subject: &str,
-) -> anyhow::Result<CreateBindingOutcome> {
+    check: F,
+) -> anyhow::Result<CreateBindingOutcome>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
@@ -699,6 +714,20 @@ pub async fn create_binding(
         .fetch_optional(&mut *tx)
         .await?;
     let role_id = role_id.ok_or_else(|| UnknownRole(role_name.to_string()))?;
+
+    // TOCTOU-safe dominance check (see this function's own doc comment):
+    // loaded under the `role:<role_name>` lock just acquired, before any
+    // write below.
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = $1 ORDER BY verb, resource",
+    )
+    .bind(role_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+    check(&permissions)?;
 
     let subject_id: String = match subject_kind {
         "user" => {
@@ -785,19 +814,43 @@ pub async fn create_binding(
 /// every other `delete_*` in this crate. Refuses (`AdminLockout`, A14)
 /// deleting the LAST direct `subject_kind='user'` binding to role `admin`
 /// -- checked and refused before the delete runs, inside the same
-/// transaction, locked on `role:admin` (the literal protected role name,
-/// not `role_name`/`subject` -- this guard only ever fires for role
-/// `admin` itself) so two concurrent deletes of the last two direct admin
-/// bindings cannot both observe "one binding remains" and both proceed.
-/// Also refuses (`ProtectedRole`, A6) unbinding a `schedule-invoke-*` role,
-/// the same protected-name check `put_role`/`delete_role` already apply to
-/// PUT/DELETE.
-pub async fn delete_binding(
+/// transaction. Also refuses (`ProtectedRole`, A6) unbinding a
+/// `schedule-invoke-*` role, the same protected-name check
+/// `put_role`/`delete_role` already apply to PUT/DELETE.
+///
+/// `check` (controller ruling, Task 14): deleting a binding is escalation-
+/// guarded exactly like creating one -- the actor must dominate the role's
+/// permission set, which is what makes "only a superuser can unbind
+/// `admin`" fall out of the SAME check (role `admin`'s own permission set
+/// literally IS the `SUPERUSER` grant, so only an actor who also holds it
+/// can dominate it). Runs INSIDE this transaction against the permissions
+/// loaded AFTER the lock below, TOCTOU-safe the same way
+/// `delete_role`/`create_binding` are: a caller-side `get_role` read taken
+/// beforehand could be stale by the time this function's own lock
+/// acquisition completes.
+///
+/// Lock order: a SINGLE advisory lock, `role:<role_name>`, taken
+/// unconditionally before any row lookup. This is deliberately not "two
+/// locks in a fixed order" -- there is only ever one lock to take. When
+/// `role_name == "admin"`, `role:<role_name>` IS the literal `role:admin`
+/// key the lockout guard below depends on (same string), so the one
+/// acquisition above already covers both the dominance check's TOCTOU
+/// safety and the lockout guard's atomicity (two concurrent deletes of the
+/// last two direct admin bindings still serialise on it exactly as before:
+/// whichever acquires it first sees the other's row still present,
+/// computes `remaining_after == 1`, and proceeds; the second then sees
+/// `remaining_after == 0` and is refused). For any other role name, the
+/// lockout guard never runs at all, so no second lock is ever needed.
+pub async fn delete_binding<F>(
     pool: &PgPool,
     role_name: &str,
     subject_kind: &str,
     subject: &str,
-) -> anyhow::Result<bool> {
+    check: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     if is_protected_role_name(role_name) && role_name != "admin" {
         // `admin` itself is handled by the lockout guard below, not this
         // blanket refusal -- an admin binding DOES need to be deletable
@@ -809,19 +862,10 @@ pub async fn delete_binding(
 
     let mut tx = pool.begin().await?;
 
-    if role_name == "admin" {
-        // Locked on `role:admin` unconditionally (before the row lookups
-        // below), so the lockout count and the delete are atomic with
-        // every other concurrent `delete_binding("admin", "user", _)` --
-        // whichever of two concurrent deletes of the last two direct admin
-        // bindings acquires the lock first sees the other's row still
-        // present, computes `remaining_after == 1`, and proceeds; the
-        // second then sees `remaining_after == 0` and is refused.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind("role:admin")
-            .execute(&mut *tx)
-            .await?;
-    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("role:{role_name}"))
+        .execute(&mut *tx)
+        .await?;
 
     let role_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
         .bind(role_name)
@@ -830,6 +874,20 @@ pub async fn delete_binding(
     let Some(role_id) = role_id else {
         return Ok(false);
     };
+
+    // TOCTOU-safe dominance check, loaded under the lock just acquired,
+    // before any existence/lockout check or write below -- see this
+    // function's own doc comment.
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = $1 ORDER BY verb, resource",
+    )
+    .bind(role_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+    check(&permissions)?;
 
     let subject_id: Option<String> = match subject_kind {
         "user" => {
