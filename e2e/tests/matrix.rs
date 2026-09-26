@@ -385,8 +385,15 @@ impl Drop for QuotaCleanup {
             "DELETE FROM quota_bucket WHERE channel_instance_id = '{MATRIX_CHANNEL_INSTANCE}' \
              AND kind = 'llm_turn'"
         ));
+        // Follow-up fix (fu-batch item 6): scoped to the GLOBAL bucket this
+        // test itself seeded (`channel_instance_id IS NULL`), mirroring
+        // quota.rs's own lookup filter (`check_and_consume`'s
+        // `principal_bucket` query) -- without it, this delete could also
+        // remove a channel-scoped anonymous bucket some other concurrently
+        // running suite seeded, which is not this test's row to clean up.
         let _ = psql_scalar(&format!(
-            "DELETE FROM quota_bucket WHERE principal = '{ANONYMOUS_PRINCIPAL}' AND kind = 'llm_turn'"
+            "DELETE FROM quota_bucket WHERE principal = '{ANONYMOUS_PRINCIPAL}' AND kind = 'llm_turn' \
+             AND channel_instance_id IS NULL"
         ));
         if !self.linked_user_id.is_empty() {
             let _ = psql_scalar(&format!(

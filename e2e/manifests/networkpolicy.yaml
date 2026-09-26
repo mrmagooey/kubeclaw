@@ -204,6 +204,29 @@ spec:
       ports:
         - protocol: TCP
           port: 18080
+    # M2e piece A (Task 9): `tunnel-echo`'s target, same docker-bridge
+    # container pattern as range-target-ext above, and for the identical
+    # reason -- not a Range entry this time, but a `Destination::Tunnel`.
+    # `connect.rs::resolve_and_check` runs the SAME mandatory deny-list
+    # (`internal_ranges` = broker.yaml's KUBECLAW_INTERNAL_RANGES, the
+    # cluster's pod+service CIDRs) against a tunnel's resolved address, at
+    # every connect (spec T5) -- so a `tcp-echo` living at any in-cluster
+    # Pod or Service address would be unconditionally denied (this is
+    # exactly the spec's own negative e2e case: "a tunnel to the database's
+    # real ClusterIP is denied"). 192.168.58.11 is disjoint from both
+    # ranges for the same reason 192.168.58.0/24 already is (see the
+    # KUBECLAW_INTERNAL_RANGES comment in broker.yaml), so it is the only
+    # address a *positive* tunnel-echo e2e test can use. Scoped to a /32,
+    # not the whole /24 the way range-probe's clause above is: tunnel-echo
+    # dials one fixed address (its catalog entry names exactly
+    # `tunnel_host: 192.168.58.11`), unlike range-probe, whose whole point
+    # is approving a CIDR of addresses it does not pin to one IP.
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.11/32
+      ports:
+        - protocol: TCP
+          port: 9000
     - to:
         - podSelector:
             matchLabels:

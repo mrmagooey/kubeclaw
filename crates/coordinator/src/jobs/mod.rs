@@ -5,7 +5,7 @@
 //! integration tests use instead of a live cluster.
 
 use async_trait::async_trait;
-use kubeclaw_broker::CredentialId;
+use kubeclaw_broker::{Catalog, CredentialId, Destination};
 use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
 
@@ -86,8 +86,45 @@ pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
 /// caller of `KeyRing::mint` for a tool Job must build its `creds` argument
 /// through this, not by hand, so there's a single place that could ever
 /// smuggle in an extra credential.
-pub(crate) fn credential_ids(tool: &ToolManifestRow) -> Vec<CredentialId> {
-    tool.credentials.iter().cloned().map(CredentialId).collect()
+///
+/// T13(i), second gate: independent of the registration-time check
+/// (`admin::validation::tunnel_credential_ids`, Task 5). Every
+/// `tool.credentials` id must resolve to a catalog entry that is NOT a
+/// `Destination::Tunnel` -- a tool must never be minted a token naming one,
+/// however its row reached the database (a row that predates Task 5's
+/// check, or one that reached `tool_manifest` some other way).
+///
+/// Deliberately a small, self-contained check here rather than a call out
+/// to `admin::validation::tunnel_credential_ids` (which classifies the same
+/// property): that module is private to `admin`, so reusing it would mean
+/// widening admin's own internals into a public surface for a dispatch
+/// concern that has nothing to do with the HTTP admin layer. More
+/// importantly, this is explicitly a *second, independent* gate against a
+/// row that already slipped past the first one -- sharing one
+/// implementation between "checked at registration" and "re-checked at
+/// dispatch" would mean a bug in that single function defeats both gates
+/// at once, which is exactly the common-mode failure defense-in-depth
+/// exists to avoid. The duplicated logic is three lines; that's cheaper
+/// than the coupling.
+pub(crate) fn credential_ids(
+    tool: &ToolManifestRow,
+    catalog: &Catalog,
+) -> anyhow::Result<Vec<CredentialId>> {
+    for id in &tool.credentials {
+        if let Some(entry) = catalog.entries.iter().find(|e| &e.id == id) {
+            if matches!(entry.destination, Destination::Tunnel { .. }) {
+                anyhow::bail!(
+                    "tool '{}' declares credential '{id}', which names a tunnel catalog entry -- \
+                     a tool may never be minted a token naming one",
+                    tool.name
+                );
+            }
+        }
+        // An id with no catalog entry at all is `resolve_base_url_envs`'s
+        // concern (catalog drift, an existing operator-error path) --
+        // deliberately not duplicated here.
+    }
+    Ok(tool.credentials.iter().cloned().map(CredentialId).collect())
 }
 
 /// Keep only the last `max_lines` lines. A misbehaving tool can log
@@ -139,7 +176,7 @@ mod tests {
     fn a_minted_token_names_exactly_the_manifest_declared_credentials() {
         let ring = KeyRing::generate("k1");
         let tool = manifest("web_search", vec!["brave_search"]);
-        let creds = credential_ids(&tool);
+        let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
             .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
             .expect("mint should succeed");
@@ -151,7 +188,7 @@ mod tests {
     fn a_tool_declaring_two_credentials_gets_a_token_naming_both_and_nothing_else() {
         let ring = KeyRing::generate("k1");
         let tool = manifest("multi", vec!["brave_search", "internal_rag"]);
-        let creds = credential_ids(&tool);
+        let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
             .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
             .unwrap();
@@ -171,11 +208,58 @@ mod tests {
         // minting; it's a token whose `creds` list happens to be empty.
         let ring = KeyRing::generate("k1");
         let tool = manifest("no_creds_tool", vec![]);
-        let creds = credential_ids(&tool);
+        let creds = credential_ids(&tool, &Catalog::default()).unwrap();
         let token = ring
             .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
             .unwrap();
         let claims = ring.verify(&token).unwrap();
         assert!(claims.creds.is_empty());
+    }
+
+    fn tunnel_catalog() -> kubeclaw_broker::Catalog {
+        kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: "tcp-echo".into(),
+                    tunnel_port: 9000,
+                },
+                scheme: Default::default(),
+                position: kubeclaw_broker::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn credential_ids_refuses_a_tool_naming_a_tunnel_entry() {
+        // T13(i), second gate: a row that predates the registration check
+        // (Task 5) or reached the database some other way must still be
+        // refused HERE, at the last point before a token would be minted.
+        let tool = manifest("web_search", vec!["tunnel-echo"]);
+        let err = credential_ids(&tool, &tunnel_catalog())
+            .expect_err("must refuse a tunnel-destination credential");
+        assert!(err.to_string().contains("tunnel-echo"));
+        // Follow-up fix (fu-batch item 5): the offending tool's own name
+        // must be nameable from the error too, not just the credential id
+        // -- an operator debugging a refusal across many tools needs both.
+        assert!(err.to_string().contains("web_search"));
+    }
+
+    #[test]
+    fn credential_ids_still_succeeds_for_an_ordinary_credential() {
+        // Positive control.
+        let ring = KeyRing::generate("k1");
+        let tool = manifest("web_search", vec!["brave_search"]);
+        let creds = credential_ids(&tool, &Catalog::default())
+            .expect("an ordinary credential must still resolve");
+        let token = ring
+            .mint("job-abc", "user:alice", &creds, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            ring.verify(&token).unwrap().creds,
+            vec!["brave_search".to_string()]
+        );
     }
 }

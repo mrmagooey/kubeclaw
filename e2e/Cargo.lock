@@ -971,10 +971,13 @@ name = "kubeclaw-broker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64",
  "ed25519-dalek",
  "form_urlencoded",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "kubeclaw-proto",
@@ -984,6 +987,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower 0.4.13",
 ]
 
 [[package]]

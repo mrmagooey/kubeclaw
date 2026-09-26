@@ -14,6 +14,8 @@ members = [
     "reference/capability-echo",
     "reference/channel-web",
     "reference/channel-matrix",
+    "reference/tcp-echo",
+    "reference/channel-local",
 ]
 
 [workspace.package]

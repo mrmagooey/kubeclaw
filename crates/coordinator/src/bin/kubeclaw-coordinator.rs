@@ -369,6 +369,7 @@ async fn run_server() -> anyhow::Result<()> {
         pool.clone(),
         Arc::new(catalog.clone()),
         registry_for_admin,
+        keyring.clone(),
     ));
     let admin_bind = config.admin_bind;
     tokio::spawn(async move {

@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
-use kubeclaw_broker::Catalog;
+use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, KeyRing};
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::PrincipalId;
@@ -98,12 +98,27 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
 /// Starts a real admin REST server on an ephemeral loopback port it binds
 /// itself, same pattern as `tests/admin_auth.rs`'s `spawn_admin_server`.
 async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
+    spawn_admin_server_with(pool, Catalog::default(), KeyRing::generate("k1")).await
+}
+
+/// Same as `spawn_admin_server`, but lets a caller supply the `Catalog` and
+/// `KeyRing` -- needed by the tunnel-token test below, which must hold onto
+/// the SAME `KeyRing` instance the admin server mints against, to verify a
+/// minted token independently via `KeyRing::verify_tunnel` (proving the
+/// token that reached disk is a real, working one, not just that the CLI
+/// exited 0).
+async fn spawn_admin_server_with(
+    pool: PgPool,
+    catalog: Catalog,
+    keyring: KeyRing,
+) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
         pool,
-        Arc::new(Catalog::default()),
+        Arc::new(catalog),
         Arc::new(ConnectionRegistry::new()),
+        keyring,
     ));
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -647,13 +662,16 @@ async fn registry_tool_put_get_list_delete_round_trips_and_a_reserved_name_is_re
 /// `channel-instance put`'s FK to `channel_manifest.type` needs a row to
 /// exist, and this test's focus is the user/role/binding/channel-instance
 /// groups added by Task 16, not the registry group Task 16 leaves alone.
-async fn seed_channel_manifest(pool: &PgPool, type_: &str) {
+/// `credential_mode` is a parameter (not hardcoded `'brokered'`) so the
+/// tunnel-token test below can seed both a `local` and a `brokered` type.
+async fn seed_channel_manifest(pool: &PgPool, type_: &str, credential_mode: &str) {
     sqlx::query(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+         VALUES ($1, $2, $3, 'none', '{}'::jsonb)",
     )
     .bind(type_)
     .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
+    .bind(credential_mode)
     .execute(pool)
     .await
     .unwrap();
@@ -677,7 +695,7 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
     // "admin:*")) -- covers every admin:* grant check AND dominates any
     // target permission set the escalation guard could ever compute.
     grant(&pool, &root, "admin", "admin:*").await;
-    seed_channel_manifest(&pool, "http").await;
+    seed_channel_manifest(&pool, "http", "brokered").await;
 
     let addr = spawn_admin_server(pool.clone()).await;
     let url = format!("http://{addr}");
@@ -973,4 +991,176 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
     let _ = std::fs::remove_file(&cred_out_path);
     let _ = std::fs::remove_file(&role_path);
     let _ = std::fs::remove_file(&escalation_role_path);
+}
+
+/// `tunnel-token mint` (T18), driven end to end through the real compiled
+/// binary: (a) a `local` channel type naming a real `Destination::Tunnel`
+/// catalog entry mints successfully, writes the token to `--credential-out`
+/// at mode 0600, and the file's contents verify against the SAME `KeyRing`
+/// instance the admin server minted with (`KeyRing::verify_tunnel`), naming
+/// exactly the requested entry -- proving the CLI carried a real, working
+/// `TYP_TUNNEL` token to disk, not just that the process exited 0; (b) the
+/// minted token never appears on stderr, on either the success or the
+/// refusal path; (c) the identical request against a `brokered` channel
+/// type is refused (exit non-zero, empty stdout), with (a) as its positive
+/// control -- same catalog, same admin token, same entry, only the channel
+/// type's `credential_mode` differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_token_mint_writes_a_verifiable_token_and_a_brokered_channel_type_is_refused() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tunnel-tokens").await;
+    seed_channel_manifest(&pool, "signal", "local").await;
+    seed_channel_manifest(&pool, "matrix", "brokered").await;
+
+    let keyring = KeyRing::generate("k1");
+    let catalog = Catalog {
+        entries: vec![CatalogEntry {
+            id: "tunnel-echo".to_string(),
+            destination: Destination::Tunnel {
+                tunnel_host: "tcp-echo".into(),
+                tunnel_port: 9000,
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        }],
+    };
+    let addr = spawn_admin_server_with(pool.clone(), catalog, keyring.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    // (a) positive control: a local channel type naming a real tunnel entry
+    // mints, and the token lands in --credential-out at mode 0600.
+    let cred_out_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-tunnel-token-{}",
+        Uuid::new_v4()
+    ));
+    let mint = run_cli(
+        &[
+            "--url",
+            &url,
+            "tunnel-token",
+            "mint",
+            "--channel-type",
+            "signal",
+            "--entry",
+            "tunnel-echo",
+            "--workload",
+            "channel-local-1",
+            "--principal",
+            "channel:signal-1",
+            "--token",
+            &token,
+            "--credential-out",
+            cred_out_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        mint.status_ok,
+        "tunnel-token mint for a local channel type must exit 0: {}",
+        mint.stderr
+    );
+    assert!(
+        mint.stdout.is_empty(),
+        "with --credential-out given, stdout must carry nothing: {}",
+        mint.stdout
+    );
+
+    let minted = std::fs::read_to_string(&cred_out_path)
+        .expect("--credential-out file must exist")
+        .trim()
+        .to_string();
+    assert!(
+        !minted.is_empty(),
+        "the credential-out file must not be empty"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cred_out_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "--credential-out file must be owner-read/write only"
+        );
+    }
+
+    // (b) nothing secret ever reaches stderr on the success path.
+    assert!(
+        mint.stderr.is_empty(),
+        "tunnel-token mint's success path must print nothing to stderr: {}",
+        mint.stderr
+    );
+    assert!(
+        !mint.stderr.contains(&minted),
+        "the minted token must never appear on stderr: {}",
+        mint.stderr
+    );
+
+    // The token that reached disk verifies as a real TYP_TUNNEL token
+    // against the SAME KeyRing the admin server minted it with, and names
+    // exactly the requested entry -- not a subset, not a superset.
+    let claims = keyring
+        .verify_tunnel(&minted)
+        .expect("the CLI-written token must verify as a real tunnel token");
+    assert_eq!(claims.creds, vec!["tunnel-echo".to_string()]);
+
+    // (c) negative: the identical request against a brokered channel type is
+    // refused and exits non-zero; nothing is printed to stdout, and (per (b))
+    // nothing secret to stderr either since nothing was minted to leak.
+    let refused = run_cli(
+        &[
+            "--url",
+            &url,
+            "tunnel-token",
+            "mint",
+            "--channel-type",
+            "matrix",
+            "--entry",
+            "tunnel-echo",
+            "--workload",
+            "channel-local-1",
+            "--principal",
+            "channel:signal-1",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        !refused.status_ok,
+        "a brokered channel type must be refused a tunnel token"
+    );
+    assert!(
+        refused.stdout.is_empty(),
+        "stdout must be empty on a refused mint: {}",
+        refused.stdout
+    );
+    assert!(
+        !refused.stderr.is_empty(),
+        "a refused mint must report a clear, non-empty error"
+    );
+
+    let _ = std::fs::remove_file(&cred_out_path);
 }

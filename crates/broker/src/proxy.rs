@@ -125,6 +125,28 @@ pub struct AppState {
     pub keyring: KeyRing,
     pub secrets: Arc<dyn SecretStore>,
     pub http: reqwest::Client,
+    /// T5: the same deny-list inputs `main()` already computes for
+    /// `into_servable` -- kept on `AppState` too so `connect.rs`'s
+    /// per-resolved-address check runs at every CONNECT, not just at
+    /// catalog load time.
+    pub internal_ranges: Vec<ipnet::Ipv4Net>,
+    pub api_server: Option<std::net::Ipv4Addr>,
+    /// T4 fix round 1, item 3: the DNS resolution seam `connect.rs`'s
+    /// `resolve_and_check` calls through, rather than
+    /// `tokio::net::lookup_host` directly -- production always installs
+    /// `connect::TokioResolver` (byte-for-byte the same lookup as before
+    /// this seam existed); tests inject `connect::FixedResolver` to
+    /// exercise a mixed-DNS-answer (some addresses denied, some not)
+    /// without depending on real DNS.
+    pub resolver: Arc<dyn crate::connect::Resolver>,
+    /// T8: the per-entry concurrency cap `connect.rs`'s CONNECT handler
+    /// enforces. Lives on `AppState`, not as a local to that module, so a
+    /// real broker process shares exactly one set of counters across every
+    /// connection -- a per-request or per-call instance would never
+    /// actually cap anything.
+    pub tunnel_concurrency: Arc<crate::connect::TunnelConcurrency>,
+    /// T8: the idle timeout applied to an established tunnel's byte copy.
+    pub tunnel_idle_timeout: std::time::Duration,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -219,7 +241,13 @@ fn opaque_error(
 /// Escapes the escape character itself first, so a value that legitimately
 /// contains one of these two-character sequences (e.g. the literal text
 /// `\n`) is never conflated with an escaped control character.
-fn escape_for_audit_line(s: &str) -> String {
+///
+/// `pub(crate)`, not private: `connect.rs`'s `audit_tunnel` (T7) reuses this
+/// exact escaping discipline for its own audit lines rather than
+/// duplicating it -- a tunnel's `principal`/`dest` fields carry the same
+/// line-injection risk (an attacker-influenced JWT `sub`, an unauthenticated
+/// caller's raw CONNECT authority) that motivated this function here.
+pub(crate) fn escape_for_audit_line(s: &str) -> String {
     // Escape the escape character first (see the doc comment above) so an
     // escape sequence produced below can never be forged by input that
     // already contains one. `=` and space keep their existing explicit
@@ -528,6 +556,21 @@ async fn proxy_handler(
                 );
             }
         },
+        // A `Tunnel` entry is never reachable over ordinary HTTP -- its
+        // whole point is a byte-opaque CONNECT pipe with its own,
+        // parallel handler (Task 3, T3), which intercepts it before
+        // `proxy_handler` ever routes. Until that handler exists, refuse
+        // rather than dial a bogus destination.
+        Destination::Tunnel { .. } => {
+            return opaque_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "entry '{}': is a Tunnel destination, not reachable via ordinary HTTP",
+                    entry.id
+                ),
+                "destination not allowed",
+            );
+        }
     };
 
     if let Some(secret_ref) = &entry.credential_ref {

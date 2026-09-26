@@ -75,6 +75,14 @@ docker push "${REGISTRY_IP}:80/tool-http-get:e2e"
 
 docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
 docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+# M2e piece A (Task 9): reference/channel-local is a standalone crate living
+# in the same Cargo workspace as kubeclaw-broker (it links nothing from it
+# beyond a shared Cargo.lock, per tool-http-get's own precedent of never
+# importing this workspace's internal crates) -- repo-root build context,
+# same reasoning as capability-echo above. (reference/tcp-echo's own image
+# is built later, directly into the HOST docker daemon -- see the
+# tcp-echo-ext block below for why.)
+docker build -t kubeclaw-channel-local:e2e -f "${REPO_ROOT}/reference/channel-local/Dockerfile" "${REPO_ROOT}"
 # reference/channel-web path-depends on kubeclaw-proto (TOKEN_HEADER, the
 # channel gRPC protocol), same as reference/channel-http -- repo root context.
 docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
@@ -129,12 +137,64 @@ kubectl create secret generic conduit-registration \
 #     test fixture.
 #   * An external address is also the honest scenario: the feature exists to
 #     approve a network range the cluster does not own.
+#
+# Pre-existing bug fixed here (Task 9): both `docker run` blocks below name
+# `--network "${PROFILE}"`, i.e. `kubeclaw-v2` -- but that network only
+# exists on the HOST's docker daemon (where minikube's own node container
+# lives, sharing this bridge with it -- verified live: `docker network
+# inspect kubeclaw-v2` on the host shows subnet 192.168.58.0/24, the same
+# subnet the node's own 192.168.58.2 sits on). `eval "$(minikube docker-env)"`
+# above never gets reverted, so by this point in the script DOCKER_HOST
+# still points at the *nested* dockerd inside the node container, which has
+# no such network at all (confirmed live: `docker network ls` there lists
+# only the default bridge/host/none). Confirmed root cause, not just the
+# symptom: `docker run -d` prints the new container's ID *before* it
+# attempts to attach networking, so a single failing invocation's output is
+# "<container-id>\ndocker: Error response from daemon: ... network ...
+# not found" -- one command, not two -- reproduced directly against a
+# throwaway container/network name. Concretely: this is what made the very
+# first `docker run` below (range-target-ext) fail outright with "network
+# kubeclaw-v2 not found" before this fix, aborting the script under
+# set -euo pipefail before the tcp-echo-ext block further down ever ran.
+# Nothing after the two conduit/dex `docker pull`s above needs the nested
+# daemon, so reverting to the host docker context here is safe for the rest
+# of the script -- except that the image these `docker run`s use must now
+# also exist on the HOST daemon: range-target-ext's `mccutchen/go-httpbin`
+# is pulled fresh from Docker Hub either way, but `kubeclaw-tcp-echo:e2e`
+# was `docker build`-ed above while DOCKER_HOST still pointed at the nested
+# daemon, so the tcp-echo-ext block below rebuilds it here instead of
+# reusing that nested-daemon image (no k8s Pod ever pulls this image by
+# name, unlike capability-echo/channel-web/channel-matrix above, so it
+# never needed to exist in the nested daemon in the first place). Any
+# future build of an image that Kubernetes schedules must go ABOVE this
+# unset; below it, docker targets the host daemon and the pod fails later
+# with ErrImageNeverPull.
+unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH MINIKUBE_ACTIVE_DOCKERD
 echo "== starting the external range-egress target on the profile's docker bridge =="
 docker rm -f range-target-ext >/dev/null 2>&1 || true
 docker run -d --name range-target-ext \
   --network "${PROFILE}" --ip 192.168.58.10 \
   -e PORT=18080 \
   mccutchen/go-httpbin:v2.15.0
+
+# M2e piece A (Task 9): tunnel-echo's target, on the SAME docker bridge and
+# for the identical reason as range-target-ext above -- not a Range entry
+# this time, but a Destination::Tunnel one. connect.rs::resolve_and_check
+# runs the same mandatory deny-list (KUBECLAW_INTERNAL_RANGES: the
+# cluster's pod+service CIDRs) against a tunnel's resolved address at
+# every connect (spec T5), so an in-cluster Pod or Service address would
+# be unconditionally denied -- there is no way to make tcp-echo a
+# Kubernetes Service and still have a *positive* tunnel-echo e2e result.
+# 192.168.58.11 keeps this disjoint from range-target-ext's own .10 and
+# from the node's own .2 (reserved:host in Cilium's ipcache, so an ipBlock
+# never matches it -- see range-target-ext's own comment above).
+echo "== building kubeclaw-tcp-echo:e2e into the HOST docker daemon (DOCKER_HOST unset above) =="
+docker build -t kubeclaw-tcp-echo:e2e -f "${REPO_ROOT}/reference/tcp-echo/Dockerfile" "${REPO_ROOT}"
+echo "== starting the tunnel-echo target on the profile's docker bridge =="
+docker rm -f tcp-echo-ext >/dev/null 2>&1 || true
+docker run -d --name tcp-echo-ext \
+  --network "${PROFILE}" --ip 192.168.58.11 \
+  kubeclaw-tcp-echo:e2e
 
 echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, capability-echo, network policy =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"

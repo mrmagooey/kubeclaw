@@ -49,6 +49,12 @@ fn validate_tool_manifest(
             "credentials not present in the broker catalog: {unknown:?}"
         ));
     }
+    let tunnel_ids = validation::tunnel_credential_ids(&manifest.credentials, catalog);
+    if !tunnel_ids.is_empty() {
+        return Err(format!(
+            "credentials naming a tunnel catalog entry, which a tool manifest may never hold: {tunnel_ids:?}"
+        ));
+    }
     // `manifest-tool.schema.json`'s own `args_json_schema` check only
     // proves the value is a JSON object, not that it is a well-formed
     // schema declaring "type": "object" -- both of those are required
@@ -188,6 +194,12 @@ fn validate_capability_manifest(
     if !unknown_creds.is_empty() {
         return Err(format!(
             "credentials not present in the broker catalog: {unknown_creds:?}"
+        ));
+    }
+    let tunnel_ids = validation::tunnel_credential_ids(&manifest.credentials, catalog);
+    if !tunnel_ids.is_empty() {
+        return Err(format!(
+            "credentials naming a tunnel catalog entry, which a capability manifest may never hold: {tunnel_ids:?}"
         ));
     }
     let unknown_hooks = validation::unknown_hooks(&manifest.hooks);

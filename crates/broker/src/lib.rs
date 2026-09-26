@@ -1,7 +1,19 @@
 //! kubeclaw-broker: the credential broker. The only component in the
 //! system that ever holds a plaintext secret (spec §5).
 
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use axum::extract::Request;
+use axum::response::Response;
+use axum::Router;
+use tower::{Service, ServiceExt};
+
 pub mod catalog;
+pub mod connect;
 pub mod proxy;
 pub mod token;
 
@@ -10,4 +22,66 @@ pub use catalog::{
     ServableCatalog, UpstreamScheme,
 };
 pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
-pub use token::{Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY};
+pub use token::{
+    Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY, TYP_TUNNEL,
+};
+
+/// T1/T15: the broker's real, top-level request dispatch on the 8443
+/// listener -- a hand-rolled `tower::Service`, not an axum route, so that a
+/// CONNECT request is branched off *before* axum's `Router` (and therefore
+/// its extractor stack) ever sees it. `proxy_handler` consumes the request
+/// body as `Bytes`; once that has happened `hyper::upgrade::on` can never
+/// fire, because the upgrade must be taken from the request the
+/// connection driver hands out, before any extractor has consumed it.
+///
+/// This is axum's own http-proxy example pattern: a `tower::Service` built
+/// from a CONNECT/non-CONNECT branch, wrapping the existing, unmodified
+/// `Router` for every other request via `router.oneshot(req)` rather than
+/// reimplementing any of its routing, streaming, or body handling.
+///
+/// A plain struct implementing `Service` by hand, not `tower::service_fn`
+/// wrapped in a return-position `impl Trait`: the latter would need to
+/// leave this function's `Future` associated type unnamed, and every
+/// caller of `broker_service` (the binary, and `connect::spawn_test_broker`)
+/// hands the result straight to `axum::serve` via `tower::make::Shared`,
+/// which requires `S::Future: Send` -- provable for a concrete, named
+/// future (`Pin<Box<dyn Future<...> + Send>>`) with far less risk than
+/// relying on auto-trait leakage through an unnamed opaque type.
+#[derive(Clone)]
+pub struct BrokerService {
+    state: Arc<proxy::AppState>,
+    router: Router,
+}
+
+impl Service<Request> for BrokerService {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        let state = self.state.clone();
+        let router = self.router.clone();
+        Box::pin(async move {
+            if connect::is_connect(&req) {
+                Ok(connect::handle(state, req).await)
+            } else {
+                let resp = router.oneshot(req).await;
+                Ok(resp.unwrap_or_else(|err: Infallible| match err {}))
+            }
+        })
+    }
+}
+
+/// Builds the `BrokerService` `axum::serve` drives on the 8443 listener.
+/// Callers wrap the result in `tower::make::Shared` to satisfy
+/// `axum::serve`'s `MakeService` requirement -- both the shipped binary
+/// (`kubeclaw-broker.rs`'s `main()`) and the integration-test harness
+/// (`connect::spawn_test_broker`) do this identically, so the tests
+/// exercise the exact same dispatch the production binary runs.
+pub fn broker_service(state: Arc<proxy::AppState>, router: Router) -> BrokerService {
+    BrokerService { state, router }
+}

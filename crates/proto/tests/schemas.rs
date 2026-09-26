@@ -139,6 +139,42 @@ fn accepts_a_range_entry_with_a_single_port() {
 }
 
 #[test]
+fn rejects_a_host_entry_missing_position() {
+    // Coordinator ruling (Task 1 fix round 1, item 2): `CatalogEntry::position`
+    // grew `#[serde(default)]` so a `Tunnel` entry (which never carries one)
+    // can deserialize. That default makes the schema's `required` list the
+    // only remaining gate keeping a Host entry from silently defaulting to
+    // `CredentialPosition::Header` when the operator meant to declare one.
+    let v = json!({"entries":[{"id":"anthropic","host":"api.anthropic.com","port":443,
+                               "base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn accepts_the_same_host_entry_with_position_present() {
+    // Positive control for the rejection above.
+    let v = json!({"entries":[{"id":"anthropic","host":"api.anthropic.com","port":443,
+                               "position":"header","base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
+fn rejects_a_range_entry_missing_position() {
+    // Same concern as the Host case above, for the Range branch.
+    let v = json!({"entries":[{"id":"range-probe","cidr":"192.168.49.0/24",
+                               "ports":[18080],"base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn accepts_the_same_range_entry_with_position_present() {
+    // Positive control for the rejection above.
+    let v = json!({"entries":[{"id":"range-probe","cidr":"192.168.49.0/24",
+                               "ports":[18080],"position":"header","base_url_envs":{}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
 fn rejects_a_channel_manifest_with_an_unknown_credential_mode() {
     let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                    "credential_mode":"yolo","verification":"none",
@@ -260,4 +296,29 @@ fn rejects_a_channel_instance_id_containing_a_slash() {
 fn rejects_a_channel_instance_with_a_non_object_config() {
     let v = json!({"id":"http-dod","type":"http","config":"not-an-object"});
     assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err());
+}
+
+#[test]
+fn accepts_a_valid_tunnel_entry() {
+    let v = json!({"entries":[{"id":"tunnel-echo","tunnel_host":"tcp-echo.kubeclaw-e2e.svc.cluster.local",
+                               "tunnel_port":9000}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
+fn rejects_a_tunnel_entry_carrying_a_cidr() {
+    // T2: a CIDR tunnel is rejected outright -- naming fields from both the
+    // Tunnel and Range shapes must match neither oneOf branch.
+    let v = json!({"entries":[{"id":"mixed","tunnel_host":"x","tunnel_port":9000,
+                               "cidr":"10.0.0.0/8","ports":[9000]}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn rejects_a_tunnel_entry_carrying_a_credential_ref() {
+    // A tunnel is never stamped -- credential_ref has no meaning here, and
+    // the schema must not silently accept and ignore one.
+    let v = json!({"entries":[{"id":"tunnel-echo","tunnel_host":"x","tunnel_port":9000,
+                               "credential_ref":{"kind":"Secret","name":"n","key":"k"}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
 }

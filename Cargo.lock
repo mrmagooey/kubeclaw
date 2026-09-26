@@ -1885,11 +1885,14 @@ name = "kubeclaw-broker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.22.1",
  "ed25519-dalek",
  "form_urlencoded",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "kubeclaw-proto",
@@ -1902,6 +1905,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tower 0.4.13",
 ]
 
 [[package]]
@@ -1918,6 +1922,14 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "kubeclaw-channel-local"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tokio",
 ]
 
 [[package]]
@@ -2079,6 +2091,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "kubeclaw-tcp-echo"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

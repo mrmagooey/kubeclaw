@@ -290,6 +290,25 @@ async fn spawn_broker(
             }),
         },
     );
+    entries.push(
+        // Coordinator ruling (Task 1 fix round 1, item 1): a `Tunnel` entry
+        // reached over ordinary HTTP (no `Range`/`local_non_loopback_ipv4`
+        // dependency, so this needs no `with_range_entries` gate) must be
+        // refused as a pre-dial policy decision (403), never treated as a
+        // failed upstream dial (502) -- see
+        // `a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials`.
+        CatalogEntry {
+            id: "tunnel-probe".to_string(),
+            destination: Destination::Tunnel {
+                tunnel_host: "localhost".to_string(),
+                tunnel_port: upstream.port(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        },
+    );
     let catalog = Catalog { entries };
     // "203.0.113.0/24" is RFC 5737 TEST-NET-3 -- guaranteed never to be a
     // real assigned address, so it never collides with whatever
@@ -318,6 +337,15 @@ async fn spawn_broker(
             .danger_accept_invalid_certs(true)
             .build()
             .unwrap(),
+        // This helper's tests never issue a CONNECT, so these four fields
+        // are never exercised here -- Task 3's own `connect_tests` module
+        // below spawns its broker via `connect::spawn_test_broker` instead,
+        // which builds a state that does exercise them.
+        internal_ranges,
+        api_server: None,
+        resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
+        tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();
@@ -1112,6 +1140,30 @@ async fn an_out_of_range_or_disallowed_port_destination_is_rejected_before_diali
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
+/// Coordinator ruling (Task 1 fix round 1, item 1): the `Destination::Tunnel`
+/// arm in `proxy_handler`'s dial-resolution match is a pre-dial policy
+/// refusal -- the same category as the Range-entry destination-rejected arm
+/// just above it in `proxy.rs` -- not a failed-upstream-dial signal, so it
+/// must answer 403, never 502 (502 is reserved in this file for a dial that
+/// was actually attempted and failed). A `Tunnel` entry needs no token
+/// (`auth_required()` is false for it), so this request is anonymous and
+/// still must be refused before ever reaching the upstream.
+#[tokio::test]
+async fn a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/tunnel-probe/v1/messages"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
 /// Spec E11: one audit line per allowed request, naming the principal,
 /// entry id and destination -- never a body.
 #[tokio::test]
@@ -1618,4 +1670,1084 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
     // The upstream (which issued the redirect) was dialed exactly once --
     // the broker never made a second hop to the Location it named.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// Task 3 (T1/T3/T4/T5/T7/T8/T9/T13(ii)/T14/T15/T19): the CONNECT tunnel
+/// handler, exercised over a plain (non-TLS) loopback listener --
+/// unlike every other test in this file, a CONNECT handshake is
+/// unauthenticated-by-transport the same way `proxy_handler` already is:
+/// the capability token, not TLS, is the boundary a tunnel enforces.
+mod connect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// Spawns a real broker (via `connect::spawn_test_broker`, which runs
+    /// the exact same `BrokerService` dispatch the shipped binary does --
+    /// Ruling 2) with one Tunnel entry pointing at a locally bound TCP
+    /// echo listener, and returns (broker_addr, keyring, echo_port).
+    ///
+    /// Bound to a real, routable, non-loopback local address (via
+    /// `local_non_loopback_ipv4`, already used by this file's Range
+    /// tests for the identical reason) rather than `127.0.0.1`: the
+    /// mandatory deny-list (T5, spec E6) refuses loopback
+    /// *unconditionally*, with no `internal_ranges`/`api_server` override
+    /// possible -- a Tunnel entry pointing at loopback would never pass
+    /// `resolve_and_check` and every test that actually opens the pipe
+    /// would 403 before reaching the property under test.
+    async fn spawn_tunnel_broker() -> (SocketAddr, KeyRing, u16) {
+        // A tiny in-process echo listener stands in for tcp-echo here --
+        // Task 9's e2e test proves the real reference/tcp-echo image
+        // instead; this integration test only needs to prove the broker's
+        // OWN behavior (authority match, token check, byte copy), not a
+        // second binary's. Bound to 0.0.0.0 so it's reachable via the
+        // non-loopback address below, mirroring `spawn_echo_upstream`.
+        let echo_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: local_non_loopback_ipv4().to_string(),
+                    tunnel_port: echo_port,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let broker_addr =
+            kubeclaw_broker::connect::spawn_test_broker(servable, keyring.clone()).await;
+        (broker_addr, keyring, echo_port)
+    }
+
+    /// The exact authority string that matches `spawn_tunnel_broker`'s
+    /// declared entry.
+    fn tunnel_authority(echo_port: u16) -> String {
+        format!("{}:{echo_port}", local_non_loopback_ipv4())
+    }
+
+    async fn raw_connect(
+        broker_addr: SocketAddr,
+        authority: &str,
+        token: Option<&str>,
+    ) -> (String, TcpStream) {
+        let mut sock = TcpStream::connect(broker_addr).await.unwrap();
+        let token_line = token
+            .map(|t| format!("x-kubeclaw-token: {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{token_line}\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        (String::from_utf8_lossy(&buf[..n]).to_string(), sock)
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_token_naming_the_entry_opens_a_byte_opaque_pipe_to_the_target() {
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, mut sock) =
+            raw_connect(broker_addr, &tunnel_authority(echo_port), Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+        sock.write_all(b"hello-through-the-tunnel").await.unwrap();
+        let mut echoed = [0u8; 32];
+        let n = sock.read(&mut echoed).await.unwrap();
+        assert_eq!(&echoed[..n], b"hello-through-the-tunnel");
+    }
+
+    #[tokio::test]
+    async fn a_broker_typed_token_is_refused_by_the_connect_handler() {
+        // T13(ii)/T19, independent of the tool-manifest gate (Task 5/6).
+        // Positive control lives in the test above: the identical entry,
+        // reached with a TYP_TUNNEL token instead, opens the pipe.
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let broker_tok = keyring
+            .mint(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, _sock) =
+            raw_connect(broker_addr, &tunnel_authority(echo_port), Some(&broker_tok)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_is_refused() {
+        let (broker_addr, _keyring, echo_port) = spawn_tunnel_broker().await;
+        let (status, _sock) = raw_connect(broker_addr, &tunnel_authority(echo_port), None).await;
+        assert!(status.starts_with("HTTP/1.1 401"), "got: {status}");
+    }
+
+    #[tokio::test]
+    async fn an_authority_matching_no_tunnel_entry_is_refused() {
+        // Positive control: the exact same token against the exact same
+        // catalog, but against an authority that IS the declared entry,
+        // succeeds -- see the opening test in this module.
+        let (broker_addr, keyring, _echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, _sock) = raw_connect(broker_addr, "127.0.0.1:1", Some(&token)).await;
+        assert!(
+            status.starts_with("HTTP/1.1 404") || status.starts_with("HTTP/1.1 403"),
+            "got: {status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_entry_requires_its_own_credential_id_not_just_any_valid_tunnel_token() {
+        // T3/T19: a valid TYP_TUNNEL token that simply doesn't name this
+        // entry's credential id must be refused exactly like a
+        // structurally wrong token type -- fail-closed is "this token
+        // authorizes this entry", not "this token is a tunnel token".
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("some-other-entry".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let (status, _sock) =
+            raw_connect(broker_addr, &tunnel_authority(echo_port), Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+    }
+
+    #[tokio::test]
+    async fn a_trailing_dot_and_uppercase_authority_still_matches_exactly() {
+        // T14: ASCII-lowercased, one trailing dot stripped -- positive
+        // control for the exact-match rule itself (as opposed to the
+        // "wrong port entirely" case covered above).
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // A trailing dot appended to the real host -- the one part of
+        // T14's normalization this address can actually exercise (an
+        // IPv4 literal has no letter casing to flip).
+        let dotted_authority = format!("{}.:{echo_port}", local_non_loopback_ipv4());
+        let (status, _sock) = raw_connect(broker_addr, &dotted_authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+    }
+
+    // --- Fix round 1 ---
+
+    /// Spawns a broker with ONE Tunnel entry whose `tunnel_host` is exactly
+    /// `tunnel_host` (as an operator would author it -- a plain hostname,
+    /// never resolved by real DNS here), resolved via a `FixedResolver`
+    /// that always answers with the real (non-loopback) echo listener's
+    /// address. Needed for T14 fix round 1 item 1(a): case-folding can
+    /// only be exercised with real letters, which a dotted-quad IPv4
+    /// literal (every other fixture in this module) doesn't have.
+    async fn spawn_hostname_tunnel_broker(tunnel_host: &str) -> (SocketAddr, KeyRing, u16) {
+        let echo_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: tunnel_host.to_string(),
+                    tunnel_port: echo_port,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let resolver: Arc<dyn kubeclaw_broker::connect::Resolver> =
+            Arc::new(kubeclaw_broker::connect::FixedResolver(vec![
+                SocketAddr::new(std::net::IpAddr::V4(local_non_loopback_ipv4()), echo_port),
+            ]));
+        let broker_addr = kubeclaw_broker::connect::spawn_test_broker_with(
+            servable,
+            keyring.clone(),
+            resolver,
+            kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        )
+        .await;
+        (broker_addr, keyring, echo_port)
+    }
+
+    #[tokio::test]
+    async fn a_hostname_authority_matches_case_insensitively() {
+        // T14 fix round 1, item 1(a): the catalog entry's declared
+        // `tunnel_host` is a lowercase hostname; the CONNECT authority uses
+        // mixed-case letters and must still match. Needs the resolver seam
+        // (item 3) because, unlike every IPv4-literal fixture elsewhere in
+        // this module, a hostname actually goes through resolution.
+        let (broker_addr, keyring, echo_port) =
+            spawn_hostname_tunnel_broker("tunnel-echo-host").await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        // Positive control: exact case.
+        let (status_exact, _sock) = raw_connect(
+            broker_addr,
+            &format!("tunnel-echo-host:{echo_port}"),
+            Some(&token),
+        )
+        .await;
+        assert!(
+            status_exact.starts_with("HTTP/1.1 200"),
+            "control (exact case) got: {status_exact}"
+        );
+
+        // The claim under test: mixed-case letters still match.
+        let (status_mixed, _sock) = raw_connect(
+            broker_addr,
+            &format!("TuNNel-EcHo-HoST:{echo_port}"),
+            Some(&token),
+        )
+        .await;
+        assert!(
+            status_mixed.starts_with("HTTP/1.1 200"),
+            "mixed-case authority should still match, got: {status_mixed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_trailing_dots_are_refused_with_one_trailing_dot_as_the_control() {
+        // T14 fix round 1, item 1(b): the real bug this round fixes --
+        // `str::trim_end_matches('.')` strips an UNBOUNDED run of trailing
+        // dots; `strip_suffix('.')` strips AT MOST one. Two trailing dots
+        // must therefore still carry one after normalization, and fail to
+        // match a declared host that has none.
+        let (broker_addr, keyring, echo_port) =
+            spawn_hostname_tunnel_broker("tunnel-echo-host").await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        // Positive control: exactly one trailing dot still matches.
+        let (status_one_dot, _sock) = raw_connect(
+            broker_addr,
+            &format!("tunnel-echo-host.:{echo_port}"),
+            Some(&token),
+        )
+        .await;
+        assert!(
+            status_one_dot.starts_with("HTTP/1.1 200"),
+            "control (one trailing dot) got: {status_one_dot}"
+        );
+
+        // The claim under test: two trailing dots do not match.
+        let (status_two_dots, _sock) = raw_connect(
+            broker_addr,
+            &format!("tunnel-echo-host..:{echo_port}"),
+            Some(&token),
+        )
+        .await;
+        assert!(
+            !status_two_dots.starts_with("HTTP/1.1 200"),
+            "two trailing dots should not match, got: {status_two_dots}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_authority_with_no_port_is_refused_with_the_same_host_plus_port_as_the_control() {
+        // T14 fix round 1, item 1(c): a CONNECT authority always carries an
+        // explicit port (RFC 7230 §5.3.3); `normalize_authority` refuses
+        // one that doesn't, rather than inferring a default port.
+        let (broker_addr, keyring, echo_port) =
+            spawn_hostname_tunnel_broker("tunnel-echo-host").await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        // Positive control: host plus port matches.
+        let (status_with_port, _sock) = raw_connect(
+            broker_addr,
+            &format!("tunnel-echo-host:{echo_port}"),
+            Some(&token),
+        )
+        .await;
+        assert!(
+            status_with_port.starts_with("HTTP/1.1 200"),
+            "control (host plus port) got: {status_with_port}"
+        );
+
+        // The claim under test: the same host with no port at all is
+        // refused, not treated as matching via some inferred default port.
+        // Whatever the exact response looks like (a malformed CONNECT
+        // target can be rejected as a clean status line or as a closed
+        // connection with no response at all, depending on where the HTTP
+        // layer itself balks at a portless target), it must not be 200.
+        let (status_no_port, _sock) =
+            raw_connect(broker_addr, "tunnel-echo-host", Some(&token)).await;
+        assert!(
+            !status_no_port.starts_with("HTTP/1.1 200"),
+            "a portless authority should not match, got: {status_no_port}"
+        );
+    }
+
+    /// Spawns a real, counting TCP echo listener bound to `bind_addr`, and
+    /// returns (bound_addr, hit_counter). The counter increments once per
+    /// *accepted* connection -- what proves "never dialed" for the T4
+    /// mixed-DNS-answer tests below, the same technique this file's own
+    /// `spawn_echo_upstream`/`hits` counter uses for the HTTP path's
+    /// never-dials tests.
+    async fn spawn_counting_echo_listener(bind_addr: &str) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind(bind_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_task = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_for_task.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    /// Spawns a broker with one Tunnel entry whose resolver is a
+    /// `FixedResolver` returning exactly `answer`, regardless of what the
+    /// entry's own declared `tunnel_host`/`tunnel_port` are (those only
+    /// gate the authority-match step, T14 -- resolution is a separate step,
+    /// T4, and this fixture's whole point is controlling that step's
+    /// canned answer directly). Returns (broker_addr, keyring, authority).
+    async fn spawn_mixed_dns_tunnel_broker(
+        answer: Vec<SocketAddr>,
+    ) -> (SocketAddr, KeyRing, String) {
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: "tunnel-mixed-dns".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: "mixed-dns-test-host".to_string(),
+                    tunnel_port: 9999,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let resolver: Arc<dyn kubeclaw_broker::connect::Resolver> =
+            Arc::new(kubeclaw_broker::connect::FixedResolver(answer));
+        let broker_addr = kubeclaw_broker::connect::spawn_test_broker_with(
+            servable,
+            keyring.clone(),
+            resolver,
+            kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        )
+        .await;
+        (broker_addr, keyring, "mixed-dns-test-host:9999".to_string())
+    }
+
+    #[tokio::test]
+    async fn a_mixed_dns_answer_with_a_denied_address_fails_the_whole_attempt_and_never_dials_either(
+    ) {
+        // T4 fix round 1, item 3(a) -- the single highest-priority fix in
+        // this round: T4's whole reason for existing is that a mixed
+        // answer (some addresses denied, some not) is "a rebinding signal,
+        // not a menu" -- the broker must never dial ANY of the resolved
+        // addresses, including the allowed one, once even one is denied.
+        let (denied_addr, denied_hits) = spawn_counting_echo_listener("127.0.0.1:0").await;
+        let (allowed_addr, allowed_hits) = spawn_counting_echo_listener("0.0.0.0:0").await;
+        let allowed_addr = SocketAddr::new(
+            std::net::IpAddr::V4(local_non_loopback_ipv4()),
+            allowed_addr.port(),
+        );
+
+        let (broker_addr, keyring, authority) =
+            spawn_mixed_dns_tunnel_broker(vec![denied_addr, allowed_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-mixed-dns".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(
+            !status.starts_with("HTTP/1.1 200"),
+            "a mixed DNS answer must fail the whole attempt, got: {status}"
+        );
+
+        // Give any (incorrect) in-flight dial a moment to have happened
+        // before asserting neither listener ever saw a connection.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            denied_hits.load(Ordering::SeqCst),
+            0,
+            "the denied address must never be dialed"
+        );
+        assert_eq!(
+            allowed_hits.load(Ordering::SeqCst),
+            0,
+            "a mixed answer must never dial the allowed address either -- it's a rebinding \
+             signal, not a menu to pick the safe half of"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_positive_control_a_single_allowed_address_answer_succeeds_and_bytes_arrive() {
+        // T4 fix round 1, item 3(b): the positive control for the test
+        // above -- the identical setup, minus the denied address.
+        let (allowed_addr, allowed_hits) = spawn_counting_echo_listener("0.0.0.0:0").await;
+        let allowed_addr = SocketAddr::new(
+            std::net::IpAddr::V4(local_non_loopback_ipv4()),
+            allowed_addr.port(),
+        );
+
+        let (broker_addr, keyring, authority) =
+            spawn_mixed_dns_tunnel_broker(vec![allowed_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-mixed-dns".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, mut sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+        sock.write_all(b"mixed-dns-control-payload").await.unwrap();
+        let mut echoed = [0u8; 32];
+        let n = sock.read(&mut echoed).await.unwrap();
+        assert_eq!(&echoed[..n], b"mixed-dns-control-payload");
+        assert_eq!(
+            allowed_hits.load(Ordering::SeqCst),
+            1,
+            "the checked address must have been dialed exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mixed_dns_answer_still_fails_the_whole_attempt_regardless_of_address_order() {
+        // T4 fix round 1, item 3(c): the identical mixed answer as the
+        // first test in this trio, with the two addresses swapped --
+        // proving the deny-list check isn't accidentally only checking
+        // (or only trusting) the first resolved address.
+        let (denied_addr, denied_hits) = spawn_counting_echo_listener("127.0.0.1:0").await;
+        let (allowed_addr, allowed_hits) = spawn_counting_echo_listener("0.0.0.0:0").await;
+        let allowed_addr = SocketAddr::new(
+            std::net::IpAddr::V4(local_non_loopback_ipv4()),
+            allowed_addr.port(),
+        );
+
+        let (broker_addr, keyring, authority) =
+            spawn_mixed_dns_tunnel_broker(vec![allowed_addr, denied_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-mixed-dns".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(
+            !status.starts_with("HTTP/1.1 200"),
+            "answer order must not matter, got: {status}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(allowed_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(denied_hits.load(Ordering::SeqCst), 0);
+    }
+
+    // --- Task 11 fix round 1 ---
+
+    /// Spawns a broker with ONE Tunnel entry named `entry_id`, resolved via
+    /// a `FixedResolver` returning exactly `answer` -- the same seam
+    /// `spawn_mixed_dns_tunnel_broker` above uses, parameterized by entry
+    /// id so each of the two tests below (which assert on `LOG_LINES`
+    /// content, a single process-wide static every concurrently running
+    /// test in this binary shares) gets its own unique marker rather than
+    /// risking a collision with `spawn_mixed_dns_tunnel_broker`'s fixed
+    /// `"tunnel-mixed-dns"` id.
+    async fn spawn_reason_test_tunnel_broker(
+        entry_id: &str,
+        answer: Vec<SocketAddr>,
+    ) -> (SocketAddr, KeyRing, String) {
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: entry_id.to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: format!("{entry_id}-host"),
+                    tunnel_port: 9999,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let resolver: Arc<dyn kubeclaw_broker::connect::Resolver> =
+            Arc::new(kubeclaw_broker::connect::FixedResolver(answer));
+        let broker_addr = kubeclaw_broker::connect::spawn_test_broker_with(
+            servable,
+            keyring.clone(),
+            resolver,
+            kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        )
+        .await;
+        (broker_addr, keyring, format!("{entry_id}-host:9999"))
+    }
+
+    #[tokio::test]
+    async fn a_deny_list_hit_is_audited_with_reason_deny_list_and_the_resolved_address() {
+        // Task 11 fix round 1: `resolve_and_check`'s deny-list branch used
+        // to log the identical shape (`decision=denied`, the unresolved
+        // requested authority) as its own DNS-failure branch below --
+        // indistinguishable from the audit line's content alone. Loopback
+        // is unconditionally denied (T5, spec E6), so a `FixedResolver`
+        // answering with it is the smallest fixture that reaches this
+        // exact branch without a real deny-listed network to dial.
+        const ENTRY: &str = "reason-deny-list-marker-9c41a2";
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let denied_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (broker_addr, keyring, authority) =
+            spawn_reason_test_tunnel_broker(ENTRY, vec![denied_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:reason-deny-list-marker-9c41a2",
+                &[CredentialId(ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+
+        let logged: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged.contains(&format!("entry={ENTRY}")) && logged.contains("reason=deny_list"),
+            "missing reason=deny_list: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("dest={denied_addr}")),
+            "expected the RESOLVED denied address on the audit line, not the unresolved \
+             requested authority: {logged}"
+        );
+        assert!(
+            logged.contains("decision=denied"),
+            "missing decision=denied: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_ipv4_answer_is_audited_with_reason_not_ipv4_and_the_resolved_address() {
+        // Follow-up fix (fu-batch item 2): the third `CheckError` shape --
+        // `resolve_and_check` refuses a resolved address that isn't IPv4
+        // (this feature is IPv4-only) -- had no direct unit test naming it,
+        // unlike its `deny_list`/`dns_failed` siblings just above/below.
+        // Same `FixedResolver` seam as the deny-list test above, answering
+        // with an IPv6 address instead of a loopback IPv4 one.
+        const ENTRY: &str = "reason-not-ipv4-marker-9c41a2";
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let v6_addr: SocketAddr = "[::1]:9999".parse().unwrap();
+        let (broker_addr, keyring, authority) =
+            spawn_reason_test_tunnel_broker(ENTRY, vec![v6_addr]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:reason-not-ipv4-marker-9c41a2",
+                &[CredentialId(ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+
+        let logged: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged.contains(&format!("entry={ENTRY}")) && logged.contains("reason=not_ipv4"),
+            "missing reason=not_ipv4: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("dest={v6_addr}")),
+            "expected the RESOLVED (non-IPv4) address on the audit line: {logged}"
+        );
+        assert!(
+            logged.contains("decision=denied"),
+            "missing decision=denied: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resolver_failure_is_audited_with_reason_dns_failed_and_the_unresolved_authority() {
+        // Task 11 fix round 1: the DNS-failure branch (here: a resolver
+        // returning zero addresses -- `FixedResolver`'s own seam has no
+        // way to produce a real `Err`, but an empty answer reaches the
+        // identical `CheckError::Resolution` arm a genuine lookup error
+        // would) must be told apart from a real deny-list hit -- no
+        // address was ever resolved here, so `dest` stays the requested
+        // (unresolved) authority, unlike the test above.
+        const ENTRY: &str = "reason-dns-failed-marker-9c41a2";
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let (broker_addr, keyring, authority) =
+            spawn_reason_test_tunnel_broker(ENTRY, vec![]).await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:reason-dns-failed-marker-9c41a2",
+                &[CredentialId(ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let (status, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "got: {status}");
+
+        let logged: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged.contains(&format!("entry={ENTRY}")) && logged.contains("reason=dns_failed"),
+            "missing reason=dns_failed: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("dest={authority}")),
+            "expected the UNRESOLVED requested authority on the audit line, since no address was \
+             ever resolved: {logged}"
+        );
+        assert!(
+            logged.contains("decision=denied"),
+            "missing decision=denied: {logged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_per_entry_concurrency_cap_refuses_the_n_plus_first_and_closing_one_frees_a_slot() {
+        // T8 fix round 1, item 4(a).
+        let (broker_addr, keyring, echo_port) = spawn_tunnel_broker().await;
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-echo".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let authority = tunnel_authority(echo_port);
+
+        let mut sockets = Vec::new();
+        for i in 0..kubeclaw_broker::connect::MAX_TUNNELS_PER_ENTRY {
+            let (status, sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+            assert!(
+                status.starts_with("HTTP/1.1 200"),
+                "tunnel {i} of {} should open, got: {status}",
+                kubeclaw_broker::connect::MAX_TUNNELS_PER_ENTRY
+            );
+            sockets.push(sock);
+        }
+
+        // The claim under test: the cap refuses the (N+1)th concurrent
+        // tunnel against the SAME entry, with every one of the first N
+        // still open.
+        let (status_over_cap, _sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(
+            status_over_cap.starts_with("HTTP/1.1 503"),
+            "got: {status_over_cap}"
+        );
+
+        // Positive control: closing one of the N open tunnels frees a slot
+        // for a new one -- differs from the refusal above only in "a slot
+        // is now free", not in token, entry, or authority. Polled rather
+        // than asserted immediately: releasing the permit happens once the
+        // server observes the closed socket's EOF, which is asynchronous
+        // with this test dropping it.
+        sockets.pop();
+        let mut freed = false;
+        for _ in 0..100 {
+            let (status, sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+            if status.starts_with("HTTP/1.1 200") {
+                sockets.push(sock);
+                freed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            freed,
+            "closing one tunnel should eventually free a slot for a new one"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_tunnel_is_torn_down_after_the_timeout_while_active_traffic_keeps_it_open() {
+        // T8 fix round 1, item 4(b): a real idle timeout resets on
+        // activity, so an active tunnel survives multiple timeout periods
+        // -- this test's own positive control, and simultaneously item
+        // 4(c)'s "no max lifetime" proof (an active tunnel outliving
+        // several idle periods' worth of wall-clock time is exactly what a
+        // hidden max-lifetime timer would rule out).
+        let echo_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: "tunnel-idle".to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: local_non_loopback_ipv4().to_string(),
+                    tunnel_port: echo_port,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let short_idle = Duration::from_millis(300);
+        let broker_addr = kubeclaw_broker::connect::spawn_test_broker_with(
+            servable,
+            keyring.clone(),
+            Arc::new(kubeclaw_broker::connect::TokioResolver),
+            short_idle,
+        )
+        .await;
+
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                "channel:signal-1",
+                &[CredentialId("tunnel-idle".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let authority = format!("{}:{echo_port}", local_non_loopback_ipv4());
+
+        let (status, mut active_sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+        for _ in 0..6 {
+            tokio::time::sleep(short_idle / 2).await;
+            active_sock.write_all(b"keepalive").await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = active_sock.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"keepalive");
+        }
+        // Elapsed so far: ~6 * (idle/2) = 3 idle periods' worth of
+        // wall-clock time, spent staying active the whole way through.
+
+        // The claim under test: an idle tunnel (no traffic at all) is torn
+        // down once the idle timeout elapses.
+        let (status2, mut idle_sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status2.starts_with("HTTP/1.1 200"), "got: {status2}");
+        tokio::time::sleep(short_idle * 4).await;
+        let mut buf = [0u8; 16];
+        let n = idle_sock.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(
+            n, 0,
+            "an idle tunnel past its timeout should have been closed by the broker"
+        );
+    }
+
+    /// Polls `LOG_LINES[lines_before..]` until a line containing both
+    /// `needle` and `"event=close"` appears (the establishment line for
+    /// the same entry would otherwise satisfy a plain "contains marker"
+    /// check too early, since it carries the same entry id), or panics
+    /// after a generous timeout.
+    async fn wait_for_close_audit_line(lines_before: usize, needle: &str) -> String {
+        for _ in 0..100 {
+            let joined: String = kubeclaw_broker::proxy::LOG_LINES
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()[lines_before..]
+                .join("\n");
+            if joined.contains(needle) && joined.contains("event=close") {
+                return joined;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for a close audit line containing {needle:?}");
+    }
+
+    #[tokio::test]
+    async fn tunnel_establishment_and_close_audit_lines_carry_the_required_fields() {
+        // T7 fix round 1, item 2. `LOG_LINES` is a single process-wide
+        // static shared by every test in this binary -- including every
+        // other `connect_tests` test that may be running concurrently --
+        // so these markers must be strings no other test's own
+        // `tunnel_audit` lines could coincidentally satisfy.
+        const MARKER_PRINCIPAL: &str = "channel:signal-audit-marker-7d3f01";
+        const MARKER_ENTRY: &str = "tunnel-echo-audit-marker-7d3f01";
+
+        kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+        let lines_before = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len();
+
+        let echo_listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let keyring = KeyRing::generate("k1");
+        let catalog = kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                id: MARKER_ENTRY.to_string(),
+                destination: kubeclaw_broker::Destination::Tunnel {
+                    tunnel_host: local_non_loopback_ipv4().to_string(),
+                    tunnel_port: echo_port,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            }],
+        };
+        let servable = catalog.into_servable(&[], None).unwrap();
+        let broker_addr =
+            kubeclaw_broker::connect::spawn_test_broker(servable, keyring.clone()).await;
+
+        let token = keyring
+            .mint_tunnel(
+                "probe",
+                MARKER_PRINCIPAL,
+                &[CredentialId(MARKER_ENTRY.to_string())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let authority = format!("{}:{echo_port}", local_non_loopback_ipv4());
+        let (status, sock) = raw_connect(broker_addr, &authority, Some(&token)).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "got: {status}");
+
+        let logged_open: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        assert!(
+            logged_open.contains("event=connect"),
+            "missing establishment event: {logged_open}"
+        );
+        assert!(
+            logged_open.contains(&format!("principal={MARKER_PRINCIPAL}")),
+            "missing principal: {logged_open}"
+        );
+        assert!(
+            logged_open.contains(&format!("entry={MARKER_ENTRY}")),
+            "missing entry: {logged_open}"
+        );
+        assert!(
+            logged_open.contains(&format!("dest={}:{echo_port}", local_non_loopback_ipv4())),
+            "missing resolved destination: {logged_open}"
+        );
+        assert!(
+            logged_open.contains("decision=allowed"),
+            "missing decision: {logged_open}"
+        );
+        // Task 11 fix round 1: `reason=` is specific to
+        // `resolve_and_check`'s three outcomes (see `CheckError`'s own doc
+        // comment); an allowed connect never reaches that branch, so this
+        // line's `reason` is the literal placeholder, not a real value.
+        assert!(
+            logged_open.contains("reason=-"),
+            "an allowed connect's reason field should be the \"-\" placeholder: {logged_open}"
+        );
+
+        // Close the pipe from the client side and wait for the close line.
+        // Follow-up fix (fu-batch item 1): the close event's bytes/duration
+        // are now their own plain, unescaped fields (numbers never need
+        // escaping) -- `dest` is the real dialled address, still escaped
+        // like every other event's `dest`.
+        drop(sock);
+        let closed_line = wait_for_close_audit_line(lines_before, MARKER_ENTRY).await;
+        assert!(
+            closed_line.contains(&format!("dest={}:{echo_port}", local_non_loopback_ipv4())),
+            "missing dialled dest on the close line: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("bytes_sent="),
+            "missing bytes_sent: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("bytes_received="),
+            "missing bytes_received: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("duration_ms="),
+            "missing duration_ms: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("decision=closed"),
+            "missing decision=closed: {closed_line}"
+        );
+        assert!(
+            closed_line.contains("reason=-"),
+            "a close line's reason field should be the \"-\" placeholder too: {closed_line}"
+        );
+    }
 }

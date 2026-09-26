@@ -9,7 +9,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use kubeclaw_broker::Catalog;
+use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::identity;
 use kubeclaw_store::PrincipalId;
@@ -29,6 +29,7 @@ mod channel_instance_routes;
 pub(crate) mod escalation;
 mod registry_routes;
 mod role_routes;
+mod tunnel_routes;
 mod user_routes;
 mod validation;
 
@@ -139,6 +140,13 @@ pub struct AdminState {
     /// exactly one registry per coordinator process, and the admin surface
     /// and the channel gRPC service both hold their own `Arc` clone of it.
     pub connections: Arc<ConnectionRegistry>,
+    /// T18: the same `KeyRing` the coordinator already loads at startup for
+    /// `K8sJobRunner`/`AnthropicProvider` -- the only new field this
+    /// milestone adds to `AdminState` (`catalog` and `connections` already
+    /// existed, added by the registry milestone). Lets `tunnel_routes::
+    /// mint_tunnel_token_route` mint a `TYP_TUNNEL` token without a second,
+    /// independently-loaded copy of the broker's signing key.
+    pub keyring: KeyRing,
     sessions: SessionStore,
 }
 
@@ -149,6 +157,7 @@ impl AdminState {
         pool: sqlx::PgPool,
         catalog: Arc<Catalog>,
         connections: Arc<ConnectionRegistry>,
+        keyring: KeyRing,
     ) -> Self {
         Self {
             authenticator,
@@ -156,6 +165,7 @@ impl AdminState {
             pool,
             catalog,
             connections,
+            keyring,
             sessions: SessionStore::default(),
         }
     }
@@ -233,6 +243,10 @@ pub fn router(state: Arc<AdminState>) -> Router {
             post(binding_routes::create_binding_route)
                 .delete(binding_routes::delete_binding_route)
                 .get(binding_routes::list_bindings_route),
+        )
+        .route(
+            "/admin/tunnel-tokens",
+            post(tunnel_routes::mint_tunnel_token_route),
         )
         .with_state(state)
 }
