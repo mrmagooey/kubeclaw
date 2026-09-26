@@ -232,14 +232,44 @@ pub async fn list_roles_route(
     ))
 }
 
+/// `delete_role_route`'s closure-based dominance check (A9 fix round 3):
+/// carries the exact "actor does not hold {verb} {resource}" message, the
+/// same body `put_role_route`'s inline check produces, so the route can
+/// map it straight to a 403 with that message. Distinct from
+/// `rbac::ProtectedRole`/an `Ok(false)` missing-role result, which the
+/// route maps to 409/404 respectively.
+#[derive(Debug)]
+struct NotDominated(String);
+
+impl std::fmt::Display for NotDominated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for NotDominated {}
+
 /// A9 fix round 2 (controller ruling): DELETE is guarded by the same
 /// escalation check as PUT -- an actor may only create, change, OR DELETE
 /// a role they dominate. Without this, an `admin:roles`-only holder could
 /// delete privileged roles (and every binding cascading from them) out
-/// from under principals who outrank them. Order: auth, grant, protected-
-/// name refusal, load the role (404 if missing), dominance (403, naming
-/// the uncovered grant via `first_uncovered`), then delete -- the same
-/// "guard before any write" shape `put_role_route` already has.
+/// from under principals who outrank them.
+///
+/// A9 fix round 3 (TOCTOU fix): the dominance check against the role's
+/// CURRENT permissions is no longer done by this route reading the role
+/// separately (via `get_role`, unlocked) before calling
+/// `rbac::delete_role` -- a concurrent `put_role` widening the same role
+/// (e.g. adding the literal `(admin, admin:*)` grant) could commit in the
+/// gap between that read and `delete_role`'s own lock acquisition,
+/// deleting a role the actor never actually dominated. Instead, the check
+/// is passed to `rbac::delete_role` as a closure that only runs AFTER that
+/// function has taken the `role:<name>` lock and loaded the permissions
+/// under it, so it always sees the latest committed set. Only the actor's
+/// OWN effective grants are computed here, before the store call -- that
+/// part is fail-closed exactly as before (a `Err` from `effective_grants`
+/// refuses with 500, never proceeds as if the actor held everything).
+/// Order: auth, grant, protected-name refusal, compute actor grants
+/// (fail-closed), then `rbac::delete_role` (404 if missing, 403 naming the
+/// uncovered grant via `first_uncovered` if not dominated, else delete).
 pub async fn delete_role_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -256,34 +286,35 @@ pub async fn delete_role_route(
         return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
     }
 
-    let role = rbac::get_role(&state.pool, &name)
-        .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
-        .ok_or_else(|| no_body(StatusCode::NOT_FOUND))?;
-
     let actor_grants = state
         .policy
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target = to_permission_set(&role.permissions);
-    if let Some(missing) = first_uncovered(&actor_grants, &target) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
+
+    let result = rbac::delete_role(&state.pool, &name, move |permissions| {
+        let target = to_permission_set(permissions);
+        if let Some(missing) = first_uncovered(&actor_grants, &target) {
+            return Err(NotDominated(format!(
                 "actor does not hold {} {}",
                 verb_str(missing.verb),
                 missing.resource.0
-            ),
-        ));
-    }
+            ))
+            .into());
+        }
+        Ok(())
+    })
+    .await;
 
-    match rbac::delete_role(&state.pool, &name).await {
+    match result {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "role", name = %name, action = "delete", "admin rbac delete");
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
+            Err((StatusCode::FORBIDDEN, e.to_string()))
+        }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
             Err((StatusCode::CONFLICT, format!("role {name:?} is protected")))
         }

@@ -157,12 +157,14 @@ async fn protected_role_names_refuse_put_and_delete() {
     let (pool, _c) = test_pool().await;
 
     put_role(&pool, "ordinary-role", &[]).await.unwrap();
-    assert!(delete_role(&pool, "ordinary-role").await.unwrap());
+    assert!(delete_role(&pool, "ordinary-role", |_| Ok(()))
+        .await
+        .unwrap());
 
     let put_err = put_role(&pool, "admin", &[]).await.unwrap_err();
     assert!(put_err.downcast_ref::<ProtectedRole>().is_some());
 
-    let del_err = delete_role(&pool, "schedule-invoke-xyz-tool")
+    let del_err = delete_role(&pool, "schedule-invoke-xyz-tool", |_| Ok(()))
         .await
         .unwrap_err();
     assert!(del_err.downcast_ref::<ProtectedRole>().is_some());
@@ -351,7 +353,9 @@ async fn delete_role_cascades_its_bindings() {
     .await
     .unwrap();
 
-    assert!(delete_role(&pool, "cascade-role").await.unwrap());
+    assert!(delete_role(&pool, "cascade-role", |_| Ok(()))
+        .await
+        .unwrap());
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_binding WHERE role_id = $1")
         .bind(role_id)
         .fetch_one(&pool)
@@ -424,4 +428,115 @@ async fn concurrent_put_role_on_one_new_name_yields_exactly_one_created() {
         "exactly one of {N} concurrent puts on a brand-new role name must observe no existing row"
     );
     assert_eq!(updated_count, N - 1);
+}
+
+/// A9 fix round 3, the TOCTOU fix under direct test: `delete_role`'s
+/// `check` closure must see the permission set AS OF the `role:<name>`
+/// lock, not a caller-side read taken beforehand. Same blocked-on-the-
+/// advisory-lock pattern as
+/// `rbac_bindings.rs`'s `delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant_holds`:
+/// connection A holds the lock and widens the role's permissions (without
+/// committing) while a spawned `delete_role` is observed blocked in
+/// `pg_locks`; only once connection A commits does the spawned call
+/// proceed, and its `check` closure must then observe the WIDENED set,
+/// recorded here via a shared cell.
+#[tokio::test]
+async fn delete_role_checks_the_permissions_as_of_the_lock_not_a_stale_read() {
+    let (pool, _c) = test_pool().await;
+    put_role(
+        &pool,
+        "toctou-role",
+        &[Permission {
+            verb: "invoke".into(),
+            resource: "tool:x".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let role_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = 'toctou-role'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Connection A: hold the exact role:toctou-role advisory lock
+    // delete_role takes, on its own transaction, and widen the role's
+    // permissions inside that same (uncommitted) transaction.
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("role:toctou-role")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire the role:toctou-role advisory lock");
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role_id)
+    .execute(&mut *lock_tx)
+    .await
+    .expect("widen the role's permissions under the lock, uncommitted");
+
+    let seen: std::sync::Arc<std::sync::Mutex<Option<Vec<Permission>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen2 = seen.clone();
+    let pool2 = pool.clone();
+    let handle = tokio::spawn(async move {
+        delete_role(&pool2, "toctou-role", move |permissions| {
+            *seen2.lock().unwrap() = Some(permissions.to_vec());
+            Ok(())
+        })
+        .await
+    });
+
+    // Poll pg_locks for a NOT-granted advisory-lock row -- direct proof the
+    // spawned delete is blocked waiting on an advisory lock, not just slow.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut blocked = false;
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        blocked,
+        "delete_role(\"toctou-role\", ...) must be observed blocked in pg_locks waiting on the \
+         role:toctou-role advisory lock while connection A still holds it"
+    );
+
+    // Commit the widening and release the lock; the spawned delete must
+    // now proceed, load the WIDENED permissions under its own lock
+    // acquisition, and pass them to `check`.
+    lock_tx
+        .commit()
+        .await
+        .expect("commit the widened permissions and release the lock");
+    let result: anyhow::Result<bool> =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("delete_role must complete shortly after the lock is released")
+            .expect("task must not panic");
+    assert!(
+        result.unwrap(),
+        "delete_role must succeed once the lock is free"
+    );
+
+    let observed = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the check closure must have been called");
+    assert!(
+        observed
+            .iter()
+            .any(|p| p.verb == "admin" && p.resource == "admin:*"),
+        "delete_role's check closure must see the WIDENED permission set (the one committed \
+         under the lock), not a stale pre-widen read: {observed:?}"
+    );
 }

@@ -485,7 +485,33 @@ pub async fn list_roles(pool: &PgPool) -> anyhow::Result<Vec<Role>> {
 /// `role_binding` FK-ing to it) out from under it before its own `INSERT
 /// INTO role_binding` ran -- surfacing as a raw sqlx foreign-key-violation
 /// error instead of the typed `UnknownRole` a caller expects.
-pub async fn delete_role(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
+///
+/// `check` (A9 fix round 3, TOCTOU fix): runs INSIDE this same locked
+/// transaction, against the permissions loaded UNDER the lock -- not a
+/// caller-side load taken beforehand. A caller (the coordinator's
+/// `delete_role_route`) previously read the role via `get_role` (no lock)
+/// to check dominance, then called this function separately; a concurrent
+/// `put_role` widening the same role's permissions (e.g. adding the
+/// literal `(admin, admin:*)` grant) could commit in the gap between that
+/// read and this function's own lock acquisition, so the delete would
+/// remove a role the actor never actually dominated. Passing the check as
+/// a closure run after this function has ALREADY taken the `role:<name>`
+/// lock and loaded the CURRENT permissions closes that gap: any concurrent
+/// `put_role` must have committed and released the lock (or not yet
+/// started) before this function's lock acquisition can even proceed, so
+/// `check` always sees the latest committed permission set, never a stale
+/// one. This crate stays independent of `kubeclaw_policy` -- `check` is
+/// generic, not typed to `PermissionSet`/`dominates`, so the coordinator
+/// supplies its own policy-aware closure (Task 13's `delete_role_route`)
+/// while a caller with no dominance notion (this crate's own tests) can
+/// just pass `|_| Ok(())`. Returns `Ok(false)` (not calling `check` at
+/// all) when the role does not exist -- nothing to check permissions
+/// against, matching every other `delete_*`'s missing-row semantics in
+/// this crate.
+pub async fn delete_role<F>(pool: &PgPool, name: &str, check: F) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     if is_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
@@ -496,8 +522,28 @@ pub async fn delete_role(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
         .execute(&mut *tx)
         .await?;
 
-    let res = sqlx::query("DELETE FROM role WHERE name = $1")
+    let role_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
         .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(role_id) = role_id else {
+        return Ok(false);
+    };
+
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = $1 ORDER BY verb, resource",
+    )
+    .bind(role_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+
+    check(&permissions)?;
+
+    let res = sqlx::query("DELETE FROM role WHERE id = $1")
+        .bind(role_id)
         .execute(&mut *tx)
         .await?;
 
