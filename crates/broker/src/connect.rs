@@ -365,9 +365,10 @@ async fn copy_with_idle_timeout(
                         let _ = upstream.shutdown().await;
                     }
                     Ok(n) => {
-                        sent += n as u64;
                         if upstream.write_all(&buf_client[..n]).await.is_err() {
                             client_open = false;
+                        } else {
+                            sent += n as u64;
                         }
                     }
                 }
@@ -379,9 +380,10 @@ async fn copy_with_idle_timeout(
                         let _ = upgraded.shutdown().await;
                     }
                     Ok(n) => {
-                        received += n as u64;
                         if upgraded.write_all(&buf_upstream[..n]).await.is_err() {
                             upstream_open = false;
+                        } else {
+                            received += n as u64;
                         }
                     }
                 }
