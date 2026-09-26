@@ -407,28 +407,24 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
 
     // Step 3: a role granting invoke, plus the narrow ceiling role.
     //
-    // No "credential:echo-passthrough" permission here (the brief and the
-    // task instructions both called for one) -- dropped after a real
-    // failure against the live cluster: `kubeclaw_store::rbac::
-    // valid_resource_string`'s `safe_charset` allows only
-    // `[a-z0-9_]`, which rejects the hyphen in "echo-passthrough" outright
-    // (`"credential:echo-passthrough" is not a valid resource string`,
-    // 400 from `PUT /admin/roles/:name`), so this permission cannot be
-    // expressed through the admin API at all for this credential id. And
-    // it would be unnecessary even if it could: `run_one_tool_call`
-    // (crates/coordinator/src/turn/mod.rs) only calls `authorize_tool`
+    // Both roles also grant "credential:echo-passthrough" (A21's literal
+    // wording). This used to be dropped: `kubeclaw_store::rbac::
+    // valid_resource_string`'s `safe_charset` rejected the hyphen in
+    // "echo-passthrough" outright (`"credential:echo-passthrough" is not a
+    // valid resource string`, 400 from `PUT /admin/roles/:name`). The
+    // validator now accepts `-` (923bafb), so the grant is restored here.
+    // It changes no runtime behaviour: `run_one_tool_call` (crates/
+    // coordinator/src/turn/mod.rs) only calls `authorize_tool`
     // (`tool:<name>`) before dispatch, and `JobRunner::run` (crates/
     // coordinator/src/jobs/k8s.rs) mints the capability token from the
     // tool manifest's own declared `credentials` unconditionally -- no
-    // `credential:*` RBAC check exists anywhere on this path. The only
-    // place `credential:<id>` grants are written at all is `seed-e2e-
-    // fixture`'s own direct-SQL `grant_resource` helper (kubeclaw-
-    // coordinator.rs), which bypasses `valid_resource_string` entirely and
-    // is exactly what this suite exists to NOT depend on.
+    // `credential:*` RBAC check exists anywhere on this path. Restoring it
+    // proves the admin API now accepts a hyphenated resource string.
     let dod_user_role = write_json_file(
         "dod-user-role",
         &serde_json::json!({"permissions": [
-            {"verb": "invoke", "resource": "tool:*"}
+            {"verb": "invoke", "resource": "tool:*"},
+            {"verb": "invoke", "resource": "credential:echo-passthrough"}
         ]}),
     );
     cleanup.files.push(dod_user_role.clone());
@@ -451,7 +447,8 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     let dod_ceiling_role = write_json_file(
         "dod-ceiling-role",
         &serde_json::json!({"permissions": [
-            {"verb": "invoke", "resource": "tool:dod_probe"}
+            {"verb": "invoke", "resource": "tool:dod_probe"},
+            {"verb": "invoke", "resource": "credential:echo-passthrough"}
         ]}),
     );
     cleanup.files.push(dod_ceiling_role.clone());

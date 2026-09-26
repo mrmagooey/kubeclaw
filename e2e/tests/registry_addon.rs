@@ -110,3 +110,24 @@ fn the_registry_addon_digest_ref_pulls_and_runs_a_pod() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod validate_registry_tag_tests {
+    use crate::support::validate_registry_tag;
+
+    // No cluster required -- validate_registry_tag is pure. Guards against
+    // a tag string reaching `resolve_registry_digest_ref`'s remote shell
+    // command unescaped (fix-round-1 quality review finding). Lives in
+    // this suite specifically -- the one that owns the helper -- so it
+    // does not get compiled and run into every other e2e binary that
+    // declares `mod support;`.
+    #[test]
+    fn rejects_a_tag_with_shell_metacharacters() {
+        assert!(validate_registry_tag("e2e'; id").is_err());
+    }
+
+    #[test]
+    fn accepts_a_plain_tag() {
+        assert!(validate_registry_tag("e2e").is_ok());
+    }
+}

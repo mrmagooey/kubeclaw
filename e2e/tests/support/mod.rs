@@ -480,8 +480,11 @@ pub fn job_succeeded(name: &str) -> Result<bool> {
 /// `minikube ssh` -- that string is parsed by a shell on the cluster node
 /// (see the `remote_cmd` comment below), so an unvalidated `tag` is a
 /// remote command injection vector, e.g. a caller passing `"e2e'; id"`.
-/// Kept pure (no I/O) so it is unit-testable without a cluster.
-fn validate_registry_tag(tag: &str) -> Result<()> {
+/// Kept pure (no I/O) so it is unit-testable without a cluster. Its
+/// `#[cfg(test)]` unit tests live in `registry_addon.rs`, the one suite
+/// that owns this helper -- keeping them here would compile and run them
+/// into every e2e test binary that declares `mod support;`.
+pub(crate) fn validate_registry_tag(tag: &str) -> Result<()> {
     let valid = !tag.is_empty()
         && tag
             .bytes()
@@ -1339,22 +1342,4 @@ pub fn run_admin_cli(
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
     ))
-}
-
-#[cfg(test)]
-mod validate_registry_tag_tests {
-    use super::validate_registry_tag;
-
-    // No cluster required -- validate_registry_tag is pure. Guards against
-    // a tag string reaching `resolve_registry_digest_ref`'s remote shell
-    // command unescaped (fix-round-1 quality review finding).
-    #[test]
-    fn rejects_a_tag_with_shell_metacharacters() {
-        assert!(validate_registry_tag("e2e'; id").is_err());
-    }
-
-    #[test]
-    fn accepts_a_plain_tag() {
-        assert!(validate_registry_tag("e2e").is_ok());
-    }
 }
