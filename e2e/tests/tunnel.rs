@@ -612,10 +612,22 @@ fn the_reference_adapter_round_trips_bytes_through_tcp_echo() -> Result<()> {
         "expected the reference adapter's default payload to round-trip through tcp-echo -- got: {logs}"
     );
 
-    wait_for_audit_line("connect", CATALOG_ENTRY, workload, "allowed", Duration::from_secs(20))
-        .context("expected a broker tunnel_audit ESTABLISHMENT line for this exact attempt (T7)")?;
-    let close_line = wait_for_audit_line("close", CATALOG_ENTRY, workload, "closed", Duration::from_secs(20))
-        .context("expected a broker tunnel_audit CLOSE line for this exact attempt (T7)")?;
+    wait_for_audit_line(
+        "connect",
+        CATALOG_ENTRY,
+        workload,
+        "allowed",
+        Duration::from_secs(20),
+    )
+    .context("expected a broker tunnel_audit ESTABLISHMENT line for this exact attempt (T7)")?;
+    let close_line = wait_for_audit_line(
+        "close",
+        CATALOG_ENTRY,
+        workload,
+        "closed",
+        Duration::from_secs(20),
+    )
+    .context("expected a broker tunnel_audit CLOSE line for this exact attempt (T7)")?;
     let (bytes_sent, bytes_received) = parse_close_bytes(&close_line).with_context(|| {
         format!("could not parse bytes_sent/bytes_received out of close audit line: {close_line}")
     })?;
@@ -667,7 +679,11 @@ fn a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel() -> Result<()
     )?;
 
     let before = count_denied_audit_lines(&broker_logs()?);
-    let logs = run_tunnel_probe_job("tunnel-probe-tool-denied", &tool_shaped_token, TUNNEL_TARGET)?;
+    let logs = run_tunnel_probe_job(
+        "tunnel-probe-tool-denied",
+        &tool_shaped_token,
+        TUNNEL_TARGET,
+    )?;
     assert!(
         logs.contains("TUNNEL_DENIED status=403"),
         "a tool-shaped (TYP_BROKER) token must be refused with exactly a 403 at the CONNECT \
@@ -687,7 +703,8 @@ fn a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel() -> Result<()
         CATALOG_ENTRY,
         "tunnel-probe-control-workload",
     )?;
-    let control_logs = run_tunnel_probe_job("tunnel-probe-control", &real_tunnel_token, TUNNEL_TARGET)?;
+    let control_logs =
+        run_tunnel_probe_job("tunnel-probe-control", &real_tunnel_token, TUNNEL_TARGET)?;
     assert!(
         control_logs.contains("TUNNEL_OK: kubeclaw-tunnel-probe"),
         "control: a real TYP_TUNNEL token against the same entry must succeed -- got: {control_logs}"
