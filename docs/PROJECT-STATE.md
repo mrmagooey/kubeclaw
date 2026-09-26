@@ -1,11 +1,14 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-25. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-09-26. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
-The registry milestone (both cycles) is merged to `v2` (§5g). M2e
-piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`, next up.
+The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
+(CONNECT tunnel + `credential_mode: local`) is merged to `v2`** (§5f). Next
+up: M2e piece B (`allowed_entries` on the channel manifest, centralized
+channel-token minting — not designed yet, spec §2 table), then the Signal
+adapter itself.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -79,40 +82,34 @@ Plus a follow-up that shaped the whole security design:
 | **M2d part 2** | Findings retention (`docs/specs/2026-09-24-v2-m2d-findings.md`) | **Merged to `v2`** (`7677b1b`) |
 | **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Merged to `v2`** at `ed63ee7` |
 | **Registry (cycles 1+2)** | Manifest registration + authorization administration (`docs/specs/2026-09-24-v2-registry-manifests.md`, `docs/specs/2026-09-25-v2-registry-authz.md`) | **Merged to `v2`** |
-| **M2e** | Signal adapter | **Not started** |
+| **M2e piece A** | CONNECT tunnel + `credential_mode: local` (`docs/specs/2026-09-24-v2-m2e-tunnel.md`) | **Merged to `v2`** |
+| **M2e piece B + Signal adapter** | `allowed_entries` on the channel manifest, centralized channel-token minting, then the Signal adapter itself | **Not started** (piece B not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **871 workspace tests** (1 ignored), 0 failures
-  (`cargo test --workspace --no-fail-fast -- --test-threads=4`, measured
-  2026-09-25 on `sdd/registry` at `fe03c9b`; was 704 at registry cycle 1)
-- **28 e2e tests** across 11 suites: `capability` (2), `context` (1, added
-  with context-window management), `egress` (4), `findings` (1, added with
-  M2d part 2), `identity` (3), `matrix` (1, added with M2d part 1),
-  `range_egress` (8, added with M2d part 3 — an approved-CIDR happy path
-  that asserts on body content, an unlisted port denied, an out-of-range
-  address denied, a missing and a wrong-entry token denied, a host-entry
-  regression control, the real Postgres ClusterIP denied, a redirect
-  surfaced to the caller and never dialled, and the fail-closed startup
-  refusal with its recovery control), `registry` (1, added with registry
-  cycle 1 — a turn dispatches a Job pinned to an image registered through
-  `kubeclaw-admin`, and the admin API refuses an `:e2e` tag),
-  `registry_addon` (3, added with registry cycle 2: the minikube registry
-  addon resolves a pushed tag to a digest-pinned ref, plus registry-tag
-  validation), `registry_authz_dod` (1, added with registry cycle 2: the
-  milestone definition of done, run entirely through `kubeclaw-admin` with
-  no fixture — a channel type and an instance with a narrow ceiling, a
-  tool, a role granting invoke on it, a created and bound user, a message,
-  and the tool dispatched — plus negative controls: a tool outside the
-  ceiling is invisible, and an unlinked sender is refused at the quota
-  gate), `turn` (3); all 28 passed on 2026-09-26 at `27fcff3`
+- **950 workspace tests** (2 ignored), 0 failures
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`,
+  measured 2026-09-26 on `feat/v2-m2e-signal` at `d657789`, across 74 test
+  binaries; was 871 at the registry milestone). One of the 2 ignored is
+  `reference/tcp-echo`'s TEST-NET-2 connect-timeout smoke test
+  (environment-dependent — see §5f).
+- <<E2E_COUNTS>>
+- New with M2e piece A: the `tunnel` suite (4 tests) — the reference
+  adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
+  the same entry cannot open a tunnel; a tunnel to the database's real
+  ClusterIP is denied; a hostname resolving into a denied range is denied.
 - **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
   `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
   `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
   `channel-web` let cargo rebuild `ring` mid-test, which starved
   `identity`'s OIDC test until its SSE read timed out; prebuilding it made
-  the same suite pass in 70s instead of failing at 198s.
+  the same suite pass in 70s instead of failing at 198s. M2e piece A adds no
+  new entry to this list — `reference/channel-local` and
+  `reference/tcp-echo` are built as container images directly by
+  `e2e/cluster-up.sh`'s own `docker build` steps (`kubeclaw-channel-local:e2e`,
+  `kubeclaw-tcp-echo:e2e`), not as host binaries this harness needs to
+  prebuild.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
@@ -539,6 +536,54 @@ bugs** — they were decided deliberately.
 55. **Harness debt.** e2e `run_admin_cli` and kubectl helpers have no
     timeout bound.
 
+### From M2e piece A, `docs/specs/2026-09-24-v2-m2e-tunnel.md` §5
+56. A tunnel is uninspectable by design — a compromised local-credential
+    adapter can send anything to its approved destination; bounded only by
+    the destination allow-list, the idle timeout, and the concurrency cap.
+57. Bytes and duration are the only audit once a tunnel is open.
+58. An open tunnel outlives its own token — revocation requires
+    signing-key rotation plus adapter restart (same shape as risk 15a/25).
+59. The idle timeout may cut an intentionally idle long-lived connection.
+60. A hostile OPERATOR is not defended against — the admin route requires
+    an authenticated admin session, and the same operator writes the
+    catalog and the deny-list. What this milestone closes is a tool
+    manifest or a coordinator code path obtaining a tunnel, not operator
+    misuse.
+61. Tunnel tokens need a live coordinator — the one workload token type
+    that cannot be minted offline (unlike every other, via
+    mint-workload-token).
+62. **RESOLVED** at merge (was spec risk 7, "rule (i) depends on a
+    registry with no production write path"): the registry milestone
+    (merged to `v2` at `2153ffb`, ahead of this one) gives tool/capability
+    registration a real production write path, so Task 5's registration
+    gate now holds in production, not only against e2e-seeded rows.
+63. Idle timeout (default 300s) and per-entry concurrency cap (fixed at 8)
+    are implementation choices this plan made, not spec-pinned numbers
+    (Spec deltas #5) — the idle timeout is operator-overridable
+    (`KUBECLAW_TUNNEL_IDLE_TIMEOUT_SECS`), the concurrency cap is not.
+
+Worth keeping in view, beyond the numbered risks above (from the final
+whole-branch review):
+- The tunnel byte counters (`bytes_sent`/`bytes_received` on the close
+  audit line) count only bytes actually forwarded, exact — a failed
+  forwarding write no longer inflates the count (fixed in the pre-merge
+  follow-up batch; upgrades spec §5's original "approximate" framing).
+- `reference/tcp-echo`'s TEST-NET-2 connect-timeout smoke test is
+  `#[ignore]` — environment-dependent (it dials a non-routable TEST-NET-2
+  address and asserts a connect timeout, which some sandboxed or
+  proxy-wrapped networks short-circuit); it is not part of the default
+  `cargo test` run and must be run explicitly
+  (`cargo test -p tcp-echo -- --ignored`) when validating that path.
+- `principal=anonymous` appears on a `tunnel_audit` line for an invalid- or
+  wrong-type token at CONNECT time — expected, not a gap: no claims are
+  available before the token verifies, so there is no `sub` to log yet.
+- A catalog change — including adding or removing a `Tunnel` entry — needs
+  a broker restart; there is no hot reload, same as every other catalog
+  edit.
+- The e2e Postgres Service's `clusterIP` is pinned at `10.100.200.10` and
+  immutable once set by Kubernetes; re-pinning it requires deleting and
+  recreating the Service object, not editing it in place.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -783,24 +828,94 @@ Worth keeping in view, beyond cycle 1's own list above:
   later suite's anonymous sender. Only a full-suite run exposed it;
   per-test runs on a fresh DB did not.
 
-**M2e piece A is parked on `feat/v2-m2e-signal` @ `3c41d42`**, and resumes
-now that the registry milestone (both cycles) is merged to `v2` — see §1 of
-the registry spec for why it was pulled out.
+**M2e piece A merged to `v2`** once the registry milestone (both cycles)
+landed and unblocked its rule (i) — see §1 of the registry spec for why it
+was pulled out, and §5f below for the merged state.
 
-### 5f. M2e — Signal adapter
+### 5f. M2e — piece A complete; piece B and the Signal adapter next
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
 
-Signal's transport needs architectural work first, split into two pieces:
-**piece A**, a broker TCP tunnel (CONNECT on 8443, a `Destination::Tunnel`
-catalog entry and a `TYP_TUNNEL` token type minted through a coordinator
-admin route), and **piece B**, per-channel `allowed_entries` plus centralized
-channel-token minting. Piece A's design is final in
-`docs/specs/2026-09-24-v2-m2e-tunnel.md` on `feat/v2-m2e-signal` @ `3c41d42`,
-with no code yet. It was parked because one of its rules reads
-`channel_manifest.credential_mode`, which needed the registry. It resumes
-now that the registry milestone is merged to `v2`; piece B follows, then
-the adapter itself.
+Signal's transport needs architectural work first, split into two pieces.
+**Piece A — CONNECT tunnel + `credential_mode: local` — is complete and
+merged to `v2`**
+(`docs/specs/2026-09-24-v2-m2e-tunnel.md`, STATUS: IMPLEMENTED): an HTTP
+`CONNECT` tunnel on the existing 8443 listener, a `Destination::Tunnel`
+catalog entry kind (disjoint field names from `Host`, rejected as a CIDR
+target), a third `TYP_TUNNEL` token type mintable only through a new
+coordinator admin route (`admin:tunnel-tokens`, enforcing that only a
+`credential_mode: local` channel type gets a tunnel token, never a mix of
+tunnel and credentialled entries), a `tcp-echo` in-cluster e2e target, and a
+minimal `reference/channel-local` adapter that obtains a real token and
+round-trips bytes through it. A tool can never obtain or use a tunnel,
+enforced by two independent gates (registration-time validation plus an
+independent re-check at Job-dispatch time) and structurally by token-type
+disjointness (`connect::handle` requires `verify_tunnel`; `proxy_handler`
+always requires `verify`/`verify_identity` and 403s outright on a
+`Destination::Tunnel` entry). See §4's new "From M2e piece A" accepted
+risks (56-63) for what this does not close.
+
+**Operator note — tunnel audit line format** (`kubeclaw-broker` logs):
+establishment/denial: `tunnel_audit event=connect|close principal=…
+entry=… dest=… decision=allowed|denied|closed
+reason=deny_list|dns_failed|not_ipv4|-`; the close line additionally
+carries `bytes_sent= bytes_received= duration_ms=`.
+
+Verified at `d657789` before merge: the full workspace gate
+(`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`) gave 950
+passed, 0 failed, 2 ignored, across 74 test binaries. <<E2E_RESULT>>
+Scope: 33 commits since `v2` @ `2153ffb`, 44 files changed, +8797/-57.
+
+Deviations from the plan, and why:
+- `axum::serve` plus a CONNECT-dispatching `BrokerService` (a `tower`
+  `service_fn` that branches on `Method::CONNECT` before routing) replaces
+  the plan's hand-rolled TCP accept loop — zero change to existing routes'
+  body/streaming handling, and the production binary and the test harness
+  both exercise the identical wiring.
+- The e2e `tcp-echo` target runs as a docker-bridge container
+  (`tcp-echo-ext` at `192.168.58.11:9000`), not a Kubernetes Service —
+  every pod/Service CIDR in the cluster is denied by T5's mandatory
+  deny-list, so an in-cluster target could never be reached in the first
+  place.
+- The plan's `range-target-ext` denial fixture was replaced by the e2e's
+  own pinned Postgres ClusterIP and its in-cluster hostname (the plan's
+  proposed address fell outside `KUBECLAW_INTERNAL_RANGES` and would have
+  been silently allowed, not denied).
+- `e2e/cluster-up.sh` had a real, pre-existing bug: it never reverted
+  `DOCKER_HOST` after `eval $(minikube docker-env)`, so every `docker run`
+  after that point silently ran against the *nested* minikube Docker
+  daemon instead of the host one. `range-target-ext` had been silently
+  failing to start because of this the whole time it existed; fixed here
+  (`DOCKER_HOST` unset before any host-daemon `docker run`), and
+  `cluster-down.sh` now also removes `tcp-echo-ext` before `minikube
+  delete`.
+
+**Lessons (M2e piece A):**
+- A one-shot `tokio::time::timeout` wrapped around a whole copy loop is a
+  *max lifetime*, not an idle timeout — it fires even on a connection that
+  is actively, usefully transferring data, and T8 explicitly requires no
+  max lifetime. Fixed by resetting the timeout on every successful
+  read/write instead of arming it once outside the loop.
+- A DNS-resolution failure and a deny-list refusal sharing one `Err(String)`
+  branch made the hostname-denial e2e test vacuous — it could not
+  distinguish "correctly denied by the deny-list" from "failed to resolve
+  at all" — until the error type was split (`CheckError`) and the audit
+  line was made to record both a `reason=` and the resolved destination.
+- `eval $(minikube docker-env)` mutates `DOCKER_HOST` for the rest of the
+  *shell*, not just one command — a later `docker run --network
+  <minikube-profile>` in the same script silently targets the nested
+  minikube daemon, which has no such network, rather than the host
+  daemon that created it.
+- Piping a `cargo test` invocation through `| tail` hides its real exit
+  code — a report claiming "exit 0" from a piped run must be treated as
+  unverified until reproduced without the pipe.
+
+Piece B — per-channel `allowed_entries` on the channel manifest (a
+migration adding a NOT NULL column) and centralized channel-token
+minting — is **not designed yet** (spec §2's own scope table). It scopes
+*which* tunnel entry a channel may name, defending against operator error;
+the tool path is already closed by piece A. The Signal adapter itself
+(libsignal or signal-cli) follows piece B.
 
 ---
 
