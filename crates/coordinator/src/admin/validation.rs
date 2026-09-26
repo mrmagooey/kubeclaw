@@ -85,6 +85,55 @@ pub fn unknown_hooks(hooks: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// B4, first gate: every `allowed_entries` id a channel manifest declares
+/// that is not present in the broker catalog this coordinator loaded at
+/// startup. Mirrors `unknown_credential_ids` exactly -- same fail-closed,
+/// same "every id in the order given, no dedup" behaviour. Also reused by
+/// Task 3's `POST /admin/channel-tokens` mint route for its mint-time
+/// freshness re-check against the live catalog (B9).
+pub fn unknown_allowed_entries(allowed_entries: &[String], catalog: &Catalog) -> Vec<String> {
+    allowed_entries
+        .iter()
+        .filter(|id| !catalog.entries.iter().any(|e| &e.id == *id))
+        .cloned()
+        .collect()
+}
+
+/// B4, second gate: every `allowed_entries` id that DOES resolve but names
+/// the wrong `Destination` kind for `credential_mode` -- a `local` channel
+/// naming a non-Tunnel (credentialled) entry, or a `brokered` channel
+/// naming a Tunnel entry. An id absent from the catalog entirely is
+/// `unknown_allowed_entries`'s concern, not this one's (mirrors
+/// `tunnel_credential_ids`/`unknown_credential_ids`'s division of labour).
+/// An unknown `credential_mode` value fails closed -- every resolving id is
+/// reported as mismatched rather than treated as permissive, even though
+/// the JSON Schema's own `enum` already prevents `credential_mode` from
+/// ever being anything but `"local"`/`"brokered"` by the time this runs.
+/// Also reused by Task 3's mint route for its own freshness re-check (B9).
+pub fn mode_mismatched_allowed_entries(
+    allowed_entries: &[String],
+    credential_mode: &str,
+    catalog: &Catalog,
+) -> Vec<String> {
+    allowed_entries
+        .iter()
+        .filter(|id| {
+            catalog.entries.iter().any(|e| {
+                if &e.id != *id {
+                    return false;
+                }
+                let is_tunnel = matches!(e.destination, Destination::Tunnel { .. });
+                match credential_mode {
+                    "local" => !is_tunnel,
+                    "brokered" => is_tunnel,
+                    _ => true, // unknown credential_mode fails closed: every resolving id is a mismatch
+                }
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// R2: an update logs the old and new credential sets ONLY when they
 /// differ (order-sensitive -- a manifest's `credentials` is meaningful in
 /// the order an operator wrote it, and re-ordering-only is still a real
@@ -342,6 +391,85 @@ mod tests {
     #[test]
     fn unknown_hooks_on_an_empty_slice_reports_nothing() {
         assert_eq!(unknown_hooks(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unknown_allowed_entries_reports_only_ids_absent_from_the_catalog() {
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        // Positive control: every id present resolves to no unknowns.
+        assert_eq!(
+            unknown_allowed_entries(&["tunnel-echo".to_string()], &catalog),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            unknown_allowed_entries(&["tunnel-echo".to_string(), "typo".to_string()], &catalog),
+            vec!["typo".to_string()]
+        );
+    }
+
+    #[test]
+    fn unknown_allowed_entries_on_an_empty_slice_reports_nothing() {
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        assert_eq!(unknown_allowed_entries(&[], &catalog), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mode_mismatched_allowed_entries_flags_a_non_tunnel_entry_for_a_local_channel() {
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        // Positive control: a Tunnel entry for a local channel is fine.
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["tunnel-echo".to_string()], "local", &catalog),
+            Vec::<String>::new()
+        );
+        // The property under test: a Host entry named by a local channel.
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["anthropic".to_string()], "local", &catalog),
+            vec!["anthropic".to_string()]
+        );
+    }
+
+    #[test]
+    fn mode_mismatched_allowed_entries_flags_a_tunnel_entry_for_a_brokered_channel() {
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        // Positive control: a Host entry for a brokered channel is fine.
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["anthropic".to_string()], "brokered", &catalog),
+            Vec::<String>::new()
+        );
+        // The property under test: a Tunnel entry named by a brokered channel.
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["tunnel-echo".to_string()], "brokered", &catalog),
+            vec!["tunnel-echo".to_string()]
+        );
+    }
+
+    #[test]
+    fn mode_mismatched_allowed_entries_ignores_an_id_with_no_catalog_entry() {
+        // unknown_allowed_entries is the check that catches this case --
+        // mode_mismatched_allowed_entries only speaks to ids that DO resolve
+        // (same division of labour as tunnel_credential_ids/
+        // unknown_credential_ids, Spec deltas #1).
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["not-in-catalog".to_string()], "local", &catalog),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn mode_mismatched_allowed_entries_fails_closed_on_an_unknown_credential_mode() {
+        // Controller ruling: an unknown credential_mode must not be treated
+        // as permissive, even though the JSON Schema's enum already
+        // prevents this value from reaching here in practice.
+        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["tunnel-echo".to_string()], "bogus-mode", &catalog),
+            vec!["tunnel-echo".to_string()]
+        );
+        assert_eq!(
+            mode_mismatched_allowed_entries(&["anthropic".to_string()], "bogus-mode", &catalog),
+            vec!["anthropic".to_string()]
+        );
     }
 
     #[test]
