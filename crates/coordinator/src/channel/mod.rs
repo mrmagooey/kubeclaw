@@ -113,6 +113,34 @@ async fn handle_connection(
     }
 }
 
+/// (Review follow-up) The three outcomes `handle_connection_body`'s
+/// post-attach credential re-check must act on, split out as a pure
+/// function of `auth::verified_hash_still_current`'s own result -- so a
+/// unit test can drive all three inputs (including `Err`, which needs no
+/// live Postgres connection to fail on demand) without the fail-open
+/// mutation this exists to catch ever compiling silently back in.
+#[derive(Debug, PartialEq, Eq)]
+enum PostAttachDecision {
+    /// `Ok(true)`: the session's already-verified hash is still current --
+    /// keep it running.
+    Keep,
+    /// `Ok(false)`: the credential was rotated or deleted before this
+    /// session finished attaching.
+    RevokeStale,
+    /// `Err`: the re-check query itself failed. A different reason from
+    /// `RevokeStale` -- logged distinctly by the caller -- but still
+    /// fail-closed, never `Keep`.
+    RevokeDbError,
+}
+
+fn post_attach_decision(result: &anyhow::Result<bool>) -> PostAttachDecision {
+    match result {
+        Ok(true) => PostAttachDecision::Keep,
+        Ok(false) => PostAttachDecision::RevokeStale,
+        Err(_) => PostAttachDecision::RevokeDbError,
+    }
+}
+
 async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -190,9 +218,10 @@ async fn handle_connection_body(
     // `select!` below handles that); this check is only for the
     // complementary ordering, where `revoke` already ran and found no one
     // home.
-    match auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let recheck = auth::verified_hash_still_current(&deps.pool, &instance_id, &verified_hash).await;
+    match post_attach_decision(&recheck) {
+        PostAttachDecision::Keep => {}
+        PostAttachDecision::RevokeStale => {
             tracing::warn!(
                 instance_id = %instance_id,
                 "self-revoking a Session whose credential was already rotated or deleted before \
@@ -206,14 +235,14 @@ async fn handle_connection_body(
                 .await;
             return;
         }
-        Err(e) => {
-            // Distinct from the `Ok(false)` case above (review follow-up):
-            // this is a DB error, not proof the credential actually
-            // rotated or was deleted -- a transient Postgres blip must not
-            // be logged as "already rotated". The session still
-            // self-revokes on either outcome, so this stays fail-closed.
+        PostAttachDecision::RevokeDbError => {
+            // Distinct from `RevokeStale` above (review follow-up): this
+            // is a DB error, not proof the credential actually rotated or
+            // was deleted -- a transient Postgres blip must not be logged
+            // as "already rotated". The session still self-revokes on
+            // either outcome, so this stays fail-closed.
             tracing::error!(
-                error = %e,
+                error = %recheck.as_ref().unwrap_err(),
                 instance_id = %instance_id,
                 "post-attach credential re-check failed; failing closed"
             );
@@ -898,6 +927,46 @@ fn reject(registry: &ConnectionRegistry, instance_id: &str, turn_id: &str, messa
             }),
         },
     );
+}
+
+#[cfg(test)]
+mod post_attach_decision_tests {
+    use super::{post_attach_decision, PostAttachDecision};
+
+    #[test]
+    fn ok_true_is_kept() {
+        assert_eq!(post_attach_decision(&Ok(true)), PostAttachDecision::Keep);
+    }
+
+    #[test]
+    fn ok_false_revokes_as_stale() {
+        assert_eq!(
+            post_attach_decision(&Ok(false)),
+            PostAttachDecision::RevokeStale
+        );
+    }
+
+    /// The case a fail-open mutation collapses into `Keep`: a DB error
+    /// must revoke, not be treated as "still current". Mutation that must
+    /// make this fail: `Err(_) => PostAttachDecision::Keep` in
+    /// `post_attach_decision`.
+    #[test]
+    fn err_revokes_as_a_db_error() {
+        assert_eq!(
+            post_attach_decision(&Err(anyhow::anyhow!("db blip"))),
+            PostAttachDecision::RevokeDbError
+        );
+    }
+
+    /// The property under test, stated directly: of the three possible
+    /// inputs, ONLY `Ok(true)` may keep the session running.
+    #[test]
+    fn only_ok_true_keeps_the_session() {
+        let non_keeping_inputs: [anyhow::Result<bool>; 2] = [Ok(false), Err(anyhow::anyhow!("x"))];
+        for input in non_keeping_inputs {
+            assert_ne!(post_attach_decision(&input), PostAttachDecision::Keep);
+        }
+    }
 }
 
 #[cfg(test)]
