@@ -365,6 +365,38 @@ fn poll_sync_until(
 
 // ---------- the test ----------
 
+/// Deletes the three `quota_bucket` rows this test seeds below, on Drop so
+/// it fires on a panic partway through too (same reasoning as
+/// registry_authz_dod.rs's own `Cleanup`). Matters most for the
+/// ANONYMOUS_PRINCIPAL row: it is GLOBAL (`channel_instance_id IS NULL`),
+/// not scoped to this test's channel, so left behind it satisfies
+/// `check_and_consume`'s (crates/coordinator/src/quota.rs) fail-closed
+/// carve-out for every OTHER suite's anonymous turn too -- this suite runs
+/// alphabetically before registry_authz_dod.rs, whose own DoD Step 7 relies
+/// on that carve-out actually firing. Every op is `let _ =`: cleanup must
+/// never itself panic or mask the real assertion failure.
+struct QuotaCleanup {
+    linked_user_id: String,
+}
+
+impl Drop for QuotaCleanup {
+    fn drop(&mut self) {
+        let _ = psql_scalar(&format!(
+            "DELETE FROM quota_bucket WHERE channel_instance_id = '{MATRIX_CHANNEL_INSTANCE}' \
+             AND kind = 'llm_turn'"
+        ));
+        let _ = psql_scalar(&format!(
+            "DELETE FROM quota_bucket WHERE principal = '{ANONYMOUS_PRINCIPAL}' AND kind = 'llm_turn'"
+        ));
+        if !self.linked_user_id.is_empty() {
+            let _ = psql_scalar(&format!(
+                "DELETE FROM quota_bucket WHERE principal = '{}' AND kind = 'llm_turn'",
+                self.linked_user_id
+            ));
+        }
+    }
+}
+
 #[test]
 fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     let ring = broker_and_coordinator();
@@ -463,6 +495,9 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     if linked_user_id.is_empty() {
         bail!("HARNESS_BROKEN: seed-e2e-fixture did not create the link-target user {linked_username}");
     }
+    let _quota_cleanup = QuotaCleanup {
+        linked_user_id: linked_user_id.clone(),
+    };
 
     // Quota buckets (crates/coordinator/src/quota.rs): the channel-scoped
     // bucket is REQUIRED for the pre-link (anonymous) turn to run at all --

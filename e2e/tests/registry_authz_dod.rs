@@ -19,9 +19,15 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use kubeclaw_broker::KeyRing;
 use support::*;
+
+/// `crates/store/src/lib.rs::ANONYMOUS_PRINCIPAL` -- duplicated as a literal
+/// rather than imported, same reasoning as matrix.rs's own copy of this
+/// constant (this crate depends on `kubeclaw-broker` but not
+/// `kubeclaw-store`).
+const ANONYMOUS_PRINCIPAL: &str = "00000000-0000-0000-0000-000000000001";
 
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: std::sync::OnceLock<KeyRing> = std::sync::OnceLock::new();
@@ -690,6 +696,33 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // request window -- a failed measurement silently reporting a passing
     // value. Now it gets both the same concurrent poll Step 6 uses AND a
     // reply-text assertion of its own.
+    // Precondition, not part of the behavior under test: this assertion
+    // only means something if the anonymous principal's quota gate is
+    // genuinely unprovisioned going in. A leaked `quota_bucket` row from
+    // an earlier suite in the same run (matrix.rs seeds one keyed on the
+    // GLOBAL `ANONYMOUS_PRINCIPAL`, `channel_instance_id IS NULL`, which
+    // satisfies `check_and_consume`'s fail-closed carve-out for every
+    // channel, not just matrix's own) would let this turn sail past the
+    // quota gate and get denied by the tool-visibility check instead --
+    // same wire error code, different reason, silently changing what this
+    // step actually proves. Fails loudly here rather than downstream via a
+    // confusing text-content mismatch.
+    let leaked_anon_bucket = psql_scalar(&format!(
+        "SELECT count(*) FROM quota_bucket WHERE kind = 'llm_turn' AND ( \
+         (principal = '{ANONYMOUS_PRINCIPAL}' AND channel_instance_id IS NULL) \
+         OR (channel_instance_id = 'dod-http' AND principal IS NULL) \
+         )"
+    ))?;
+    if leaked_anon_bucket != "0" {
+        bail!(
+            "HARNESS_BROKEN: {leaked_anon_bucket} leaked quota_bucket row(s) for the anonymous \
+             principal ('{ANONYMOUS_PRINCIPAL}', kind 'llm_turn', principal-scoped or scoped to \
+             this DoD's own channel instance 'dod-http') already exist -- another test leaked \
+             them (matrix.rs is the known offender) and Step 7's quota-gate denial would pass \
+             vacuously for the wrong reason"
+        );
+    }
+
     let jobs_before_anon = job_names()?;
     let (status, body, seen_jobs_anon) = send_and_watch_for_jobs(
         &adapter.http_addr,
