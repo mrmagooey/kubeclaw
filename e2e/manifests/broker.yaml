@@ -49,6 +49,25 @@
 # range-target-ext (plain HTTP go-httpbin, no TLS) cannot answer an HTTPS
 # handshake. Explicit `"http"` here, exactly like echo-passthrough/
 # echo-credentialed above.
+#
+# M2e piece A (Task 9): `tunnel-echo` is a `Destination::Tunnel` entry
+# (Task 1/2's third catalog shape -- `tunnel_host`+`tunnel_port`, no
+# `scheme`/`position`/`base_url_envs`/`credential_ref`, forbidden by the
+# schema's third `oneOf` branch). `tunnel_host` is the *docker-bridge* IP
+# of the `tcp-echo-ext` container cluster-up.sh starts (same
+# `--network kubeclaw-v2 --ip ...` pattern as `range-target-ext` above),
+# not `tcp-echo.kubeclaw-e2e.svc.cluster.local`: a Kubernetes Service's
+# ClusterIP always falls inside this cluster's own service CIDR
+# (10.96.0.0/12, part of `KUBECLAW_INTERNAL_RANGES` below), and
+# `connect.rs::resolve_and_check` runs the SAME mandatory deny-list
+# against a tunnel's resolved address at every connect (spec T5) that
+# `range-probe` above is exempt from as a Host entry -- so an in-cluster
+# Service or Pod target would be unconditionally DENIED. This is exactly
+# the spec's own negative e2e case ("a tunnel to the database's real
+# ClusterIP is denied"): the only way to get a *positive* tunnel-echo
+# result is a target outside both the pod and service CIDRs, i.e. the
+# same off-cluster docker-bridge placement `range-probe`'s target already
+# uses. See networkpolicy.yaml's matching broker-egress port-9000 clause.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -154,6 +173,11 @@ data:
             "name": "broker-credentials",
             "key": "matrix-bot-token"
           }
+        },
+        {
+          "id": "tunnel-echo",
+          "tunnel_host": "192.168.58.11",
+          "tunnel_port": 9000
         }
       ]
     }
