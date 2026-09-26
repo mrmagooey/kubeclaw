@@ -374,7 +374,8 @@ impl K8sJobRunner {
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
         // `build_job_spec` mounts read-only at the fixed token path.
-        let creds: Vec<CredentialId> = credential_ids(tool);
+        let creds: Vec<CredentialId> = credential_ids(tool, &self.catalog)
+            .context("resolving tool credentials against the catalog")?;
         let token = self.keyring.mint(
             &job_id,
             &principal.0.to_string(),
