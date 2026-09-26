@@ -179,6 +179,20 @@ fn find_tunnel_entry<'a>(
     })
 }
 
+/// Follow-up fix (item 8): the sink-push + eprintln tail `audit_tunnel` and
+/// `audit_tunnel_close` both had, byte-for-byte identical, factored into one
+/// small private fn both call -- so there is exactly one place that decides
+/// where an already-formatted audit line goes. Takes the fully formatted
+/// `line`, not the individual fields: each caller's own format string stays
+/// its own (the two events have different fields), only the "now emit it"
+/// tail is shared.
+fn emit(line: String) {
+    if let Some(sink) = crate::proxy::LOG_LINES.get() {
+        sink.lock().unwrap().push(line.clone());
+    }
+    eprintln!("{line}");
+}
+
 /// T7: one audit line at establishment, one at close -- metadata only
 /// (principal, entry, resolved destination, decision), never a body or a
 /// token. Reuses `proxy.rs`'s `escape_for_audit_line` (spec E11) rather
@@ -216,13 +230,9 @@ fn audit_tunnel(
 ) {
     let principal = escape_for_audit_line(principal);
     let dest = escape_for_audit_line(dest);
-    let line = format!(
+    emit(format!(
         "kubeclaw-broker: tunnel_audit event={event} principal={principal} entry={entry_id} dest={dest} decision={decision} reason={reason}"
-    );
-    if let Some(sink) = crate::proxy::LOG_LINES.get() {
-        sink.lock().unwrap().push(line.clone());
-    }
-    eprintln!("{line}");
+    ));
 }
 
 /// Follow-up fix (fu-batch item 1): a separate, small close-audit fn rather
@@ -246,13 +256,9 @@ fn audit_tunnel_close(
 ) {
     let principal = escape_for_audit_line(principal);
     let dest = escape_for_audit_line(dest);
-    let line = format!(
+    emit(format!(
         "kubeclaw-broker: tunnel_audit event=close principal={principal} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-"
-    );
-    if let Some(sink) = crate::proxy::LOG_LINES.get() {
-        sink.lock().unwrap().push(line.clone());
-    }
-    eprintln!("{line}");
+    ));
 }
 
 /// Task 11 fix round 1 (T7): `resolve_and_check`'s three distinct failure
