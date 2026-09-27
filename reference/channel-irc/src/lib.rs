@@ -2445,6 +2445,30 @@ pub async fn connect_through_tunnel(
     }
 }
 
+/// rustls 0.23 links both the `ring` and `aws-lc-rs` crypto backends when
+/// this crate is built as part of the whole workspace: `cargo build
+/// --workspace` / `cargo test --workspace` unify features across every
+/// crate that depends on the same `rustls` version, and some sibling
+/// crate elsewhere in the workspace requests `ring` where this crate's
+/// own `Cargo.toml` asks for nothing beyond the default `aws_lc_rs`. With
+/// two backends compiled in, rustls can no longer auto-select a default
+/// provider, and every unguarded `ClientConfig::builder()` /
+/// `ServerConfig::builder()` call panics (`CryptoProvider::
+/// get_default_or_install_from_crate_features`'s documented behavior).
+/// Installing one explicitly, once, before the first such call removes
+/// the ambiguity for the rest of the process. `aws_lc_rs` is `rustls`'s
+/// own default feature -- always compiled in for this crate whether it's
+/// built standalone (`-p kubeclaw-channel-irc`) or as part of the
+/// workspace, unlike `ring`, which is only present at all under
+/// workspace-unified features -- so it's the one choice guaranteed
+/// available either way.
+fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
 /// I3: TLS inside the tunnel, verifying certificates always -- there is no
 /// code path in this function that reaches `dangerous()`. A custom CA
 /// (`ca_file`, `KUBECLAW_IRC_CA_FILE`) is parsed with `rustls-pemfile`
@@ -2461,6 +2485,7 @@ pub async fn wrap_tls(
     sni_host: &str,
     ca_file: Option<&str>,
 ) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    ensure_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     match ca_file {
         Some(path) => {
@@ -2673,6 +2698,13 @@ mod tunnel_integration_tests {
         cert: &rcgen::Certificate,
         key_pair: &rcgen::KeyPair,
     ) -> rustls::ServerConfig {
+        // Same ambiguous-provider concern `wrap_tls` guards against
+        // applies to the in-process TLS test server: under a
+        // workspace-unified build this call is the FIRST rustls builder
+        // this test invokes (it runs before `connect_through_tunnel`/
+        // `wrap_tls`), so it needs its own guarded install rather than
+        // relying on `wrap_tls` to have already run.
+        ensure_crypto_provider();
         let cert_der = cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
