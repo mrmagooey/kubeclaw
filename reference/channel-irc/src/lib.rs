@@ -59,49 +59,50 @@ fn escape_tag_value(v: &str) -> String {
 
 /// Why [`serialize_line`] refused to serialise an [`IrcLine`].
 ///
-/// `serialize_line`'s threat model: every field of an `IrcLine` may have
-/// been built by code far from this module (e.g. Task 4's reply
-/// routing), so it is treated as untrusted. Two kinds of untrusted
-/// content are handled differently:
+/// `serialize_line` never rewrites data to make it fit the wire grammar.
+/// An earlier version stripped embedded CR/LF instead of refusing it,
+/// which is itself unsafe: a param that is *only* CR/LF strips down to
+/// empty and silently vanishes from the line; a param starting with CR
+/// followed by `:oops` strips down to `:oops`, which then reparses as
+/// the trailing param, silently merging two params into one. So every
+/// field of an `IrcLine` (which may have been built by code far from
+/// this module, e.g. Task 4's reply routing) is validated as-is, and
+/// anything that doesn't fit is refused:
 ///
-/// - **CR/LF** anywhere in the prefix, command, or a param is silently
-///   stripped (see [`strip_crlf`]) -- it can only ever smuggle a second
-///   line onto the wire, never change the meaning of the first, so
-///   removing it is safe and keeps the common case (e.g. a user message
-///   containing a stray newline) working without an error return. Tag
-///   *values* never need stripping: [`escape_tag_value`] already turns a
-///   real CR/LF into the two-char `\r`/`\n` escape sequence.
-/// - Everything else that could **reshape** the line -- relocate the
-///   command, misparse a tag boundary, or (for NUL, which has no escape
-///   at all) simply cannot be removed without changing the data -- is
-///   refused outright rather than silently rewritten. That covers: a
-///   non-last param that needs trailing-encoding; an empty prefix or one
-///   containing a space; a command that isn't ASCII letters or exactly
-///   three ASCII digits; a tag key that's empty or contains a space,
-///   `=`, `;`, or `:`; and a NUL byte anywhere (prefix, command, params,
-///   tag keys, or tag values).
+/// - a non-last param that is empty, contains a space, or starts with
+///   `:` (no legal position other than last);
+/// - a NUL, CR, or LF anywhere in the prefix, command, a param (in any
+///   position, including the last), or a tag key -- none of the three
+///   has any representation in those fields, and splitting reply text
+///   across multiple wire lines is the caller's job, not this
+///   function's (see [`serialize_line`]'s doc comment);
+/// - an empty prefix, or one containing a space;
+/// - a command that isn't (ASCII letters only) or (exactly three ASCII
+///   digits) -- IRC's two legal command shapes; this also rules out a
+///   NUL/CR/LF/space/`:` in the command for free;
+/// - a tag key that's empty or contains a space, `=`, `;`, `:`, NUL, CR,
+///   or LF;
+/// - a NUL in a tag value. CR and LF remain *legal* in a tag value --
+///   [`escape_tag_value`] represents them as the two-char `\r`/`\n`
+///   escape sequence -- but NUL has no IRCv3 escape at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SerializeError {
-    /// A non-last param is empty, contains a space, or starts with `:`
-    /// -- IRC's wire grammar gives it no legal position other than last.
+    /// A non-last param is empty, contains a space, or starts with `:`.
     InvalidMiddleParam { index: usize },
-    /// The prefix is empty, or contains a space -- either would let a
-    /// reader mis-split the line and reinterpret a later word as the
-    /// command.
+    /// A param -- any position, including the last -- contains a NUL,
+    /// CR, or LF.
+    InvalidParam { index: usize },
+    /// The prefix is empty, or contains a space, NUL, CR, or LF.
     InvalidPrefix,
     /// The command is empty, or is not (ASCII letters only) or (exactly
-    /// three ASCII digits) -- IRC's two legal command shapes. A command
-    /// containing a space or `:` in particular could relocate where the
-    /// command boundary falls on the wire.
+    /// three ASCII digits).
     InvalidCommand,
-    /// A tag key is empty, or contains a space, `=`, `;`, or `:` -- any
-    /// of which would be misread as ending the key, ending the tag, or
-    /// starting the next tag or the prefix.
+    /// A tag key is empty, or contains a space, `=`, `;`, `:`, NUL, CR,
+    /// or LF.
     InvalidTagKey { key: String },
-    /// A NUL byte appeared in the prefix, command, a param, a tag key,
-    /// or a tag value. NUL has no IRCv3 escape and is not a legal octet
-    /// in an IRC message, so it can only be refused, never sanitised.
-    EmbeddedNul,
+    /// A tag value contains a NUL byte, which -- unlike CR/LF -- has no
+    /// IRCv3 escape.
+    InvalidTagValue { key: String },
 }
 
 impl std::fmt::Display for SerializeError {
@@ -111,9 +112,13 @@ impl std::fmt::Display for SerializeError {
                 f,
                 "param {index} is empty, contains a space, or starts with ':', but is not the last param -- cannot be represented on the wire"
             ),
+            SerializeError::InvalidParam { index } => write!(
+                f,
+                "param {index} contains a NUL, CR, or LF -- cannot be represented on the wire"
+            ),
             SerializeError::InvalidPrefix => write!(
                 f,
-                "prefix is empty or contains a space -- cannot be represented on the wire"
+                "prefix is empty, or contains a space, NUL, CR, or LF -- cannot be represented on the wire"
             ),
             SerializeError::InvalidCommand => write!(
                 f,
@@ -121,28 +126,28 @@ impl std::fmt::Display for SerializeError {
             ),
             SerializeError::InvalidTagKey { key } => write!(
                 f,
-                "tag key {key:?} is empty or contains a space, '=', ';', or ':' -- cannot be represented on the wire"
+                "tag key {key:?} is empty, or contains a space, '=', ';', ':', NUL, CR, or LF -- cannot be represented on the wire"
             ),
-            SerializeError::EmbeddedNul => {
-                write!(f, "a NUL byte cannot be represented on the wire")
-            }
+            SerializeError::InvalidTagValue { key } => write!(
+                f,
+                "tag value for key {key:?} contains a NUL byte -- cannot be represented on the wire"
+            ),
         }
     }
 }
 
 impl std::error::Error for SerializeError {}
 
-/// Strips embedded CR/LF from a single line-part (command, prefix, or a
-/// param) before it goes on the wire -- see [`SerializeError`] for why
-/// CR/LF is sanitised while other unrepresentable content is refused.
-fn strip_crlf(s: &str) -> String {
-    if s.bytes().any(|b| b == b'\r' || b == b'\n') {
-        s.chars().filter(|c| *c != '\r' && *c != '\n').collect()
-    } else {
-        s.to_string()
-    }
+/// True if `s` contains a NUL, CR, or LF byte -- the three octets that
+/// have no representation in the prefix, command, a param, or a tag key
+/// (see [`SerializeError`]).
+fn contains_unrepresentable_control_char(s: &str) -> bool {
+    s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
 }
 
+/// True if `s` contains a NUL byte -- the one octet [`escape_tag_value`]
+/// cannot represent in a tag value (CR and LF remain legal there via the
+/// `\r`/`\n` escape sequences).
 fn contains_nul(s: &str) -> bool {
     s.bytes().any(|b| b == 0)
 }
@@ -241,55 +246,51 @@ pub fn parse_line(raw: &str) -> Option<IrcLine> {
 /// The last param is trailing-encoded (prefixed with `:`, never further
 /// split) whenever it is empty, contains a space, or itself starts with
 /// `:` -- the same three conditions that make a raw line ambiguous
-/// without it. Every part is passed through [`strip_crlf`] first, so a
-/// caller-supplied CR/LF anywhere in tags/prefix/command/params can never
-/// smuggle a second line onto the wire; the only CR/LF in the output is
-/// the single terminator this function appends itself.
+/// without it. Nothing is stripped or rewritten -- see [`SerializeError`]
+/// for why -- so the only CR/LF this function ever emits is the single
+/// terminator it appends itself. Splitting multi-line reply text into
+/// separate wire lines is the caller's job: Task 2's line splitter
+/// splits reply text on newlines before any of it reaches this function.
 ///
 /// Returns [`SerializeError`] -- refusing to serialise, never rewriting
-/// the data -- for any of the structural problems listed on
-/// [`SerializeError`]'s variants: a NUL anywhere; a non-last param that
-/// needs trailing-encoding; an empty/space-containing prefix; a command
-/// that isn't letters or a 3-digit code; or a tag key outside the
-/// allowed charset.
+/// the data -- for any of the problems listed on [`SerializeError`]'s
+/// variants: a non-last param that needs trailing-encoding; a NUL/CR/LF
+/// anywhere it has no representation (prefix, command, any param, or a
+/// tag key); an empty/space-containing prefix; a command that isn't
+/// letters or a 3-digit code; a tag key outside its allowed charset; or
+/// a NUL in a tag value.
 pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
-    // NUL is never representable, anywhere -- checked first, and on the
-    // raw (pre-strip) content, since nothing later strips or escapes it.
-    if line.prefix.as_deref().is_some_and(contains_nul)
-        || contains_nul(&line.command)
-        || line.params.iter().any(|p| contains_nul(p))
-        || line
-            .tags
-            .iter()
-            .any(|(k, v)| contains_nul(k) || contains_nul(v))
-    {
-        return Err(SerializeError::EmbeddedNul);
-    }
-
-    // Structural validation: refuse anything that could reshape where
-    // the line's fields fall apart on the wire, rather than silently
-    // rewriting it. Checked against the CR/LF-stripped form, since CR/LF
-    // removal is the one rewrite this function does perform.
     if let Some(prefix) = &line.prefix {
-        let stripped = strip_crlf(prefix);
-        if stripped.is_empty() || stripped.contains(' ') {
+        if prefix.is_empty()
+            || prefix.contains(' ')
+            || contains_unrepresentable_control_char(prefix)
+        {
             return Err(SerializeError::InvalidPrefix);
         }
     }
-    let command = strip_crlf(&line.command);
-    let command_is_valid = !command.is_empty()
-        && (command.chars().all(|c| c.is_ascii_alphabetic())
-            || (command.len() == 3 && command.chars().all(|c| c.is_ascii_digit())));
+    let command_is_valid = !line.command.is_empty()
+        && (line.command.chars().all(|c| c.is_ascii_alphabetic())
+            || (line.command.len() == 3 && line.command.chars().all(|c| c.is_ascii_digit())));
     if !command_is_valid {
         return Err(SerializeError::InvalidCommand);
     }
     for k in line.tags.keys() {
-        let stripped = strip_crlf(k);
-        if stripped.is_empty() || stripped.contains([' ', '=', ';', ':']) {
+        if k.is_empty()
+            || k.contains([' ', '=', ';', ':'])
+            || contains_unrepresentable_control_char(k)
+        {
             return Err(SerializeError::InvalidTagKey { key: k.clone() });
         }
     }
+    for (k, v) in &line.tags {
+        if contains_nul(v) {
+            return Err(SerializeError::InvalidTagValue { key: k.clone() });
+        }
+    }
     for (i, param) in line.params.iter().enumerate() {
+        if contains_unrepresentable_control_char(param) {
+            return Err(SerializeError::InvalidParam { index: i });
+        }
         let is_last = i == line.params.len() - 1;
         let needs_trailing = param.is_empty() || param.contains(' ') || param.starts_with(':');
         if needs_trailing && !is_last {
@@ -297,7 +298,7 @@ pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
         }
     }
 
-    // Every field is now known representable; build the line.
+    // Every field is now known representable, verbatim; build the line.
     let mut out = String::new();
     if !line.tags.is_empty() {
         out.push('@');
@@ -307,12 +308,9 @@ pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
                 out.push(';');
             }
             first = false;
-            out.push_str(&strip_crlf(k));
+            out.push_str(k);
             if !v.is_empty() {
                 out.push('=');
-                // Not stripped: escape_tag_value already turns a real CR/LF
-                // into the two-char `\r`/`\n` escape sequence, so it can
-                // never smuggle a raw CR/LF onto the wire.
                 out.push_str(&escape_tag_value(v));
             }
         }
@@ -320,10 +318,10 @@ pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
     }
     if let Some(prefix) = &line.prefix {
         out.push(':');
-        out.push_str(&strip_crlf(prefix));
+        out.push_str(prefix);
         out.push(' ');
     }
-    out.push_str(&command);
+    out.push_str(&line.command);
     for (i, param) in line.params.iter().enumerate() {
         out.push(' ');
         let is_last = i == line.params.len() - 1;
@@ -332,7 +330,7 @@ pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
         if needs_trailing {
             out.push(':');
         }
-        out.push_str(&strip_crlf(param));
+        out.push_str(param);
     }
     out.push_str("\r\n");
     Ok(out)
@@ -621,28 +619,102 @@ mod codec_tests {
     }
 
     #[test]
-    fn serialize_never_emits_embedded_cr_or_lf() {
-        let line = IrcLine {
-            command: "PRIVMSG".to_string(),
-            params: vec!["#c".to_string(), "hi\r\nQUIT :bye".to_string()],
-            ..Default::default()
-        };
-        let out = serialize_line(&line).unwrap();
-        let body = out.strip_suffix("\r\n").expect("terminator");
-        assert!(!body.contains('\r') && !body.contains('\n'), "got: {out:?}");
+    fn a_control_char_in_the_trailing_param_is_refused_not_silently_stripped() {
+        // Regression (fix round 3): an earlier version of this function
+        // stripped CR/LF from every param, including the trailing one,
+        // so a trailing param like "hi\r\nQUIT :bye" quietly lost its
+        // CR/LF and shipped intact otherwise. There is no representation
+        // for CR/LF/NUL in a param at all -- not even the last one --
+        // so this is refused instead.
+        for text in ["hi\rQUIT :bye", "hi\nQUIT :bye", "hi\0QUIT :bye"] {
+            let line = IrcLine {
+                command: "PRIVMSG".to_string(),
+                params: vec!["#c".to_string(), text.to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                serialize_line(&line),
+                Err(SerializeError::InvalidParam { index: 1 }),
+                "text: {text:?}"
+            );
+        }
     }
 
     #[test]
-    fn serialize_sanitises_a_dirty_command_and_prefix_too() {
+    fn the_same_trailing_param_text_without_a_control_char_round_trips() {
+        // Positive control for the test above.
         let line = IrcLine {
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string(), "hiQUIT :bye".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, "PRIVMSG #c :hiQUIT :bye\r\n");
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.params, vec!["#c", "hiQUIT :bye"]);
+    }
+
+    #[test]
+    fn a_cr_lf_in_the_command_or_prefix_is_refused_not_silently_stripped() {
+        // Regression (fix round 3): an earlier version stripped CR/LF
+        // here too, e.g. turning prefix "evil\r\nQUIT" into "evilQUIT"
+        // and accepting it. Refused instead, like every other field.
+        let bad_prefix = IrcLine {
             prefix: Some("evil\r\nQUIT".to_string()),
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&bad_prefix),
+            Err(SerializeError::InvalidPrefix)
+        );
+
+        let bad_command = IrcLine {
             command: "PRIV\nMSG".to_string(),
             params: vec!["#c".to_string()],
             ..Default::default()
         };
-        let out = serialize_line(&line).unwrap();
-        let body = out.strip_suffix("\r\n").expect("terminator");
-        assert!(!body.contains('\r') && !body.contains('\n'), "got: {out:?}");
+        assert_eq!(
+            serialize_line(&bad_command),
+            Err(SerializeError::InvalidCommand)
+        );
+    }
+
+    #[test]
+    fn a_middle_param_that_is_only_cr_lf_is_refused_not_vanished() {
+        // Regression (fix round 3, reviewer finding): the middle-param
+        // check used to run on the raw param, but the wire got the
+        // strip_crlf'd param -- so `["\r\n", "bar"]` passed validation
+        // (raw "\r\n" has no space and doesn't start with ':') and then
+        // serialised as "FOO  bar", silently dropping a param.
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec!["\r\n".to_string(), "bar".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidParam { index: 0 })
+        );
+    }
+
+    #[test]
+    fn a_middle_param_starting_with_cr_then_a_colon_is_refused_not_reparsed_as_trailing() {
+        // Regression (fix round 3, reviewer finding): raw `"\r:oops"`
+        // doesn't start with ':', so it passed the old middle-param
+        // check, then stripped down to ":oops" -- which serialised as
+        // "FOO :oops bar" and reparses as a single trailing param,
+        // silently merging two params into one.
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec!["\r:oops".to_string(), "bar".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidParam { index: 0 })
+        );
     }
 
     // --- fix round 2: prefix/command/tag-key reshaping, and NUL -------
@@ -819,7 +891,7 @@ mod codec_tests {
             params: vec!["x".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidPrefix));
     }
 
     #[test]
@@ -829,7 +901,7 @@ mod codec_tests {
             params: vec!["x".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidCommand));
     }
 
     #[test]
@@ -839,7 +911,10 @@ mod codec_tests {
             params: vec!["#c".to_string(), "hi\0there".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidParam { index: 1 })
+        );
     }
 
     #[test]
@@ -850,7 +925,12 @@ mod codec_tests {
             params: vec!["x".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidTagKey {
+                key: "bad\0key".to_string()
+            })
+        );
     }
 
     #[test]
@@ -861,7 +941,12 @@ mod codec_tests {
             params: vec!["x".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidTagValue {
+                key: "note".to_string()
+            })
+        );
     }
 
     #[test]
