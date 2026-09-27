@@ -1,13 +1,14 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-26. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-09-27. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
 The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
 (CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
 the channel manifest, centralized channel-token minting) are both merged to
-`v2`** (§5f). Next up: the Signal adapter itself, which is not designed yet.
+`v2`** (§5f), followed by the IRC channel, a reference vehicle for the
+tunnel path (§5h). Signal stays undesigned; the next milestone is not chosen yet.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
