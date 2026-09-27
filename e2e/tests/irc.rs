@@ -270,7 +270,7 @@ async fn ensure_ergo_account(ca_file: &str, nick: &str, password: &str) -> Resul
             password.to_string(),
             vec![],
         ),
-        Duration::from_secs(10),
+        Duration::from_secs(30), // the real logins' budget: a slow Ergo must not fall through to REGISTER
     )
     .await;
     drop(probe);
