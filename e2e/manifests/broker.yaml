@@ -78,6 +78,17 @@
 # `spec.clusterIP` since the catalog here is a static file, not a live
 # lookup) -- proving a tunnel entry can never reach the database directly by
 # IP. `tunnel-postgres-host` names the Service's DNS name instead
+#
+# Task 6 (IRC channel, I3/I17): `irc-ergo` (below) is a `Destination::Tunnel`
+# entry for the real e2e Ergo IRC server (`ergo-ext`, cluster-up.sh), on the
+# SAME off-cluster docker-bridge placement as `tunnel-echo` above and for
+# the identical reason -- `connect.rs::resolve_and_check` denies any
+# in-cluster Pod/Service address at connect time (spec T5), so a positive
+# result needs a target outside both `KUBECLAW_INTERNAL_RANGES` entries.
+# Unlike channel-matrix's credentialled `matrix-client` entry, this
+# adapter's SASL password never touches the broker -- only the minted
+# tunnel token (naming this entry's `id`) does; the broker just relays
+# bytes. See networkpolicy.yaml's matching broker-egress /32:6697 clause
 # (`postgres.kubeclaw-e2e.svc.cluster.local`); restricted-dns.yaml's
 # `kubernetes` CoreDNS plugin resolves that name live off the same Service
 # object, to the SAME pinned ClusterIP -- proving T4's "the target may be a
@@ -208,6 +219,11 @@ data:
           "id": "tunnel-postgres-host",
           "tunnel_host": "postgres.kubeclaw-e2e.svc.cluster.local",
           "tunnel_port": 5432
+        },
+        {
+          "id": "irc-ergo",
+          "tunnel_host": "192.168.58.12",
+          "tunnel_port": 6697
         }
       ]
     }

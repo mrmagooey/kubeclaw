@@ -1,1 +1,7 @@
 /target
+# IRC channel (Task 6): the self-signed CA + server cert cluster-up.sh
+# generates fresh every run for the e2e Ergo server (ergo-ext), plus the
+# Ergo config file it derives from the image's own default.yaml. Never
+# committed -- Task 7's test reads .ergo-tls/ca.pem to create the
+# channel-irc-ca Secret.
+/.ergo-tls

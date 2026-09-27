@@ -11,6 +11,7 @@ FAKE_LLM_CRATE_DIR="reference/fake-llm"
 CAPABILITY_CRATE_DIR="reference/capability-echo"
 CHANNEL_WEB_CRATE_DIR="reference/channel-web"
 CHANNEL_MATRIX_CRATE_DIR="reference/channel-matrix"
+CHANNEL_IRC_CRATE_DIR="reference/channel-irc"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -88,6 +89,12 @@ docker build -t kubeclaw-channel-local:e2e -f "${REPO_ROOT}/reference/channel-lo
 docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 # reference/channel-matrix path-depends on kubeclaw-proto too -- repo root context.
 docker build -t kubeclaw-channel-matrix:e2e -f "${REPO_ROOT}/${CHANNEL_MATRIX_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+# M2f (IRC channel): reference/channel-irc path-depends on kubeclaw-proto,
+# same as channel-matrix/channel-web above -- repo root context. This is a
+# k8s-scheduled image (channel-irc.yaml's Deployment), so it must build
+# here, above the DOCKER_HOST unset below -- unlike kubeclaw-tcp-echo,
+# which is built after the unset because no Pod ever schedules it.
+docker build -t kubeclaw-channel-irc:e2e -f "${REPO_ROOT}/${CHANNEL_IRC_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
@@ -195,6 +202,89 @@ docker rm -f tcp-echo-ext >/dev/null 2>&1 || true
 docker run -d --name tcp-echo-ext \
   --network "${PROFILE}" --ip 192.168.58.11 \
   kubeclaw-tcp-echo:e2e
+
+# IRC channel (I3/I12/I17): `irc-ergo`'s target, on the SAME docker bridge
+# and for the identical "off-cluster, so a Tunnel connect is ever allowed
+# to succeed" reason as tcp-echo-ext above -- see that block's comment.
+# 192.168.58.12 is the next free address after .10 (range-target-ext) and
+# .11 (tcp-echo-ext). This is a REAL ghcr.io/ergochat/ergo server, not a
+# stub, pinned by its multi-arch INDEX digest (verified with `docker buildx
+# imagetools inspect ghcr.io/ergochat/ergo:v2.14.0` against the platform
+# this host's docker actually runs) so the same reference resolves on any
+# architecture, unlike a single-platform manifest digest.
+ERGO_IMAGE="ghcr.io/ergochat/ergo:v2.14.0@sha256:ef4040d18044a53c8c995defb3159018cf2e83030e5db068c3976d9343c826a5"
+echo "== generating a self-signed CA + server cert for the e2e Ergo server (SAN IP:192.168.58.12) =="
+# Git-ignored (e2e/.gitignore) and regenerated fresh every run -- never
+# committed. Task 7's e2e test setup reads ERGO_TLS_DIR/ca.pem to create
+# the channel-irc-ca Secret the adapter mounts (KUBECLAW_IRC_CA_FILE);
+# cluster-up.sh itself does NOT create that Secret (controller ruling).
+ERGO_TLS_DIR="${SCRIPT_DIR}/.ergo-tls"
+rm -rf "${ERGO_TLS_DIR}"
+mkdir -p "${ERGO_TLS_DIR}"
+openssl genrsa -out "${ERGO_TLS_DIR}/ca-key.pem" 2048 >/dev/null 2>&1
+openssl req -x509 -new -nodes -key "${ERGO_TLS_DIR}/ca-key.pem" -sha256 -days 3650 \
+  -subj "/CN=KubeClaw E2E IRC CA" -out "${ERGO_TLS_DIR}/ca.pem" >/dev/null 2>&1
+openssl genrsa -out "${ERGO_TLS_DIR}/privkey.pem" 2048 >/dev/null 2>&1
+openssl req -new -key "${ERGO_TLS_DIR}/privkey.pem" -subj "/CN=192.168.58.12" \
+  -out "${ERGO_TLS_DIR}/server.csr" >/dev/null 2>&1
+openssl x509 -req -in "${ERGO_TLS_DIR}/server.csr" \
+  -CA "${ERGO_TLS_DIR}/ca.pem" -CAkey "${ERGO_TLS_DIR}/ca-key.pem" -CAcreateserial \
+  -out "${ERGO_TLS_DIR}/fullchain.pem" -days 3650 -sha256 \
+  -extfile <(printf "subjectAltName=IP:192.168.58.12") >/dev/null 2>&1
+rm -f "${ERGO_TLS_DIR}/server.csr"
+
+echo "== writing the e2e Ergo config (I12: registration enabled, no email verification) =="
+# Start from Ergo's OWN default.yaml (extracted from the image, not
+# hand-copied into this script) and change the minimum:
+#   - network.name / server.name: cosmetic, but server.name defaults to
+#     "ergo.test", which is confusing sitting next to a real IP-addressed
+#     e2e fixture.
+#   - server.casemapping: "ascii" (default) -> "rfc1459". Verified live
+#     (RPL_ISUPPORT CASEMAPPING=rfc1459, e2e run 2026-09-26) that Ergo
+#     v2.14.0 ships "rfc1459" as a first-class option (its own
+#     default.yaml documents it as one of five: ascii/precis/permissive/
+#     rfc1459/rfc1459-strict) -- an EXACT match for this adapter's own
+#     rfc1459_fold nick comparison (reference/channel-irc/src/lib.rs), not
+#     just an ASCII approximation of it.
+#   - accounts.registration.enabled / .allow-before-connect / .email-
+#     verification.enabled are ALREADY true/true/false in Ergo's own
+#     default.yaml (I12) -- nothing to change there. Likewise the :6697
+#     TLS listener (cert/key: fullchain.pem/privkey.pem, relative to the
+#     image's WORKDIR /ircd) and datastore.path (ircd.db, same directory)
+#     are already exactly what this bind mount provides, so no listeners/
+#     datastore edit is needed either.
+#   - languages.path ("languages", relative) resolves against WORKDIR
+#     /ircd, where our own config/cert/db live, not the image's
+#     /ircd-bin/languages -- the SAME fix the image's own /ircd-bin/run.sh
+#     applies via awk when it generates a config, applied here by hand
+#     since we supply ircd.yaml directly and its own auto-generation path
+#     never runs.
+# account-tag/message-tags (I14) are core IRCv3 capabilities Ergo always
+# advertises -- not configurable, so nothing to set. Verified live via a
+# raw CAP LS 302 against the running server (account-tag and message-tags
+# both present).
+docker run --rm --entrypoint cat "${ERGO_IMAGE}" /ircd-bin/default.yaml > "${ERGO_TLS_DIR}/ircd.yaml"
+sed -i \
+  -e 's/^    name: ErgoTest$/    name: KubeClawE2E/' \
+  -e 's/^    name: ergo\.test$/    name: 192.168.58.12/' \
+  -e 's/casemapping: "ascii"/casemapping: "rfc1459"/' \
+  -e 's/^    path: languages$/    path: \/ircd-bin\/languages/' \
+  "${ERGO_TLS_DIR}/ircd.yaml"
+
+echo "== starting the e2e Ergo IRC server on the profile's docker bridge =="
+# No entrypoint override: the image's own /ircd-bin/run.sh already does
+# exactly what's needed here when /ircd/ircd.yaml pre-exists (skips its own
+# config generation) and /ircd/fullchain.pem+privkey.pem pre-exist ("ergo
+# mkcerts" logs "Preexisting TLS cert and/or key files", verified live, and
+# leaves them alone) -- then `exec ergo run` picks up ./ircd.yaml (its
+# documented default --conf) relative to WORKDIR /ircd. The mount is
+# read-write (not :ro): Ergo writes its datastore (ircd.db) into the same
+# directory on first run.
+docker rm -f ergo-ext >/dev/null 2>&1 || true
+docker run -d --name ergo-ext \
+  --network "${PROFILE}" --ip 192.168.58.12 \
+  -v "${ERGO_TLS_DIR}:/ircd" \
+  "${ERGO_IMAGE}"
 
 echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, capability-echo, network policy =="
 kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"
