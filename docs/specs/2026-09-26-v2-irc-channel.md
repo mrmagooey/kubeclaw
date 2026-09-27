@@ -1,5 +1,8 @@
 # KubeClaw v2 — IRC channel over the local-credential tunnel
 
+> **STATUS: IMPLEMENTED (<fill in the real date at merge time>), merged to `v2`.**
+> See `docs/PROJECT-STATE.md` §5 for the merged state and accepted risks 67-68.
+
 **Branch:** `feat/v2-irc-channel` (from `v2` @ `307f46c`).
 **Authority:** the user chose "IRC via Ergo" in place of Signal for now, after asking "Is there an alternative that can be better tested?" (2026-09-26). Builds on `docs/specs/2026-09-24-v2-m2e-tunnel.md` (piece A: CONNECT tunnel, `credential_mode: local`, TYP_TUNNEL) and `docs/specs/2026-09-26-v2-m2e-allowed-entries.md` (piece B: `allowed_entries`, `channel-token mint`). Designed via auto-develop; three coherence-review rounds, the third returning coherent: true.
 
