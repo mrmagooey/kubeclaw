@@ -140,6 +140,16 @@ impl FakeErgoConn {
             .expect("writing a line to the adapter");
     }
 
+    /// Writes raw bytes with no `\r\n` appended -- used to send a
+    /// deliberately newline-less flood proving the adapter's line reader
+    /// is bounded (see `reconnect_and_backoff.rs`'s max-line-length test).
+    pub async fn write_raw(&mut self, bytes: &[u8]) {
+        self.writer
+            .write_all(bytes)
+            .await
+            .expect("writing raw bytes to the adapter");
+    }
+
     /// Sends a server `PING` and asserts the very next line back is its
     /// `PONG` -- proving the connection loop answers `PING` immediately,
     /// independent of `Registration`'s own state (I9 / Task 2's ruling:

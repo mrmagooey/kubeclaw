@@ -36,8 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel as TonicChannel;
 use tonic::Request;
@@ -177,6 +179,16 @@ impl TurnTargets {
 
 const IRC_PING_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Bounds how many bytes the line reader will buffer while hunting for a
+/// `\n` (see `irc_connection_once`'s use of `LinesCodec::new_with_max_length`
+/// below) -- matches `kubeclaw_channel_irc::MAX_LINE_LEN` (private to that
+/// crate's codec module), the same figure `parse_line`'s own defence-in-depth
+/// length check uses. Without a bound at the READER, a peer that sends bytes
+/// forever without a newline can grow an unbounded buffer and exhaust
+/// memory -- `parse_line`'s cap only runs *after* a whole line has already
+/// been buffered, so it doesn't prevent that on its own.
+const MAX_IRC_LINE_LEN: usize = 8191;
+
 /// A plain or TLS-wrapped IRC byte stream, so `irc_connection_once` has one
 /// concrete type to build a buffered reader/writer over regardless of which
 /// it is. `wrap_tls`'s return type and a raw `TcpStream` share no trait
@@ -280,7 +292,7 @@ async fn irc_connection_once(
         ))
     };
     let (read_half, mut write_half) = tokio::io::split(transport);
-    let mut reader = BufReader::new(read_half).lines();
+    let mut reader = FramedRead::new(read_half, LinesCodec::new_with_max_length(MAX_IRC_LINE_LEN));
 
     let password = read_secret_file(&cfg.password_file, "IRC SASL password")?;
     let mut reg = Registration::new(
@@ -302,9 +314,22 @@ async fn irc_connection_once(
         }
 
         tokio::select! {
-            line = reader.next_line() => {
-                let Some(raw) = line? else {
-                    anyhow::bail!("IRC connection closed by peer");
+            line = reader.next() => {
+                let raw = match line {
+                    Some(Ok(raw)) => raw,
+                    // The reader itself refuses to buffer past MAX_IRC_LINE_LEN
+                    // hunting for a '\n' -- a peer that never sends one hits
+                    // this instead of growing an unbounded String. Never log
+                    // the (possibly huge, possibly adversarial) buffered
+                    // content; the fact that it happened is all that matters.
+                    Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                        anyhow::bail!(
+                            "IRC line exceeded {MAX_IRC_LINE_LEN} bytes without a newline; \
+                             treating the connection as dead (line contents not logged)"
+                        );
+                    }
+                    Some(Err(LinesCodecError::Io(e))) => return Err(e.into()),
+                    None => anyhow::bail!("IRC connection closed by peer"),
                 };
                 last_line_at = tokio::time::Instant::now();
                 let Some(parsed) = parse_line(&raw) else { continue };

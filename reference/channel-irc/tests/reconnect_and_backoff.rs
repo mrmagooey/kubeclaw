@@ -407,3 +407,122 @@ async fn a_502_control_retries_sooner_than_the_401_403_path_does() {
          ordinary ~500ms MIN_BACKOFF instead; measured gap was {gap:?}"
     );
 }
+
+// ---------- bounded line reader (fix round 1): a newline-less flood must
+// disconnect and reconnect, never buffer forever ----------
+
+/// Comfortably larger than `MAX_IRC_LINE_LEN` (8191 in `main.rs`), so the
+/// reader's cap is exceeded partway through, not right at the boundary.
+const FLOOD_BYTES: usize = 64 * 1024;
+/// Bounded generously above the time to send/receive 64 KiB plus one
+/// MIN_BACKOFF (~500ms) reconnect delay -- if the reader really did buffer
+/// forever instead of erroring promptly, this test would time out rather
+/// than hang indefinitely, which is itself part of the proof.
+const FLOOD_RECONNECT_WINDOW: Duration = Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newline_less_flood_disconnects_and_reconnects_instead_of_hanging() {
+    let adapter_bin = support::channel_irc_binary();
+    let ergo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ergo_addr = ergo_listener.local_addr().unwrap();
+    let coordinator_addr = spawn_noop_coordinator().await;
+    let secrets = write_temp_secrets();
+
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://{coordinator_addr}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "irc-flood-test")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &secrets.cred_path)
+        .env("KUBECLAW_BROKER_CONNECT_ADDR", ergo_addr.to_string())
+        .env("KUBECLAW_BROKER_TOKEN_FILE", &secrets.broker_token_path)
+        .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
+        .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_NICK", "kubeclaw")
+        .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
+        .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
+        .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
+        .env("KUBECLAW_IRC_SKIP_TLS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to spawn kubeclaw-channel-irc");
+
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    ergo.complete_registration(&["#kubeclaw"]).await;
+
+    // 64 KiB of 'x', deliberately with no '\n' anywhere -- exactly the
+    // shape that used to grow `BufReader::lines()`'s String without limit.
+    ergo.write_raw(&vec![b'x'; FLOOD_BYTES]).await;
+
+    let reconnected =
+        second_connection_arrives_within(&ergo_listener, FLOOD_RECONNECT_WINDOW).await;
+
+    let _ = adapter.kill().await;
+
+    assert!(
+        reconnected,
+        "expected the adapter to disconnect and reconnect within {FLOOD_RECONNECT_WINDOW:?} \
+         after a newline-less flood exceeding MAX_IRC_LINE_LEN, not hang forever buffering it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_normal_length_line_after_registration_is_processed_without_reconnecting() {
+    // Positive control for the flood test above: an otherwise-identical
+    // setup, differing only in that the fake Ergo sends one ordinary,
+    // well-formed line instead of a newline-less flood. The connection
+    // must survive it (no second CONNECT attempt) and must still be alive
+    // afterward (proved by a direct PING/PONG round trip, not merely the
+    // absence of a reconnect within the window).
+    let adapter_bin = support::channel_irc_binary();
+    let ergo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ergo_addr = ergo_listener.local_addr().unwrap();
+    let coordinator_addr = spawn_noop_coordinator().await;
+    let secrets = write_temp_secrets();
+
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://{coordinator_addr}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "irc-flood-control")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &secrets.cred_path)
+        .env("KUBECLAW_BROKER_CONNECT_ADDR", ergo_addr.to_string())
+        .env("KUBECLAW_BROKER_TOKEN_FILE", &secrets.broker_token_path)
+        .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
+        .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_NICK", "kubeclaw")
+        .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
+        .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
+        .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
+        .env("KUBECLAW_IRC_SKIP_TLS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to spawn kubeclaw-channel-irc");
+
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    ergo.complete_registration(&["#kubeclaw"]).await;
+
+    ergo.write_line("@msgid=cap-ctrl;account=alice :alice!a@h PRIVMSG #kubeclaw :kubeclaw: hello")
+        .await;
+
+    let reconnected =
+        second_connection_arrives_within(&ergo_listener, FLOOD_RECONNECT_WINDOW).await;
+    assert!(
+        !reconnected,
+        "an ordinary line must not be mistaken for a reader-cap violation"
+    );
+
+    // The connection must still be functioning, not merely "not yet
+    // reconnected" -- a genuine hang would also show no second connection
+    // within this window.
+    ergo.expect_ping_answered_immediately("flood-control-liveness")
+        .await;
+
+    let _ = adapter.kill().await;
+}

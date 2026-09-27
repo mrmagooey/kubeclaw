@@ -25,6 +25,15 @@ tokio-rustls = "0.26"
 rustls = "0.23"
 rustls-pemfile = "2"
 webpki-roots = "0.26"
+# Bounds the IRC line reader (main.rs's irc_connection_once): tonic already
+# pulls this crate in transitively (see Cargo.lock), so this is not a new
+# crate in the dependency tree, only a direct declaration of one already
+# present. LinesCodec::new_with_max_length caps how many bytes are buffered
+# hunting for a '\n', unlike AsyncBufReadExt::lines(), which grows its
+# String without limit -- a peer that never sends one could otherwise
+# exhaust memory.
+tokio-util = { version = "0.7", features = ["codec"] }
+tokio-stream = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
