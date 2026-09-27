@@ -112,9 +112,15 @@ async fn main() -> anyhow::Result<()> {
 /// Operator entry point for minting a broker capability token for a
 /// workload the coordinator itself never provisions (a channel or
 /// capability Deployment -- see the ruling above `main`'s dispatch on this
-/// subcommand). Reads the same `KeyRing` file the broker and coordinator
-/// both load, so the token this mints verifies against a running broker
-/// with no further coordination.
+/// subcommand).
+///
+/// B11: this subcommand cannot read `channel_manifest.allowed_entries` --
+/// it opens no database connection by design, running fully offline
+/// against only the keyring file. For a CHANNEL adapter's token, use
+/// `kubeclaw-admin channel-token mint` instead: it is the only path that
+/// enforces a channel type's allowed_entries, at both registration and
+/// mint time. This subcommand remains the only way to mint a token for a
+/// capability Deployment, which has no equivalent allow-list.
 #[derive(Parser, Debug)]
 struct MintWorkloadTokenArgs {
     /// Path to the KeyRing JSON file (the same file `KUBECLAW_KEYRING_PATH`
