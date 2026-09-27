@@ -243,14 +243,18 @@ impl AsyncWrite for IrcTransport {
 /// Also detects a silently dead connection: a peer that stops sending
 /// anything at all (no traffic, not even in response to our own keepalive
 /// PING) is indistinguishable from a live-but-idle one by any single read,
-/// so this bounds how long "no line at all" is tolerated before treating it
-/// as dead and reconnecting -- 3x the ping interval, comfortably past one
-/// missed keepalive round trip.
+/// so `idle_bound` caps how long "no line at all" is tolerated before
+/// treating the connection as dead and reconnecting -- in production this
+/// is 3x the ping interval (comfortably past one missed keepalive round
+/// trip), but it's an independent parameter (not derived internally) so a
+/// test can pin it directly rather than only indirectly via the ping
+/// interval.
 async fn irc_connection_once(
     cfg: &Config,
     inbox_tx: &mpsc::Sender<Inbound>,
     outgoing_rx: &mut mpsc::Receiver<Vec<IrcLine>>,
     ping_interval: Duration,
+    idle_bound: Duration,
     fallback_seq: &AtomicU64,
 ) -> anyhow::Result<()> {
     let token = read_token(&cfg.broker_token_file)?;
@@ -289,7 +293,6 @@ async fn irc_connection_once(
         write_irc_line(&mut write_half, &l).await?;
     }
 
-    let idle_bound = ping_interval.saturating_mul(3);
     let mut last_line_at = tokio::time::Instant::now();
     let mut last_ping_at = tokio::time::Instant::now();
 
@@ -373,21 +376,28 @@ fn rejected_error(rejected: TunnelTokenRejected) -> anyhow::Error {
 /// gRPC link's `backoff_step` but keyed on [`TunnelTokenRejected`] instead
 /// of `tonic::Status::Unauthenticated`. A tunnel-token rejection (401/403)
 /// is the one case with its own fixed, much slower cadence
-/// ([`TOKEN_REJECTED_BACKOFF`]) that never grows -- nothing about a
-/// rejected token resolves itself without an operator re-minting it, so
-/// retrying faster only spams the broker's audit log, and `read_token`
-/// re-reads the token file on every attempt so the very next reconnect
-/// picks up a re-mint with no restart. Any other failure uses the ordinary
-/// doubling backoff up to [`MAX_BACKOFF`]; a clean close resets to
-/// [`MIN_BACKOFF`].
-fn irc_backoff_step(outcome: &anyhow::Result<()>, backoff: Duration) -> (Duration, Duration) {
+/// (`token_rejected_backoff` -- [`TOKEN_REJECTED_BACKOFF`] in production)
+/// that never grows -- nothing about a rejected token resolves itself
+/// without an operator re-minting it, so retrying faster only spams the
+/// broker's audit log, and `read_token` re-reads the token file on every
+/// attempt so the very next reconnect picks up a re-mint with no restart.
+/// Any other failure uses the ordinary doubling backoff up to
+/// [`MAX_BACKOFF`]; a clean close resets to [`MIN_BACKOFF`].
+/// `token_rejected_backoff` is a parameter (not the bare constant) so a
+/// test can pin it to something far shorter than the real 5 minutes and
+/// assert the two paths' timing deterministically.
+fn irc_backoff_step(
+    outcome: &anyhow::Result<()>,
+    backoff: Duration,
+    token_rejected_backoff: Duration,
+) -> (Duration, Duration) {
     let is_token_rejected = outcome
         .as_ref()
         .err()
         .is_some_and(|e| e.downcast_ref::<TunnelTokenRejected>().is_some());
     match outcome {
         Ok(()) => (MIN_BACKOFF, MIN_BACKOFF),
-        Err(_) if is_token_rejected => (TOKEN_REJECTED_BACKOFF, backoff),
+        Err(_) if is_token_rejected => (token_rejected_backoff, backoff),
         Err(_) => (backoff, (backoff * 2).min(MAX_BACKOFF)),
     }
 }
@@ -397,6 +407,8 @@ async fn run_irc_link(
     inbox_tx: mpsc::Sender<Inbound>,
     mut outgoing_rx: mpsc::Receiver<Vec<IrcLine>>,
     ping_interval: Duration,
+    idle_bound: Duration,
+    token_rejected_backoff: Duration,
 ) {
     let fallback_seq = AtomicU64::new(0);
     let mut backoff = MIN_BACKOFF;
@@ -406,13 +418,14 @@ async fn run_irc_link(
             &inbox_tx,
             &mut outgoing_rx,
             ping_interval,
+            idle_bound,
             &fallback_seq,
         )
         .await;
         if let Err(e) = &outcome {
             tracing::warn!(error = %e, "IRC connection dropped, reconnecting");
         }
-        let (delay, next) = irc_backoff_step(&outcome, backoff);
+        let (delay, next) = irc_backoff_step(&outcome, backoff, token_rejected_backoff);
         tokio::time::sleep(delay).await;
         backoff = next;
     }
@@ -535,14 +548,28 @@ async fn main() {
     tracing_subscriber::fmt::init();
     let cfg = Config::from_env();
 
-    // ponytail: test-only seam so the 60s keepalive (I9) doesn't force
-    // every integration test to run for a minute or more; unset in
-    // production, where IRC_PING_INTERVAL's real 60s applies.
+    // ponytail: test-only seams so neither the 60s keepalive (I9) nor the
+    // 5-minute token-rejected backoff (I15) forces an integration test to
+    // run that long; unset in production, where the real defaults apply.
     let ping_interval = std::env::var("KUBECLAW_IRC_PING_INTERVAL_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(IRC_PING_INTERVAL);
+    // The dead-connection bound defaults to 3x the ping interval (see
+    // irc_connection_once's doc comment) but is independently overridable,
+    // so a test can pin it directly instead of only indirectly through the
+    // ping interval.
+    let idle_bound = std::env::var("KUBECLAW_IRC_DEAD_CONNECTION_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| ping_interval.saturating_mul(3));
+    let token_rejected_backoff = std::env::var("KUBECLAW_IRC_TOKEN_REJECTED_BACKOFF_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(TOKEN_REJECTED_BACKOFF);
 
     let (inbox_tx, inbox_rx) = mpsc::channel::<Inbound>(256);
     let (outgoing_tx, outgoing_rx) = mpsc::channel::<Vec<IrcLine>>(256);
@@ -553,6 +580,8 @@ async fn main() {
         inbox_tx,
         outgoing_rx,
         ping_interval,
+        idle_bound,
+        token_rejected_backoff,
     ));
 
     println!(
@@ -781,13 +810,24 @@ mod tests {
     #[test]
     fn a_token_rejection_waits_the_fixed_slow_cadence_and_never_grows() {
         let err: anyhow::Result<()> = Err(rejected_error(TunnelTokenRejected));
-        let (delay1, next1) = irc_backoff_step(&err, MIN_BACKOFF);
+        let (delay1, next1) = irc_backoff_step(&err, MIN_BACKOFF, TOKEN_REJECTED_BACKOFF);
         assert_eq!(delay1, TOKEN_REJECTED_BACKOFF);
         // The carried-forward backoff is untouched by a token rejection --
         // it neither grows past TOKEN_REJECTED_BACKOFF nor resets.
         assert_eq!(next1, MIN_BACKOFF);
-        let (delay2, _) = irc_backoff_step(&err, next1);
+        let (delay2, _) = irc_backoff_step(&err, next1, TOKEN_REJECTED_BACKOFF);
         assert_eq!(delay2, TOKEN_REJECTED_BACKOFF);
+    }
+
+    #[test]
+    fn a_shorter_injected_token_rejected_backoff_is_honoured() {
+        // The parameter (not the bare constant) is what's actually used --
+        // this is what lets an integration test pin it far below the real
+        // 5 minutes and assert deterministically.
+        let err: anyhow::Result<()> = Err(rejected_error(TunnelTokenRejected));
+        let short = Duration::from_millis(300);
+        let (delay, _) = irc_backoff_step(&err, MIN_BACKOFF, short);
+        assert_eq!(delay, short);
     }
 
     #[test]
@@ -796,7 +836,7 @@ mod tests {
         let mut backoff = MIN_BACKOFF;
         let mut delays = Vec::new();
         for _ in 0..8 {
-            let (delay, next) = irc_backoff_step(&ordinary, backoff);
+            let (delay, next) = irc_backoff_step(&ordinary, backoff, TOKEN_REJECTED_BACKOFF);
             delays.push(delay.as_millis() as u64);
             backoff = next;
         }
@@ -807,7 +847,7 @@ mod tests {
     fn a_clean_close_resets_the_irc_backoff() {
         let ok: anyhow::Result<()> = Ok(());
         assert_eq!(
-            irc_backoff_step(&ok, MAX_BACKOFF),
+            irc_backoff_step(&ok, MAX_BACKOFF, TOKEN_REJECTED_BACKOFF),
             (MIN_BACKOFF, MIN_BACKOFF)
         );
     }
