@@ -88,12 +88,17 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- <<WS_RESULT>>
-  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, code
-  tip `7f00840`; was 950 at M2e piece A). One of the ignored
+- **976 workspace tests** (2 ignored), 0 failures across 75 test binaries
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
+  `c5c3f8a` — the last commit touching the workspace crates; was 950 at M2e
+  piece A). One of the ignored
   tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
-- <<E2E_COUNTS>>; <<E2E_RESULT>>
+- **33 e2e tests** across 12 suites: `capability` (2), `context` (1), `egress` (4),
+  `findings` (1), `identity` (3), `matrix` (1), `range_egress` (8), `registry` (1),
+  `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (5, +1 with M2e piece B:
+  the outside-`allowed_entries` refusal), `turn` (3); all 33 passed on 2026-09-26
+  against a freshly brought-up cluster at `9923aaa`
 - New with M2e piece A: the `tunnel` suite — the reference
   adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
   the same entry cannot open a tunnel; a tunnel to the database's real
@@ -975,10 +980,12 @@ operator re-`PUT`s each channel type with a real `allowed_entries` list
 mint` refuses to mint anything for it — fail closed, by design (B2).
 Already-minted tokens are unaffected until they expire.
 
-Verified before merge, at code tip `7f00840`: <<WS_RESULT>>
-(`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`).
-<<E2E_RESULT>>
-Scope: <<SCOPE>>
+Verified before merge: workspace 976 passed, 0 failed, 2 ignored, across 75 test
+binaries at `c5c3f8a` (`scripts/test.sh --workspace --no-fail-fast --
+--test-threads=4`; the two later commits touch only the e2e crate). Full e2e
+suite on a fresh `cluster-up.sh` at `9923aaa`: 33 passed, 0 failed across 12
+suites (2026-09-26); every pre-existing suite stayed green.
+Scope: 17 commits since `v2` @ `7919e8e`, 29 files changed, +4956/-1093.
 
 Deviations and rulings from the ledger:
 - The mint route's B9 freshness re-check calls Task 2's own registration
