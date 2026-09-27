@@ -1,6 +1,6 @@
 # KubeClaw v2 — IRC channel over the local-credential tunnel
 
-> **STATUS: IMPLEMENTED (<fill in the real date at merge time>), merged to `v2`.**
+> **STATUS: IMPLEMENTED (2026-09-27), merged to `v2`.**
 > See `docs/PROJECT-STATE.md` §5 for the merged state and accepted risks 67-68.
 
 **Branch:** `feat/v2-irc-channel` (from `v2` @ `307f46c`).

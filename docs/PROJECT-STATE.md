@@ -89,19 +89,19 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- **<WORKSPACE_TEST_COUNT> workspace tests** (<WORKSPACE_IGNORED_COUNT> ignored), 0 failures across <WORKSPACE_TEST_BINARY_COUNT> test binaries
+- **1118 workspace tests** (2 ignored), 0 failures across 81 test binaries
   (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
-  `<WORKSPACE_GATE_COMMIT_SHA>` — the last commit touching the workspace crates; was 976 at M2e
+  `bdbf978` — the last commit touching the workspace crates; was 976 at M2e
   piece B). One of the ignored
   tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
-- **<E2E_TEST_COUNT> e2e tests** across 13 suites: `capability` (2), `context` (1), `egress` (4),
+- **34 e2e tests** across 13 suites: `capability` (2), `context` (1), `egress` (4),
   `findings` (1), `identity` (3), `irc` (1, tunnel_audit proof plus the I6
   anonymous-denied negative alongside the linked-user positive, in one
   `#[test]`), `matrix` (1), `range_egress` (8), `registry` (1),
   `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (5, +1 with M2e piece B:
-  the outside-`allowed_entries` refusal), `turn` (3); all <E2E_TEST_COUNT> passed on
-  <E2E_GATE_DATE> against a freshly brought-up cluster at `<E2E_GATE_COMMIT_SHA>`
+  the outside-`allowed_entries` refusal), `turn` (3); all 34 passed on
+  2026-09-27 against a freshly brought-up cluster at `bdbf978`
 - New with M2e piece A: the `tunnel` suite — the reference
   adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
   the same entry cannot open a tunnel; a tunnel to the database's real
@@ -1056,8 +1056,8 @@ Deviations and rulings from the ledger:
   e2e reseeds above stayed raw SQL instead of moving to a JSON `PUT`.
 
 ### 5h. IRC channel — reference vehicle, merged to `v2`
-`docs/specs/2026-09-26-v2-irc-channel.md`, all tasks, merged to `v2` at
-`<IRC_MERGE_COMMIT_SHA>`. A hand-written IRC client (`reference/channel-irc`,
+`docs/specs/2026-09-26-v2-irc-channel.md`, all tasks, merged to `v2`.
+A hand-written IRC client (`reference/channel-irc`,
 no `irc` crate dependency) reaches a real Ergo server through the same
 CONNECT-tunnel path M2e built (`credential_mode: local`, a `TYP_TUNNEL`
 token minted per connect via `kubeclaw-admin channel-token mint` for a new
@@ -1077,11 +1077,11 @@ by moving `send_start` to the top of `run_turn_body`; regression test
 `crates/coordinator/tests/turn_loop.rs`
 (`a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_end`).
 
-Verified before merge: workspace <WORKSPACE_TEST_COUNT> passed, 0 failed,
-<WORKSPACE_IGNORED_COUNT> ignored, across <WORKSPACE_TEST_BINARY_COUNT> test
-binaries at `<WORKSPACE_GATE_COMMIT_SHA>`. Full e2e suite on a fresh
-`cluster-up.sh`: <E2E_TEST_COUNT> passed, 0 failed across 13 suites at
-`<E2E_GATE_COMMIT_SHA>`; every pre-existing suite stayed green.
+Verified before merge: workspace 1118 passed, 0 failed,
+2 ignored, across 81 test
+binaries at `bdbf978`. Full e2e suite on a fresh
+`cluster-up.sh`: 34 passed, 0 failed across 13 suites at
+`bdbf978`; every pre-existing suite stayed green.
 
 ---
 
