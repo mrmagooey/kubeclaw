@@ -1931,6 +1931,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "kubeclaw-proto",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",

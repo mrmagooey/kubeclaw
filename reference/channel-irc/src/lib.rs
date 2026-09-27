@@ -2245,3 +2245,595 @@ mod splitting_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// Task 3: the CONNECT handshake to the broker + TLS-over-tunnel connector
+// (I3, I5, I15). Transport-only -- no dependency on this file's codec,
+// state-machine, or line-splitting logic above.
+// ---------------------------------------------------------------------
+
+/// The broker's capability-token header
+/// (`crates/broker/src/connect.rs`'s `kubeclaw_proto::TOKEN_HEADER`,
+/// copied as a local literal rather than imported -- this crate is a
+/// reference vehicle standing in for a third-party adapter author, who
+/// only has the published wire contract, not our internal crates; same
+/// reason `reference/channel-local` keeps its own copy).
+const TUNNEL_TOKEN_HEADER: &str = "x-kubeclaw-token";
+
+/// I3: the raw CONNECT request this adapter sends the broker, copied in
+/// shape from `reference/channel-local::connect_request` (that crate is
+/// bin-only, no library to depend on).
+fn connect_request_line(authority: &str, token: &str) -> String {
+    format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{TUNNEL_TOKEN_HEADER}: {token}\r\n\r\n"
+    )
+}
+
+enum StatusClass {
+    Denied(u16),
+    Error(String),
+}
+
+/// I15: a 401/403 is the ONE denial class that means "the token itself is
+/// bad" -- everything else (404 unknown entry, 5xx operational) is a
+/// different failure this function does not special-case. The one public
+/// name for this check -- no `_pub` twin.
+pub fn is_auth_rejection(status: u16) -> bool {
+    matches!(status, 401 | 403)
+}
+
+/// Classifies a non-200, non-auth-rejection CONNECT status as an explicit
+/// refusal (`4xx`, `Denied`) or an operational failure (everything else --
+/// `5xx`, or any other range) that a caller must not treat as a denial.
+/// `connect_through_tunnel` intercepts 401/403 via [`is_auth_rejection`]
+/// before this function ever sees them (see [`ConnectOutcome::TokenRejected`]).
+fn classify_status(code: u16) -> StatusClass {
+    if (400..500).contains(&code) {
+        StatusClass::Denied(code)
+    } else {
+        StatusClass::Error(format!("unexpected CONNECT status {code}"))
+    }
+}
+
+fn parse_status_line(resp: &str) -> Option<u16> {
+    resp.lines().next()?.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// A CONNECT response's header block (status line + any other headers)
+/// must arrive within this many bytes of a `\r\n\r\n` terminator or the
+/// handshake gives up -- bounds how much of a pathological or malicious
+/// response `connect_through_tunnel` will ever buffer while hunting for
+/// the terminator.
+const MAX_HEADER_BYTES: usize = 8192;
+
+/// The bound on every network step of the handshake: dialing the broker,
+/// and reading its CONNECT response header, byte by byte.
+const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// I5/I15: reads the capability token fresh on EVERY connect attempt --
+/// never cached -- so an operator re-minting the token file (e.g. after
+/// `kubeclaw-admin channel-token mint`) takes effect on the adapter's next
+/// reconnect with no restart required. Never logs the value.
+pub fn read_token(path: &str) -> anyhow::Result<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| anyhow::anyhow!("reading capability token at {path}: {e}"))
+}
+
+/// I15: the sole broker-CONNECT outcome meaning "the token itself is bad"
+/// (401/403) -- distinct from an ordinary [`ConnectOutcome::Denied`] (e.g.
+/// a 404 unknown catalog entry) or [`ConnectOutcome::Error`] (a 5xx
+/// operational failure), so Task 5's reconnect loop can log the one
+/// actionable message below and back off at [`TOKEN_REJECTED_BACKOFF`]
+/// instead of retrying tightly. Carries no fields -- in particular, never
+/// the token or the numeric status -- so neither its `Display` nor its
+/// `Debug` can ever leak anything secret.
+#[derive(Debug)]
+pub struct TunnelTokenRejected;
+
+impl std::fmt::Display for TunnelTokenRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tunnel token rejected — re-mint with kubeclaw-admin channel-token mint"
+        )
+    }
+}
+
+impl std::error::Error for TunnelTokenRejected {}
+
+/// I15: the capped, slow rate Task 5's reconnect loop backs off to after a
+/// [`ConnectOutcome::TokenRejected`] -- deliberately much looser than an
+/// ordinary transient-failure retry, since nothing about a rejected token
+/// resolves itself without an operator re-minting it.
+pub const TOKEN_REJECTED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The three-way outcome of [`connect_through_tunnel`], consumed by
+/// Task 5's reconnect loop.
+pub enum ConnectOutcome {
+    /// The CONNECT upgraded (status 200); the tunnel stream follows.
+    Ok(tokio::net::TcpStream),
+    /// An explicit, non-token refusal (e.g. 404 unknown catalog entry).
+    Denied(u16),
+    /// I15: the token itself was refused (401/403) -- see
+    /// [`TunnelTokenRejected`].
+    TokenRejected(TunnelTokenRejected),
+    /// Anything else: a 5xx, a malformed response, or a transport
+    /// failure. Never logs the token.
+    Error(String),
+}
+
+/// The CONNECT handshake (I3), copied in shape from
+/// `reference/channel-local`'s `run_probe`/`read_connect_response` (that
+/// crate is bin-only, no library to depend on) but returning the raw,
+/// upgraded `TcpStream` on success instead of echoing a test payload --
+/// this adapter continues past the upgrade into `wrap_tls`, it does not
+/// prove the tunnel and stop.
+///
+/// Unlike `reference/channel-local`'s chunked read (which must capture
+/// and replay any tunnel bytes it over-reads past the header terminator),
+/// this reads the header ONE BYTE at a time: the read never consumes
+/// anything past the final byte of `\r\n\r\n`, so whatever the peer sends
+/// next (the start of the TLS handshake `wrap_tls` performs) stays
+/// buffered in the socket for the next reader rather than needing to be
+/// captured here and handed back out-of-band. The header block is a few
+/// dozen bytes, so the extra syscalls cost nothing that matters -- this
+/// runs once per (re)connect, never on a hot path.
+pub async fn connect_through_tunnel(
+    broker_addr: &str,
+    tunnel_target: &str,
+    token: &str,
+) -> ConnectOutcome {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut sock = match tokio::time::timeout(
+        HANDSHAKE_STEP_TIMEOUT,
+        tokio::net::TcpStream::connect(broker_addr),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return ConnectOutcome::Error(format!("connecting to broker: {e}")),
+        Err(_) => return ConnectOutcome::Error("timed out connecting to broker".to_string()),
+    };
+
+    let req = connect_request_line(tunnel_target, token);
+    if let Err(e) = sock.write_all(req.as_bytes()).await {
+        return ConnectOutcome::Error(format!("sending CONNECT request: {e}"));
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    let status = loop {
+        match tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, sock.read(&mut byte)).await {
+            Ok(Ok(0)) => {
+                return ConnectOutcome::Error(
+                    "broker closed the connection with no response".to_string(),
+                )
+            }
+            Ok(Ok(_)) => buf.push(byte[0]),
+            Ok(Err(e)) => return ConnectOutcome::Error(format!("reading CONNECT response: {e}")),
+            Err(_) => {
+                return ConnectOutcome::Error("timed out reading CONNECT response".to_string())
+            }
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return ConnectOutcome::Error(format!(
+                "CONNECT response header exceeded {MAX_HEADER_BYTES} bytes without a blank line"
+            ));
+        }
+        if buf.ends_with(b"\r\n\r\n") {
+            let header_text = String::from_utf8_lossy(&buf).to_string();
+            break match parse_status_line(&header_text) {
+                Some(s) => s,
+                None => {
+                    return ConnectOutcome::Error(format!(
+                        "unparseable CONNECT response: {header_text:?}"
+                    ))
+                }
+            };
+        }
+    };
+
+    match status {
+        200 => ConnectOutcome::Ok(sock),
+        code if is_auth_rejection(code) => ConnectOutcome::TokenRejected(TunnelTokenRejected),
+        code => match classify_status(code) {
+            StatusClass::Denied(c) => ConnectOutcome::Denied(c),
+            StatusClass::Error(detail) => ConnectOutcome::Error(detail),
+        },
+    }
+}
+
+/// I3: TLS inside the tunnel, verifying certificates always -- there is no
+/// code path in this function that reaches `dangerous()`. A custom CA
+/// (`ca_file`, `KUBECLAW_IRC_CA_FILE`) is parsed with `rustls-pemfile`
+/// into a fresh `RootCertStore`; an unset `ca_file` uses
+/// `webpki_roots::TLS_SERVER_ROOTS`.
+///
+/// `sni_host` is the config-supplied verification name and may be an IP
+/// address (the e2e Ergo cert's SAN is the IP `192.168.58.12`, not a DNS
+/// name) -- parsed explicitly as one when it is one, rather than relying
+/// on `ServerName`'s own string-parsing fallback, so an IP literal always
+/// verifies against the cert's IP SAN.
+pub async fn wrap_tls(
+    stream: tokio::net::TcpStream,
+    sni_host: &str,
+    ca_file: Option<&str>,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let mut roots = rustls::RootCertStore::empty();
+    match ca_file {
+        Some(path) => {
+            let pem = std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("reading IRC CA file at {path}: {e}"))?;
+            let mut reader = pem.as_slice();
+            for cert in rustls_pemfile::certs(&mut reader) {
+                roots.add(cert.map_err(|e| anyhow::anyhow!("parsing IRC CA file: {e}"))?)?;
+            }
+        }
+        None => {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_name: rustls::pki_types::ServerName<'static> =
+        match sni_host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.into(),
+            Err(_) => rustls::pki_types::ServerName::try_from(sni_host.to_string())
+                .map_err(|e| anyhow::anyhow!("invalid TLS server name {sni_host:?}: {e}"))?,
+        };
+    connector
+        .connect(server_name, stream)
+        .await
+        .map_err(|e| anyhow::anyhow!("TLS handshake with {sni_host} failed: {e}"))
+}
+
+#[cfg(test)]
+mod tunnel_unit_tests {
+    use super::*;
+
+    #[test]
+    fn connect_request_line_carries_the_authority_and_token_header() {
+        let req = connect_request_line("192.168.58.12:6697", "tok.abc");
+        assert!(req.starts_with("CONNECT 192.168.58.12:6697 HTTP/1.1\r\n"));
+        assert!(req.contains("x-kubeclaw-token: tok.abc\r\n"));
+        assert!(req.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn classify_status_maps_4xx_to_denied_and_5xx_to_error() {
+        assert!(matches!(classify_status(401), StatusClass::Denied(401)));
+        assert!(matches!(classify_status(403), StatusClass::Denied(403)));
+        // Positive control: 200 is neither -- callers check for it before
+        // ever calling classify_status.
+        assert!(matches!(classify_status(502), StatusClass::Error(_)));
+        assert!(matches!(classify_status(503), StatusClass::Error(_)));
+    }
+
+    #[test]
+    fn is_auth_rejection_is_true_only_for_401_and_403() {
+        // I15: distinguishes the "re-mint the token" case from every
+        // other denial.
+        assert!(is_auth_rejection(401));
+        assert!(is_auth_rejection(403));
+        assert!(!is_auth_rejection(404));
+        assert!(!is_auth_rejection(400));
+    }
+
+    #[test]
+    fn token_rejected_display_is_the_exact_actionable_message() {
+        let err = TunnelTokenRejected;
+        assert_eq!(
+            err.to_string(),
+            "tunnel token rejected — re-mint with kubeclaw-admin channel-token mint"
+        );
+    }
+
+    #[test]
+    fn read_token_re_reads_the_file_each_call_not_a_cached_copy() {
+        // I5/I15 regression test: `read_token` must never memoise --
+        // this is what lets an operator re-mint the token file and have
+        // it picked up on the very next connect attempt with no restart.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "first\n").unwrap();
+        assert_eq!(read_token(path.to_str().unwrap()).unwrap(), "first");
+        std::fs::write(&path, "second\n").unwrap();
+        assert_eq!(read_token(path.to_str().unwrap()).unwrap(), "second");
+    }
+}
+
+#[cfg(test)]
+mod tunnel_integration_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A bare TCP listener that answers every CONNECT with a fixed
+    /// status, then (only for 200) becomes a byte-echo -- exactly the
+    /// shape `reference/channel-local`'s own unit tests fake the broker
+    /// with.
+    async fn fake_broker_answering(
+        status_line: &'static str,
+        echo_after_upgrade: bool,
+    ) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(status_line.as_bytes()).await.unwrap();
+            if echo_after_upgrade {
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_200_response_yields_an_ok_stream_that_carries_bytes() {
+        // Positive control for the 401/403 test below.
+        let addr = fake_broker_answering("HTTP/1.1 200 OK\r\n\r\n", true).await;
+        match connect_through_tunnel(&addr.to_string(), "192.168.58.12:6697", "tok").await {
+            ConnectOutcome::Ok(mut stream) => {
+                stream.write_all(b"ping").await.unwrap();
+                let mut buf = [0u8; 4];
+                stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+            }
+            _ => panic!("expected Ok, got a different outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_and_a_403_both_yield_the_distinct_token_rejected_outcome() {
+        // I15: the fake broker returns exactly what a real broker's
+        // `crates/broker/src/connect.rs` returns for a bad/expired
+        // token. See the test above for the 200 positive control.
+        let addr = fake_broker_answering("HTTP/1.1 401 Unauthorized\r\n\r\n", false).await;
+        match connect_through_tunnel(&addr.to_string(), "192.168.58.12:6697", "tok").await {
+            ConnectOutcome::TokenRejected(_) => {}
+            _ => panic!("expected TokenRejected for a 401"),
+        }
+
+        let addr2 = fake_broker_answering("HTTP/1.1 403 Forbidden\r\n\r\n", false).await;
+        match connect_through_tunnel(&addr2.to_string(), "192.168.58.12:6697", "tok").await {
+            ConnectOutcome::TokenRejected(_) => {}
+            _ => panic!("expected TokenRejected for a 403"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_rejected_outcome_never_carries_the_token_in_display_or_debug() {
+        // I5/security: the bearer token must never appear in logs, Debug
+        // output, or error text -- proven here against the exact value
+        // this connect attempt was made with.
+        let addr = fake_broker_answering("HTTP/1.1 403 Forbidden\r\n\r\n", false).await;
+        let secret_token = "tok.super.secret.value.12345";
+        match connect_through_tunnel(&addr.to_string(), "192.168.58.12:6697", secret_token).await {
+            ConnectOutcome::TokenRejected(err) => {
+                let display = err.to_string();
+                let debug = format!("{err:?}");
+                assert!(!display.contains(secret_token));
+                assert!(!debug.contains(secret_token));
+                assert_eq!(
+                    display,
+                    "tunnel token rejected — re-mint with kubeclaw-admin channel-token mint"
+                );
+            }
+            _ => panic!("expected TokenRejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_404_yields_denied_not_token_rejected() {
+        // Distinguishes an ordinary denial (unknown catalog entry) from
+        // I15's token-specific rejection -- both are 4xx, but only
+        // 401/403 mean "the token is bad".
+        let addr = fake_broker_answering("HTTP/1.1 404 Not Found\r\n\r\n", false).await;
+        match connect_through_tunnel(&addr.to_string(), "192.168.58.12:6697", "tok").await {
+            ConnectOutcome::Denied(404) => {}
+            _ => panic!("expected Denied(404)"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_503_yields_error_not_denied() {
+        // An operational failure, never a policy refusal -- same
+        // distinction reference/channel-local's own classify_non_200
+        // test pins.
+        let addr = fake_broker_answering("HTTP/1.1 503 Service Unavailable\r\n\r\n", false).await;
+        match connect_through_tunnel(&addr.to_string(), "192.168.58.12:6697", "tok").await {
+            ConnectOutcome::Error(detail) => assert!(detail.contains("503")),
+            _ => panic!("expected Error, got a different outcome"),
+        }
+    }
+
+    // -- TLS-over-tunnel (I3) --------------------------------------------
+
+    fn write_temp_pem(dir: &tempfile::TempDir, name: &str, pem: &str) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, pem).unwrap();
+        path
+    }
+
+    fn build_server_config(
+        cert: &rcgen::Certificate,
+        key_pair: &rcgen::KeyPair,
+    ) -> rustls::ServerConfig {
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap()
+    }
+
+    /// A real (in-process) TLS server, generated fresh per test with an
+    /// IP SAN of `127.0.0.1` -- the loopback address every fake broker in
+    /// this module binds to. Echoes whatever it receives post-handshake.
+    async fn spawn_tls_echo_server(server_config: rustls::ServerConfig) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+        tokio::spawn(async move {
+            let (sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let mut tls = match acceptor.accept(sock).await {
+                Ok(tls) => tls,
+                // The two negative tests never get this far on the
+                // client side (the client's own verification fails
+                // first); a failed server-side accept is a no-op here.
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 1024];
+            loop {
+                match tls.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if tls.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    /// A fake broker that answers 200, then becomes a raw byte pipe to
+    /// `backend_addr` -- modeling the real broker's byte-opaque tunnel
+    /// passthrough (T9: "the broker sees an opaque TLS session it cannot
+    /// inspect") in front of the TLS server above.
+    async fn fake_broker_forwarding_to(
+        status_line: &'static str,
+        backend_addr: std::net::SocketAddr,
+    ) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut client_sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 1024];
+            if client_sock.read(&mut buf).await.is_err() {
+                return;
+            }
+            if client_sock.write_all(status_line.as_bytes()).await.is_err() {
+                return;
+            }
+            let mut backend = match tokio::net::TcpStream::connect(backend_addr).await {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut backend).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn tls_over_the_tunnel_succeeds_with_the_matching_ca_and_round_trips_bytes() {
+        // Positive control for both negative tests below.
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let backend_addr = spawn_tls_echo_server(build_server_config(&cert, &key_pair)).await;
+        let broker_addr = fake_broker_forwarding_to("HTTP/1.1 200 OK\r\n\r\n", backend_addr).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_temp_pem(&dir, "ca.pem", &cert.pem());
+
+        let stream = match connect_through_tunnel(
+            &broker_addr.to_string(),
+            "irc.internal:6697",
+            "tok",
+        )
+        .await
+        {
+            ConnectOutcome::Ok(stream) => stream,
+            _ => panic!("expected Ok"),
+        };
+        let mut tls = wrap_tls(stream, "127.0.0.1", Some(ca_path.to_str().unwrap()))
+            .await
+            .expect("handshake with the matching CA and correct name must succeed");
+        tls.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[tokio::test]
+    async fn tls_over_the_tunnel_fails_with_the_wrong_ca() {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let backend_addr = spawn_tls_echo_server(build_server_config(&cert, &key_pair)).await;
+        let broker_addr = fake_broker_forwarding_to("HTTP/1.1 200 OK\r\n\r\n", backend_addr).await;
+
+        // A different self-signed cert as the trusted root -- not the
+        // one the server actually presents.
+        let wrong = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_temp_pem(&dir, "wrong-ca.pem", &wrong.cert.pem());
+
+        let stream = match connect_through_tunnel(
+            &broker_addr.to_string(),
+            "irc.internal:6697",
+            "tok",
+        )
+        .await
+        {
+            ConnectOutcome::Ok(stream) => stream,
+            _ => panic!("expected Ok"),
+        };
+        let result = wrap_tls(stream, "127.0.0.1", Some(ca_path.to_str().unwrap())).await;
+        assert!(
+            result.is_err(),
+            "expected the handshake to fail against a CA that never signed the server's cert"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_over_the_tunnel_fails_with_the_wrong_server_name() {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let backend_addr = spawn_tls_echo_server(build_server_config(&cert, &key_pair)).await;
+        let broker_addr = fake_broker_forwarding_to("HTTP/1.1 200 OK\r\n\r\n", backend_addr).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = write_temp_pem(&dir, "ca.pem", &cert.pem());
+
+        let stream = match connect_through_tunnel(
+            &broker_addr.to_string(),
+            "irc.internal:6697",
+            "tok",
+        )
+        .await
+        {
+            ConnectOutcome::Ok(stream) => stream,
+            _ => panic!("expected Ok"),
+        };
+        // The cert's only SAN is 127.0.0.1; 127.0.0.2 must not verify
+        // against it even though it's signed by the very CA we trust.
+        let result = wrap_tls(stream, "127.0.0.2", Some(ca_path.to_str().unwrap())).await;
+        assert!(
+            result.is_err(),
+            "expected the handshake to fail for a server name outside the cert's SAN list"
+        );
+    }
+}
