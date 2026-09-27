@@ -45,7 +45,7 @@
 //!    way `registry_authz_dod.rs`'s own test body does directly (seed a
 //!    local admin via `kubeclaw-store seed`, then `kubeclaw-admin login`).
 //! 5. **Token minting.** The positive-path token is minted through the real
-//!    admin surface (T18: `kubeclaw-admin tunnel-token mint
+//!    admin surface (T18, piece B: `kubeclaw-admin channel-token mint
 //!    --credential-out <file>`), against a throwaway `credential_mode:
 //!    local` channel type this suite registers itself via `registry put
 //!    channel` (the real production write path, not `seed-e2e-fixture`) and
@@ -129,7 +129,7 @@ const ADMIN_PASSWORD: &str = "tunnel-correct-horse-battery";
 /// Sha256 of the empty string -- a well-formed-looking but meaningless
 /// digest, the same convention `registry_authz_dod.rs`'s own `REAL_DIGEST`
 /// uses for a channel manifest's `image`, which nothing in this suite ever
-/// pulls or runs (the channel type row exists only so the admin tunnel-token
+/// pulls or runs (the channel type row exists only so the admin channel-token
 /// mint route's `credential_mode` check has something to read).
 const FAKE_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -437,7 +437,7 @@ fn register_local_channel_type(
 }
 
 /// Mints a real `TYP_TUNNEL` token through the coordinator's admin surface
-/// (T18: `kubeclaw-admin tunnel-token mint --credential-out <file>`) --
+/// (T18, piece B: `kubeclaw-admin channel-token mint --credential-out <file>`) --
 /// exactly how a real `credential_mode: local` adapter obtains one (T11),
 /// never `KeyRing::mint`.
 ///
