@@ -158,6 +158,11 @@ fn contains_nul(s: &str) -> bool {
 /// a line over [`MAX_LINE_LEN`] bytes; a line containing an embedded NUL;
 /// or a line containing a CR/LF anywhere other than as that single
 /// trailing terminator (a smuggled second line).
+///
+/// Tokenises on the space character (`0x20`) only, never on other
+/// Unicode/ASCII whitespace (tab, vertical tab, ...) -- IRC's grammar
+/// uses space as the sole param separator, and a tab or similar inside a
+/// param is ordinary, legal content that must survive the round trip.
 pub fn parse_line(raw: &str) -> Option<IrcLine> {
     if raw.len() > MAX_LINE_LEN {
         return None;
@@ -174,7 +179,7 @@ pub fn parse_line(raw: &str) -> Option<IrcLine> {
         return None;
     }
 
-    let mut rest = content.trim_start();
+    let mut rest = content.trim_start_matches(' ');
     if rest.is_empty() {
         return None;
     }
@@ -195,14 +200,14 @@ pub fn parse_line(raw: &str) -> Option<IrcLine> {
                 }
             }
         }
-        rest = after.trim_start();
+        rest = after.trim_start_matches(' ');
     }
 
     let mut prefix = None;
     if let Some(prefix_rest) = rest.strip_prefix(':') {
         let (p, after) = prefix_rest.split_once(' ').unwrap_or((prefix_rest, ""));
         prefix = Some(p.to_string());
-        rest = after.trim_start();
+        rest = after.trim_start_matches(' ');
     }
 
     if rest.is_empty() {
@@ -228,7 +233,7 @@ pub fn parse_line(raw: &str) -> Option<IrcLine> {
         } else {
             params.push(word.to_string());
         }
-        remaining = after.trim_start();
+        remaining = after.trim_start_matches(' ');
     }
 
     if command.is_empty() {
@@ -959,5 +964,143 @@ mod codec_tests {
             params: vec!["#c".to_string(), "hi there".to_string()],
         };
         assert!(serialize_line(&line).is_ok());
+    }
+
+    // --- fix round 4: parser must split/trim on ' ' only --------------
+
+    #[test]
+    fn a_middle_param_that_is_a_tab_round_trips() {
+        // Regression: `parse_line` used `.trim_start()` after every
+        // split, which strips *all* Unicode whitespace, not just the
+        // space character that's the actual IRC delimiter. A middle
+        // param of exactly "\t" doesn't need trailing-encoding (no
+        // space, doesn't start with ':'), so it serialised fine as
+        // `FOO \t bar` -- but re-parsing then ate the tab (and the
+        // space after it) as if they were both delimiter whitespace,
+        // silently dropping the "\t" param and yielding `["bar"]`.
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec!["\t".to_string(), "bar".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, "FOO \t bar\r\n");
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.params, vec!["\t", "bar"]);
+    }
+
+    #[test]
+    fn a_trailing_param_that_is_a_vertical_tab_round_trips() {
+        // Same class of bug as above, in the last position and with a
+        // different non-space whitespace byte (0x0B).
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec!["bar".to_string(), "\x0b".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, "FOO bar \x0b\r\n");
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.params, vec!["bar", "\x0b"]);
+    }
+
+    /// Every value built from 0, 1, or 2 concatenated pieces of a small
+    /// alphabet of characters known to be tricky for a line-oriented
+    /// wire protocol: the delimiter (space), the trailing-param marker
+    /// (`:`), tag-escaping metacharacters (`\`, `;`, `=`), whitespace
+    /// that is *not* the delimiter (tab, vertical tab), the three bytes
+    /// with no representation outside tag values (NUL, CR, LF), a plain
+    /// ASCII letter, and a non-ASCII letter. 1 + 13 + 13*13 = 183 values
+    /// (with some duplicates, which cost nothing but a few redundant
+    /// checks).
+    fn tricky_values() -> Vec<String> {
+        const ALPHABET: [&str; 13] = [
+            "", " ", ":", "\t", "\x0b", "a", "é", ";", "=", "\\", "\r", "\n", "\0",
+        ];
+        let mut values = vec![String::new()];
+        for a in ALPHABET {
+            values.push(a.to_string());
+        }
+        for a in ALPHABET {
+            for b in ALPHABET {
+                values.push(format!("{a}{b}"));
+            }
+        }
+        values
+    }
+
+    /// The one invariant `serialize_line`/`parse_line` must never break:
+    /// either serialisation refuses the line outright, or the line it
+    /// produces reparses back to bit-for-bit the same `IrcLine`. Panics
+    /// (rather than returning a bool) so a failure names the exact
+    /// input and the mismatching wire text.
+    fn assert_round_trips_or_refuses(line: &IrcLine) {
+        if let Ok(serialized) = serialize_line(line) {
+            let parsed = parse_line(&serialized).unwrap_or_else(|| {
+                panic!("serialised to an unparsable line: {serialized:?} from {line:?}")
+            });
+            assert_eq!(
+                &parsed, line,
+                "round-trip mismatch; serialised: {serialized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_tricky_value_round_trips_or_is_refused_in_every_field() {
+        // Mechanical version of the hand-written regressions above (and
+        // in fix rounds 1-3): rather than trusting that every reshaping
+        // bug has been found by hand, enumerate a broad set of tricky
+        // values into every param position of every param-list length
+        // 1-3, plus the prefix, a tag key, and a tag value, one field at
+        // a time (other fields held to an inert baseline), and check
+        // the round-trip invariant on every one of them.
+        let values = tricky_values();
+
+        // Every param list of length 1-3, varying one position at a
+        // time over every tricky value.
+        for len in 1..=3usize {
+            for pos in 0..len {
+                for v in &values {
+                    let mut params = vec!["x".to_string(); len];
+                    params[pos] = v.clone();
+                    assert_round_trips_or_refuses(&IrcLine {
+                        command: "FOO".to_string(),
+                        params,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        // The prefix, on its own.
+        for v in &values {
+            assert_round_trips_or_refuses(&IrcLine {
+                prefix: Some(v.clone()),
+                command: "FOO".to_string(),
+                params: vec!["x".to_string()],
+                ..Default::default()
+            });
+        }
+
+        // A tag key, on its own (value held to a safe baseline).
+        for v in &values {
+            assert_round_trips_or_refuses(&IrcLine {
+                tags: BTreeMap::from([(v.clone(), "v".to_string())]),
+                command: "FOO".to_string(),
+                params: vec!["x".to_string()],
+                ..Default::default()
+            });
+        }
+
+        // A tag value, on its own (key held to a safe baseline).
+        for v in &values {
+            assert_round_trips_or_refuses(&IrcLine {
+                tags: BTreeMap::from([("k".to_string(), v.clone())]),
+                command: "FOO".to_string(),
+                params: vec!["x".to_string()],
+                ..Default::default()
+            });
+        }
     }
 }
