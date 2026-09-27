@@ -57,6 +57,58 @@ const TOKEN_TTL: Duration = Duration::from_secs(300);
 /// failed turn.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Bounded retry for the request/response-status phase only (architecture
+/// spec §7.2's failure-mode table: "LLM 429 / overload -> bounded retry
+/// with backoff, then a turn error to the channel"). This never touches an
+/// already-returned stream -- retrying mid-stream would re-send the whole
+/// request and duplicate whatever text/tool-calls the turn loop already
+/// saw, which is worse than just failing the turn.
+///
+/// 3 retries (4 attempts total): small on purpose. `RETRY_BASE_DELAY`
+/// doubles each attempt (250ms, 500ms, 1s), so exhausting every retry
+/// against a provider that never recovers costs under 2s of real backoff
+/// before this bails out to `run_turn`'s existing "turn error to the
+/// channel" path -- there's no separate sleep-injection seam because the
+/// constants are already small enough for a unit test to eat directly.
+const MAX_RETRIES: u32 = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+/// Caps both the exponential backoff above AND a provider-supplied
+/// `retry-after` header -- a broker or upstream asking for an hour-long
+/// wait is not a request this coordinator process can honour without
+/// wedging every other schedule behind it the same way `REQUEST_TIMEOUT`'s
+/// doc comment describes.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// True for the statuses architecture spec §7.2 names as transient
+/// ("LLM 429 / overload"): rate-limited, Anthropic's own 529 overloaded
+/// signal, and a 503 from the broker or upstream being briefly
+/// unavailable. Every other 4xx (400 bad request, 401/403 auth) is a
+/// request that will never succeed by itself retried, so those propagate
+/// immediately.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 503 | 529)
+}
+
+/// Reads `retry-after` as a whole number of seconds (the only form
+/// Anthropic's own API sends); a missing or non-numeric header (including
+/// the rarely-used HTTP-date form) falls back to `None`, letting the
+/// caller use its own exponential backoff instead.
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+/// The delay before the (attempt+1)-th request, given the previous
+/// response's `retry-after` if it sent one. `attempt` is 0 for the delay
+/// before the first retry (i.e. after the initial attempt failed).
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let backoff = retry_after.unwrap_or_else(|| RETRY_BASE_DELAY * 2u32.pow(attempt));
+    backoff.min(MAX_RETRY_DELAY)
+}
+
 pub struct AnthropicProvider {
     broker_base_url: String,
     http: reqwest::Client,
@@ -377,21 +429,52 @@ fn sse_to_events(
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
-        let token = self.mint_token()?;
         let url = format!("{}/anthropic/v1/messages", self.broker_base_url);
         let body = build_request_body(&req);
-        let resp = self
-            .http
-            .post(&url)
-            .header(kubeclaw_proto::TOKEN_HEADER, token)
-            .header("anthropic-version", ANTHROPIC_API_VERSION)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("calling broker at {url}: {e}"))?
-            .error_for_status()
-            .map_err(|e| anyhow::anyhow!("broker rejected LLM request: {e}"))?;
-        Ok(Box::pin(sse_to_events(resp.bytes_stream())))
+
+        // Retries only happen here, in the request/response-status phase --
+        // `sse_to_events(resp.bytes_stream())` below is the first point a
+        // stream is ever handed back, and this loop always returns before
+        // that happens on a failed attempt.
+        let mut attempt = 0u32;
+        loop {
+            // Minted fresh every attempt (never cached across the loop): the
+            // simplest correct answer to "could this token expire before a
+            // retry lands" is to not ask the question -- `mint_token` is a
+            // local signature, not a network round trip (see its own TTL
+            // comment above), so there is nothing to amortize by reusing one.
+            let token = self.mint_token()?;
+            let resp = self
+                .http
+                .post(&url)
+                .header(kubeclaw_proto::TOKEN_HEADER, token)
+                .header("anthropic-version", ANTHROPIC_API_VERSION)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("calling broker at {url}: {e}"))?;
+
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(Box::pin(sse_to_events(resp.bytes_stream())));
+            }
+            if attempt >= MAX_RETRIES || !is_retryable_status(status) {
+                let err = resp
+                    .error_for_status()
+                    .expect_err("a non-success status must produce an error here");
+                return Err(anyhow::anyhow!("broker rejected LLM request: {err}"));
+            }
+            let delay = retry_delay(attempt, parse_retry_after(resp.headers()));
+            tracing::warn!(
+                %status,
+                attempt = attempt + 1,
+                max_retries = MAX_RETRIES,
+                delay_ms = delay.as_millis() as u64,
+                "LLM request failed with a retryable status; retrying"
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
     }
 }
 
@@ -403,6 +486,69 @@ mod tests {
 
     fn sse(event: &str, data: serde_json::Value) -> String {
         format!("event: {event}\ndata: {}\n\n", data)
+    }
+
+    #[test]
+    fn is_retryable_status_covers_exactly_429_503_and_529() {
+        for code in [429u16, 503, 529] {
+            assert!(
+                is_retryable_status(reqwest::StatusCode::from_u16(code).unwrap()),
+                "{code} must be retryable"
+            );
+        }
+        // Positive control: other 4xx that will never succeed by themselves
+        // retried must NOT be retryable.
+        for code in [400u16, 401, 403, 404] {
+            assert!(
+                !is_retryable_status(reqwest::StatusCode::from_u16(code).unwrap()),
+                "{code} must not be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_delay_doubles_with_no_retry_after_header() {
+        assert_eq!(retry_delay(0, None), RETRY_BASE_DELAY);
+        assert_eq!(retry_delay(1, None), RETRY_BASE_DELAY * 2);
+        assert_eq!(retry_delay(2, None), RETRY_BASE_DELAY * 4);
+    }
+
+    #[test]
+    fn retry_delay_honours_a_provided_retry_after_over_the_exponential_default() {
+        let honoured = Duration::from_secs(1);
+        assert_eq!(retry_delay(0, Some(honoured)), honoured);
+        // Positive control: the same attempt with no header falls back to
+        // the exponential default, proving the difference above really came
+        // from the header, not from some other branch.
+        assert_eq!(retry_delay(0, None), RETRY_BASE_DELAY);
+    }
+
+    #[test]
+    fn retry_delay_caps_an_oversized_retry_after_header() {
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(3600))),
+            MAX_RETRY_DELAY
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_reads_whole_seconds_and_ignores_anything_else() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(5)));
+
+        // Missing header entirely.
+        assert_eq!(parse_retry_after(&reqwest::header::HeaderMap::new()), None);
+
+        // The HTTP-date form real servers may send is deliberately not
+        // supported (see this function's doc comment) -- must fall back to
+        // `None`, not panic or misparse.
+        let mut date_headers = reqwest::header::HeaderMap::new();
+        date_headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&date_headers), None);
     }
 
     #[test]
@@ -769,6 +915,7 @@ mod stream_tests {
 mod broker_tests {
     use super::*;
     use crate::llm::{CompletionRequest, Message, Role};
+    use futures::StreamExt;
     use kubeclaw_broker::KeyRing;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -866,5 +1013,169 @@ mod broker_tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("with_keyring"));
+    }
+
+    /// A single 429, then a normal 200 stream: proves the retry loop
+    /// actually recovers a transient rate limit and hands the resulting
+    /// stream back intact, not just that it swallows the error.
+    #[tokio::test]
+    async fn a_429_then_200_succeeds_and_streams_after_one_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let body = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":",
+            "{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let keyring = KeyRing::generate("k1");
+        let provider = AnthropicProvider::new(server.uri()).with_keyring(keyring);
+
+        let mut stream = provider
+            .complete(request())
+            .await
+            .expect("the second attempt must succeed after the first 429");
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            events.push(ev.expect("valid stream event"));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "hi")),
+            "expected the streamed text delta to come through after the retry: {events:?}"
+        );
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected exactly one retry (two total requests)"
+        );
+    }
+
+    /// A provider that never recovers exhausts every retry and returns an
+    /// error -- this is what lets `run_turn` fall through to its existing
+    /// "turn error to the channel" path (turn/mod.rs); it does not itself
+    /// send anything to a channel.
+    #[tokio::test]
+    async fn a_529_exhausts_retries_and_errs_after_exactly_n_plus_1_attempts() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(529))
+            .mount(&server)
+            .await;
+
+        let keyring = KeyRing::generate("k1");
+        let provider = AnthropicProvider::new(server.uri()).with_keyring(keyring);
+
+        let err = match provider.complete(request()).await {
+            Ok(_) => panic!("complete() must fail once every retry is exhausted"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("broker rejected LLM request"));
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        assert_eq!(
+            requests.len(),
+            (MAX_RETRIES + 1) as usize,
+            "must send exactly the initial attempt plus every retry, no more"
+        );
+    }
+
+    /// Positive control for the two tests above: a 400 (never retryable,
+    /// per `is_retryable_status`) must fail on the very first attempt, with
+    /// no retry at all -- proving the retry loop discriminates on status,
+    /// rather than either always retrying or never retrying.
+    #[tokio::test]
+    async fn a_400_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+
+        let keyring = KeyRing::generate("k1");
+        let provider = AnthropicProvider::new(server.uri()).with_keyring(keyring);
+
+        let err = match provider.complete(request()).await {
+            Ok(_) => panic!("complete() must fail on a 400"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("broker rejected LLM request"));
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        assert_eq!(
+            requests.len(),
+            1,
+            "a non-retryable status must send exactly one request, never retried"
+        );
+    }
+
+    /// End-to-end (real HTTP, real retry loop) proof that a `retry-after`
+    /// header actually changes the wait, not just that `parse_retry_after`
+    /// and `retry_delay` agree with each other in isolation (the pure unit
+    /// tests above). `retry-after: 0` must be honoured instead of falling
+    /// back to `RETRY_BASE_DELAY` (250ms) -- so a wall-clock elapsed time
+    /// comfortably under `RETRY_BASE_DELAY` is real, load-bearing evidence
+    /// the header was read, not noise.
+    #[tokio::test]
+    async fn a_retry_after_header_is_honoured_instead_of_the_exponential_default() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let body = concat!(
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let keyring = KeyRing::generate("k1");
+        let provider = AnthropicProvider::new(server.uri()).with_keyring(keyring);
+
+        let started = std::time::Instant::now();
+        let mut stream = provider
+            .complete(request())
+            .await
+            .expect("must succeed after the retry-after-honoured wait");
+        while stream.next().await.is_some() {}
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < RETRY_BASE_DELAY,
+            "a retry-after: 0 header must be honoured instead of the (larger) exponential \
+             default of {RETRY_BASE_DELAY:?}, took {elapsed:?}"
+        );
     }
 }

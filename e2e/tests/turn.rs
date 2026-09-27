@@ -422,3 +422,74 @@ fn a_timed_out_tool_jobs_job_and_token_secret_are_both_reaped() -> Result<()> {
     }
     Ok(())
 }
+
+// ---------- test 4: a transient LLM 429 is retried through the real broker ----------
+//
+// fake-llm's `RETRY_ONCE_429` directive (reference/fake-llm/src/lib.rs's
+// module docs) answers the first request whose last message carries this
+// exact text with a bare HTTP 429, then answers the identical retry
+// normally. This proves `AnthropicProvider::complete`'s bounded retry
+// (architecture spec §7.2: "LLM 429 / overload -> bounded retry with
+// backoff, then a turn error to the channel") actually recovers a
+// transient overload end to end -- through the real broker and the real
+// turn loop, not just against a wiremock fake in `anthropic.rs`'s own unit
+// tests (which cover the same retry logic in isolation) or
+// `turn_loop.rs`'s integration test (which covers it through the turn loop
+// but still against a mock HTTP server standing in for the broker).
+#[test]
+fn a_transient_429_from_the_llm_is_retried_and_the_turn_still_completes() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let credential = seed_e2e_fixture("http-e2e-retry", "retry-user", &[], &[])?;
+    let credential_file = write_credential_file("retry", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "http-e2e-retry",
+        &credential_file,
+    )?;
+
+    let text = "RETRY_ONCE_429 hello from the retry e2e test";
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": "conv-retry",
+            "text": text,
+            "idempotency_key": "turn-retry-1"
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading SSE body")?;
+    let events = parse_sse_events(&body);
+    let done = events.last().unwrap_or_else(|| {
+        panic!("no SSE events at all - the coordinator link or the turn itself never produced anything: {body}")
+    });
+    assert_eq!(
+        done["done"], true,
+        "final rendered event wasn't done:true: {events:#?}"
+    );
+    assert!(
+        done["error"].is_null(),
+        "the turn must complete normally once the retried request succeeds, not surface a \
+         turn error: {events:#?}"
+    );
+    assert_eq!(
+        done["text"].as_str().unwrap_or_default(),
+        format!("echo: {text}"),
+        "the reply must be fake-llm's normal scripted echo, proving the retried request -- \
+         not just the first, 429'd one -- is what the turn actually completed with: {events:#?}"
+    );
+    Ok(())
+}

@@ -154,6 +154,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Mechanism | Location |
 |---|---|
 | Turn loop | `crates/coordinator/src/turn/mod.rs` |
+| LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
 | Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
