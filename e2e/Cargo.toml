@@ -19,6 +19,20 @@ kubeclaw-broker = { path = "../crates/broker" }
 # egress.rs (plain std::process::Command, no tokio runtime anywhere in this
 # crate) - there is no async work here that benefits from one.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+# irc.rs only: a bare TCP+TLS IRC client (host -> ergo-ext directly, never
+# through the tunnel) needs a genuinely bounded per-read timeout, which a
+# std::net::TcpStream read timeout can't express as cleanly as
+# `tokio::time::timeout` once TLS is layered on top. Reused from
+# reference/channel-irc rather than reimplemented: `parse_line`/
+# `serialize_line`/`wrap_tls`/`Registration` are its own pure/TLS/CAP-SASL
+# building blocks (I1/I2/I3), so irc.rs drives the exact same protocol
+# machinery the adapter itself does, instead of a second hand-rolled copy
+# that could silently drift from it. Path-depending on it here does not
+# pull it into the root workspace's own build graph -- this crate is
+# already detached (see this file's own `[workspace]` comment above).
+kubeclaw-channel-irc = { path = "../reference/channel-irc" }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+tokio-rustls = "0.26"
 # Only for formatting the one-shot schedule's `at` RFC3339 timestamp in
 # turn.rs - the same `chrono::DateTime<Utc>` type the Interface Contract
 # already uses for `Trigger::OneShot`.
