@@ -2398,8 +2398,17 @@ pub async fn connect_through_tunnel(
     };
 
     let req = connect_request_line(tunnel_target, token);
-    if let Err(e) = sock.write_all(req.as_bytes()).await {
-        return ConnectOutcome::Error(format!("sending CONNECT request: {e}"));
+    // A broker that accepts the connection but never drains its receive
+    // buffer could otherwise hang this write forever; bounded like every
+    // other step in this handshake. A deterministic test specifically for
+    // this case is impractical -- the kernel's own send buffer absorbs a
+    // request this small long before the write future would ever block
+    // on a slow/stalled peer -- so this relies on the structural wrap
+    // (and this comment) rather than a test.
+    match tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, sock.write_all(req.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return ConnectOutcome::Error(format!("sending CONNECT request: {e}")),
+        Err(_) => return ConnectOutcome::Error("timed out sending CONNECT request".to_string()),
     }
 
     let mut buf: Vec<u8> = Vec::new();
@@ -2485,6 +2494,20 @@ pub async fn wrap_tls(
     sni_host: &str,
     ca_file: Option<&str>,
 ) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    wrap_tls_with_timeout(stream, sni_host, ca_file, HANDSHAKE_STEP_TIMEOUT).await
+}
+
+/// The same TLS handshake `wrap_tls` performs, but with an injectable
+/// timeout -- exists so tests can prove a stalled-peer handshake times
+/// out without waiting on `HANDSHAKE_STEP_TIMEOUT`'s real 10 seconds (the
+/// same seam `reference/channel-local`'s own
+/// `run_probe`/`run_probe_with_timeout` uses, for the same reason).
+async fn wrap_tls_with_timeout(
+    stream: tokio::net::TcpStream,
+    sni_host: &str,
+    ca_file: Option<&str>,
+    timeout: std::time::Duration,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     ensure_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     match ca_file {
@@ -2510,10 +2533,17 @@ pub async fn wrap_tls(
             Err(_) => rustls::pki_types::ServerName::try_from(sni_host.to_string())
                 .map_err(|e| anyhow::anyhow!("invalid TLS server name {sni_host:?}: {e}"))?,
         };
-    connector
-        .connect(server_name, stream)
-        .await
-        .map_err(|e| anyhow::anyhow!("TLS handshake with {sni_host} failed: {e}"))
+    // A peer that accepts the TCP connection but stalls mid-handshake
+    // (never completes its side of the TLS negotiation) must not hang
+    // this adapter forever -- bounded the same way every CONNECT step
+    // above already is.
+    match tokio::time::timeout(timeout, connector.connect(server_name, stream)).await {
+        Ok(Ok(tls)) => Ok(tls),
+        Ok(Err(e)) => Err(anyhow::anyhow!("TLS handshake with {sni_host} failed: {e}")),
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out performing TLS handshake with {sni_host}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -2866,6 +2896,54 @@ mod tunnel_integration_tests {
         assert!(
             result.is_err(),
             "expected the handshake to fail for a server name outside the cert's SAN list"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrap_tls_times_out_when_the_peer_never_speaks_tls() {
+        // A fake broker that completes CONNECT with 200 and then never
+        // speaks TLS at all -- just holds the raw TCP connection open --
+        // proves the TLS handshake step itself is bounded, not only the
+        // CONNECT handshake before it. Uses `wrap_tls_with_timeout`
+        // directly (rather than the fixed-10s `wrap_tls`) so this test
+        // doesn't have to wait out the real timeout to prove the mapping.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 1024];
+            if sock.read(&mut buf).await.is_err() {
+                return;
+            }
+            if sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
+                return;
+            }
+            // Hold the connection open well past the test's own short
+            // injected timeout instead of dropping it immediately, which
+            // would let the handshake fail fast for the wrong reason
+            // (connection reset, not a stall).
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let stream =
+            match connect_through_tunnel(&addr.to_string(), "192.168.58.12:6697", "tok").await {
+                ConnectOutcome::Ok(stream) => stream,
+                _ => panic!("expected Ok"),
+            };
+
+        let result = wrap_tls_with_timeout(
+            stream,
+            "127.0.0.1",
+            None,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "expected the TLS handshake to time out against a peer that never speaks TLS"
         );
     }
 }
