@@ -2367,12 +2367,31 @@ pub fn inbound_from_privmsg(
 /// a nick) from a `conversation_ref` produced by [`inbound_from_privmsg`].
 /// Both namespaces strip to exactly the wire target -- a channel ref's
 /// tail already includes its `#`/`&` sigil, and a DM ref's tail is the
-/// peer's nick -- so one strip covers both. `None` for anything else
-/// (a ref this module never produced).
+/// peer's nick -- so one strip covers both.
+///
+/// `None` for anything that isn't a well-formed ref of this module's own
+/// shape, including a stripped tail that doesn't itself look like the
+/// target its namespace promises: without this, a `chan:` ref whose tail
+/// happens not to start with `#`/`&` (e.g. a hand-built or corrupted
+/// `"chan:eve"`) would strip down to `"eve"` and silently route an
+/// intended channel reply to a DM with a stranger named `eve` instead --
+/// exactly the kind of misdirected-reply bug this whole module exists to
+/// prevent. Refused, not guessed at:
+/// - a `chan:` tail that doesn't start with `#`/`&`, or has nothing after
+///   the sigil;
+/// - a `dm:` tail that is empty, or contains any character outside
+///   [`is_nick_char`]'s RFC 2812 nick charset;
+/// - an empty remainder for either prefix.
 fn irc_target_for(conversation_ref: &str) -> Option<&str> {
-    conversation_ref
-        .strip_prefix("chan:")
-        .or_else(|| conversation_ref.strip_prefix("dm:"))
+    if let Some(chan) = conversation_ref.strip_prefix("chan:") {
+        let name = chan.strip_prefix(['#', '&'])?;
+        return (!name.is_empty()).then_some(chan);
+    }
+    if let Some(nick) = conversation_ref.strip_prefix("dm:") {
+        let valid = !nick.is_empty() && nick.chars().all(is_nick_char);
+        return valid.then_some(nick);
+    }
+    None
 }
 
 /// Fixed, detail-free text sent in place of a turn's real reply when its
@@ -2407,7 +2426,11 @@ pub struct ReplyLines {
 /// forwards the error's own detail regardless of what it says).
 ///
 /// `conversation_ref` not being one this module produced (no `chan:`/
-/// `dm:` prefix) yields no lines at all, rather than guessing a target.
+/// `dm:` prefix, or a malformed tail -- see [`irc_target_for`]) yields no
+/// lines at all, rather than guessing a target. `conversation_ref` is an
+/// opaque token minted by [`inbound_from_privmsg`]; callers (Task 5) must
+/// pass it back to this function unmodified, never construct or edit one
+/// by hand.
 pub fn reply_lines(conversation_ref: &str, text: &str, error: Option<&str>) -> ReplyLines {
     let Some(target) = irc_target_for(conversation_ref) else {
         return ReplyLines {
@@ -2618,6 +2641,30 @@ mod reply_routing_tests {
         let none = reply_lines("not-a-real-ref", "hi", None);
         assert_eq!(none.lines, Vec::new());
         assert_eq!(none.skipped, 0);
+    }
+
+    #[test]
+    fn a_malformed_chan_or_dm_tail_produces_no_lines_control_a_well_formed_ref_does() {
+        // Quality-review fix: irc_target_for used to strip the namespace
+        // prefix without validating what was left, so a ref like
+        // "chan:eve" (no sigil) would strip to "eve" and silently route
+        // an intended channel reply to a DM with a stranger.
+        for bad in [
+            "chan:eve", // no #/& sigil at all
+            "chan:",    // nothing after the namespace
+            "chan:#",   // sigil with nothing after it
+            "dm:",      // nothing after the namespace
+            "dm:#chan", // '#' is not a legal nick character
+        ] {
+            let result = reply_lines(bad, "hi", None);
+            assert_eq!(result.lines, Vec::new(), "expected no lines for {bad:?}");
+            assert_eq!(result.skipped, 0, "expected no skips for {bad:?}");
+        }
+
+        // Positive controls: the well-formed equivalents of the first and
+        // last bad cases above both do produce a line.
+        assert_eq!(reply_lines("chan:#kubeclaw", "hi", None).lines.len(), 1);
+        assert_eq!(reply_lines("dm:alice", "hi", None).lines.len(), 1);
     }
 
     #[test]
