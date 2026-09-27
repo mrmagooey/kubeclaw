@@ -2,6 +2,7 @@ mod ids;
 mod seed;
 mod text;
 
+pub mod attachment;
 pub mod capability;
 pub mod conversation;
 pub mod identity;
