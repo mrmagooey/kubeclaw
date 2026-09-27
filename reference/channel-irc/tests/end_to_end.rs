@@ -19,10 +19,11 @@
 //!
 //! Modelled on `reference/channel-matrix/tests/conformance.rs`'s pattern of
 //! building the real binary and spawning it as a child process. `Registration`
-//! is exercised for real (Task 2); only the CONNECT/TLS transport is a test
-//! shortcut (`KUBECLAW_IRC_SKIP_TLS=1` -- see `tests/support/mod.rs`'s module
-//! doc comment for why that's a faithful proof of this adapter's own logic
-//! and not a gap in coverage).
+//! is exercised for real (Task 2), and the CONNECT/TLS transport is real
+//! too: the fake Ergo presents an `rcgen` self-signed certificate (see
+//! `tests/support/mod.rs`'s `TestTlsIdentity`) and the adapter is pointed at
+//! its CA via `KUBECLAW_IRC_CA_FILE` -- I3 ("certificate verification is
+//! never disabled") holds in this test exactly as it does in production.
 
 #[path = "support/mod.rs"]
 mod support;
@@ -135,6 +136,8 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
     std::fs::write(&irc_pass_path, "hunter2").unwrap();
     std::fs::write(&broker_token_path, "tunnel-tok").unwrap();
 
+    let tls = support::TestTlsIdentity::generate();
+
     let mut adapter = Command::new(&adapter_bin)
         .env(
             "KUBECLAW_COORDINATOR_ADDR",
@@ -146,14 +149,14 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
         .env("KUBECLAW_BROKER_TOKEN_FILE", &broker_token_path)
         .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
         .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", tls.ca_path())
         .env("KUBECLAW_IRC_NICK", "kubeclaw")
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        // Test-only escape hatches (see tests/support/mod.rs's doc comment):
-        // a fake Ergo has no cert to present, and the keepalive must fire
-        // fast enough for a test to observe it (I9).
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
+        // Test-only timing seam (see tests/support/mod.rs's doc comment):
+        // the keepalive must fire fast enough for a test to observe it (I9).
+        // TLS itself is real -- see `tls` above.
         .env("KUBECLAW_IRC_PING_INTERVAL_SECS", "2")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -161,7 +164,7 @@ async fn ping_mid_registration_addressed_messages_and_replies() {
         .spawn()
         .expect("failed to spawn kubeclaw-channel-irc");
 
-    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
 
     // ---- scenario: PING mid-registration gets a PONG before the 001 ----
     // The three initial lines (CAP LS/NICK/USER) are sent synchronously by
@@ -360,7 +363,9 @@ async fn a_403_tunnel_rejection_logs_the_remint_message_and_backs_off_slowly() {
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
+        // No TLS setup needed here: the fake broker denies the CONNECT
+        // itself (403), so the adapter never gets far enough to call
+        // `wrap_tls` at all.
         // tracing_subscriber::fmt::init()'s default writer is stdout, not
         // stderr -- this is the log capture, not a debugging stream.
         .stdout(Stdio::piped())
@@ -390,4 +395,111 @@ async fn a_403_tunnel_rejection_logs_the_remint_message_and_backs_off_slowly() {
         1,
         "a 403 must back off at the slow, capped rate -- not retry in a tight loop"
     );
+}
+
+/// I3 positive control: "certificate verification is never disabled".
+/// A fake Ergo presents a certificate signed by a CA the adapter was never
+/// told to trust -- `KUBECLAW_IRC_CA_FILE` points at a completely
+/// unrelated identity's CA. `AUTHENTICATE` (SASL) only happens over the
+/// encrypted channel *after* a successful TLS handshake, so a handshake
+/// that fails on the client's own certificate verification is itself the
+/// proof the adapter never reached (and could never have reached)
+/// `AUTHENTICATE` -- there is no plaintext fallback to fall through to.
+/// This also proves the adapter treats the failure as a connection
+/// failure (backs off and retries) rather than silently succeeding.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untrusted_cert_fails_the_handshake_and_the_adapter_never_reaches_authenticate() {
+    let adapter_bin = support::channel_irc_binary();
+
+    let ergo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ergo_addr = ergo_listener.local_addr().unwrap();
+
+    let coordinator_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator_addr = coordinator_listener.local_addr().unwrap();
+    struct NoopCoordinator;
+    #[tonic::async_trait]
+    impl ChannelService for NoopCoordinator {
+        type SessionStream = ReceiverStream<Result<CoordinatorMsg, Status>>;
+        async fn session(
+            &self,
+            _request: Request<Streaming<ChannelMsg>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(Response::new(ReceiverStream::new(rx)))
+        }
+    }
+    tokio::spawn(
+        Server::builder()
+            .add_service(ChannelServiceServer::new(NoopCoordinator))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                coordinator_listener,
+            )),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cred_path = dir.path().join("cred");
+    let irc_pass_path = dir.path().join("irc-pass");
+    let broker_token_path = dir.path().join("broker-token");
+    std::fs::write(&cred_path, "cred-token").unwrap();
+    std::fs::write(&irc_pass_path, "hunter2").unwrap();
+    std::fs::write(&broker_token_path, "tunnel-tok").unwrap();
+
+    // The fake Ergo will present THIS identity's certificate...
+    let served = support::TestTlsIdentity::generate();
+    // ...but the adapter is told to trust a completely different,
+    // unrelated CA -- one that never signed `served`'s certificate.
+    let trusted = support::TestTlsIdentity::generate();
+
+    let mut adapter = Command::new(&adapter_bin)
+        .env(
+            "KUBECLAW_COORDINATOR_ADDR",
+            format!("http://{coordinator_addr}"),
+        )
+        .env("KUBECLAW_CHANNEL_INSTANCE_ID", "irc-untrusted-cert-test")
+        .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &cred_path)
+        .env("KUBECLAW_BROKER_CONNECT_ADDR", ergo_addr.to_string())
+        .env("KUBECLAW_BROKER_TOKEN_FILE", &broker_token_path)
+        .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
+        .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", trusted.ca_path())
+        .env("KUBECLAW_IRC_NICK", "kubeclaw")
+        .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
+        .env("KUBECLAW_IRC_PASSWORD_FILE", &irc_pass_path)
+        .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to spawn kubeclaw-channel-irc");
+
+    // Accept the CONNECT exactly like FakeErgoConn does, but drive the TLS
+    // handshake with `served`'s identity directly rather than going through
+    // FakeErgoConn: a real IRC exchange never happens on this connection --
+    // the handshake itself must fail first.
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), ergo_listener.accept())
+        .await
+        .expect("timed out waiting for the adapter's CONNECT")
+        .expect("accepting the adapter's connection");
+    support::consume_connect_and_reply_ok(&mut sock).await;
+
+    let handshake = served.try_accept(sock).await;
+    assert!(
+        handshake.is_err(),
+        "expected the adapter's client-side certificate verification to abort the handshake \
+         against a cert signed by an untrusted CA, got a successful handshake instead"
+    );
+
+    // The adapter must treat this as an ordinary connection failure and
+    // retry -- not hang, and not silently treat the aborted handshake as
+    // success -- proving a second CONNECT attempt arrives.
+    let reconnected = tokio::time::timeout(Duration::from_secs(5), ergo_listener.accept())
+        .await
+        .is_ok();
+    assert!(
+        reconnected,
+        "expected the adapter to back off and retry after a failed TLS handshake, \
+         not hang or silently proceed"
+    );
+
+    let _ = adapter.kill().await;
 }

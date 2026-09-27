@@ -30,13 +30,11 @@
 //! channel-matrix's `sync_loop` decoupling.
 
 use std::collections::{HashMap, VecDeque};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
@@ -189,58 +187,6 @@ const IRC_PING_INTERVAL: Duration = Duration::from_secs(60);
 /// been buffered, so it doesn't prevent that on its own.
 const MAX_IRC_LINE_LEN: usize = 8191;
 
-/// A plain or TLS-wrapped IRC byte stream, so `irc_connection_once` has one
-/// concrete type to build a buffered reader/writer over regardless of which
-/// it is. `wrap_tls`'s return type and a raw `TcpStream` share no trait
-/// object boundary for free, so this is a small two-variant enum with
-/// mechanical `AsyncRead`/`AsyncWrite` delegation instead. The `Tls` variant
-/// is boxed to keep the enum small (a `TlsStream` embeds its own
-/// buffers/connection state, considerably larger than a bare `TcpStream`).
-enum IrcTransport {
-    Plain(tokio::net::TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
-}
-
-impl AsyncRead for IrcTransport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            IrcTransport::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            IrcTransport::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for IrcTransport {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            IrcTransport::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            IrcTransport::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            IrcTransport::Plain(s) => Pin::new(s).poll_flush(cx),
-            IrcTransport::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            IrcTransport::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            IrcTransport::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
-
 /// One IRC connection attempt: read the tunnel token fresh, CONNECT through
 /// the broker, TLS, drive `Registration` to `Ready`, then serve traffic
 /// until the connection drops or `outgoing_rx` closes (process shutdown).
@@ -278,20 +224,10 @@ async fn irc_connection_once(
         ConnectOutcome::Error(detail) => anyhow::bail!("tunnel CONNECT failed: {detail}"),
     };
 
-    // ponytail: test-only escape hatch -- a fake Ergo standing in for the
-    // real server in an in-process integration test has no certificate to
-    // present, and proving SASL/JOIN/PRIVMSG/reply doesn't need a real TLS
-    // handshake in addition to Task 3's own dedicated TLS coverage. A real
-    // Ergo always requires TLS (I3); this only ever fires under a test's
-    // own env var.
-    let transport = if std::env::var("KUBECLAW_IRC_SKIP_TLS").as_deref() == Ok("1") {
-        IrcTransport::Plain(tcp)
-    } else {
-        IrcTransport::Tls(Box::new(
-            wrap_tls(tcp, &cfg.server_name, cfg.ca_file.as_deref()).await?,
-        ))
-    };
-    let (read_half, mut write_half) = tokio::io::split(transport);
+    // I3: certificate verification is never disabled -- every connection,
+    // test or production, is TLS-wrapped through the real `wrap_tls` path.
+    let stream = wrap_tls(tcp, &cfg.server_name, cfg.ca_file.as_deref()).await?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = FramedRead::new(read_half, LinesCodec::new_with_max_length(MAX_IRC_LINE_LEN));
 
     let password = read_secret_file(&cfg.password_file, "IRC SASL password")?;

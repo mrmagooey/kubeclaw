@@ -1,15 +1,20 @@
 //! Shared test support for `channel-irc`'s integration tests: building the
 //! real binary, and a small scripted fake-Ergo connection that speaks the
 //! real CAP/SASL/JOIN sequence (Task 2's `Registration` state machine) over
-//! a bare TCP socket that already went through the CONNECT-tunnel framing.
+//! a TLS-wrapped TCP socket that already went through the CONNECT-tunnel
+//! framing.
 //!
-//! `KUBECLAW_IRC_SKIP_TLS=1` is this crate's own test-only escape hatch
-//! (see `src/main.rs`'s `irc_connection_once`): a fake Ergo has no
-//! certificate to present, and proving SASL/JOIN/PRIVMSG/reply doesn't need
-//! a real TLS handshake in addition to Task 3's own dedicated TLS coverage
-//! (`tunnel_integration_tests` in `src/lib.rs`, which already proves
-//! `wrap_tls` end to end against a real self-signed cert via `rcgen`).
-//! Every test in this crate that spawns the adapter sets it.
+//! I3 ("certificate verification is never disabled") means the adapter
+//! binary always calls `wrap_tls` -- there is no plaintext fallback, in
+//! tests or otherwise. The fake Ergo these tests spin up therefore always
+//! presents a real (if self-signed) certificate: [`TestTlsIdentity::generate`]
+//! builds one fresh per test with `rcgen` (the same pattern `src/lib.rs`'s
+//! own `tunnel_integration_tests` module uses for its dedicated `wrap_tls`
+//! coverage), wraps the accepted socket in a `tokio_rustls::TlsAcceptor`,
+//! and writes the cert's PEM to a temp file a test points the adapter at
+//! via `KUBECLAW_IRC_CA_FILE`. Every test in this crate that spawns the
+//! adapter against a real IRC connection generates one of these and passes
+//! its `ca_path()`.
 //!
 //! Not every helper here is used by every test binary that includes this
 //! module (`tests/end_to_end.rs` and `tests/conformance.rs` each pull in
@@ -18,13 +23,113 @@
 //! to only what one caller needs today.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
+use tokio_rustls::server::TlsStream;
+
+/// A self-signed TLS server identity for the fake Ergo, generated fresh per
+/// test with `rcgen` -- the same pattern `src/lib.rs`'s own
+/// `tunnel_integration_tests` module uses to prove `wrap_tls` end to end.
+/// The cert's only SAN is `ergo.test`, matching the `KUBECLAW_IRC_SERVER_NAME`
+/// every real-TLS test in this crate sets. Holds its own `TempDir` alive so
+/// `ca_path()` stays valid for as long as this identity does.
+pub struct TestTlsIdentity {
+    server_config: Arc<rustls::ServerConfig>,
+    _ca_dir: tempfile::TempDir,
+    ca_path: PathBuf,
+}
+
+impl TestTlsIdentity {
+    /// See rustls 0.23's ambiguous-default-provider note on
+    /// `src/lib.rs`'s own `ensure_crypto_provider`: a workspace-unified
+    /// build links both the `ring` and `aws-lc-rs` backends, so the first
+    /// `ServerConfig::builder()` call in *this* process (the test binary,
+    /// not the adapter's own process) needs its own guarded install too.
+    fn ensure_crypto_provider() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        });
+    }
+
+    pub fn generate() -> Self {
+        Self::ensure_crypto_provider();
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["ergo.test".to_string()]).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca_path = ca_dir.path().join("ca.pem");
+        std::fs::write(&ca_path, cert.pem()).unwrap();
+
+        TestTlsIdentity {
+            server_config: Arc::new(server_config),
+            _ca_dir: ca_dir,
+            ca_path,
+        }
+    }
+
+    pub fn ca_path(&self) -> &Path {
+        &self.ca_path
+    }
+
+    /// Attempts the server side of a TLS handshake over `sock` using this
+    /// identity, bounded by [`READ_TIMEOUT`]. Returns the raw `Result`
+    /// (unlike [`FakeErgoConn::accept_with_connect`], which panics on
+    /// failure) so a test can inspect a *failed* handshake directly --
+    /// e.g. proving a client that doesn't trust this identity's CA aborts
+    /// the handshake rather than proceeding in plaintext.
+    pub async fn try_accept(
+        &self,
+        sock: tokio::net::TcpStream,
+    ) -> std::io::Result<TlsStream<tokio::net::TcpStream>> {
+        let acceptor = tokio_rustls::TlsAcceptor::from(self.server_config.clone());
+        match tokio::time::timeout(READ_TIMEOUT, acceptor.accept(sock)).await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TLS handshake timed out",
+            )),
+        }
+    }
+}
+
+/// Consumes the raw `CONNECT <authority> HTTP/1.1` request headers (byte by
+/// byte, exactly like `connect_through_tunnel` sends them) off `sock` and
+/// replies with a bare `200 OK` -- standing in for the broker's tunnel
+/// upgrade before a test's own TLS/IRC handling takes over the byte stream.
+/// Shared by [`FakeErgoConn::accept_with_connect`] and the untrusted-cert
+/// guard test in `tests/end_to_end.rs`, which needs the raw post-CONNECT
+/// socket itself rather than a [`FakeErgoConn`].
+pub async fn consume_connect_and_reply_ok(sock: &mut tokio::net::TcpStream) {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        tokio::time::timeout(READ_TIMEOUT, sock.read_exact(&mut byte))
+            .await
+            .expect("timed out reading the CONNECT request")
+            .expect("reading the CONNECT request");
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+        .await
+        .expect("writing the CONNECT 200 OK");
+}
 
 /// Builds the real `kubeclaw-channel-irc` binary and returns its path.
 /// `CARGO_BIN_EXE_*` only covers binaries owned by the *current* package,
@@ -54,11 +159,13 @@ pub fn channel_irc_binary() -> PathBuf {
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A scripted fake-Ergo connection: consumes the raw `CONNECT` request the
-/// adapter's tunnel client sends (I3), replies `200 OK`, then speaks plain
-/// IRC (via `KUBECLAW_IRC_SKIP_TLS=1`) for the rest of the test.
+/// adapter's tunnel client sends (I3), replies `200 OK`, then TLS-wraps the
+/// rest of the byte stream with a [`TestTlsIdentity`] -- the adapter always
+/// calls `wrap_tls` (I3: certificate verification is never disabled), so
+/// this fake must always speak real TLS back, never plaintext.
 pub struct FakeErgoConn {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf<TlsStream<tokio::net::TcpStream>>>,
+    writer: WriteHalf<TlsStream<tokio::net::TcpStream>>,
     /// Count of the adapter's own keepalive `PING`s answered so far --
     /// lets a test assert the keepalive actually fired (I9), rather than
     /// merely not breaking anything by silently swallowing it.
@@ -67,33 +174,25 @@ pub struct FakeErgoConn {
 
 impl FakeErgoConn {
     /// Accepts one connection on `listener`, consumes its `CONNECT
-    /// <authority> HTTP/1.1` request headers (byte by byte, exactly like
-    /// `connect_through_tunnel` sends them), and replies with a bare `200
-    /// OK` -- standing in for the broker's tunnel upgrade before this test's
-    /// own fake Ergo takes over the byte stream.
-    pub async fn accept_with_connect(listener: &TcpListener) -> Self {
+    /// <authority> HTTP/1.1` request headers and replies `200 OK` (via
+    /// [`consume_connect_and_reply_ok`]), then completes a real TLS
+    /// handshake as the server side of `tls`. The caller must already have
+    /// pointed the adapter's `KUBECLAW_IRC_CA_FILE` at `tls.ca_path()`
+    /// before spawning it, or this handshake (and the adapter's own
+    /// `wrap_tls` call) fails.
+    pub async fn accept_with_connect(listener: &TcpListener, tls: &TestTlsIdentity) -> Self {
         let (mut sock, _) = listener
             .accept()
             .await
             .expect("accepting the adapter's connection");
+        consume_connect_and_reply_ok(&mut sock).await;
 
-        let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            tokio::time::timeout(READ_TIMEOUT, sock.read_exact(&mut byte))
-                .await
-                .expect("timed out reading the CONNECT request")
-                .expect("reading the CONNECT request");
-            buf.push(byte[0]);
-            if buf.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n")
-            .await
-            .expect("writing the CONNECT 200 OK");
+        let tls_stream = tls.try_accept(sock).await.expect(
+            "TLS handshake with the adapter failed -- is KUBECLAW_IRC_CA_FILE set to \
+             this TestTlsIdentity's ca_path()?",
+        );
 
-        let (read_half, writer) = sock.into_split();
+        let (read_half, writer) = tokio::io::split(tls_stream);
         FakeErgoConn {
             reader: BufReader::new(read_half),
             writer,

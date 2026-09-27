@@ -74,6 +74,8 @@ async fn channel_irc_conforms_to_the_shared_protocol_suite() {
     std::fs::write(&irc_pass_path, "hunter2").unwrap();
     std::fs::write(&broker_token_path, "conformance-tunnel-token").unwrap();
 
+    let tls = support::TestTlsIdentity::generate();
+
     let mut adapter = Command::new(&adapter_bin)
         .env(
             "KUBECLAW_COORDINATOR_ADDR",
@@ -85,11 +87,11 @@ async fn channel_irc_conforms_to_the_shared_protocol_suite() {
         .env("KUBECLAW_BROKER_TOKEN_FILE", &broker_token_path)
         .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
         .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", tls.ca_path())
         .env("KUBECLAW_IRC_NICK", "kubeclaw")
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -97,7 +99,7 @@ async fn channel_irc_conforms_to_the_shared_protocol_suite() {
         .expect("failed to spawn kubeclaw-channel-irc");
 
     let start = Instant::now();
-    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
     ergo.complete_registration(&["#kubeclaw"]).await;
 
     // Message A -- triggers the harness's forced mid-turn drop (check 5).

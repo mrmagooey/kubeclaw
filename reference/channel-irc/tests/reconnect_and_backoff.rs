@@ -113,6 +113,7 @@ async fn a_silently_dead_connection_triggers_a_reconnect_within_about_3x_the_pin
     let ergo_addr = ergo_listener.local_addr().unwrap();
     let coordinator_addr = spawn_noop_coordinator().await;
     let secrets = write_temp_secrets();
+    let tls = support::TestTlsIdentity::generate();
 
     let mut adapter = Command::new(&adapter_bin)
         .env(
@@ -125,11 +126,11 @@ async fn a_silently_dead_connection_triggers_a_reconnect_within_about_3x_the_pin
         .env("KUBECLAW_BROKER_TOKEN_FILE", &secrets.broker_token_path)
         .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
         .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", tls.ca_path())
         .env("KUBECLAW_IRC_NICK", "kubeclaw")
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
         .env(
             "KUBECLAW_IRC_PING_INTERVAL_SECS",
             PING_INTERVAL_SECS.to_string(),
@@ -146,7 +147,7 @@ async fn a_silently_dead_connection_triggers_a_reconnect_within_about_3x_the_pin
     // even a reply to the adapter's own keepalive PING. This is exactly
     // the scenario `irc_connection_once`'s doc comment describes as
     // indistinguishable from a live-but-idle connection by any single read.
-    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
     ergo.complete_registration(&["#kubeclaw"]).await;
 
     let reconnected = second_connection_arrives_within(&ergo_listener, RECONNECT_WINDOW).await;
@@ -173,6 +174,7 @@ async fn active_traffic_control_the_same_connection_survives_the_same_window() {
     let ergo_addr = ergo_listener.local_addr().unwrap();
     let coordinator_addr = spawn_noop_coordinator().await;
     let secrets = write_temp_secrets();
+    let tls = support::TestTlsIdentity::generate();
 
     let mut adapter = Command::new(&adapter_bin)
         .env(
@@ -185,11 +187,11 @@ async fn active_traffic_control_the_same_connection_survives_the_same_window() {
         .env("KUBECLAW_BROKER_TOKEN_FILE", &secrets.broker_token_path)
         .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
         .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", tls.ca_path())
         .env("KUBECLAW_IRC_NICK", "kubeclaw")
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
         .env(
             "KUBECLAW_IRC_PING_INTERVAL_SECS",
             PING_INTERVAL_SECS.to_string(),
@@ -200,7 +202,7 @@ async fn active_traffic_control_the_same_connection_survives_the_same_window() {
         .spawn()
         .expect("failed to spawn kubeclaw-channel-irc");
 
-    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
     ergo.complete_registration(&["#kubeclaw"]).await;
 
     let keepalive_task = tokio::spawn(async move {
@@ -323,7 +325,8 @@ async fn a_403_waits_at_least_the_injected_token_rejected_backoff_before_retryin
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
+        // No TLS setup needed: the fake broker denies the CONNECT itself
+        // (403), so the adapter never gets far enough to call `wrap_tls`.
         .env(
             "KUBECLAW_IRC_TOKEN_REJECTED_BACKOFF_MS",
             INJECTED_TOKEN_REJECTED_BACKOFF.as_millis().to_string(),
@@ -383,7 +386,8 @@ async fn a_502_control_retries_sooner_than_the_401_403_path_does() {
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
+        // No TLS setup needed: the fake broker denies the CONNECT itself
+        // (502), so the adapter never gets far enough to call `wrap_tls`.
         .env(
             "KUBECLAW_IRC_TOKEN_REJECTED_BACKOFF_MS",
             INJECTED_TOKEN_REJECTED_BACKOFF.as_millis().to_string(),
@@ -427,6 +431,7 @@ async fn a_newline_less_flood_disconnects_and_reconnects_instead_of_hanging() {
     let ergo_addr = ergo_listener.local_addr().unwrap();
     let coordinator_addr = spawn_noop_coordinator().await;
     let secrets = write_temp_secrets();
+    let tls = support::TestTlsIdentity::generate();
 
     let mut adapter = Command::new(&adapter_bin)
         .env(
@@ -439,18 +444,18 @@ async fn a_newline_less_flood_disconnects_and_reconnects_instead_of_hanging() {
         .env("KUBECLAW_BROKER_TOKEN_FILE", &secrets.broker_token_path)
         .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
         .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", tls.ca_path())
         .env("KUBECLAW_IRC_NICK", "kubeclaw")
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("failed to spawn kubeclaw-channel-irc");
 
-    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
     ergo.complete_registration(&["#kubeclaw"]).await;
 
     // 64 KiB of 'x', deliberately with no '\n' anywhere -- exactly the
@@ -482,6 +487,7 @@ async fn a_normal_length_line_after_registration_is_processed_without_reconnecti
     let ergo_addr = ergo_listener.local_addr().unwrap();
     let coordinator_addr = spawn_noop_coordinator().await;
     let secrets = write_temp_secrets();
+    let tls = support::TestTlsIdentity::generate();
 
     let mut adapter = Command::new(&adapter_bin)
         .env(
@@ -494,18 +500,18 @@ async fn a_normal_length_line_after_registration_is_processed_without_reconnecti
         .env("KUBECLAW_BROKER_TOKEN_FILE", &secrets.broker_token_path)
         .env("KUBECLAW_IRC_TARGET", ergo_addr.to_string())
         .env("KUBECLAW_IRC_SERVER_NAME", "ergo.test")
+        .env("KUBECLAW_IRC_CA_FILE", tls.ca_path())
         .env("KUBECLAW_IRC_NICK", "kubeclaw")
         .env("KUBECLAW_IRC_ACCOUNT", "kubeclaw")
         .env("KUBECLAW_IRC_PASSWORD_FILE", &secrets.irc_pass_path)
         .env("KUBECLAW_IRC_CHANNELS", "#kubeclaw")
-        .env("KUBECLAW_IRC_SKIP_TLS", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("failed to spawn kubeclaw-channel-irc");
 
-    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener).await;
+    let mut ergo = support::FakeErgoConn::accept_with_connect(&ergo_listener, &tls).await;
     ergo.complete_registration(&["#kubeclaw"]).await;
 
     ergo.write_line("@msgid=cap-ctrl;account=alice :alice!a@h PRIVMSG #kubeclaw :kubeclaw: hello")
