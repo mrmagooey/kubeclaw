@@ -1463,11 +1463,14 @@ impl Registration {
 }
 
 /// True if `c` can appear in an IRC nickname (RFC 2812's nick grammar:
-/// letters, digits, and `-[]\^{}` + backtick), used to check that a
+/// letters, digits, `-`, and the "special" range %x5B-60 / %x7B-7D --
+/// `[`, `]`, `\`, `^`, `_`, `` ` ``, `{`, `|`, `}`), used to check that a
 /// candidate nick match in `@<nick>` isn't actually a longer nick's
-/// prefix (e.g. nick `kubeclaw` must not match inside `kubeclawed`).
+/// prefix (e.g. nick `kubeclaw` must not match inside `kubeclawed` or
+/// `bot` inside `bot_helper` -- `_` is part of the nick charset, not a
+/// boundary).
 fn is_nick_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-[]\\^{}|`".contains(c)
+    c.is_ascii_alphanumeric() || "-[]\\^_{}|`".contains(c)
 }
 
 /// IRC casemapping used to compare nicks: `rfc1459` (ASCII case-fold, plus
@@ -1530,6 +1533,14 @@ pub fn addressed_text<'a>(text: &'a str, nick: &str) -> Option<&'a str> {
                 let after = &rest0[boundary..];
                 let boundary_ok = after.chars().next().is_none_or(|c| !is_nick_char(c));
                 if boundary_ok {
+                    // Same as the `nick:`/`nick,` form: one optional
+                    // punctuation char (`@kubeclaw, hi` / `@kubeclaw: hi`)
+                    // plus any spaces after it are stripped along with the
+                    // address prefix itself.
+                    let after = after
+                        .strip_prefix(':')
+                        .or_else(|| after.strip_prefix(','))
+                        .unwrap_or(after);
                     return Some(after.trim_start_matches(' '));
                 }
             }
@@ -2078,6 +2089,28 @@ mod addressing_tests {
         assert_eq!(addressed_text("kubeclawed: hi", "kubeclaw"), None);
         assert_eq!(addressed_text("@kubeclawed hi", "kubeclaw"), None);
         // Positive control: the real nick, same prefix, is addressed.
+        assert_eq!(addressed_text("@kubeclaw hi", "kubeclaw"), Some("hi"));
+    }
+
+    #[test]
+    fn a_nick_followed_by_underscore_is_not_addressed() {
+        // Fix round 2 (blocking): `_` is part of RFC 2812's nick "special"
+        // charset (%x5B-60 / %x7B-7D), not a word boundary -- `is_nick_char`
+        // used to omit it, so `bot` would wrongly match inside `bot_helper`.
+        assert_eq!(addressed_text("@bot_helper hi", "bot"), None);
+        assert_eq!(addressed_text("bot_helper: hi", "bot"), None);
+        // Positive control: the real nick, same prefix, is addressed.
+        assert_eq!(addressed_text("@bot hi", "bot"), Some("hi"));
+    }
+
+    #[test]
+    fn at_nick_also_strips_one_trailing_punctuation_char_like_the_colon_comma_form() {
+        // Fix round 2 (minor): `@kubeclaw, hi` / `@kubeclaw: hi` should
+        // strip the punctuation the same way `kubeclaw,`/`kubeclaw:` do,
+        // not leave it as part of the returned message body.
+        assert_eq!(addressed_text("@kubeclaw, hi", "kubeclaw"), Some("hi"));
+        assert_eq!(addressed_text("@kubeclaw: hi", "kubeclaw"), Some("hi"));
+        // Positive control: no punctuation still works as before.
         assert_eq!(addressed_text("@kubeclaw hi", "kubeclaw"), Some("hi"));
     }
 
