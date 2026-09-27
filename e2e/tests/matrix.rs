@@ -482,6 +482,17 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         .context("restarting the broker after seeding matrix-bot-token")?;
 
     // ---------- 3. the channel_manifest + channel_instance, forced to matrix_event ----------
+    //
+    // Raw SQL, not `kubeclaw-admin registry put channel`: same reasoning as
+    // identity.rs's own comment on its equivalent insert -- no admin
+    // session exists yet at this point (one isn't created until section
+    // 4/5 below, right before the channel-token mint), and PUT's schema
+    // requires a fully populated `features` object where this row has
+    // carried a bare `{}` since M2d Task 7 (nothing this suite reads from
+    // it). Safe against the "never seed into a running coordinator's DB"
+    // rule: `channel_manifest` is registry configuration read fresh per
+    // request (`registry::get_channel`), not state a periodic health probe
+    // flushes or reconciles.
     psql_scalar(&format!(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
          VALUES ('matrix', 'registry.example/kubeclaw-channel-matrix@sha256:{}', 'brokered', 'matrix_event', '{{}}'::jsonb, ARRAY['matrix-client']) \

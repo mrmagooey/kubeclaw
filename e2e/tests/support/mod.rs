@@ -107,9 +107,10 @@ pub fn create_binary_secret(secret_name: &str, key: &str, bytes: &[u8]) -> Resul
 
 /// Same as `create_binary_secret`, but for a Secret carrying several keys
 /// at once -- `channel-web-credentials` (M2c Task 8) needs both `credential`
-/// (the gRPC session credential) and `token` (the broker capability token
-/// minted via `mint_workload_token_via_cli`) in the one Secret channel-web's
-/// manifest mounts twice, at two different paths.
+/// (the gRPC session credential) and `token` (the broker capability token,
+/// now minted via `kubeclaw-admin channel-token mint` -- piece B, B5/B8) in
+/// the one Secret channel-web's manifest mounts twice, at two different
+/// paths.
 pub fn create_binary_secret_multi(secret_name: &str, entries: &[(&str, &[u8])]) -> Result<()> {
     let _ = Command::new("kubectl")
         .args([
@@ -1232,9 +1233,17 @@ pub fn admin_cli_binary() -> Result<std::path::PathBuf> {
 /// subcommand locally against `keyring_path` (a copy of the same keyring
 /// JSON seeded into the `broker-signing-key` Secret) and returns the
 /// minted token. This is the exact command an operator runs to provision a
-/// channel or capability Deployment's broker capability token (M2c Task 8
-/// ruling -- see that subcommand's own doc comment for why it exists and
-/// why it carries no `KUBECLAW_ALLOW_SEED_FIXTURE`-style gate).
+/// CAPABILITY Deployment's broker capability token (M2c Task 8 ruling --
+/// see that subcommand's own doc comment for why it exists and why it
+/// carries no `KUBECLAW_ALLOW_SEED_FIXTURE`-style gate). No longer used for
+/// a CHANNEL adapter's token as of piece B: `identity.rs`/`matrix.rs` mint
+/// those via `kubeclaw-admin channel-token mint` instead (the only path
+/// that enforces a channel type's `allowed_entries`, at both registration
+/// and mint time -- `mint-workload-token` opens no database connection and
+/// cannot read it). Kept here, unused for now, because this support module
+/// deliberately keeps a shared surface for every helper an e2e test might
+/// need, and no equivalent admin-mint route exists yet for a capability
+/// Deployment's token.
 pub fn mint_workload_token_via_cli(
     keyring_path: &std::path::Path,
     workload: &str,

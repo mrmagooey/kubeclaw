@@ -492,6 +492,17 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // Forced unconditionally regardless of insert order against
     // `seed_e2e_fixture_web_channel`'s own `ON CONFLICT (type) DO NOTHING`
     // insert below.
+    //
+    // Raw SQL, not `kubeclaw-admin registry put channel`: no admin session
+    // exists yet at this point in the test (one isn't created until right
+    // before the channel-token mint, below) -- and PUT's schema requires a
+    // fully populated `features` object, whereas this row has carried a
+    // bare `{}` since M2c Task 8 (nothing this suite exercises reads it),
+    // so switching here would be a second, untested behaviour change this
+    // fix doesn't ask for. Safe against the "never seed into a running
+    // coordinator's DB" rule regardless: `channel_manifest` is registry
+    // configuration `registry::get_channel` reads fresh per request, not
+    // state a periodic health probe flushes or reconciles.
     psql_scalar(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
          VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) \
