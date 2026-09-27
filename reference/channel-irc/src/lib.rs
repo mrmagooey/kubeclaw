@@ -59,44 +59,92 @@ fn escape_tag_value(v: &str) -> String {
 
 /// Why [`serialize_line`] refused to serialise an [`IrcLine`].
 ///
-/// IRC's wire grammar lets only the *last* param use trailing-param
-/// encoding (a leading `:`, allowing spaces and an embedded `:`). A
-/// middle param that is empty, contains a space, or starts with `:` has
-/// no legal representation -- serialising it as a bare word would either
-/// truncate it at the first space or be misread as the start of the
-/// trailing param, silently corrupting the line on the wire. There is no
-/// way to sanitise that away without changing the caller's data, so this
-/// case is refused instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SerializeError {
-    /// Index into `IrcLine::params` of the offending param.
-    pub param_index: usize,
+/// `serialize_line`'s threat model: every field of an `IrcLine` may have
+/// been built by code far from this module (e.g. Task 4's reply
+/// routing), so it is treated as untrusted. Two kinds of untrusted
+/// content are handled differently:
+///
+/// - **CR/LF** anywhere in the prefix, command, or a param is silently
+///   stripped (see [`strip_crlf`]) -- it can only ever smuggle a second
+///   line onto the wire, never change the meaning of the first, so
+///   removing it is safe and keeps the common case (e.g. a user message
+///   containing a stray newline) working without an error return. Tag
+///   *values* never need stripping: [`escape_tag_value`] already turns a
+///   real CR/LF into the two-char `\r`/`\n` escape sequence.
+/// - Everything else that could **reshape** the line -- relocate the
+///   command, misparse a tag boundary, or (for NUL, which has no escape
+///   at all) simply cannot be removed without changing the data -- is
+///   refused outright rather than silently rewritten. That covers: a
+///   non-last param that needs trailing-encoding; an empty prefix or one
+///   containing a space; a command that isn't ASCII letters or exactly
+///   three ASCII digits; a tag key that's empty or contains a space,
+///   `=`, `;`, or `:`; and a NUL byte anywhere (prefix, command, params,
+///   tag keys, or tag values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerializeError {
+    /// A non-last param is empty, contains a space, or starts with `:`
+    /// -- IRC's wire grammar gives it no legal position other than last.
+    InvalidMiddleParam { index: usize },
+    /// The prefix is empty, or contains a space -- either would let a
+    /// reader mis-split the line and reinterpret a later word as the
+    /// command.
+    InvalidPrefix,
+    /// The command is empty, or is not (ASCII letters only) or (exactly
+    /// three ASCII digits) -- IRC's two legal command shapes. A command
+    /// containing a space or `:` in particular could relocate where the
+    /// command boundary falls on the wire.
+    InvalidCommand,
+    /// A tag key is empty, or contains a space, `=`, `;`, or `:` -- any
+    /// of which would be misread as ending the key, ending the tag, or
+    /// starting the next tag or the prefix.
+    InvalidTagKey { key: String },
+    /// A NUL byte appeared in the prefix, command, a param, a tag key,
+    /// or a tag value. NUL has no IRCv3 escape and is not a legal octet
+    /// in an IRC message, so it can only be refused, never sanitised.
+    EmbeddedNul,
 }
 
 impl std::fmt::Display for SerializeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "param {} is empty, contains a space, or starts with ':', but is not the last param -- cannot be represented on the wire",
-            self.param_index
-        )
+        match self {
+            SerializeError::InvalidMiddleParam { index } => write!(
+                f,
+                "param {index} is empty, contains a space, or starts with ':', but is not the last param -- cannot be represented on the wire"
+            ),
+            SerializeError::InvalidPrefix => write!(
+                f,
+                "prefix is empty or contains a space -- cannot be represented on the wire"
+            ),
+            SerializeError::InvalidCommand => write!(
+                f,
+                "command must be non-empty ASCII letters or exactly three ASCII digits -- cannot be represented on the wire"
+            ),
+            SerializeError::InvalidTagKey { key } => write!(
+                f,
+                "tag key {key:?} is empty or contains a space, '=', ';', or ':' -- cannot be represented on the wire"
+            ),
+            SerializeError::EmbeddedNul => {
+                write!(f, "a NUL byte cannot be represented on the wire")
+            }
+        }
     }
 }
 
 impl std::error::Error for SerializeError {}
 
 /// Strips embedded CR/LF from a single line-part (command, prefix, or a
-/// param) before it goes on the wire. Every part here is untrusted in the
-/// sense that it may have been built by code far from this module (e.g.
-/// Task 4's reply routing) -- serialisation must never let one make it
-/// onto the wire as a smuggled extra line, so we sanitise rather than
-/// trust the caller.
+/// param) before it goes on the wire -- see [`SerializeError`] for why
+/// CR/LF is sanitised while other unrepresentable content is refused.
 fn strip_crlf(s: &str) -> String {
     if s.bytes().any(|b| b == b'\r' || b == b'\n') {
         s.chars().filter(|c| *c != '\r' && *c != '\n').collect()
     } else {
         s.to_string()
     }
+}
+
+fn contains_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == 0)
 }
 
 /// Parses one raw IRC line (no trailing `\r\n` required, but a single
@@ -198,10 +246,58 @@ pub fn parse_line(raw: &str) -> Option<IrcLine> {
 /// smuggle a second line onto the wire; the only CR/LF in the output is
 /// the single terminator this function appends itself.
 ///
-/// Returns [`SerializeError`] if any *non-last* param is empty, contains
-/// a space, or starts with `:` -- see [`SerializeError`] for why that
-/// case cannot be sanitised instead.
+/// Returns [`SerializeError`] -- refusing to serialise, never rewriting
+/// the data -- for any of the structural problems listed on
+/// [`SerializeError`]'s variants: a NUL anywhere; a non-last param that
+/// needs trailing-encoding; an empty/space-containing prefix; a command
+/// that isn't letters or a 3-digit code; or a tag key outside the
+/// allowed charset.
 pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
+    // NUL is never representable, anywhere -- checked first, and on the
+    // raw (pre-strip) content, since nothing later strips or escapes it.
+    if line.prefix.as_deref().is_some_and(contains_nul)
+        || contains_nul(&line.command)
+        || line.params.iter().any(|p| contains_nul(p))
+        || line
+            .tags
+            .iter()
+            .any(|(k, v)| contains_nul(k) || contains_nul(v))
+    {
+        return Err(SerializeError::EmbeddedNul);
+    }
+
+    // Structural validation: refuse anything that could reshape where
+    // the line's fields fall apart on the wire, rather than silently
+    // rewriting it. Checked against the CR/LF-stripped form, since CR/LF
+    // removal is the one rewrite this function does perform.
+    if let Some(prefix) = &line.prefix {
+        let stripped = strip_crlf(prefix);
+        if stripped.is_empty() || stripped.contains(' ') {
+            return Err(SerializeError::InvalidPrefix);
+        }
+    }
+    let command = strip_crlf(&line.command);
+    let command_is_valid = !command.is_empty()
+        && (command.chars().all(|c| c.is_ascii_alphabetic())
+            || (command.len() == 3 && command.chars().all(|c| c.is_ascii_digit())));
+    if !command_is_valid {
+        return Err(SerializeError::InvalidCommand);
+    }
+    for k in line.tags.keys() {
+        let stripped = strip_crlf(k);
+        if stripped.is_empty() || stripped.contains([' ', '=', ';', ':']) {
+            return Err(SerializeError::InvalidTagKey { key: k.clone() });
+        }
+    }
+    for (i, param) in line.params.iter().enumerate() {
+        let is_last = i == line.params.len() - 1;
+        let needs_trailing = param.is_empty() || param.contains(' ') || param.starts_with(':');
+        if needs_trailing && !is_last {
+            return Err(SerializeError::InvalidMiddleParam { index: i });
+        }
+    }
+
+    // Every field is now known representable; build the line.
     let mut out = String::new();
     if !line.tags.is_empty() {
         out.push('@');
@@ -227,16 +323,13 @@ pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
         out.push_str(&strip_crlf(prefix));
         out.push(' ');
     }
-    out.push_str(&strip_crlf(&line.command));
+    out.push_str(&command);
     for (i, param) in line.params.iter().enumerate() {
-        let is_last = i == line.params.len() - 1;
-        let needs_trailing = param.is_empty() || param.contains(' ') || param.starts_with(':');
-        if needs_trailing && !is_last {
-            return Err(SerializeError { param_index: i });
-        }
         out.push(' ');
+        let is_last = i == line.params.len() - 1;
+        let needs_trailing =
+            is_last && (param.is_empty() || param.contains(' ') || param.starts_with(':'));
         if needs_trailing {
-            // Only reachable when is_last, given the refusal above.
             out.push(':');
         }
         out.push_str(&strip_crlf(param));
@@ -424,7 +517,7 @@ mod codec_tests {
         };
         assert_eq!(
             serialize_line(&line),
-            Err(SerializeError { param_index: 0 })
+            Err(SerializeError::InvalidMiddleParam { index: 0 })
         );
     }
 
@@ -437,7 +530,7 @@ mod codec_tests {
         };
         assert_eq!(
             serialize_line(&line),
-            Err(SerializeError { param_index: 0 })
+            Err(SerializeError::InvalidMiddleParam { index: 0 })
         );
     }
 
@@ -450,7 +543,7 @@ mod codec_tests {
         };
         assert_eq!(
             serialize_line(&line),
-            Err(SerializeError { param_index: 0 })
+            Err(SerializeError::InvalidMiddleParam { index: 0 })
         );
     }
 
@@ -550,5 +643,236 @@ mod codec_tests {
         let out = serialize_line(&line).unwrap();
         let body = out.strip_suffix("\r\n").expect("terminator");
         assert!(!body.contains('\r') && !body.contains('\n'), "got: {out:?}");
+    }
+
+    // --- fix round 2: prefix/command/tag-key reshaping, and NUL -------
+
+    #[test]
+    fn a_prefix_containing_a_space_is_refused_not_silently_reshaped() {
+        // Regression: this used to serialise as
+        // `:nick evil PRIVMSG #c :hi\r\n`, which reparses with command
+        // "evil" instead of "PRIVMSG" -- the prefix silently relocated
+        // the command. Refuse it instead of ever emitting that line.
+        let line = IrcLine {
+            prefix: Some("nick evil".to_string()),
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string(), "hi".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidPrefix));
+    }
+
+    #[test]
+    fn an_empty_prefix_is_refused() {
+        let line = IrcLine {
+            prefix: Some(String::new()),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidPrefix));
+    }
+
+    #[test]
+    fn a_valid_prefix_round_trips() {
+        // Positive control for the two prefix-refusal tests above.
+        let line = IrcLine {
+            prefix: Some("nick!user@host".to_string()),
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string(), "hi there".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, ":nick!user@host PRIVMSG #c :hi there\r\n");
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.prefix, Some("nick!user@host".to_string()));
+        assert_eq!(parsed.command, "PRIVMSG");
+    }
+
+    #[test]
+    fn an_empty_command_is_refused() {
+        let line = IrcLine {
+            command: String::new(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidCommand));
+    }
+
+    #[test]
+    fn a_command_containing_a_space_is_refused_not_silently_reshaped() {
+        // Regression: this used to serialise as `PRIV MSG #c :hi\r\n`,
+        // which reparses with command "PRIV" and an extra leading param
+        // "MSG".
+        let line = IrcLine {
+            command: "PRIV MSG".to_string(),
+            params: vec!["#c".to_string(), "hi".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidCommand));
+    }
+
+    #[test]
+    fn a_command_containing_a_colon_is_refused() {
+        let line = IrcLine {
+            command: "PRIV:MSG".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidCommand));
+    }
+
+    #[test]
+    fn a_four_digit_numeric_command_is_refused() {
+        let line = IrcLine {
+            command: "1234".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::InvalidCommand));
+    }
+
+    #[test]
+    fn a_three_digit_numeric_reply_command_round_trips() {
+        // Positive control for the command-refusal tests above (the
+        // second of the two legal command shapes: three ASCII digits).
+        let line = IrcLine {
+            command: "001".to_string(),
+            params: vec!["nick".to_string(), "Welcome aboard".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, "001 nick :Welcome aboard\r\n");
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.command, "001");
+    }
+
+    #[test]
+    fn a_tag_key_containing_a_space_is_refused_not_silently_reshaped() {
+        let line = IrcLine {
+            tags: BTreeMap::from([("bad key".to_string(), "v".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidTagKey {
+                key: "bad key".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn tag_keys_containing_a_reserved_separator_are_refused() {
+        for key in ["has=eq", "has;semi", "has:colon"] {
+            let line = IrcLine {
+                tags: BTreeMap::from([(key.to_string(), "v".to_string())]),
+                command: "PING".to_string(),
+                params: vec!["x".to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                serialize_line(&line),
+                Err(SerializeError::InvalidTagKey {
+                    key: key.to_string()
+                }),
+                "key: {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_tag_key_is_refused() {
+        let line = IrcLine {
+            tags: BTreeMap::from([(String::new(), "v".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError::InvalidTagKey { key: String::new() })
+        );
+    }
+
+    #[test]
+    fn a_valid_tag_key_round_trips() {
+        // Positive control for the three tag-key-refusal tests above.
+        let line = IrcLine {
+            tags: BTreeMap::from([("msgid".to_string(), "abc".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, "@msgid=abc PING x\r\n");
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.tags.get("msgid"), Some(&"abc".to_string()));
+    }
+
+    #[test]
+    fn a_nul_in_the_prefix_is_refused() {
+        let line = IrcLine {
+            prefix: Some("nick\0evil".to_string()),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+    }
+
+    #[test]
+    fn a_nul_in_the_command_is_refused() {
+        let line = IrcLine {
+            command: "PI\0NG".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+    }
+
+    #[test]
+    fn a_nul_in_a_param_is_refused() {
+        let line = IrcLine {
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string(), "hi\0there".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+    }
+
+    #[test]
+    fn a_nul_in_a_tag_key_is_refused() {
+        let line = IrcLine {
+            tags: BTreeMap::from([("bad\0key".to_string(), "v".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+    }
+
+    #[test]
+    fn a_nul_in_a_tag_value_is_refused() {
+        let line = IrcLine {
+            tags: BTreeMap::from([("note".to_string(), "bad\0value".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&line), Err(SerializeError::EmbeddedNul));
+    }
+
+    #[test]
+    fn a_line_with_no_nul_anywhere_serialises_fine() {
+        // Positive control for the five NUL-refusal tests above.
+        let line = IrcLine {
+            tags: BTreeMap::from([("msgid".to_string(), "abc".to_string())]),
+            prefix: Some("nick!user@host".to_string()),
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string(), "hi there".to_string()],
+        };
+        assert!(serialize_line(&line).is_ok());
     }
 }
