@@ -57,6 +57,34 @@ fn escape_tag_value(v: &str) -> String {
     out
 }
 
+/// Why [`serialize_line`] refused to serialise an [`IrcLine`].
+///
+/// IRC's wire grammar lets only the *last* param use trailing-param
+/// encoding (a leading `:`, allowing spaces and an embedded `:`). A
+/// middle param that is empty, contains a space, or starts with `:` has
+/// no legal representation -- serialising it as a bare word would either
+/// truncate it at the first space or be misread as the start of the
+/// trailing param, silently corrupting the line on the wire. There is no
+/// way to sanitise that away without changing the caller's data, so this
+/// case is refused instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerializeError {
+    /// Index into `IrcLine::params` of the offending param.
+    pub param_index: usize,
+}
+
+impl std::fmt::Display for SerializeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "param {} is empty, contains a space, or starts with ':', but is not the last param -- cannot be represented on the wire",
+            self.param_index
+        )
+    }
+}
+
+impl std::error::Error for SerializeError {}
+
 /// Strips embedded CR/LF from a single line-part (command, prefix, or a
 /// param) before it goes on the wire. Every part here is untrusted in the
 /// sense that it may have been built by code far from this module (e.g.
@@ -169,7 +197,11 @@ pub fn parse_line(raw: &str) -> Option<IrcLine> {
 /// caller-supplied CR/LF anywhere in tags/prefix/command/params can never
 /// smuggle a second line onto the wire; the only CR/LF in the output is
 /// the single terminator this function appends itself.
-pub fn serialize_line(line: &IrcLine) -> String {
+///
+/// Returns [`SerializeError`] if any *non-last* param is empty, contains
+/// a space, or starts with `:` -- see [`SerializeError`] for why that
+/// case cannot be sanitised instead.
+pub fn serialize_line(line: &IrcLine) -> Result<String, SerializeError> {
     let mut out = String::new();
     if !line.tags.is_empty() {
         out.push('@');
@@ -197,17 +229,20 @@ pub fn serialize_line(line: &IrcLine) -> String {
     }
     out.push_str(&strip_crlf(&line.command));
     for (i, param) in line.params.iter().enumerate() {
-        out.push(' ');
         let is_last = i == line.params.len() - 1;
-        let needs_trailing =
-            is_last && (param.is_empty() || param.contains(' ') || param.starts_with(':'));
+        let needs_trailing = param.is_empty() || param.contains(' ') || param.starts_with(':');
+        if needs_trailing && !is_last {
+            return Err(SerializeError { param_index: i });
+        }
+        out.push(' ');
         if needs_trailing {
+            // Only reachable when is_last, given the refusal above.
             out.push(':');
         }
         out.push_str(&strip_crlf(param));
     }
     out.push_str("\r\n");
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -221,7 +256,10 @@ mod codec_tests {
         assert_eq!(line.prefix, None);
         assert_eq!(line.command, "PRIVMSG");
         assert_eq!(line.params, vec!["#kubeclaw", "hello there"]);
-        assert_eq!(serialize_line(&line), "PRIVMSG #kubeclaw :hello there\r\n");
+        assert_eq!(
+            serialize_line(&line).unwrap(),
+            "PRIVMSG #kubeclaw :hello there\r\n"
+        );
     }
 
     #[test]
@@ -250,11 +288,80 @@ mod codec_tests {
             params: vec!["x".to_string()],
             ..Default::default()
         };
-        let serialized = serialize_line(&out);
+        let serialized = serialize_line(&out).unwrap();
         assert!(
             serialized.starts_with(r"@account=alice\sbob "),
             "got: {serialized}"
         );
+    }
+
+    #[test]
+    fn a_backslash_in_a_tag_value_round_trips() {
+        let raw = r"@note=a\\b PING :x";
+        let line = parse_line(raw).unwrap();
+        assert_eq!(line.tags.get("note"), Some(&r"a\b".to_string()));
+
+        let out = IrcLine {
+            tags: BTreeMap::from([("note".to_string(), r"a\b".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&out).unwrap();
+        assert!(serialized.starts_with(r"@note=a\\b "), "got: {serialized}");
+    }
+
+    #[test]
+    fn a_cr_in_a_tag_value_round_trips() {
+        let raw = r"@note=a\rb PING :x";
+        let line = parse_line(raw).unwrap();
+        assert_eq!(line.tags.get("note"), Some(&"a\rb".to_string()));
+
+        let out = IrcLine {
+            tags: BTreeMap::from([("note".to_string(), "a\rb".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&out).unwrap();
+        assert!(serialized.starts_with(r"@note=a\rb "), "got: {serialized}");
+    }
+
+    #[test]
+    fn a_lf_in_a_tag_value_round_trips() {
+        let raw = r"@note=a\nb PING :x";
+        let line = parse_line(raw).unwrap();
+        assert_eq!(line.tags.get("note"), Some(&"a\nb".to_string()));
+
+        let out = IrcLine {
+            tags: BTreeMap::from([("note".to_string(), "a\nb".to_string())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&out).unwrap();
+        assert!(serialized.starts_with(r"@note=a\nb "), "got: {serialized}");
+    }
+
+    #[test]
+    fn a_valueless_flag_tag_parses_as_an_empty_string() {
+        let line = parse_line("@k2 PING :x").unwrap();
+        assert_eq!(line.tags.get("k2"), Some(&String::new()));
+
+        let line2 = parse_line("@a=1;k2 PING :x").unwrap();
+        assert_eq!(line2.tags.get("a"), Some(&"1".to_string()));
+        assert_eq!(line2.tags.get("k2"), Some(&String::new()));
+    }
+
+    #[test]
+    fn a_valueless_flag_tag_round_trips_without_an_equals_sign() {
+        let out = IrcLine {
+            tags: BTreeMap::from([("k2".to_string(), String::new())]),
+            command: "PING".to_string(),
+            params: vec!["x".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(serialize_line(&out).unwrap(), "@k2 PING x\r\n");
     }
 
     #[test]
@@ -284,7 +391,7 @@ mod codec_tests {
             params: vec!["kubeclaw".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&line), "NICK kubeclaw\r\n");
+        assert_eq!(serialize_line(&line).unwrap(), "NICK kubeclaw\r\n");
     }
 
     #[test]
@@ -295,7 +402,7 @@ mod codec_tests {
             params: vec!["#kubeclaw".to_string()],
             ..Default::default()
         };
-        assert_eq!(serialize_line(&plain), "JOIN #kubeclaw\r\n");
+        assert_eq!(serialize_line(&plain).unwrap(), "JOIN #kubeclaw\r\n");
 
         let with_space = IrcLine {
             command: "PRIVMSG".to_string(),
@@ -303,9 +410,81 @@ mod codec_tests {
             ..Default::default()
         };
         assert_eq!(
-            serialize_line(&with_space),
+            serialize_line(&with_space).unwrap(),
             "PRIVMSG #kubeclaw :hi there\r\n"
         );
+    }
+
+    #[test]
+    fn a_middle_param_that_is_empty_is_refused() {
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec![String::new(), "bar".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError { param_index: 0 })
+        );
+    }
+
+    #[test]
+    fn a_middle_param_containing_a_space_is_refused() {
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec!["has space".to_string(), "bar".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError { param_index: 0 })
+        );
+    }
+
+    #[test]
+    fn a_middle_param_starting_with_a_colon_is_refused() {
+        let line = IrcLine {
+            command: "FOO".to_string(),
+            params: vec![":oops".to_string(), "bar".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            serialize_line(&line),
+            Err(SerializeError { param_index: 0 })
+        );
+    }
+
+    #[test]
+    fn the_same_unrepresentable_text_serialises_fine_as_the_last_param() {
+        // Positive control for the three refusal tests above: the exact
+        // same three texts, each moved to the last position, are all
+        // legally representable as a trailing param.
+        for text in ["", "has space", ":oops"] {
+            let line = IrcLine {
+                command: "FOO".to_string(),
+                params: vec!["bar".to_string(), text.to_string()],
+                ..Default::default()
+            };
+            assert_eq!(
+                serialize_line(&line).unwrap(),
+                format!("FOO bar :{text}\r\n"),
+                "text: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trailing_param_that_itself_starts_with_a_colon_round_trips() {
+        let line = IrcLine {
+            command: "PRIVMSG".to_string(),
+            params: vec!["#c".to_string(), ":foo".to_string()],
+            ..Default::default()
+        };
+        let serialized = serialize_line(&line).unwrap();
+        assert_eq!(serialized, "PRIVMSG #c ::foo\r\n");
+
+        let parsed = parse_line(&serialized).unwrap();
+        assert_eq!(parsed.params, vec!["#c", ":foo"]);
     }
 
     #[test]
@@ -355,7 +534,7 @@ mod codec_tests {
             params: vec!["#c".to_string(), "hi\r\nQUIT :bye".to_string()],
             ..Default::default()
         };
-        let out = serialize_line(&line);
+        let out = serialize_line(&line).unwrap();
         let body = out.strip_suffix("\r\n").expect("terminator");
         assert!(!body.contains('\r') && !body.contains('\n'), "got: {out:?}");
     }
@@ -368,7 +547,7 @@ mod codec_tests {
             params: vec!["#c".to_string()],
             ..Default::default()
         };
-        let out = serialize_line(&line);
+        let out = serialize_line(&line).unwrap();
         let body = out.strip_suffix("\r\n").expect("terminator");
         assert!(!body.contains('\r') && !body.contains('\n'), "got: {out:?}");
     }
