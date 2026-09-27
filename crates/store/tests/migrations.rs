@@ -1276,3 +1276,109 @@ async fn migration_0019_nulls_a_plaintext_credential_and_keeps_a_hashed_one() {
         "ceiling_role_id must no longer exist as a column after migration 0019"
     );
 }
+
+/// B1/B2, the migration's own end state: a `channel_manifest` row inserted
+/// BEFORE 0020 existed (with no `allowed_entries` column named at all, the
+/// only shape possible pre-0020) is backfilled to an empty list by the
+/// unconditional `ALTER TABLE ... DEFAULT '{}'`, not left NULL and not an
+/// error. Positive control (asserted first, same reasoning as 0019's
+/// hashed/plaintext pairing above): a row inserted AFTER 0020, carrying an
+/// explicit `allowed_entries` list, reads that exact list back -- so the
+/// pre-existing row's empty result below cannot pass merely because
+/// `allowed_entries` reads back empty for every row regardless of what was
+/// written. `NOT NULL` is exercised directly: a raw `UPDATE ... SET
+/// allowed_entries = NULL` must be rejected by Postgres. Mutation that must
+/// make this fail: drop `NOT NULL` from 0020, or change its `DEFAULT` to
+/// something other than `'{}'`.
+#[tokio::test]
+async fn migration_0020_backfills_allowed_entries_to_empty_for_a_preexisting_row_and_keeps_not_null(
+) {
+    let (pool, _container) = test_pool_without_migrating().await;
+
+    let mut up_to_0019 = sqlx::migrate!("./migrations");
+    up_to_0019.migrations = up_to_0019
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 19)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0019
+        .run(&pool)
+        .await
+        .expect("run migrations 0001-0019");
+
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    // Pre-0020, `allowed_entries` doesn't exist as a column at all -- this
+    // INSERT is the only shape a pre-existing row could ever have had.
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('legacy-signal', $1, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(format!("ghcr.io/x/legacy-signal@sha256:{real_digest}"))
+    .execute(&pool)
+    .await
+    .expect("insert channel_manifest (pre-0020)");
+
+    let mut up_to_0020 = sqlx::migrate!("./migrations");
+    up_to_0020.migrations = up_to_0020
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 20)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0020
+        .run(&pool)
+        .await
+        .expect("migration 0020 must apply cleanly, backfilling the new column");
+
+    // Positive control first: a row inserted AFTER 0020, with an explicit
+    // allowed_entries list, reads that exact list back.
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ('post-0020', $1, 'brokered', 'none', '{}'::jsonb, ARRAY['tunnel-echo', 'tool-http-get'])",
+    )
+    .bind(format!("ghcr.io/x/post-0020@sha256:{real_digest}"))
+    .execute(&pool)
+    .await
+    .expect("insert channel_manifest with explicit allowed_entries (post-0020)");
+
+    let explicit: Vec<String> =
+        sqlx::query_scalar("SELECT allowed_entries FROM channel_manifest WHERE type = 'post-0020'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        explicit,
+        vec!["tunnel-echo".to_string(), "tool-http-get".to_string()],
+        "an explicit allowed_entries list must round-trip through a row written after 0020"
+    );
+
+    // The migration's own property: the pre-existing row backfills to an
+    // empty list, not NULL.
+    let backfilled: Vec<String> = sqlx::query_scalar(
+        "SELECT allowed_entries FROM channel_manifest WHERE type = 'legacy-signal'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        backfilled,
+        Vec::<String>::new(),
+        "a pre-existing row must backfill allowed_entries to an empty list, not NULL"
+    );
+
+    // NOT NULL is enforced going forward, not just satisfied by the
+    // DEFAULT: a later write cannot null the column out again.
+    let null_update = sqlx::query(
+        "UPDATE channel_manifest SET allowed_entries = NULL WHERE type = 'legacy-signal'",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        null_update.is_err(),
+        "allowed_entries must be NOT NULL -- an UPDATE setting it to NULL must be rejected"
+    );
+}

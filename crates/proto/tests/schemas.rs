@@ -200,6 +200,7 @@ fn accepts_each_of_the_three_verification_schemes() {
     for verification in ["none", "oidc_jwt", "matrix_event"] {
         let v = json!({"type":"http","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                        "credential_mode":"brokered","verification":verification,
+                       "allowed_entries":[],
                        "features":{"streaming":true,"attachments":false,"threads":false,
                                    "reactions":false,"max_message_bytes":65536}});
         assert!(
@@ -207,6 +208,40 @@ fn accepts_each_of_the_three_verification_schemes() {
             "verification = {verification:?} must be accepted"
         );
     }
+}
+
+#[test]
+fn a_channel_manifest_missing_allowed_entries_is_rejected() {
+    let v = json!({
+        "type": "signal", "image": "ghcr.io/x/signal@sha256:".to_string() + &"0".repeat(64),
+        "credential_mode": "local", "verification": "none",
+        "features": {"streaming": false, "attachments": false, "threads": false,
+                     "reactions": false, "max_message_bytes": 1024}
+    });
+    assert!(validate(SchemaKind::ManifestChannel, &v).is_err());
+}
+
+#[test]
+fn a_channel_manifest_with_an_empty_allowed_entries_is_accepted() {
+    let v = json!({
+        "type": "signal", "image": "ghcr.io/x/signal@sha256:".to_string() + &"0".repeat(64),
+        "credential_mode": "local", "verification": "none", "allowed_entries": [],
+        "features": {"streaming": false, "attachments": false, "threads": false,
+                     "reactions": false, "max_message_bytes": 1024}
+    });
+    assert!(validate(SchemaKind::ManifestChannel, &v).is_ok());
+}
+
+#[test]
+fn a_channel_manifest_with_duplicate_allowed_entries_is_rejected() {
+    let v = json!({
+        "type": "signal", "image": "ghcr.io/x/signal@sha256:".to_string() + &"0".repeat(64),
+        "credential_mode": "local", "verification": "none",
+        "allowed_entries": ["tunnel-echo", "tunnel-echo"],
+        "features": {"streaming": false, "attachments": false, "threads": false,
+                     "reactions": false, "max_message_bytes": 1024}
+    });
+    assert!(validate(SchemaKind::ManifestChannel, &v).is_err());
 }
 
 #[test]

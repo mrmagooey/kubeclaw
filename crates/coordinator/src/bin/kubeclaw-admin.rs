@@ -84,11 +84,12 @@ enum Command {
     /// and printed ONLY on create (PUT of a new id) and on rotate; an
     /// updating PUT never mints or prints one.
     ChannelInstance(ChannelInstanceArgs),
-    /// Mint a TYP_TUNNEL token for a credential_mode=local channel type
-    /// (T18). Requires admin:tunnel-tokens. The minted token is printed
-    /// exactly once (A18), same as channel-instance's credential handling:
-    /// to stdout, or to `--credential-out <file>` at mode 0600.
-    TunnelToken(TunnelTokenArgs),
+    /// Mint a channel adapter token -- brokered or local, chosen by the
+    /// channel type's own credential_mode (B5). Requires
+    /// admin:channel-tokens. The minted token is printed exactly once (A18),
+    /// same as channel-instance's credential handling: to stdout, or to
+    /// `--credential-out <file>` at mode 0600.
+    ChannelToken(ChannelTokenArgs),
 }
 
 #[derive(Args)]
@@ -352,21 +353,22 @@ enum ChannelInstanceAction {
 }
 
 #[derive(Args)]
-struct TunnelTokenArgs {
+struct ChannelTokenArgs {
     #[command(subcommand)]
-    action: TunnelTokenAction,
+    action: ChannelTokenAction,
 }
 
 #[derive(Subcommand)]
-enum TunnelTokenAction {
-    /// Mint a TYP_TUNNEL token for a credential_mode=local channel type,
-    /// naming one or more Tunnel catalog entries (T18).
+enum ChannelTokenAction {
+    /// Mint a channel token for `channel_type`. Omit `--entry` entirely
+    /// to mint every entry the type's allowed_entries names; give one or
+    /// more `--entry` flags to mint exactly that subset (B8).
     Mint {
         #[arg(long)]
         channel_type: String,
-        /// Repeatable -- a catalog entry id this token authorizes; every
-        /// one must resolve to a Destination::Tunnel entry.
-        #[arg(long = "entry", required = true)]
+        /// Repeatable, optional -- omitted means "every entry
+        /// allowed_entries names".
+        #[arg(long = "entry")]
         entries: Vec<String>,
         #[arg(long)]
         workload: String,
@@ -510,6 +512,36 @@ fn oidc_credentials(id_token: &str) -> serde_json::Value {
         "type": "oidc",
         "id_token": id_token,
     })
+}
+
+/// The `POST /admin/channel-tokens` body (Task 3's route contract, B8).
+/// `entries` empty means "omit the field entirely from the body" -- an
+/// explicit `"entries": []` means something different server-side (a
+/// channel type with an empty `allowed_entries` still refuses that), so
+/// this must never synthesize one. `ttl_secs: None` omits that field the
+/// same way, letting the server apply its own default rather than this CLI
+/// re-deciding it; `kubeclaw-admin`'s own `--ttl-secs` flag always carries a
+/// value (`default_value_t`), so the call site always passes `Some`, but the
+/// option keeps this function's own contract honest independent of that.
+fn channel_token_request(
+    channel_type: &str,
+    workload: &str,
+    principal: &str,
+    entries: &[String],
+    ttl_secs: Option<u64>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "channel_type": channel_type,
+        "workload": workload,
+        "principal": principal,
+    });
+    if !entries.is_empty() {
+        body["entries"] = serde_json::json!(entries);
+    }
+    if let Some(ttl_secs) = ttl_secs {
+        body["ttl_secs"] = serde_json::json!(ttl_secs);
+    }
+    body
 }
 
 #[derive(serde::Deserialize)]
@@ -1185,8 +1217,8 @@ async fn run() -> anyhow::Result<()> {
                 output_credential(credential, &credential_out)?;
             }
         },
-        Command::TunnelToken(TunnelTokenArgs { action }) => match action {
-            TunnelTokenAction::Mint {
+        Command::ChannelToken(ChannelTokenArgs { action }) => match action {
+            ChannelTokenAction::Mint {
                 channel_type,
                 entries,
                 workload,
@@ -1195,16 +1227,17 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
                 credential_out,
             } => {
+                let request = channel_token_request(
+                    &channel_type,
+                    &workload,
+                    &principal,
+                    &entries,
+                    Some(ttl_secs),
+                );
                 let resp = client
-                    .post(admin_url(&cli.url, &["tunnel-tokens"])?)
+                    .post(admin_url(&cli.url, &["channel-tokens"])?)
                     .bearer_auth(&token)
-                    .json(&serde_json::json!({
-                        "channel_type": channel_type,
-                        "entries": entries,
-                        "workload": workload,
-                        "principal": principal,
-                        "ttl_secs": ttl_secs,
-                    }))
+                    .json(&request)
                     .send()
                     .await?;
                 let status = resp.status();
@@ -1213,7 +1246,7 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &response_body));
                 }
                 let parsed: serde_json::Value = serde_json::from_str(&response_body)
-                    .context("parsing tunnel-token mint response")?;
+                    .context("parsing channel-token mint response")?;
                 let minted = parsed["token"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("mint response carried no token"))?;
@@ -1433,6 +1466,48 @@ mod tests {
                 "type": "oidc",
                 "id_token": "a.b.c",
             })
+        );
+    }
+
+    /// Spec delta #6 / requirement 1: omitting `--entry` entirely must
+    /// produce a request body with NO `"entries"` key at all, never
+    /// `"entries": []` -- those mean different things server-side (B8: an
+    /// explicit empty list is refused outright, an absent field defaults to
+    /// the whole allow-list). This is the direct, route-body-level
+    /// assertion of that property; the CLI-level version lives in
+    /// `admin_cli.rs`'s channel-token mint test.
+    #[test]
+    fn channel_token_request_omits_the_entries_key_entirely_when_entry_was_never_given() {
+        let body = channel_token_request(
+            "signal",
+            "channel-local-1",
+            "channel:signal-1",
+            &[],
+            Some(86400),
+        );
+        assert!(
+            body.get("entries").is_none(),
+            "an empty entries slice must omit the key, not send an empty array: {body}"
+        );
+    }
+
+    /// Positive control for the test above: one or more `--entry` flags
+    /// produce a present `"entries"` key carrying exactly those values, in
+    /// order.
+    #[test]
+    fn channel_token_request_carries_entries_verbatim_when_entry_was_given() {
+        let entries = vec!["tunnel-echo".to_string(), "tunnel-echo-2".to_string()];
+        let body = channel_token_request(
+            "signal",
+            "channel-local-1",
+            "channel:signal-1",
+            &entries,
+            Some(86400),
+        );
+        assert_eq!(
+            body["entries"],
+            serde_json::json!(["tunnel-echo", "tunnel-echo-2"]),
+            "a non-empty entries slice must reach the body exactly: {body}"
         );
     }
 

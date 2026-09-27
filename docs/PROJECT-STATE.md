@@ -5,10 +5,9 @@ M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
 The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
-(CONNECT tunnel + `credential_mode: local`) is merged to `v2`** (§5f). Next
-up: M2e piece B (`allowed_entries` on the channel manifest, centralized
-channel-token minting — not designed yet, spec §2 table), then the Signal
-adapter itself.
+(CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
+the channel manifest, centralized channel-token minting) are both merged to
+`v2`** (§5f). Next up: the Signal adapter itself, which is not designed yet.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -83,24 +82,32 @@ Plus a follow-up that shaped the whole security design:
 | **M2d part 3** | CIDR-scoped egress (`docs/specs/2026-09-24-v2-m2d-egress.md`) | **Merged to `v2`** at `ed63ee7` |
 | **Registry (cycles 1+2)** | Manifest registration + authorization administration (`docs/specs/2026-09-24-v2-registry-manifests.md`, `docs/specs/2026-09-25-v2-registry-authz.md`) | **Merged to `v2`** |
 | **M2e piece A** | CONNECT tunnel + `credential_mode: local` (`docs/specs/2026-09-24-v2-m2e-tunnel.md`) | **Merged to `v2`** |
-| **M2e piece B + Signal adapter** | `allowed_entries` on the channel manifest, centralized channel-token minting, then the Signal adapter itself | **Not started** (piece B not designed yet) |
+| **M2e piece B** | `allowed_entries` on the channel manifest, centralized channel-token minting (`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`) | **Merged to `v2`** |
+| **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **950 workspace tests** (2 ignored), 0 failures
-  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, code
-  tip `cf02847`; was 871 at the registry milestone). One of the ignored
+- **976 workspace tests** (2 ignored), 0 failures across 75 test binaries
+  (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
+  `c5c3f8a` — the last commit touching the workspace crates; was 950 at M2e
+  piece A). One of the ignored
   tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
-- **32 e2e tests** across 12 suites: `capability` (2), `context` (1), `egress` (4),
+- **33 e2e tests** across 12 suites: `capability` (2), `context` (1), `egress` (4),
   `findings` (1), `identity` (3), `matrix` (1), `range_egress` (8), `registry` (1),
-  `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (4, added with M2e piece A),
-  `turn` (3); all 32 passed on 2026-09-26 against a freshly brought-up cluster
-- New with M2e piece A: the `tunnel` suite (4 tests) — the reference
+  `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (5, +1 with M2e piece B:
+  the outside-`allowed_entries` refusal), `turn` (3); all 33 passed on 2026-09-26
+  against a freshly brought-up cluster at `9923aaa`
+- New with M2e piece A: the `tunnel` suite — the reference
   adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
   the same entry cannot open a tunnel; a tunnel to the database's real
   ClusterIP is denied; a hostname resolving into a denied range is denied.
+- New with M2e piece B: `tunnel`'s own count grows by one — minting a
+  tunnel entry outside the channel type's `allowed_entries` is refused
+  through the CLI (control: the in-list mint still succeeds); `identity.rs`
+  and `matrix.rs` now mint their brokered channel tokens via `kubeclaw-admin
+  channel-token mint` instead of the offline CLI.
 - **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
   `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
   `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
@@ -586,6 +593,20 @@ whole-branch review):
   immutable once set by Kubernetes; re-pinning it requires deleting and
   recreating the Service object, not editing it in place.
 
+### From M2e piece B, `docs/specs/2026-09-26-v2-m2e-allowed-entries.md` §5
+64. Offline CLI bypass: a keyring holder can still mint any channel token
+    via `mint-workload-token`, bypassing `allowed_entries` entirely.
+    Mitigation is procedural (help text, B11) — the keyring file is
+    already the trust boundary (risk 61 and tunnel spec risk 5/PROJECT-
+    STATE risk 60 make the same point about a different surface).
+65. No revocation on narrowing `allowed_entries` (B12) — an already-minted
+    token remains valid until its TTL expires (≤24h), same shape as risk
+    58's "an open tunnel outlives its own token."
+66. `entries` omitted defaults to the WHOLE allow-list (B8) — an operator
+    minting for one workload gets everything the channel type is allowed,
+    not just what that one workload needs. A future per-instance
+    allow-list (spec non-goal) would close this; not built here.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -834,7 +855,7 @@ Worth keeping in view, beyond cycle 1's own list above:
 landed and unblocked its rule (i) — see §1 of the registry spec for why it
 was pulled out, and §5f below for the merged state.
 
-### 5f. M2e — piece A complete; piece B and the Signal adapter next
+### 5f. M2e — pieces A and B complete; the Signal adapter next
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
 
@@ -856,6 +877,12 @@ disjointness (`connect::handle` requires `verify_tunnel`; `proxy_handler`
 always requires `verify`/`verify_identity` and 403s outright on a
 `Destination::Tunnel` entry). See §4's new "From M2e piece A" accepted
 risks (56-63) for what this does not close.
+
+**Superseded by piece B, below:** the `admin:tunnel-tokens` route and grant
+described in the paragraph above are historical — piece B removes
+`POST /admin/tunnel-tokens` and `admin:tunnel-tokens` and replaces them
+with `POST /admin/channel-tokens` and `admin:channel-tokens`. Kept here as
+a record of what piece A actually shipped at the time.
 
 **Operator note — tunnel audit line format** (`kubeclaw-broker` logs):
 establishment/denial: `tunnel_audit event=connect|close principal=…
@@ -913,12 +940,88 @@ Deviations from the plan, and why:
   code — a report claiming "exit 0" from a piped run must be treated as
   unverified until reproduced without the pipe.
 
-Piece B — per-channel `allowed_entries` on the channel manifest (a
-migration adding a NOT NULL column) and centralized channel-token
-minting — is **not designed yet** (spec §2's own scope table). It scopes
-*which* tunnel entry a channel may name, defending against operator error;
-the tool path is already closed by piece A. The Signal adapter itself
-(libsignal or signal-cli) follows piece B.
+**Piece B — `allowed_entries` on the channel manifest and centralized
+channel-token minting — is complete and merged to `v2`**
+(`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`, STATUS: IMPLEMENTED): a
+channel manifest type now declares `allowed_entries`, a `NOT NULL` array of
+unique catalog-id strings (migration 0020; existing rows backfill to
+`'{}'`, fail closed). `PUT` channel registration (`admin:channels`) refuses
+an unknown catalog id and a kind/mode mismatch — a `credential_mode: local`
+channel naming a non-`Tunnel` entry, or a `brokered` channel naming a
+`Tunnel` entry — via `unknown_allowed_entries` and
+`mode_mismatched_allowed_entries`, the same validators the mint route
+re-checks at mint time (B9), so there is one implementation of the rule,
+not two. `catalog_drift`'s startup check also warns when a registered
+channel manifest's `allowed_entries` names a catalog entry that has since
+gone missing (B10).
+
+**API change:** `POST /admin/tunnel-tokens`, `kubeclaw-admin tunnel-token
+mint` and the grant `admin:tunnel-tokens` are **removed**. They are
+replaced by one route and verb for every channel token: `POST
+/admin/channel-tokens`, `kubeclaw-admin channel-token mint`, grant
+`admin:channel-tokens`. The minted token's type now follows the channel
+type's own `credential_mode` (`brokered` → `TYP_BROKER` via
+`KeyRing::mint`; `local` → `TYP_TUNNEL` via `KeyRing::mint_tunnel`) instead
+of being named by the caller. `--entry`/`entries` is now optional: omitted,
+it defaults to the channel type's whole `allowed_entries`; given, it must
+be a non-empty subset of it (no duplicates). The bounds are otherwise
+unchanged from piece A: TTL `1..=86400` seconds (default `86400`), at most
+64 entries; minting with an empty effective entry list is refused. Every
+requested entry is re-checked against the *current* catalog at mint time
+(B9) — the catalog may have drifted since registration.
+
+See §4's new "From M2e piece B" accepted risks (64-66) below for what this
+does not close.
+
+**Operator action after this upgrade (migration 0020):** every existing
+channel type's `allowed_entries` backfills to an empty list. Until an
+operator re-`PUT`s each channel type with a real `allowed_entries` list
+(`kubeclaw-admin registry put channel ...`), `kubeclaw-admin channel-token
+mint` refuses to mint anything for it — fail closed, by design (B2).
+Already-minted tokens are unaffected until they expire.
+
+Verified before merge: workspace 976 passed, 0 failed, 2 ignored, across 75 test
+binaries at `c5c3f8a` (`scripts/test.sh --workspace --no-fail-fast --
+--test-threads=4`; the two later commits touch only the e2e crate). Full e2e
+suite on a fresh `cluster-up.sh` at `9923aaa`: 33 passed, 0 failed across 12
+suites (2026-09-26); every pre-existing suite stayed green.
+Scope: 17 commits since `v2` @ `7919e8e`, 29 files changed, +4956/-1093.
+
+Deviations and rulings from the ledger:
+- The mint route's B9 freshness re-check calls Task 2's own registration
+  validators (`unknown_allowed_entries`/`mode_mismatched_allowed_entries`)
+  directly rather than a second, independent implementation. Ruled
+  deliberately: unlike piece A's Task 6 tool-reachability gate (a genuinely
+  independent second gate against tools), mint and registration here are
+  the same admin layer, so B9 is a freshness re-check of the same rule,
+  not an independent defence.
+- An unknown `credential_mode` fails closed in both the registration
+  validator and the mint route's branch, rather than falling through to
+  either token type.
+- Every post-grant refusal (a channel-token mint request that fails
+  B8/B9) is logged at `info`, matching piece A's own logging convention.
+- `identity.rs` and `matrix.rs`'s e2e raw-SQL channel reseeds are kept, not
+  replaced with a JSON `PUT`, and documented in place:
+  `channel_manifest.allowed_entries` is `NOT NULL` with the schema itself
+  requiring the field on any JSON `PUT`, but a raw SQL `INSERT` can rely on
+  the column's own `DEFAULT '{}'`, which a schema-validated JSON fixture
+  cannot.
+- `admin_auth.rs`'s testcontainers suite flakes under `--test-threads=4`
+  (`RequestTimeoutError`) — passes reliably when run alone. Noted as
+  harness load (§7's existing testcontainers-under-load guidance), not
+  fixed.
+
+**Lessons (M2e piece B):**
+- A test that seeds an entry present in neither `allowed_entries` nor the
+  catalog exercises only the first check (B8, the allow-list check) — the
+  second (B9, the live-catalog re-check) needs its own seed: an entry
+  that's IN the allow-list but has since been removed from the catalog.
+- A default-all test (`entries` omitted) over a single-entry allow-list
+  can't distinguish "all of `allowed_entries`" from "just the first
+  entry" — it needs a two-entry list to be a real assertion.
+- A schema-required field breaks every existing JSON fixture that omits
+  it, but raw SQL can rely on the column's own `DEFAULT` — exactly why the
+  e2e reseeds above stayed raw SQL instead of moving to a JSON `PUT`.
 
 ---
 

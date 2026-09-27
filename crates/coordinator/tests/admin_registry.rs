@@ -311,7 +311,7 @@ async fn each_per_kind_grant_gates_only_its_own_kind_and_admin_star_gates_all_th
 
     let channel_body = serde_json::json!({
         "type": "http", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-http@sha256:{REAL_DIGEST}"),
-        "credential_mode": "brokered", "verification": "none",
+        "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
         "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
     });
 
@@ -428,7 +428,7 @@ async fn putting_a_channel_with_a_reserved_type_is_400_control_an_ordinary_type_
     let channel_body = |type_: &str| {
         serde_json::json!({
             "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
-            "credential_mode": "brokered", "verification": "none",
+            "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
             "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
         })
     };
@@ -776,7 +776,7 @@ async fn deleting_a_still_referenced_channel_is_409_and_the_row_survives() {
 
     let body = serde_json::json!({
         "type": "http", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-http@sha256:{REAL_DIGEST}"),
-        "credential_mode": "brokered", "verification": "none",
+        "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
         "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
     });
     let put = client
@@ -819,7 +819,7 @@ async fn deleting_a_still_referenced_channel_is_409_and_the_row_survives() {
 fn channel_json(type_: &str) -> serde_json::Value {
     serde_json::json!({
         "type": type_, "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-{type_}@sha256:{REAL_DIGEST}"),
-        "credential_mode": "brokered", "verification": "none",
+        "credential_mode": "brokered", "verification": "none", "allowed_entries": [],
         "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
     })
 }
@@ -1025,4 +1025,170 @@ async fn read_list_and_delete_routes_each_require_their_own_kinds_grant_not_a_di
             c.kind
         );
     }
+}
+
+/// A catalog with one `Destination::Tunnel` entry (`tunnel-echo`) and one
+/// ordinary `Host` entry (`anthropic`), for B4's registration gate on
+/// `channel_manifest.allowed_entries`: a `local` channel may only name the
+/// Tunnel entry, a `brokered` channel may only name the Host entry, and an
+/// id absent from both is refused regardless of `credential_mode`.
+fn tunnel_catalog() -> Catalog {
+    Catalog {
+        entries: vec![
+            CatalogEntry {
+                id: "tunnel-echo".to_string(),
+                destination: Destination::Tunnel {
+                    tunnel_host: "tcp-echo".to_string(),
+                    tunnel_port: 9000,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+            CatalogEntry {
+                id: "anthropic".to_string(),
+                destination: Destination::Host {
+                    host: "api.anthropic.com".to_string(),
+                    port: 443,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+        ],
+    }
+}
+
+/// B4, first gate: an `allowed_entries` id absent from the catalog is
+/// refused with 400, while a known id (same channel, same request shape)
+/// succeeds. Mutation that must make this fail: drop the
+/// `unknown_allowed_entries` check from `validate_channel_manifest`.
+#[tokio::test]
+async fn putting_a_channel_with_an_unknown_allowed_entry_is_400_control_a_known_entry_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), tunnel_catalog()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let bad = client
+        .put(format!("http://{addr}/admin/registry/channels/signal"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "signal", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-signal@sha256:{REAL_DIGEST}"),
+            "credential_mode": "local", "verification": "none", "allowed_entries": ["typo-entry"],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        bad.status(),
+        400,
+        "an allowed_entries id absent from the catalog must be refused"
+    );
+
+    let good = client
+        .put(format!("http://{addr}/admin/registry/channels/signal"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "signal", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-signal@sha256:{REAL_DIGEST}"),
+            "credential_mode": "local", "verification": "none", "allowed_entries": ["tunnel-echo"],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        good.status(),
+        201,
+        "control: a known catalog id must succeed"
+    );
+}
+
+/// B4, second gate: a `local` channel naming a Host (credentialled) entry
+/// is refused with 400, while the same channel naming the Tunnel entry
+/// instead succeeds. Mutation that must make this fail: drop the
+/// `mode_mismatched_allowed_entries` check from `validate_channel_manifest`.
+#[tokio::test]
+async fn putting_a_local_channel_naming_a_host_entry_is_400_control_a_tunnel_entry_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), tunnel_catalog()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let bad = client
+        .put(format!("http://{addr}/admin/registry/channels/signal"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "signal", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-signal@sha256:{REAL_DIGEST}"),
+            "credential_mode": "local", "verification": "none", "allowed_entries": ["anthropic"],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        bad.status(),
+        400,
+        "a local channel naming a Host (credentialled) entry must be refused"
+    );
+
+    let good = client
+        .put(format!("http://{addr}/admin/registry/channels/signal"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "signal", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-signal@sha256:{REAL_DIGEST}"),
+            "credential_mode": "local", "verification": "none", "allowed_entries": ["tunnel-echo"],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        good.status(),
+        201,
+        "control: the same channel type naming a Tunnel entry instead must succeed"
+    );
+}
+
+/// B4, second gate, the other direction: a `brokered` channel naming a
+/// Tunnel entry is refused with 400, while the same channel naming a Host
+/// entry instead succeeds. Mutation that must make this fail: flip the
+/// `"local"`/`"brokered"` match arms in `mode_mismatched_allowed_entries`.
+#[tokio::test]
+async fn putting_a_brokered_channel_naming_a_tunnel_entry_is_400_control_a_host_entry_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), tunnel_catalog()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let bad = client
+        .put(format!("http://{addr}/admin/registry/channels/matrix"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "matrix", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-matrix@sha256:{REAL_DIGEST}"),
+            "credential_mode": "brokered", "verification": "none", "allowed_entries": ["tunnel-echo"],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        bad.status(),
+        400,
+        "a brokered channel naming a Tunnel entry must be refused"
+    );
+
+    let good = client
+        .put(format!("http://{addr}/admin/registry/channels/matrix"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "matrix", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-matrix@sha256:{REAL_DIGEST}"),
+            "credential_mode": "brokered", "verification": "none", "allowed_entries": ["anthropic"],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024}
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        good.status(),
+        201,
+        "control: the same channel type naming a Host entry instead must succeed"
+    );
 }

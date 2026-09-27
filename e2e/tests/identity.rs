@@ -484,7 +484,7 @@ fn find_oidc_provisioned_user() -> Result<(String, String)> {
 
 #[test]
 fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<()> {
-    let ring = broker_and_coordinator();
+    let _ring = broker_and_coordinator();
 
     // The `web` channel_manifest row -- `verification: oidc_jwt` is what
     // makes the coordinator apply OIDC verification to this instance's
@@ -492,10 +492,21 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // Forced unconditionally regardless of insert order against
     // `seed_e2e_fixture_web_channel`'s own `ON CONFLICT (type) DO NOTHING`
     // insert below.
+    //
+    // Raw SQL, not `kubeclaw-admin registry put channel`: no admin session
+    // exists yet at this point in the test (one isn't created until right
+    // before the channel-token mint, below) -- and PUT's schema requires a
+    // fully populated `features` object, whereas this row has carried a
+    // bare `{}` since M2c Task 8 (nothing this suite exercises reads it),
+    // so switching here would be a second, untested behaviour change this
+    // fix doesn't ask for. Safe against the "never seed into a running
+    // coordinator's DB" rule regardless: `channel_manifest` is registry
+    // configuration `registry::get_channel` reads fresh per request, not
+    // state a periodic health probe flushes or reconciles.
     psql_scalar(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb) \
-         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt'",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) \
+         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']",
     )?;
 
     let channel_credential = seed_e2e_fixture_web_channel(
@@ -511,36 +522,21 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     psql_scalar("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'web'")?;
 
     // The workload token authorizing channel-web to spend the broker's
-    // `oidc-token` catalog credential -- minted via the real operator CLI
-    // subcommand (M2c Task 8 ruling), never via `support::mint` (which
-    // exists for capability-token-carrying tool Jobs, a different code
-    // path -- `K8sJobRunner` -- this task's ruling explicitly found has no
-    // equivalent for a channel Deployment).
-    let keyring_path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-identity-keyring-{}.json",
-        std::process::id()
-    ));
-    std::fs::write(&keyring_path, ring.to_json()?)
-        .context("writing a local copy of the shared KeyRing for mint-workload-token")?;
-    // `KeyRing::load` refuses a world-readable file (same 0440 requirement
-    // broker.yaml's Secret mount documents) -- a freshly `std::fs::write`n
-    // file defaults to the process umask (typically 0644), so this must be
-    // tightened before `mint_workload_token_via_cli` loads it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&keyring_path, std::fs::Permissions::from_mode(0o400))
-            .context("tightening the local keyring copy's permissions")?;
-    }
-    let workload_token = mint_workload_token_via_cli(
-        &keyring_path,
+    // `oidc-token` catalog credential -- minted via `kubeclaw-admin
+    // channel-token mint` (piece B, B5/B8), the one route/verb that mints
+    // every channel adapter token now, brokered or local alike. Proves
+    // `POST /admin/channel-tokens` live for a BROKERED channel (piece A's
+    // tunnel.rs already proved it for `local`). `mint_channel_token_via_cli`
+    // (support/mod.rs) is the shared flow this and `matrix.rs` both drive.
+    let minted = mint_channel_token_via_cli(
+        "e2e-oidc-web-admin",
+        "oidc-web-admin-pw-e2e",
+        "web",
+        "oidc-token",
         "channel-web",
-        "channel-web",
-        &["oidc-token"],
-        3600,
     )
-    .context("minting channel-web's broker capability token via the real operator CLI")?;
-    let _ = std::fs::remove_file(&keyring_path);
+    .context("minting channel-web's token via channel-token mint")?;
+    let workload_token = minted.token.clone();
 
     create_binary_secret_multi(
         "channel-web-credentials",

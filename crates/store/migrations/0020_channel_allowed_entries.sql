@@ -1,0 +1,14 @@
+-- crates/store/migrations/0020_channel_allowed_entries.sql
+--
+-- B1/B2: `allowed_entries` is the catalog-id allow-list a channel TYPE may
+-- ever be minted a token for (enforced at registration, Task 2, and again
+-- at mint time against the live catalog, Task 3). DEFAULT '{}' backfills
+-- every existing row to an empty list -- fail closed: nothing can be
+-- minted for a pre-existing channel type until an operator re-PUTs it
+-- with a real allowed_entries list (accepted risk, spec §5 #4; operator
+-- action recorded in docs/PROJECT-STATE.md).
+--
+-- No offender-scan DO block (unlike 0018/0019): there is no invalid value
+-- an existing row could hold for a column that doesn't exist yet -- every
+-- row gets exactly the same backfill, unconditionally.
+ALTER TABLE channel_manifest ADD COLUMN allowed_entries TEXT[] NOT NULL DEFAULT '{}';

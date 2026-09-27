@@ -112,9 +112,15 @@ async fn main() -> anyhow::Result<()> {
 /// Operator entry point for minting a broker capability token for a
 /// workload the coordinator itself never provisions (a channel or
 /// capability Deployment -- see the ruling above `main`'s dispatch on this
-/// subcommand). Reads the same `KeyRing` file the broker and coordinator
-/// both load, so the token this mints verifies against a running broker
-/// with no further coordination.
+/// subcommand).
+///
+/// B11: this subcommand cannot read `channel_manifest.allowed_entries` --
+/// it opens no database connection by design, running fully offline
+/// against only the keyring file. For a CHANNEL adapter's token, use
+/// `kubeclaw-admin channel-token mint` instead: it is the only path that
+/// enforces a channel type's allowed_entries, at both registration and
+/// mint time. This subcommand remains the only way to mint a token for a
+/// capability Deployment, which has no equivalent allow-list.
 #[derive(Parser, Debug)]
 struct MintWorkloadTokenArgs {
     /// Path to the KeyRing JSON file (the same file `KUBECLAW_KEYRING_PATH`
@@ -563,8 +569,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .context("clearing prior e2e-fixture channel_instance")?;
 
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb) \
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb, $3) \
          ON CONFLICT (type) DO NOTHING",
     )
     .bind(&args.channel_type)
@@ -573,6 +579,9 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         args.channel_type,
         "0".repeat(64)
     ))
+    // ponytail: empty, per task-1's controller ruling -- later tasks decide
+    // the e2e-fixture allowed_entries contents.
+    .bind(Vec::<String>::new())
     .execute(&mut *tx)
     .await
     .context("inserting channel_manifest")?;

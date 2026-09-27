@@ -406,7 +406,7 @@ impl Drop for QuotaCleanup {
 
 #[test]
 fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
-    let ring = broker_and_coordinator();
+    let _ring = broker_and_coordinator();
 
     // Unique per run (brief's own requirement): pid + millis, so two
     // back-to-back invocations of this binary (this task requires running
@@ -482,10 +482,21 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
         .context("restarting the broker after seeding matrix-bot-token")?;
 
     // ---------- 3. the channel_manifest + channel_instance, forced to matrix_event ----------
+    //
+    // Raw SQL, not `kubeclaw-admin registry put channel`: same reasoning as
+    // identity.rs's own comment on its equivalent insert -- no admin
+    // session exists yet at this point (one isn't created until section
+    // 4/5 below, right before the channel-token mint), and PUT's schema
+    // requires a fully populated `features` object where this row has
+    // carried a bare `{}` since M2d Task 7 (nothing this suite reads from
+    // it). Safe against the "never seed into a running coordinator's DB"
+    // rule: `channel_manifest` is registry configuration read fresh per
+    // request (`registry::get_channel`), not state a periodic health probe
+    // flushes or reconciles.
     psql_scalar(&format!(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ('matrix', 'registry.example/kubeclaw-channel-matrix@sha256:{}', 'brokered', 'matrix_event', '{{}}'::jsonb) \
-         ON CONFLICT (type) DO UPDATE SET verification = 'matrix_event'",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ('matrix', 'registry.example/kubeclaw-channel-matrix@sha256:{}', 'brokered', 'matrix_event', '{{}}'::jsonb, ARRAY['matrix-client']) \
+         ON CONFLICT (type) DO UPDATE SET verification = 'matrix_event', allowed_entries = ARRAY['matrix-client']",
         "3".repeat(64)
     ))?;
     let channel_credential =
@@ -538,27 +549,21 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     ))?;
 
     // ---------- 4/5. the adapter's workload token + credentials Secret, then roll it out ----------
-    let keyring_path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-matrix-keyring-{}.json",
-        std::process::id()
-    ));
-    std::fs::write(&keyring_path, ring.to_json()?)
-        .context("writing a local copy of the shared KeyRing for mint-workload-token")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&keyring_path, std::fs::Permissions::from_mode(0o400))
-            .context("tightening the local keyring copy's permissions")?;
-    }
-    let workload_token = mint_workload_token_via_cli(
-        &keyring_path,
+    //
+    // `mint_channel_token_via_cli` (support/mod.rs) is the shared flow this
+    // and `identity.rs` both drive; it returns the still-live admin session
+    // (`admin_addr`/`admin_binary`/`admin_token`) alongside the token
+    // because this test also needs that SAME session, reused rather than a
+    // second login, to drive `link-identity` further down.
+    let minted = mint_channel_token_via_cli(
+        admin_username,
+        "matrix-admin-pw-e2e",
+        "matrix",
+        "matrix-client",
         "channel-matrix",
-        "channel-matrix",
-        &["matrix-client"],
-        3600,
     )
-    .context("minting channel-matrix's broker capability token via the real operator CLI")?;
-    let _ = std::fs::remove_file(&keyring_path);
+    .context("minting channel-matrix's token via channel-token mint")?;
+    let workload_token = minted.token.clone();
 
     create_binary_secret_multi(
         "channel-matrix-credentials",
@@ -708,34 +713,13 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
     );
 
     // ---------- 8. link alice's mxid to the seeded user, then "again" ----------
-    let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
-    psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
-    ))?;
-    seed_local_admin(&database_url, admin_username, "matrix-admin-pw-e2e")
-        .context("seeding the local admin used to drive link-identity")?;
-
-    let admin_pf = PortForward::start("coordinator", 9002)?;
-    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
-    let admin_binary = admin_cli_binary()?;
-
-    let (ok, admin_token, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &["login", "--username", admin_username, "--password-stdin"],
-        Some("matrix-admin-pw-e2e\n"),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
-
+    //
+    // `minted.admin_binary`/`minted.admin_addr`/`minted.admin_token` are the
+    // same admin session the channel-token mint above already established
+    // -- no second login.
     let (ok, _stdout, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
+        &minted.admin_binary,
+        &minted.admin_addr,
         &[
             "link-identity",
             "--provider",
@@ -745,7 +729,7 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
             "--username",
             linked_username,
             "--token",
-            &admin_token,
+            &minted.admin_token,
         ],
         None,
     )?;

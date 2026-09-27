@@ -315,7 +315,10 @@ pub async fn delete_capability_route(
 
 // ---------- channels ----------
 
-fn validate_channel_manifest(body: &serde_json::Value) -> Result<ChannelManifest, String> {
+fn validate_channel_manifest(
+    body: &serde_json::Value,
+    catalog: &kubeclaw_broker::Catalog,
+) -> Result<ChannelManifest, String> {
     validate(SchemaKind::ManifestChannel, body).map_err(|e| e.to_string())?;
     let manifest: ChannelManifest = serde_json::from_value(body.clone())
         .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
@@ -326,7 +329,25 @@ fn validate_channel_manifest(body: &serde_json::Value) -> Result<ChannelManifest
         ));
     }
     // channel_manifest carries no `credentials` column (0003_registry.sql) --
-    // there is nothing for unknown_credential_ids to check here.
+    // there is nothing for unknown_credential_ids to check here. B4:
+    // allowed_entries is checked instead, against the live catalog.
+    let unknown = validation::unknown_allowed_entries(&manifest.allowed_entries, catalog);
+    if !unknown.is_empty() {
+        return Err(format!(
+            "allowed_entries not present in the broker catalog: {unknown:?}"
+        ));
+    }
+    let mismatched = validation::mode_mismatched_allowed_entries(
+        &manifest.allowed_entries,
+        &manifest.credential_mode,
+        catalog,
+    );
+    if !mismatched.is_empty() {
+        return Err(format!(
+            "allowed_entries naming an entry incompatible with credential_mode {:?}: {mismatched:?}",
+            manifest.credential_mode
+        ));
+    }
     Ok(manifest)
 }
 
@@ -376,8 +397,8 @@ pub async fn put_channel_route(
         .await
         .map_err(no_body)?;
 
-    let manifest =
-        validate_channel_manifest(&body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let manifest = validate_channel_manifest(&body, &state.catalog)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.type_ != name {
         return Err((
             StatusCode::BAD_REQUEST,
