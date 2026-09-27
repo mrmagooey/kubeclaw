@@ -453,15 +453,21 @@ fn a_transient_429_from_the_llm_is_retried_and_the_turn_still_completes() -> Res
         &credential_file,
     )?;
 
-    let text = "RETRY_ONCE_429 hello from the retry e2e test";
+    // Unique per run: fake-llm fires RETRY_ONCE_429 once per exact text per
+    // process, and its pod outlives e2e runs -- a fixed string would stop
+    // producing the 429 on a re-run and this test would pass vacuously.
+    let text = format!(
+        "RETRY_ONCE_429 hello from the retry e2e test {}",
+        std::process::id()
+    );
     let client = reqwest::blocking::Client::new();
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&serde_json::json!({
             "user": "e2e-user",
-            "conversation": "conv-retry",
+            "conversation": format!("conv-retry-{}", std::process::id()),
             "text": text,
-            "idempotency_key": "turn-retry-1"
+            "idempotency_key": format!("turn-retry-{}", std::process::id())
         }))
         .timeout(Duration::from_secs(60))
         .send()
