@@ -7,6 +7,8 @@
 
 Signal cannot be proven in-cluster (real phone number, live Signal traffic). IRC over TLS exercises the same local-credential path end to end against a real server the e2e can run: the adapter holds its own credential, reaches its provider through the broker's CONNECT tunnel with a TYP_TUNNEL token minted by `channel-token mint`, and the broker sees only opaque TLS. It also re-establishes v1's IRC channel on v2.
 
+**Scope — a reference vehicle, not a product (user, 2026-09-26):** this adapter exists only to design, implement and test the core KubeClaw interfaces and workflows. A production IRC (or Matrix) adapter would live in a third-party repository. Adapter-only polish is out of scope; anything kept is kept because a core interface or the e2e against a real Ergo needs it.
+
 **What this proves:** the tunnel plumbing, `credential_mode: local` and channel-token minting behind a complete, real adapter. **What it does not prove:** Signal's device registration and cryptographic sender identity. Those remain Signal-specific design work.
 
 ## 2. Decisions
@@ -18,9 +20,9 @@ Signal cannot be proven in-cluster (real phone number, live Signal traffic). IRC
 | I3 | Transport: raw `CONNECT <host:port>` to the broker with the tunnel token (same wire shape as `reference/channel-local`), then TLS (tokio-rustls) inside the tunnel to the IRC server. Custom CA via `KUBECLAW_IRC_CA_FILE` (default: webpki roots). Certificate verification is never disabled. |
 | I4 | The IRC credential is the SASL PLAIN account password, read from a mounted Secret file (`KUBECLAW_IRC_PASSWORD_FILE`). The broker never sees it. |
 | I5 | The tunnel token is minted with `kubeclaw-admin channel-token mint` for channel type `irc` (`allowed_entries: [irc-ergo]`) and read from `KUBECLAW_BROKER_TOKEN_FILE` fresh on every connect. |
-| I6 | Sender identity: `native_identity` is the SASL account from the IRCv3 `account` message tag; the channel declares `verification: none`. **Channels:** a message with no account tag is dropped before reaching the coordinator; a coordinator turn error (e.g. the not-permitted refusal for an unlinked account) is logged as `irc_suppressed_turn_error target=<channel> msgid=<id>` and **not posted**. **DMs:** everything is forwarded (no account tag → anonymous) and turn errors are replied privately. This is a **deliberate break** from channel-http and channel-matrix, which always post a reply on error: IRC channels are public, and a refusal echoed to every passer-by is noise. There is exactly one send path for replies (mirroring channel-matrix's `reply_text_for`), which makes suppression terminal; a unit test pins that a suppressed error produces no outgoing line. |
+| I6 | Sender identity: `native_identity` is the SASL account from the IRCv3 `account` message tag; the channel declares `verification: none`. A message with no account tag is forwarded with no native identity (→ anonymous). Turn errors (e.g. the not-permitted refusal) are posted back to where the message came from, channel or DM — the same as channel-http and channel-matrix. *(Trimmed 2026-09-26: the earlier in-channel suppression was IRC etiquette, not a core interface.)* One send path for replies. |
 | I7 | Scope: the configured channels (`KUBECLAW_IRC_CHANNELS`), answering only when addressed (`<nick>:` / `<nick>,` prefix or `@<nick>`), plus DMs to the bot. Conversation per channel and per DM peer account. |
-| I8 | Replies: the manifest declares `streaming: false`, so only `OutboundEnd`'s final text is sent, split into lines that fit IRC's 512-byte line limit with the target and prefix accounted for, paced (≥500 ms between lines) to avoid server fakelag. |
+| I8 | Replies: the manifest declares `streaming: false`, so only `OutboundEnd`'s final text is sent, split into lines that fit IRC's 512-byte line limit with the target and prefix accounted for. No pacing *(trimmed 2026-09-26: flood-control is production polish; the e2e sends a handful of lines)*. |
 | I9 | Liveness: the gRPC session loop and the IRC connection loop each reconnect with backoff (the existing `backoff_step` shape); the client sends `PING` every 60 s so the tunnel's 300 s idle timeout never fires on a quiet connection. |
 | I10 | Dedupe: the IRCv3 `msgid` tag is the inbound idempotency key when present. |
 | I11 | See §3 (e2e). |
@@ -35,16 +37,14 @@ Signal cannot be proven in-cluster (real phone number, live Signal traffic). IRC
 
 Every negative test has a positive control differing only in the property under test.
 
-- **Unit (`reference/channel-irc` lib):** line parse/serialise incl. tags; CAP/SASL negotiation state; mention detection (addressed vs not); line splitting at the byte limit (multi-byte text); reply routing (channel error suppressed and logged vs DM error replied; normal reply posted in both); CONNECT handshake status classification; token file re-read per connect.
-- **Integration (in-process fakes):** against a fake IRC server, a full register → SASL → JOIN → PRIVMSG → reply flow with pacing and PING/PONG; a message without an account tag in a channel is not forwarded (control: with a tag it is); against a fake broker, CONNECT 401/403 → the distinct error and slow backoff (control: 200 proceeds).
+- **Unit (`reference/channel-irc` lib):** line parse/serialise incl. tags and injection safety; CAP/SASL negotiation state (real server sequences); mention detection (addressed vs not); line splitting at the byte limit (multi-byte text); reply routing (normal reply and turn error both posted to the origin target); CONNECT handshake status classification; token file re-read per connect.
+- **Integration (in-process fakes):** against a fake IRC server speaking the real CAP/SASL sequence, a full register → SASL → JOIN → PRIVMSG → reply flow with PING/PONG; a message without an account tag is forwarded with no native identity (control: with a tag, the account is the native identity); against a fake broker, CONNECT 401/403 → the distinct error and slow backoff (control: 200 proceeds).
 - **e2e:** a real Ergo server `ergo-ext` at `192.168.58.12:6697` on the minikube bridge, with a self-signed certificate generated by `cluster-up.sh`, an `irc-ergo` Tunnel catalog entry and a `/32` broker-egress rule; the adapter as a cluster Deployment. A host-side test IRC client connects to Ergo directly.
   - **Positive:** SASL user `alice`, linked to a KubeClaw user, sends `kubeclaw: hello` in `#kubeclaw`; the reply arrives in the channel (fake LLM). Bounded on the reply arriving.
-  - **Negative (I6), synchronised on a positive event:** unlinked user `bob` addresses the bot in `#kubeclaw`; the test waits (bounded) for the adapter's `irc_suppressed_turn_error target=#kubeclaw msgid=<bob's msgid>` log line, then asserts the channel buffer holds no bot message answering bob.
-  - **Control:** the same `bob` sends a DM and receives the not-permitted refusal privately — the coordinator refused, the adapter is alive.
+  - **Negative:** unlinked user `bob` addresses the bot in `#kubeclaw` and the not-permitted refusal is posted back in the channel (bounded on that reply arriving); `alice`'s reply is the positive control — only the identity link differs.
   - **Tunnel proof:** a broker `tunnel_audit` connect line for entry `irc-ergo` with `decision=allowed`.
 
 ## 4. Accepted risks and operator notes
 
 1. **No automatic token re-mint (I15).** A reconnect after the tunnel token expires (≤24 h) fails until an operator re-mints; the adapter says so in its log.
 2. **Sender identity is server-asserted, not cryptographic (I6).** The coordinator trusts the adapter's `account` tag (`verification: none`); a compromised adapter or IRC server can assert any account.
-3. **Silent in-channel refusals (I6).** An unlinked user addressing the bot in a channel gets no reply; the refusal is only in the adapter log. DMs still explain.
