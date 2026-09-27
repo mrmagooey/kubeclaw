@@ -121,16 +121,29 @@ async fn insert_tool(pool: &PgPool, name: &str) {
 struct RecordingSink {
     chunks: Mutex<Vec<String>>,
     ended: Mutex<Option<(String, Option<String>)>>,
+    /// `(turn_id, conversation_ref)` recorded by `send_start`, or `None` if
+    /// it was never called -- added for the `send_start`-before-`send_end`
+    /// regression test below (95ea349); every pre-existing test in this
+    /// file ignores this field.
+    started: Mutex<Option<(String, String)>>,
+    /// Push-only record of which `send_*` method fired, in call order --
+    /// `"start"`/`"chunk"`/`"end"` -- so a test can assert not just THAT
+    /// `send_start` was called, but that it came strictly before
+    /// `send_end`.
+    call_order: Mutex<Vec<&'static str>>,
 }
 
 #[async_trait::async_trait]
 impl OutboundSink for RecordingSink {
     fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
-    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+    async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
+        *self.started.lock().unwrap() = Some((turn_id.to_string(), conversation_ref.to_string()));
+        self.call_order.lock().unwrap().push("start");
         Ok(())
     }
     async fn send_chunk(&self, _turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
         self.chunks.lock().unwrap().push(text_delta.to_string());
+        self.call_order.lock().unwrap().push("chunk");
         Ok(())
     }
     async fn send_end(
@@ -140,6 +153,7 @@ impl OutboundSink for RecordingSink {
         error: Option<String>,
     ) -> anyhow::Result<RouteOutcome> {
         *self.ended.lock().unwrap() = Some((text.to_string(), error));
+        self.call_order.lock().unwrap().push("end");
         // Simulates a live, connected channel -- these tests assert on what
         // was recorded, not on routing, so `Delivered` is the simplest
         // outcome that keeps this a faithful stand-in.
@@ -339,6 +353,108 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
     assert!(
         history.len() >= 3,
         "user, assistant(tool_call), tool result, assistant(text) all persisted"
+    );
+}
+
+/// Regression test for 95ea349: `run_turn_body` used to call
+/// `OutboundSink::send_start` only once the prompt was built (step 8),
+/// well after the quota check (step 5). `run_turn`'s own wrapper sends a
+/// terminal `OutboundEnd` on every exit path, success or `?`-propagated
+/// error alike -- so a quota-denied turn (here, the anonymous fail-closed
+/// rule `anonymous.rs`'s own
+/// `anonymous_is_denied_when_no_quota_bucket_exists` exercises via
+/// `check_and_consume` directly) produced an `OutboundEnd` with NO matching
+/// `OutboundStart`. Every real channel adapter's own `turn_id ->
+/// conversation_ref` binding is populated ONLY from `OutboundStart`
+/// (`reference/channel-matrix`'s `TurnRooms`, `reference/channel-irc`'s
+/// `TurnTargets`), so that `OutboundEnd` was logged "no known target" and
+/// silently dropped -- discovered live proving the IRC channel's e2e
+/// negative case, where an unlinked user's not-permitted refusal never
+/// reached the channel at all.
+///
+/// Unlike `anonymous.rs`'s own coverage (which calls `check_and_consume`
+/// and renders `AnonymousQuotaDenied`/`TURN_ERROR_MESSAGE` in isolation),
+/// this drives a REAL turn through `run_turn` end to end with a recording
+/// sink, so it is the ordering of `send_start` vs `send_end` -- not just
+/// their rendered text -- that is under test.
+#[tokio::test]
+async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_end() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-anon").await;
+
+    let conv = load_or_create_conversation(&pool, "chan-anon", "thread-1")
+        .await
+        .expect("load_or_create");
+
+    // Never actually called: the quota check must deny (and send_end) the
+    // turn before step 8 ever reaches the LLM. An empty script makes any
+    // unexpected call fail loudly rather than silently succeeding.
+    let llm = FakeLlm::scripted(vec![]);
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(llm),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink.clone(),
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        // Anonymous, with no quota_bucket row provisioned anywhere for it
+        // (neither principal- nor channel-scoped) -- `check_and_consume`'s
+        // fail-closed carve-out for `ANONYMOUS_PRINCIPAL` (architecture
+        // §4.2) denies this turn before step 6 ever runs.
+        principal: PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+        channel_instance: "chan-anon".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-anon".to_string()),
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hi".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+
+    assert_eq!(
+        sink.call_order.lock().unwrap().as_slice(),
+        ["start", "end"],
+        "send_start must be recorded, and strictly before send_end, even on a quota-denied turn"
+    );
+    let started = sink
+        .started
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_start must have been called at all");
+    assert_eq!(
+        started,
+        ("t-anon".to_string(), "thread-1".to_string()),
+        "send_start must carry this turn's own turn_id and conversation_ref"
+    );
+
+    let (final_text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(final_text, "");
+    let error = error.expect("a quota-denied turn's OutboundEnd must carry an error");
+    assert_eq!(
+        error,
+        kubeclaw_coordinator::turn::AnonymousQuotaDenied.to_string(),
+        "the delivered error must be the anonymous-denied message, not a generic one"
     );
 }
 

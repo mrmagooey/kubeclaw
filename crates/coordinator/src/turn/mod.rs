@@ -592,6 +592,30 @@ async fn run_turn_body(
     ctx: &TurnContext,
     user_message: Option<String>,
 ) -> anyhow::Result<String> {
+    // `send_start` first, before every other fallible step including the
+    // quota check right below -- every channel adapter's own `turn_id ->
+    // conversation_ref` binding (e.g. `reference/channel-matrix`'s
+    // `TurnRooms`, `reference/channel-irc`'s `TurnTargets`) is populated
+    // ONLY from `OutboundStart`, and `run_turn`'s wrapper sends a terminal
+    // `OutboundEnd` on EVERY exit path, success or `?`-propagated error
+    // alike (architecture §7.2: "a turn error to the channel", not
+    // silence). `send_start` used to run much later in this function (only
+    // once step 8's prompt was built), so any error on an earlier step --
+    // most notably `QuotaDecision::AnonymousDenied`/`Exceeded` below --
+    // produced an `OutboundEnd` with NO matching `OutboundStart`, which
+    // every channel's own binding map logs and drops as unroutable
+    // ("no known target ... dropping") -- silently discarding exactly the
+    // turn error spec §7 requires be delivered. Found live: an unlinked
+    // IRC user's turn denied by `check_and_consume`'s anonymous fail-closed
+    // rule never got the not-permitted refusal posted back at all.
+    // `reference/channel-matrix`'s own top-of-file doc comment already
+    // documented this as the intended contract ("`send_start` is called
+    // unconditionally for every turn, regardless of what a channel
+    // declared for `streaming`") -- this restores it.
+    deps.outbound
+        .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
+        .await?;
+
     // Step 5: quota.
     match quota::check_and_consume(
         &deps.pool,
@@ -674,10 +698,6 @@ async fn run_turn_body(
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
     let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
-
-    deps.outbound
-        .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
-        .await?;
 
     let tool_defs: Vec<ToolDef> = visible
         .iter()

@@ -1925,6 +1925,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-channel-irc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "kubeclaw-conformance-channel",
+ "kubeclaw-proto",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "kubeclaw-channel-local"
 version = "0.1.0"
 dependencies = [

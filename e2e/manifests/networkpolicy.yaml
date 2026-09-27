@@ -227,6 +227,19 @@ spec:
       ports:
         - protocol: TCP
           port: 9000
+    # IRC channel (I3/I17): `irc-ergo`'s target, same docker-bridge
+    # container pattern and reasoning as `tunnel-echo` above -- a
+    # `Destination::Tunnel` entry to an off-cluster address disjoint from
+    # both KUBECLAW_INTERNAL_RANGES entries (the only way to get a
+    # *positive* result, per connect.rs::resolve_and_check's mandatory
+    # deny-list check). Scoped to a /32:6697, the exact tunnel_host:
+    # tunnel_port broker.yaml's `irc-ergo` catalog entry names.
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.12/32
+      ports:
+        - protocol: TCP
+          port: 6697
     - to:
         - podSelector:
             matchLabels:

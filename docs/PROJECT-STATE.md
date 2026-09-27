@@ -83,22 +83,25 @@ Plus a follow-up that shaped the whole security design:
 | **Registry (cycles 1+2)** | Manifest registration + authorization administration (`docs/specs/2026-09-24-v2-registry-manifests.md`, `docs/specs/2026-09-25-v2-registry-authz.md`) | **Merged to `v2`** |
 | **M2e piece A** | CONNECT tunnel + `credential_mode: local` (`docs/specs/2026-09-24-v2-m2e-tunnel.md`) | **Merged to `v2`** |
 | **M2e piece B** | `allowed_entries` on the channel manifest, centralized channel-token minting (`docs/specs/2026-09-26-v2-m2e-allowed-entries.md`) | **Merged to `v2`** |
+| **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
 | **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 
 ### Current numbers
 
-- **976 workspace tests** (2 ignored), 0 failures across 75 test binaries
+- **1118 workspace tests** (2 ignored), 0 failures across 81 test binaries
   (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
-  `c5c3f8a` — the last commit touching the workspace crates; was 950 at M2e
-  piece A). One of the ignored
+  `bdbf978` — the last commit touching the workspace crates; was 976 at M2e
+  piece B). One of the ignored
   tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
-- **33 e2e tests** across 12 suites: `capability` (2), `context` (1), `egress` (4),
-  `findings` (1), `identity` (3), `matrix` (1), `range_egress` (8), `registry` (1),
+- **34 e2e tests** across 13 suites: `capability` (2), `context` (1), `egress` (4),
+  `findings` (1), `identity` (3), `irc` (1, tunnel_audit proof plus the I6
+  anonymous-denied negative alongside the linked-user positive, in one
+  `#[test]`), `matrix` (1), `range_egress` (8), `registry` (1),
   `registry_addon` (3), `registry_authz_dod` (1), `tunnel` (5, +1 with M2e piece B:
-  the outside-`allowed_entries` refusal), `turn` (3); all 33 passed on 2026-09-26
-  against a freshly brought-up cluster at `9923aaa`
+  the outside-`allowed_entries` refusal), `turn` (3); all 34 passed on
+  2026-09-27 against a freshly brought-up cluster at `bdbf978`
 - New with M2e piece A: the `tunnel` suite — the reference
   adapter round-trips bytes through `tcp-echo`; a tool-shaped token naming
   the same entry cannot open a tunnel; a tunnel to the database's real
@@ -108,6 +111,11 @@ Plus a follow-up that shaped the whole security design:
   through the CLI (control: the in-list mint still succeeds); `identity.rs`
   and `matrix.rs` now mint their brokered channel tokens via `kubeclaw-admin
   channel-token mint` instead of the offline CLI.
+- New with the IRC channel: the `irc` suite — a real Ergo server over the
+  CONNECT tunnel, SASL-linked `alice` addressing the bot in `#kubeclaw` gets
+  a reply (positive), unlinked `bob` addressing the bot gets the
+  not-permitted refusal posted back to the same channel (negative, I6), and
+  a `tunnel_audit` `decision=allowed` line for the `irc-ergo` entry.
 - **e2e prebuild list**: build `kubeclaw-coordinator`, `kubeclaw-store`,
   `kubeclaw-channel-http` **and `kubeclaw-channel-web`** with
   `CC=/usr/bin/x86_64-linux-gnu-gcc-14` before the test phase. Omitting
@@ -118,7 +126,10 @@ Plus a follow-up that shaped the whole security design:
   `reference/tcp-echo` are built as container images directly by
   `e2e/cluster-up.sh`'s own `docker build` steps (`kubeclaw-channel-local:e2e`,
   `kubeclaw-tcp-echo:e2e`), not as host binaries this harness needs to
-  prebuild.
+  prebuild. The IRC channel adds no new entry either — like
+  `channel-local`/`tcp-echo`/`channel-matrix`, `kubeclaw-channel-irc` is
+  built as a container image directly by `cluster-up.sh`, never a host
+  binary this harness prebuilds.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
 
 ---
@@ -607,6 +618,20 @@ whole-branch review):
     not just what that one workload needs. A future per-instance
     allow-list (spec non-goal) would close this; not built here.
 
+### From the IRC channel, docs/specs/2026-09-26-v2-irc-channel.md §4
+67. **No automatic token re-mint for the IRC channel (I15).** A reconnect
+    after the tunnel token expires (≤24h) fails until an operator re-mints;
+    the adapter logs a distinct, actionable line (`tunnel token rejected —
+    re-mint with kubeclaw-admin channel-token mint`) rather than retrying
+    silently. Same shape as risk 61 (tunnel tokens need a live coordinator)
+    — automatic re-minting needs an in-cluster admin credential, a
+    cross-channel gap this milestone does not close.
+68. **IRC sender identity is server-asserted, not cryptographic (I6).** The
+    coordinator trusts the adapter's SASL `account` IRCv3 tag
+    (`verification: none`); a compromised adapter or IRC server can assert
+    any account. Same risk class as risk 13 (verification is a per-scheme
+    field, not every scheme is cryptographically checkable).
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -855,7 +880,14 @@ Worth keeping in view, beyond cycle 1's own list above:
 landed and unblocked its rule (i) — see §1 of the registry spec for why it
 was pulled out, and §5f below for the merged state.
 
-### 5f. M2e — pieces A and B complete; the Signal adapter next
+### 5f. M2e — pieces A and B complete
+What followed M2e was not the Signal adapter but the IRC channel (§5h) — a
+reference vehicle proving the same tunnel/`credential_mode: local`/
+channel-token path against a real server the e2e can run live. Signal's own
+device registration and cryptographic sender identity remain undesigned
+(§2's milestone table); the notes below stay as design context for whenever
+that work starts.
+
 The scenario-1 channel. Disconnection is the normal case for a phone channel,
 so the `pending_delivery`/redelivery path matters more here than anywhere.
 
@@ -1022,6 +1054,34 @@ Deviations and rulings from the ledger:
 - A schema-required field breaks every existing JSON fixture that omits
   it, but raw SQL can rely on the column's own `DEFAULT` — exactly why the
   e2e reseeds above stayed raw SQL instead of moving to a JSON `PUT`.
+
+### 5h. IRC channel — reference vehicle, merged to `v2`
+`docs/specs/2026-09-26-v2-irc-channel.md`, all tasks, merged to `v2`.
+A hand-written IRC client (`reference/channel-irc`,
+no `irc` crate dependency) reaches a real Ergo server through the same
+CONNECT-tunnel path M2e built (`credential_mode: local`, a `TYP_TUNNEL`
+token minted per connect via `kubeclaw-admin channel-token mint` for a new
+`irc-ergo` Tunnel catalog entry), with sender identity taken from the SASL
+`account` IRCv3 tag (`verification: none`). In place of Signal for now (see
+§5f) — the adapter is a reference vehicle proving the tunnel/
+`credential_mode`/channel-token interfaces against a server the e2e can run
+live, not a product; a production IRC or Matrix adapter belongs in a
+third-party repo. See §4's new "From the IRC channel" accepted risks
+(67-68).
+
+**Core bug found by this milestone (fixed in `95ea349`):** `run_turn_body`
+sent `OutboundStart` only after the quota check, so every quota-denied
+turn's `OutboundEnd` was unroutable and silently dropped by any channel
+whose turn→target binding comes from `OutboundStart` (matrix, irc). Fixed
+by moving `send_start` to the top of `run_turn_body`; regression test
+`crates/coordinator/tests/turn_loop.rs`
+(`a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_end`).
+
+Verified before merge: workspace 1118 passed, 0 failed,
+2 ignored, across 81 test
+binaries at `bdbf978`. Full e2e suite on a fresh
+`cluster-up.sh`: 34 passed, 0 failed across 13 suites at
+`bdbf978`; every pre-existing suite stayed green.
 
 ---
 
