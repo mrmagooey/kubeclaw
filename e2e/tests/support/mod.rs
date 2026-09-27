@@ -1450,11 +1450,12 @@ pub fn mint_channel_token_via_cli(
         let _ = std::fs::remove_file(&out_path);
         bail!("minting {workload:?}'s token via channel-token mint failed: {stderr}");
     }
-    let token = std::fs::read_to_string(&out_path)
+    let read_result = std::fs::read_to_string(&out_path);
+    let _ = std::fs::remove_file(&out_path);
+    let token = read_result
         .context("reading the minted channel token from --credential-out")?
         .trim()
         .to_string();
-    let _ = std::fs::remove_file(&out_path);
 
     Ok(MintedChannelToken {
         token,
