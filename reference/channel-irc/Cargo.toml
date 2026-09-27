@@ -30,3 +30,7 @@ webpki-roots = "0.26"
 tempfile = "3"
 tokio-stream = { version = "0.1", features = ["net"] }
 rcgen = "0.13"
+# The shared protocol conformance harness (Task 5, per channel-matrix's own
+# tests/conformance.rs): tests/conformance.rs drives its run_channel_suite_on
+# directly, the same way channel-matrix/channel-http do.
+kubeclaw-conformance-channel = { path = "../../conformance/channel" }

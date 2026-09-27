@@ -1930,6 +1930,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "kubeclaw-conformance-channel",
  "kubeclaw-proto",
  "rcgen",
  "rustls",
