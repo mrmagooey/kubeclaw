@@ -23,6 +23,24 @@ impl QuotaKind {
             QuotaKind::ScheduleFire => "schedule_fire",
         }
     }
+
+    /// The admin surface's own reverse of `as_str` (S3-T1, quota
+    /// administration): every string `quota_bucket.kind`'s CHECK constraint
+    /// accepts (`0007_quota_kind_schedule.sql`), so an operator can
+    /// provision a bucket for any of the four kinds this process actually
+    /// consumes (`turn/mod.rs`, `schedule/mod.rs`), not just the two named
+    /// in the original M2a spec text. `None` for anything else -- the admin
+    /// route maps that to 400, never silently falling back to a default
+    /// kind.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "llm_turn" => Some(QuotaKind::LlmTurn),
+            "tool_invocation" => Some(QuotaKind::ToolInvocation),
+            "schedule_create" => Some(QuotaKind::ScheduleCreate),
+            "schedule_fire" => Some(QuotaKind::ScheduleFire),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,9 +251,215 @@ pub async fn check_and_consume(
     Ok(QuotaDecision::Allow)
 }
 
+/// Which row shape a `quota_bucket` admin call targets (S3-T1): the
+/// principal-keyed half or the channel-keyed half of the same table (this
+/// file's own doc comment on `check_and_consume` explains why both exist).
+/// Owns its data (rather than borrowing, `check_and_consume`'s style)
+/// because every admin call site builds this from a request body it does
+/// not otherwise keep alive.
+#[derive(Debug, Clone)]
+pub enum BucketSubject {
+    Principal(uuid::Uuid),
+    Channel(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutBucketOutcome {
+    Created,
+    Updated,
+}
+
+/// Upserts a bucket (S3-T1, PROJECT-STATE risk 50): on insert, `tokens`
+/// starts at `capacity` (a freshly provisioned bucket is full, not empty);
+/// on update, existing `tokens` is clamped to `min(tokens, capacity)` so
+/// shrinking `capacity` below the current balance cannot leave a bucket
+/// holding more tokens than it can ever hold again. Runs under
+/// `SELECT ... FOR UPDATE` inside one transaction so a concurrent
+/// `check_and_consume` on the same row either fully precedes or fully
+/// follows this write, never interleaves with it.
+pub async fn put_bucket(
+    pool: &PgPool,
+    subject: &BucketSubject,
+    kind: QuotaKind,
+    capacity: f64,
+    refill_per_second: f64,
+) -> anyhow::Result<PutBucketOutcome> {
+    let kind_str = kind.as_str();
+    let mut tx = pool.begin().await?;
+    let outcome = match subject {
+        BucketSubject::Principal(principal) => {
+            let existing: Option<f64> = sqlx::query_scalar(
+                "SELECT tokens::float8 FROM quota_bucket \
+                 WHERE principal = $1 AND kind = $2 AND channel_instance_id IS NULL FOR UPDATE",
+            )
+            .bind(principal)
+            .bind(kind_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match existing {
+                Some(tokens) => {
+                    sqlx::query(
+                        "UPDATE quota_bucket SET capacity = $1::float8::numeric, \
+                         refill_per_second = $2::float8::numeric, \
+                         tokens = $3::float8::numeric, updated_at = now() \
+                         WHERE principal = $4 AND kind = $5 AND channel_instance_id IS NULL",
+                    )
+                    .bind(capacity)
+                    .bind(refill_per_second)
+                    .bind(tokens.min(capacity))
+                    .bind(principal)
+                    .bind(kind_str)
+                    .execute(&mut *tx)
+                    .await?;
+                    PutBucketOutcome::Updated
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) \
+                         VALUES ($1, $2, $3::float8::numeric, $4::float8::numeric, $5::float8::numeric)",
+                    )
+                    .bind(principal)
+                    .bind(kind_str)
+                    .bind(capacity)
+                    .bind(capacity)
+                    .bind(refill_per_second)
+                    .execute(&mut *tx)
+                    .await?;
+                    PutBucketOutcome::Created
+                }
+            }
+        }
+        BucketSubject::Channel(channel_instance) => {
+            let existing: Option<f64> = sqlx::query_scalar(
+                "SELECT tokens::float8 FROM quota_bucket \
+                 WHERE channel_instance_id = $1 AND kind = $2 AND principal IS NULL FOR UPDATE",
+            )
+            .bind(channel_instance)
+            .bind(kind_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match existing {
+                Some(tokens) => {
+                    sqlx::query(
+                        "UPDATE quota_bucket SET capacity = $1::float8::numeric, \
+                         refill_per_second = $2::float8::numeric, \
+                         tokens = $3::float8::numeric, updated_at = now() \
+                         WHERE channel_instance_id = $4 AND kind = $5 AND principal IS NULL",
+                    )
+                    .bind(capacity)
+                    .bind(refill_per_second)
+                    .bind(tokens.min(capacity))
+                    .bind(channel_instance)
+                    .bind(kind_str)
+                    .execute(&mut *tx)
+                    .await?;
+                    PutBucketOutcome::Updated
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO quota_bucket (channel_instance_id, kind, tokens, capacity, refill_per_second) \
+                         VALUES ($1, $2, $3::float8::numeric, $4::float8::numeric, $5::float8::numeric)",
+                    )
+                    .bind(channel_instance)
+                    .bind(kind_str)
+                    .bind(capacity)
+                    .bind(capacity)
+                    .bind(refill_per_second)
+                    .execute(&mut *tx)
+                    .await?;
+                    PutBucketOutcome::Created
+                }
+            }
+        }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Deletes a bucket. `true` iff a row was actually removed. (S3-T1's own
+/// doc comment on the admin route explains the two very different real-world
+/// effects this has depending on the subject: unrestricted for a named
+/// principal, denied for the anonymous one.)
+pub async fn delete_bucket(
+    pool: &PgPool,
+    subject: &BucketSubject,
+    kind: QuotaKind,
+) -> anyhow::Result<bool> {
+    let kind_str = kind.as_str();
+    let rows_affected = match subject {
+        BucketSubject::Principal(principal) => sqlx::query(
+            "DELETE FROM quota_bucket \
+                 WHERE principal = $1 AND kind = $2 AND channel_instance_id IS NULL",
+        )
+        .bind(principal)
+        .bind(kind_str)
+        .execute(pool)
+        .await?
+        .rows_affected(),
+        BucketSubject::Channel(channel_instance) => sqlx::query(
+            "DELETE FROM quota_bucket \
+                 WHERE channel_instance_id = $1 AND kind = $2 AND principal IS NULL",
+        )
+        .bind(channel_instance)
+        .bind(kind_str)
+        .execute(pool)
+        .await?
+        .rows_affected(),
+    };
+    Ok(rows_affected > 0)
+}
+
+/// One row of `GET /admin/quota` (S3-T1). `principal_username` is a LEFT
+/// JOIN against `"user"` done in `list_buckets` below purely so the admin
+/// route can render a human-readable subject instead of a bare UUID -- it
+/// is `None` for a channel-keyed row (whose own `channel_instance_id` is the
+/// human-readable id already).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct QuotaBucketRow {
+    pub principal_username: Option<String>,
+    pub channel_instance_id: Option<String>,
+    pub kind: String,
+    pub tokens: f64,
+    pub capacity: f64,
+    pub refill_per_second: f64,
+}
+
+/// Every bucket, principal- and channel-keyed alike, ordered for a stable
+/// listing (kind, then subject).
+pub async fn list_buckets(pool: &PgPool) -> anyhow::Result<Vec<QuotaBucketRow>> {
+    let rows = sqlx::query_as(
+        r#"SELECT u.username AS principal_username, qb.channel_instance_id,
+                  qb.kind, qb.tokens::float8, qb.capacity::float8,
+                  qb.refill_per_second::float8
+           FROM quota_bucket qb
+           LEFT JOIN "user" u ON u.id = qb.principal
+           ORDER BY qb.kind, u.username NULLS LAST, qb.channel_instance_id NULLS LAST"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_kind_parse_round_trips_every_variant_and_rejects_unknown_strings() {
+        // Positive control: every variant's as_str parses back to itself.
+        for kind in [
+            QuotaKind::LlmTurn,
+            QuotaKind::ToolInvocation,
+            QuotaKind::ScheduleCreate,
+            QuotaKind::ScheduleFire,
+        ] {
+            assert_eq!(QuotaKind::parse(kind.as_str()), Some(kind));
+        }
+        // Mutation that must make this fail: return `Some` unconditionally
+        // instead of matching against the known set.
+        assert_eq!(QuotaKind::parse("not_a_real_kind"), None);
+        assert_eq!(QuotaKind::parse(""), None);
+    }
 
     #[test]
     fn refill_accumulates_but_never_exceeds_capacity() {

@@ -540,6 +540,17 @@ bugs** — they were decided deliberately.
     `QuotaDecision::AnonymousDenied`, fail-closed); anonymous conversation
     in production needs a future quota-admin surface — next-milestone
     candidate.
+    **RESOLVED (S3-T1).** `PUT|GET|DELETE /admin/quota`
+    (`crates/coordinator/src/admin/quota_routes.rs`, grant `admin:quota`)
+    and `kubeclaw-admin quota set|list|delete` let an operator provision a
+    `quota_bucket` row for any subject, including the anonymous principal
+    (`--user anonymous`, resolved through the same `"user"` table lookup as
+    any other username — `0010_anonymous_principal.sql`'s real row, no
+    special-casing needed). Once a bucket exists for it,
+    `check_and_consume` allows the anonymous principal instead of
+    fail-closed-denying it; deleting that bucket returns it to denied. See
+    risk 69 for the corresponding accepted risk on the named-principal
+    side.
 51. **`revoke_self` cross-session cancellation.** The post-attach
     credential re-check can spuriously cancel a second session that also
     holds the same stale (rotated-away) credential — acceptable, that
@@ -632,6 +643,18 @@ whole-branch review):
     (`verification: none`); a compromised adapter or IRC server can assert
     any account. Same risk class as risk 13 (verification is a per-scheme
     field, not every scheme is cryptographically checkable).
+
+### From quota administration, S3-T1 (gap closure)
+69. **Named principals stay unmetered unless a bucket is provisioned
+    (by design).** `check_and_consume`'s existing ponytail (a missing
+    bucket for a named principal or channel instance means unrestricted,
+    not fail-closed) is unchanged by the new admin surface — provisioning
+    is opt-in per subject, there is still no bucket-provisioning hook on
+    user creation. The accepted mitigation is the same lever risk 50's
+    resolution describes for anonymous: a `channel_instance`-keyed bucket
+    bounds *every* principal on that channel independent of any
+    per-principal bucket, so an operator who wants an install-wide ceiling
+    sets one bucket per channel instance rather than one per user.
 
 ### Matrix bot provisioning runbook (M16)
 

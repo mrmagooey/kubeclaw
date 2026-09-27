@@ -28,6 +28,7 @@ pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
 pub(crate) mod escalation;
+mod quota_routes;
 mod registry_routes;
 mod role_routes;
 mod user_routes;
@@ -248,6 +249,12 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route(
             "/admin/channel-tokens",
             post(channel_token_routes::mint_channel_token_route),
+        )
+        .route(
+            "/admin/quota",
+            put(quota_routes::put_quota_route)
+                .get(quota_routes::list_quota_route)
+                .delete(quota_routes::delete_quota_route),
         )
         .with_state(state)
 }
