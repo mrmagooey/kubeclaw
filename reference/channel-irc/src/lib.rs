@@ -1102,5 +1102,979 @@ mod codec_tests {
                 ..Default::default()
             });
         }
+
+        // The command, on its own (other fields held to a safe
+        // baseline): letters, 3-digit numeric, 4-digit numeric (not a
+        // legal command shape), empty, and every tricky-alphabet value.
+        // Task 2 follow-up: this loop used to be missing entirely, so
+        // every case above ran with `command` hardcoded to `"FOO"` --
+        // the test's name claimed "every field" without covering one.
+        let command_values: Vec<String> = ["FOO", "abc", "a", "001", "999", "1234", ""]
+            .into_iter()
+            .map(str::to_string)
+            .chain(tricky_values())
+            .collect();
+        for v in &command_values {
+            assert_round_trips_or_refuses(&IrcLine {
+                command: v.clone(),
+                params: vec!["x".to_string()],
+                ..Default::default()
+            });
+        }
+    }
+}
+
+// ============================================================================
+// Task 2: CAP/SASL/registration state machine (I2), mention detection (I7),
+// line splitting (I8).
+// ============================================================================
+
+/// The 4 characters of an IRC SASL PLAIN payload's base64 alphabet, used
+/// nowhere else in this crate -- a full `base64` crate dependency buys
+/// nothing over ~15 lines for encode-only, standard-alphabet, no-line-wrap
+/// output. ponytail: encode-only; add a real crate if a decode need ever
+/// appears here (it hasn't -- AUTHENTICATE's server-to-client leg here is
+/// always the literal `+` continuation prompt, never a base64 challenge to
+/// decode).
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18 & 0x3f) as usize] as char);
+        out.push(ALPHABET[(n >> 12 & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Builds an outgoing [`IrcLine`] with no tags/prefix -- every line this
+/// state machine sends is one of these.
+fn line(command: &str, params: &[&str]) -> IrcLine {
+    IrcLine {
+        tags: Default::default(),
+        prefix: None,
+        command: command.to_string(),
+        params: params.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// Registration's state (I2). Drives IRCv3 CAP negotiation, mandatory SASL
+/// PLAIN, and channel joining as a pure state machine: every line it needs
+/// to send is computed from the current state plus the one line the caller
+/// just read off the wire, so Task 5's I/O loop only has to feed lines in
+/// and write the returned lines out.
+///
+/// `AwaitingCapLs` exists because a real server's `CAP LS 302` reply can
+/// span multiple `CAP * LS * :...` continuation lines before the final
+/// `CAP * LS :...` (no `*` continuation marker) that tells this state
+/// machine whether `sasl` was even offered -- an earlier draft of this
+/// state machine matched only `CAP * ACK`, which a real server never sends
+/// unprompted, and deadlocked permanently against it.
+///
+/// `Failed` exists because "fail closed" (never register unauthenticated)
+/// has to be a state Task 5 can observe and act on (close the connection),
+/// not merely an early return -- `on_line`'s signature always has to stay
+/// callable, since the caller keeps reading lines off the wire regardless.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegState {
+    Start,
+    AwaitingCapLs,
+    AwaitingCapAck,
+    AwaitingSasl,
+    AwaitingWelcome,
+    Joining(usize),
+    Ready,
+    /// Terminal, fail-closed: `sasl` wasn't offered in `CAP LS`, the `CAP
+    /// REQ` was NAK'd, or SASL authentication itself failed (a
+    /// 902/904/905/906/907 numeric). The `String` is a short, static
+    /// description of which -- never the password, never anything derived
+    /// from it.
+    Failed(String),
+}
+
+/// Drives the real IRCv3 registration handshake against a server (I2):
+///
+/// 1. `CAP LS 302`, `NICK`, `USER` -- sent together, immediately.
+/// 2. `CAP * LS :<caps>`, possibly spanning `CAP * LS * :<caps>`
+///    continuation lines, accumulated until the final (non-`*`) one.
+/// 3. `CAP REQ :sasl [account-tag] [message-tags]` -- `sasl` is mandatory
+///    and always requested; the optional two are requested only if the
+///    server actually offered them. If `sasl` was never offered, this
+///    state machine fails closed here without ever sending `CAP REQ`.
+/// 4. `CAP * ACK`/`CAP * NAK` -- a NAK, or an ACK that doesn't include
+///    `sasl`, fails closed.
+/// 5. `AUTHENTICATE PLAIN`, then on the server's `AUTHENTICATE +`,
+///    `AUTHENTICATE <base64(authzid \0 authcid \0 password)>` split into
+///    400-byte chunks (one `AUTHENTICATE` line per chunk), with a final
+///    `AUTHENTICATE +` if the payload's length is an exact multiple of
+///    400 (IRCv3 SASL's own "the last chunk is short, or if not, an empty
+///    one follows" disambiguation rule).
+/// 6. `900`/`903` succeeds -> `CAP END`. `902`/`904`/`905`/`906`/`907`
+///    fails closed.
+/// 7. `001` (`RPL_WELCOME`) after `CAP END` -> `JOIN` each configured
+///    channel in order, one at a time, advancing on each `JOIN` echo.
+pub struct Registration {
+    nick: String,
+    account: String,
+    password: String,
+    channels: Vec<String>,
+    state: RegState,
+    /// Cap names (the part before any `=value`, lower-cased) accumulated
+    /// across possibly-multiple `CAP * LS [*] :...` lines.
+    offered_caps: Vec<String>,
+    /// Set once the base64 SASL PLAIN payload has been sent, so the next
+    /// `AUTHENTICATE +` is never mistaken for a second continuation
+    /// prompt (PLAIN is a single round trip).
+    sasl_payload_sent: bool,
+}
+
+impl std::fmt::Debug for Registration {
+    /// Hand-written, not derived: `password` must never appear in Debug
+    /// output (a `#[derive(Debug)]` would print it verbatim).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registration")
+            .field("nick", &self.nick)
+            .field("account", &self.account)
+            .field("password", &"<redacted>")
+            .field("channels", &self.channels)
+            .field("state", &self.state)
+            .field("offered_caps", &self.offered_caps)
+            .field("sasl_payload_sent", &self.sasl_payload_sent)
+            .finish()
+    }
+}
+
+impl Registration {
+    pub fn new(nick: String, account: String, password: String, channels: Vec<String>) -> Self {
+        Registration {
+            nick,
+            account,
+            password,
+            channels,
+            state: RegState::Start,
+            offered_caps: Vec::new(),
+            sasl_payload_sent: false,
+        }
+    }
+
+    pub fn state(&self) -> &RegState {
+        &self.state
+    }
+
+    /// Lines to send in response to what was just received (`None` only
+    /// at the very start, before any server line has arrived).
+    pub fn on_line(&mut self, incoming: Option<&IrcLine>) -> Vec<IrcLine> {
+        match (self.state.clone(), incoming) {
+            (RegState::Start, None) => {
+                self.state = RegState::AwaitingCapLs;
+                vec![
+                    line("CAP", &["LS", "302"]),
+                    line("NICK", &[&self.nick]),
+                    line("USER", &[&self.nick, "0", "*", &self.nick]),
+                ]
+            }
+            (RegState::AwaitingCapLs, Some(l))
+                if l.command == "CAP" && l.params.get(1).map(String::as_str) == Some("LS") =>
+            {
+                self.handle_cap_ls(l)
+            }
+            (RegState::AwaitingCapAck, Some(l))
+                if l.command == "CAP" && l.params.get(1).map(String::as_str) == Some("ACK") =>
+            {
+                self.handle_cap_ack(l)
+            }
+            (RegState::AwaitingCapAck, Some(l))
+                if l.command == "CAP" && l.params.get(1).map(String::as_str) == Some("NAK") =>
+            {
+                self.state = RegState::Failed("CAP REQ was NAK'd".to_string());
+                vec![]
+            }
+            (RegState::AwaitingSasl, Some(l))
+                if !self.sasl_payload_sent
+                    && l.command == "AUTHENTICATE"
+                    && l.params.first().map(String::as_str) == Some("+") =>
+            {
+                self.send_sasl_payload()
+            }
+            (RegState::AwaitingSasl, Some(l)) if matches!(l.command.as_str(), "900" | "903") => {
+                self.state = RegState::AwaitingWelcome;
+                vec![line("CAP", &["END"])]
+            }
+            (RegState::AwaitingSasl, Some(l))
+                if matches!(l.command.as_str(), "902" | "904" | "905" | "906" | "907") =>
+            {
+                self.state =
+                    RegState::Failed(format!("SASL authentication failed ({})", l.command));
+                vec![]
+            }
+            (RegState::AwaitingWelcome, Some(l)) if l.command == "001" => self.start_joins(),
+            (RegState::Joining(n), Some(l)) if l.command == "JOIN" => self.advance_join(n),
+            _ => vec![],
+        }
+    }
+
+    /// Accumulates one `CAP * LS [*] :<caps>` line's tokens. On the final
+    /// (non-continuation) line, decides whether to send `CAP REQ` or fail
+    /// closed because `sasl` was never offered.
+    fn handle_cap_ls(&mut self, l: &IrcLine) -> Vec<IrcLine> {
+        let is_continuation =
+            l.params.len() == 4 && l.params.get(2).map(String::as_str) == Some("*");
+        let tokens = if is_continuation {
+            l.params.get(3)
+        } else {
+            l.params.get(2)
+        };
+        if let Some(tokens) = tokens {
+            for tok in tokens.split_whitespace() {
+                let name = tok.split('=').next().unwrap_or(tok).to_ascii_lowercase();
+                if !self.offered_caps.contains(&name) {
+                    self.offered_caps.push(name);
+                }
+            }
+        }
+        if is_continuation {
+            return vec![]; // more CAP LS lines still to come
+        }
+
+        if !self.offered_caps.iter().any(|c| c == "sasl") {
+            self.state = RegState::Failed("server did not offer the sasl capability".to_string());
+            return vec![];
+        }
+        let mut requested = vec!["sasl"];
+        if self.offered_caps.iter().any(|c| c == "account-tag") {
+            requested.push("account-tag");
+        }
+        if self.offered_caps.iter().any(|c| c == "message-tags") {
+            requested.push("message-tags");
+        }
+        self.state = RegState::AwaitingCapAck;
+        vec![line("CAP", &["REQ", &requested.join(" ")])]
+    }
+
+    /// A `CAP * ACK :<caps>` reply to our `CAP REQ`. Fails closed if the
+    /// acked list doesn't include `sasl` -- it should always match what we
+    /// asked for, but a non-conforming server is not something to trust.
+    fn handle_cap_ack(&mut self, l: &IrcLine) -> Vec<IrcLine> {
+        let acked = l.params.last().map(String::as_str).unwrap_or("");
+        let has_sasl = acked
+            .split_whitespace()
+            .any(|c| c.eq_ignore_ascii_case("sasl"));
+        if !has_sasl {
+            self.state = RegState::Failed("CAP ACK did not include sasl".to_string());
+            return vec![];
+        }
+        self.state = RegState::AwaitingSasl;
+        vec![line("AUTHENTICATE", &["PLAIN"])]
+    }
+
+    /// The server's `AUTHENTICATE +` continuation prompt: send
+    /// `base64(authzid \0 authcid \0 password)` (empty authzid) as one
+    /// `AUTHENTICATE` line per 400-byte chunk, plus a trailing empty
+    /// `AUTHENTICATE +` if the payload's length is an exact multiple of
+    /// 400 (otherwise a short final chunk itself marks the end).
+    fn send_sasl_payload(&mut self) -> Vec<IrcLine> {
+        let payload = format!("\0{}\0{}", self.account, self.password);
+        let b64 = base64_encode(payload.as_bytes());
+        self.sasl_payload_sent = true;
+        let mut out: Vec<IrcLine> = b64
+            .as_bytes()
+            .chunks(400)
+            .map(|chunk| {
+                // The base64 alphabet is pure ASCII, so a byte chunk is
+                // always valid UTF-8.
+                line("AUTHENTICATE", &[std::str::from_utf8(chunk).unwrap()])
+            })
+            .collect();
+        if b64.len().is_multiple_of(400) {
+            out.push(line("AUTHENTICATE", &["+"]));
+        }
+        out
+    }
+
+    fn start_joins(&mut self) -> Vec<IrcLine> {
+        if self.channels.is_empty() {
+            self.state = RegState::Ready;
+            return vec![];
+        }
+        self.state = RegState::Joining(0);
+        vec![line("JOIN", &[&self.channels[0]])]
+    }
+
+    fn advance_join(&mut self, n: usize) -> Vec<IrcLine> {
+        let next = n + 1;
+        if next >= self.channels.len() {
+            self.state = RegState::Ready;
+            vec![]
+        } else {
+            self.state = RegState::Joining(next);
+            vec![line("JOIN", &[&self.channels[next]])]
+        }
+    }
+}
+
+/// True if `c` can appear in an IRC nickname (RFC 2812's nick grammar:
+/// letters, digits, and `-[]\^{}` + backtick), used to check that a
+/// candidate nick match in `@<nick>` isn't actually a longer nick's
+/// prefix (e.g. nick `kubeclaw` must not match inside `kubeclawed`).
+fn is_nick_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-[]\\^{}|`".contains(c)
+}
+
+/// IRC casemapping used to compare nicks: `rfc1459` (ASCII case-fold, plus
+/// the traditional `{}|^` <-> `[]\~` fold rfc1459 defines for IRC's
+/// Scandinavian-originated charset). This is Ergo's default network
+/// casemapping, so it's the correct choice for a reference adapter dialing
+/// a real Ergo server; ascii-only casemapping would treat e.g. `kube{claw`
+/// and `kube[claw` as different nicks when Ergo treats them as the same
+/// one.
+fn rfc1459_fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'A'..='Z' => (c as u8 + 32) as char,
+            '[' => '{',
+            ']' => '}',
+            '\\' => '|',
+            '^' => '~',
+            other => other,
+        })
+        .collect()
+}
+
+/// Byte offset of the boundary after the first `n` chars of `s`, or `None`
+/// if `s` has fewer than `n` chars. Used instead of a raw byte-length
+/// slice so a multi-byte character in `text` is never sliced through.
+fn nth_char_boundary(s: &str, n: usize) -> Option<usize> {
+    if s.chars().count() < n {
+        return None;
+    }
+    Some(s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len()))
+}
+
+/// I7: a channel message is answered only when it opens with
+/// `<nick>:`/`<nick>,` or `@<nick>` (case-insensitively on the nick, under
+/// `rfc1459` casemapping -- see [`rfc1459_fold`]), where in the `@<nick>`
+/// case the nick is also required to end at a non-nick character (or the
+/// end of the text) so a nick that is a prefix of a longer word (e.g.
+/// `kubeclaw` inside `kubeclawed`) is never mistaken for a match. Returns
+/// the remaining text, with exactly the delimiter and any following
+/// spaces trimmed off; DMs (this function is never called for those) are
+/// always addressed regardless.
+pub fn addressed_text<'a>(text: &'a str, nick: &str) -> Option<&'a str> {
+    let nick_chars = nick.chars().count();
+    let folded_nick = rfc1459_fold(nick);
+
+    if let Some(boundary) = nth_char_boundary(text, nick_chars) {
+        let candidate = &text[..boundary];
+        if rfc1459_fold(candidate) == folded_nick {
+            let after = &text[boundary..];
+            if let Some(rest) = after.strip_prefix(':').or_else(|| after.strip_prefix(',')) {
+                return Some(rest.trim_start_matches(' '));
+            }
+        }
+    }
+
+    if let Some(rest0) = text.strip_prefix('@') {
+        if let Some(boundary) = nth_char_boundary(rest0, nick_chars) {
+            let candidate = &rest0[..boundary];
+            if rfc1459_fold(candidate) == folded_nick {
+                let after = &rest0[boundary..];
+                let boundary_ok = after.chars().next().is_none_or(|c| !is_nick_char(c));
+                if boundary_ok {
+                    return Some(after.trim_start_matches(' '));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Splits `text` on any of `\r\n`, `\n`, or `\r` (in that priority order,
+/// so a `\r\n` pair is one separator, not two). Always yields at least one
+/// piece (possibly empty), even for an empty `text`.
+fn split_on_newlines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            '\n' => lines.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    lines.push(current);
+    lines
+}
+
+/// Reference overhead reserved for the sender prefix Ergo (and any
+/// compliant IRCv3 server) prepends when relaying our own `PRIVMSG` back
+/// to the channel: `:<nick>!<user>@<host> `. We don't know our own
+/// eventual hostmask when composing an outgoing line (a vhost/cloak can
+/// differ from what we connected with), so this reserves conservative
+/// upper bounds rather than measuring a real one: a 32-byte nick (Ergo's
+/// default `NICKLEN`), an 18-byte ident, a 64-byte host (a generous
+/// cloak/vhost length), plus the `:`, `!`, `@` separators and the
+/// trailing space: 1 + 32 + 1 + 18 + 1 + 64 + 1 = 118.
+const CONSERVATIVE_PREFIX_LEN: usize = 118;
+
+/// I8: splits `text` first on line breaks (`\r\n`, `\n`, `\r`), then packs
+/// each resulting line into `PRIVMSG <target> :<chunk>`-sized pieces that
+/// fit IRC's 512-byte line limit once the conservative sender-prefix
+/// allowance ([`CONSERVATIVE_PREFIX_LEN`]), `PRIVMSG <target> :`, and the
+/// trailing `\r\n` are all accounted for. Never splits inside a
+/// multi-byte UTF-8 character. No pacing (spec delta: production polish,
+/// not a core interface).
+///
+/// A NUL byte is stripped from `text` first: it's invalid in any IRC
+/// field ([`serialize_line`] refuses it), real chat text never legitimately
+/// contains one, and dropping it is what guarantees every line this
+/// function returns serialises successfully as a `PRIVMSG` param.
+///
+/// Empty lines (an empty `text`, or ones produced by consecutive, leading,
+/// or trailing separators) are dropped rather than represented: Ergo
+/// answers an empty `PRIVMSG` trailing with 412 (`ERR_NOTEXTTOSEND`), so
+/// emitting one would only fail downstream. A caller that wants a visible
+/// blank line should send a single space instead.
+pub fn split_for_irc(text: &str, target: &str) -> Vec<String> {
+    let text = text.replace('\0', "");
+    let overhead =
+        CONSERVATIVE_PREFIX_LEN + "PRIVMSG ".len() + target.len() + " :".len() + "\r\n".len();
+    let budget = 512usize.saturating_sub(overhead).max(1);
+
+    let mut out = Vec::new();
+    for line_text in split_on_newlines(&text) {
+        if line_text.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        for ch in line_text.chars() {
+            if current.len() + ch.len_utf8() > budget && !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            current.push(ch);
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod regstate_tests {
+    use super::*;
+
+    fn b64(s: &str) -> String {
+        base64_encode(s.as_bytes())
+    }
+
+    fn cap_ls(caps: &str) -> IrcLine {
+        parse_line(&format!("CAP * LS :{caps}")).unwrap()
+    }
+
+    fn cap_ls_continuation(caps: &str) -> IrcLine {
+        parse_line(&format!("CAP * LS * :{caps}")).unwrap()
+    }
+
+    /// Drives a fresh `Registration` through `CAP LS` -> `CAP REQ` -> `CAP
+    /// ACK` -> `AUTHENTICATE PLAIN`, returning the lines sent for each step
+    /// so tests can assert on whichever step they care about. Every line
+    /// fed in here is exactly what a real server sends unprompted, in
+    /// order -- never a fabricated line the real handshake wouldn't
+    /// produce at that point.
+    struct Handshake {
+        reg: Registration,
+    }
+
+    impl Handshake {
+        fn new(channels: Vec<&str>) -> Self {
+            let mut reg = Registration::new(
+                "kubeclaw".into(),
+                "kubeclaw".into(),
+                "hunter2".into(),
+                channels.into_iter().map(String::from).collect(),
+            );
+            reg.on_line(None);
+            Handshake { reg }
+        }
+
+        /// Advances through `CAP LS` (offering the given caps on a single
+        /// line) and `CAP ACK` for whatever was requested, leaving the
+        /// state machine at `AwaitingSasl` having just sent
+        /// `AUTHENTICATE PLAIN`.
+        fn up_to_authenticate_plain(channels: Vec<&str>, offered: &str) -> Self {
+            let mut hs = Self::new(channels);
+            let req = hs.reg.on_line(Some(&cap_ls(offered)));
+            let requested = req[0].params.last().unwrap().clone();
+            hs.reg.on_line(Some(
+                &parse_line(&format!("CAP * ACK :{requested}")).unwrap(),
+            ));
+            hs
+        }
+    }
+
+    #[test]
+    fn the_first_call_with_no_incoming_line_sends_cap_ls_nick_and_user() {
+        let mut reg = Registration::new(
+            "kubeclaw".into(),
+            "kubeclaw".into(),
+            "hunter2".into(),
+            vec!["#kubeclaw".into()],
+        );
+        let out = reg.on_line(None);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].command, "CAP");
+        assert_eq!(out[0].params, vec!["LS".to_string(), "302".to_string()]);
+        assert_eq!(out[1].command, "NICK");
+        assert_eq!(out[1].params, vec!["kubeclaw".to_string()]);
+        assert_eq!(out[2].command, "USER");
+        assert_eq!(*reg.state(), RegState::AwaitingCapLs);
+    }
+
+    #[test]
+    fn cap_ls_offering_sasl_sends_cap_req_with_every_offered_cap() {
+        let mut hs = Handshake::new(vec!["#kubeclaw"]);
+        let out = hs
+            .reg
+            .on_line(Some(&cap_ls("sasl account-tag message-tags")));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].command, "CAP");
+        assert_eq!(out[0].params[0], "REQ");
+        assert_eq!(out[0].params[1], "sasl account-tag message-tags");
+        assert_eq!(*hs.reg.state(), RegState::AwaitingCapAck);
+    }
+
+    #[test]
+    fn cap_req_only_asks_for_caps_the_server_actually_offered() {
+        // sasl is mandatory and always requested; account-tag and
+        // message-tags are requested only when offered -- here only
+        // account-tag is.
+        let mut hs = Handshake::new(vec!["#kubeclaw"]);
+        let out = hs.reg.on_line(Some(&cap_ls("sasl account-tag")));
+        assert_eq!(out[0].params[1], "sasl account-tag");
+    }
+
+    #[test]
+    fn a_multiline_cap_ls_is_accumulated_before_cap_req_is_sent() {
+        let mut hs = Handshake::new(vec!["#kubeclaw"]);
+        // First continuation line: no CAP REQ yet, still collecting.
+        let out1 = hs.reg.on_line(Some(&cap_ls_continuation("sasl")));
+        assert!(out1.is_empty());
+        assert_eq!(*hs.reg.state(), RegState::AwaitingCapLs);
+        // Final line (no trailing `*`): now CAP REQ is sent, covering
+        // caps offered across both lines.
+        let out2 = hs.reg.on_line(Some(&cap_ls("account-tag message-tags")));
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].params[1], "sasl account-tag message-tags");
+        assert_eq!(*hs.reg.state(), RegState::AwaitingCapAck);
+    }
+
+    #[test]
+    fn cap_ack_for_sasl_starts_authenticate_plain() {
+        let mut hs = Handshake::new(vec!["#kubeclaw"]);
+        let req = hs
+            .reg
+            .on_line(Some(&cap_ls("sasl account-tag message-tags")));
+        let requested = req[0].params.last().unwrap().clone();
+        let out = hs.reg.on_line(Some(
+            &parse_line(&format!("CAP * ACK :{requested}")).unwrap(),
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].command, "AUTHENTICATE");
+        assert_eq!(out[0].params, vec!["PLAIN".to_string()]);
+        assert_eq!(*hs.reg.state(), RegState::AwaitingSasl);
+    }
+
+    #[test]
+    fn no_sasl_in_cap_ls_fails_closed_without_ever_sending_cap_req() {
+        let mut hs = Handshake::new(vec!["#kubeclaw"]);
+        let out = hs.reg.on_line(Some(&cap_ls("account-tag message-tags")));
+        assert!(out.is_empty(), "must never send CAP REQ without sasl");
+        assert_eq!(
+            *hs.reg.state(),
+            RegState::Failed("server did not offer the sasl capability".to_string())
+        );
+    }
+
+    #[test]
+    fn cap_nak_fails_closed() {
+        let mut hs = Handshake::new(vec!["#kubeclaw"]);
+        hs.reg
+            .on_line(Some(&cap_ls("sasl account-tag message-tags")));
+        let out = hs.reg.on_line(Some(
+            &parse_line("CAP * NAK :sasl account-tag message-tags").unwrap(),
+        ));
+        assert!(out.is_empty());
+        assert!(matches!(hs.reg.state(), RegState::Failed(_)));
+    }
+
+    #[test]
+    fn authenticate_plus_sends_the_base64_plain_payload() {
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#kubeclaw"], "sasl");
+        let plus = parse_line("AUTHENTICATE +").unwrap();
+        let out = hs.reg.on_line(Some(&plus));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].command, "AUTHENTICATE");
+        let payload = "\0kubeclaw\0hunter2";
+        assert_eq!(out[0].params, vec![b64(payload)]);
+        assert_eq!(*hs.reg.state(), RegState::AwaitingSasl);
+    }
+
+    #[test]
+    fn a_payload_length_an_exact_multiple_of_400_gets_a_trailing_authenticate_plus() {
+        // account (100) + password (198) + 2 NULs = 300 raw bytes, which
+        // (being a multiple of 3) base64-encodes with no padding to
+        // exactly 400 characters -- one full 400-byte chunk, plus the
+        // disambiguating empty terminator IRCv3 SASL requires whenever
+        // the payload length is an exact multiple of 400.
+        let account = "a".repeat(100);
+        let password = "b".repeat(198);
+        let mut reg = Registration::new(
+            "kubeclaw".into(),
+            account.clone(),
+            password.clone(),
+            vec!["#kubeclaw".into()],
+        );
+        reg.on_line(None);
+        let req = reg.on_line(Some(&cap_ls("sasl")));
+        let requested = req[0].params.last().unwrap().clone();
+        reg.on_line(Some(
+            &parse_line(&format!("CAP * ACK :{requested}")).unwrap(),
+        ));
+        let out = reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+
+        let payload = format!("\0{account}\0{password}");
+        let full_b64 = b64(&payload);
+        assert_eq!(full_b64.len(), 400, "test setup must hit the 400 boundary");
+
+        assert_eq!(
+            out.len(),
+            2,
+            "expected one 400-byte chunk plus a terminator"
+        );
+        assert_eq!(out[0].command, "AUTHENTICATE");
+        assert_eq!(out[0].params, vec![full_b64]);
+        assert_eq!(out[1].command, "AUTHENTICATE");
+        assert_eq!(out[1].params, vec!["+".to_string()]);
+        for l in &out {
+            assert!(serialize_line(l).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_short_payload_gets_no_trailing_terminator() {
+        // Positive control for the 400-byte-boundary test above: the
+        // ordinary "kubeclaw"/"hunter2" payload base64-encodes to well
+        // under 400 bytes, so exactly one AUTHENTICATE line is sent.
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#kubeclaw"], "sasl");
+        let out = hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn success_903_sends_cap_end_then_001_joins_every_configured_channel_in_order() {
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#a", "#b"], "sasl");
+        hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+
+        let out = hs.reg.on_line(Some(
+            &parse_line(":irc.example 903 kubeclaw :SASL successful").unwrap(),
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].command, "CAP");
+        assert_eq!(out[0].params, vec!["END".to_string()]);
+        assert_eq!(*hs.reg.state(), RegState::AwaitingWelcome);
+
+        let out2 = hs.reg.on_line(Some(
+            &parse_line(":irc.example 001 kubeclaw :welcome").unwrap(),
+        ));
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].command, "JOIN");
+        assert_eq!(out2[0].params, vec!["#a".to_string()]);
+        assert_eq!(*hs.reg.state(), RegState::Joining(0));
+
+        let out3 = hs
+            .reg
+            .on_line(Some(&parse_line(":kubeclaw!k@h JOIN #a").unwrap()));
+        assert_eq!(out3[0].params, vec!["#b".to_string()]);
+        assert_eq!(*hs.reg.state(), RegState::Joining(1));
+
+        let out4 = hs
+            .reg
+            .on_line(Some(&parse_line(":kubeclaw!k@h JOIN #b").unwrap()));
+        assert!(out4.is_empty());
+        assert_eq!(*hs.reg.state(), RegState::Ready);
+    }
+
+    #[test]
+    fn success_900_also_progresses_to_cap_end() {
+        // Positive control alongside 903: 900 (RPL_LOGGEDIN) is the other
+        // documented SASL-success numeric.
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#a"], "sasl");
+        hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+        let out = hs.reg.on_line(Some(
+            &parse_line(":irc.example 900 kubeclaw account :You are now logged in").unwrap(),
+        ));
+        assert_eq!(out[0].command, "CAP");
+        assert_eq!(*hs.reg.state(), RegState::AwaitingWelcome);
+    }
+
+    #[test]
+    fn a_904_sasl_failure_is_terminal_no_further_lines_sent() {
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#a"], "sasl");
+        hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+        let out = hs.reg.on_line(Some(
+            &parse_line(":irc.example 904 kubeclaw :SASL failed").unwrap(),
+        ));
+        assert!(out.is_empty());
+        assert!(matches!(hs.reg.state(), RegState::Failed(_)));
+
+        // And once failed, further lines (even a stray 001) produce
+        // nothing further -- the adapter must never register.
+        let out2 = hs.reg.on_line(Some(
+            &parse_line(":irc.example 001 kubeclaw :welcome").unwrap(),
+        ));
+        assert!(out2.is_empty());
+        assert!(matches!(hs.reg.state(), RegState::Failed(_)));
+    }
+
+    #[test]
+    fn every_other_sasl_failure_numeric_also_fails_closed() {
+        for code in ["902", "905", "906", "907"] {
+            let mut hs = Handshake::up_to_authenticate_plain(vec!["#a"], "sasl");
+            hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+            let out = hs.reg.on_line(Some(
+                &parse_line(&format!(":irc.example {code} kubeclaw :nope")).unwrap(),
+            ));
+            assert!(out.is_empty(), "code: {code}");
+            assert!(
+                matches!(hs.reg.state(), RegState::Failed(_)),
+                "code: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_password_never_appears_in_debug_output_of_registration_or_regstate() {
+        let mut reg = Registration::new(
+            "kubeclaw".into(),
+            "kubeclaw".into(),
+            "hunter2-the-secret".into(),
+            vec!["#a".into()],
+        );
+        reg.on_line(None);
+        reg.on_line(Some(&cap_ls("sasl")));
+        // Drive it all the way to a Failed state too, since that state
+        // carries a free-form String -- the one place a careless
+        // `format!("...{password}...")` could leak it.
+        reg.on_line(Some(&parse_line("CAP * NAK :sasl").unwrap()));
+
+        let debug_str = format!("{reg:?}");
+        assert!(!debug_str.contains("hunter2-the-secret"), "{debug_str}");
+
+        let state_debug = format!("{:?}", reg.state());
+        assert!(!state_debug.contains("hunter2-the-secret"), "{state_debug}");
+    }
+}
+
+#[cfg(test)]
+mod addressing_tests {
+    use super::*;
+
+    #[test]
+    fn colon_prefix_and_comma_prefix_and_at_prefix_are_all_addressed_control_unaddressed_is_none() {
+        assert_eq!(
+            addressed_text("kubeclaw: hello there", "kubeclaw"),
+            Some("hello there")
+        );
+        assert_eq!(
+            addressed_text("kubeclaw, hello there", "kubeclaw"),
+            Some("hello there")
+        );
+        assert_eq!(
+            addressed_text("@kubeclaw hello there", "kubeclaw"),
+            Some("hello there")
+        );
+        // Positive control: plain chatter naming no one is not addressed.
+        assert_eq!(addressed_text("hello there", "kubeclaw"), None);
+    }
+
+    #[test]
+    fn addressing_is_case_insensitive_on_the_nick_but_preserves_text_case() {
+        assert_eq!(addressed_text("KubeClaw: Hello", "kubeclaw"), Some("Hello"));
+    }
+
+    #[test]
+    fn a_different_nick_prefix_is_not_addressed() {
+        assert_eq!(addressed_text("someoneelse: hi", "kubeclaw"), None);
+    }
+
+    #[test]
+    fn a_nick_that_is_a_substring_of_a_longer_word_is_not_addressed() {
+        // "kubeclawed" starts with "kubeclaw" but is a different word --
+        // neither the colon/comma form (already safe: the character right
+        // after the nick isn't ':'/',') nor the `@nick` form (which needs
+        // an explicit boundary check) may treat this as addressed.
+        assert_eq!(addressed_text("kubeclawed: hi", "kubeclaw"), None);
+        assert_eq!(addressed_text("@kubeclawed hi", "kubeclaw"), None);
+        // Positive control: the real nick, same prefix, is addressed.
+        assert_eq!(addressed_text("@kubeclaw hi", "kubeclaw"), Some("hi"));
+    }
+
+    #[test]
+    fn casemapping_is_rfc1459_not_plain_ascii() {
+        // rfc1459 (Ergo's default network casemapping) treats `{}|^` as
+        // the lower-case equivalents of `[]\~`. A plain ASCII-only case
+        // fold would treat these as two different nicks.
+        assert_eq!(
+            addressed_text("foo~bar: hi", "foo^bar"),
+            Some("hi"),
+            "rfc1459 casemapping should fold ^ and ~ together"
+        );
+    }
+
+    #[test]
+    fn a_dm_needs_no_mention_the_caller_simply_never_calls_addressed_text_for_one() {
+        // Documentation-as-test: DMs are always addressed by definition
+        // (I7), which this module expresses by not gating DM text through
+        // addressed_text at all -- there's nothing to strip.
+        assert_eq!(addressed_text("hello there", "kubeclaw"), None);
+    }
+}
+
+#[cfg(test)]
+mod splitting_tests {
+    use super::*;
+
+    #[test]
+    fn short_text_is_a_single_line() {
+        let lines = split_for_irc("hello", "#kubeclaw");
+        assert_eq!(lines, vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn text_over_the_byte_limit_splits_into_multiple_lines_none_exceeding_it() {
+        let text = "x".repeat(1000);
+        let lines = split_for_irc(&text, "#kubeclaw");
+        assert!(
+            lines.len() > 1,
+            "expected more than one line: {}",
+            lines.len()
+        );
+        let overhead = CONSERVATIVE_PREFIX_LEN
+            + "PRIVMSG ".len()
+            + "#kubeclaw".len()
+            + " :".len()
+            + "\r\n".len();
+        for l in &lines {
+            assert!(
+                l.len() + overhead <= 512,
+                "line + overhead exceeded 512: {}",
+                l.len() + overhead
+            );
+        }
+        assert_eq!(
+            lines.concat(),
+            text,
+            "splitting must not drop or reorder any bytes"
+        );
+    }
+
+    #[test]
+    fn splitting_never_breaks_a_multi_byte_utf8_character() {
+        // Each "é" is 2 bytes -- a naive byte-index split could land
+        // inside one, producing invalid UTF-8.
+        let text = "é".repeat(400);
+        let lines = split_for_irc(&text, "#kubeclaw");
+        for l in &lines {
+            assert!(std::str::from_utf8(l.as_bytes()).is_ok());
+        }
+        assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
+    fn a_longer_target_leaves_less_room_per_line() {
+        let text = "x".repeat(500);
+        let short_target_lines = split_for_irc(&text, "#a");
+        let long_target_lines = split_for_irc(&text, "#a-much-longer-channel-name-here");
+        assert!(
+            long_target_lines.len() >= short_target_lines.len(),
+            "a longer target must never produce fewer lines"
+        );
+    }
+
+    #[test]
+    fn text_is_split_on_newlines_before_the_byte_budget_is_applied() {
+        assert_eq!(
+            split_for_irc("line one\nline two", "#c"),
+            vec!["line one".to_string(), "line two".to_string()]
+        );
+    }
+
+    #[test]
+    fn crlf_and_lone_cr_are_also_line_separators() {
+        assert_eq!(
+            split_for_irc("a\r\nb\rc\nd", "#c"),
+            vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "d".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_lines_are_dropped_not_represented_as_blank_entries() {
+        assert_eq!(
+            split_for_irc("a\n\nb", "#c"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(split_for_irc("", "#c"), Vec::<String>::new());
+        assert_eq!(split_for_irc("\n\n\n", "#c"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_produced_line_serialises_successfully_as_a_privmsg() {
+        let texts = [
+            "hello".to_string(),
+            "x".repeat(1000),
+            "é".repeat(400),
+            "line one\nline two\r\nline three\rline four".to_string(),
+            "has : colons , commas and\ttabs".to_string(),
+            format!("with a\0nul{}", "z".repeat(50)),
+        ];
+        for text in &texts {
+            for chunk in split_for_irc(text, "#kubeclaw") {
+                let msg = IrcLine {
+                    tags: Default::default(),
+                    prefix: None,
+                    command: "PRIVMSG".to_string(),
+                    params: vec!["#kubeclaw".to_string(), chunk.clone()],
+                };
+                assert!(
+                    serialize_line(&msg).is_ok(),
+                    "chunk failed to serialise: {chunk:?}"
+                );
+            }
+        }
     }
 }
