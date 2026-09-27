@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use kubeclaw_proto::channel::Inbound;
+
 /// Maximum raw line length this parser accepts, in bytes, including any
 /// IRCv3 message-tags prefix -- matches the IRCv3 message-tags spec's
 /// 8191-byte line-length ceiling (RFC 1459's 512 bytes plus up to 8191
@@ -2241,6 +2243,399 @@ mod splitting_tests {
                     serialize_line(&msg).is_ok(),
                     "chunk failed to serialise: {chunk:?}"
                 );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Task 4: reply routing and inbound mapping (I6, I7, I8, I10, amended
+// 2026-09-26). This crate is a reference vehicle for KubeClaw's core
+// channel interfaces, not a production IRC adapter -- the earlier
+// in-channel refusal suppression (an IRC-etiquette nicety) was trimmed
+// from the spec, so there is exactly one send path for a reply, used for
+// channels and DMs, success and error, alike.
+// ---------------------------------------------------------------------
+
+/// True for the two channel-name sigils IRC servers use (`#` general,
+/// `&` server-local) -- anything else is a nick (a DM).
+fn is_channel_target(target: &str) -> bool {
+    target.starts_with('#') || target.starts_with('&')
+}
+
+/// The nick portion of an IRC message prefix (`nick!user@host`, or a bare
+/// nick/server name) -- the sender of a `PRIVMSG`. `split` always yields
+/// at least one item (the whole string, if neither `!` nor `@` appears),
+/// so the `unwrap_or` never actually triggers; it's there so this stays
+/// total rather than panicking if that ever stops being true.
+fn nick_from_prefix(prefix: &str) -> &str {
+    prefix.split(['!', '@']).next().unwrap_or(prefix)
+}
+
+/// I6: the IRCv3 `account` message tag, when it actually asserts an
+/// identity -- present, non-empty, and not the literal `*` IRCv3 uses for
+/// "no account". Anything else maps to `""`, which the coordinator
+/// resolves to the anonymous principal (same convention as
+/// `reference/channel-web`'s unauthenticated `native_identity`) -- an
+/// untagged message is *forwarded*, never dropped, just anonymous.
+fn native_identity_from_tags(tags: &BTreeMap<String, String>) -> String {
+    match tags.get("account") {
+        Some(account) if !account.is_empty() && account != "*" => account.clone(),
+        _ => String::new(),
+    }
+}
+
+/// I10: the IRCv3 `msgid` tag when present and non-empty; otherwise a
+/// fallback built from the caller's per-connection `fallback_seq` (never
+/// persisted -- a fresh connection restarts the sequence, which is fine,
+/// since it only has to be unique among messages this same connection
+/// forwards without a `msgid` of their own) namespaced by `instance_id` so
+/// two channel instances' fallback counters can't collide if they ever
+/// share a dedupe store.
+fn idempotency_key_for(
+    tags: &BTreeMap<String, String>,
+    instance_id: &str,
+    fallback_seq: u64,
+) -> String {
+    match tags.get("msgid") {
+        Some(id) if !id.is_empty() => id.clone(),
+        _ => format!("irc-fallback:{instance_id}:{fallback_seq}"),
+    }
+}
+
+/// I7/I10: builds the `Inbound` the coordinator receives for one raw
+/// `PRIVMSG` line, or `None` when the line is not forwarded at all:
+///
+/// - not a `PRIVMSG`, or missing either of its two params (target, text);
+/// - from the bot's own nick (rfc1459-folded comparison against
+///   `bot_nick`);
+/// - a channel message that isn't addressed to `bot_nick` (I7 -- a
+///   channel only answers when addressed; see [`addressed_text`]);
+/// - a private message whose target isn't `bot_nick` (not one of ours to
+///   answer -- shouldn't occur over our own connection, but this stays
+///   total rather than assuming).
+///
+/// `conversation_ref` is namespaced so a channel and a DM peer can never
+/// collide: `chan:<folded channel name>` or `dm:<folded peer nick>`. The
+/// DM case is keyed on the *nick*, never the account, even when an
+/// `account` tag is present -- see [`reply_lines`]'s doc comment for why
+/// (routing a reply back needs a nick, not an account); the account is
+/// still carried, untouched, as `native_identity`.
+pub fn inbound_from_privmsg(
+    line: &IrcLine,
+    bot_nick: &str,
+    instance_id: &str,
+    fallback_seq: u64,
+) -> Option<Inbound> {
+    if line.command != "PRIVMSG" {
+        return None;
+    }
+    let [target, text] = &line.params[..] else {
+        return None;
+    };
+    let sender_nick = nick_from_prefix(line.prefix.as_deref()?);
+    if rfc1459_fold(sender_nick) == rfc1459_fold(bot_nick) {
+        return None; // never forward the bot's own message
+    }
+
+    let (conversation_ref, text) = if is_channel_target(target) {
+        let addressed = addressed_text(text, bot_nick)?;
+        (
+            format!("chan:{}", rfc1459_fold(target)),
+            addressed.to_string(),
+        )
+    } else {
+        if rfc1459_fold(target) != rfc1459_fold(bot_nick) {
+            return None; // a PM to someone else -- not ours to answer
+        }
+        (format!("dm:{}", rfc1459_fold(sender_nick)), text.clone())
+    };
+
+    Some(Inbound {
+        conversation_ref,
+        native_identity: native_identity_from_tags(&line.tags),
+        text,
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: idempotency_key_for(&line.tags, instance_id, fallback_seq),
+        ts: 0,
+        signed_payload: vec![],
+    })
+}
+
+/// Recovers the routable IRC target (a channel name, incl. its sigil, or
+/// a nick) from a `conversation_ref` produced by [`inbound_from_privmsg`].
+/// Both namespaces strip to exactly the wire target -- a channel ref's
+/// tail already includes its `#`/`&` sigil, and a DM ref's tail is the
+/// peer's nick -- so one strip covers both. `None` for anything else
+/// (a ref this module never produced).
+fn irc_target_for(conversation_ref: &str) -> Option<&str> {
+    conversation_ref
+        .strip_prefix("chan:")
+        .or_else(|| conversation_ref.strip_prefix("dm:"))
+}
+
+/// Fixed, detail-free text sent in place of a turn's real reply when its
+/// `OutboundEnd` carries an error -- mirrors
+/// `reference/channel-matrix`'s `MATRIX_ERROR_TEXT`. IRC channels are at
+/// least as public as a DM (every occupant sees a channel `PRIVMSG`), so
+/// the same redaction applies in both: what the 2026-09-26 spec amendment
+/// trimmed was the *suppression* of a channel turn error, not this
+/// detail-free substitution.
+const IRC_ERROR_TEXT: &str = "Sorry, something went wrong processing that message.";
+
+/// The wire lines produced by one call to [`reply_lines`], plus a count
+/// of any `split_for_irc` chunk that `serialize_line` then refused.
+/// `split_for_irc` guarantees every chunk it returns serialises as a
+/// `PRIVMSG` (see its own doc comment), so `skipped` should always be `0`
+/// in practice -- it exists purely as a never-panic safety net the caller
+/// (Task 5) can log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyLines {
+    pub lines: Vec<IrcLine>,
+    pub skipped: usize,
+}
+
+/// I6/I8: the single send path for one reply, in a channel or a DM alike
+/// -- there is no suppression and no branch on conversation kind here at
+/// all, which is the entire point of "one send path". `error` is `Some`
+/// exactly when the turn's `OutboundEnd` carried one; either way the same
+/// `conversation_ref -> target` lookup and the same [`split_for_irc`] +
+/// [`serialize_line`] pipeline builds the wire lines, only the source
+/// text differs ([`IRC_ERROR_TEXT`] instead of `text` on error, matching
+/// `reference/channel-matrix`'s `reply_text_for`, which likewise never
+/// forwards the error's own detail regardless of what it says).
+///
+/// `conversation_ref` not being one this module produced (no `chan:`/
+/// `dm:` prefix) yields no lines at all, rather than guessing a target.
+pub fn reply_lines(conversation_ref: &str, text: &str, error: Option<&str>) -> ReplyLines {
+    let Some(target) = irc_target_for(conversation_ref) else {
+        return ReplyLines {
+            lines: Vec::new(),
+            skipped: 0,
+        };
+    };
+    let body: &str = match error {
+        Some(_) => IRC_ERROR_TEXT,
+        None => text,
+    };
+
+    let mut lines = Vec::new();
+    let mut skipped = 0;
+    for chunk in split_for_irc(body, target) {
+        let candidate = line("PRIVMSG", &[target, &chunk]);
+        match serialize_line(&candidate) {
+            Ok(_) => lines.push(candidate),
+            Err(_) => skipped += 1,
+        }
+    }
+    ReplyLines { lines, skipped }
+}
+
+#[cfg(test)]
+mod reply_routing_tests {
+    use super::*;
+
+    fn privmsg(tags: &[(&str, &str)], prefix: &str, target: &str, text: &str) -> IrcLine {
+        IrcLine {
+            tags: tags
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            prefix: Some(prefix.to_string()),
+            command: "PRIVMSG".to_string(),
+            params: vec![target.to_string(), text.to_string()],
+        }
+    }
+
+    // ---- inbound_from_privmsg ----
+
+    #[test]
+    fn an_addressed_channel_message_is_inbound_with_the_address_stripped_control_unaddressed_is_none(
+    ) {
+        let addressed = privmsg(&[], "alice!a@host", "#kubeclaw", "kubeclaw: hello there");
+        let inbound = inbound_from_privmsg(&addressed, "kubeclaw", "inst-1", 1).unwrap();
+        assert_eq!(inbound.text, "hello there");
+        assert_eq!(inbound.conversation_ref, "chan:#kubeclaw");
+
+        // Positive control: identical message, minus the address, is None.
+        let unaddressed = privmsg(&[], "alice!a@host", "#kubeclaw", "hello there");
+        assert_eq!(
+            inbound_from_privmsg(&unaddressed, "kubeclaw", "inst-1", 1),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dm_needs_no_mention() {
+        let dm = privmsg(&[], "alice!a@host", "kubeclaw", "hello there");
+        let inbound = inbound_from_privmsg(&dm, "kubeclaw", "inst-1", 1).unwrap();
+        assert_eq!(inbound.text, "hello there");
+    }
+
+    #[test]
+    fn an_account_tag_becomes_native_identity_control_no_tag_or_star_gives_none() {
+        let tagged = privmsg(&[("account", "alice")], "alice!a@host", "kubeclaw", "hi");
+        assert_eq!(
+            inbound_from_privmsg(&tagged, "kubeclaw", "inst-1", 1)
+                .unwrap()
+                .native_identity,
+            "alice"
+        );
+
+        // Positive control: no tag at all.
+        let untagged = privmsg(&[], "alice!a@host", "kubeclaw", "hi");
+        assert_eq!(
+            inbound_from_privmsg(&untagged, "kubeclaw", "inst-1", 1)
+                .unwrap()
+                .native_identity,
+            ""
+        );
+
+        // Positive control: the literal "*" IRCv3 uses for "no account".
+        let starred = privmsg(&[("account", "*")], "alice!a@host", "kubeclaw", "hi");
+        assert_eq!(
+            inbound_from_privmsg(&starred, "kubeclaw", "inst-1", 1)
+                .unwrap()
+                .native_identity,
+            ""
+        );
+    }
+
+    #[test]
+    fn msgid_becomes_the_idempotency_key_control_absence_falls_back_to_the_sequence() {
+        let with_id = privmsg(&[("msgid", "m-1")], "alice!a@host", "kubeclaw", "hi");
+        assert_eq!(
+            inbound_from_privmsg(&with_id, "kubeclaw", "inst-1", 42)
+                .unwrap()
+                .idempotency_key,
+            "m-1"
+        );
+
+        // Positive control: no msgid tag falls back to instance+seq, and
+        // two different seqs never collide.
+        let without_id = privmsg(&[], "alice!a@host", "kubeclaw", "hi");
+        let first = inbound_from_privmsg(&without_id, "kubeclaw", "inst-1", 1)
+            .unwrap()
+            .idempotency_key;
+        let second = inbound_from_privmsg(&without_id, "kubeclaw", "inst-1", 2)
+            .unwrap()
+            .idempotency_key;
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_bots_own_message_is_never_forwarded() {
+        let from_bot = privmsg(&[], "kubeclaw!b@host", "#kubeclaw", "kubeclaw: hi");
+        assert_eq!(
+            inbound_from_privmsg(&from_bot, "kubeclaw", "inst-1", 1),
+            None
+        );
+    }
+
+    #[test]
+    fn a_non_privmsg_line_is_never_forwarded() {
+        let notice = IrcLine {
+            tags: Default::default(),
+            prefix: Some("alice!a@host".to_string()),
+            command: "NOTICE".to_string(),
+            params: vec!["kubeclaw".to_string(), "hi".to_string()],
+        };
+        assert_eq!(inbound_from_privmsg(&notice, "kubeclaw", "inst-1", 1), None);
+    }
+
+    #[test]
+    fn a_channel_ref_and_a_dm_ref_from_the_same_name_never_collide() {
+        // A user whose nick happens to equal the channel's bare name
+        // (minus sigil) -- an adversarial-ish but legal case: the two
+        // refs must not collide despite sharing that name.
+        let from_matching_nick = privmsg(&[], "chan!b@host", "kubeclaw", "hi");
+        let dm_inbound =
+            inbound_from_privmsg(&from_matching_nick, "kubeclaw", "inst-1", 1).unwrap();
+        assert_eq!(dm_inbound.conversation_ref, "dm:chan");
+
+        let channel_msg = privmsg(&[], "chan!b@host", "#chan", "kubeclaw: hi");
+        let chan_inbound = inbound_from_privmsg(&channel_msg, "kubeclaw", "inst-1", 1).unwrap();
+        assert_eq!(chan_inbound.conversation_ref, "chan:#chan");
+        assert_ne!(dm_inbound.conversation_ref, chan_inbound.conversation_ref);
+    }
+
+    // ---- reply_lines ----
+
+    #[test]
+    fn a_successful_reply_goes_to_the_channel_target_control_a_dm_goes_to_the_peer_nick() {
+        let in_channel = reply_lines("chan:#kubeclaw", "hi there", None);
+        assert_eq!(in_channel.lines.len(), 1);
+        assert_eq!(in_channel.lines[0].params[0], "#kubeclaw");
+        assert_eq!(in_channel.lines[0].params[1], "hi there");
+        assert_eq!(in_channel.skipped, 0);
+
+        let in_dm = reply_lines("dm:alice", "hi there", None);
+        assert_eq!(in_dm.lines.len(), 1);
+        assert_eq!(in_dm.lines[0].params[0], "alice");
+        assert_eq!(in_dm.lines[0].params[1], "hi there");
+    }
+
+    #[test]
+    fn an_error_in_a_channel_is_posted_not_suppressed() {
+        // The explicit trim of I6: a channel turn error is POSTED, same as
+        // a DM's, never suppressed.
+        let posted = reply_lines("chan:#kubeclaw", "irrelevant", Some("boom"));
+        assert_eq!(posted.lines.len(), 1);
+        assert_eq!(posted.lines[0].command, "PRIVMSG");
+        assert_eq!(posted.lines[0].params[0], "#kubeclaw");
+
+        // Positive control: the identical error, in a DM, is also posted.
+        let dm_posted = reply_lines("dm:alice", "irrelevant", Some("boom"));
+        assert_eq!(dm_posted.lines.len(), 1);
+    }
+
+    #[test]
+    fn the_error_detail_never_leaks_into_the_reply_text_channel_or_dm() {
+        let secret = "stack trace or secret";
+        let in_channel = reply_lines("chan:#kubeclaw", "irrelevant", Some(secret));
+        assert!(!in_channel.lines[0].params[1].contains("stack trace"));
+
+        let in_dm = reply_lines("dm:alice", "irrelevant", Some(secret));
+        assert!(!in_dm.lines[0].params[1].contains("stack trace"));
+    }
+
+    #[test]
+    fn a_multi_line_reply_becomes_several_privmsgs() {
+        let multi = reply_lines("chan:#kubeclaw", "line one\nline two\nline three", None);
+        assert_eq!(multi.lines.len(), 3);
+        assert_eq!(multi.lines[0].params[1], "line one");
+        assert_eq!(multi.lines[1].params[1], "line two");
+        assert_eq!(multi.lines[2].params[1], "line three");
+        for l in &multi.lines {
+            assert!(serialize_line(l).is_ok());
+        }
+        assert_eq!(multi.skipped, 0);
+    }
+
+    #[test]
+    fn an_unrecognised_conversation_ref_produces_no_lines() {
+        let none = reply_lines("not-a-real-ref", "hi", None);
+        assert_eq!(none.lines, Vec::new());
+        assert_eq!(none.skipped, 0);
+    }
+
+    #[test]
+    fn every_reply_lines_output_serialises_split_for_irc_guarantee_held() {
+        // Pins split_for_irc's own guarantee (its doc comment) from this
+        // call site: skipped must be 0 for arbitrary, adversarial text.
+        let long = "x".repeat(2000);
+        let texts = [
+            "hello",
+            "has : colons , commas and\ttabs",
+            long.as_str(),
+            "line one\nline two\r\nline three\rline four",
+        ];
+        for text in texts {
+            let result = reply_lines("chan:#kubeclaw", text, None);
+            assert_eq!(result.skipped, 0, "unexpected skip for {text:?}");
+            for l in &result.lines {
+                assert!(serialize_line(l).is_ok());
             }
         }
     }
