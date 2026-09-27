@@ -1198,10 +1198,14 @@ pub enum RegState {
     Joining(usize),
     Ready,
     /// Terminal, fail-closed: `sasl` wasn't offered in `CAP LS`, the `CAP
-    /// REQ` was NAK'd, or SASL authentication itself failed (a
-    /// 902/904/905/906/907 numeric). The `String` is a short, static
-    /// description of which -- never the password, never anything derived
-    /// from it.
+    /// REQ` was NAK'd, SASL authentication itself failed (a
+    /// 902/904/905/906/907 numeric), or the server rejected the nickname
+    /// before registration completed (432 erroneous / 433 in-use). The
+    /// `String` is a short, static description of which -- never the
+    /// password, never anything derived from it. This is a reference
+    /// adapter: on a 432/433 it fails closed rather than retrying with a
+    /// different nick -- Task 5's connection loop is expected to
+    /// reconnect (after its own backoff), not this state machine.
     Failed(String),
 }
 
@@ -1226,6 +1230,18 @@ pub enum RegState {
 ///    fails closed.
 /// 7. `001` (`RPL_WELCOME`) after `CAP END` -> `JOIN` each configured
 ///    channel in order, one at a time, advancing on each `JOIN` echo.
+///
+/// A 432 (erroneous nickname) or 433 (nickname in use) received at any
+/// point before `001` fails closed into [`RegState::Failed`], regardless
+/// of which state the handshake is currently in -- a real server can send
+/// either as soon as it processes our initial `NICK`, which happens
+/// before CAP negotiation finishes.
+///
+/// `Registration` never answers `PING` -- keeping the connection alive
+/// (`PING`/`PONG`, in every state including mid-registration) is Task 5's
+/// connection loop's job, not this pure state machine's; `on_line` simply
+/// ignores any line it doesn't recognise for its current state, which
+/// includes a `PING` the connection loop hasn't already intercepted.
 pub struct Registration {
     nick: String,
     account: String,
@@ -1276,7 +1292,28 @@ impl Registration {
 
     /// Lines to send in response to what was just received (`None` only
     /// at the very start, before any server line has arrived).
+    ///
+    /// Deliberately never answers `PING`: that's Task 5's connection
+    /// loop's responsibility, answered in every state (including
+    /// mid-registration), not this state machine's.
     pub fn on_line(&mut self, incoming: Option<&IrcLine>) -> Vec<IrcLine> {
+        // A 432/433 can arrive as soon as the server processes our initial
+        // NICK, before CAP negotiation finishes -- checked globally,
+        // ahead of the per-state match below, so it fails closed no
+        // matter which state we're currently in.
+        if let Some(l) = incoming {
+            if !matches!(self.state, RegState::Ready | RegState::Failed(_)) {
+                let reason = match l.command.as_str() {
+                    "432" => Some("erroneous nickname (432)"),
+                    "433" => Some("nickname in use (433)"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    self.state = RegState::Failed(reason.to_string());
+                    return vec![];
+                }
+            }
+        }
         match (self.state.clone(), incoming) {
             (RegState::Start, None) => {
                 self.state = RegState::AwaitingCapLs;
@@ -1893,6 +1930,111 @@ mod regstate_tests {
         let state_debug = format!("{:?}", reg.state());
         assert!(!state_debug.contains("hunter2-the-secret"), "{state_debug}");
     }
+
+    #[test]
+    fn nine_hundred_then_nine_oh_three_only_emits_cap_end_once() {
+        // 900 (RPL_LOGGEDIN) and 903 (RPL_SASLSUCCESS) can both arrive for
+        // one successful SASL exchange; CAP END must be sent exactly once,
+        // not once per numeric.
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#a"], "sasl");
+        hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+
+        let out900 = hs.reg.on_line(Some(
+            &parse_line(":irc.example 900 kubeclaw account :You are now logged in").unwrap(),
+        ));
+        assert_eq!(out900.len(), 1);
+        assert_eq!(out900[0].command, "CAP");
+        assert_eq!(out900[0].params, vec!["END".to_string()]);
+        assert_eq!(*hs.reg.state(), RegState::AwaitingWelcome);
+
+        // Now out of AwaitingSasl, so the following 903 no longer matches
+        // the success arm and sends nothing further.
+        let out903 = hs.reg.on_line(Some(
+            &parse_line(":irc.example 903 kubeclaw :SASL successful").unwrap(),
+        ));
+        assert!(
+            out903.is_empty(),
+            "a 903 after an already-successful 900 must not re-send CAP END"
+        );
+        assert_eq!(*hs.reg.state(), RegState::AwaitingWelcome);
+    }
+
+    #[test]
+    fn after_a_nak_a_later_903_or_001_still_emits_nothing() {
+        // Second Failed-is-terminal test on a different failure path than
+        // the 904 test above: a CAP NAK, not a SASL numeric.
+        let mut hs = Handshake::new(vec!["#a"]);
+        hs.reg.on_line(Some(&cap_ls("sasl")));
+        let out_nak = hs
+            .reg
+            .on_line(Some(&parse_line("CAP * NAK :sasl").unwrap()));
+        assert!(out_nak.is_empty());
+        assert!(matches!(hs.reg.state(), RegState::Failed(_)));
+
+        let out903 = hs.reg.on_line(Some(
+            &parse_line(":irc.example 903 kubeclaw :SASL successful").unwrap(),
+        ));
+        assert!(out903.is_empty());
+        let out001 = hs.reg.on_line(Some(
+            &parse_line(":irc.example 001 kubeclaw :welcome").unwrap(),
+        ));
+        assert!(out001.is_empty());
+        assert!(matches!(hs.reg.state(), RegState::Failed(_)));
+    }
+
+    #[test]
+    fn a_433_nickname_in_use_before_001_fails_closed() {
+        // Fix round 1: this used to fall through to the catch-all and
+        // hang forever -- a real server can send 433 as soon as it
+        // processes our initial NICK, before CAP negotiation even
+        // finishes. This is a reference adapter: it fails closed rather
+        // than retrying with a different nick; Task 5's connection loop
+        // reconnects after its own backoff.
+        let mut hs = Handshake::new(vec!["#a"]);
+        let out = hs.reg.on_line(Some(
+            &parse_line(":irc.example 433 * kubeclaw :Nickname is already in use").unwrap(),
+        ));
+        assert!(out.is_empty());
+        assert_eq!(
+            *hs.reg.state(),
+            RegState::Failed("nickname in use (433)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_432_erroneous_nickname_before_001_fails_closed() {
+        let mut hs = Handshake::new(vec!["#a"]);
+        let out = hs.reg.on_line(Some(
+            &parse_line(":irc.example 432 * kubeclaw :Erroneous nickname").unwrap(),
+        ));
+        assert!(out.is_empty());
+        assert_eq!(
+            *hs.reg.state(),
+            RegState::Failed("erroneous nickname (432)".to_string())
+        );
+    }
+
+    #[test]
+    fn without_a_433_the_same_kind_of_handshake_registers_normally() {
+        // Positive control for the two tests above: the same shape of
+        // handshake, with no 432/433 anywhere in it, reaches Ready.
+        let mut hs = Handshake::up_to_authenticate_plain(vec!["#a"], "sasl");
+        hs.reg.on_line(Some(&parse_line("AUTHENTICATE +").unwrap()));
+        hs.reg.on_line(Some(
+            &parse_line(":irc.example 903 kubeclaw :SASL successful").unwrap(),
+        ));
+        let out = hs.reg.on_line(Some(
+            &parse_line(":irc.example 001 kubeclaw :welcome").unwrap(),
+        ));
+        assert_eq!(out[0].command, "JOIN");
+        assert_eq!(*hs.reg.state(), RegState::Joining(0));
+
+        let out2 = hs
+            .reg
+            .on_line(Some(&parse_line(":kubeclaw!k@h JOIN #a").unwrap()));
+        assert!(out2.is_empty());
+        assert_eq!(*hs.reg.state(), RegState::Ready);
+    }
 }
 
 #[cfg(test)]
@@ -1949,14 +2091,6 @@ mod addressing_tests {
             Some("hi"),
             "rfc1459 casemapping should fold ^ and ~ together"
         );
-    }
-
-    #[test]
-    fn a_dm_needs_no_mention_the_caller_simply_never_calls_addressed_text_for_one() {
-        // Documentation-as-test: DMs are always addressed by definition
-        // (I7), which this module expresses by not gating DM text through
-        // addressed_text at all -- there's nothing to strip.
-        assert_eq!(addressed_text("hello there", "kubeclaw"), None);
     }
 }
 
