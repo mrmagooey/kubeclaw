@@ -695,6 +695,96 @@ pub fn seed_e2e_fixture(
         })
 }
 
+/// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
+/// override (`--register-tool-resources`) -- e.g. giving one fixture tool a
+/// tiny memory limit to reproduce architecture spec §7.2's Job-OOM failure
+/// mode against a real cluster. `register_tools` is `(name, image,
+/// credential_id, resources_json)`; pass `"{}"` for `resources_json` to get
+/// the exact same tool `seed_e2e_fixture` would register.
+///
+/// Copied rather than parameterized into `seed_e2e_fixture` itself -- same
+/// reasoning as this module's other near-duplicate seed functions
+/// (`seed_e2e_fixture_web_channel`'s doc comment): a one-line divergence
+/// turning into a shared function's extra parameter would touch every
+/// existing caller (`turn.rs`'s other two tests, `capability.rs`, ...) for
+/// a distinction only this one caller needs.
+pub fn seed_e2e_fixture_with_tool_resources(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str, &str)],
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "http".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    for t in grant_tools {
+        args.push("--grant-tool".into());
+        args.push((*t).into());
+    }
+    for (name, image, credential_id, resources_json) in register_tools {
+        args.push("--register-tool".into());
+        args.push(format!("{name}:{image}:{credential_id}"));
+        args.push("--register-tool-resources".into());
+        args.push(format!("{name}:{resources_json}"));
+    }
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
 /// Same shape as `seed_e2e_fixture`, plus a `capability_manifest` row per
 /// entry in `capabilities` (Task 8: `--register-capability`) and raw
 /// resource grants (`--grant`, never prefixed the way `--grant-tool` is,
