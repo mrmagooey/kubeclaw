@@ -2314,6 +2314,11 @@ const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// never cached -- so an operator re-minting the token file (e.g. after
 /// `kubeclaw-admin channel-token mint`) takes effect on the adapter's next
 /// reconnect with no restart required. Never logs the value.
+// ponytail: the `String` this returns isn't zeroised on drop (its heap
+// buffer can linger in freed memory until reused) -- a real hardening
+// concern for a production credential path, but this crate is a
+// reference vehicle, not that; add `zeroize`/`secrecy` if this code is
+// ever lifted into a production adapter.
 pub fn read_token(path: &str) -> anyhow::Result<String> {
     std::fs::read_to_string(path)
         .map(|s| s.trim().to_string())
@@ -2384,18 +2389,30 @@ pub async fn connect_through_tunnel(
     tunnel_target: &str,
     token: &str,
 ) -> ConnectOutcome {
+    connect_through_tunnel_with_timeout(broker_addr, tunnel_target, token, HANDSHAKE_STEP_TIMEOUT)
+        .await
+}
+
+/// The same CONNECT handshake `connect_through_tunnel` performs, but with
+/// an injectable timeout -- exists so tests can prove the header-read
+/// deadline holds against a peer that drips bytes one at a time, without
+/// waiting out `HANDSHAKE_STEP_TIMEOUT`'s real 10 seconds (same seam
+/// `wrap_tls_with_timeout` and `reference/channel-local`'s own
+/// `run_probe`/`run_probe_with_timeout` use).
+async fn connect_through_tunnel_with_timeout(
+    broker_addr: &str,
+    tunnel_target: &str,
+    token: &str,
+    timeout: std::time::Duration,
+) -> ConnectOutcome {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut sock = match tokio::time::timeout(
-        HANDSHAKE_STEP_TIMEOUT,
-        tokio::net::TcpStream::connect(broker_addr),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return ConnectOutcome::Error(format!("connecting to broker: {e}")),
-        Err(_) => return ConnectOutcome::Error("timed out connecting to broker".to_string()),
-    };
+    let mut sock =
+        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(broker_addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return ConnectOutcome::Error(format!("connecting to broker: {e}")),
+            Err(_) => return ConnectOutcome::Error("timed out connecting to broker".to_string()),
+        };
 
     let req = connect_request_line(tunnel_target, token);
     // A broker that accepts the connection but never drains its receive
@@ -2405,16 +2422,22 @@ pub async fn connect_through_tunnel(
     // request this small long before the write future would ever block
     // on a slow/stalled peer -- so this relies on the structural wrap
     // (and this comment) rather than a test.
-    match tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, sock.write_all(req.as_bytes())).await {
+    match tokio::time::timeout(timeout, sock.write_all(req.as_bytes())).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return ConnectOutcome::Error(format!("sending CONNECT request: {e}")),
         Err(_) => return ConnectOutcome::Error("timed out sending CONNECT request".to_string()),
     }
 
+    // ONE total deadline across the whole header read, not one timeout
+    // window restarted on every byte -- a peer that drips a single byte
+    // just under `timeout` on every read would otherwise reset the clock
+    // each time and could hold this open for up to MAX_HEADER_BYTES ×
+    // `timeout` instead of `timeout`.
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
     let status = loop {
-        match tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, sock.read(&mut byte)).await {
+        match tokio::time::timeout_at(deadline, sock.read(&mut byte)).await {
             Ok(Ok(0)) => {
                 return ConnectOutcome::Error(
                     "broker closed the connection with no response".to_string(),
@@ -2517,6 +2540,18 @@ async fn wrap_tls_with_timeout(
             let mut reader = pem.as_slice();
             for cert in rustls_pemfile::certs(&mut reader) {
                 roots.add(cert.map_err(|e| anyhow::anyhow!("parsing IRC CA file: {e}"))?)?;
+            }
+            // An empty file and a non-PEM file both parse "successfully"
+            // as zero certificates (`rustls_pemfile::certs` just finds no
+            // `-----BEGIN CERTIFICATE-----` markers) -- without this
+            // check that silently produces an empty trust store, and
+            // every subsequent handshake fails with a vague "no root
+            // certificates" style error instead of pointing at the
+            // actual misconfiguration.
+            if roots.roots.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "KUBECLAW_IRC_CA_FILE contains no certificates"
+                ));
             }
         }
         None => {
@@ -2946,4 +2981,140 @@ mod tunnel_integration_tests {
             "expected the TLS handshake to time out against a peer that never speaks TLS"
         );
     }
+
+    #[tokio::test]
+    async fn connect_through_tunnel_applies_one_total_deadline_not_a_per_byte_one() {
+        // A fake broker that drips response bytes one at a time, slowly,
+        // and never sends the closing "\r\n\r\n" -- a per-byte timeout
+        // (the bug this test regresses) would keep resetting on every
+        // arriving byte and never fire; only a single deadline spanning
+        // the whole read can end this.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 1024];
+            if sock.read(&mut buf).await.is_err() {
+                return;
+            }
+            for &b in b"HTTP/1.1 200 OK\r\n".iter().cycle().take(50) {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                if sock.write_all(&[b]).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let start = tokio::time::Instant::now();
+        let outcome = connect_through_tunnel_with_timeout(
+            &addr.to_string(),
+            "192.168.58.12:6697",
+            "tok",
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(outcome, ConnectOutcome::Error(_)),
+            "expected a timeout Error against a peer that never completes the header"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "expected the single total deadline to fire well under 1s, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_through_tunnel_succeeds_when_the_drip_finishes_within_the_deadline() {
+        // Positive control for the test above: the same drip-feed style,
+        // but completing the header comfortably inside the deadline,
+        // must still succeed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 1024];
+            if sock.read(&mut buf).await.is_err() {
+                return;
+            }
+            for &b in b"HTTP/1.1 200 OK\r\n\r\n" {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                if sock.write_all(&[b]).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let outcome = connect_through_tunnel_with_timeout(
+            &addr.to_string(),
+            "192.168.58.12:6697",
+            "tok",
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(
+            matches!(outcome, ConnectOutcome::Ok(_)),
+            "expected Ok when the drip completes inside the deadline"
+        );
+    }
+
+    async fn connected_loopback_stream() -> tokio::net::TcpStream {
+        // wrap_tls's CA-file checks below fail before `stream` is ever
+        // touched -- any live TcpStream will do.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        tokio::net::TcpStream::connect(addr).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrap_tls_rejects_an_empty_ca_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty-ca.pem");
+        std::fs::write(&path, "").unwrap();
+
+        let stream = connected_loopback_stream().await;
+        let err = wrap_tls(stream, "127.0.0.1", Some(path.to_str().unwrap()))
+            .await
+            .expect_err(
+                "an empty CA file must be rejected, not silently produce an empty trust store",
+            );
+        assert!(
+            err.to_string()
+                .contains("KUBECLAW_IRC_CA_FILE contains no certificates"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrap_tls_rejects_a_non_pem_ca_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-pem.txt");
+        std::fs::write(
+            &path,
+            "this is not a PEM file at all\njust some plain text\n",
+        )
+        .unwrap();
+
+        let stream = connected_loopback_stream().await;
+        let err = wrap_tls(stream, "127.0.0.1", Some(path.to_str().unwrap()))
+            .await
+            .expect_err("a non-PEM CA file must be rejected");
+        assert!(
+            err.to_string()
+                .contains("KUBECLAW_IRC_CA_FILE contains no certificates"),
+            "got: {err}"
+        );
+    }
+    // Positive control for both tests above: the existing
+    // `tls_over_the_tunnel_succeeds_with_the_matching_ca_and_round_trips_bytes`
+    // already proves a valid, non-empty CA file is accepted and used.
 }
