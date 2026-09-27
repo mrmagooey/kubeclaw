@@ -550,71 +550,20 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
 
     // ---------- 4/5. the adapter's workload token + credentials Secret, then roll it out ----------
     //
-    // Hoisted up from its original spot below (used there for
-    // `link-identity`): the admin session this test needs both to mint
-    // channel-matrix's token via `kubeclaw-admin channel-token mint`
-    // (piece B, B5/B8) and, later, to drive `link-identity` -- one session,
-    // reused, not two.
-    let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
-    psql_scalar(&format!(
-        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
-    ))?;
-    seed_local_admin(&database_url, admin_username, "matrix-admin-pw-e2e").context(
-        "seeding the local admin used to mint channel-matrix's token and drive link-identity",
-    )?;
-
-    let admin_pf = PortForward::start("coordinator", 9002)?;
-    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
-    let admin_binary = admin_cli_binary()?;
-
-    let (ok, admin_token, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &["login", "--username", admin_username, "--password-stdin"],
-        Some("matrix-admin-pw-e2e\n"),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
-
-    let token_out_path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-matrix-channel-token-{}",
-        std::process::id()
-    ));
-    let (ok, _out, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &[
-            "channel-token",
-            "mint",
-            "--channel-type",
-            "matrix",
-            "--entry",
-            "matrix-client",
-            "--workload",
-            "channel-matrix",
-            "--principal",
-            "channel-matrix",
-            "--token",
-            &admin_token,
-            "--credential-out",
-            token_out_path.to_str().unwrap(),
-        ],
-        None,
-    )?;
-    if !ok {
-        let _ = std::fs::remove_file(&token_out_path);
-        bail!("minting channel-matrix's token via channel-token mint failed: {stderr}");
-    }
-    let workload_token = std::fs::read_to_string(&token_out_path)
-        .context("reading the minted channel-matrix token")?
-        .trim()
-        .to_string();
-    let _ = std::fs::remove_file(&token_out_path);
+    // `mint_channel_token_via_cli` (support/mod.rs) is the shared flow this
+    // and `identity.rs` both drive; it returns the still-live admin session
+    // (`admin_addr`/`admin_binary`/`admin_token`) alongside the token
+    // because this test also needs that SAME session, reused rather than a
+    // second login, to drive `link-identity` further down.
+    let minted = mint_channel_token_via_cli(
+        admin_username,
+        "matrix-admin-pw-e2e",
+        "matrix",
+        "matrix-client",
+        "channel-matrix",
+    )
+    .context("minting channel-matrix's token via channel-token mint")?;
+    let workload_token = minted.token.clone();
 
     create_binary_secret_multi(
         "channel-matrix-credentials",
@@ -765,12 +714,12 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
 
     // ---------- 8. link alice's mxid to the seeded user, then "again" ----------
     //
-    // `admin_addr`/`admin_binary`/`admin_token` are already in scope,
-    // hoisted above alongside the channel-token mint -- same admin session,
-    // no second login.
+    // `minted.admin_binary`/`minted.admin_addr`/`minted.admin_token` are the
+    // same admin session the channel-token mint above already established
+    // -- no second login.
     let (ok, _stdout, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
+        &minted.admin_binary,
+        &minted.admin_addr,
         &[
             "link-identity",
             "--provider",
@@ -780,7 +729,7 @@ fn a_real_matrix_homeserver_conversation_with_verified_senders() -> Result<()> {
             "--username",
             linked_username,
             "--token",
-            &admin_token,
+            &minted.admin_token,
         ],
         None,
     )?;

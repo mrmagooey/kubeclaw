@@ -1352,3 +1352,116 @@ pub fn run_admin_cli(
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
     ))
 }
+
+/// The live admin session and freshly minted token `mint_channel_token_via_cli`
+/// produces. `admin_addr`/`admin_binary`/`admin_token` are exposed for a
+/// caller (`matrix.rs`) that needs to keep driving the SAME admin session
+/// afterward (e.g. `link-identity`) without a second login; the two
+/// port-forwards are kept alive for exactly as long as this value is, and
+/// killed on its `Drop` -- same lifetime the identical fields had as bare
+/// locals before this was extracted.
+pub struct MintedChannelToken {
+    pub token: String,
+    pub admin_addr: String,
+    pub admin_binary: std::path::PathBuf,
+    pub admin_token: String,
+    _coordinator_pf: PortForward,
+    _pg_pf: PortForward,
+}
+
+/// Mints a channel adapter's workload token through the real admin surface
+/// end to end -- port-forward to postgres, idempotent reseed of a local
+/// admin (`admin_username`/`admin_password`), port-forward to the
+/// coordinator, `kubeclaw-admin login`, then `kubeclaw-admin channel-token
+/// mint --credential-out <tmp>`, reading the file and removing it on both
+/// the success and failure paths (the token itself is never printed to
+/// stdout/stderr on either path).
+///
+/// `workload` is passed as both `--workload` and `--principal` -- the same
+/// convention `tunnel.rs`'s own `mint_tunnel_token` documents: the admin
+/// surface's audit trail logs `claims.sub` (the principal), so reusing the
+/// caller's workload name as the principal gives every mint a unique,
+/// grep-able marker for free, with no caller of this function so far
+/// needing the two to differ.
+///
+/// Extracted from `identity.rs` and `matrix.rs`, which each inlined this
+/// same ~35-line flow verbatim (M2e piece B fix-up).
+pub fn mint_channel_token_via_cli(
+    admin_username: &str,
+    admin_password: &str,
+    channel_type: &str,
+    entry: &str,
+    workload: &str,
+) -> Result<MintedChannelToken> {
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+    // Idempotent re-seed: `kubeclaw-store seed` refuses to reset an existing
+    // admin's password (by design), so a second consecutive run of the
+    // calling test must clear any row a prior run left behind first.
+    psql_scalar(&format!(
+        r#"DELETE FROM "user" WHERE username = '{admin_username}'"#
+    ))?;
+    seed_local_admin(&database_url, admin_username, admin_password)
+        .context("seeding the local admin used to mint a channel token")?;
+
+    let coordinator_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", coordinator_pf.local_port);
+    let admin_binary = admin_cli_binary()?;
+
+    let (ok, admin_token, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &["login", "--username", admin_username, "--password-stdin"],
+        Some(&format!("{admin_password}\n")),
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin login failed: {stderr}");
+    }
+
+    let out_path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-channel-token-{workload}-{}",
+        std::process::id()
+    ));
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "channel-token",
+            "mint",
+            "--channel-type",
+            channel_type,
+            "--entry",
+            entry,
+            "--workload",
+            workload,
+            "--principal",
+            workload,
+            "--token",
+            &admin_token,
+            "--credential-out",
+            out_path.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    if !ok {
+        let _ = std::fs::remove_file(&out_path);
+        bail!("minting {workload:?}'s token via channel-token mint failed: {stderr}");
+    }
+    let token = std::fs::read_to_string(&out_path)
+        .context("reading the minted channel token from --credential-out")?
+        .trim()
+        .to_string();
+    let _ = std::fs::remove_file(&out_path);
+
+    Ok(MintedChannelToken {
+        token,
+        admin_addr,
+        admin_binary,
+        admin_token,
+        _coordinator_pf: coordinator_pf,
+        _pg_pf: pg_pf,
+    })
+}

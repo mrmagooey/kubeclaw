@@ -526,67 +526,17 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // channel-token mint` (piece B, B5/B8), the one route/verb that mints
     // every channel adapter token now, brokered or local alike. Proves
     // `POST /admin/channel-tokens` live for a BROKERED channel (piece A's
-    // tunnel.rs already proved it for `local`).
-    let pg_pf = PortForward::start("postgres", 5432)?;
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
-        pg_pf.local_port
-    );
-    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-oidc-web-admin'"#)?;
-    seed_local_admin(&database_url, "e2e-oidc-web-admin", "oidc-web-admin-pw-e2e")
-        .context("seeding the admin used to mint channel-web's token")?;
-    let admin_pf = PortForward::start("coordinator", 9002)?;
-    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
-    let admin_binary = admin_cli_binary()?;
-    let (ok, admin_token, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &[
-            "login",
-            "--username",
-            "e2e-oidc-web-admin",
-            "--password-stdin",
-        ],
-        Some("oidc-web-admin-pw-e2e\n"),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
-
-    let token_out_path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-identity-channel-token-{}",
-        std::process::id()
-    ));
-    let (ok, _out, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &[
-            "channel-token",
-            "mint",
-            "--channel-type",
-            "web",
-            "--entry",
-            "oidc-token",
-            "--workload",
-            "channel-web",
-            "--principal",
-            "channel-web",
-            "--token",
-            &admin_token,
-            "--credential-out",
-            token_out_path.to_str().unwrap(),
-        ],
-        None,
-    )?;
-    if !ok {
-        let _ = std::fs::remove_file(&token_out_path);
-        bail!("minting channel-web's token via channel-token mint failed: {stderr}");
-    }
-    let workload_token = std::fs::read_to_string(&token_out_path)
-        .context("reading the minted channel-web token")?
-        .trim()
-        .to_string();
-    let _ = std::fs::remove_file(&token_out_path);
+    // tunnel.rs already proved it for `local`). `mint_channel_token_via_cli`
+    // (support/mod.rs) is the shared flow this and `matrix.rs` both drive.
+    let minted = mint_channel_token_via_cli(
+        "e2e-oidc-web-admin",
+        "oidc-web-admin-pw-e2e",
+        "web",
+        "oidc-token",
+        "channel-web",
+    )
+    .context("minting channel-web's token via channel-token mint")?;
+    let workload_token = minted.token.clone();
 
     create_binary_secret_multi(
         "channel-web-credentials",
