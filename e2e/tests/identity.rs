@@ -484,7 +484,7 @@ fn find_oidc_provisioned_user() -> Result<(String, String)> {
 
 #[test]
 fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<()> {
-    let ring = broker_and_coordinator();
+    let _ring = broker_and_coordinator();
 
     // The `web` channel_manifest row -- `verification: oidc_jwt` is what
     // makes the coordinator apply OIDC verification to this instance's
@@ -493,9 +493,9 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     // `seed_e2e_fixture_web_channel`'s own `ON CONFLICT (type) DO NOTHING`
     // insert below.
     psql_scalar(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb) \
-         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt'",
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) \
+         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']",
     )?;
 
     let channel_credential = seed_e2e_fixture_web_channel(
@@ -511,36 +511,71 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     psql_scalar("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'web'")?;
 
     // The workload token authorizing channel-web to spend the broker's
-    // `oidc-token` catalog credential -- minted via the real operator CLI
-    // subcommand (M2c Task 8 ruling), never via `support::mint` (which
-    // exists for capability-token-carrying tool Jobs, a different code
-    // path -- `K8sJobRunner` -- this task's ruling explicitly found has no
-    // equivalent for a channel Deployment).
-    let keyring_path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-identity-keyring-{}.json",
+    // `oidc-token` catalog credential -- minted via `kubeclaw-admin
+    // channel-token mint` (piece B, B5/B8), the one route/verb that mints
+    // every channel adapter token now, brokered or local alike. Proves
+    // `POST /admin/channel-tokens` live for a BROKERED channel (piece A's
+    // tunnel.rs already proved it for `local`).
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-oidc-web-admin'"#)?;
+    seed_local_admin(&database_url, "e2e-oidc-web-admin", "oidc-web-admin-pw-e2e")
+        .context("seeding the admin used to mint channel-web's token")?;
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let admin_binary = admin_cli_binary()?;
+    let (ok, admin_token, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "login",
+            "--username",
+            "e2e-oidc-web-admin",
+            "--password-stdin",
+        ],
+        Some("oidc-web-admin-pw-e2e\n"),
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin login failed: {stderr}");
+    }
+
+    let token_out_path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-identity-channel-token-{}",
         std::process::id()
     ));
-    std::fs::write(&keyring_path, ring.to_json()?)
-        .context("writing a local copy of the shared KeyRing for mint-workload-token")?;
-    // `KeyRing::load` refuses a world-readable file (same 0440 requirement
-    // broker.yaml's Secret mount documents) -- a freshly `std::fs::write`n
-    // file defaults to the process umask (typically 0644), so this must be
-    // tightened before `mint_workload_token_via_cli` loads it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&keyring_path, std::fs::Permissions::from_mode(0o400))
-            .context("tightening the local keyring copy's permissions")?;
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "channel-token",
+            "mint",
+            "--channel-type",
+            "web",
+            "--entry",
+            "oidc-token",
+            "--workload",
+            "channel-web",
+            "--principal",
+            "channel-web",
+            "--token",
+            &admin_token,
+            "--credential-out",
+            token_out_path.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    if !ok {
+        let _ = std::fs::remove_file(&token_out_path);
+        bail!("minting channel-web's token via channel-token mint failed: {stderr}");
     }
-    let workload_token = mint_workload_token_via_cli(
-        &keyring_path,
-        "channel-web",
-        "channel-web",
-        &["oidc-token"],
-        3600,
-    )
-    .context("minting channel-web's broker capability token via the real operator CLI")?;
-    let _ = std::fs::remove_file(&keyring_path);
+    let workload_token = std::fs::read_to_string(&token_out_path)
+        .context("reading the minted channel-web token")?
+        .trim()
+        .to_string();
+    let _ = std::fs::remove_file(&token_out_path);
 
     create_binary_secret_multi(
         "channel-web-credentials",

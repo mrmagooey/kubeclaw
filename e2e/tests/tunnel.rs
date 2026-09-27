@@ -384,9 +384,17 @@ impl Drop for ChannelTypeGuard {
 /// Registers `channel_type` via the real production write path (`registry
 /// put channel`, T18's own admin surface) with `credential_mode: local` --
 /// never seeded directly into the database (correction 5).
+///
+/// `allowed_entries` (controller ruling 1, piece B): the caller passes
+/// exactly the entries it means to mint through this channel type -- every
+/// call site in this suite registers its own throwaway type naming only
+/// what it actually mints, so the broker's B8 authorization boundary stays
+/// live and enforced for every denial test here, not bypassed by an
+/// empty-allow-list channel type that could never mint anything at all.
 fn register_local_channel_type(
     admin: &AdminSession,
     channel_type: &str,
+    allowed_entries: &[&str],
 ) -> Result<ChannelTypeGuard> {
     let file = write_json_file(
         channel_type,
@@ -395,7 +403,7 @@ fn register_local_channel_type(
             "image": format!("registry.example/{channel_type}@sha256:{FAKE_DIGEST}"),
             "credential_mode": "local",
             "verification": "none",
-            "allowed_entries": [],
+            "allowed_entries": allowed_entries,
             "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 65536}
         }),
     );
@@ -454,7 +462,7 @@ fn mint_tunnel_token(
         &admin.admin_binary,
         &admin.admin_addr,
         &[
-            "tunnel-token",
+            "channel-token",
             "mint",
             "--channel-type",
             channel_type,
@@ -473,7 +481,7 @@ fn mint_tunnel_token(
     )?;
     if !ok {
         let _ = std::fs::remove_file(&out_path);
-        bail!("minting a tunnel token failed: {stderr}");
+        bail!("minting a channel token failed: {stderr}");
     }
     let token = std::fs::read_to_string(&out_path)
         .context("reading the minted tunnel token from --credential-out")?;
@@ -602,7 +610,11 @@ fn parse_close_bytes(line: &str) -> Option<(u64, u64)> {
 fn the_reference_adapter_round_trips_bytes_through_tcp_echo() -> Result<()> {
     let _ring = keyring();
     let admin = admin_session()?;
-    let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
+    let _channel_type_guard = register_local_channel_type(
+        &admin,
+        CHANNEL_TYPE,
+        &[CATALOG_ENTRY, POSTGRES_IP_ENTRY, POSTGRES_HOST_ENTRY],
+    )?;
 
     let workload = "tunnel-probe-ok-workload";
     let tunnel_token = mint_tunnel_token(&admin, CHANNEL_TYPE, CATALOG_ENTRY, workload)?;
@@ -697,7 +709,11 @@ fn a_tool_shaped_token_naming_the_same_entry_cannot_open_a_tunnel() -> Result<()
     // Positive control, same Job shape and same entry, only the token's typ
     // differs: a real TYP_TUNNEL token against the identical entry succeeds.
     let admin = admin_session()?;
-    let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
+    let _channel_type_guard = register_local_channel_type(
+        &admin,
+        CHANNEL_TYPE,
+        &[CATALOG_ENTRY, POSTGRES_IP_ENTRY, POSTGRES_HOST_ENTRY],
+    )?;
     let real_tunnel_token = mint_tunnel_token(
         &admin,
         CHANNEL_TYPE,
@@ -810,7 +826,11 @@ fn assert_denied_by_deny_list(
 fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
     let _ring = keyring();
     let admin = admin_session()?;
-    let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
+    let _channel_type_guard = register_local_channel_type(
+        &admin,
+        CHANNEL_TYPE,
+        &[CATALOG_ENTRY, POSTGRES_IP_ENTRY, POSTGRES_HOST_ENTRY],
+    )?;
 
     assert_denied_by_deny_list(&admin, POSTGRES_IP_ENTRY, POSTGRES_IP_TARGET, "postgres-ip")
 }
@@ -843,7 +863,11 @@ fn a_tunnel_to_the_databases_real_cluster_ip_is_denied() -> Result<()> {
 fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
     let _ring = keyring();
     let admin = admin_session()?;
-    let _channel_type_guard = register_local_channel_type(&admin, CHANNEL_TYPE)?;
+    let _channel_type_guard = register_local_channel_type(
+        &admin,
+        CHANNEL_TYPE,
+        &[CATALOG_ENTRY, POSTGRES_IP_ENTRY, POSTGRES_HOST_ENTRY],
+    )?;
 
     assert_denied_by_deny_list(
         &admin,
@@ -851,4 +875,78 @@ fn a_hostname_resolving_into_a_denied_range_is_denied() -> Result<()> {
         POSTGRES_HOST_TARGET,
         "postgres-host",
     )
+}
+
+/// B8, live: a channel type's own allowed_entries is a real, enforced
+/// restriction on TOP of the broker catalog itself -- tunnel-postgres-ip
+/// is a real Tunnel entry (broker.yaml), but this suite registers a
+/// SECOND, more restrictive channel type naming only tunnel-echo, and
+/// proves minting tunnel-postgres-ip through it is refused, with minting
+/// tunnel-echo through the SAME type as the positive control.
+///
+/// Asserts on the refusal's stderr TEXT, not merely a non-zero exit --
+/// `channel_token_routes.rs::mint_channel_token_route` refuses several
+/// distinct shapes with a 400 (bad ttl_secs, an unknown channel type, a
+/// catalog-unknown entry, ...), so a bare `!ok` alone would pass just as
+/// well against a harness misconfiguration as against the allowed_entries
+/// boundary this test exists to prove. The exact response body is
+/// `"entries naming an id outside {channel_type:?}'s allowed_entries:
+/// {outside:?}"`, surfaced verbatim by `kubeclaw-admin`'s `rejected: <body>`
+/// wrapper (`rbac_error_message`) -- `"allowed_entries"` on stderr is
+/// therefore unambiguous evidence of THIS refusal, not some other one.
+#[test]
+fn minting_an_entry_outside_the_channel_types_allowed_entries_is_refused_control_an_allowed_entry_succeeds(
+) -> Result<()> {
+    let admin = admin_session()?;
+    let restricted_type = "tunnel-e2e-restricted";
+    let _guard = register_local_channel_type(&admin, restricted_type, &[CATALOG_ENTRY])?;
+
+    let out_path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-tunnel-outside-allowlist-{}",
+        std::process::id()
+    ));
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin.admin_binary,
+        &admin.admin_addr,
+        &[
+            "channel-token",
+            "mint",
+            "--channel-type",
+            restricted_type,
+            "--entry",
+            POSTGRES_IP_ENTRY,
+            "--workload",
+            "outside-allowlist-probe",
+            "--principal",
+            "outside-allowlist-probe",
+            "--token",
+            &admin.token,
+            "--credential-out",
+            out_path.to_str().unwrap(),
+        ],
+        None,
+    )?;
+    let _ = std::fs::remove_file(&out_path);
+    assert!(
+        !ok,
+        "minting a real catalog entry outside this channel type's own allowed_entries must be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains("allowed_entries") && stderr.contains(POSTGRES_IP_ENTRY),
+        "refusal must be attributable to the allowed_entries boundary specifically, not some \
+         other 400 -- got stderr: {stderr}"
+    );
+
+    // Control: the same channel type, naming the entry IT DOES allow, succeeds.
+    let control_token = mint_tunnel_token(
+        &admin,
+        restricted_type,
+        CATALOG_ENTRY,
+        "outside-allowlist-control",
+    )?;
+    assert!(
+        !control_token.is_empty(),
+        "control: an allowed entry must mint successfully"
+    );
+    Ok(())
 }
