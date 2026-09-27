@@ -232,6 +232,9 @@ openssl x509 -req -in "${ERGO_TLS_DIR}/server.csr" \
   -out "${ERGO_TLS_DIR}/fullchain.pem" -days 3650 -sha256 \
   -extfile <(printf "subjectAltName=IP:192.168.58.12") >/dev/null 2>&1
 rm -f "${ERGO_TLS_DIR}/server.csr"
+# Private keys, not just the certs -- 0600 (owner read/write only), same
+# posture as any other key material this repo generates.
+chmod 600 "${ERGO_TLS_DIR}/ca-key.pem" "${ERGO_TLS_DIR}/privkey.pem"
 
 echo "== writing the e2e Ergo config (I12: registration enabled, no email verification) =="
 # Start from Ergo's OWN default.yaml (extracted from the image, not
@@ -270,6 +273,75 @@ sed -i \
   -e 's/casemapping: "ascii"/casemapping: "rfc1459"/' \
   -e 's/^    path: languages$/    path: \/ircd-bin\/languages/' \
   "${ERGO_TLS_DIR}/ircd.yaml"
+
+echo "== verifying the derived Ergo config kept every setting this e2e depends on =="
+# Fix round 1 (quality review): none of the 4 sed edits above was ever
+# checked -- a future Ergo image bump could rename or reformat any of the
+# strings they target and every sed would silently become a no-op (`set
+# -euo pipefail` does not catch a sed that matched zero lines). Flatten
+# the derived YAML into fully-qualified "dotted.path=value" lines, keyed
+# by indentation depth (not a plain grep), so that e.g.
+# accounts.registration.enabled and accounts.registration.email-
+# verification.enabled -- two different keys both literally named
+# "enabled", one nested inside the other -- can never be confused with
+# each other, with a comment, or with an unrelated section. No new tool
+# added: mawk (checked live on this host) is enough.
+ERGO_YAML_FLAT="$(awk '
+{
+    line = $0
+    if (line ~ /^[ \t]*$/) next
+    match(line, /^ */)
+    indent = RLENGTH
+    rest = substr(line, indent + 1)
+    if (rest ~ /^#/) next
+    depth = int(indent / 4)
+    if (rest ~ /^"[^"]*":/) {
+        # a quoted key, e.g. ":6697": -- find the SECOND quote, not the
+        # first ":", since the key content itself contains a colon.
+        p2 = index(substr(rest, 2), "\"") + 1
+        key = substr(rest, 1, p2)
+        rem = substr(rest, p2 + 2)
+        sub(/^[ \t]*/, "", rem)
+        val = rem
+    } else if (rest ~ /^[A-Za-z0-9_.-]+:/) {
+        colonpos = index(rest, ":")
+        key = substr(rest, 1, colonpos - 1)
+        rem = substr(rest, colonpos + 1)
+        sub(/^[ \t]*/, "", rem)
+        val = rem
+    } else {
+        next
+    }
+    sub(/[ \t]+#.*$/, "", val)
+    path_at[depth] = key
+    for (d = depth + 1; d in path_at; d++) delete path_at[d]
+    full = path_at[0]
+    for (d = 1; d <= depth; d++) full = full "." path_at[d]
+    print full "=" val
+}
+' "${ERGO_TLS_DIR}/ircd.yaml")"
+
+ergo_config_requires() {
+  # $1: the exact "dotted.path=value" line that must be present verbatim.
+  if ! grep -qxF "$1" <<<"${ERGO_YAML_FLAT}"; then
+    echo "FATAL: derived Ergo config ${ERGO_TLS_DIR}/ircd.yaml is missing '$1' -- either a sed edit above silently became a no-op, or an inherited Ergo default changed. Refusing to start ergo-ext against a config that no longer matches what this e2e setup verified live (I12/I14/I17)." >&2
+    exit 1
+  fi
+}
+
+# The four values this script itself sed'd in above:
+ergo_config_requires 'network.name=KubeClawE2E'
+ergo_config_requires 'server.name=192.168.58.12'
+ergo_config_requires 'server.casemapping="rfc1459"'
+ergo_config_requires 'languages.path=/ircd-bin/languages'
+# The inherited Ergo defaults this e2e setup depends on and never edits --
+# a TLS listener on :6697, SASL/account authentication, and registration
+# enabled with email verification off (I12):
+ergo_config_requires 'server.listeners.":6697".tls.cert=fullchain.pem'
+ergo_config_requires 'server.listeners.":6697".tls.key=privkey.pem'
+ergo_config_requires 'accounts.authentication-enabled=true'
+ergo_config_requires 'accounts.registration.enabled=true'
+ergo_config_requires 'accounts.registration.email-verification.enabled=false'
 
 echo "== starting the e2e Ergo IRC server on the profile's docker bridge =="
 # No entrypoint override: the image's own /ircd-bin/run.sh already does
