@@ -971,3 +971,148 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
         "solo call saw group_size 1, batched call saw group_size 2"
     );
 }
+
+/// Architecture spec §7.2's "Job timeout / OOM" failure mode: "Tool error to
+/// the model with stderr tail; Job reaped". `crates/coordinator/src/jobs/
+/// k8s.rs`'s `interpret_completion` is unit-tested directly against the
+/// exact `OOMKilled` Pod-status shape a live cluster produces; this test
+/// covers the wiring `k8s.rs` unit tests can't reach on their own -- that
+/// whatever `JobResult::Error` the real runner would produce for an
+/// OOM-killed container reaches the model as an `isError: true`
+/// `tool_result` naming the memory kill, is persisted that way, and that the
+/// turn continues past it to a normal completion rather than aborting into
+/// `TURN_ERROR_MESSAGE`. `FakeJobRunner` is canned with exactly the shape
+/// `interpret_completion` produces for that case (exit_code 137, stderr_tail
+/// naming `OOMKilled`) -- the same "stand in for whatever the real runner
+/// returns" role it already plays in every other test in this file.
+#[tokio::test]
+async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continues() {
+    let (pool, _container) = test_pool().await;
+    let frank = insert_user(&pool, "frank").await;
+    insert_channel(&pool, "chan-f").await;
+    insert_tool(&pool, "oom_tool").await;
+    grant_role(
+        &pool,
+        "user",
+        &frank.0.to_string(),
+        "invoke",
+        "tool:oom_tool",
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-f",
+        "invoke",
+        "tool:oom_tool",
+    )
+    .await;
+
+    let conv = load_or_create_conversation(&pool, "chan-f", "thread-1")
+        .await
+        .expect("load_or_create");
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "oom_tool".to_string(),
+        JobResult::Error {
+            exit_code: 137,
+            stderr_tail: "killed: OOMKilled (exceeded its memory limit)\n".to_string(),
+        },
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+
+    // The model calls the tool, gets the OOM error back, and still produces
+    // a normal final answer -- the turn must continue past a tool error
+    // rather than aborting (spec §7.2 lists this as a tool-level error, not
+    // a turn-level one).
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-oom".to_string(),
+                name: "oom_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("sorry, that ran out of memory".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(llm),
+        jobs,
+        outbound: sink.clone(),
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: frank,
+        channel_instance: "chan-f".to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId("t-oom".to_string()),
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("run the oom tool".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+
+    // The claim under test: the turn continued to a normal completion, not
+    // a turn-level error -- an OOM'd tool is a tool-level failure the model
+    // recovers from, per spec §7.2.
+    let (final_text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(final_text, "sorry, that ran out of memory");
+    assert_eq!(
+        error, None,
+        "an OOM'd tool call must not turn into a turn-level error"
+    );
+
+    // The tool_result persisted for the model to have seen must be an
+    // error naming the memory kill, not a generic/blank message.
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .expect("history")
+        .messages;
+    let tool_message = history
+        .iter()
+        .find(|m| m.role == kubeclaw_store::conversation::Role::Tool)
+        .expect("a tool_result message must be persisted for the OOM'd call");
+    let block = &tool_message.content[0];
+    assert_eq!(
+        block["is_error"],
+        serde_json::json!(true),
+        "an OOM'd tool call's persisted tool_result must be marked isError"
+    );
+    let text = block["content"]
+        .as_str()
+        .expect("tool_result content must be a string");
+    assert!(
+        text.contains("OOMKilled") && text.to_lowercase().contains("memory"),
+        "the tool_result the model saw must name the memory kill, got {text:?}"
+    );
+}
