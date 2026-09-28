@@ -47,6 +47,33 @@ pub fn kubectl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Same contract as `kubectl` above, but for a `kubectl run --rm -i ...`
+/// invocation specifically: `kubectl`'s plain `.output()` inherits this
+/// process's own stdin, and a `-i` attach blocks waiting for that stdin to
+/// reach EOF -- which, under this harness, it never does (the exact hang
+/// `seed_e2e_fixture`'s own doc comment above documents finding, confirmed
+/// directly: `kubectl get pod` showed `Succeeded` while `.output()` sat
+/// blocked for 13+ minutes). An explicit null stdin closes immediately, so
+/// kubectl's own exit follows the pod's, the same fix every `seed_e2e_*`
+/// function already applies inline -- extracted here so a second `-i`
+/// caller (the install e2e DNS probe pods) doesn't inline it a second time.
+pub fn kubectl_run_rm(args: &[&str]) -> Result<String> {
+    let out = Command::new("kubectl")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run - is it on PATH?")?;
+    if !out.status.success() {
+        bail!(
+            "kubectl {:?} failed ({}): {}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub fn kubectl_apply(yaml: &str) -> Result<()> {
     use std::io::Write;
     let mut child = Command::new("kubectl")
