@@ -1,0 +1,346 @@
+# KubeClaw v2 — production install runbook
+
+Ordered operator steps for `kubectl apply -k deploy/overlays/production`.
+Every command below is a real CLI invocation this repository ships today —
+nothing here is automated. That is deliberate: spec §8 forbids a default
+admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
+bootstrap (`init-keyring`/`kubeclaw-store seed`/`channel-token mint`) as an
+operator CLI step, not a Job or a hook.
+
+Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
+Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
+(R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
+
+## 0. Tooling
+
+`kubectl apply -k` needs the `replacements:` field this overlay uses
+(`deploy/overlays/production/kustomization.yaml`), which is newer than the
+bare `vars:` substitution kustomize shipped for years. This was tested and
+confirmed working on this host at **kubectl v1.36.2 / bundled kustomize
+v5.8.1** — treat that as the known-good floor. (The `replacements` field
+itself dates to the kustomize v4.5.x series; if you're on an older
+`kubectl`, run `kubectl version --client -o yaml | grep -i kustomize` first
+and upgrade if your bundled kustomize predates v4.5.5, or install a
+standalone `kustomize` binary at v5.8.1+ and use `kustomize build | kubectl
+apply -f -` instead of `kubectl apply -k`.)
+
+## 1. Build and push images to a real registry
+
+`crates/broker/Dockerfile` and `crates/coordinator/Dockerfile` are plain
+two-stage builds (rust:alpine builder, `gcr.io/distroless/static-debian12:
+nonroot` runtime — no shell, no package manager). Both path-depend on
+workspace-sibling crates, so the build context must be the **repo root**,
+not the crate directory:
+
+```bash
+docker build -t REGISTRY/kubeclaw-broker:VERSION -f crates/broker/Dockerfile .
+docker push REGISTRY/kubeclaw-broker:VERSION
+docker build -t REGISTRY/kubeclaw-coordinator:VERSION -f crates/coordinator/Dockerfile .
+docker push REGISTRY/kubeclaw-coordinator:VERSION
+```
+
+Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s.rs`
+— spawns as a Job) must be **digest-pinned registry references**. The
+store's schema enforces this: `tool_manifest.image` (and `capability_
+manifest.image`/`channel_manifest.image`) carry a `CHECK` constraint
+requiring `^[^\s]+@sha256:[a-f0-9]{64}$` (`crates/store/migrations/0018_
+tighten_manifest_image_checks.sql`) — PROJECT-STATE risk 44. A local
+`:tag`-only reference is accepted only in the e2e database seeded by the
+test harness; registering a tool manifest against production Postgres with
+anything other than a `repo@sha256:...` reference is rejected at insert
+time. Push each tool image and record its digest (`docker push` prints it,
+or `docker inspect --format '{{index .RepoDigests 0}}'`) before registering
+it via `kubeclaw-admin registry` (step 10).
+
+## 2. Set the image refs
+
+`deploy/overlays/production/kustomization.yaml` ships an `images:` block
+with placeholders:
+
+```yaml
+images:
+  - name: kubeclaw-broker
+    newName: REGISTRY/kubeclaw-broker   # operator sets this
+    newTag: CHANGEME                     # a real registry tag or digest — never :e2e
+  - name: kubeclaw-coordinator
+    newName: REGISTRY/kubeclaw-coordinator
+    newTag: CHANGEME
+```
+
+Edit this file in place (or layer your own overlay on top — see step 3) and
+replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
+
+## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
+
+Three pinned values must fall inside your cluster's real Service CIDR:
+
+- `restricted-dns`'s Service `clusterIP` (`10.96.0.53`,
+  `deploy/base/restricted-dns.yaml`) — every T1/T2/T3 workload pod's
+  `dnsConfig.nameservers` points at it by literal IP, and the coordinator
+  also passes it to every tool Job as `KUBECLAW_RESTRICTED_DNS_IP`.
+- `broker-dns`'s Service `clusterIP` (`10.96.0.54`,
+  `deploy/base/broker-dns.yaml`) — `deploy/base/broker.yaml`'s
+  `dnsConfig.nameservers` points at it the same way.
+- `KUBECLAW_INTERNAL_RANGES` (`deploy/base/broker.yaml`'s env var on the
+  `broker` container, currently `10.244.0.0/16,10.96.0.0/12` — minikube's
+  default pod and Service CIDRs). The broker refuses to start if this is
+  missing or malformed and any catalog entry is a `Range`
+  (`Catalog::validate_ranges`).
+
+All three must be patched **together**, in your own overlay layered on top
+of `deploy/overlays/production` (a `kustomization.yaml` with `resources: [
+../../deploy/overlays/production]` plus JSON6902 patches for the two
+Service `clusterIP` fields and the `KUBECLAW_INTERNAL_RANGES` env var). A
+mismatch fails closed — the broker refuses to start, or a request is
+refused — but is easy to misdiagnose, so check your cluster's real range
+first:
+
+```bash
+kubectl cluster-info dump | grep -i service-cluster-ip-range
+```
+
+## 4. Namespace
+
+```bash
+kubectl create namespace kubeclaw
+```
+
+(`deploy/base/namespace.yaml` also declares this `Namespace` object and the
+production overlay sets `namespace: kubeclaw` for every other resource, so
+this step is redundant with `kubectl apply -k` — but doing it first lets
+you create the two Secrets below before `apply -k` in one pass, without
+`--dry-run` ordering games.)
+
+## 5. Secrets the manifests reference but do not create
+
+```bash
+kubectl create secret generic postgres-credentials -n kubeclaw \
+  --from-literal=password="$(openssl rand -base64 32)" \
+  --from-literal=database-url="postgres://kubeclaw:<same-password>@postgres:5432/kubeclaw"
+```
+
+`broker-credentials` is a **single** Secret object — the broker's
+`FileSecretStore` reads `<KUBECLAW_SECRETS_DIR>/<credential_ref.name>/
+<credential_ref.key>`, and `deploy/base/broker.yaml` mounts exactly one
+Secret volume, named `broker-credentials`, at that base path. Every catalog
+entry's `credential_ref.name` must therefore be the literal string
+`"broker-credentials"`; `.key` selects one key within it:
+
+```bash
+kubectl create secret generic broker-credentials -n kubeclaw \
+  --from-literal=<key>=<value>   # one --from-literal per credential_ref.key your catalog will name
+```
+
+## 6. The broker's signing key
+
+```bash
+# Run once, offline, wherever you can protect the output file:
+kubeclaw-broker init-keyring /tmp/keyring.json
+kubectl create secret generic broker-signing-key -n kubeclaw \
+  --from-file=keyring.json=/tmp/keyring.json
+shred -u /tmp/keyring.json
+```
+
+`init-keyring` writes the file at mode 0400 itself; the Secret is
+re-mounted at mode 0440 (`deploy/base/broker.yaml`'s `defaultMode: 0440`),
+readable by the image's non-root user via the pod's `fsGroup: 65532` —
+`KeyRing::load` rejects a world-readable file but accepts group-readable.
+Both the broker and the coordinator mount the same Secret.
+
+## 7. Apply
+
+```bash
+kubectl apply -k deploy/overlays/production
+```
+
+This renders (in order) `deploy/base/`'s eight manifests — `namespace.yaml`,
+`broker.yaml` (broker Deployment/Service + the empty `broker-catalog`
+ConfigMap), `broker-dns.yaml`, `coordinator.yaml`, `coordinator-rbac.yaml`,
+`restricted-dns.yaml`, `networkpolicy.yaml`, `postgres.yaml` — plus the
+production overlay's own `postgres-pvc.yaml`, with the `imagePullPolicy:
+IfNotPresent` and PVC-instead-of-`emptyDir` patches applied and the
+`images:`/`replacements:` substitutions from steps 2-3 baked in.
+
+The coordinator runs its own Postgres migrations on boot
+(`run_migrations`, called from `kubeclaw-coordinator`'s normal server-mode
+`main` before it starts serving) — there is no separate `kubeclaw-store
+migrate` step to run by hand. Broker and coordinator Pods sit
+`Pending`/`ContainerCreating` until steps 5-6's three Secrets
+(`postgres-credentials`, `broker-credentials`, `broker-signing-key`) all
+exist.
+
+## 8. Populate the catalog
+
+`deploy/base/broker.yaml`'s `broker-catalog` ConfigMap ships empty
+(`{"entries": []}`) — populating it is the single most important step an
+operator must not skip; nothing proxies through the broker until it does.
+For each real upstream:
+
+1. Add the entry to the `broker-catalog` ConfigMap (`kubectl edit configmap
+   broker-catalog -n kubeclaw`, or apply your own overlay layered on top of
+   `deploy/overlays/production`). A `Host` entry naming an in-cluster
+   upstream **must** use a `*.svc.cluster.local` name — see §9 below for
+   why literal internal IPs and non-`.svc.cluster.local` internal names are
+   refused, not silently proxied.
+2. Add a matching `to:` clause to `broker-egress`
+   (`deploy/base/networkpolicy.yaml`'s `NetworkPolicy/broker-egress`)
+   naming the *same* destination — by IP/CIDR for anything off-cluster, or
+   by `podSelector` for an in-cluster Service. Catalog and NetworkPolicy
+   compose by intersection (PROJECT-STATE risk 36): an entry with no
+   matching egress clause is refused at the network layer even though the
+   catalog says it's allowed. This three-way coupling (catalog /
+   `broker-egress` / `KUBECLAW_INTERNAL_RANGES`, next point) is accepted
+   risk R2 — kept in sync by hand, no generator exists yet.
+3. For a `Range` entry specifically, `KUBECLAW_INTERNAL_RANGES` (step 3)
+   must already be correct and the new range must be disjoint from it, or
+   the broker refuses to start (`Catalog::validate_ranges`).
+4. `kubectl rollout restart deployment/broker -n kubeclaw` to pick up the
+   ConfigMap change (there is no hot reload; kubelet's own periodic
+   ConfigMap refresh is not fast enough to rely on).
+
+If you don't need OIDC or Matrix, delete
+`KUBECLAW_OIDC_ISSUER`/`KUBECLAW_OIDC_AUDIENCE`/`KUBECLAW_BROKER_OIDC_JWKS_URL`/
+`KUBECLAW_BROKER_MATRIX_VERIFY_URL` from `deploy/base/coordinator.yaml`'s
+container env (they are read as `Option`s in `CoordinatorConfig::from_env`,
+`crates/coordinator/src/config.rs` — a coordinator with none of them set
+still starts) and skip the corresponding catalog entries.
+
+## 9. Catalog Host entries and internal addresses (I10)
+
+The broker checks every `Host` catalog entry's resolved address against the
+same internal-range deny-list `Range`/`Tunnel` entries already use
+(`crates/broker/src/dns_filter.rs`), both for names that resolve via DNS
+and for a literal-IP `Host` value dialled directly (hyper skips the
+resolver hook for an IP-literal host, so that path is checked before the
+dial instead, closing the same gap). **A Host entry whose destination
+resolves to (or names) an internal/cluster address is refused** — 403, an
+audit line with `decision=denied` — with one exemption: a hostname ending
+in `.svc.cluster.local` is answered authoritatively by broker-dns's own
+`kubernetes` plugin and can never be rebound from outside the cluster, so
+it is exempt.
+
+**Practical consequence for catalog authors:** always name an in-cluster
+upstream by its `<service>.<namespace>.svc.cluster.local` FQDN, never by
+its ClusterIP or by a bare/short in-cluster hostname. A `Host` entry naming
+a ClusterIP directly, or a name that happens to resolve into
+`KUBECLAW_INTERNAL_RANGES`, is refused by design — this is what stops a
+compromised or misconfigured broker-dns forward from being used to rebind
+a catalogued external name onto Postgres or the apiserver.
+
+## 10. Register manifests and mint credentials
+
+Port-forward the coordinator's admin surface (`deploy/base/coordinator.yaml`
+only exposes it as a `ClusterIP` Service — there is no LoadBalancer/
+NodePort/Ingress, so it is not reachable from outside the cluster network
+at all; `kubectl port-forward` reaches it via the kubelet, not the pod
+network, so no external exposure is needed):
+
+```bash
+kubectl port-forward -n kubeclaw svc/coordinator 9002:9002 &
+```
+
+Log in once and export the session token (or pass `--token` per command):
+
+```bash
+export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
+kubeclaw-admin login --username admin --password-stdin <<<"<admin password from step 11>"
+export KUBECLAW_ADMIN_TOKEN=<token printed above>
+```
+
+Register each tool/capability/channel manifest (digest-pinned images from
+step 1) via `kubeclaw-admin registry ...` (requires the matching
+`admin:{tools,capabilities,channels}` grant).
+
+Per credentialled capability, mint its workload token offline against the
+keyring file (this subcommand opens no database connection):
+
+```bash
+kubeclaw-coordinator mint-workload-token \
+  --keyring-path /tmp/keyring.json \
+  --workload <capability-name> \
+  --principal <capability-name> \
+  --credential <catalog-entry-id> [--credential <catalog-entry-id> ...] \
+  --ttl-secs 3600
+```
+
+Seed the printed `TOKEN=...` into the Secret that capability's Deployment
+manifest expects.
+
+Per channel, mint its tunnel/session credential through the coordinator
+(this path enforces the channel type's `allowed_entries`, unlike
+`mint-workload-token`):
+
+```bash
+kubeclaw-admin channel-token mint \
+  --channel-type <type> \
+  --entry <catalog-entry-id> [--entry <catalog-entry-id> ...] \
+  --workload <instance-name> \
+  --principal <instance-name> \
+  --credential-out /tmp/channel-token.txt
+```
+
+(Omit `--entry` entirely to mint every entry the type's `allowed_entries`
+names.) Seed the token into the Secret that channel instance's manifest
+expects, the same way as `broker-signing-key`.
+
+## 11. Seed the admin account (mandatory, no default — spec §8)
+
+`kubeclaw-store` talks to Postgres directly and has no in-cluster Service
+of its own to port-forward to other than Postgres itself:
+
+```bash
+kubectl port-forward -n kubeclaw svc/postgres 5432:5432 &
+DATABASE_URL="postgres://kubeclaw:<password from step 5>@localhost:5432/kubeclaw" \
+  kubeclaw-store seed --admin-username admin --admin-password-stdin <<<"$(openssl rand -base64 24)"
+```
+
+Do this before step 10's `kubeclaw-admin login` — there is no admin
+account (and no way to authenticate to the admin surface at all) until this
+runs. There is no default credential; skipping this step leaves the
+install with no way to administer it.
+
+## 12. Verify
+
+```bash
+kubectl get netpol -n kubeclaw
+kubectl get pods -n kubeclaw   # broker, coordinator, postgres, restricted-dns, broker-dns all Running
+```
+
+The broker image is distroless with no shell (`gcr.io/distroless/
+static-debian12:nonroot`), so there's no `kubectl exec ... sh` to test
+resolution interactively from inside it. Instead:
+
+```bash
+# Confirms the catalog loaded and which Range entries it accepted at
+# startup (kubeclaw-broker prints one line per accepted Range):
+kubectl logs -n kubeclaw deploy/broker | grep -i 'accepted range\|listening'
+# Confirms broker-dns itself came up and is answering:
+kubectl logs -n kubeclaw deploy/broker-dns
+```
+
+A real end-to-end check needs a live catalog entry: issue a request
+through the broker for a Host entry you've registered and confirm it
+succeeds, and confirm a request for a Host entry that resolves internally
+(or any literal internal IP) is refused with `decision=denied` in the
+broker's audit log (§9 above).
+
+## Open items carried from the design
+
+See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.
+
+- Catalog / `broker-egress` / `KUBECLAW_INTERNAL_RANGES` must be kept in
+  sync by hand (R2, step 8).
+- Bootstrap (this whole document) is manual CLI, not automated (R3).
+- The pinned ClusterIPs must fall inside your cluster's real Service CIDR
+  (R4, step 3).
+- The production overlay is validated by render and server-side dry-run
+  only — it is never rolled out against a live cluster in CI (R5, no CI
+  cluster exists).
+- `restricted-dns` (`deploy/base/restricted-dns.yaml`) is not selected by
+  any `podSelector` in `deploy/base/networkpolicy.yaml`, so — unlike every
+  other workload in this system — it currently has **no egress
+  NetworkPolicy of its own at all**, which under Kubernetes' "no matching
+  policy means allow" semantics leaves its egress unrestricted. It has no
+  legitimate need to egress anywhere except the apiserver (its
+  `kubernetes` plugin) — this is a gap found during this review, not fixed
+  here.
