@@ -651,7 +651,7 @@ channel). Other branches may add risks concurrently against the same base
 
 69. **A compromised broker can use DNS as an exfiltration channel (R1).**
     The broker can now resolve arbitrary external names via `broker-dns`.
-    A compromised broker already holds every secret (risk 1's class), so
+    A compromised broker already holds every secret (architecture spec §9 risk 1's class), so
     this adds no new capability of consequence. T0-T3 are unchanged —
     still on restricted-dns, still with no forward.
 70. **Catalog/policy/deny-list drift (R2).** `broker-catalog`,
