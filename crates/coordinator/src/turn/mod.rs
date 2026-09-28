@@ -149,6 +149,23 @@ fn attachment_hook_payload(
     serde_json::json!({ "attachments": blocks })
 }
 
+/// (fix round 2) Converts `err` -- `append_user_message_with_attachments`'s
+/// `Result::Err`, unmodified -- into `AttachmentGone` when its chain
+/// carries `kubeclaw_store::attachment::BlobGone` (the referenced blob was
+/// swept or never uploaded between the ownership check and the bind);
+/// every other error passes through untouched. Pure and synchronous, no
+/// logging -- factored out of the call site's `.map_err` closure
+/// specifically so this conversion is directly unit-testable without
+/// forcing the real database race that produces `BlobGone` in production
+/// (`bind_attachments`'s own doc comment: a concurrent `sweep_orphaned_blobs`
+/// between the ownership check and the bind).
+fn map_attachment_append_error(err: anyhow::Error) -> anyhow::Error {
+    match err.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+        Some(_) => AttachmentGone.into(),
+        None => err,
+    }
+}
+
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
     match result {
         JobResult::Ok(v) => v,
@@ -793,17 +810,20 @@ async fn run_turn_body(
             .map_err(|e| {
                 // `BlobGone` -> a clean turn error, never a raw sqlx/FK
                 // error surfaced through the generic `?` path below.
-                match e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
-                    Some(gone) => {
-                        tracing::warn!(
-                            channel_instance = ?ctx.channel_instance,
-                            sha256 = %gone.0,
-                            "rejecting turn: attachment blob is gone (swept or never uploaded)"
-                        );
-                        AttachmentGone.into()
-                    }
-                    None => e,
+                // Logged here (needs `ctx`, so stays a side effect at the
+                // call site); the actual conversion is the pure
+                // `map_attachment_append_error` below, factored out so
+                // fix round 2's unit tests can drive it directly without
+                // forcing the real sweep/bind race that produces
+                // `BlobGone` in production.
+                if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+                    tracing::warn!(
+                        channel_instance = ?ctx.channel_instance,
+                        sha256 = %gone.0,
+                        "rejecting turn: attachment blob is gone (swept or never uploaded)"
+                    );
                 }
+                map_attachment_append_error(e)
             })?;
             current_message_id = Some(id);
         }
@@ -1055,6 +1075,72 @@ async fn run_turn_body(
     )
 }
 
+/// (fix round 2, spec review round 2) The pure mapping from a
+/// `run_turn_body` error to what the channel is told -- factored out of
+/// `run_turn`'s `Err` branch below so every arm is directly unit-testable
+/// without driving a full turn end to end. That matters in particular for
+/// `AttachmentGone`: producing a real `BlobGone` requires racing a
+/// concurrent `sweep_orphaned_blobs` against `bind_attachments` (see that
+/// function's own doc comment in `kubeclaw_store::attachment`), and this
+/// task's constraints forbid adding a test-only seam to production code
+/// to force that race -- a unit test on this pure function is the only
+/// practical way to cover the arm at all.
+///
+/// Every named arm here is a type whose `Display` is safe to put on the
+/// wire (spec §7; `QuotaExceeded`'s own doc comment below states the
+/// general rule: user-actionable, no catalog/schema/infrastructure
+/// detail). Anything else stays `TURN_ERROR_MESSAGE` -- full detail goes
+/// to the log only, via `run_turn`'s `tracing::error!` immediately before
+/// this is called, never onto the wire.
+///
+/// The bare `kubeclaw_store::attachment::BlobGone` arm is defense in
+/// depth, not the primary path: production code never lets a raw
+/// `BlobGone` reach this function today -- `run_turn_body`'s
+/// attachment-append `.map_err` (`map_attachment_append_error`) already
+/// converts it to `AttachmentGone` before the `?` that propagates it here.
+/// Handled anyway so this function's own contract ("every attachment
+/// error gets a clear wire message, never `TURN_ERROR_MESSAGE`") holds
+/// regardless of which layer a `BlobGone` happens to surface at.
+fn wire_error_text(err: &anyhow::Error) -> String {
+    if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
+        q.to_string()
+    } else if err.downcast_ref::<AnonymousQuotaDenied>().is_some() {
+        // fu-11: same distinguishability rule as `QuotaExceeded` above,
+        // for the anonymous fail-closed case specifically -- never a
+        // numeric retry-after that was never real.
+        AnonymousQuotaDenied.to_string()
+    } else if err
+        .downcast_ref::<AudioTranscriptionUnavailable>()
+        .is_some()
+    {
+        // Fix round 1 (spec review finding #1): A10's exact wire text
+        // must reach the channel, same distinguishability rule as the
+        // quota types above -- it names no internal detail, only the
+        // caller's own missing capability.
+        AudioTranscriptionUnavailable.to_string()
+    } else if err.downcast_ref::<AttachmentNotOwned>().is_some() {
+        // Fix round 1: A5's rejection, wire-safe and deliberately vague
+        // about which of "never uploaded" / "owned by another instance"
+        // it was -- the sha256 itself stays in the log line at the
+        // rejection site, never echoed here.
+        AttachmentNotOwned.to_string()
+    } else if err.downcast_ref::<AttachmentGone>().is_some() {
+        // Fix round 1: `BlobGone`, translated at the raise site -- same
+        // reasoning as `AttachmentNotOwned` above.
+        AttachmentGone.to_string()
+    } else if err
+        .downcast_ref::<kubeclaw_store::attachment::BlobGone>()
+        .is_some()
+    {
+        // Fix round 2: defense in depth -- see this function's own doc
+        // comment. Same wire text as `AttachmentGone`, never the sha256
+        // `BlobGone` itself carries.
+        AttachmentGone.to_string()
+    } else {
+        TURN_ERROR_MESSAGE.to_string()
+    }
+}
+
 /// The single entry point both inbound and originated turns converge on
 /// (architecture §7 step 4 onward). `ctx.conversation` is already loaded --
 /// this function realises steps 5-10 only; step 4 (load-or-create for an
@@ -1098,36 +1184,13 @@ pub async fn run_turn(
             // `broker::proxy`'s `opaque_error` already enforce: full detail
             // to the log, a fixed generic message on the wire.
             tracing::error!(error = %e, turn_id = %ctx.turn_id.0, "run_turn_body failed");
-            // A quota denial is the caller's own state, not internal detail,
-            // and spec §7 requires it be distinguishable from a crash --
-            // otherwise "anonymous has no bucket provisioned" is reported
-            // identically to "the database is down".
-            let wire = if let Some(q) = e.downcast_ref::<QuotaExceeded>() {
-                q.to_string()
-            } else if e.downcast_ref::<AnonymousQuotaDenied>().is_some() {
-                // fu-11: same distinguishability rule as `QuotaExceeded`
-                // above, for the anonymous fail-closed case specifically --
-                // never a numeric retry-after that was never real.
-                AnonymousQuotaDenied.to_string()
-            } else if e.downcast_ref::<AudioTranscriptionUnavailable>().is_some() {
-                // Fix round 1 (spec review finding #1): A10's exact wire
-                // text must reach the channel, same distinguishability rule
-                // as the quota types above -- it names no internal detail,
-                // only the caller's own missing capability.
-                AudioTranscriptionUnavailable.to_string()
-            } else if e.downcast_ref::<AttachmentNotOwned>().is_some() {
-                // Fix round 1: A5's rejection, wire-safe and deliberately
-                // vague about which of "never uploaded" / "owned by
-                // another instance" it was -- the sha256 itself stays in
-                // the log line at the rejection site, never echoed here.
-                AttachmentNotOwned.to_string()
-            } else if e.downcast_ref::<AttachmentGone>().is_some() {
-                // Fix round 1: `BlobGone`, translated at the raise site --
-                // same reasoning as `AttachmentNotOwned` above.
-                AttachmentGone.to_string()
-            } else {
-                TURN_ERROR_MESSAGE.to_string()
-            };
+            // (fix round 2) The error -> wire-text decision itself lives in
+            // the pure `wire_error_text`, factored out so it is directly
+            // unit-testable -- some arms (`AttachmentGone`, in particular)
+            // need a genuine database race to trigger end-to-end, so a
+            // unit test on the pure mapping is the only practical way to
+            // cover every arm (spec review round 2).
+            let wire = wire_error_text(&e);
             deps.outbound.send_end(&ctx.turn_id.0, "", Some(wire)).await
         }
     };
@@ -1257,3 +1320,115 @@ impl std::fmt::Display for AttachmentGone {
 impl std::error::Error for AttachmentGone {}
 
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
+
+#[cfg(test)]
+mod wire_error_tests {
+    use super::*;
+
+    /// A sha256 that must never appear in any wire-facing string this
+    /// module produces -- every attachment-related arm below is checked
+    /// against it, not just checked for the expected positive text.
+    const SHA: &str = "deadbeefcafef00d";
+
+    #[test]
+    fn quota_exceeded_carries_its_retry_after_onto_the_wire() {
+        let err: anyhow::Error = QuotaExceeded {
+            retry_after_secs: 42,
+        }
+        .into();
+        assert_eq!(wire_error_text(&err), "quota exceeded; retry after 42s");
+    }
+
+    #[test]
+    fn anonymous_quota_denied_uses_the_fixed_message_never_a_numeric_retry_after() {
+        let err: anyhow::Error = AnonymousQuotaDenied.into();
+        assert_eq!(wire_error_text(&err), quota::ANONYMOUS_DENIED_MESSAGE);
+    }
+
+    #[test]
+    fn audio_transcription_unavailable_is_a10s_exact_text() {
+        let err: anyhow::Error = AudioTranscriptionUnavailable.into();
+        assert_eq!(
+            wire_error_text(&err),
+            "audio attachments need a transcription capability; none is enabled"
+        );
+    }
+
+    #[test]
+    fn attachment_not_owned_is_a5s_exact_text_and_never_contains_a_sha256() {
+        let err: anyhow::Error = AttachmentNotOwned.into();
+        let text = wire_error_text(&err);
+        assert_eq!(text, "attachment not found for this channel");
+        assert!(
+            !text.contains(SHA),
+            "the wire text must never echo a sha256: {text}"
+        );
+    }
+
+    #[test]
+    fn attachment_gone_is_the_reupload_text_and_never_contains_a_sha256() {
+        let err: anyhow::Error = AttachmentGone.into();
+        let text = wire_error_text(&err);
+        assert_eq!(text, "attachment no longer available; please re-upload");
+        assert!(
+            !text.contains(SHA),
+            "the wire text must never echo a sha256: {text}"
+        );
+    }
+
+    #[test]
+    fn a_bare_blob_gone_that_bypassed_the_map_err_conversion_still_gets_attachment_gones_text() {
+        // Defense in depth (see `wire_error_text`'s own doc comment): even
+        // if some future caller propagates a raw `BlobGone` without going
+        // through `map_attachment_append_error` first, the wire text must
+        // still be `AttachmentGone`'s, not `TURN_ERROR_MESSAGE`, and must
+        // never contain the sha256 `BlobGone` itself carries.
+        let err: anyhow::Error = kubeclaw_store::attachment::BlobGone(SHA.to_string()).into();
+        let text = wire_error_text(&err);
+        assert_eq!(text, AttachmentGone.to_string());
+        assert!(
+            !text.contains(SHA),
+            "the wire text must never echo a sha256: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_error_falls_back_to_the_generic_turn_error_message() {
+        let err = anyhow::anyhow!("some internal database failure with schema detail");
+        assert_eq!(wire_error_text(&err), TURN_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn map_attachment_append_error_converts_a_real_blob_gone_to_attachment_gone() {
+        // (fix round 2) Confirms the specific path the spec review round 2
+        // asked to be tested: `append_user_message_with_attachments`
+        // returning `BlobGone` is actually converted to `AttachmentGone`
+        // before it would ever reach `wire_error_text` above -- without
+        // needing to force the real sweep/bind race that produces
+        // `BlobGone` end to end.
+        let blob_gone: anyhow::Error = kubeclaw_store::attachment::BlobGone(SHA.to_string()).into();
+        let mapped = map_attachment_append_error(blob_gone);
+        assert!(
+            mapped.downcast_ref::<AttachmentGone>().is_some(),
+            "a BlobGone must be converted to AttachmentGone: {mapped}"
+        );
+        assert!(
+            mapped
+                .downcast_ref::<kubeclaw_store::attachment::BlobGone>()
+                .is_none(),
+            "the original BlobGone must not still be reachable by downcast after conversion"
+        );
+    }
+
+    #[test]
+    fn map_attachment_append_error_leaves_every_other_error_untouched() {
+        // Positive control for the test above: the conversion is
+        // SPECIFIC to `BlobGone`, not a blanket rewrite of every error
+        // this call site can produce.
+        let other = anyhow::anyhow!("some unrelated database failure");
+        let other_text = other.to_string();
+        let mapped = map_attachment_append_error(other);
+        assert_eq!(mapped.to_string(), other_text);
+        assert!(mapped.downcast_ref::<AttachmentGone>().is_none());
+    }
+}
