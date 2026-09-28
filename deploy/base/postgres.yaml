@@ -1,4 +1,4 @@
-# e2e/manifests/postgres.yaml
+# deploy/base/postgres.yaml
 #
 # Ephemeral by design (emptyDir, no PersistentVolumeClaim) - cluster-up.sh
 # tears the whole profile down and rebuilds it from zero on every run (its

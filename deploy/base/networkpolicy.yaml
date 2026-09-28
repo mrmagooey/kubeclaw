@@ -103,7 +103,7 @@ spec:
   # `policyTypes: [Egress]` only, deliberately: this must not also gate
   # Ingress, which stays exactly as it is today (unrestricted, i.e. still
   # reachable from the coordinator on 5432 via the coordinator's own
-  # `coordinator-egress` policy in e2e/manifests/coordinator.yaml) -- adding
+  # `coordinator-egress` policy in deploy/base/coordinator.yaml) -- adding
   # an Ingress restriction here was not asked for and risks breaking that
   # path for no stated benefit.
   podSelector:

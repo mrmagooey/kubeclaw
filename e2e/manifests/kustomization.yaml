@@ -7,6 +7,7 @@ resources:
   - conduit.yaml
   - capability-echo.yaml
   - channel-web.yaml
+  - fake-public-dns.yaml
 patches:
   - path: broker-catalog-patch.yaml
     target:
@@ -20,6 +21,10 @@ patches:
     target:
       kind: Service
       name: postgres
+  - path: broker-dns-corefile-patch.yaml
+    target:
+      kind: ConfigMap
+      name: broker-dns-corefile
   - target:
       kind: ClusterRole
       name: kubeclaw-restricted-dns
@@ -37,6 +42,23 @@ patches:
       - op: replace
         path: /roleRef/name
         value: kubeclaw-restricted-dns-e2e
+  - target:
+      kind: ClusterRole
+      name: kubeclaw-broker-dns
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-broker-dns-e2e
+  - target:
+      kind: ClusterRoleBinding
+      name: kubeclaw-broker-dns
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-broker-dns-e2e
+      - op: replace
+        path: /roleRef/name
+        value: kubeclaw-broker-dns-e2e
 replacements:
   - source:
       kind: Namespace

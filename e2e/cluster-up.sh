@@ -369,6 +369,8 @@ kubectl apply -k "${SCRIPT_DIR}/manifests"
 
 echo "== waiting for workloads to come up =="
 kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/broker-dns --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/fake-public-dns --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/echo-upstream --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s

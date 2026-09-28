@@ -28,17 +28,24 @@ spec:
       # Kubernetes API access at all — it reads credentials from mounted
       # Secret files, never from the apiserver.
       automountServiceAccountToken: false
-      # Final-review Fix C: `broker-egress` (e2e/manifests/networkpolicy.yaml)
-      # now restricts this pod's egress to its catalogued upstreams plus
-      # restricted-dns -- never the cluster's default kube-dns. Same fix,
-      # same pinned IP, same reasoning as coordinator.yaml's own
-      # dnsPolicy/dnsConfig override: with no override here, this pod's DNS
-      # queries would go to kube-dns, which `broker-egress` grants no path
-      # to, and every catalog upstream lookup (echo-upstream, fake-llm)
-      # would fail before the first proxied request ever left this pod.
+      # I5: the broker points at its own dedicated forwarding resolver,
+      # broker-dns (deploy/base/broker-dns.yaml) -- not restricted-dns, the
+      # resolver every other workload pod (T1/T2/T3) stays on, unchanged.
+      # broker-dns is what lets a Host-entry catalog upstream resolve at
+      # all (it forwards; restricted-dns never does), and is itself
+      # forward-scoped to the broker alone by NetworkPolicy (ingress:
+      # only app=broker) plus I10's post-resolution deny-list, so I5 does
+      # not reopen the DNS-rebinding path restricted-dns's no-forward
+      # policy exists to close. Final-review Fix C: `broker-egress`
+      # (deploy/base/networkpolicy.yaml) restricts this pod's egress to
+      # its catalogued upstreams plus broker-dns -- never the cluster's
+      # default kube-dns. With no override here, this pod's DNS queries
+      # would go to kube-dns, which `broker-egress` grants no path to, and
+      # every catalog upstream lookup (echo-upstream, fake-llm) would fail
+      # before the first proxied request ever left this pod.
       dnsPolicy: "None"
       dnsConfig:
-        nameservers: ["10.96.0.53"]
+        nameservers: ["10.96.0.54"]
       # Kubernetes Secret volume files are always root-owned; there is no
       # way to change that owning UID, only the *group*, via fsGroup. This
       # is what lets the image's own `USER nonroot` (uid/gid 65532) read the

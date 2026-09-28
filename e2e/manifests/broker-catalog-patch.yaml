@@ -122,6 +122,8 @@ data:
         { "id": "tunnel-echo", "tunnel_host": "192.168.58.11", "tunnel_port": 9000 },
         { "id": "tunnel-postgres-ip", "tunnel_host": "10.100.200.10", "tunnel_port": 5432 },
         { "id": "tunnel-postgres-host", "tunnel_host": "postgres.kubeclaw-e2e.svc.cluster.local", "tunnel_port": 5432 },
-        { "id": "irc-ergo", "tunnel_host": "192.168.58.12", "tunnel_port": 6697 }
+        { "id": "irc-ergo", "tunnel_host": "192.168.58.12", "tunnel_port": 6697 },
+        { "id": "external-echo", "host": "upstream.example.test", "port": 18080, "scheme": "http", "position": "header", "base_url_envs": {} },
+        { "id": "rebind-probe", "host": "rebind.example.test", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
       ]
     }

@@ -1,6 +1,7 @@
 resources:
   - namespace.yaml
   - broker.yaml
+  - broker-dns.yaml
   - coordinator.yaml
   - coordinator-rbac.yaml
   - restricted-dns.yaml
