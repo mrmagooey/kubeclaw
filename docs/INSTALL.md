@@ -393,11 +393,3 @@ See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.
 - The production overlay is validated by render and server-side dry-run
   only — it is never rolled out against a live cluster in CI (R5, no CI
   cluster exists).
-- `restricted-dns` (`deploy/base/restricted-dns.yaml`) is not selected by
-  any `podSelector` in `deploy/base/networkpolicy.yaml`, so — unlike every
-  other workload in this system — it currently has **no egress
-  NetworkPolicy of its own at all**, which under Kubernetes' "no matching
-  policy means allow" semantics leaves its egress unrestricted. It has no
-  legitimate need to egress anywhere except the apiserver (its
-  `kubernetes` plugin) — this is a gap found during this review, not fixed
-  here.
