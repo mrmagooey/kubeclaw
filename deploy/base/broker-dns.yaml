@@ -81,7 +81,15 @@ spec:
       # broker's workload pods, this Deployment's own DNS resolution
       # (its `forward` upstream) IS the node's default resolver in
       # production; only the e2e overlay repoints `forward` itself
-      # (never this pod's own dnsPolicy).
+      # (never this pod's own dnsPolicy). Quality-review fix round 1:
+      # the field itself was missing here -- with no dnsPolicy set, the
+      # real Kubernetes default is ClusterFirst (kubelet writes the
+      # cluster DNS Service's ClusterIP into /etc/resolv.conf), not
+      # Default (the node's own resolver) -- which would have silently
+      # disagreed with this comment and with the Corefile's own
+      # `forward . /etc/resolv.conf` on any cluster without a
+      # cluster-DNS add-on happening to also forward upstream.
+      dnsPolicy: Default
       containers:
         - name: coredns
           image: coredns/coredns:1.11.3
@@ -163,3 +171,37 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    # Quality-review fix round 1: broker-dns's own `kubernetes` plugin
+    # (cluster.local:53 block above) needs apiserver access to
+    # list/watch endpoints/services/pods/namespaces -- without this
+    # clause, locking egress down to port 53 only (above) denies it,
+    # same gap coordinator.yaml's own coordinator-egress documents and
+    # fixes for the coordinator. Kept here for portability to a
+    # non-Cilium CNI; see the CiliumNetworkPolicy below for what
+    # actually grants this on the cluster this e2e runs on --
+    # coordinator.yaml's own comment (deploy/base/coordinator.yaml,
+    # coordinator-egress-apiserver) has the full Task 10 finding for why
+    # a plain ipBlock rule alone is not enough under Cilium.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# Quality-review fix round 1: same fix and same reasoning as
+# coordinator.yaml's own coordinator-egress-apiserver -- see that
+# manifest's comment for the full Task 10 finding this mirrors. Adds
+# egress, never removes or replaces anything the plain NetworkPolicy
+# above grants.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: broker-dns-egress-apiserver
+spec:
+  endpointSelector:
+    matchLabels:
+      app: broker-dns
+  egress:
+    - toEntities:
+        - kube-apiserver
