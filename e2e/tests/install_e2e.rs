@@ -23,6 +23,7 @@
 mod support;
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use kubeclaw_broker::KeyRing;
 
@@ -105,6 +106,20 @@ fn rebind_probe_is_denied_with_external_echo_as_the_positive_control() {
         .expect("request through external-echo");
     assert_eq!(ok.status(), reqwest::StatusCode::OK);
 
+    // Before/after count, not a bare post-request content match --
+    // mirrors tunnel.rs's own `wait_for_a_new_denial_audit_line`
+    // technique (generalized into `support::wait_for_a_new_matching_log_line`,
+    // quality-review round 2 finding #3): a single immediate `--tail=200`
+    // read races log-visibility latency, AND on a persistent,
+    // not-restarted-between-runs cluster a STALE `decision=denied` line
+    // left over from a previous run of this same test could otherwise
+    // satisfy the match for free, even if this run's own audit write
+    // regressed.
+    let is_rebind_denial =
+        |l: &str| l.contains("entry=rebind-probe") && l.contains("decision=denied");
+    let before = support::count_matching_log_lines("broker", is_rebind_denial)
+        .expect("read the broker's logs for the denial audit-line baseline count");
+
     // rebind.example.test resolves (via fake-public-dns, through
     // broker-dns) to echo-upstream's pinned ClusterIP (10.96.0.60,
     // e2e/manifests/echo-upstream.yaml) -- an internal address I10's
@@ -116,70 +131,172 @@ fn rebind_probe_is_denied_with_external_echo_as_the_positive_control() {
         .expect("request through rebind-probe");
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
-    let logs = kubectl(&["-n", NAMESPACE, "logs", "deployment/broker", "--tail=200"])
-        .expect("read the broker's logs for the denial audit line");
-    assert!(
-        logs.contains("entry=rebind-probe") && logs.contains("decision=denied"),
-        "expected a decision=denied audit line for rebind-probe: {logs}"
+    support::wait_for_a_new_matching_log_line(
+        "broker",
+        before,
+        is_rebind_denial,
+        Duration::from_secs(15),
+    )
+    .expect(
+        "expected a NEW decision=denied audit line for rebind-probe (not a stale one from a \
+         prior run)",
     );
+}
+
+/// One `nslookup <name> <server>` query's outcome, decided unambiguously
+/// (quality-review round 2, findings #1/#2):
+/// - `resolved = true` requires BOTH a zero `nslookup` exit AND an answer
+///   `Name:` line naming the queried host exactly.
+/// - `resolved = false` is only ever returned when BOTH a nonzero exit AND
+///   no such `Name:` line held -- never merely inferred from one signal
+///   alone, and never from `kubectl_run_rm` erroring (see
+///   `run_paired_dns_probe`'s doc comment: that's a hard `panic!`, not a
+///   negative result).
+///
+/// Any other combination (e.g. a zero exit with no answer, or vice versa)
+/// is an ambiguous outcome this harness doesn't understand well enough to
+/// call either way, and also panics rather than silently picking a side.
+struct DnsProbeResult {
+    resolved: bool,
+    raw: String,
+}
+
+/// Runs two `nslookup <name> <server>` queries -- a negative and its
+/// positive control -- inside ONE pid-suffixed, pre-deleted, self-cleaning
+/// busybox pod, so a probe that can't do DNS at all (`ImagePullBackOff`,
+/// scheduling failure, node capacity, `kubectl run`'s own
+/// `--pod-running-timeout=1m0s`, ...) fails BOTH halves together instead
+/// of only whichever pod happened not to schedule (quality-review round 2
+/// finding #1: two independently-scheduled probe pods meant a lone
+/// scheduling failure on one could leave the other's assertion looking
+/// like a clean pass). `nslookup HOST SERVER` queries `SERVER` directly,
+/// bypassing the pod's own `/etc/resolv.conf` entirely, so no
+/// `dnsPolicy`/`dnsConfig` override is needed on the pod itself -- one
+/// less hand-built Pod-spec JSON string to get wrong (round 1 already
+/// found one real mistake in this same file's `--overrides` JSON: a
+/// `labels` field nested under `spec` instead of `metadata`).
+///
+/// Self-reporting via `PROBE-RAN`/`NSLOOKUP-EXIT-*` markers printed by the
+/// shell script itself: `kubectl_run_rm` erroring, or `PROBE-RAN` being
+/// absent from its stdout, means the probe never definitively ran to
+/// completion, which is a hard `panic!` (harness-broken), never folded
+/// into "the negative held" the way a bare `.is_err()` check previously
+/// did.
+fn run_paired_dns_probe(
+    pod_name: &str,
+    query_a: (&str, &str),
+    query_b: (&str, &str),
+) -> (DnsProbeResult, DnsProbeResult) {
+    let _ = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "delete",
+        "pod",
+        pod_name,
+        "--ignore-not-found",
+        "--wait=true",
+    ]);
+    let (name_a, server_a) = query_a;
+    let (name_b, server_b) = query_b;
+    let script = format!(
+        "echo PROBE-RAN; nslookup {name_a} {server_a}; echo NSLOOKUP-EXIT-A=$?; \
+         nslookup {name_b} {server_b}; echo NSLOOKUP-EXIT-B=$?"
+    );
+    let raw = kubectl_run_rm(&[
+        "-n",
+        NAMESPACE,
+        "run",
+        pod_name,
+        "--rm",
+        "-i",
+        "--restart=Never",
+        "--image=busybox:1.36",
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ])
+    .unwrap_or_else(|e| {
+        panic!(
+            "HARNESS_BROKEN: kubectl run for DNS probe {pod_name:?} itself failed - can't tell \
+             whether either query resolved: {e}"
+        )
+    });
+    assert!(
+        raw.contains("PROBE-RAN"),
+        "HARNESS_BROKEN: DNS probe {pod_name:?} produced no PROBE-RAN marker - it likely never \
+         actually ran: {raw}"
+    );
+    (
+        parse_dns_probe_result(&raw, name_a, "NSLOOKUP-EXIT-A="),
+        parse_dns_probe_result(&raw, name_b, "NSLOOKUP-EXIT-B="),
+    )
+}
+
+fn parse_dns_probe_result(raw: &str, name: &str, exit_marker: &str) -> DnsProbeResult {
+    let exit_line = raw
+        .lines()
+        .find(|l| l.starts_with(exit_marker))
+        .unwrap_or_else(|| {
+            panic!("HARNESS_BROKEN: no {exit_marker} line in DNS probe output: {raw}")
+        });
+    let exit_code: i32 = exit_line
+        .trim_start_matches(exit_marker)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| {
+            panic!("HARNESS_BROKEN: unparseable {exit_marker} line {exit_line:?}: {raw}")
+        });
+    // An answer `Name:` line naming the queried host EXACTLY -- not any
+    // `Address:` line, which busybox prints for the SERVER on every
+    // outcome, resolved or not (quality-review finding #2: the previous
+    // `.contains("Address")` check couldn't actually discriminate the two
+    // cases at all).
+    let has_answer = raw.lines().any(|l| {
+        l.trim()
+            .strip_prefix("Name:")
+            .map(|rest| rest.trim() == name)
+            .unwrap_or(false)
+    });
+    let resolved = exit_code == 0 && has_answer;
+    let unresolved = exit_code != 0 && !has_answer;
+    assert!(
+        resolved || unresolved,
+        "HARNESS_BROKEN: ambiguous nslookup outcome for {name:?} (exit={exit_code}, \
+         has_answer={has_answer}) - neither a clean resolve nor a clean refusal: {raw}"
+    );
+    DnsProbeResult {
+        resolved,
+        raw: raw.to_string(),
+    }
 }
 
 #[test]
 fn a_t3_pod_cannot_resolve_upstream_example_test_but_can_resolve_the_broker() {
-    // Negative, with a positive control in the same assertion set (spec
-    // §4's project-wide convention): restricted-dns
+    // Negative, with a positive control from the SAME probe pod, in the
+    // same assertion set (spec §4's project-wide convention, tightened by
+    // quality-review round 2 finding #1/#2 to share fate with the
+    // negative rather than run as a separate pod): restricted-dns
     // (deploy/base/restricted-dns.yaml) has no `forward` clause at all, so
-    // a workload pod pinned to it (dnsPolicy: None, nameservers: the
-    // pinned restricted-dns ClusterIP 10.96.0.53) must fail to resolve an
-    // external name while still resolving an in-cluster one via
-    // restricted-dns's own `kubernetes` plugin. Fully-qualified names only
-    // (no `dnsConfig.searches` is set): a bare "broker" would depend on a
-    // search-domain suffix `dnsPolicy: None` never supplies for free.
-    let pid = std::process::id();
-    let external_pod = format!("install-dns-probe-external-{pid}");
-    let external = kubectl_run_rm(&[
-        "-n",
-        NAMESPACE,
-        "run",
-        &external_pod,
-        "--rm",
-        "-i",
-        "--restart=Never",
-        "--image=busybox:1.36",
-        "--overrides",
-        r#"{"spec":{"dnsPolicy":"None","dnsConfig":{"nameservers":["10.96.0.53"]}}}"#,
-        "--",
-        "nslookup",
-        "upstream.example.test",
-    ]);
-    assert!(
-        external.is_err() || !external.unwrap().contains("Address"),
-        "restricted-dns must not resolve an external name - it has no `forward` configured"
-    );
-
-    let internal_pod = format!("install-dns-probe-internal-{pid}");
-    let internal = kubectl_run_rm(&[
-        "-n",
-        NAMESPACE,
-        "run",
-        &internal_pod,
-        "--rm",
-        "-i",
-        "--restart=Never",
-        "--image=busybox:1.36",
-        "--overrides",
-        r#"{"spec":{"dnsPolicy":"None","dnsConfig":{"nameservers":["10.96.0.53"]}}}"#,
-        "--",
-        "nslookup",
-        "broker.kubeclaw-e2e.svc.cluster.local",
-    ])
-    .expect(
-        "resolving the in-cluster broker Service must succeed via restricted-dns's own \
-         `kubernetes` plugin",
+    // querying it directly for an external name must fail while the same
+    // pod, same invocation, querying it for an in-cluster name (via its
+    // `kubernetes` plugin) must succeed.
+    let pod = format!("install-dns-probe-t3-{}", std::process::id());
+    let (external, internal) = run_paired_dns_probe(
+        &pod,
+        ("upstream.example.test", "10.96.0.53"),
+        ("broker.kubeclaw-e2e.svc.cluster.local", "10.96.0.53"),
     );
     assert!(
-        internal.contains("Address"),
-        "restricted-dns must still resolve broker.kubeclaw-e2e.svc.cluster.local: {internal}"
+        !external.resolved,
+        "restricted-dns must not resolve an external name - it has no `forward` configured: {}",
+        external.raw
+    );
+    assert!(
+        internal.resolved,
+        "restricted-dns must still resolve broker.kubeclaw-e2e.svc.cluster.local from the SAME \
+         probe pod that just failed to resolve the external name: {}",
+        internal.raw
     );
 }
 
@@ -187,33 +304,31 @@ fn a_t3_pod_cannot_resolve_upstream_example_test_but_can_resolve_the_broker() {
 fn a_non_broker_pod_cannot_query_broker_dns_but_the_broker_can() {
     // Negative (NetworkPolicy-enforced: broker-dns-ingress,
     // deploy/base/broker-dns.yaml, allows only `podSelector: {app:
-    // broker}`), with the broker itself as the in-cluster positive
-    // control -- proven indirectly by
-    // external_echo_round_trips_through_broker_dns_and_fake_public_dns
-    // above, which already depends on the broker reaching broker-dns
-    // (10.96.0.54) to pass. This probe pod carries none of the broker's
-    // labels, so broker-dns-ingress's podSelector alone is what must block
-    // it - no extra labelling is needed to make that true, and none is
-    // added here.
+    // broker}`), with a positive control from the SAME probe pod (the
+    // identical query, against restricted-dns instead of broker-dns --
+    // quality-review round 2 finding #1: without this, a probe pod that
+    // can't do DNS at all for unrelated reasons, e.g. a scheduling
+    // failure, would make the negative pass vacuously). This probe pod
+    // carries none of the broker's labels, so broker-dns-ingress's
+    // podSelector alone is what must block the first query - no extra
+    // labelling is needed to make that true, and none is added here.
     let pod = format!("install-broker-dns-probe-{}", std::process::id());
-    let denied = kubectl_run_rm(&[
-        "-n",
-        NAMESPACE,
-        "run",
+    let (denied, control) = run_paired_dns_probe(
         &pod,
-        "--rm",
-        "-i",
-        "--restart=Never",
-        "--image=busybox:1.36",
-        "--overrides",
-        r#"{"spec":{"dnsPolicy":"None","dnsConfig":{"nameservers":["10.96.0.54"]}}}"#,
-        "--",
-        "nslookup",
-        "broker.kubeclaw-e2e.svc.cluster.local",
-    ]);
+        ("broker.kubeclaw-e2e.svc.cluster.local", "10.96.0.54"),
+        ("broker.kubeclaw-e2e.svc.cluster.local", "10.96.0.53"),
+    );
     assert!(
-        denied.is_err() || !denied.unwrap().contains("Address"),
-        "a non-broker pod must not be able to query broker-dns"
+        !denied.resolved,
+        "a non-broker pod must not be able to query broker-dns: {}",
+        denied.raw
+    );
+    assert!(
+        control.resolved,
+        "HARNESS_BROKEN: the SAME probe pod's positive control (the identical name resolved via \
+         restricted-dns instead) also failed - can't tell whether the negative above proves \
+         anything about broker-dns specifically, or just that this pod can't do DNS at all: {}",
+        control.raw
     );
 }
 
@@ -237,7 +352,8 @@ fn a_non_broker_pod_cannot_query_broker_dns_but_the_broker_can() {
 ///   cd e2e && cargo test --test install_e2e a_non_broker_pod_cannot_query_broker_dns_but_the_broker_can -- --exact
 /// (selects exactly that one, non-ignored test -- confirmed via
 /// `cargo test --test install_e2e <name> -- --exact --list`) and confirm
-/// it now fails (the probe's `nslookup` output now contains "Address"),
+/// it now fails (the `denied` query's `DnsProbeResult.resolved` flips to
+/// `true` -- its `nslookup` now exits 0 with an answer `Name:` line),
 /// then:
 ///   kubectl apply -k e2e/manifests
 /// to restore it.

@@ -111,6 +111,19 @@ docker pull dexidp/dex:v2.41.1
 echo "== pulling the real Conduit Matrix homeserver image into minikube's docker daemon (M2d Task 1) =="
 docker pull matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133
 
+# install_e2e.rs's DNS-probe tests (Task 5) schedule a fresh `busybox:1.36`
+# Pod per assertion, on demand, mid-test-run -- unlike dex/conduit above,
+# which a Deployment this script itself creates pulls once at bring-up.
+# Pre-pulling here means the FIRST probe Pod of a cold cluster doesn't pay
+# a cold registry pull against `kubectl run`'s own default
+# `--pod-running-timeout=1m0s`, which a slow/rate-limited pull could
+# plausibly trip (quality-review round 2 finding #5) -- and, folded into
+# the DNS-probe helper's own PROBE-RAN/NSLOOKUP-EXIT self-reporting (round
+# 2 findings #1/#2), a probe Pod that never got scheduled at all is now a
+# hard harness failure rather than a silently-accepted "negative."
+echo "== pulling busybox into minikube's docker daemon (Task 5 DNS probes) =="
+docker pull busybox:1.36
+
 echo "== seeding the upstream credentials the broker will stamp (test fixtures, not committed to git) =="
 kubectl create secret generic broker-credentials \
   -n "${NAMESPACE}" \
