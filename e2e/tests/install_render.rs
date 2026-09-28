@@ -303,42 +303,33 @@ impl Drop for NamespaceGuard {
 // stripping needed).
 #[test]
 fn production_overlay_passes_a_server_side_dry_run() {
-    let already_existed = Command::new("kubectl")
-        .args(["get", "namespace", "kubeclaw"])
+    // Ownership is decided by a single atomic `kubectl create namespace`
+    // call, not by a prior `get` -- a get-then-create pair is a TOCTOU
+    // race (another process could create the namespace between the get
+    // and this run's own apply, and this run would then wrongly believe
+    // it owns -- and later delete -- a namespace it never created).
+    // Namespace creation at the API server is atomic: at most one racing
+    // `create` for the same name can ever succeed, so this command's own
+    // exit status is the single source of truth for ownership.
+    let create = Command::new("kubectl")
+        .args(["create", "namespace", "kubeclaw"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let _guard = NamespaceGuard {
-        created_by_this_run: !already_existed,
+        .expect("failed to spawn kubectl create namespace");
+    let created_by_this_run = if create.status.success() {
+        true
+    } else if String::from_utf8_lossy(&create.stderr).contains("AlreadyExists") {
+        // Pre-existing (another test run, or an operator's own install
+        // on this shared cluster) -- not ours to delete.
+        false
+    } else {
+        panic!(
+            "kubectl create namespace kubeclaw failed unexpectedly:\n{}",
+            String::from_utf8_lossy(&create.stderr)
+        );
     };
-
-    if !already_existed {
-        let ns_create = Command::new("kubectl")
-            .args([
-                "create",
-                "namespace",
-                "kubeclaw",
-                "--dry-run=client",
-                "-o",
-                "yaml",
-            ])
-            .output()
-            .expect("failed to spawn kubectl create namespace");
-        let apply_ns = Command::new("kubectl")
-            .args(["apply", "-f", "-"])
-            .stdin(std::process::Stdio::piped())
-            .spawn();
-        if let Ok(mut child) = apply_ns {
-            use std::io::Write;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&ns_create.stdout)
-                .unwrap();
-            child.wait().ok();
-        }
-    }
+    let _guard = NamespaceGuard {
+        created_by_this_run,
+    };
 
     let rendered = kustomize("deploy/overlays/production");
     // The production overlay's images are unresolvable placeholders
