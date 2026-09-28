@@ -62,6 +62,14 @@ argon2 = "0.5"
 # as broker's own `jsonwebtoken = "9"` so the two crates' JWT semantics
 # never drift.
 jsonwebtoken = "9"
+# Streamed sha256 of an uploaded attachment (blob.rs, spec A3) -- same
+# version pin as kubeclaw-store's own credential hashing, so the two
+# crates never carry two different sha2 implementations.
+sha2 = "0.10"
+# Needed by src/blob.rs (`blob:sha256:...` refs never carry raw bytes) and,
+# from Task 3 on, the `on_attachment` hook payload and the resolved image
+# block -- non-test code, so it lives here rather than [dev-dependencies].
+base64 = "0.22"
 
 [dev-dependencies]
 wiremock = "0.6"
@@ -72,4 +80,3 @@ testcontainers-modules = { version = "0.11", features = ["postgres"] }
 # coordinator only ever *verifies* against keys an IdP publishes.
 rsa = "0.9"
 rand = "0.8"
-base64 = "0.22"

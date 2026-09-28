@@ -2055,6 +2055,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "testcontainers",
  "testcontainers-modules",

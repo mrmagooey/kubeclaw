@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod blob;
 pub mod capability;
 pub mod channel;
 pub mod config;
@@ -20,6 +21,7 @@ pub use auth::{
     Authenticator, Credentials, LocalAuthenticator, MatrixVerifier, OidcClaims, OidcVerifier,
     Principal,
 };
+pub use blob::{router as blob_router, BlobState};
 pub use capability::{CallResult, CapabilityClient, FakeCapability, HttpMcpClient, McpTool};
 pub use channel::registry::{ConnectionRegistry, RouteOutcome};
 pub use channel::sink::RegistryOutboundSink;

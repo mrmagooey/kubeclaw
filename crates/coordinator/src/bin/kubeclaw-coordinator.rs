@@ -5,7 +5,7 @@ use clap::Parser;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
-    admin_router, AdminState, AnthropicProvider, CapabilityClient, ConnectionRegistry,
+    admin_router, AdminState, AnthropicProvider, BlobState, CapabilityClient, ConnectionRegistry,
     CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
     MatrixVerifier, ReadMessageBuiltin, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
@@ -384,6 +384,18 @@ async fn run_server() -> anyhow::Result<()> {
         }
     });
 
+    // The attachment blob upload server (spec A3) -- a third listener,
+    // alongside admin REST above and gRPC ChannelService below, on the
+    // bind address `CoordinatorConfig::blob_bind` has declared since M2a
+    // with nothing behind it until now.
+    let blob_state = Arc::new(BlobState { pool: pool.clone() });
+    let blob_bind = config.blob_bind;
+    tokio::spawn(async move {
+        if let Err(e) = serve_blob(blob_bind, blob_state).await {
+            tracing::error!(error = %e, "blob upload server exited");
+        }
+    });
+
     tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
     Server::builder()
         .add_service(ChannelServiceServer::new(service))
@@ -404,6 +416,21 @@ async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyh
     axum::serve(listener, app)
         .await
         .context("serving admin REST API")?;
+    Ok(())
+}
+
+/// Serves the attachment blob upload server (spec A3) on its own bind
+/// address -- the port M2a's manifest always declared but nothing ever
+/// listened on (`CoordinatorConfig::blob_bind`'s doc comment).
+async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow::Result<()> {
+    let app = kubeclaw_coordinator::blob_router(state);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding blob upload listener on {bind}"))?;
+    tracing::info!(%bind, "attachment blob upload server listening");
+    axum::serve(listener, app)
+        .await
+        .context("serving attachment blob upload server")?;
     Ok(())
 }
 
