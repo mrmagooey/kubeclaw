@@ -1,6 +1,6 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-27. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-09-28. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
@@ -8,7 +8,7 @@ The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
 (CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
 the channel manifest, centralized channel-token minting) are both merged to
 `v2`** (§5f), followed by the IRC channel, a reference vehicle for the
-tunnel path (§5h). Signal stays undesigned; the next milestone is not chosen yet.
+tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. Attachments are in progress on `gap/attachments`. Signal is still undesigned.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -87,7 +87,9 @@ Plus a follow-up that shaped the whole security design:
 | **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
 | **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
-| **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | On branch `gap/install`, pending merge |
+| **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
+| **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
+| **Attachments** | Blob upload + turn threading (`docs/specs/2026-09-27-v2-attachments.md`) | In progress on `gap/attachments` |
 
 ### Current numbers
 
@@ -133,15 +135,25 @@ Plus a follow-up that shaped the whole security design:
   built as a container image directly by `cluster-up.sh`, never a host
   binary this harness prebuilds.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
-- **[PLACEHOLDER — production install path]** the workspace and e2e test
-  counts above do not yet include Task 1's `dns_filter.rs` unit tests plus
-  its `proxy.rs` integration test, or Task 5's `install_e2e` (4
-  non-ignored tests) and `install_render` (~9 tests, one cluster-dependent
-  via `kubectl apply --dry-run=server`) suites in the `e2e` crate. Fill in
-  the real post-implementation `scripts/test.sh`/e2e-gate numbers here,
-  citing the exact commit, once the e2e suite has actually been run on
-  this branch — do not hand-edit this line with an invented number.
-
+- **Gap-closure gate (2026-09-28, `gap/final-integration` @ `43c891f2` +
+  the paired-DNS-probe parser fix `6f0097c4`):** **1187 workspace tests**, 0
+  failures, 2 ignored, across 84 binaries. **61 e2e tests** across 17 suites,
+  all passing: `capability` (2), `context` (1), `egress` (4), `findings` (1),
+  `group_admin` (1), `identity` (3), `install_e2e` (4, +3 `#[ignore]`d
+  documented mutation checks), `install_render` (19, one of them a live
+  `kubectl apply --dry-run=server`), `irc` (1), `matrix` (1), `quota_admin`
+  (1), `range_egress` (8), `registry` (1), `registry_addon` (3),
+  `registry_authz_dod` (1), `tunnel` (5), `turn` (5). The first full run gave
+  60/61. The one failure was an e2e harness bug: the paired DNS probe queried
+  the same FQDN twice and credited one query with the other's answer. After
+  the fix, `install_e2e` passed 4/4 on the same fresh cluster.
+  `range_egress::broker_refuses_to_start_without_declared_internal_ranges`
+  failed once under host load (~20) in the earlier bounded-integration run
+  and passed alone; it passed in this run.
+- **Install mutation checks run live (2026-09-28):**
+  - Deleting `broker-dns-ingress` makes the non-broker-query negative fail; it passes again after restore.
+  - Pointing the broker back at `restricted-dns` makes `external-echo` fail; it passes again after restore.
+  - The I10 resolver-filter mutation was run at integration level (`crates/broker/tests/proxy.rs`: removing the `dns_resolver` hook turns the `localhost` denial into 200), reproduced independently by three reviewers, and not rebuilt into a live broker image.
 ---
 
 ## 3. What is built
