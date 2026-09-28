@@ -31,9 +31,15 @@ pub const NAMESPACE: &str = "kubeclaw-e2e";
 // the single source of truth). `KeyRing::generate(kid)` below fixes it.
 pub const SIGNING_KID: &str = "e2e-kid-1";
 
-pub fn kubectl(args: &[&str]) -> Result<String> {
+/// Shared body for `kubectl`/`kubectl_run_rm` below -- the two differ in
+/// exactly one thing (the child's stdin), so this is the one place that
+/// spawns the process and checks its exit status (quality-review round 2,
+/// finding #5: the two were previously a verbatim duplicate of each other
+/// except for that one field).
+fn kubectl_with_stdin(args: &[&str], stdin: Stdio) -> Result<String> {
     let out = Command::new("kubectl")
         .args(args)
+        .stdin(stdin)
         .output()
         .context("failed to spawn kubectl - is it on PATH?")?;
     if !out.status.success() {
@@ -45,6 +51,28 @@ pub fn kubectl(args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn kubectl(args: &[&str]) -> Result<String> {
+    // `Stdio::inherit()`: `Command::output()`'s own documented default for
+    // stdin when left unconfigured -- spelled out explicitly here now that
+    // this shares a body with `kubectl_run_rm`'s deliberately different
+    // choice below.
+    kubectl_with_stdin(args, Stdio::inherit())
+}
+
+/// Same contract as `kubectl` above, but for a `kubectl run --rm -i ...`
+/// invocation specifically: `kubectl`'s inherited stdin blocks a `-i`
+/// attach waiting for THIS process's stdin to reach EOF -- which, under
+/// this harness, it never does (the exact hang `seed_e2e_fixture`'s own
+/// doc comment above documents finding, confirmed directly: `kubectl get
+/// pod` showed `Succeeded` while `.output()` sat blocked for 13+ minutes).
+/// An explicit null stdin closes immediately, so kubectl's own exit
+/// follows the pod's, the same fix every `seed_e2e_*` function already
+/// applies inline -- extracted here so a second `-i` caller (the install
+/// e2e DNS probe pods) doesn't inline it a second time.
+pub fn kubectl_run_rm(args: &[&str]) -> Result<String> {
+    kubectl_with_stdin(args, Stdio::null())
 }
 
 pub fn kubectl_apply(yaml: &str) -> Result<()> {
@@ -467,6 +495,52 @@ pub fn psql_scalar(sql: &str) -> Result<String> {
 /// failure, so the only genuine evidence of "this ran" lives here.
 pub fn deployment_logs(name: &str) -> Result<String> {
     kubectl(&["-n", NAMESPACE, "logs", &format!("deployment/{name}")])
+}
+
+/// Counts `deployment_logs(deployment)`'s lines matching `matches` right
+/// now. Paired with `wait_for_a_new_matching_log_line` below for the
+/// standard "assert a log line appeared as a result of THIS test's own
+/// action" shape: read this BEFORE the action, then poll for the count to
+/// rise, rather than a bare post-action content match, which a stale line
+/// left over from a prior run of the same test (against a persistent,
+/// not-restarted-between-runs cluster) could otherwise satisfy for free.
+pub fn count_matching_log_lines(deployment: &str, matches: impl Fn(&str) -> bool) -> Result<usize> {
+    Ok(deployment_logs(deployment)?
+        .lines()
+        .filter(|l| matches(l))
+        .count())
+}
+
+/// Bounded poll for a NEW line matching `matches` in `deployment_logs
+/// (deployment)` -- generalizes `tests/tunnel.rs`'s own
+/// `wait_for_a_new_denial_audit_line`/`count_denied_audit_lines`
+/// before/after-count technique (kept local to that file, since its own
+/// matcher is specific to `tunnel_audit`'s `event=`/`dest=` fields) for a
+/// second caller whose audit line is shaped differently (the broker's
+/// plain `audit ... entry=<id> decision=<decision>` lines, `proxy.rs`'s
+/// own `audit_line`, which carries no `event=` field at all) rather than
+/// have it reimplement the identical "immediate read races log-visibility
+/// latency, AND a stale line can otherwise satisfy a bare match" reasoning
+/// a third time.
+pub fn wait_for_a_new_matching_log_line(
+    deployment: &str,
+    before: usize,
+    matches: impl Fn(&str) -> bool,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if count_matching_log_lines(deployment, &matches)? > before {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "deployment/{deployment} never logged a new matching line (count stayed at \
+                 {before}) within {timeout:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 pub fn job_succeeded(name: &str) -> Result<bool> {

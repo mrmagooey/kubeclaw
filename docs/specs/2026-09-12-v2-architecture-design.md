@@ -80,6 +80,18 @@ forwarding** — it answers cluster-internal names only. Since the only reachabl
 destination is the broker's Service, workloads need almost no resolution, and
 DNS-tunnel exfiltration from a compromised tool closes at near-zero cost.
 
+> **Amendment (2026-09-27, `docs/specs/2026-09-27-v2-install.md` I5):**
+> this section's "no upstream forwarding" applies to workload pods (T1-T3)
+> and the coordinator, exactly as written above. The broker is a separate
+> row in §3's trust-tier table ("catalogued upstreams only") and needs to
+> resolve a catalogued external hostname to do its job at all — it is
+> repointed at `broker-dns`, a second, forwarding CoreDNS instance no
+> other pod may query (NetworkPolicy-scoped to `app: broker` alone). A
+> broker Host-entry dial's resolved address is still checked against the
+> same internal-range deny-list Range/Tunnel entries already use
+> (`crates/broker/src/dns_filter.rs`), so a DNS answer cannot be used to
+> rebind a catalogued external name onto an internal address.
+
 ### 3.3 Workload authentication
 
 Channel and capability instances authenticate to the coordinator with a

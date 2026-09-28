@@ -87,6 +87,7 @@ Plus a follow-up that shaped the whole security design:
 | **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
 | **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
+| **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | On branch `gap/install`, pending merge |
 
 ### Current numbers
 
@@ -132,6 +133,14 @@ Plus a follow-up that shaped the whole security design:
   built as a container image directly by `cluster-up.sh`, never a host
   binary this harness prebuilds.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
+- **[PLACEHOLDER — production install path]** the workspace and e2e test
+  counts above do not yet include Task 1's `dns_filter.rs` unit tests plus
+  its `proxy.rs` integration test, or Task 5's `install_e2e` (4
+  non-ignored tests) and `install_render` (~9 tests, one cluster-dependent
+  via `kubectl apply --dry-run=server`) suites in the `e2e` crate. Fill in
+  the real post-implementation `scripts/test.sh`/e2e-gate numbers here,
+  citing the exact commit, once the e2e suite has actually been run on
+  this branch — do not hand-edit this line with an invented number.
 
 ---
 
@@ -685,6 +694,51 @@ whole-branch review):
     guard as `PUT`, mirroring `add_member`'s lock discipline exactly —
     see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
     remains from this; removed rather than left stale.)
+
+### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
+
+71. **A compromised broker can use DNS as an exfiltration channel (R1).**
+    The broker can now resolve arbitrary external names via `broker-dns`.
+    A compromised broker already holds every secret (architecture spec §9 risk 1's class), so
+    this adds no new capability of consequence. T0-T3 are unchanged —
+    still on restricted-dns, still with no forward.
+72. **Catalog/policy/deny-list drift (R2).** `broker-catalog`,
+    `broker-egress`, and `KUBECLAW_INTERNAL_RANGES` must be kept in sync
+    by hand (same three-way coupling risk 36 already names). An omission
+    fails closed but is hard to debug. `docs/INSTALL.md` documents the
+    procedure; generating the policy from the catalog is future work.
+73. **Bootstrap remains manual CLI (R3).** `init-keyring`,
+    `kubeclaw-store seed`, `channel-token mint` are documented operator
+    steps, not automated — spec §8 forbids a default admin credential,
+    and automating the seed needs its own secret-delivery design this
+    milestone did not build.
+74. **Pinned ClusterIPs must fall inside the cluster's Service CIDR
+    (R4).** `restricted-dns` (`10.96.0.53`), `broker-dns` (`10.96.0.54`).
+    `docs/INSTALL.md` §3 documents the patch point for a cluster whose
+    CIDR differs.
+75. **The production overlay is never rolled out in CI (R5).** No CI
+    cluster exists (risk 16) to roll it out against; it is validated by
+    render (`e2e/tests/install_render.rs`'s unit-level assertions) and a
+    live server-side dry-run, never a real `kubectl apply` to a running
+    production-shaped cluster. e2e rolls out the same `deploy/base` with
+    a two-line diff from production (image refs, the Corefile's
+    `forward` upstream) as the closest available substitute.
+76. **`restricted-dns` has no egress NetworkPolicy of its own (found
+    during this review, not fixed here).** Every `NetworkPolicy` in
+    `deploy/base/networkpolicy.yaml` that names `app: restricted-dns` does
+    so only as a destination in some other pod's egress rule
+    (`kubeclaw-workload-egress`, `coordinator-egress`) — no policy's
+    `podSelector` selects `restricted-dns` itself. Kubernetes' "no
+    matching NetworkPolicy means allow" semantics therefore leave
+    `restricted-dns`'s own egress completely unrestricted — the same shape
+    `deploy/base/networkpolicy.yaml`'s own `postgres-egress` policy
+    comment ("Final-review Fix C") already names and closed for
+    `postgres` in this same file, but `restricted-dns` was never given the
+    equivalent policy. `restricted-dns` needs egress only to the apiserver for its
+    `kubernetes` plugin (the same `ipBlock`/`CiliumNetworkPolicy` pairing
+    `coordinator-egress`/`coordinator-egress-apiserver` and
+    `broker-dns-egress`/`broker-dns-egress-apiserver` already use) — this
+    is accepted as an open item, not closed by this milestone.
 
 ### Matrix bot provisioning runbook (M16)
 
