@@ -1,0 +1,8 @@
+resources:
+  - namespace.yaml
+  - broker.yaml
+  - coordinator.yaml
+  - coordinator-rbac.yaml
+  - restricted-dns.yaml
+  - networkpolicy.yaml
+  - postgres.yaml

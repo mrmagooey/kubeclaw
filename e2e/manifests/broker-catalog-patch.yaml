@@ -1,0 +1,127 @@
+# Moved here from deploy/base/broker.yaml when the base's catalog became
+# empty-routes (I2). Every comment below is unchanged from the original
+# e2e/manifests/broker.yaml.
+#
+# The catalog format here is JSON, matching the real
+# `crates/broker/src/catalog.rs` / `crates/proto/schemas/catalog.schema.json`
+# shape exactly — not the illustrative `routes:`/`upstream_host:` YAML this
+# manifest originally sketched, which never matched the shipped schema.
+# `id` doubles as both the URL routing prefix (`Catalog::route` splits
+# `/<id>/<rest>`) and the credential name a minted token must carry
+# (`claims.creds` is checked against `entry.id` directly, verbatim) — there
+# is no separate "credential id" concept.
+#
+# `scheme: http` on both entries is the field added in spec §5.1's
+# 2026-09-12 amendment: the broker used to hardcode `https://` for every
+# upstream, which made it structurally unable to reach an in-cluster,
+# non-TLS service like this echo upstream at all.
+#
+# Task 10 fix, found by actually running a real coordinator-driven turn
+# (not just `egress.rs`'s own hand-built Job manifests, which hardcode the
+# right env var directly): `base_url_envs`' key is what `K8sJobRunner` sets
+# verbatim as an env var on the tool container, and the shipped
+# `tool-http-get` binary (`reference/tool-http-get/src/main.rs`'s
+# `BASE_URL_ENV`) reads `HTTP_GET_BASE_URL`, not `TOOL_BASE_URL` -- the
+# latter was this manifest's original placeholder name from before the
+# tool existed, never reconciled against what it actually shipped with.
+# With the old name, every coordinator-issued `http_get`/`http_get_stuck`
+# Job exited 1 with `HTTP_GET_BASE_URL not set`, invisible until `turn.rs`
+# routed a real tool call through the catalog for the first time.
+#
+# M2d Task 7: `matrix-client` and `matrix-verify` are two SEPARATE catalog
+# entries (two separate `id`s, so two separate mintable credentials) that
+# both reference the SAME `broker-credentials`/`matrix-bot-token` secret
+# value -- deliberately. They are not split by secret VALUE (there is only
+# one bot access token) but by AUTHORIZATION SCOPE: `matrix-client` is what
+# the channel-matrix adapter's own workload token is minted against
+# (reference/channel-matrix's outbound sync/send calls); `matrix-verify` is
+# what the coordinator mints its OWN short-lived token against
+# (`crates/coordinator/src/auth/matrix.rs::MATRIX_VERIFY_CREDENTIAL`) to
+# re-fetch a claimed event for verification. A workload holding only the
+# `matrix-client` credential cannot spend `matrix-verify`, and vice versa,
+# even though the broker proxies both to the identical upstream with the
+# identical stamped header.
+#
+# Task 6 (range_egress.rs e2e) fix: `range-probe`'s `scheme: http` was
+# missing when this entry was first added (5822281). `scheme` defaults to
+# `https` (`CatalogEntry::scheme`, catalog.rs) for backward compatibility
+# with pre-scheme catalogs, so an omitted `scheme` on a Range entry is not
+# "unspecified" -- it is "dial TLS". With it omitted here, every request
+# through range-probe failed upstream, surfaced as a 502 to the caller and
+# `upstream request to entry 'range-probe' failed: error sending request
+# for url (https://192.168.58.10:18080/get)` in the broker's own log --
+# range-target-ext (plain HTTP go-httpbin, no TLS) cannot answer an HTTPS
+# handshake. Explicit `"http"` here, exactly like echo-passthrough/
+# echo-credentialed above.
+#
+# M2e piece A (Task 9): `tunnel-echo` is a `Destination::Tunnel` entry
+# (Task 1/2's third catalog shape -- `tunnel_host`+`tunnel_port`, no
+# `scheme`/`position`/`base_url_envs`/`credential_ref`, forbidden by the
+# schema's third `oneOf` branch). `tunnel_host` is the *docker-bridge* IP
+# of the `tcp-echo-ext` container cluster-up.sh starts (same
+# `--network kubeclaw-v2 --ip ...` pattern as `range-target-ext` above),
+# not `tcp-echo.kubeclaw-e2e.svc.cluster.local`: a Kubernetes Service's
+# ClusterIP always falls inside this cluster's own service CIDR
+# (10.96.0.0/12, part of `KUBECLAW_INTERNAL_RANGES` below), and
+# `connect.rs::resolve_and_check` runs the SAME mandatory deny-list
+# against a tunnel's resolved address at every connect (spec T5) that
+# `range-probe` above is exempt from as a Host entry -- so an in-cluster
+# Service or Pod target would be unconditionally DENIED. This is exactly
+# the spec's own negative e2e case ("a tunnel to the database's real
+# ClusterIP is denied"): the only way to get a *positive* tunnel-echo
+# result is a target outside both the pod and service CIDRs, i.e. the
+# same off-cluster docker-bridge placement `range-probe`'s target already
+# uses. See networkpolicy.yaml's matching broker-egress port-9000 clause.
+#
+# M2e piece A (Task 11, spec §4's third/fourth e2e bullets): `tunnel-postgres-ip`
+# and `tunnel-postgres-host` are two throwaway Tunnel entries that exist only
+# to be DENIED, proving T4/T5 live against the cluster's own Postgres --
+# deliberately not the `range-target-ext`/off-cluster placement `tunnel-echo`
+# needs to succeed. `tunnel-postgres-ip` names postgres.yaml's Service
+# ClusterIP as a literal IPv4 address (10.100.200.10, pinned there via
+# `spec.clusterIP` since the catalog here is a static file, not a live
+# lookup) -- proving a tunnel entry can never reach the database directly by
+# IP. `tunnel-postgres-host` names the Service's DNS name instead
+#
+# Task 6 (IRC channel, I3/I17): `irc-ergo` (below) is a `Destination::Tunnel`
+# entry for the real e2e Ergo IRC server (`ergo-ext`, cluster-up.sh), on the
+# SAME off-cluster docker-bridge placement as `tunnel-echo` above and for
+# the identical reason -- `connect.rs::resolve_and_check` denies any
+# in-cluster Pod/Service address at connect time (spec T5), so a positive
+# result needs a target outside both `KUBECLAW_INTERNAL_RANGES` entries.
+# Unlike channel-matrix's credentialled `matrix-client` entry, this
+# adapter's SASL password never touches the broker -- only the minted
+# tunnel token (naming this entry's `id`) does; the broker just relays
+# bytes. See networkpolicy.yaml's matching broker-egress /32:6697 clause
+# (`postgres.kubeclaw-e2e.svc.cluster.local`); restricted-dns.yaml's
+# `kubernetes` CoreDNS plugin resolves that name live off the same Service
+# object, to the SAME pinned ClusterIP -- proving T4's "the target may be a
+# hostname resolved at connect time; every resolved address is checked"
+# holds for a name that only becomes denied once resolved, not just for a
+# literal IP typed directly into the catalog. Both are inside
+# KUBECLAW_INTERNAL_RANGES (10.96.0.0/12) below, so `connect.rs::resolve_and_check`
+# refuses both at connect time -- no dial to Postgres is ever attempted (the
+# deny-list check runs before `TcpStream::connect`), so neither entry needs
+# any broker-egress NetworkPolicy clause the way tunnel-echo's does.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: broker-catalog
+data:
+  catalog.json: |
+    {
+      "entries": [
+        { "id": "echo-passthrough", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-passthrough" } },
+        { "id": "echo-credentialed", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-credentialed" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
+        { "id": "range-probe", "cidr": "192.168.58.0/24", "ports": [18080], "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/range-probe" } },
+        { "id": "anthropic", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
+        { "id": "oidc-jwks", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": "header", "base_url_envs": {} },
+        { "id": "oidc-token", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": { "type": "body", "field": "client_secret" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "oidc-client-secret" } },
+        { "id": "matrix-client", "host": "conduit.kubeclaw-e2e.svc.cluster.local", "port": 6167, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "matrix-bot-token" } },
+        { "id": "matrix-verify", "host": "conduit.kubeclaw-e2e.svc.cluster.local", "port": 6167, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "matrix-bot-token" } },
+        { "id": "tunnel-echo", "tunnel_host": "192.168.58.11", "tunnel_port": 9000 },
+        { "id": "tunnel-postgres-ip", "tunnel_host": "10.100.200.10", "tunnel_port": 5432 },
+        { "id": "tunnel-postgres-host", "tunnel_host": "postgres.kubeclaw-e2e.svc.cluster.local", "tunnel_port": 5432 },
+        { "id": "irc-ergo", "tunnel_host": "192.168.58.12", "tunnel_port": 6697 }
+      ]
+    }
