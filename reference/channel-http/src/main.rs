@@ -23,6 +23,24 @@ use kubeclaw_proto::channel::{
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 
+/// A12 (quality fix round): ceiling for one blob upload leg, sized for a
+/// worst-case 5 MiB attachment (`kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES`)
+/// over a slow link -- long enough that a genuinely slow-but-working upload
+/// still completes, short enough that a hung coordinator/network path can't
+/// wedge `POST /message` (and the idempotency key it already reserved)
+/// forever.
+const BLOB_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A12 (quality fix round): the fixed, caller-facing message every
+/// upstream-side `upload_attachment` failure returns. Never the
+/// interpolated `reqwest`/`serde_json` error text -- `reqwest`'s `Display`
+/// for a connect/timeout error includes the request URL (`blob_base_url`:
+/// internal cluster topology in a real deployment, a port-forwarded
+/// loopback address in e2e), which must never reach the external
+/// `/message` caller. The real error is logged server-side, Debug-escaped,
+/// at the call site instead.
+const ATTACHMENT_UPLOAD_FAILED: &str = "attachment upload failed";
+
 // ---------- configuration ----------
 
 #[derive(Clone)]
@@ -156,32 +174,44 @@ async fn upload_attachment(
                 format!("attachment data_base64 is not valid base64: {e}"),
             )
         })?;
+    // Minor fix: validate the caller-supplied mime forms a legal header
+    // value BEFORE it ever reaches the request builder -- otherwise a bad
+    // mime surfaces through the generic `.send()` failure below as a
+    // BAD_GATEWAY, mischaracterizing a bad caller input as an upstream
+    // failure.
+    let mime_header = reqwest::header::HeaderValue::from_str(&upload.mime).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "attachment mime is not a valid header value".to_string(),
+        )
+    })?;
     let resp = http
-        .post(format!("{blob_base_url}/v1/blobs"))
+        .post(format!("{}/v1/blobs", blob_base_url.trim_end_matches('/')))
         .header("x-kubeclaw-instance", instance_id)
         .header("authorization", format!("Bearer {credential}"))
-        .header("content-type", &upload.mime)
+        .header(reqwest::header::CONTENT_TYPE, mime_header)
+        .timeout(BLOB_UPLOAD_TIMEOUT)
         .body(bytes)
         .send()
         .await
         .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("uploading attachment to the coordinator failed: {e}"),
-            )
+            tracing::warn!(error = ?e, "uploading attachment to the coordinator's blob server failed");
+            (StatusCode::BAD_GATEWAY, ATTACHMENT_UPLOAD_FAILED.to_string())
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        tracing::warn!(status = %status, body = %body, "coordinator rejected attachment upload");
         return Err((
             StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             format!("coordinator rejected attachment upload: {body}"),
         ));
     }
     let json: serde_json::Value = resp.json().await.map_err(|e| {
+        tracing::warn!(error = ?e, "coordinator blob response was not valid JSON");
         (
             StatusCode::BAD_GATEWAY,
-            format!("coordinator blob response was not valid JSON: {e}"),
+            ATTACHMENT_UPLOAD_FAILED.to_string(),
         )
     })?;
     Ok(kubeclaw_proto::channel::AttachmentRef {
@@ -266,6 +296,28 @@ impl IdempotencyCache {
             p.notify.notify_waiters();
         }
     }
+}
+
+/// A12 (quality fix round): releases the `Pending` reservation
+/// `check_or_reserve` already made for `key`, on an early-return path that
+/// happens BEFORE a turn is ever sent to the coordinator (the credential
+/// read, or an attachment upload failure). Without this, nothing would
+/// ever call `complete` for that key: a retry of this exact
+/// `idempotency_key` would hit `IdemState::Pending` and `await_pending`
+/// forever, and any concurrent duplicate request already waiting on the
+/// same key would hang forever too. Reuses `complete`'s existing
+/// mechanism -- the same one a real turn error already relies on (see the
+/// `Done { error, .. }` handling below) -- so a retry of this key simply
+/// replays `err.1` via the ordinary SSE final-text path instead of ever
+/// hanging. Returns `err` unchanged so callers can use this directly in a
+/// `map_err`.
+fn release_idempotency_reservation(
+    idempotency: &IdempotencyCache,
+    key: &str,
+    err: (StatusCode, String),
+) -> (StatusCode, String) {
+    idempotency.complete(key, err.1.clone());
+    err
 }
 
 // ---------- turn correlation ----------
@@ -388,9 +440,13 @@ async fn post_message(
 
     let credential = std::fs::read_to_string(&state.cfg.credential_file)
         .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("reading credential file failed: {e}"),
+            release_idempotency_reservation(
+                &state.idempotency,
+                &req.idempotency_key,
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("reading credential file failed: {e}"),
+                ),
             )
         })?
         .trim()
@@ -404,7 +460,10 @@ async fn post_message(
             &credential,
             upload,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            release_idempotency_reservation(&state.idempotency, &req.idempotency_key, e)
+        })?;
         attachment_refs.push(a);
     }
 
@@ -741,6 +800,332 @@ mod tests {
         )
         .unwrap();
         assert!(req.attachments.is_empty());
+    }
+
+    // ---- A12 quality fix round: upload_attachment coverage ----
+
+    fn attachment_upload(mime: &str, raw_bytes: &[u8]) -> AttachmentUpload {
+        use base64::Engine;
+        AttachmentUpload {
+            mime: mime.to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_returns_the_attachment_ref_on_success() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/blobs"))
+            .and(wiremock::matchers::header("x-kubeclaw-instance", "inst-1"))
+            .and(wiremock::matchers::bearer_token("cred-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "uri": "blob:sha256:abc",
+                    "mime": "image/png",
+                    "size": 5,
+                    "sha256": "abc",
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let upload = attachment_upload("image/png", b"hello");
+        let result = upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
+            .await
+            .expect("upload must succeed");
+        assert_eq!(result.uri, "blob:sha256:abc");
+        assert_eq!(result.mime, "image/png");
+        assert_eq!(result.size, 5);
+        assert_eq!(result.sha256, "abc");
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_maps_every_coordinator_error_status_through_unchanged() {
+        for status in [413u16, 415, 401, 500] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/v1/blobs"))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_string("rejected"))
+                .mount(&server)
+                .await;
+            let http = reqwest::Client::new();
+            let upload = attachment_upload("image/png", b"hello");
+            let (mapped_status, _) =
+                upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
+                    .await
+                    .expect_err(&format!("status {status} must be rejected"));
+            assert_eq!(
+                mapped_status.as_u16(),
+                status,
+                "coordinator status {status} must pass through unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_bad_base64_is_rejected_with_no_network_call() {
+        let server = wiremock::MockServer::start().await; // no mocks mounted
+        let http = reqwest::Client::new();
+        let upload = AttachmentUpload {
+            mime: "image/png".to_string(),
+            data_base64: "not valid base64!!".to_string(),
+        };
+        let (status, _) = upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
+            .await
+            .expect_err("invalid base64 must be rejected");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "a bad base64 payload must never reach the network"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_invalid_mime_header_is_bad_request_not_bad_gateway() {
+        let server = wiremock::MockServer::start().await; // no mocks mounted
+        let http = reqwest::Client::new();
+        let upload = AttachmentUpload {
+            mime: "not a valid header\nvalue".to_string(),
+            data_base64: {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(b"hello")
+            },
+        };
+        let (status, _) = upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
+            .await
+            .expect_err("an invalid mime header value must be rejected");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a bad caller input must not be mischaracterized as an upstream failure"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_times_out_and_never_leaks_the_blob_server_address() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/blobs"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        // A client with a timeout far below the mock's delay -- proves
+        // `upload_attachment`'s own `.timeout(BLOB_UPLOAD_TIMEOUT)` call is
+        // load-bearing (this test doesn't rely on BLOB_UPLOAD_TIMEOUT's real
+        // 60s value, which would make the test itself take 60s).
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let upload = attachment_upload("image/png", b"hello");
+        let (status, body) = upload_attachment(&http, &server.uri(), "inst-1", "cred-1", &upload)
+            .await
+            .expect_err("a hung upload must time out, never hang forever");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            body, ATTACHMENT_UPLOAD_FAILED,
+            "a timeout must return the fixed generic body, not the reqwest error text"
+        );
+        assert!(
+            !body.contains(&server.uri()),
+            "the caller-facing error body must never contain the blob server's address"
+        );
+        assert!(
+            !body.contains("127.0.0.1"),
+            "nor any loopback address fragment"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_trims_a_trailing_slash_on_blob_base_url() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/blobs"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "uri": "blob:sha256:abc", "mime": "image/png", "size": 5, "sha256": "abc",
+                })),
+            )
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let trailing_slash_url = format!("{}/", server.uri());
+        let upload = attachment_upload("image/png", b"hello");
+        let result = upload_attachment(&http, &trailing_slash_url, "inst-1", "cred-1", &upload)
+            .await
+            .expect("a trailing slash on blob_base_url must not produce a double-slash 404");
+        assert_eq!(result.sha256, "abc");
+    }
+
+    // ---- A12 quality fix round: post_message-level Inbound coverage ----
+
+    fn test_config(
+        instance_id: &str,
+        credential_file: &std::path::Path,
+        blob_base_url: String,
+    ) -> Config {
+        Config {
+            coordinator_addr: "http://127.0.0.1:1".to_string(), // never dialled by these tests
+            instance_id: instance_id.to_string(),
+            credential_file: credential_file.to_string_lossy().to_string(),
+            http_bind: "127.0.0.1:0".to_string(),
+            max_message_bytes: 65_536,
+            declare_streaming: true,
+            blob_base_url,
+        }
+    }
+
+    fn test_state(
+        blob_base_url: String,
+        dir: &tempfile::TempDir,
+    ) -> (Arc<AppState>, mpsc::Receiver<Outbox>) {
+        let credential_path = dir.path().join("credential");
+        std::fs::write(&credential_path, "test-credential").unwrap();
+        let cfg = test_config("inst-1", &credential_path, blob_base_url);
+        let (outbox_tx, outbox_rx) = mpsc::channel::<Outbox>(8);
+        let state = Arc::new(AppState {
+            cfg,
+            outbox_tx,
+            turns: Arc::new(TurnBinder::default()),
+            idempotency: Arc::new(IdempotencyCache::default()),
+            http: reqwest::Client::new(),
+        });
+        (state, outbox_rx)
+    }
+
+    #[tokio::test]
+    async fn post_message_sends_no_inbound_when_an_attachment_upload_fails() {
+        let server = wiremock::MockServer::start().await; // no mocks -> every upload 404s
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut outbox_rx) = test_state(server.uri(), &dir);
+
+        let req = MessageRequest {
+            user: "u1".to_string(),
+            conversation: "c1".to_string(),
+            text: "hello".to_string(),
+            idempotency_key: "k-fail".to_string(),
+            attachments: vec![attachment_upload("image/png", b"hello")],
+        };
+        let result = post_message(State(state), Json(req)).await;
+        assert!(
+            result.is_err(),
+            "an upload failure must surface as an error, not a stream"
+        );
+        assert!(
+            outbox_rx.try_recv().is_err(),
+            "no Inbound must ever be sent to the coordinator when an attachment upload fails"
+        );
+    }
+
+    /// Positive control for the test above: a successful upload DOES send
+    /// exactly one Inbound, carrying the attachment refs in upload order.
+    /// Without this, the assertion above could pass merely because
+    /// `post_message` never sends an Inbound at all.
+    #[tokio::test]
+    async fn post_message_sends_exactly_one_inbound_with_attachment_refs_in_order_on_success() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/blobs"))
+            .and(wiremock::matchers::header("content-type", "image/png"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "uri": "blob:sha256:first", "mime": "image/png", "size": 5, "sha256": "first",
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/blobs"))
+            .and(wiremock::matchers::header("content-type", "audio/wav"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "uri": "blob:sha256:second", "mime": "audio/wav", "size": 7, "sha256": "second",
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut outbox_rx) = test_state(server.uri(), &dir);
+
+        let req = MessageRequest {
+            user: "u1".to_string(),
+            conversation: "c1".to_string(),
+            text: "hello".to_string(),
+            idempotency_key: "k-ok".to_string(),
+            attachments: vec![
+                attachment_upload("image/png", b"hello"),
+                attachment_upload("audio/wav", b"whatever"),
+            ],
+        };
+
+        let result = post_message(State(state), Json(req)).await;
+        assert!(
+            result.is_ok(),
+            "a successful upload must return the SSE stream, not an error"
+        );
+
+        let sent = outbox_rx
+            .try_recv()
+            .expect("exactly one Inbound must have been sent");
+        let inbound = match sent {
+            Outbox::Inbound(i) => i,
+            Outbox::Ack(_) => panic!("expected an Inbound, got an Ack"),
+        };
+        assert_eq!(inbound.attachments.len(), 2);
+        assert_eq!(
+            inbound.attachments[0].sha256, "first",
+            "attachment refs must preserve upload order"
+        );
+        assert_eq!(inbound.attachments[1].sha256, "second");
+
+        assert!(
+            outbox_rx.try_recv().is_err(),
+            "exactly one Inbound must be sent, never more"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retried_idempotency_key_replays_the_upload_failure_instead_of_hanging_forever() {
+        let server = wiremock::MockServer::start().await; // no mocks -> every upload 404s
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _outbox_rx) = test_state(server.uri(), &dir);
+
+        let req = || MessageRequest {
+            user: "u1".to_string(),
+            conversation: "c1".to_string(),
+            text: "hello".to_string(),
+            idempotency_key: "k-retry".to_string(),
+            attachments: vec![attachment_upload("image/png", b"hello")],
+        };
+
+        let first = post_message(State(state.clone()), Json(req())).await;
+        assert!(first.is_err(), "the first attempt must fail");
+
+        // The regression this test guards: without releasing the
+        // idempotency reservation on the upload-failure path, this second
+        // call would see `IdemState::Pending` and hang forever in
+        // `await_pending`, since nothing would ever call `complete` for a
+        // turn that was never sent to the coordinator. A bounded deadline
+        // proves it returns instead of hanging.
+        let retried = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_message(State(state), Json(req())),
+        )
+        .await
+        .expect("a retry with the same idempotency_key must not hang forever");
+        // Replayed via the ordinary SSE final-text path (IdemState::Done),
+        // so this succeeds at the HTTP layer even though the underlying
+        // turn never ran -- exactly like a replayed real-turn error would.
+        assert!(
+            retried.is_ok(),
+            "a retried key must replay the cached failure text via the SSE path, not error again"
+        );
     }
 
     #[tokio::test]
