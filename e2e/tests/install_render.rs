@@ -3,6 +3,7 @@
 // manifests, so this is that level's stand-in). Also renders
 // e2e/manifests as a positive control (the fixture objects it expects
 // ARE present there).
+use std::collections::BTreeMap;
 use std::process::Command;
 
 fn repo_root() -> std::path::PathBuf {
@@ -153,6 +154,154 @@ fn every_tier_deployment_is_selected_by_the_shared_workload_egress_policy() {
     for doc in rendered.split("\n---") {
         if doc.contains("kind: Deployment") && doc.contains("kubeclaw.io/tier") {
             panic!("a Deployment in this overlay carries kubeclaw.io/tier; verify it is selected by kubeclaw-workload-egress before allowing this assertion to pass silently:\n{doc}");
+        }
+    }
+}
+
+// --- Label-selector matching for the guard below ---------------------
+//
+// Just enough hand-rolled YAML parsing for the fixed shape `kubectl
+// kustomize` actually emits (2-space indent, alphabetised keys) -- no
+// YAML crate: this repo's manifests only ever use flat `matchLabels`
+// string maps and a flat `policyTypes` string list, so a parser for the
+// general case would be paying for generality nothing here needs.
+
+/// Parses a flat `key: value` block (a `matchLabels` map or a pod
+/// template's `labels` map) starting right after its own header line,
+/// stopping at the first line that isn't indented exactly `indent`
+/// spaces (i.e. the block ended).
+fn parse_labels_block(text: &str, indent: usize) -> BTreeMap<String, String> {
+    let prefix = " ".repeat(indent);
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        if !line.starts_with(&prefix) {
+            break;
+        }
+        let rest = &line[indent..];
+        if rest.starts_with(' ') {
+            // Nested deeper than a flat map -- not a shape this repo's
+            // manifests produce; skip rather than misparse.
+            continue;
+        }
+        match rest.split_once(':') {
+            Some((k, v)) => {
+                map.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+            }
+            None => break,
+        }
+    }
+    map
+}
+
+/// A Deployment's or Job's own pod template labels (`spec.template.
+/// metadata.labels`) -- what a NetworkPolicy's `podSelector` actually
+/// matches against, not the object's own `metadata.labels`.
+fn pod_template_labels(doc: &str) -> Option<BTreeMap<String, String>> {
+    let marker = "\n  template:\n    metadata:\n      labels:\n";
+    doc.find(marker)
+        .map(|idx| parse_labels_block(&doc[idx + marker.len()..], 8))
+}
+
+/// The object's own top-level `metadata.name` (2-space indent -- a Job's
+/// container/env `name:` fields are indented deeper, so this can't
+/// mismatch them).
+fn top_level_name(doc: &str) -> &str {
+    doc.lines()
+        .find(|l| l.starts_with("  name: "))
+        .map(|l| l["  name: ".len()..].trim())
+        .unwrap_or("<unknown>")
+}
+
+/// A NetworkPolicy's own `podSelector.matchLabels` (empty map if absent
+/// or `{}` -- both mean "matches every pod in the namespace", the same
+/// semantics an empty selector has in Kubernetes), but only if its
+/// `policyTypes` includes `Egress`.
+fn networkpolicy_egress_selector(doc: &str) -> Option<BTreeMap<String, String>> {
+    let types_marker = "\n  policyTypes:\n";
+    let has_egress = doc
+        .find(types_marker)
+        .map(|idx| {
+            doc[idx + types_marker.len()..]
+                .lines()
+                .take_while(|l| l.starts_with("  - "))
+                .any(|l| l["  - ".len()..].trim() == "Egress")
+        })
+        .unwrap_or(false);
+    if !has_egress {
+        return None;
+    }
+    let sel_marker = "\n  podSelector:\n    matchLabels:\n";
+    let selector = match doc.find(sel_marker) {
+        Some(idx) => parse_labels_block(&doc[idx + sel_marker.len()..], 6),
+        None => BTreeMap::new(),
+    };
+    Some(selector)
+}
+
+/// Kubernetes `podSelector.matchLabels` semantics: every key in the
+/// selector must be present in the pod's labels with the same value. An
+/// empty selector matches every pod.
+fn selector_matches(
+    selector: &BTreeMap<String, String>,
+    pod_labels: &BTreeMap<String, String>,
+) -> bool {
+    selector.iter().all(|(k, v)| pod_labels.get(k) == Some(v))
+}
+
+#[test]
+fn every_workload_is_selected_by_an_egress_networkpolicy() {
+    // Architecture spec §3.1 / PROJECT-STATE §1 idea 1: "A pod matched
+    // by no policy has unrestricted egress in Kubernetes ... always
+    // verify with kubectl get netpol." This is that verification,
+    // automated: every Deployment/Job pod template in both renders must
+    // be selected (podSelector.matchLabels is a subset of its pod
+    // labels) by at least one NetworkPolicy carrying Egress in
+    // policyTypes -- regardless of what that policy actually allows.
+    // Positive control: mutation-checked by temporarily deleting
+    // restricted-dns-egress (deploy/base/restricted-dns.yaml) and
+    // confirming this test fails -- see the gap-closure report for the
+    // observed failure text.
+    //
+    // Fixture exemption: these three e2e-only Deployments
+    // (e2e/manifests/{echo-upstream,fake-llm,fake-public-dns}.yaml)
+    // stand in for systems that are off-cluster in production (an HTTP
+    // upstream, the LLM vendor, the public DNS resolver) -- they were
+    // never part of this repo's in-cluster pod trust-tier model
+    // (architecture spec §3) and carry none of the `app`/`kubeclaw.io/*`
+    // labels every real workload does. Reported, not silently
+    // exempted-and-forgotten: see the gap-closure report.
+    const E2E_EXTERNAL_FIXTURES: &[&str] = &["echo-upstream", "fake-llm", "fake-public-dns"];
+
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let egress_selectors: Vec<BTreeMap<String, String>> = rendered
+            .split("\n---")
+            .filter(|doc| doc.contains("kind: NetworkPolicy"))
+            .filter_map(networkpolicy_egress_selector)
+            .collect();
+        assert!(
+            !egress_selectors.is_empty(),
+            "{path}: expected at least one Egress NetworkPolicy to exist at all"
+        );
+
+        for doc in rendered.split("\n---") {
+            if !(doc.contains("kind: Deployment") || doc.contains("kind: Job")) {
+                continue;
+            }
+            let name = top_level_name(doc);
+            if E2E_EXTERNAL_FIXTURES.contains(&name) {
+                continue;
+            }
+            let pod_labels = pod_template_labels(doc).unwrap_or_else(|| {
+                panic!("{path}: could not find pod template labels for {name:?}")
+            });
+            let selected = egress_selectors
+                .iter()
+                .any(|sel| selector_matches(sel, &pod_labels));
+            assert!(
+                selected,
+                "{path}: {name:?} (pod labels {pod_labels:?}) is not selected by any NetworkPolicy with Egress in policyTypes -- Kubernetes semantics leave its egress completely unrestricted"
+            );
         }
     }
 }

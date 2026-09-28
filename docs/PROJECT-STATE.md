@@ -675,8 +675,9 @@ channel). Other branches may add risks concurrently against the same base
     production-shaped cluster. e2e rolls out the same `deploy/base` with
     a two-line diff from production (image refs, the Corefile's
     `forward` upstream) as the closest available substitute.
-74. **`restricted-dns` has no egress NetworkPolicy of its own (found
-    during this review, not fixed here).** Every `NetworkPolicy` in
+74. **RESOLVED** (gap-closure follow-up, branch `gap/install`).
+    `restricted-dns` has no egress NetworkPolicy of its own (found
+    during this review, not fixed here). Every `NetworkPolicy` in
     `deploy/base/networkpolicy.yaml` that names `app: restricted-dns` does
     so only as a destination in some other pod's egress rule
     (`kubeclaw-workload-egress`, `coordinator-egress`) — no policy's
@@ -691,6 +692,19 @@ channel). Other branches may add risks concurrently against the same base
     `coordinator-egress`/`coordinator-egress-apiserver` and
     `broker-dns-egress`/`broker-dns-egress-apiserver` already use) — this
     is accepted as an open item, not closed by this milestone.
+    Closed by adding `NetworkPolicy/restricted-dns-egress` +
+    `CiliumNetworkPolicy/restricted-dns-egress-apiserver`
+    (`deploy/base/restricted-dns.yaml`), scoped to the apiserver only (no
+    DNS/port-53 clause — `restricted-dns` forwards nothing). Guarded by a
+    new general assertion, `e2e/tests/install_render.rs`'s
+    `every_workload_is_selected_by_an_egress_networkpolicy`, which renders
+    both `deploy/overlays/production` and `e2e/manifests` and fails if
+    *any* Deployment/Job pod template is unselected by an Egress
+    NetworkPolicy (mutation-checked: deleting the new policy makes it
+    fail with exactly this pod). Three e2e-only fixture Deployments
+    (`echo-upstream`, `fake-llm`, `fake-public-dns` — off-cluster stand-ins
+    with no `kubeclaw.io/*` labels, never part of the trust-tier model)
+    are explicitly exempted in that test and were not touched.
 
 ### Matrix bot provisioning runbook (M16)
 
