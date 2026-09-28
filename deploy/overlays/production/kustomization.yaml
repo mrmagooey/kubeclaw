@@ -1,0 +1,34 @@
+namespace: kubeclaw
+resources:
+  - ../../base
+  - postgres-pvc.yaml
+transformers:
+  - patches.yaml
+images:
+  - name: kubeclaw-broker
+    newName: REGISTRY/kubeclaw-broker   # operator sets this (docs/INSTALL.md)
+    newTag: CHANGEME                     # a real registry tag or digest — never :e2e
+  - name: kubeclaw-coordinator
+    newName: REGISTRY/kubeclaw-coordinator
+    newTag: CHANGEME
+replacements:
+  - source:
+      kind: Namespace
+      fieldPath: metadata.name
+    targets:
+      - select:
+          kind: Deployment
+          name: coordinator
+        fieldPaths:
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_NAMESPACE].value
+      - select:
+          kind: Deployment
+          name: coordinator
+        fieldPaths:
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_ANTHROPIC_BASE_URL].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_MATRIX_VERIFY_URL].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_OIDC_ISSUER].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_OIDC_JWKS_URL].value
+        options:
+          delimiter: "."
+          index: 1

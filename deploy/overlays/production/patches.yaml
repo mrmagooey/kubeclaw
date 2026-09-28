@@ -1,0 +1,44 @@
+# NOTE: kustomize's `patches:` field (with `path:`) only supports one
+# target per referenced file -- there is no way to point one `patches:`
+# entry at an external file holding three different-target JSON6902
+# patches. `transformers:` + multi-document `PatchTransformer` (this file)
+# is the mechanism that does support it; each `---`-separated document is
+# self-describing (own target), so one file still holds all three patches.
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: broker-imagepullpolicy
+target:
+  kind: Deployment
+  name: broker
+patch: |-
+  - op: replace
+    path: /spec/template/spec/containers/0/imagePullPolicy
+    value: IfNotPresent
+---
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: coordinator-imagepullpolicy
+target:
+  kind: Deployment
+  name: coordinator
+patch: |-
+  - op: replace
+    path: /spec/template/spec/containers/0/imagePullPolicy
+    value: IfNotPresent
+---
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: postgres-pvc
+target:
+  kind: Deployment
+  name: postgres
+patch: |-
+  - op: remove
+    path: /spec/template/spec/volumes/0/emptyDir
+  - op: add
+    path: /spec/template/spec/volumes/0/persistentVolumeClaim
+    value:
+      claimName: postgres-data

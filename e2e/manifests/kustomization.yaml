@@ -9,6 +9,14 @@ resources:
   - channel-web.yaml
   - fake-public-dns.yaml
 patches:
+  - target:
+      kind: Namespace
+      name: kubeclaw
+    patch: |-
+      - op: add
+        path: /metadata/labels
+        value:
+          kubeclaw.io/e2e: "true"
   - path: broker-catalog-patch.yaml
     target:
       kind: ConfigMap
