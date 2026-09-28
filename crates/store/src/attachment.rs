@@ -29,15 +29,30 @@ pub async fn insert_blob(
     size: i64,
     bytes: &[u8],
 ) -> anyhow::Result<BlobRow> {
+    // Fix round 1: `size` is intentionally never bound below -- the stored
+    // size is always `octet_length(bytes)`, derived from what is actually
+    // written, not trusted from the caller (a future caller, or a Task 2
+    // streaming-reader bug, could otherwise claim an undersized `size` while
+    // storing an oversized `bytes` value and sail past the 5 MiB ceiling
+    // CHECK). Kept as a parameter for the interface contract Task 2/3 build
+    // against; the one legitimate reason a caller's `size` can legitimately
+    // disagree with `bytes.len()` is exactly the dedupe path this function
+    // already handles (a stale re-presentation of an already-stored blob's
+    // metadata), which this derivation makes moot rather than rejects.
+    let _ = size;
+    // Still binds `bytes` even though `ON CONFLICT DO NOTHING` may discard
+    // it -- checking `fetch_owned_blob` first and skipping the `INSERT` on a
+    // hit would reopen a TOCTOU window between that check and this insert
+    // (another dedupe racing in between), so the wire cost of resending an
+    // already-stored payload is the accepted trade-off.
     sqlx::query(
         "INSERT INTO blob (channel_instance_id, sha256, mime, size, bytes) \
-         VALUES ($1, $2, $3, $4, $5) \
+         VALUES ($1, $2, $3, octet_length($4), $4) \
          ON CONFLICT (channel_instance_id, sha256) DO NOTHING",
     )
     .bind(channel_instance_id)
     .bind(sha256)
     .bind(mime)
-    .bind(size)
     .bind(bytes)
     .execute(pool)
     .await?;
@@ -100,12 +115,50 @@ pub async fn fetch_blob_bytes(
     Ok(row.map(|(bytes,)| bytes))
 }
 
+/// Fix round 1 (code-quality review): `bind_attachments` raced
+/// `sweep_orphaned_blobs` -- between the caller's ownership check
+/// (`fetch_owned_blob`, a bare `SELECT`) and this function's own
+/// `message_attachment` insert, a concurrent sweep could see the blob as
+/// still-unreferenced and delete it, turning the insert into a bare FK
+/// violation that `bind_attachments` had no way to distinguish from any
+/// other database error. `bind_attachments` now returns this instead: the
+/// referenced blob was gone (already swept, or never existed) by the time
+/// its row was locked. Downcastable from the `anyhow::Error` the function
+/// returns, same convention as `registry::InUse`/`identity::UnknownUsername`
+/// -- callers (Task 3's turn loop) match `e.downcast_ref::<BlobGone>()` to
+/// turn this into a clean turn error instead of propagating a raw
+/// `sqlx::Error`.
+#[derive(Debug)]
+pub struct BlobGone(pub String);
+
+impl std::fmt::Display for BlobGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "blob {:?} is no longer available (swept or never uploaded)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for BlobGone {}
+
 /// A6: binds `message_id` to every attachment it references, `ord`
 /// tracking each one's position in `content`'s reference-block array.
 /// Takes an open transaction (not a `PgPool`) so the caller
 /// (`conversation::append_user_message_with_attachments`) can commit the
 /// message row and its bindings atomically -- a crash between the two
 /// must never happen.
+///
+/// Fix round 1: before inserting each `message_attachment` row, locks its
+/// `blob` row with `SELECT ... FOR UPDATE` in the SAME transaction. A
+/// concurrent `sweep_orphaned_blobs`'s `DELETE` blocks on that lock until
+/// this transaction commits or rolls back -- by commit time the row is
+/// genuinely referenced, so the sweep's `NOT EXISTS` check (which it
+/// re-evaluates after acquiring its own lock) correctly skips it. If the
+/// row is already gone (swept in the race window before this lock, or
+/// never existed), this returns `BlobGone` instead of letting a bare FK
+/// violation propagate.
 pub async fn bind_attachments(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     message_id: i64,
@@ -113,6 +166,16 @@ pub async fn bind_attachments(
     sha256_list: &[String],
 ) -> anyhow::Result<()> {
     for (ord, sha256) in sha256_list.iter().enumerate() {
+        let locked: Option<(String,)> = sqlx::query_as(
+            "SELECT sha256 FROM blob WHERE channel_instance_id = $1 AND sha256 = $2 FOR UPDATE",
+        )
+        .bind(channel_instance_id)
+        .bind(sha256)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if locked.is_none() {
+            return Err(BlobGone(sha256.clone()).into());
+        }
         sqlx::query(
             "INSERT INTO message_attachment (message_id, channel_instance_id, sha256, ord) \
              VALUES ($1, $2, $3, $4)",

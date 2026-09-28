@@ -3,6 +3,7 @@
 
 use kubeclaw_store::attachment::{
     bind_attachments, fetch_blob_bytes, fetch_owned_blob, insert_blob, sweep_orphaned_blobs,
+    BlobGone,
 };
 use kubeclaw_store::conversation::{
     append_user_message_with_attachments, load_or_create_conversation,
@@ -216,4 +217,116 @@ async fn bind_attachments_records_ord_in_the_given_order() {
     .await
     .unwrap();
     assert_eq!(ords, vec![(SHA_A.to_string(), 0), (sha_b, 1)]);
+}
+
+/// Fix round 1 regression test: `bind_attachments` racing a blob that is
+/// ALREADY gone by lock time (standing in for a `sweep_orphaned_blobs` that
+/// won the race and deleted it first) must surface a distinguishable
+/// `BlobGone`, not a bare FK-violation error, and must not leave a
+/// `message_attachment` row behind. Positive control in the same test:
+/// binding a still-live blob on the same message succeeds.
+#[tokio::test]
+async fn bind_attachments_returns_blob_gone_for_an_already_swept_blob_and_leaves_no_row() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-race").await;
+    insert_blob(&pool, "chan-race", SHA_A, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let sha_b = "b".repeat(64);
+    insert_blob(&pool, "chan-race", &sha_b, "image/png", 3, b"def")
+        .await
+        .unwrap();
+    // Stand in for a sweep that already won the race against SHA_A: delete
+    // its blob row directly (it has no message_attachment reference yet, so
+    // this is exactly what sweep_orphaned_blobs would have done to it past
+    // the grace period).
+    sqlx::query("DELETE FROM blob WHERE channel_instance_id = $1 AND sha256 = $2")
+        .bind("chan-race")
+        .bind(SHA_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let conv = load_or_create_conversation(&pool, "chan-race", "conv-3")
+        .await
+        .unwrap();
+    // Inserted directly against the pool (committed immediately), not
+    // inside either `bind_attachments` transaction below -- the first of
+    // those two transactions gets rolled back, and a message row created
+    // inside it would vanish along with it, invalidating the positive
+    // control that reuses the same message_id afterward.
+    let message_id: i64 = sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content) VALUES ($1, 'user', '[]'::jsonb) RETURNING id",
+    )
+    .bind(conv.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let err = bind_attachments(&mut tx, message_id, "chan-race", &[SHA_A.to_string()])
+        .await
+        .expect_err("binding an already-gone blob must fail, not silently succeed");
+    assert!(
+        err.downcast_ref::<BlobGone>().is_some(),
+        "the error must be downcastable to the dedicated BlobGone type, got: {err:?}"
+    );
+    tx.rollback().await.unwrap();
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM message_attachment WHERE message_id = $1")
+            .bind(message_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows, 0,
+        "a failed bind must leave no message_attachment row"
+    );
+
+    // Positive control: the same operation against the STILL-LIVE sha_b
+    // succeeds.
+    let mut tx = pool.begin().await.unwrap();
+    bind_attachments(
+        &mut tx,
+        message_id,
+        "chan-race",
+        std::slice::from_ref(&sha_b),
+    )
+    .await
+    .expect("binding a live blob must succeed");
+    tx.commit().await.unwrap();
+    let ords: Vec<(String,)> =
+        sqlx::query_as("SELECT sha256 FROM message_attachment WHERE message_id = $1")
+            .bind(message_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ords, vec![(sha_b,)]);
+}
+
+/// Fix round 1 regression test: `insert_blob` never trusts a caller-claimed
+/// `size` that disagrees with the actual byte length -- the stored (and
+/// returned) size is always derived from `bytes.len()` via SQL
+/// `octet_length(bytes)`, matching migration 0021's `CHECK (size =
+/// octet_length(bytes))`. This is what keeps the 5 MiB ceiling CHECK honest
+/// against a future caller (or a Task 2 streaming-reader bug) that computes
+/// `size` and `bytes` inconsistently.
+#[tokio::test]
+async fn insert_blob_derives_size_from_the_actual_bytes_not_the_caller_claimed_value() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-size").await;
+    // Deliberately wrong `size` (999) alongside 3 real bytes.
+    let row = insert_blob(&pool, "chan-size", SHA_A, "image/png", 999, b"abc")
+        .await
+        .expect("insert_blob must not reject a mismatched size -- it derives its own");
+    assert_eq!(
+        row.size, 3,
+        "stored size must be bytes.len(), never the caller's claimed size"
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT size FROM blob WHERE sha256 = $1")
+        .bind(SHA_A)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 3);
 }
