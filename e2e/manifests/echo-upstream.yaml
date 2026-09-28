@@ -18,6 +18,11 @@ spec:
       containers:
         - name: go-httpbin
           image: mccutchen/go-httpbin:v2.15.0
+          # -max-body-size caps request AND response bodies (default 1 MiB).
+          # turn.rs's OOM test needs a ~19 MiB `/drip` response to push
+          # tool-http-get past an 8Mi memory limit. `/bytes/{n}` and
+          # `/stream-bytes/{n}` stay hard-capped at 100 KiB regardless.
+          command: ["/bin/go-httpbin", "-max-body-size", "33554432"]
           ports:
             - containerPort: 8080
           readinessProbe:

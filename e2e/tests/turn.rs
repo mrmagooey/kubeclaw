@@ -510,7 +510,9 @@ fn a_transient_429_from_the_llm_is_retried_and_the_turn_still_completes() -> Res
 // upstream response body into memory, and that body's size is controlled
 // by the upstream this test points it at, not by the tool. Pointed at
 // `echo-upstream`'s go-httpbin (already deployed, `echo-passthrough`
-// catalog entry) and its standard `/bytes/{n}` endpoint under a tiny
+// catalog entry) and its `/drip?numbytes={n}` endpoint (NOT `/bytes/{n}`,
+// which go-httpbin hard-caps at 100 KiB; `/drip` is bounded only by the
+// `-max-body-size` echo-upstream.yaml raises to 32 MiB) under a tiny
 // container memory limit, this reliably OOMKills the Job with no new tool
 // image and no product change -- `tool.resources` is spliced verbatim into
 // the Job's container `resources` (`build_job_spec`, crates/coordinator/
@@ -577,7 +579,8 @@ fn an_oom_killed_tool_jobs_result_names_the_memory_kill_and_its_job_is_reaped() 
     let client = reqwest::blocking::Client::new();
 
     // ---- the OOM case ----
-    let oom_directive = format!("CALL_TOOL:{oom_tool}:{{\"path\":\"/bytes/20000000\"}}");
+    let oom_directive =
+        format!("CALL_TOOL:{oom_tool}:{{\"path\":\"/drip?numbytes=20000000&duration=0\"}}");
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&serde_json::json!({
