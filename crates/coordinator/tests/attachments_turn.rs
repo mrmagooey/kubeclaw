@@ -15,7 +15,8 @@ use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::{
-    run_turn, OutboundSink, TurnContext, TurnDeps, TURN_ERROR_MESSAGE,
+    run_turn, AttachmentNotOwned, AudioTranscriptionUnavailable, OutboundSink, TurnContext,
+    TurnDeps, TURN_ERROR_MESSAGE,
 };
 use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
 use kubeclaw_proto::channel::AttachmentRef;
@@ -255,10 +256,11 @@ async fn an_inbound_referencing_another_instances_blob_is_rejected_control_the_o
     let sink_b = Arc::new(RecordingSink::default());
     // Scripted with a REAL reply, not an empty script: an empty script
     // would make an ownership bypass indistinguishable from a correct
-    // rejection, since both end up producing `TURN_ERROR_MESSAGE` (a
+    // rejection, since both end up producing the same wire text (a
     // bypassed turn would hit "no more scripted turns" instead of the
-    // ownership bail, and still report the same generic error text) --
-    // exactly the false-negative this mutation check exists to catch.
+    // ownership rejection, and -- pre fix-round-1 -- both collapsed to the
+    // same generic `TURN_ERROR_MESSAGE` anyway) -- exactly the
+    // false-negative this mutation check exists to catch.
     let llm_b = Arc::new(FakeLlm::scripted(vec![text_reply(
         "should never be reached",
     )]));
@@ -286,7 +288,12 @@ async fn an_inbound_referencing_another_instances_blob_is_rejected_control_the_o
         .unwrap()
         .clone()
         .expect("send_end was called");
-    assert_eq!(ended_b.1.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert_eq!(
+        ended_b.1.as_deref(),
+        Some(AttachmentNotOwned.to_string().as_str()),
+        "the channel must get AttachmentNotOwned's clear, wire-safe text, not the generic \
+         TURN_ERROR_MESSAGE (fix round 1)"
+    );
     assert!(
         llm_b.requests().is_empty(),
         "an ownership-rejected turn must never reach the LLM at all"
@@ -569,9 +576,18 @@ async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
         .unwrap();
 
     let sink = Arc::new(RecordingSink::default());
+    // Scripted with a REAL reply, not an empty script: an empty script
+    // would make a deleted A10 guard indistinguishable from a correct
+    // rejection (fix round 1, spec review finding #2) -- both would
+    // otherwise reach `deps.llm.complete()` and fail on "no more scripted
+    // turns", producing wire text a naive assertion couldn't tell apart
+    // from a genuine rejection.
+    let llm = Arc::new(FakeLlm::scripted(vec![text_reply(
+        "should never be reached",
+    )]));
     let deps = test_deps(
         pool.clone(),
-        Arc::new(FakeLlm::scripted(vec![])),
+        llm.clone(),
         no_capabilities(),
         None,
         sink.clone(),
@@ -594,7 +610,16 @@ async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
         .unwrap()
         .clone()
         .expect("send_end was called");
-    assert_eq!(ended.1.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert_eq!(
+        ended.1.as_deref(),
+        Some(AudioTranscriptionUnavailable.to_string().as_str()),
+        "A10's exact wire text must reach the channel, not the generic TURN_ERROR_MESSAGE \
+         (fix round 1)"
+    );
+    assert!(
+        llm.requests().is_empty(),
+        "an audio turn with no on_attachment hook must never reach the LLM"
+    );
 
     // Positive control: the SAME audio attachment, with a working
     // on_attachment capability registered, completes normally -- proving

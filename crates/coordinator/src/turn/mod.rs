@@ -712,7 +712,7 @@ async fn run_turn_body(
                     sha256 = ?sha256,
                     "rejecting inbound: attachment not owned by this channel instance"
                 );
-                anyhow::bail!("attachment ownership check failed");
+                return Err(AttachmentNotOwned.into());
             }
         }
     }
@@ -800,7 +800,7 @@ async fn run_turn_body(
                             sha256 = %gone.0,
                             "rejecting turn: attachment blob is gone (swept or never uploaded)"
                         );
-                        anyhow::anyhow!("attachment blob is no longer available")
+                        AttachmentGone.into()
                     }
                     None => e,
                 }
@@ -844,7 +844,7 @@ async fn run_turn_body(
         if owned_blobs.iter().any(|b| b.mime.starts_with("audio/"))
             && attachment_injected.is_empty()
         {
-            anyhow::bail!("audio attachments need a transcription capability; none is enabled");
+            return Err(AudioTranscriptionUnavailable.into());
         }
         injected_context.extend(attachment_injected);
     }
@@ -1109,6 +1109,22 @@ pub async fn run_turn(
                 // above, for the anonymous fail-closed case specifically --
                 // never a numeric retry-after that was never real.
                 AnonymousQuotaDenied.to_string()
+            } else if e.downcast_ref::<AudioTranscriptionUnavailable>().is_some() {
+                // Fix round 1 (spec review finding #1): A10's exact wire
+                // text must reach the channel, same distinguishability rule
+                // as the quota types above -- it names no internal detail,
+                // only the caller's own missing capability.
+                AudioTranscriptionUnavailable.to_string()
+            } else if e.downcast_ref::<AttachmentNotOwned>().is_some() {
+                // Fix round 1: A5's rejection, wire-safe and deliberately
+                // vague about which of "never uploaded" / "owned by
+                // another instance" it was -- the sha256 itself stays in
+                // the log line at the rejection site, never echoed here.
+                AttachmentNotOwned.to_string()
+            } else if e.downcast_ref::<AttachmentGone>().is_some() {
+                // Fix round 1: `BlobGone`, translated at the raise site --
+                // same reasoning as `AttachmentNotOwned` above.
+                AttachmentGone.to_string()
             } else {
                 TURN_ERROR_MESSAGE.to_string()
             };
@@ -1183,5 +1199,61 @@ impl std::fmt::Display for AnonymousQuotaDenied {
 }
 
 impl std::error::Error for AnonymousQuotaDenied {}
+
+/// (fix round 1, spec review finding #1) A10's exact wire text (spec
+/// `docs/specs/2026-09-27-v2-attachments.md` A10) must reach the channel
+/// verbatim, not collapse into `TURN_ERROR_MESSAGE` -- same
+/// distinguishability rule `QuotaExceeded` already established for a
+/// caller-actionable, non-leaking condition. Raised in place of the bare
+/// `anyhow::bail!` this type replaces at the audio-no-hook check
+/// (`run_turn_body`, A10).
+#[derive(Debug)]
+pub struct AudioTranscriptionUnavailable;
+
+impl std::fmt::Display for AudioTranscriptionUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "audio attachments need a transcription capability; none is enabled"
+        )
+    }
+}
+
+impl std::error::Error for AudioTranscriptionUnavailable {}
+
+/// (fix round 1) A5's ownership rejection, as its own type -- the channel
+/// gets a clear, actionable message instead of `TURN_ERROR_MESSAGE`, never
+/// the attacker-supplied sha256 itself (that stays in the `tracing::warn!`
+/// line at the rejection site, Debug-escaped, per `channel_instance =
+/// ?ctx.channel_instance, sha256 = ?sha256`). Deliberately vague about
+/// WHY -- "not found" covers both "never uploaded" and "uploaded by a
+/// different instance" -- the wire is not the place to teach a prober
+/// which case it hit.
+#[derive(Debug)]
+pub struct AttachmentNotOwned;
+
+impl std::fmt::Display for AttachmentNotOwned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attachment not found for this channel")
+    }
+}
+
+impl std::error::Error for AttachmentNotOwned {}
+
+/// (fix round 1) `kubeclaw_store::attachment::BlobGone`, translated to a
+/// wire-safe, user-actionable message at the point it is caught -- sibling
+/// to `AttachmentNotOwned` above, same reasoning: never echoes the sha256
+/// on the wire (it is logged separately, Debug-escaped, at the catch
+/// site).
+#[derive(Debug)]
+pub struct AttachmentGone;
+
+impl std::fmt::Display for AttachmentGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attachment no longer available; please re-upload")
+    }
+}
+
+impl std::error::Error for AttachmentGone {}
 
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
