@@ -452,6 +452,18 @@ struct SeedFixtureArgs {
     /// `--grant-tool` cannot name (a capability, a credential, ...).
     #[arg(long = "grant")]
     grant: Vec<String>,
+    /// `<name>:<json>`, repeatable. Overrides the `resources` JSONB column
+    /// (default `{}`, matching every tool this fixture registers before
+    /// this flag existed) for a tool already named in a `--register-tool`
+    /// entry -- e.g. `oom_http_get:{"limits":{"memory":"16Mi"}}` to give one
+    /// fixture tool a tiny memory limit. `k8s.rs`'s `build_job_spec` splices
+    /// this column straight into the Job's container `resources` verbatim
+    /// (an unvalidated JSONB passthrough), so this is a real k8s resource
+    /// limit, not a simulated one. `name` never contains ':' (tool_manifest's
+    /// own naming rule, `^[a-z0-9_]+$`), so a single first-':' split is
+    /// enough even though the JSON value itself may contain many.
+    #[arg(long = "register-tool-resources")]
+    register_tool_resources: Vec<String>,
 }
 
 struct ParsedTool {
@@ -471,6 +483,30 @@ fn parse_register_tool(spec: &str) -> anyhow::Result<ParsedTool> {
         name: name.to_string(),
         image: image.to_string(),
         credential_id: credential_id.to_string(),
+    })
+}
+
+struct ParsedToolResources {
+    name: String,
+    resources_json: String,
+}
+
+/// `name` split off the first `:`; everything after is the JSON value
+/// verbatim (it may itself contain many `:`, e.g. `{"limits":{"memory":
+/// "16Mi"}}`). Validated as real JSON here, at parse time -- a malformed
+/// fixture argument must fail loudly with the CLI's own error path, not
+/// surface later as an opaque Postgres `invalid input syntax for type
+/// json` from deep inside a transaction.
+fn parse_register_tool_resources(spec: &str) -> anyhow::Result<ParsedToolResources> {
+    let (name, json) = spec
+        .split_once(':')
+        .with_context(|| format!("--register-tool-resources must be name:json, got {spec:?}"))?;
+    serde_json::from_str::<serde_json::Value>(json).with_context(|| {
+        format!("--register-tool-resources value for '{name}' is not valid JSON: {json:?}")
+    })?;
+    Ok(ParsedToolResources {
+        name: name.to_string(),
+        resources_json: json.to_string(),
     })
 }
 
@@ -510,6 +546,11 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .register_capability
         .iter()
         .map(|s| parse_register_capability(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let tool_resources_overrides = args
+        .register_tool_resources
+        .iter()
+        .map(|s| parse_register_tool_resources(s))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let pool = PgPoolOptions::new()
@@ -633,15 +674,24 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .context("inserting identity")?;
 
     for tool in &register_tools {
+        // Named override (--register-tool-resources) if this tool has one,
+        // else the same `{}` every fixture-registered tool got before that
+        // flag existed.
+        let resources_json = tool_resources_overrides
+            .iter()
+            .find(|r| r.name == tool.name)
+            .map(|r| r.resources_json.as_str())
+            .unwrap_or("{}");
         sqlx::query(
             "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, '{}'::jsonb, 30, false) \
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, false) \
              ON CONFLICT (name) DO NOTHING",
         )
         .bind(&tool.name)
         .bind(&tool.image)
         .bind(format!("e2e fixture tool {}", tool.name))
         .bind(vec![tool.credential_id.clone()])
+        .bind(resources_json)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
@@ -785,6 +835,34 @@ mod tests {
     fn parse_register_tool_rejects_a_spec_with_too_few_colons() {
         assert!(parse_register_tool("only-one-part").is_err());
         assert!(parse_register_tool("name:image-no-credential").is_err());
+    }
+
+    #[test]
+    fn parse_register_tool_resources_splits_name_first_and_keeps_the_json_value_verbatim() {
+        let parsed = parse_register_tool_resources(r#"oom_http_get:{"limits":{"memory":"16Mi"}}"#)
+            .expect("valid spec");
+        assert_eq!(parsed.name, "oom_http_get");
+        assert_eq!(parsed.resources_json, r#"{"limits":{"memory":"16Mi"}}"#);
+    }
+
+    #[test]
+    fn parse_register_tool_resources_rejects_a_spec_with_no_colon() {
+        assert!(parse_register_tool_resources("only-name").is_err());
+    }
+
+    #[test]
+    fn parse_register_tool_resources_rejects_malformed_json() {
+        assert!(parse_register_tool_resources("name:not-json").is_err());
+    }
+
+    /// Positive control for the test above: a real JSON value (even a
+    /// trivial one) must still parse -- proves the rejection above is about
+    /// the value being invalid JSON, not about this function rejecting
+    /// everything.
+    #[test]
+    fn parse_register_tool_resources_accepts_an_empty_json_object() {
+        let parsed = parse_register_tool_resources("name:{}").expect("valid spec");
+        assert_eq!(parsed.resources_json, "{}");
     }
 
     #[test]

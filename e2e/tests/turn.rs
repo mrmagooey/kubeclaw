@@ -499,3 +499,197 @@ fn a_transient_429_from_the_llm_is_retried_and_the_turn_still_completes() -> Res
     );
     Ok(())
 }
+
+// ---------- test 5: a Job OOMKilled by its own memory limit ----------
+//
+// Architecture spec §7.2's other Job-level failure mode, alongside test 3's
+// timeout: "Job timeout / OOM | Tool error to the model with stderr tail;
+// Job reaped." `tool-http-get`'s own code has no large allocation of its
+// own (`do_get`, reference/tool-http-get/src/main.rs, is a single small
+// HTTP round trip) -- but `resp.text().await` there buffers the ENTIRE
+// upstream response body into memory, and that body's size is controlled
+// by the upstream this test points it at, not by the tool. Pointed at
+// `echo-upstream`'s go-httpbin (already deployed, `echo-passthrough`
+// catalog entry) and its standard `/bytes/{n}` endpoint under a tiny
+// container memory limit, this reliably OOMKills the Job with no new tool
+// image and no product change -- `tool.resources` is spliced verbatim into
+// the Job's container `resources` (`build_job_spec`, crates/coordinator/
+// src/jobs/k8s.rs), an unvalidated JSONB passthrough, so a fixture tool
+// registered with `{"limits":{"memory":"8Mi"}}` gets a real k8s memory
+// limit today.
+//
+// Sizing (chosen to OOM deterministically without depending on this
+// binary's own baseline RSS, which this test cannot measure without
+// running against a live cluster -- see the dispatch that asked for this
+// test): the OOM body is 20_000_000 bytes (~19.07 MiB) against an 8Mi
+// (~8.39 MB) limit -- more than double the limit in raw bytes alone, before
+// counting this tiny static binary's own baseline footprint or `Vec`
+// reallocation overhead while buffering, so crossing the limit mid-read is
+// certain unless the baseline footprint alone already exceeded 8Mi (it
+// does not: distroless-static Rust binaries this small typically sit in
+// the low single-digit MiB at idle). The positive control's limit (64Mi)
+// is chosen the same way in the other direction: even a generous baseline
+// estimate plus a `/get`-sized body (already proven small and successful
+// by test 1 above) leaves enormous headroom under 64Mi.
+#[test]
+fn an_oom_killed_tool_jobs_result_names_the_memory_kill_and_its_job_is_reaped() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let pid = std::process::id();
+    let oom_tool = format!("oom_http_get_{pid}");
+    let ok_tool = format!("ok_http_get_{pid}");
+    let channel_instance_id = format!("http-e2e-oom-{pid}");
+
+    let credential = seed_e2e_fixture_with_tool_resources(
+        &channel_instance_id,
+        &format!("oom-user-{pid}"),
+        &[oom_tool.as_str(), ok_tool.as_str()],
+        &[
+            (
+                oom_tool.as_str(),
+                "tool-http-get:e2e",
+                "echo-passthrough",
+                r#"{"limits":{"memory":"8Mi"}}"#,
+            ),
+            (
+                ok_tool.as_str(),
+                "tool-http-get:e2e",
+                "echo-passthrough",
+                r#"{"limits":{"memory":"64Mi"}}"#,
+            ),
+        ],
+    )?;
+    let credential_file = write_credential_file(&format!("oom-{pid}"), &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        &channel_instance_id,
+        &credential_file,
+    )?;
+
+    let jobs_before = job_names()?;
+    let secrets_before = secret_names()?;
+
+    let client = reqwest::blocking::Client::new();
+
+    // ---- the OOM case ----
+    let oom_directive = format!("CALL_TOOL:{oom_tool}:{{\"path\":\"/bytes/20000000\"}}");
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": format!("conv-oom-{pid}"),
+            "text": oom_directive,
+            "idempotency_key": format!("turn-oom-{pid}")
+        }))
+        // Same budget as test 3's timed-out case: tool.timeout_seconds (30)
+        // + TIMEOUT_SLACK (15s), plus headroom for the turn's own
+        // quota/authorize/LLM round trips and this HTTP hop -- though an
+        // OOM kill is expected to resolve far sooner than a real timeout
+        // would, since the kernel kills the container the moment it
+        // crosses its cgroup memory limit rather than waiting out a
+        // deadline.
+        .timeout(Duration::from_secs(90))
+        .send()
+        .context("POST /message (oom case) failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading SSE body (oom case)")?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .unwrap_or_else(|| panic!("oom-tool turn produced no SSE events at all: {body}"));
+    assert_eq!(
+        done["done"], true,
+        "oom-tool turn didn't complete: {events:#?}"
+    );
+    // Spec §7.2: the turn continues (a tool-level error, not a turn-level
+    // one) and the model sees the memory kill named, not a bare exit code
+    // -- exactly what `interpret_completion`'s unit tests and
+    // `run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continues`
+    // (crates/coordinator/tests/turn_loop.rs) already pin at the
+    // unit/integration tiers; this is the same claim proven end to end
+    // against a real Kubernetes Job.
+    let text = done["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("OOMKilled") && text.to_lowercase().contains("memory"),
+        "expected the turn to report the tool as killed for memory, got: {text:?}"
+    );
+
+    // "Job reaped" (spec §7.2), the same claim and the same technique test
+    // 3 already uses: the turn only completes once `K8sJobRunner::run` has
+    // already returned, at which point `JobCleanupGuard`'s detached cleanup
+    // task has already been spawned -- poll briefly for it to finish.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let new_jobs: Vec<String> = job_names()?
+            .into_iter()
+            .filter(|j| !jobs_before.contains(j))
+            .collect();
+        let new_secrets: Vec<String> = secret_names()?
+            .into_iter()
+            .filter(|s| !secrets_before.contains(s))
+            .collect();
+        if new_jobs.is_empty() && new_secrets.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "the OOM-killed tool's Job and/or token Secret were never reaped: \
+                 leftover jobs={new_jobs:?}, leftover secrets={new_secrets:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    // ---- positive control: same tool image, a generous limit, a small
+    // body -- must succeed. Proves the OOM case above is really about the
+    // tiny memory limit crossed against a large body, not that this image
+    // or this fixture path is simply broken. ----
+    let ok_directive = format!("CALL_TOOL:{ok_tool}:{{\"path\":\"/get\"}}");
+    let resp = client
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user",
+            "conversation": format!("conv-ok-{pid}"),
+            "text": ok_directive,
+            "idempotency_key": format!("turn-ok-{pid}")
+        }))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message (positive control) failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading SSE body (positive control)")?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .unwrap_or_else(|| panic!("positive-control turn produced no SSE events at all: {body}"));
+    assert_eq!(
+        done["done"], true,
+        "positive-control turn didn't complete: {events:#?}"
+    );
+    let text = done["text"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains("OOMKilled"),
+        "the positive control (generous memory limit, small body) must not \
+         OOM -- got: {text:?}"
+    );
+    assert!(
+        text.contains("tool result received:") && text.to_lowercase().contains("url"),
+        "the positive control's reply doesn't look like a real successful tool \
+         result: {text:?}"
+    );
+
+    Ok(())
+}
