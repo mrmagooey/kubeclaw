@@ -14,10 +14,12 @@
 // manifests applied (fake-public-dns, echo-upstream, restricted-dns,
 // broker-dns, and the external-echo/rebind-probe catalog entries in
 // e2e/manifests/broker-catalog-patch.yaml), and must run with
-// `--test-threads=1` (see e2e/tests/egress.rs's own header reasoning,
-// which applies identically here: this suite's setup restarts shared
-// broker/coordinator Deployments and assumes serial execution against one
-// shared cluster).
+// `--test-threads=1` -- the same per-file `OnceLock`-cached bring-up
+// pattern `turn.rs`/`capability.rs` use (not `egress.rs`'s stronger
+// cross-process `acquire_bringup_lock`, which this file does not need or
+// replicate): this suite's setup restarts shared broker/coordinator
+// Deployments and assumes serial execution against one shared cluster,
+// per the documented assumption at `e2e/cluster-up.sh:392`.
 mod support;
 
 use std::sync::OnceLock;
@@ -217,13 +219,26 @@ fn a_non_broker_pod_cannot_query_broker_dns_but_the_broker_can() {
 
 /// Mutation check 1/3 (spec §4): remove broker-dns-ingress and confirm
 /// `a_non_broker_pod_cannot_query_broker_dns_but_the_broker_can`'s own
-/// positive control (the broker itself reaching broker-dns, exercised via
-/// `external_echo_round_trips_through_broker_dns_and_fake_public_dns`)
-/// now ALSO fails -- proving the NetworkPolicy, not luck, is what made it
-/// pass. Run manually:
+/// NEGATIVE assertion (currently expecting the unlabelled probe pod's
+/// `nslookup` to be denied) now FAILS instead -- because
+/// `broker-dns-ingress` is the *only* NetworkPolicy selecting `broker-dns`
+/// for Ingress (deploy/base/broker-dns.yaml), deleting it makes
+/// `broker-dns` default-allow, so the same probe that was previously
+/// denied now resolves `broker.kubeclaw-e2e.svc.cluster.local`
+/// successfully and the test's `assert!` flips to failing. (NOT
+/// `external_echo_round_trips_through_broker_dns_and_fake_public_dns`:
+/// that test only exercises the broker's own path, which
+/// `broker-dns-ingress`'s `from: podSelector: {app: broker}` clause
+/// already allows unconditionally -- removing the policy can only widen
+/// who *else* may reach `broker-dns`, it cannot break a path that was
+/// never gated by this policy in the first place, so that test cannot
+/// flip from this mutation.) Run manually:
 ///   kubectl -n kubeclaw-e2e delete networkpolicy broker-dns-ingress
-///   cd e2e && cargo test --test install_e2e -- --ignored external_echo_round_trips
-/// confirm it now fails, then:
+///   cd e2e && cargo test --test install_e2e a_non_broker_pod_cannot_query_broker_dns_but_the_broker_can -- --exact
+/// (selects exactly that one, non-ignored test -- confirmed via
+/// `cargo test --test install_e2e <name> -- --exact --list`) and confirm
+/// it now fails (the probe's `nslookup` output now contains "Address"),
+/// then:
 ///   kubectl apply -k e2e/manifests
 /// to restore it.
 #[test]
@@ -234,9 +249,11 @@ fn mutation_check_broker_dns_ingress_policy_is_load_bearing() {}
 /// restricted-dns instead of broker-dns:
 ///   kubectl -n kubeclaw-e2e patch deployment broker --type=json -p \
 ///     '[{"op":"replace","path":"/spec/template/spec/dnsConfig/nameservers/0","value":"10.96.0.53"}]'
-/// and confirm `external_echo_round_trips_through_broker_dns_and_fake_public_dns`
-/// now fails (restricted-dns has no `forward`, so upstream.example.test no
-/// longer resolves at all). Restore with:
+///   cd e2e && cargo test --test install_e2e external_echo_round_trips_through_broker_dns_and_fake_public_dns -- --exact
+/// (selects exactly that one, non-ignored test -- confirmed via
+/// `cargo test --test install_e2e <name> -- --exact --list`) and confirm
+/// it now fails (restricted-dns has no `forward`, so upstream.example.test
+/// no longer resolves at all). Restore with:
 ///   kubectl -n kubeclaw-e2e patch deployment broker --type=json -p \
 ///     '[{"op":"replace","path":"/spec/template/spec/dnsConfig/nameservers/0","value":"10.96.0.54"}]'
 #[test]
@@ -246,11 +263,20 @@ fn mutation_check_broker_dns_repoint_is_load_bearing() {}
 /// Mutation check 3/3: revert Task 1's I10 filter (temporarily restore the
 /// pre-Task-1 `Err(e) => opaque_error(BAD_GATEWAY, ...)` branch in
 /// `crates/broker/src/proxy.rs`, with no `is_resolver_denied` check at
-/// all), rebuild the broker image, redeploy, and confirm
-/// `rebind_probe_is_denied_with_external_echo_as_the_positive_control`
-/// now fails (rebind-probe would reach echo-upstream's internal ClusterIP
-/// and succeed with a 200, or at best a generic 502, instead of the
-/// expected 403 with a `decision=denied` audit line).
+/// all), rebuild the broker image, redeploy, and confirm:
+///   cd e2e && cargo test --test install_e2e rebind_probe_is_denied_with_external_echo_as_the_positive_control -- --exact
+/// (selects exactly that one, non-ignored test -- confirmed via
+/// `cargo test --test install_e2e <name> -- --exact --list`) now fails
+/// (rebind-probe would reach echo-upstream's internal ClusterIP and
+/// succeed with a 200, or at best a generic 502, instead of the expected
+/// 403 with a `decision=denied` audit line). Restore with:
+///   git checkout -- crates/broker/src/proxy.rs
+/// (or otherwise re-apply the `is_resolver_denied` branch this reverted),
+/// then rebuild the broker's `:e2e` image the same way `cluster-up.sh`
+/// originally built it and redeploy:
+///   kubectl -n kubeclaw-e2e rollout restart deployment/broker
+/// waiting for the rollout the same way `bring_up_broker_and_coordinator`
+/// (e2e/tests/support/mod.rs) does before trusting the cluster again.
 #[test]
 #[ignore = "requires rebuilding and redeploying the broker image with I10 reverted -- run manually per this test's own doc comment"]
 fn mutation_check_i10_resolver_filter_is_load_bearing() {}
