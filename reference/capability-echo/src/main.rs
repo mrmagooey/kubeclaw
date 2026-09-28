@@ -31,6 +31,27 @@ use tokio::sync::RwLock;
 /// image (spec S1), so there is no real context to inject here.
 const HOOK_CONTEXT: &str = "reference-capability-echo: on_turn_pre context";
 
+/// Fixed text `kubeclaw/on_attachment` returns, naming the FIRST
+/// attachment it was handed (mimeType + decoded byte length) -- the same
+/// "prove real bytes actually arrived" role `HOOK_CONTEXT` plays for
+/// `on_turn_pre`, just with content this reference capability didn't
+/// choose, so the echoed values must trace back to the real payload.
+fn on_attachment_echo(arguments: &Value) -> String {
+    let first = arguments["attachments"]
+        .as_array()
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or(json!({}));
+    let mime_type = first["mimeType"].as_str().unwrap_or("unknown");
+    let data = first["data"].as_str().unwrap_or("");
+    use base64::Engine;
+    let decoded_len = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map(|b| b.len())
+        .unwrap_or(0);
+    format!("echo attachment {mime_type} {decoded_len}")
+}
+
 struct Config {
     /// The broker origin this capability fetches its verify-only key set
     /// from at startup, e.g. `http://broker.kubeclaw-e2e.svc.cluster.local:8443`.
@@ -169,6 +190,11 @@ fn tools_list_result() -> Value {
                 "name": "kubeclaw/on_turn_pre",
                 "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
+            },
+            {
+                "name": "kubeclaw/on_attachment",
+                "description": "Reserved hook (architecture spec S6.3): receives inline attachment content. Never offered to the model as a callable tool.",
+                "inputSchema": {"type": "object"}
             }
         ]
     })
@@ -194,6 +220,10 @@ fn handle_tools_call(params: &Value, principal: &str) -> Result<Value, String> {
         }
         "kubeclaw/on_turn_pre" => Ok(json!({
             "content": [{"type": "text", "text": HOOK_CONTEXT}],
+            "isError": false,
+        })),
+        "kubeclaw/on_attachment" => Ok(json!({
+            "content": [{"type": "text", "text": on_attachment_echo(&arguments)}],
             "isError": false,
         })),
         other => Err(format!("unknown tool: {other}")),
@@ -326,6 +356,19 @@ mod tests {
         let params = json!({"name": "kubeclaw/on_turn_pre", "arguments": {"anything": 1}});
         let result = handle_tools_call(&params, "someone").unwrap();
         assert_eq!(result["content"][0]["text"], HOOK_CONTEXT);
+        assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn on_attachment_hook_echoes_the_first_attachments_mime_and_decoded_length() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"twelve bytes");
+        let params = json!({
+            "name": "kubeclaw/on_attachment",
+            "arguments": {"attachments": [{"type": "audio", "data": b64, "mimeType": "audio/wav"}]}
+        });
+        let result = handle_tools_call(&params, "principal").unwrap();
+        assert_eq!(result["content"][0]["text"], "echo attachment audio/wav 12");
         assert_eq!(result["isError"], false);
     }
 

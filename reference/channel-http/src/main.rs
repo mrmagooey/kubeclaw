@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::sse::{Event, Sse},
     routing::{get, post},
@@ -33,6 +33,12 @@ struct Config {
     http_bind: String,
     max_message_bytes: u32,
     declare_streaming: bool,
+    /// A12: the coordinator's blob upload origin (e.g.
+    /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
+    /// Service DNS name in a real deployment) -- a second address from
+    /// `coordinator_addr`'s gRPC one, since the blob server is a plain
+    /// HTTP listener on a different port, not part of the gRPC stream.
+    blob_base_url: String,
 }
 
 impl Config {
@@ -66,6 +72,8 @@ impl Config {
             declare_streaming: std::env::var("KUBECLAW_CHANNEL_DECLARE_STREAMING")
                 .map(|v| v != "false")
                 .unwrap_or(true),
+            blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
+                .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
     }
 
@@ -76,7 +84,7 @@ impl Config {
             version: env!("CARGO_PKG_VERSION").to_string(),
             features: Some(Features {
                 streaming: self.declare_streaming,
-                attachments: false,
+                attachments: true,
                 threads: false,
                 reactions: false,
                 max_message_bytes: self.max_message_bytes,
@@ -102,17 +110,86 @@ fn now_millis() -> i64 {
 /// only ever misrepresent identities within its own namespace, never escape
 /// it. signed_payload is always empty: this reference adapter declares
 /// verification: none (no provider signature to forward).
-fn build_inbound(conversation: &str, user: &str, text: &str, idempotency_key: &str) -> Inbound {
+fn build_inbound(
+    conversation: &str,
+    user: &str,
+    text: &str,
+    idempotency_key: &str,
+    attachments: Vec<kubeclaw_proto::channel::AttachmentRef>,
+) -> Inbound {
     Inbound {
         conversation_ref: conversation.to_string(),
         native_identity: user.to_string(),
         text: text.to_string(),
-        attachments: vec![],
+        attachments,
         reply_to: String::new(),
         idempotency_key: idempotency_key.to_string(),
         ts: now_millis(),
         signed_payload: Vec::new(),
     }
+}
+
+#[derive(Deserialize)]
+struct AttachmentUpload {
+    mime: String,
+    data_base64: String,
+}
+
+/// A12: uploads one attachment's decoded bytes to the coordinator's blob
+/// server, using the SAME per-instance credential this adapter already
+/// presents on its gRPC stream (A3) -- read fresh from `credential_file`
+/// each call, matching this adapter's existing reconnect-time re-read
+/// convention rather than caching it.
+async fn upload_attachment(
+    http: &reqwest::Client,
+    blob_base_url: &str,
+    instance_id: &str,
+    credential: &str,
+    upload: &AttachmentUpload,
+) -> Result<kubeclaw_proto::channel::AttachmentRef, (StatusCode, String)> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&upload.data_base64)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("attachment data_base64 is not valid base64: {e}"),
+            )
+        })?;
+    let resp = http
+        .post(format!("{blob_base_url}/v1/blobs"))
+        .header("x-kubeclaw-instance", instance_id)
+        .header("authorization", format!("Bearer {credential}"))
+        .header("content-type", &upload.mime)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("uploading attachment to the coordinator failed: {e}"),
+            )
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            format!("coordinator rejected attachment upload: {body}"),
+        ));
+    }
+    let json: serde_json::Value = resp.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("coordinator blob response was not valid JSON: {e}"),
+        )
+    })?;
+    Ok(kubeclaw_proto::channel::AttachmentRef {
+        uri: json["uri"].as_str().unwrap_or_default().to_string(),
+        mime: json["mime"].as_str().unwrap_or_default().to_string(),
+        size: json["size"].as_u64().unwrap_or(0),
+        sha256: json["sha256"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 // ---------- idempotency ----------
@@ -249,6 +326,7 @@ struct AppState {
     outbox_tx: mpsc::Sender<Outbox>,
     turns: Arc<TurnBinder>,
     idempotency: Arc<IdempotencyCache>,
+    http: reqwest::Client,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +335,8 @@ struct MessageRequest {
     conversation: String,
     text: String,
     idempotency_key: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentUpload>,
 }
 
 type EventStream = BoxStream<'static, Result<Event, Infallible>>;
@@ -306,6 +386,28 @@ async fn post_message(
         IdemState::New => {}
     }
 
+    let credential = std::fs::read_to_string(&state.cfg.credential_file)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("reading credential file failed: {e}"),
+            )
+        })?
+        .trim()
+        .to_string();
+    let mut attachment_refs = Vec::with_capacity(req.attachments.len());
+    for upload in &req.attachments {
+        let a = upload_attachment(
+            &state.http,
+            &state.cfg.blob_base_url,
+            &state.cfg.instance_id,
+            &credential,
+            upload,
+        )
+        .await?;
+        attachment_refs.push(a);
+    }
+
     let (tx, mut rx) = mpsc::channel::<TurnEvent>(32);
     state.turns.register_waiter(tx);
 
@@ -314,6 +416,7 @@ async fn post_message(
         &req.user,
         &req.text,
         &req.idempotency_key,
+        attachment_refs,
     );
     state
         .outbox_tx
@@ -535,10 +638,14 @@ async fn main() {
         outbox_tx,
         turns,
         idempotency: Arc::new(IdempotencyCache::default()),
+        http: reqwest::Client::new(),
     });
 
     let app = Router::new()
-        .route("/message", post(post_message))
+        .route(
+            "/message",
+            post(post_message).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/healthz", get(healthz))
         .with_state(state);
 
@@ -621,10 +728,19 @@ mod tests {
 
     #[test]
     fn native_identity_is_never_namespaced() {
-        let inbound = build_inbound("C1", "U123", "hello", "k1");
+        let inbound = build_inbound("C1", "U123", "hello", "k1", vec![]);
         assert_eq!(inbound.native_identity, "U123");
         assert!(!inbound.native_identity.contains(':'));
         assert!(inbound.signed_payload.is_empty());
+    }
+
+    #[test]
+    fn a_message_request_with_no_attachments_field_deserialises_to_an_empty_vec() {
+        let req: MessageRequest = serde_json::from_str(
+            r#"{"user":"u","conversation":"c","text":"hi","idempotency_key":"k"}"#,
+        )
+        .unwrap();
+        assert!(req.attachments.is_empty());
     }
 
     #[tokio::test]
