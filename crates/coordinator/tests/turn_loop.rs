@@ -1,8 +1,9 @@
 use futures::stream;
+use kubeclaw_broker::KeyRing;
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{
-    CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
+    AnthropicProvider, CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
 };
 use kubeclaw_coordinator::turn::tools::BuiltinTool;
 use kubeclaw_coordinator::turn::{
@@ -824,6 +825,166 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         error.as_deref(),
         Some(TURN_ERROR_MESSAGE),
         "the terminal error must be the fixed generic message, not the LLM's own failure reason, got {error:?}"
+    );
+}
+
+/// Builds a full deps/ctx pair against a real `AnthropicProvider` pointed at
+/// `broker_uri` instead of a real broker -- shared by the two retry tests
+/// below, which differ only in what the mock server does.
+async fn deps_and_ctx_with_anthropic_provider(
+    pool: &PgPool,
+    broker_uri: &str,
+    channel_instance: &str,
+    turn_id: &str,
+) -> (TurnDeps, TurnContext, Arc<RecordingSink>) {
+    let user = insert_user(pool, &format!("{channel_instance}-user")).await;
+    insert_channel(pool, channel_instance).await;
+    grant_role(pool, "user", &user.0.to_string(), "invoke", "tool:*").await;
+    grant_role(
+        pool,
+        "channel_instance",
+        channel_instance,
+        "invoke",
+        "tool:*",
+    )
+    .await;
+
+    let conv = load_or_create_conversation(pool, channel_instance, "thread-1")
+        .await
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(
+        AnthropicProvider::new(broker_uri.to_string()).with_keyring(KeyRing::generate("k1")),
+    );
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm,
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink.clone(),
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: user,
+        channel_instance: channel_instance.to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId(turn_id.to_string()),
+    };
+    (deps, ctx, sink)
+}
+
+/// A turn-loop-level proof, through a REAL `AnthropicProvider` (not
+/// `FakeLlm`), that `AnthropicProvider::complete`'s bounded retry
+/// (architecture spec §7.2) lets a turn recover from a transient 429
+/// instead of surfacing it as a turn error -- the mock server plays the
+/// broker's role, same as `anthropic.rs`'s own `broker_tests`, but this
+/// exercises the retry through the whole turn loop, not just `complete()`
+/// in isolation.
+#[tokio::test]
+async fn run_turn_completes_normally_after_a_transient_429_from_the_llm() {
+    let (pool, _container) = test_pool().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/anthropic/v1/messages"))
+        .respond_with(wiremock::ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let body = concat!(
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":",
+        "{\"type\":\"text_delta\",\"text\":\"hi after retry\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+    );
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/anthropic/v1/messages"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let (deps, ctx, sink) =
+        deps_and_ctx_with_anthropic_provider(&pool, &server.uri(), "chan-retry-ok", "t-retry-ok")
+            .await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hello".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error");
+
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end must be called");
+    assert!(
+        error.is_none(),
+        "a turn whose LLM call recovers via retry must not end in a turn error, got {error:?}"
+    );
+    assert_eq!(
+        text, "hi after retry",
+        "the turn must complete with the reply the retried request actually got"
+    );
+}
+
+/// The other side of the same retry: when every attempt fails (the mock
+/// never recovers), the turn loop's existing "turn error to the channel"
+/// path (already proven by `run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails`
+/// above, for a provider that fails without any HTTP status at all) still
+/// fires once `AnthropicProvider::complete` exhausts its retries and
+/// returns `Err` -- proving the retry's exhaustion path composes with that
+/// pre-existing guarantee rather than bypassing it.
+#[tokio::test]
+async fn run_turn_sends_a_terminal_error_when_the_llm_retries_are_exhausted() {
+    let (pool, _container) = test_pool().await;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/anthropic/v1/messages"))
+        .respond_with(wiremock::ResponseTemplate::new(529))
+        .mount(&server)
+        .await;
+
+    let (deps, ctx, sink) = deps_and_ctx_with_anthropic_provider(
+        &pool,
+        &server.uri(),
+        "chan-retry-exhausted",
+        "t-retry-exhausted",
+    )
+    .await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hello".to_string())),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn itself must not error -- the LLM failure surfaces via send_end, not `?`");
+
+    let (text, error) = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end must be called even when every retry is exhausted");
+    assert_eq!(text, "", "no partial text was ever produced");
+    assert_eq!(
+        error.as_deref(),
+        Some(TURN_ERROR_MESSAGE),
+        "an LLM outage that outlasts every retry must still end in the fixed generic turn \
+         error, got {error:?}"
     );
 }
 
