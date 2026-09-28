@@ -2,15 +2,26 @@ namespace: kubeclaw
 resources:
   - ../../base
   - postgres-pvc.yaml
-transformers:
-  - patches.yaml
+patches:
+  - path: broker-imagepullpolicy-patch.yaml
+    target:
+      kind: Deployment
+      name: broker
+  - path: coordinator-imagepullpolicy-patch.yaml
+    target:
+      kind: Deployment
+      name: coordinator
+  - path: postgres-pvc-patch.yaml
+    target:
+      kind: Deployment
+      name: postgres
 images:
   - name: kubeclaw-broker
     newName: REGISTRY/kubeclaw-broker   # operator sets this (docs/INSTALL.md)
     newTag: CHANGEME                     # a real registry tag or digest — never :e2e
   - name: kubeclaw-coordinator
-    newName: REGISTRY/kubeclaw-coordinator
-    newTag: CHANGEME
+    newName: REGISTRY/kubeclaw-coordinator   # operator sets this (docs/INSTALL.md)
+    newTag: CHANGEME                          # a real registry tag or digest — never :e2e
 replacements:
   - source:
       kind: Namespace

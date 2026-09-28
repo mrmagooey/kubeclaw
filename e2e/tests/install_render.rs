@@ -36,13 +36,41 @@ fn production_overlay_names_no_e2e_image_tag() {
 }
 
 #[test]
+fn positive_control_e2e_manifests_still_names_the_e2e_image_tag() {
+    // Positive control for the check above: it isn't vacuous because
+    // deploy/base's images literally carry `:e2e` and e2e/manifests
+    // doesn't override `images:` -- so the e2e render must still show it.
+    let rendered = kustomize("e2e/manifests");
+    assert!(
+        rendered.contains(":e2e"),
+        "expected the base's :e2e image tag in the e2e render"
+    );
+}
+
+#[test]
 fn production_overlay_uses_ifnotpresent_not_never() {
     let rendered = kustomize("deploy/overlays/production");
     assert!(
         !rendered.contains("imagePullPolicy: Never"),
         "found imagePullPolicy: Never in the production render"
     );
-    assert!(rendered.contains("imagePullPolicy: IfNotPresent"));
+    assert!(
+        rendered.contains("imagePullPolicy: IfNotPresent"),
+        "expected imagePullPolicy: IfNotPresent in the production render"
+    );
+}
+
+#[test]
+fn positive_control_e2e_manifests_still_uses_never_pull_policy() {
+    // Positive control for the check above: it isn't vacuous because
+    // deploy/base carries `imagePullPolicy: Never` unconditionally and
+    // e2e/manifests doesn't patch it away -- so the e2e render must still
+    // show it.
+    let rendered = kustomize("e2e/manifests");
+    assert!(
+        rendered.contains("imagePullPolicy: Never"),
+        "expected imagePullPolicy: Never in the e2e render"
+    );
 }
 
 #[test]
@@ -65,7 +93,10 @@ fn production_overlay_carries_no_fixture_kind_or_name() {
 #[test]
 fn production_overlay_mounts_a_pvc_for_postgres_not_an_emptydir() {
     let rendered = kustomize("deploy/overlays/production");
-    assert!(rendered.contains("claimName: postgres-data"));
+    assert!(
+        rendered.contains("claimName: postgres-data"),
+        "expected postgres's volume to carry claimName: postgres-data in the production render"
+    );
     assert!(
         !rendered.contains("emptyDir"),
         "postgres still mounts an emptyDir in the production render"
@@ -148,7 +179,10 @@ fn the_brokers_nameserver_is_broker_dns_and_no_other_workload_points_at_it() {
 #[test]
 fn the_base_renders_into_a_namespace_other_than_kubeclaw_e2e_with_no_stray_string() {
     let rendered = kustomize("deploy/overlays/production");
-    assert!(rendered.contains("namespace: kubeclaw\n") || rendered.contains("namespace: kubeclaw"));
+    assert!(
+        rendered.contains("namespace: kubeclaw"),
+        "expected the production render's objects to carry namespace: kubeclaw"
+    );
     assert!(
         !rendered.contains("kubeclaw-e2e"),
         "found the literal string 'kubeclaw-e2e' in the production render -- spec delta #5's RBAC-subject-namespace bug class"
@@ -200,40 +234,110 @@ fn production_and_e2e_broker_dns_corefiles_differ_only_in_the_forward_line() {
     );
 }
 
-/// Integration level (spec §4): confirms the API server actually accepts
-/// the production overlay's objects, not just that kustomize can render
-/// them. Runs against the live e2e cluster's `kubeclaw` namespace,
-/// created idempotently for this purpose (dry-run=server still requires
-/// the target namespace to exist -- NamespaceLifecycle admission rejects
-/// otherwise). --dry-run=server never persists anything past this call.
+/// RAII guard for `production_overlay_passes_a_server_side_dry_run`'s
+/// `kubeclaw` namespace: deletes it on drop -- including on assertion
+/// panic, since `Drop` still runs during unwind -- but only if this test
+/// run is the one that created it. If `kubeclaw` already existed before
+/// this test ran (another test run, or an operator's own install on this
+/// shared cluster), this must not delete a namespace it doesn't own.
+struct NamespaceGuard {
+    created_by_this_run: bool,
+}
+
+impl Drop for NamespaceGuard {
+    fn drop(&mut self) {
+        if self.created_by_this_run {
+            let _ = Command::new("kubectl")
+                .args([
+                    "delete",
+                    "namespace",
+                    "kubeclaw",
+                    "--ignore-not-found",
+                    "--wait=false",
+                ])
+                .output();
+        }
+    }
+}
+
+// Integration level (spec §4): confirms the API server actually accepts
+// the production overlay's objects, not just that kustomize can render
+// them. Runs against the live e2e cluster's `kubeclaw` namespace,
+// created idempotently for this purpose (dry-run=server still requires
+// the target namespace to exist -- NamespaceLifecycle admission rejects
+// otherwise). --dry-run=server never persists anything past this call,
+// and `NamespaceGuard` above cleans up the namespace itself afterwards
+// (fix round 1: leaving it behind forever was the earlier defect --
+// this cluster's own hygiene practice already treats accumulating
+// leftover namespaces as a real problem, not a harmless one).
+//
+// The namespace name is kept as the fixed literal `kubeclaw` rather than
+// a per-run unique scratch namespace: kustomize bakes `namespace:
+// kubeclaw` into every rendered object at render time (this overlay's
+// own `kustomization.yaml`), so a differently-named namespace would
+// require rewriting that baked-in string before piping into `kubectl
+// apply` -- real extra work for marginal benefit, since this test is not
+// run concurrently by multiple callers and needs no per-run isolation.
+//
+// Note on pinned Service ClusterIPs (10.96.0.53/.54, deploy/base/
+// restricted-dns.yaml and broker-dns.yaml): confirmed from Kubernetes
+// source, not assumed, that a server-side dry-run does NOT reject an
+// already-allocated ClusterIP. Both allocator generations skip the
+// "is this IP already taken" check specifically under dry-run:
+// - legacy bitmap allocator (pkg/registry/core/service/ipallocator/
+//   bitmap.go, `func (r *Range) allocate`): "if dryRun { // Don't
+//   bother to check whether the IP is actually free. It's racy and
+//   not worth the effort to plumb any further. return nil }" -- this
+//   runs *before* the real `r.alloc.Allocate(offset)` call that would
+//   return `ErrAllocated`.
+// - current IPAddress-object-based allocator (pkg/registry/core/
+//   service/ipallocator/ipallocator.go, `func (a *Allocator)
+//   allocateService`): same shape -- `if dryRun { return nil }` runs
+//   before `a.createIPAddress(...)`, after only an in-range check.
+// Both only validate the requested IP falls within the CIDR
+// (`ErrNotInRange`); neither ever calls into the code path that would
+// detect a collision with an already-allocated IP. So this test's
+// pinned ClusterIPs colliding with the live e2e install's own
+// restricted-dns/broker-dns Services is not a real risk here, and the
+// rendered YAML is piped into the dry-run unmodified (no ClusterIP
+// stripping needed).
 #[test]
 fn production_overlay_passes_a_server_side_dry_run() {
-    let ns_create = Command::new("kubectl")
-        .args([
-            "create",
-            "namespace",
-            "kubeclaw",
-            "--dry-run=client",
-            "-o",
-            "yaml",
-        ])
+    let already_existed = Command::new("kubectl")
+        .args(["get", "namespace", "kubeclaw"])
         .output()
-        .expect("failed to spawn kubectl create namespace");
-    let apply_ns = Command::new("kubectl")
-        .args(["apply", "-f", "-"])
-        .stdin(std::process::Stdio::piped())
-        .spawn();
-    // Idempotent: if `kubeclaw` already exists on this shared cluster
-    // (another test run, or an operator's own install), this is a no-op.
-    if let Ok(mut child) = apply_ns {
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&ns_create.stdout)
-            .unwrap();
-        child.wait().ok();
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _guard = NamespaceGuard {
+        created_by_this_run: !already_existed,
+    };
+
+    if !already_existed {
+        let ns_create = Command::new("kubectl")
+            .args([
+                "create",
+                "namespace",
+                "kubeclaw",
+                "--dry-run=client",
+                "-o",
+                "yaml",
+            ])
+            .output()
+            .expect("failed to spawn kubectl create namespace");
+        let apply_ns = Command::new("kubectl")
+            .args(["apply", "-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn();
+        if let Ok(mut child) = apply_ns {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&ns_create.stdout)
+                .unwrap();
+            child.wait().ok();
+        }
     }
 
     let rendered = kustomize("deploy/overlays/production");
