@@ -50,7 +50,7 @@ test harness; registering a tool manifest against production Postgres with
 anything other than a `repo@sha256:...` reference is rejected at insert
 time. Push each tool image and record its digest (`docker push` prints it,
 or `docker inspect --format '{{index .RepoDigests 0}}'`) before registering
-it via `kubeclaw-admin registry` (step 10).
+it via `kubeclaw-admin registry` (step 11).
 
 ## 2. Set the image refs
 
@@ -169,6 +169,35 @@ migrate` step to run by hand. Broker and coordinator Pods sit
 (`postgres-credentials`, `broker-credentials`, `broker-signing-key`) all
 exist.
 
+**Checkpoint — wait for everything to actually come up before continuing.**
+Steps 8, 10 and 11 below all implicitly depend on the coordinator having
+finished migrating and the broker having loaded its catalog/keyring, so
+confirm all five Deployments converge before moving on:
+
+```bash
+kubectl -n kubeclaw rollout status deployment/postgres --timeout=120s
+kubectl -n kubeclaw rollout status deployment/restricted-dns --timeout=60s
+kubectl -n kubeclaw rollout status deployment/broker-dns --timeout=60s
+kubectl -n kubeclaw rollout status deployment/broker --timeout=120s
+kubectl -n kubeclaw rollout status deployment/coordinator --timeout=120s
+```
+
+`postgres`, `restricted-dns` and `broker-dns` depend on nothing but the
+apply itself and should converge quickly. If `broker` or `coordinator`
+does not converge within its timeout, check, in order: (1) steps 5-6's
+three Secrets exist with the exact key names each manifest expects
+(`kubectl get secret -n kubeclaw`, `kubectl describe pod -n kubeclaw
+deploy/broker` for the specific mount error); (2) the pinned ClusterIPs
+(step 3) actually fall inside your cluster's real Service CIDR — a
+mismatch here is the classic fails-closed-but-hard-to-diagnose failure:
+the broker either refuses to start (bad `KUBECLAW_INTERNAL_RANGES`) or
+starts but can never resolve anything (a `dnsConfig.nameservers` IP that
+isn't actually `restricted-dns`/`broker-dns`'s real address on this
+cluster); (3) step 3's three values (`restricted-dns`'s IP, `broker-dns`'s
+IP, `KUBECLAW_INTERNAL_RANGES`) are self-consistent with each other and
+with the real cluster — `kubectl logs -n kubeclaw deploy/broker` names the
+first startup failure directly if there is one.
+
 ## 8. Populate the catalog
 
 `deploy/base/broker.yaml`'s `broker-catalog` ConfigMap ships empty
@@ -227,7 +256,23 @@ a ClusterIP directly, or a name that happens to resolve into
 compromised or misconfigured broker-dns forward from being used to rebind
 a catalogued external name onto Postgres or the apiserver.
 
-## 10. Register manifests and mint credentials
+## 10. Seed the admin account (mandatory, no default — spec §8)
+
+`kubeclaw-store` talks to Postgres directly and has no in-cluster Service
+of its own to port-forward to other than Postgres itself:
+
+```bash
+kubectl port-forward -n kubeclaw svc/postgres 5432:5432 &
+DATABASE_URL="postgres://kubeclaw:<password from step 5>@localhost:5432/kubeclaw" \
+  kubeclaw-store seed --admin-username admin --admin-password-stdin <<<"$(openssl rand -base64 24)"
+```
+
+Do this first, before step 11's `kubeclaw-admin login` — there is no admin
+account (and no way to authenticate to the admin surface at all) until this
+runs. There is no default credential; skipping this step leaves the
+install with no way to administer it.
+
+## 11. Register manifests and mint credentials
 
 Port-forward the coordinator's admin surface (`deploy/base/coordinator.yaml`
 only exposes it as a `ClusterIP` Service — there is no LoadBalancer/
@@ -243,7 +288,7 @@ Log in once and export the session token (or pass `--token` per command):
 
 ```bash
 export KUBECLAW_ADMIN_URL=http://127.0.0.1:9002
-kubeclaw-admin login --username admin --password-stdin <<<"<admin password from step 11>"
+kubeclaw-admin login --username admin --password-stdin <<<"<admin password from step 10>"
 export KUBECLAW_ADMIN_TOKEN=<token printed above>
 ```
 
@@ -283,22 +328,6 @@ kubeclaw-admin channel-token mint \
 names.) Seed the token into the Secret that channel instance's manifest
 expects, the same way as `broker-signing-key`.
 
-## 11. Seed the admin account (mandatory, no default — spec §8)
-
-`kubeclaw-store` talks to Postgres directly and has no in-cluster Service
-of its own to port-forward to other than Postgres itself:
-
-```bash
-kubectl port-forward -n kubeclaw svc/postgres 5432:5432 &
-DATABASE_URL="postgres://kubeclaw:<password from step 5>@localhost:5432/kubeclaw" \
-  kubeclaw-store seed --admin-username admin --admin-password-stdin <<<"$(openssl rand -base64 24)"
-```
-
-Do this before step 10's `kubeclaw-admin login` — there is no admin
-account (and no way to authenticate to the admin surface at all) until this
-runs. There is no default credential; skipping this step leaves the
-install with no way to administer it.
-
 ## 12. Verify
 
 ```bash
@@ -323,6 +352,34 @@ through the broker for a Host entry you've registered and confirm it
 succeeds, and confirm a request for a Host entry that resolves internally
 (or any literal internal IP) is refused with `decision=denied` in the
 broker's audit log (§9 above).
+
+**The other half of the guarantee — a workload still cannot resolve an
+external name.** Everything above proves what the broker *can* do; it
+proves nothing about what a T1-T3 workload (or the coordinator) still
+*cannot* do, which is the actual property architecture spec §3.2 exists to
+guarantee, and the one most likely to silently regress (a Corefile typo, a
+NetworkPolicy edit that widens T1-T3 egress) without ever touching the
+broker's own logs. Prove it with a disposable probe pod, negative and
+positive control from the same pod (mirrors `e2e/tests/install_e2e.rs`'s
+own `a_t3_pod_cannot_resolve_upstream_example_test_but_can_resolve_the_broker`):
+
+```bash
+kubectl run install-dns-probe -n kubeclaw --rm -i --restart=Never \
+  --image=busybox:1.36 -- sh -c \
+  'echo PROBE-RAN; \
+   nslookup example.com 10.96.0.53; echo EXIT-EXTERNAL=$?; \
+   nslookup broker.kubeclaw.svc.cluster.local 10.96.0.53; echo EXIT-INTERNAL=$?'
+```
+
+Querying `restricted-dns` (`10.96.0.53`, or your patched value from step 3)
+directly, the same way every T1-T3 pod's `dnsConfig.nameservers` does: the
+`example.com` lookup must fail (non-zero exit, no `Name:` answer line) —
+`restricted-dns`'s Corefile has no `forward` clause at all — while the
+`broker.kubeclaw.svc.cluster.local` lookup from the *same* pod, *same*
+invocation, must succeed (its `kubernetes` plugin still answers
+cluster-internal names). If the external lookup instead succeeds, treat it
+as a hard failure: it means a workload pod has an exfiltration path this
+milestone's entire DNS-tier design exists to close.
 
 ## Open items carried from the design
 
