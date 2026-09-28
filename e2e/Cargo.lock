@@ -1072,6 +1072,7 @@ name = "kubeclaw-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chrono",
  "kubeclaw-broker",
  "kubeclaw-channel-irc",
