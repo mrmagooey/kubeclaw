@@ -638,7 +638,9 @@ pub async fn spawn_test_broker_with(
         secrets: Arc::new(crate::proxy::FileSecretStore {
             base_dir: std::env::temp_dir(),
         }),
-        http: crate::proxy::hardened_client_builder().build().unwrap(),
+        http: crate::proxy::hardened_client_builder(&[], None)
+            .build()
+            .unwrap(),
         internal_ranges: vec![],
         api_server: None,
         resolver,

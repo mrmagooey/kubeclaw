@@ -1,7 +1,8 @@
 use kubeclaw_store::identity::{
-    link_identity, oidc_source, reconcile_groups, unlink_identity, EmptyField, InvalidProvider,
-    LinkOutcome, SOURCE_LOCAL,
+    add_member, link_identity, oidc_source, reconcile_groups, remove_member, unlink_identity,
+    AddMemberOutcome, EmptyField, InvalidProvider, LinkOutcome, SOURCE_LOCAL,
 };
+use kubeclaw_store::rbac::{put_role, Permission};
 use kubeclaw_store::{resolve_principal, run_migrations, PrincipalId};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -854,5 +855,287 @@ async fn linking_an_empty_username_is_rejected() {
             .await
             .expect("resolve"),
         None
+    );
+}
+
+// ---------- add_member/remove_member TOCTOU-safety (S3-T2 code-quality
+// review, Important finding) ----------
+//
+// `identity::add_member`/`remove_member`'s own doc comments claim, at
+// length, "TOCTOU-safety, generalising `rbac::create_binding`'s pattern to
+// 'possibly more than one role'" -- but until now nothing actually proved
+// it live. This codebase already has the established pattern for exactly
+// this claim on the single-lock case: `crates/store/tests/rbac_bindings.rs
+// ::create_binding_checks_the_permissions_as_of_the_lock_not_a_stale_read`
+// and `crates/store/tests/rbac_roles.rs::
+// delete_role_checks_the_permissions_as_of_the_lock_not_a_stale_read` (hold
+// the advisory lock on a second connection, widen the permission set
+// *uncommitted*, poll `pg_locks` for a genuinely-blocked waiter, commit,
+// assert the spawned call saw the WIDENED set). The two tests below adapt
+// that exact pattern to `add_member`'s/`remove_member`'s own lock, which is
+// new surface the single-lock precedent tests cannot exercise: `group:
+// <name>` first (uncontended here, since nothing else touches it), then a
+// LOOP over every currently-bound role's `role:<name>` lock -- this is
+// what actually gets contended and proven below.
+
+/// Seeds a role carrying exactly `(verb, resource)`, bound directly to the
+/// group named `group_name` (creating the group if it does not exist yet,
+/// mirroring `rbac::create_binding`'s own group-upsert arm) -- a
+/// fixture-level shortcut, since these tests are about `add_member`/
+/// `remove_member`'s lock-then-check ordering, not role/binding
+/// administration in their own right.
+async fn seed_role_bound_to_group(
+    pool: &PgPool,
+    role_name: &str,
+    verb: &str,
+    resource: &str,
+    group_name: &str,
+) {
+    put_role(
+        pool,
+        role_name,
+        &[Permission {
+            verb: verb.to_string(),
+            resource: resource.to_string(),
+        }],
+    )
+    .await
+    .expect("put_role");
+    let role_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
+        .bind(role_name)
+        .fetch_one(pool)
+        .await
+        .expect("role id");
+    let group_id: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "group" (name) VALUES ($1)
+           ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id"#,
+    )
+    .bind(group_name)
+    .fetch_one(pool)
+    .await
+    .expect("insert group");
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'group', $2)",
+    )
+    .bind(role_id)
+    .bind(group_id.to_string())
+    .execute(pool)
+    .await
+    .expect("bind role to group");
+}
+
+/// Polls `pg_locks` for a NOT-granted advisory-lock row -- direct proof a
+/// concurrently-spawned call is genuinely blocked waiting on an advisory
+/// lock, not merely slow to reach the assertion. Shared shape with
+/// `rbac_bindings.rs`'s identical inline loop; kept as a private per-file
+/// helper here too rather than factored into a shared test-support module,
+/// matching this crate's own stated convention (`admin_groups.rs`'s doc
+/// comment: each file under `tests/` compiles as its own crate, so a few
+/// duplicated lines beat a shared module for one small helper).
+async fn wait_for_a_blocked_advisory_waiter(pool: &PgPool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// `add_member`'s TOCTOU claim, live-tested: connection A holds the EXACT
+/// `role:toctou-add-role` advisory lock `add_member`'s role-lock loop must
+/// acquire for the one role bound to `toctou-add-group`, and widens that
+/// role's permissions inside the same uncommitted transaction. The spawned
+/// `add_member` call is observed genuinely blocked (via `pg_locks`) before
+/// connection A commits and releases the lock -- proving `add_member`'s
+/// `check` closure receives the WIDENED permission set (the one committed
+/// under the lock), not a stale read taken before the lock was acquired.
+#[tokio::test]
+async fn add_member_checks_the_permissions_as_of_the_lock_not_a_stale_read() {
+    let (pool, _c) = test_pool().await;
+    seed_role_bound_to_group(
+        &pool,
+        "toctou-add-role",
+        "invoke",
+        "tool:x",
+        "toctou-add-group",
+    )
+    .await;
+    insert_named_user(&pool, "toctou-add-target").await;
+
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE name = 'toctou-add-role'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Connection A: hold the exact role:toctou-add-role advisory lock
+    // add_member's role-lock loop takes, on its own transaction, and widen
+    // the role's permissions inside that same (uncommitted) transaction.
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("role:toctou-add-role")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire the role:toctou-add-role advisory lock");
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role_id)
+    .execute(&mut *lock_tx)
+    .await
+    .expect("widen the role's permissions under the lock, uncommitted");
+
+    let seen: std::sync::Arc<std::sync::Mutex<Option<Vec<Permission>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen2 = seen.clone();
+    let pool2 = pool.clone();
+    let handle = tokio::spawn(async move {
+        add_member(
+            &pool2,
+            "toctou-add-group",
+            "toctou-add-target",
+            move |permissions| {
+                *seen2.lock().unwrap() = Some(permissions.to_vec());
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    assert!(
+        wait_for_a_blocked_advisory_waiter(&pool).await,
+        "add_member(\"toctou-add-group\", ...) must be observed blocked in pg_locks waiting on \
+         the role:toctou-add-role advisory lock while connection A still holds it"
+    );
+
+    // Commit the widening and release the lock; the spawned add_member
+    // must now proceed, load the WIDENED permissions under its own lock
+    // acquisition, and pass them to `check`.
+    lock_tx
+        .commit()
+        .await
+        .expect("commit the widened permissions and release the lock");
+    let result: anyhow::Result<AddMemberOutcome> =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("add_member must complete shortly after the lock is released")
+            .expect("task must not panic");
+    assert_eq!(
+        result.unwrap(),
+        AddMemberOutcome::Added,
+        "add_member must succeed once the lock is free"
+    );
+
+    let observed = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the check closure must have been called");
+    assert!(
+        observed
+            .iter()
+            .any(|p| p.verb == "admin" && p.resource == "admin:*"),
+        "add_member's check closure must see the WIDENED permission set (the one committed \
+         under the lock), not a stale pre-widen read: {observed:?}"
+    );
+}
+
+/// `remove_member`'s TOCTOU claim, live-tested -- the DELETE-side half of
+/// the S3-T2 correction (306c7b7) that made removal escalation-guarded the
+/// same way addition is. Identical shape to the `add_member` test above,
+/// except the target user already holds a `'local'` membership in the
+/// group before the race starts (`remove_member` removes it, rather than
+/// creating it), and the group is bound to a DIFFERENT role/name pair so
+/// the two tests' fixtures can never collide inside the same test binary.
+#[tokio::test]
+async fn remove_member_checks_the_permissions_as_of_the_lock_not_a_stale_read() {
+    let (pool, _c) = test_pool().await;
+    seed_role_bound_to_group(
+        &pool,
+        "toctou-remove-role",
+        "invoke",
+        "tool:x",
+        "toctou-remove-group",
+    )
+    .await;
+    let target = insert_named_user(&pool, "toctou-remove-target").await;
+    add_local_membership(&pool, target, "toctou-remove-group").await;
+
+    let role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE name = 'toctou-remove-role'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let mut lock_tx = pool.begin().await.expect("begin lock-holding tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind("role:toctou-remove-role")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("acquire the role:toctou-remove-role advisory lock");
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role_id)
+    .execute(&mut *lock_tx)
+    .await
+    .expect("widen the role's permissions under the lock, uncommitted");
+
+    let seen: std::sync::Arc<std::sync::Mutex<Option<Vec<Permission>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen2 = seen.clone();
+    let pool2 = pool.clone();
+    let handle = tokio::spawn(async move {
+        remove_member(
+            &pool2,
+            "toctou-remove-group",
+            "toctou-remove-target",
+            move |permissions| {
+                *seen2.lock().unwrap() = Some(permissions.to_vec());
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    assert!(
+        wait_for_a_blocked_advisory_waiter(&pool).await,
+        "remove_member(\"toctou-remove-group\", ...) must be observed blocked in pg_locks \
+         waiting on the role:toctou-remove-role advisory lock while connection A still holds it"
+    );
+
+    lock_tx
+        .commit()
+        .await
+        .expect("commit the widened permissions and release the lock");
+    let result: anyhow::Result<bool> =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("remove_member must complete shortly after the lock is released")
+            .expect("task must not panic");
+    assert!(
+        result.unwrap(),
+        "remove_member must succeed (the membership existed) once the lock is free"
+    );
+
+    let observed = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the check closure must have been called");
+    assert!(
+        observed
+            .iter()
+            .any(|p| p.verb == "admin" && p.resource == "admin:*"),
+        "remove_member's check closure must see the WIDENED permission set (the one committed \
+         under the lock), not a stale pre-widen read: {observed:?}"
     );
 }

@@ -1,0 +1,207 @@
+# broker-dns: a dedicated forwarding CoreDNS instance the broker alone
+# points its dnsConfig.nameservers at (I5). Its Corefile answers
+# cluster.local names the exact same way restricted-dns.yaml's does (the
+# `kubernetes` plugin, never forwarded -- so a name under this zone can
+# never be rebound from outside the cluster) and forwards everything
+# else to the upstream this pod's own dnsPolicy: Default gives it (the
+# node's resolver) -- the production default. The e2e overlay patches
+# ONLY the `forward` line to point at the hermetic fake-public-dns
+# fixture instead (I8); the render test (Task 4) asserts the two
+# Corefiles differ in nothing else.
+#
+# Scoped to the broker alone by NetworkPolicy (ingress: only app=broker
+# may query it) -- every other workload pod stays on restricted-dns,
+# unchanged, so the "DNS-tunnel exfiltration closes at near-zero cost"
+# property (architecture spec §3.2) still holds for T1/T2/T3.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: broker-dns-corefile
+data:
+  Corefile: |
+    .:53 {
+        errors
+        health
+        ready
+        forward . /etc/resolv.conf
+    }
+
+    cluster.local:53 {
+        errors
+        kubernetes cluster.local in-addr.arpa ip6.arpa {
+            pods insecure
+            fallthrough in-addr.arpa ip6.arpa
+        }
+    }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: broker-dns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeclaw-broker-dns
+rules:
+  - apiGroups: [""]
+    resources: ["endpoints", "services", "pods", "namespaces"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-broker-dns
+subjects:
+  - kind: ServiceAccount
+    name: broker-dns
+roleRef:
+  kind: ClusterRole
+  name: kubeclaw-broker-dns
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker-dns
+  labels:
+    app: broker-dns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: broker-dns
+  template:
+    metadata:
+      labels:
+        app: broker-dns
+    spec:
+      serviceAccountName: broker-dns
+      # Default, deliberately -- unlike restricted-dns/coordinator/
+      # broker's workload pods, this Deployment's own DNS resolution
+      # (its `forward` upstream) IS the node's default resolver in
+      # production; only the e2e overlay repoints `forward` itself
+      # (never this pod's own dnsPolicy). Quality-review fix round 1:
+      # the field itself was missing here -- with no dnsPolicy set, the
+      # real Kubernetes default is ClusterFirst (kubelet writes the
+      # cluster DNS Service's ClusterIP into /etc/resolv.conf), not
+      # Default (the node's own resolver) -- which would have silently
+      # disagreed with this comment and with the Corefile's own
+      # `forward . /etc/resolv.conf` on any cluster without a
+      # cluster-DNS add-on happening to also forward upstream.
+      dnsPolicy: Default
+      containers:
+        - name: coredns
+          image: coredns/coredns:1.11.3
+          args: ["-conf", "/etc/coredns/Corefile"]
+          ports:
+            - containerPort: 53
+              protocol: UDP
+            - containerPort: 53
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coredns
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: broker-dns-corefile
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker-dns
+  labels:
+    app: broker-dns
+spec:
+  # Pinned (spec delta #1: 10.96.0.54) so broker.yaml's dnsConfig can
+  # name it by IP -- same reasoning as restricted-dns's own pin.
+  clusterIP: 10.96.0.54
+  selector:
+    app: broker-dns
+  ports:
+    - name: dns-udp
+      port: 53
+      targetPort: 53
+      protocol: UDP
+    - name: dns-tcp
+      port: 53
+      targetPort: 53
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-dns-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: broker-dns
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-dns-egress
+spec:
+  # No destination restriction: this pod's whole job is forwarding to
+  # whatever upstream its Corefile names (the node resolver in
+  # production, fake-public-dns in e2e) -- restricted to port 53 only,
+  # same containment shape as every other egress policy in this system.
+  podSelector:
+    matchLabels:
+      app: broker-dns
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Quality-review fix round 1: broker-dns's own `kubernetes` plugin
+    # (cluster.local:53 block above) needs apiserver access to
+    # list/watch endpoints/services/pods/namespaces -- without this
+    # clause, locking egress down to port 53 only (above) denies it,
+    # same gap coordinator.yaml's own coordinator-egress documents and
+    # fixes for the coordinator. Kept here for portability to a
+    # non-Cilium CNI; see the CiliumNetworkPolicy below for what
+    # actually grants this on the cluster this e2e runs on --
+    # coordinator.yaml's own comment (deploy/base/coordinator.yaml,
+    # coordinator-egress-apiserver) has the full Task 10 finding for why
+    # a plain ipBlock rule alone is not enough under Cilium.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# Quality-review fix round 1: same fix and same reasoning as
+# coordinator.yaml's own coordinator-egress-apiserver -- see that
+# manifest's comment for the full Task 10 finding this mirrors. Adds
+# egress, never removes or replaces anything the plain NetworkPolicy
+# above grants.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: broker-dns-egress-apiserver
+spec:
+  endpointSelector:
+    matchLabels:
+      app: broker-dns
+  egress:
+    - toEntities:
+        - kube-apiserver

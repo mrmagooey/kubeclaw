@@ -1,6 +1,7 @@
 //! Identity reconciliation: mapping a verified external identity onto this
 //! system's own principals and group memberships.
 
+use crate::rbac::{valid_username, Permission};
 use crate::text::scrub_nul_str;
 use crate::PrincipalId;
 use sqlx::PgPool;
@@ -452,4 +453,558 @@ pub async fn unlink_identity(pool: &PgPool, provider: &str, subject: &str) -> an
         .execute(pool)
         .await?;
     Ok(res.rows_affected() == 1)
+}
+
+// ---------- group administration (S3-T2, docs/specs/2026-09-25-v2-registry-authz.md A22) ----------
+//
+// Groups exist and can be bound (migrations 0002/0011), but until this task
+// the only writer of `group`/`group_member` was `reconcile_groups` above --
+// a local-accounts-only install had no way to create a group or put a user
+// in one. These functions are the admin-API write path (mirroring
+// `rbac.rs`'s user/role/binding sections); `crates/coordinator/src/admin/
+// group_routes.rs` is the thin HTTP wrapper over them.
+
+/// `group.name` charset/length (S3-T2 brief: "same validator used for
+/// usernames -- reuse, don't duplicate"): calls `valid_username` itself
+/// rather than re-deriving the same character class, so the two can never
+/// silently drift apart.
+fn validate_group_name(name: &str) -> Result<(), InvalidGroupName> {
+    if valid_username(name) {
+        Ok(())
+    } else {
+        Err(InvalidGroupName(format!(
+            "{name:?} is not a valid group name (must be non-empty, lowercase alphanumeric, \
+             '_', '-', or '.' only)"
+        )))
+    }
+}
+
+/// `create_group` refused: `name` failed `validate_group_name`.
+#[derive(Debug)]
+pub struct InvalidGroupName(pub String);
+
+impl std::fmt::Display for InvalidGroupName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for InvalidGroupName {}
+
+/// A group name given to `delete_group`/`get_group_members`/`add_member`/
+/// `remove_member` has no `"group"` row. Distinct from `UnknownUsername`
+/// (this file) and `rbac::UnknownSubject`/`UnknownRole` so a caller's `match`
+/// can tell exactly which half of a two-part path (`/groups/{name}/members/
+/// {username}`) was the one that didn't resolve.
+#[derive(Debug)]
+pub struct UnknownGroup(pub String);
+
+impl std::fmt::Display for UnknownGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown group: {}", self.0)
+    }
+}
+impl std::error::Error for UnknownGroup {}
+
+/// `delete_group` refused: at least one role is still bound to this group
+/// (`role_binding.subject_kind = 'group'`). Carries every such role's name,
+/// in the order given, so the admin route can name all of them in the 409
+/// body -- an operator unbinding one at a time, re-running `delete` after
+/// each, would otherwise get a moving target with no idea how many remain.
+#[derive(Debug)]
+pub struct GroupBoundByRoles(pub Vec<String>);
+
+impl std::fmt::Display for GroupBoundByRoles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "group is still bound to role(s): {} -- unbind before deleting",
+            self.0.join(", ")
+        )
+    }
+}
+impl std::error::Error for GroupBoundByRoles {}
+
+/// `remove_member` refused: the only `group_member` row for this
+/// `(group, user)` pair was written by an identity-provider sync
+/// (`reconcile_groups`), not by this admin API. Carries the row's own
+/// `source` value (e.g. `"oidc:okta"`) so the 409 body can name the issuer.
+/// Removing it here would just have the next sync reinstate it (or, worse,
+/// silently diverge from the IdP's own view of membership) -- the brief's
+/// ruling is that the identity provider is authoritative over its own rows,
+/// same posture `reconcile_groups`'s own doc comment establishes for why a
+/// sync never touches a `'local'` row.
+#[derive(Debug)]
+pub struct GroupMemberManagedByIdp(pub String);
+
+impl std::fmt::Display for GroupMemberManagedByIdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "group membership is managed by the identity provider ({}); remove it there",
+            self.0
+        )
+    }
+}
+impl std::error::Error for GroupMemberManagedByIdp {}
+
+/// The outcome of `create_group`: 201, or `NameTaken` (409) -- never a
+/// silent no-op, matching `rbac::CreateUserOutcome`'s exact shape.
+#[derive(Debug)]
+pub enum CreateGroupOutcome {
+    Created(uuid::Uuid),
+    NameTaken,
+}
+
+/// Creates a local group (S3-T2). No dominance/escalation guard: a
+/// brand-new, unbound group grants nothing to anyone (a `role_binding` is
+/// what turns a group into a grant, and none exists yet for a group this
+/// call just created), the same "zero grants, nothing to dominate" argument
+/// `rbac::create_user`'s own doc comment makes for user creation.
+pub async fn create_group(pool: &PgPool, name: &str) -> anyhow::Result<CreateGroupOutcome> {
+    validate_group_name(name)?;
+
+    let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
+        r#"INSERT INTO "group" (name) VALUES ($1) ON CONFLICT (name) DO NOTHING RETURNING id"#,
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(match inserted {
+        Some(id) => CreateGroupOutcome::Created(id),
+        None => CreateGroupOutcome::NameTaken,
+    })
+}
+
+/// One row of `list_groups`'s response: a group's name plus its member
+/// counts split by provenance. Counts, not the members themselves (S3-T2
+/// brief offered either shape) -- an install with many groups gets an
+/// O(1)-per-group summary instead of a response whose size is unbounded in
+/// total membership; `get_group_members` is the separate, per-group detail
+/// call for when an operator actually needs the names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub name: String,
+    pub local_members: i64,
+    pub idp_members: i64,
+}
+
+/// Every group, with local/IdP-sourced member counts (S3-T2). `LEFT JOIN`
+/// (not an inner join): a group with zero members must still be listed, with
+/// both counts at 0, not omitted entirely -- an operator just having created
+/// an empty group needs to see it in the listing to confirm the create
+/// worked. Grouped by `(g.id, g.name)` rather than `g.name` alone so this
+/// remains valid regardless of whether Postgres treats a UNIQUE (non-PK)
+/// column as satisfying a functional-dependency exemption from `GROUP BY`.
+pub async fn list_groups(pool: &PgPool) -> anyhow::Result<Vec<GroupSummary>> {
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        r#"SELECT g.name,
+                  COUNT(*) FILTER (WHERE gm.source = $1) AS local_members,
+                  COUNT(*) FILTER (WHERE gm.source != $1) AS idp_members
+           FROM "group" g LEFT JOIN group_member gm ON gm.group_id = g.id
+           GROUP BY g.id, g.name
+           ORDER BY g.name"#,
+    )
+    .bind(SOURCE_LOCAL)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, local_members, idp_members)| GroupSummary {
+            name,
+            local_members,
+            idp_members,
+        })
+        .collect())
+}
+
+/// Deletes a group (S3-T2). Refuses (`GroupBoundByRoles`) while any role is
+/// still bound to it -- deleting out from under a live binding would
+/// silently drop every grant that binding conveyed, with no trace of what
+/// was lost. Returns `Ok(false)` (not an error) for an unknown name, same
+/// "missing row is not an error" convention every other `delete_*` in this
+/// crate follows.
+///
+/// Locked on `group:<name>` (the same advisory-lock convention `rbac.rs`
+/// uses for `role:<name>`), so two concurrent deletes of the same group
+/// serialise rather than racing on `DELETE ... WHERE id = $1`'s
+/// `rows_affected` count.
+///
+/// ponytail: this does NOT lock out a concurrent `rbac::create_binding`
+/// binding a NEW role to this group between the "no bound roles" check and
+/// the `DELETE` below -- `create_binding` takes only the `role:<role_name>`
+/// advisory lock, a different key, so it is not blocked by the lock this
+/// function takes. `role_binding.subject_id` carries no foreign key at all
+/// (0002_rbac.sql's own comment: referential integrity across the three
+/// subject kinds is an application concern, not the database's), so this
+/// gap is a narrowing of an already-existing design tradeoff, not a new
+/// one this task introduces. Upgrade path if it ever matters in practice:
+/// have `create_binding` take the `group:<subject>` advisory lock too when
+/// `subject_kind == "group"`, so the two functions serialise against each
+/// other exactly the way `put_role`/`create_binding` already serialise via
+/// the shared `role:<name>` key.
+pub async fn delete_group(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("group:{name}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let group_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = $1"#)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(group_id) = group_id else {
+        return Ok(false);
+    };
+
+    let bound_role_names: Vec<String> = sqlx::query_scalar(
+        "SELECT r.name FROM role_binding rb JOIN role r ON r.id = rb.role_id \
+         WHERE rb.subject_kind = 'group' AND rb.subject_id = $1 ORDER BY r.name",
+    )
+    .bind(group_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+    if !bound_role_names.is_empty() {
+        return Err(GroupBoundByRoles(bound_role_names).into());
+    }
+
+    sqlx::query(r#"DELETE FROM "group" WHERE id = $1"#)
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// One member of a group, as `get_group_members` reports it: the
+/// username, and the provenance of this specific membership row
+/// (`SOURCE_LOCAL` or `oidc_source(issuer)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberRow {
+    pub username: String,
+    pub source: String,
+}
+
+/// Lists `name`'s members (S3-T2). `Ok(None)` for an unknown group name
+/// (mapped to 404 by the admin route) -- distinct from `Ok(Some(vec![]))`,
+/// which is a real, existing, empty group.
+pub async fn get_group_members(
+    pool: &PgPool,
+    name: &str,
+) -> anyhow::Result<Option<Vec<GroupMemberRow>>> {
+    let group_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = $1"#)
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    let Some(group_id) = group_id else {
+        return Ok(None);
+    };
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT u.username, gm.source FROM group_member gm
+           JOIN "user" u ON u.id = gm.user_id
+           WHERE gm.group_id = $1 ORDER BY u.username"#,
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(
+        rows.into_iter()
+            .map(|(username, source)| GroupMemberRow { username, source })
+            .collect(),
+    ))
+}
+
+/// The outcome of `add_member`'s create-only insert: 201, or `AlreadyMember`
+/// (200, no row change) -- the S3-T2 brief's idempotency requirement,
+/// mirroring `identity::LinkOutcome`'s exact shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddMemberOutcome {
+    Added,
+    AlreadyMember,
+}
+
+/// Adds `username` to `group_name` with `source = 'local'` (S3-T2).
+///
+/// **Idempotent, and never overwrites provenance.** `INSERT ... ON CONFLICT
+/// (group_id, user_id) DO NOTHING`: if a row already exists for this pair --
+/// whatever its `source` -- it is left untouched and this reports
+/// `AlreadyMember`. An IdP-sourced row can never be silently reassigned to
+/// `'local'` by calling this, the same "first writer wins, and the winner
+/// keeps its provenance" rule `reconcile_groups`'s own doc comment states
+/// for the opposite direction.
+///
+/// **The escalation guard (security-critical, S3-T2 brief).** Adding a user
+/// to a group grants them every role currently bound to that group, exactly
+/// as if an admin had bound each of those roles to the user directly --
+/// so `check` must be given the UNION of every bound role's permission set,
+/// not any single role's. `check` is generic (not typed to
+/// `PermissionSet`/`dominates`), for the same reason `rbac::create_binding`'s
+/// `check` is: this crate cannot depend on `kubeclaw_policy` (circular), so
+/// the coordinator's admin route supplies its own policy-aware closure
+/// (`kubeclaw_policy::dominates`/`first_uncovered`, via
+/// `admin::escalation::not_dominated` -- the SAME shared function every
+/// other escalation guard in this project goes through), while this crate's
+/// own tests can just pass `|_| Ok(())`.
+///
+/// **TOCTOU-safety, generalising `rbac::create_binding`'s pattern to
+/// "possibly more than one role".** A single `group:<group_name>` advisory
+/// lock is taken first (serialising concurrent `add_member`/`remove_member`/
+/// `delete_group` calls on the same group), then every role CURRENTLY bound
+/// to this group is locked too, one at a time, in a fixed order (sorted by
+/// name, via the query's own `ORDER BY r.name`) -- the exact same
+/// `role:<name>` advisory-lock key `put_role`/`create_binding`/`delete_role`
+/// already use. Locking every bound role in the SAME fixed order on every
+/// call (never "whatever order this call happened to discover them in")
+/// rules out a lock-order deadlock between two concurrent `add_member`
+/// calls whose bound-role sets overlap. Only after every one of those locks
+/// is held are the roles' permissions loaded -- so a concurrent `put_role`
+/// widening one of them cannot commit in the gap between that load and this
+/// transaction's own commit; it must wait for this transaction to release
+/// the lock first, exactly as it would for a second `create_binding` call on
+/// that same role.
+pub async fn add_member<F>(
+    pool: &PgPool,
+    group_name: &str,
+    username: &str,
+    check: F,
+) -> anyhow::Result<AddMemberOutcome>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("group:{group_name}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let group_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = $1"#)
+            .bind(group_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let group_id = group_id.ok_or_else(|| UnknownGroup(group_name.to_string()))?;
+
+    let user_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(username)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let user_id = user_id.ok_or_else(|| UnknownUsername(username.to_string()))?;
+
+    let bound_roles: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, r.name FROM role_binding rb JOIN role r ON r.id = rb.role_id \
+         WHERE rb.subject_kind = 'group' AND rb.subject_id = $1 ORDER BY r.name",
+    )
+    .bind(group_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for (_, role_name) in &bound_roles {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("role:{role_name}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let role_ids: Vec<uuid::Uuid> = bound_roles.iter().map(|(id, _)| *id).collect();
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = ANY($1)",
+    )
+    .bind(&role_ids)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+
+    // SAFETY of the escalation guard rests on `tx` never being committed on
+    // `Err`: the `?` below returns early, `tx` is dropped without a
+    // `commit()`, and sqlx rolls it back -- there is no write before this
+    // point for it to undo yet, but the ordering (check before the INSERT
+    // below, not after) is fail-fast/cheaper only, not the safety mechanism.
+    check(&permissions)?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO group_member (group_id, user_id, source) VALUES ($1, $2, $3) \
+         ON CONFLICT (group_id, user_id) DO NOTHING",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .bind(SOURCE_LOCAL)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(if inserted.rows_affected() == 1 {
+        AddMemberOutcome::Added
+    } else {
+        AddMemberOutcome::AlreadyMember
+    })
+}
+
+/// Removes `username`'s membership in `group_name` (S3-T2). Returns
+/// `Ok(false)` (not an error) for an unknown group, an unknown user, or an
+/// existing user/group pair with no membership row -- all three are
+/// "nothing to remove", reported identically as 404 by the admin route,
+/// matching every other `delete_*`'s missing-row convention in this crate.
+///
+/// **Escalation-guarded, symmetric with `add_member` (controller ruling,
+/// correcting this task's own original brief).** The brief's first draft
+/// said removal needs no dominance check ("revocation"), citing
+/// `binding_routes.rs`'s "unbinding" as precedent -- but that precedent
+/// (`rbac::delete_binding`) IS dominance-guarded: "an actor who does not
+/// dominate the role could otherwise strip a rival admin's own binding to
+/// a role that outranks them, which is itself a privilege action worth
+/// gating" (that file's own doc comment). The identical argument applies
+/// here -- an `admin:groups`-only actor could otherwise remove ANY user,
+/// including one who out-ranks them, from a group bound to a privileged
+/// role, di-escalating a rival with no grant of their own to justify it.
+/// So `check` is the SAME kind of closure `add_member` takes: given the
+/// UNION of every role currently bound to the group, does the actor
+/// dominate it? Locking discipline is identical to `add_member`'s too --
+/// `group:<group_name>` first, then every currently-bound role's
+/// `role:<name>` lock in name-sorted order, then the union of their
+/// permissions is loaded and `check` is run against it, all before the
+/// membership row itself is even looked at. `check` runs before the
+/// "is this actually a member" / "is this an IdP-sourced row" checks
+/// below (fail-fast/cheaper only, not the safety mechanism: `tx` is never
+/// committed on `Err`, so a `?` return here undoes nothing because
+/// nothing has been written yet).
+pub async fn remove_member<F>(
+    pool: &PgPool,
+    group_name: &str,
+    username: &str,
+    check: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("group:{group_name}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let group_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = $1"#)
+            .bind(group_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(group_id) = group_id else {
+        return Ok(false);
+    };
+
+    let user_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(username)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(user_id) = user_id else {
+        return Ok(false);
+    };
+
+    let bound_roles: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, r.name FROM role_binding rb JOIN role r ON r.id = rb.role_id \
+         WHERE rb.subject_kind = 'group' AND rb.subject_id = $1 ORDER BY r.name",
+    )
+    .bind(group_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for (_, role_name) in &bound_roles {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("role:{role_name}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let role_ids: Vec<uuid::Uuid> = bound_roles.iter().map(|(id, _)| *id).collect();
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = ANY($1)",
+    )
+    .bind(&role_ids)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+
+    check(&permissions)?;
+
+    let source: Option<String> =
+        sqlx::query_scalar("SELECT source FROM group_member WHERE group_id = $1 AND user_id = $2")
+            .bind(group_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(source) = source else {
+        return Ok(false);
+    };
+
+    if source != SOURCE_LOCAL {
+        return Err(GroupMemberManagedByIdp(source).into());
+    }
+
+    sqlx::query("DELETE FROM group_member WHERE group_id = $1 AND user_id = $2")
+        .bind(group_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod group_admin_tests {
+    use super::*;
+
+    /// `validate_group_name` is a thin wrapper over `valid_username` --
+    /// this pins that it actually calls it (not a re-derived, possibly
+    /// divergent, charset) by exercising the exact boundary cases
+    /// `rbac.rs`'s own `valid_username_accepts_...` test does. Mutation
+    /// that must make this fail: hardcode `validate_group_name` to always
+    /// return `Ok(())`, or to use a different/wider charset than
+    /// `valid_username`'s.
+    #[test]
+    fn validate_group_name_reuses_valid_username_charset() {
+        assert!(validate_group_name("engineers").is_ok());
+        assert!(validate_group_name("on-call_2").is_ok());
+        assert!(validate_group_name("").is_err());
+        assert!(validate_group_name("Engineers").is_err());
+        assert!(validate_group_name("eng ineers").is_err());
+        assert!(validate_group_name("eng:ineers").is_err());
+    }
+
+    #[test]
+    fn group_bound_by_roles_names_every_role_in_order() {
+        let err = GroupBoundByRoles(vec!["dod-user".to_string(), "on-call".to_string()]);
+        let msg = err.to_string();
+        assert!(msg.contains("dod-user"));
+        assert!(msg.contains("on-call"));
+        assert!(
+            msg.find("dod-user").unwrap() < msg.find("on-call").unwrap(),
+            "role names must render in the given order: {msg}"
+        );
+    }
+
+    /// The 409 body's whole point is naming the issuer so an operator knows
+    /// where to actually remove the membership -- this pins that the
+    /// `source` value passed in is what shows up in the message. Mutation
+    /// that must make this fail: a `Display` impl that prints a fixed
+    /// string instead of interpolating `self.0`.
+    #[test]
+    fn group_member_managed_by_idp_names_the_issuer_source() {
+        let err = GroupMemberManagedByIdp("oidc:okta".to_string());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("oidc:okta"),
+            "message must name the issuer source: {msg}"
+        );
+    }
 }

@@ -1,0 +1,61 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress
+spec:
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: echo-upstream
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: fake-llm
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: dex
+      ports:
+        - protocol: TCP
+          port: 5556
+    - to:
+        - podSelector:
+            matchLabels:
+              app: conduit
+      ports:
+        - protocol: TCP
+          port: 6167
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.0/24
+      ports:
+        - protocol: TCP
+          port: 18080
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.11/32
+      ports:
+        - protocol: TCP
+          port: 9000
+    - to:
+        - ipBlock:
+            cidr: 192.168.58.12/32
+      ports:
+        - protocol: TCP
+          port: 6697

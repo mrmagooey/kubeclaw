@@ -2,7 +2,6 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: restricted-dns-corefile
-  namespace: kubeclaw-e2e
 data:
   Corefile: |
     .:53 {
@@ -23,12 +22,11 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: restricted-dns
-  namespace: kubeclaw-e2e
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubeclaw-e2e-restricted-dns
+  name: kubeclaw-restricted-dns
 rules:
   - apiGroups: [""]
     resources: ["endpoints", "services", "pods", "namespaces"]
@@ -37,21 +35,19 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubeclaw-e2e-restricted-dns
+  name: kubeclaw-restricted-dns
 subjects:
   - kind: ServiceAccount
     name: restricted-dns
-    namespace: kubeclaw-e2e
 roleRef:
   kind: ClusterRole
-  name: kubeclaw-e2e-restricted-dns
+  name: kubeclaw-restricted-dns
   apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: restricted-dns
-  namespace: kubeclaw-e2e
   labels:
     app: restricted-dns
 spec:
@@ -87,7 +83,6 @@ apiVersion: v1
 kind: Service
 metadata:
   name: restricted-dns
-  namespace: kubeclaw-e2e
   labels:
     app: restricted-dns
 spec:
@@ -105,3 +100,52 @@ spec:
       port: 53
       targetPort: 53
       protocol: TCP
+---
+# Gap-closure follow-up (accepted risk logged in docs/PROJECT-STATE.md
+# §4): this Deployment's pods were matched by no NetworkPolicy's
+# podSelector at all -- Kubernetes semantics (architecture spec §3.1)
+# make that unrestricted egress, not the "kubernetes-plugin-only" intent
+# this pod actually needs. Its own `kubernetes` plugin (cluster.local:53
+# block above, same shape as broker-dns's) needs apiserver access to
+# list/watch endpoints/services/pods/namespaces; it forwards nothing
+# else (no `forward` block in the Corefile, unlike broker-dns), so no
+# DNS/port-53 egress clause belongs here. ipBlock clause mirrors
+# coordinator-egress's own (deploy/base/coordinator.yaml) byte for byte
+# -- same reasoning, same pinned apiserver address.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restricted-dns-egress
+spec:
+  podSelector:
+    matchLabels:
+      app: restricted-dns
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+---
+# Task 10 finding (see coordinator.yaml's coordinator-egress-apiserver
+# and broker-dns.yaml's broker-dns-egress-apiserver for the full
+# diagnosis): the plain ipBlock rule above does not work under Cilium,
+# which treats the API server as its own reserved `kube-apiserver`
+# identity. This is what actually grants the access on the cluster this
+# e2e runs on; the ipBlock rule stays for portability to a non-Cilium
+# CNI. Adds egress, never removes or replaces anything the plain
+# NetworkPolicy above grants.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: restricted-dns-egress-apiserver
+spec:
+  endpointSelector:
+    matchLabels:
+      app: restricted-dns
+  egress:
+    - toEntities:
+        - kube-apiserver

@@ -71,8 +71,11 @@ fn resolve_api_server(
 /// the one place those two settings are defined -- shared with
 /// `tests/proxy.rs`'s `spawn_broker`, which builds its own client starting
 /// from the same function.
-fn build_http_client() -> reqwest::Result<reqwest::Client> {
-    kubeclaw_broker::proxy::hardened_client_builder().build()
+fn build_http_client(
+    internal_ranges: &[ipnet::Ipv4Net],
+    api_server: Option<std::net::Ipv4Addr>,
+) -> reqwest::Result<reqwest::Client> {
+    kubeclaw_broker::proxy::hardened_client_builder(internal_ranges, api_server).build()
 }
 
 #[tokio::main]
@@ -150,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
         secrets: Arc::new(FileSecretStore {
             base_dir: PathBuf::from(secrets_dir),
         }),
-        http: build_http_client()?,
+        http: build_http_client(&internal_ranges, api_server)?,
         internal_ranges,
         api_server,
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
@@ -302,7 +305,7 @@ mod tests {
             // Port 1 on loopback: nothing listens there, so honoring this
             // proxy would fail the request outright.
             std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
-            let client = build_http_client().unwrap();
+            let client = build_http_client(&[], None).unwrap();
             std::env::remove_var("HTTP_PROXY");
             client
             // `_guard` drops here, before the `.await` below.
@@ -346,7 +349,7 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        let client = build_http_client().unwrap();
+        let client = build_http_client(&[], None).unwrap();
         let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
 
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);

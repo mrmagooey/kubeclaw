@@ -53,6 +53,23 @@ fn container_has_really_run(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
         })
 }
 
+/// The terminated tool container's exit code and Kubernetes' own
+/// `reason` for that termination (e.g. `"OOMKilled"`, `"Completed"`,
+/// `"Error"`), read off a Pod's status. Split out of `wait_for_exit_code`
+/// for the same testability reason as `container_has_really_run`: the
+/// exact terminated-state shape a live cluster produces after a container
+/// exceeds its memory limit (architecture spec §7.2's "Job timeout / OOM")
+/// is otherwise impractical to reproduce in a test.
+fn terminated_exit(pod: &k8s_openapi::api::core::v1::Pod) -> Option<(i32, Option<String>)> {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|cs| cs.first())
+        .and_then(|cs| cs.state.as_ref())
+        .and_then(|s| s.terminated.as_ref())
+        .map(|t| (t.exit_code, t.reason.clone()))
+}
+
 /// For each credential the tool declares, look up its catalog entry and
 /// fold in that entry's `base_url_envs` — the env vars a tool's own SDK
 /// reads to find the broker instead of the real upstream (architecture spec
@@ -272,14 +289,36 @@ pub fn build_job_spec(
     serde_json::from_value(job_json).context("building Job spec")
 }
 
-/// Turns a finished attempt's raw exit code and captured stdio into the
-/// `JobResult` the turn loop sees. Never called for a Job that timed out —
-/// that path in `run()` returns `JobResult::Timeout` directly, without ever
-/// reaching this function, which is what keeps the two states distinct at
-/// the type level rather than by convention.
-fn interpret_completion(exit_code: i32, stdout: &str, stderr: &str) -> JobResult {
+/// The container's `reason` (`ContainerStateTerminated.reason`) that means
+/// the kubelet killed it for exceeding its memory limit -- architecture
+/// spec §7.2's "Job timeout / OOM" failure mode.
+const OOM_KILLED_REASON: &str = "OOMKilled";
+
+/// Turns a finished attempt's raw exit code, termination reason, and
+/// captured stdio into the `JobResult` the turn loop sees. Never called for
+/// a Job that timed out — that path in `run()` returns `JobResult::Timeout`
+/// directly, without ever reaching this function, which is what keeps the
+/// two states distinct at the type level rather than by convention.
+///
+/// `reason` is folded into `stderr_tail` only for the OOM case (spec §7.2:
+/// "Tool error to the model with stderr tail") — an OOM-killed container's
+/// own log tail rarely says anything about *why* it died (the kernel's OOM
+/// killer sends `SIGKILL`; there is no chance for the tool to log a last
+/// word), so without this the model would see a bare "tool exited 137: "
+/// with no way to tell an out-of-memory kill apart from any other signal.
+fn interpret_completion(
+    exit_code: i32,
+    reason: Option<&str>,
+    stdout: &str,
+    stderr: &str,
+) -> JobResult {
     let stderr_tail = tail(stderr, 50);
     if exit_code != 0 {
+        let stderr_tail = if reason == Some(OOM_KILLED_REASON) {
+            format!("killed: {OOM_KILLED_REASON} (exceeded its memory limit)\n{stderr_tail}")
+        } else {
+            stderr_tail
+        };
         return JobResult::Error {
             exit_code,
             stderr_tail,
@@ -450,9 +489,14 @@ impl K8sJobRunner {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
         let pod_name = self.wait_for_pod(&pods, job_name).await?;
         self.attach_and_feed_stdin(&pods, &pod_name, inv).await?;
-        let exit_code = self.wait_for_exit_code(&pods, &pod_name).await?;
+        let (exit_code, reason) = self.wait_for_exit_code(&pods, &pod_name).await?;
         let output = self.fetch_output(&pods, &pod_name).await;
-        Ok(interpret_completion(exit_code, &output, &output))
+        Ok(interpret_completion(
+            exit_code,
+            reason.as_deref(),
+            &output,
+            &output,
+        ))
     }
 
     async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<String> {
@@ -562,19 +606,18 @@ impl K8sJobRunner {
             .unwrap_or_default()
     }
 
-    async fn wait_for_exit_code(&self, pods: &Api<Pod>, pod_name: &str) -> anyhow::Result<i32> {
+    /// Returns the terminated container's exit code and Kubernetes' own
+    /// termination `reason` once it has one -- see `terminated_exit`, which
+    /// this polls against the live pod.
+    async fn wait_for_exit_code(
+        &self,
+        pods: &Api<Pod>,
+        pod_name: &str,
+    ) -> anyhow::Result<(i32, Option<String>)> {
         loop {
             let pod = pods.get(pod_name).await?;
-            if let Some(status) = pod.status {
-                if let Some(container_statuses) = status.container_statuses {
-                    if let Some(terminated) = container_statuses
-                        .first()
-                        .and_then(|cs| cs.state.as_ref())
-                        .and_then(|s| s.terminated.as_ref())
-                    {
-                        return Ok(terminated.exit_code);
-                    }
-                }
+            if let Some(exit) = terminated_exit(&pod) {
+                return Ok(exit);
             }
             sleep(POLL_INTERVAL).await;
         }
@@ -1069,6 +1112,70 @@ mod spec_tests {
         assert!(container_has_really_run(&pod));
     }
 
+    /// The exact Pod status shape a live cluster produces once the kernel
+    /// OOM killer kills a container for exceeding its memory limit
+    /// (architecture spec §7.2): a genuine `startedAt` (unlike the
+    /// killed-before-it-ever-started case above), `exitCode: 137`, and
+    /// `reason: "OOMKilled"`.
+    #[test]
+    fn terminated_exit_reads_the_oom_killed_reason_and_exit_code() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "docker://sha256:abc",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 137,
+                        "startedAt": "2026-09-14T10:00:00Z",
+                        "finishedAt": "2026-09-14T10:00:01Z",
+                        "reason": "OOMKilled",
+                        "message": "OOMKilled"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert_eq!(
+            terminated_exit(&pod),
+            Some((137, Some("OOMKilled".to_string())))
+        );
+    }
+
+    /// Positive control: an ordinary successful completion's exit code and
+    /// (absent) reason must still come through, not just the OOM case.
+    #[test]
+    fn terminated_exit_reads_a_normal_completion_too() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Succeeded",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "docker://sha256:abc",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 0,
+                        "startedAt": "2026-09-14T10:00:00Z",
+                        "finishedAt": "2026-09-14T10:00:02Z",
+                        "reason": "Completed"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert_eq!(
+            terminated_exit(&pod),
+            Some((0, Some("Completed".to_string())))
+        );
+    }
+
     #[test]
     fn active_deadline_matches_the_tools_declared_timeout() {
         let job = build_job_spec(
@@ -1189,7 +1296,7 @@ mod completion_tests {
 
     #[test]
     fn a_zero_exit_with_valid_json_stdout_is_ok() {
-        let result = interpret_completion(0, "{\"content\":[],\"isError\":false}", "");
+        let result = interpret_completion(0, None, "{\"content\":[],\"isError\":false}", "");
         assert_eq!(
             result,
             JobResult::Ok(serde_json::json!({"content": [], "isError": false}))
@@ -1200,7 +1307,7 @@ mod completion_tests {
     fn a_zero_exit_with_non_json_stdout_is_still_an_error_carrying_the_stderr_tail() {
         // A well-behaved exit code does not excuse garbage output (spec §6.2,
         // pinned by `conformance/tool`'s identical rule).
-        let result = interpret_completion(0, "not json at all", "panic: something broke");
+        let result = interpret_completion(0, None, "not json at all", "panic: something broke");
         assert_eq!(
             result,
             JobResult::Error {
@@ -1212,7 +1319,7 @@ mod completion_tests {
 
     #[test]
     fn a_nonzero_exit_is_an_error_regardless_of_stdout_content() {
-        let result = interpret_completion(1, "{\"content\":[],\"isError\":false}", "oops");
+        let result = interpret_completion(1, None, "{\"content\":[],\"isError\":false}", "oops");
         assert_eq!(
             result,
             JobResult::Error {
@@ -1228,7 +1335,7 @@ mod completion_tests {
             .map(|n| format!("line{n}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let result = interpret_completion(1, "", &long_stderr);
+        let result = interpret_completion(1, None, "", &long_stderr);
         match result {
             JobResult::Error { stderr_tail, .. } => {
                 assert!(
@@ -1242,5 +1349,45 @@ mod completion_tests {
             }
             other => panic!("expected Error, got {other:?}"),
         }
+    }
+
+    /// Architecture spec §7.2's "Job timeout / OOM" failure mode: a
+    /// container killed by the kernel OOM killer exits 137 with reason
+    /// `OOMKilled`, and its own stderr rarely says why (`SIGKILL` gives the
+    /// tool no chance to log a last word) -- the model must still be told
+    /// it was a memory kill, not left with a bare "tool exited 137: ".
+    #[test]
+    fn an_oom_killed_container_names_the_memory_kill_to_the_model() {
+        let result = interpret_completion(137, Some("OOMKilled"), "", "");
+        match result {
+            JobResult::Error {
+                exit_code,
+                stderr_tail,
+            } => {
+                assert_eq!(exit_code, 137);
+                assert!(
+                    stderr_tail.contains("OOMKilled")
+                        && stderr_tail.to_lowercase().contains("memory"),
+                    "stderr_tail must name the OOM kill for the model to see: {stderr_tail:?}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// Positive control for the test above: the same exit code (137 is also
+    /// what a plain `kill -9` produces) with no `OOMKilled` reason must NOT
+    /// get the memory-kill wording -- proving that wording is conditioned
+    /// on the reason, not a blanket rewrite for any exit-137.
+    #[test]
+    fn a_137_exit_with_no_oom_reason_gets_the_plain_message() {
+        let result = interpret_completion(137, None, "", "signal: killed");
+        assert_eq!(
+            result,
+            JobResult::Error {
+                exit_code: 137,
+                stderr_tail: "signal: killed".to_string()
+            }
+        );
     }
 }
