@@ -247,12 +247,28 @@ fn parse_dns_probe_result(raw: &str, name: &str, exit_marker: &str) -> DnsProbeR
         .unwrap_or_else(|_| {
             panic!("HARNESS_BROKEN: unparseable {exit_marker} line {exit_line:?}: {raw}")
         });
+    // Only this query's own output counts: the lines after the previous
+    // query's `NSLOOKUP-EXIT-*` marker (or the start) up to this query's
+    // marker. Both halves of a paired probe may query the SAME name, so
+    // scanning the whole output would credit one query with the other's
+    // answer (found by the final e2e gate: a correctly-refused broker-dns
+    // query read as "answered" because the restricted-dns control resolved
+    // the same FQDN).
+    let lines: Vec<&str> = raw.lines().collect();
+    let end = lines
+        .iter()
+        .position(|l| l.starts_with(exit_marker))
+        .expect("exit line found above");
+    let start = lines[..end]
+        .iter()
+        .rposition(|l| l.starts_with("NSLOOKUP-EXIT-"))
+        .map_or(0, |i| i + 1);
     // An answer `Name:` line naming the queried host EXACTLY -- not any
     // `Address:` line, which busybox prints for the SERVER on every
     // outcome, resolved or not (quality-review finding #2: the previous
     // `.contains("Address")` check couldn't actually discriminate the two
     // cases at all).
-    let has_answer = raw.lines().any(|l| {
+    let has_answer = lines[start..end].iter().any(|l| {
         l.trim()
             .strip_prefix("Name:")
             .map(|rest| rest.trim() == name)
