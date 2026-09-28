@@ -7,7 +7,7 @@
 
 use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -28,6 +28,7 @@ pub mod catalog_drift;
 mod channel_instance_routes;
 mod channel_token_routes;
 pub(crate) mod escalation;
+mod group_routes;
 mod quota_routes;
 mod registry_routes;
 mod role_routes;
@@ -255,6 +256,23 @@ pub fn router(state: Arc<AdminState>) -> Router {
             put(quota_routes::put_quota_route)
                 .get(quota_routes::list_quota_route)
                 .delete(quota_routes::delete_quota_route),
+        )
+        .route(
+            "/admin/groups",
+            get(group_routes::list_groups_route).post(group_routes::create_group_route),
+        )
+        .route(
+            "/admin/groups/:name",
+            delete(group_routes::delete_group_route),
+        )
+        .route(
+            "/admin/groups/:name/members",
+            get(group_routes::list_group_members_route),
+        )
+        .route(
+            "/admin/groups/:name/members/:username",
+            put(group_routes::add_group_member_route)
+                .delete(group_routes::remove_group_member_route),
         )
         .with_state(state)
 }

@@ -1,0 +1,290 @@
+//! `POST|GET /admin/groups`, `DELETE /admin/groups/:name`, `GET /admin/
+//! groups/:name/members`, `PUT|DELETE /admin/groups/:name/members/
+//! :username` (S3-T2, docs/PROJECT-STATE.md A22 "local group membership
+//! management"). Grant kind `admin:groups`, same per-kind-grant mechanism
+//! as every other admin route (`admin:*` from the bootstrap admin already
+//! covers it).
+//!
+//! `PUT .../members/:username` is the escalation-guarded write (A9's group
+//! analogue, security-critical -- see `kubeclaw_store::identity::
+//! add_member`'s own doc comment for the guard and its TOCTOU-safety).
+//! `DELETE .../members/:username` is NOT escalation-guarded, by the S3-T2
+//! brief's explicit ruling ("removing a member needs no dominance check --
+//! revocation") -- see `add_member`'s sibling `remove_member`'s doc comment
+//! for why this is a deliberate asymmetry with `binding_routes.rs`'s
+//! dominance-guarded `DELETE`, not an oversight.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use kubeclaw_policy::PermissionSet;
+use kubeclaw_store::identity::{self, AddMemberOutcome, CreateGroupOutcome};
+use kubeclaw_store::rbac::Permission;
+use serde::{Deserialize, Serialize};
+
+use super::escalation::{self, NotDominated};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+
+const GRANT: &str = "admin:groups";
+
+fn no_body(status: StatusCode) -> (StatusCode, String) {
+    (status, String::new())
+}
+
+/// Builds the `check` closure `add_group_member_route` passes to
+/// `identity::add_member`: given the UNION of every role bound to the
+/// target group (loaded fresh, under lock, by `add_member` itself), does
+/// `actor_grants` dominate them? Mirrors `binding_routes.rs`'s own
+/// `dominance_check` exactly -- same shared `escalation::not_dominated`
+/// underneath, just a different target permission set.
+fn dominance_check(
+    actor_grants: PermissionSet,
+) -> impl FnOnce(&[Permission]) -> anyhow::Result<()> {
+    move |permissions| {
+        let target = escalation::to_permission_set(permissions);
+        if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateGroupRequest {
+    name: String,
+}
+
+/// `POST /admin/groups`: create a local group. No escalation guard -- a
+/// brand-new, unbound group grants nothing (see `identity::create_group`'s
+/// own doc comment).
+pub async fn create_group_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminJson(body): AdminJson<CreateGroupRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    match identity::create_group(&state.pool, &body.name).await {
+        Ok(CreateGroupOutcome::Created(_)) => {
+            // `body.name` just passed `validate_group_name` (the same
+            // charset `valid_username` enforces), so `%` (Display) is safe
+            // here -- unlike a username, a group name can never carry an
+            // OIDC-provisioned, unrestricted value.
+            tracing::info!(admin = %principal.0, kind = "group", name = %body.name, action = "create", "admin group create");
+            Ok(StatusCode::CREATED)
+        }
+        Ok(CreateGroupOutcome::NameTaken) => Err((
+            StatusCode::CONFLICT,
+            format!("group {:?} already exists", body.name),
+        )),
+        Err(e) if e.downcast_ref::<identity::InvalidGroupName>().is_some() => {
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct GroupResponse {
+    name: String,
+    local_members: i64,
+    idp_members: i64,
+}
+
+impl From<identity::GroupSummary> for GroupResponse {
+    fn from(g: identity::GroupSummary) -> Self {
+        GroupResponse {
+            name: g.name,
+            local_members: g.local_members,
+            idp_members: g.idp_members,
+        }
+    }
+}
+
+/// `GET /admin/groups`: every group, with local/IdP member counts. No
+/// escalation guard -- a read carries no escalation risk, same reasoning
+/// as `list_roles_route`/`list_quota_route`.
+pub async fn list_groups_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<GroupResponse>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    Ok(Json(
+        identity::list_groups(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .map(GroupResponse::from)
+            .collect(),
+    ))
+}
+
+/// `DELETE /admin/groups/:name`: 204, 404 unknown, 409 while any role is
+/// still bound to it (naming every such role).
+pub async fn delete_group_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    match identity::delete_group(&state.pool, &name).await {
+        Ok(true) => {
+            tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Err(e) if e.downcast_ref::<identity::GroupBoundByRoles>().is_some() => {
+            let err = e.downcast_ref::<identity::GroupBoundByRoles>().unwrap();
+            Err((StatusCode::CONFLICT, err.to_string()))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct GroupMemberResponse {
+    username: String,
+    source: String,
+}
+
+impl From<identity::GroupMemberRow> for GroupMemberResponse {
+    fn from(m: identity::GroupMemberRow) -> Self {
+        GroupMemberResponse {
+            username: m.username,
+            source: m.source,
+        }
+    }
+}
+
+/// `GET /admin/groups/:name/members`: `[{username, source}]`. 404 unknown
+/// group. No escalation guard -- a read.
+pub async fn list_group_members_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<GroupMemberResponse>>, StatusCode> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT).await?;
+    identity::get_group_members(&state.pool, &name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|members| Json(members.into_iter().map(GroupMemberResponse::from).collect()))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// `PUT /admin/groups/:name/members/:username` (S3-T2, security-critical):
+/// adds `username` to group `name` with `source = 'local'`, idempotent.
+/// Escalation-guarded -- see this module's own doc comment and
+/// `identity::add_member`'s for the guard's construction and TOCTOU-safety.
+/// Order: auth, grant, actor's own effective grants (fail-closed: a 500 on
+/// `Err`, never proceeds as if the actor held everything), then
+/// `identity::add_member` with a `check` closure built from those grants.
+pub async fn add_group_member_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((name, username)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    let actor_grants = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+
+    let result =
+        identity::add_member(&state.pool, &name, &username, dominance_check(actor_grants)).await;
+
+    match result {
+        Ok(AddMemberOutcome::Added) => {
+            // `username` is `?` (Debug), not `%`: an existing username is
+            // not guaranteed charset-safe (an OIDC-provisioned one embeds an
+            // unrestricted verified-claim subject) -- same reasoning
+            // `set_password_route`'s own log line documents. `name` (the
+            // group) is likewise `?` here since this route never itself
+            // validated it (only `create_group_route` does).
+            tracing::info!(
+                admin = %principal.0, kind = "group_member", group = ?name,
+                username = ?username, action = "add", outcome = "added",
+                "admin group member add"
+            );
+            Ok(StatusCode::CREATED)
+        }
+        Ok(AddMemberOutcome::AlreadyMember) => Ok(StatusCode::OK),
+        Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
+            let err = e.downcast_ref::<NotDominated>().unwrap();
+            let target = format!("{name}/{username}");
+            escalation::log_refusal(principal, "group_member", &target, "add", err);
+            Err((StatusCode::FORBIDDEN, err.to_string()))
+        }
+        Err(e) if e.downcast_ref::<identity::UnknownGroup>().is_some() => {
+            Err((StatusCode::NOT_FOUND, e.to_string()))
+        }
+        Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
+            Err((StatusCode::NOT_FOUND, e.to_string()))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+/// `DELETE /admin/groups/:name/members/:username` (S3-T2): removes
+/// `username`'s LOCAL membership. **No escalation guard** -- see this
+/// module's own doc comment and `identity::remove_member`'s for why this is
+/// a deliberate, brief-directed asymmetry with `binding_routes.rs`'s
+/// dominance-guarded `DELETE`. 404 if not a member (or the group/user is
+/// unknown -- indistinguishable from "not a member" by design, same
+/// "missing row, not an error" convention `identity::remove_member` itself
+/// follows). 409 if the only membership row is IdP-sourced, naming the
+/// issuer.
+pub async fn remove_group_member_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((name, username)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    match identity::remove_member(&state.pool, &name, &username).await {
+        Ok(true) => {
+            tracing::info!(
+                admin = %principal.0, kind = "group_member", group = ?name,
+                username = ?username, action = "remove", "admin group member remove"
+            );
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Err(e)
+            if e.downcast_ref::<identity::GroupMemberManagedByIdp>()
+                .is_some() =>
+        {
+            let err = e
+                .downcast_ref::<identity::GroupMemberManagedByIdp>()
+                .unwrap();
+            Err((StatusCode::CONFLICT, err.to_string()))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}

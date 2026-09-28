@@ -534,6 +534,9 @@ bugs** — they were decided deliberately.
     local login, OIDC, or channel resolution unless those paths also
     changed, which this cycle does not do. Removing bindings is the
     available revocation mechanism.
+    **PARTIALLY RESOLVED (S3-T2).** Local group membership management now
+    exists (see risk 70 below) — the "no user disable" half of A22 is
+    unchanged, still tracked here.
 50. **Anonymous quota administration gap.** Anonymous identities on a
     channel have no quota administration yet, so they are refused ("not
     permitted: this identity has no access on this channel",
@@ -655,6 +658,33 @@ whole-branch review):
     bounds *every* principal on that channel independent of any
     per-principal bucket, so an operator who wants an install-wide ceiling
     sets one bucket per channel instance rather than one per user.
+
+### From group administration, S3-T2 (gap closure)
+
+70. **Removing a group member is not dominance-guarded, by explicit
+    ruling.** `DELETE /admin/groups/{name}/members/{username}`
+    (`kubeclaw_store::identity::remove_member`) performs no escalation
+    check, unlike `binding_routes.rs`'s `DELETE /admin/bindings` (which IS
+    dominance-guarded — "an actor who does not dominate the role could
+    otherwise strip a rival admin's own binding to a role that outranks
+    them"). The S3-T2 brief directed this asymmetry explicitly
+    ("removing a member needs no dominance check — revocation"). Flagged
+    here because the same argument arguably applies: an `admin:groups`-only
+    actor can remove ANY user, including one who out-ranks them, from a
+    group bound to a privileged role, de-escalating a rival without
+    holding the role's own permissions. Worth a second look if this
+    surface sees real adversarial use; adding the guard later is a small,
+    isolated change (mirror `add_group_member_route`'s `dominance_check`
+    onto the delete route).
+71. **`delete_group` does not lock out a concurrent group-bind.** A role
+    can be bound to a group (`rbac::create_binding`, locked on
+    `role:<role_name>`) in the gap between `delete_group`'s own
+    "no bound roles" check and its `DELETE`, since the two take different
+    advisory-lock keys and `role_binding.subject_id` carries no foreign
+    key (0002_rbac.sql: referential integrity across subject kinds is an
+    application concern). Narrows an already-existing design tradeoff
+    rather than introducing a new one; upgrade path in
+    `kubeclaw_store::identity::delete_group`'s own doc comment.
 
 ### Matrix bot provisioning runbook (M16)
 
