@@ -535,6 +535,11 @@ bugs** — they were decided deliberately.
     local login, OIDC, or channel resolution unless those paths also
     changed, which this cycle does not do. Removing bindings is the
     available revocation mechanism.
+    **PARTIALLY RESOLVED (S3-T2).** Local group membership management now
+    exists (`POST/GET/DELETE /admin/groups`, `PUT/DELETE .../members/
+    :username`, grant `admin:groups` — see "From group administration,
+    S3-T2" below for the one residual risk it introduces) — the "no user
+    disable" half of A22 is unchanged, still tracked here.
 50. **Anonymous quota administration gap.** Anonymous identities on a
     channel have no quota administration yet, so they are refused ("not
     permitted: this identity has no access on this channel",
@@ -656,6 +661,30 @@ whole-branch review):
     bounds *every* principal on that channel independent of any
     per-principal bucket, so an operator who wants an install-wide ceiling
     sets one bucket per channel instance rather than one per user.
+
+### From group administration, S3-T2 (gap closure)
+
+70. **`delete_group` does not lock out a concurrent group-bind.** A role
+    can be bound to a group (`rbac::create_binding`, locked on
+    `role:<role_name>`) in the gap between `delete_group`'s own
+    "no bound roles" check and its `DELETE`, since the two take different
+    advisory-lock keys and `role_binding.subject_id` carries no foreign
+    key (0002_rbac.sql: referential integrity across subject kinds is an
+    application concern). Narrows an already-existing design tradeoff
+    rather than introducing a new one; upgrade path in
+    `kubeclaw_store::identity::delete_group`'s own doc comment.
+
+    (A prior draft of this section also carried a risk noting that
+    removing a group member was not dominance-guarded. Controller ruling:
+    that was a bug in this task's own brief, not an accepted risk — the
+    brief's cited precedent, `binding_routes.rs`'s `DELETE /admin/
+    bindings`, IS dominance-guarded, and the same "an actor who does not
+    dominate the role could otherwise strip a rival admin's access"
+    argument applies identically to group membership. `DELETE /admin/
+    groups/{name}/members/{username}` now carries the same escalation
+    guard as `PUT`, mirroring `add_member`'s lock discipline exactly —
+    see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
+    remains from this; removed rather than left stale.)
 
 ### Matrix bot provisioning runbook (M16)
 

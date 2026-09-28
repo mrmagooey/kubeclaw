@@ -94,6 +94,13 @@ enum Command {
     /// admin:quota. No escalation guard -- a bucket bounds consumption, it
     /// grants no permission.
     Quota(QuotaArgs),
+    /// Create, list, delete a local group, or manage its membership (S3-T2).
+    /// Requires admin:groups. Both `add-member` and `remove-member` are
+    /// escalation-guarded (A9's group analogue): the actor must dominate
+    /// the union of every role bound to the group, since adding OR
+    /// removing a member changes whether they hold every one of those
+    /// roles.
+    Group(GroupArgs),
 }
 
 #[derive(Args)]
@@ -444,6 +451,59 @@ enum QuotaAction {
         subject: QuotaSubjectArg,
         #[arg(long)]
         kind: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct GroupArgs {
+    #[command(subcommand)]
+    action: GroupAction,
+}
+
+#[derive(Subcommand)]
+enum GroupAction {
+    /// Create a local group.
+    Create {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List every group with local/IdP member counts.
+    List(TokenArg),
+    /// Delete a group. Refused (409) while any role is still bound to it --
+    /// unbind first (`kubeclaw-admin binding delete`).
+    Delete {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List a group's members (username + source: "local" or "oidc:<issuer>").
+    Members {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Add a user to a group with source "local". Escalation-guarded: the
+    /// actor must dominate the union of every role bound to this group.
+    /// Idempotent -- already a member (any source) succeeds with no change.
+    AddMember {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a user's LOCAL membership from a group. Refused (409) if the
+    /// membership is IdP-managed -- remove it at the identity provider
+    /// instead.
+    RemoveMember {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        username: String,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1397,6 +1457,106 @@ async fn run() -> anyhow::Result<()> {
                     .delete(admin_url(&cli.url, &["quota"])?)
                     .bearer_auth(&token)
                     .json(&quota_subject_request(&subject, Some(&kind), None, None))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+        },
+        Command::Group(GroupArgs { action }) => match action {
+            GroupAction::Create {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["groups"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "name": name }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            GroupAction::List(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["groups"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            GroupAction::Delete {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["groups", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            GroupAction::Members {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["groups", &name, "members"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            GroupAction::AddMember {
+                group,
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .put(admin_url(
+                        &cli.url,
+                        &["groups", &group, "members", &username],
+                    )?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            GroupAction::RemoveMember {
+                group,
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(
+                        &cli.url,
+                        &["groups", &group, "members", &username],
+                    )?)
+                    .bearer_auth(&token)
                     .send()
                     .await?;
                 let status = resp.status();

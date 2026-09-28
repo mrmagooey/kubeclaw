@@ -185,7 +185,7 @@ fn a_capacity_one_quota_bucket_set_via_the_cli_allows_one_turn_then_refuses_the_
     let first = client
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&serde_json::json!({
-            "user": "quota-e2e-user",
+            "user": "e2e-user",
             "conversation": "conv-quota-e2e",
             "text": "hello",
             "idempotency_key": "quota-e2e-turn-1"
@@ -205,8 +205,9 @@ fn a_capacity_one_quota_bucket_set_via_the_cli_allows_one_turn_then_refuses_the_
         .unwrap_or_else(|| panic!("no SSE events at all for the first turn: {first_body}"));
     let first_text = first_done["text"].as_str().unwrap_or_default();
     assert!(
-        !first_text.contains("quota exceeded"),
-        "the first turn must be allowed by the fresh capacity-1 bucket, not refused: {first_text:?}"
+        first_done["error"].is_null() && first_text == "echo: hello",
+        "the first turn must be allowed by the fresh capacity-1 bucket and get fake-llm's real \
+         reply, not a refusal of any kind: {first_events:#?}"
     );
 
     // Second turn, same principal, same kind: the single token is spent,
@@ -218,7 +219,7 @@ fn a_capacity_one_quota_bucket_set_via_the_cli_allows_one_turn_then_refuses_the_
     let second = client
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&serde_json::json!({
-            "user": "quota-e2e-user",
+            "user": "e2e-user",
             "conversation": "conv-quota-e2e",
             "text": "hello again",
             "idempotency_key": "quota-e2e-turn-2"
