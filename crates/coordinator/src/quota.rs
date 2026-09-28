@@ -273,10 +273,19 @@ pub enum PutBucketOutcome {
 /// starts at `capacity` (a freshly provisioned bucket is full, not empty);
 /// on update, existing `tokens` is clamped to `min(tokens, capacity)` so
 /// shrinking `capacity` below the current balance cannot leave a bucket
-/// holding more tokens than it can ever hold again. Runs under
-/// `SELECT ... FOR UPDATE` inside one transaction so a concurrent
-/// `check_and_consume` on the same row either fully precedes or fully
-/// follows this write, never interleaves with it.
+/// holding more tokens than it can ever hold again.
+///
+/// Locked on `quota_bucket:<subject>:<kind>` (same create/update-race
+/// reason `put_channel_instance`'s advisory lock exists,
+/// `crates/store/src/registry.rs`) BEFORE the `SELECT ... FOR UPDATE`
+/// below: `SELECT ... FOR UPDATE` only locks a row it finds, so for a
+/// brand-new `(subject, kind)` it locks nothing at all, and two concurrent
+/// creates would both see no row, both `INSERT`, and the loser would hit
+/// the partial unique index as a raw, unmapped 500 instead of upserting.
+/// The advisory lock is keyed BEFORE any row exists, so it closes that gap;
+/// once a row exists, the lock plus `FOR UPDATE` together are what make a
+/// concurrent `check_and_consume` on the same row either fully precede or
+/// fully follow this write, never interleave with it.
 pub async fn put_bucket(
     pool: &PgPool,
     subject: &BucketSubject,
@@ -286,6 +295,18 @@ pub async fn put_bucket(
 ) -> anyhow::Result<PutBucketOutcome> {
     let kind_str = kind.as_str();
     let mut tx = pool.begin().await?;
+    let lock_key = match subject {
+        BucketSubject::Principal(principal) => {
+            format!("quota_bucket:principal:{principal}:{kind_str}")
+        }
+        BucketSubject::Channel(channel_instance) => {
+            format!("quota_bucket:channel:{channel_instance}:{kind_str}")
+        }
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
     let outcome = match subject {
         BucketSubject::Principal(principal) => {
             let existing: Option<f64> = sqlx::query_scalar(

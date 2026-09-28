@@ -119,6 +119,22 @@ fn a_capacity_one_quota_bucket_set_via_the_cli_allows_one_turn_then_refuses_the_
         bail!("kubeclaw-admin login failed: {stderr}");
     }
 
+    // I2 (code-quality review): idempotent re-seed, same reasoning as the
+    // admin-user `DELETE` a few lines above. `put_bucket`'s update path
+    // deliberately clamps `tokens` down to the new `capacity` rather than
+    // resetting it (so a capacity decrease can't leave a bucket over its
+    // own new ceiling) -- which means a bucket left behind by a run that
+    // was killed mid-test (after the first turn spent the single token,
+    // before the final `quota delete` or this `Drop` guard could run) would
+    // otherwise survive with `tokens = 0`, and the next run's `quota set`
+    // would hit the UPDATE branch and clamp to `min(0, 1) = 0`, not reset
+    // to `1` -- silently failing this test's very first assertion for a
+    // reason that has nothing to do with the code under test.
+    psql_scalar(
+        "DELETE FROM quota_bucket WHERE kind = 'llm_turn' AND principal = \
+         (SELECT id FROM \"user\" WHERE username = 'quota-e2e-user')",
+    )?;
+
     // Provision a capacity-1, zero-refill `llm_turn` bucket for the fixture
     // user -- zero refill so the second turn cannot be allowed by a
     // coincidental refill tick during the test's own runtime.

@@ -892,3 +892,74 @@ async fn quota_put_and_delete_emit_structured_log_lines() {
         "delete must log the actor, subject, kind and action: {delete_log}"
     );
 }
+
+/// C1 regression (code-quality review): `SELECT ... FOR UPDATE` locks
+/// nothing when no row exists yet, so two concurrent `PUT`s of the same
+/// brand-new `(subject, kind)` used to both see no row, both `INSERT`, and
+/// the loser hit the partial unique index as a raw, unmapped 500 instead of
+/// upserting -- reviewer reproduced this at 20/20 with a temporary probe.
+/// `put_bucket` now takes a `pg_advisory_xact_lock` keyed on the bucket's
+/// identity before the select-then-branch (mirroring
+/// `kubeclaw_store::registry::put_channel_instance`'s own precedent for the
+/// identical race), so both requests must now succeed and exactly one row
+/// must survive. Runs `#[tokio::test(flavor = "multi_thread")]`, same as
+/// the reviewer's own probe -- true multi-thread overlap gives the highest
+/// chance of the two requests' transactions genuinely overlapping in time,
+/// which is what the race actually depends on. A fresh username per round
+/// (rather than deleting between rounds) keeps every round fully
+/// independent, so one round's result can never depend on another's
+/// cleanup having actually run.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_puts_of_a_brand_new_bucket_all_succeed_and_leave_exactly_one_row() {
+    const ROUNDS: usize = 20;
+
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "quota-race-admin", "correct-horse-battery-21").await;
+    grant(&pool, &admin, "admin", "admin:quota").await;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "quota-race-admin",
+        "correct-horse-battery-21",
+    )
+    .await;
+
+    for round in 0..ROUNDS {
+        let username = format!("quota-race-target-{round}");
+        seed_local_user(&pool, &username, "correct-horse-battery-22").await;
+
+        let body = json!({
+            "subject": {"user": username},
+            "kind": "llm_turn",
+            "capacity": 10.0,
+            "refill_per_second": 1.0,
+        });
+
+        let (r1, r2) = tokio::join!(
+            put_quota(&client, addr, &token, &body),
+            put_quota(&client, addr, &token, &body),
+        );
+        let statuses = [r1.status(), r2.status()];
+        assert!(
+            statuses.iter().all(|s| s.is_success()),
+            "round {round}: both concurrent creates of a brand-new bucket must succeed \
+             (one create, one upsert-to-update), got {statuses:?}"
+        );
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM quota_bucket WHERE kind = 'llm_turn' AND principal = \
+             (SELECT id FROM \"user\" WHERE username = $1)",
+        )
+        .bind(&username)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "round {round}: exactly one quota_bucket row must survive a concurrent create, found {count}"
+        );
+    }
+}

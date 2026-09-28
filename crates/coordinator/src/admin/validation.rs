@@ -205,17 +205,22 @@ pub fn quota_subject_error(
     }
 }
 
-/// S3-T1: `capacity` must be strictly positive -- a zero or negative
-/// capacity bucket can never hold a token to consume, which is not what an
-/// operator asking for a *quota* meant (that's what deleting the bucket
-/// entirely already does, per the admin route's own doc comment on
-/// unrestricted-vs-denied). `NaN`/infinite also fail closed via the `>`
-/// comparison itself (both are false against any finite positive bound).
+/// S3-T1: `capacity` must be finite and strictly positive -- a zero or
+/// negative capacity bucket can never hold a token to consume, which is
+/// not what an operator asking for a *quota* meant (that's what deleting
+/// the bucket entirely already does, per the admin route's own doc comment
+/// on unrestricted-vs-denied). `NaN` fails closed via the `>` comparison
+/// itself (`NaN > 0.0` is `false`), but `+Infinity` does NOT (`f64::INFINITY
+/// > 0.0` is `true` in IEEE 754) -- a JSON body naming a huge-exponent
+/// literal (e.g. `"capacity": 1e400`) deserializes to `f64::INFINITY`
+/// without a parse error, and Postgres's `numeric` type happily stores
+/// `Infinity`, so without the explicit `.is_finite()` check below an
+/// `admin:quota` holder could silently provision an unbounded bucket.
 pub fn quota_capacity_error(capacity: f64) -> Option<&'static str> {
-    if capacity > 0.0 {
+    if capacity.is_finite() && capacity > 0.0 {
         None
     } else {
-        Some("capacity must be greater than 0")
+        Some("capacity must be a finite number greater than 0")
     }
 }
 
@@ -589,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_capacity_error_requires_strictly_positive() {
+    fn quota_capacity_error_requires_finite_and_strictly_positive() {
         // Positive control.
         assert_eq!(quota_capacity_error(1.0), None);
         assert_eq!(quota_capacity_error(0.5), None);
@@ -599,6 +604,17 @@ mod tests {
         assert!(quota_capacity_error(0.0).is_some());
         assert!(quota_capacity_error(-1.0).is_some());
         assert!(quota_capacity_error(f64::NAN).is_some());
+
+        // I1 regression (code-quality review): `f64::INFINITY > 0.0` is
+        // `true` in IEEE 754, so the bare `> 0.0` check this function used
+        // to have accepted infinite capacity -- a JSON body naming a
+        // huge-exponent literal (`"capacity": 1e400`) deserializes to
+        // exactly this value with no parse error. Mutation that must make
+        // this fail: drop the `capacity.is_finite()` conjunct.
+        assert!(
+            quota_capacity_error(f64::INFINITY).is_some(),
+            "infinite capacity must be rejected, not silently accepted"
+        );
     }
 
     #[test]
