@@ -44,10 +44,17 @@ fn ensure_crypto_provider() {
 ///
 /// Cached behind a `OnceLock`, not recomputed per call: every call site
 /// needs to agree on the exact same address (the catalog's declared cidr
-/// and the URL a test dials against it must match), and only
-/// `spawn_broker(.., with_range_entries: true)` and the range tests that
-/// build URLs against it ever call this -- every Host-only test in this
-/// file is unaffected by whether this succeeds.
+/// and the URL a test dials against it must match).
+///
+/// I10: `spawn_broker`'s client is now built from `hardened_client_builder`,
+/// which installs `FilteringResolver` as its DNS resolver -- and that
+/// resolver enforces the exact same non-overridable `127.0.0.0/8` denial
+/// this function's own doc above describes, unconditionally, for every
+/// address it resolves. So every `Destination::Host` fixture in this file
+/// that used to dial "localhost" now dials this address instead, and this
+/// function is no longer Range-only: the whole broker proxy suite (not just
+/// the Range tests) now needs a real outbound-routable network interface to
+/// run at all.
 /// ponytail: a hardcoded private address would be simpler but isn't
 /// portable across hosts/CI runners with different local interfaces.
 fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
@@ -57,9 +64,10 @@ fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
             .expect("binding a UDP socket to an ephemeral port should never fail");
         socket.connect("8.8.8.8:80").expect(
             "this test needs at least one outbound-routable (non-loopback) network interface \
-             -- Range-entry tests in crates/broker/tests/proxy.rs cannot run in a fully \
-             network-isolated sandbox (e.g. --network=none, loopback-only); every Host-only \
-             test in this file does not depend on this and is unaffected",
+             -- the whole broker proxy suite in crates/broker/tests/proxy.rs cannot run in a \
+             fully network-isolated sandbox (e.g. --network=none, loopback-only), because I10's \
+             FilteringResolver denies loopback unconditionally and every Host-entry fixture in \
+             this file now dials this address instead of \"localhost\"",
         );
         match socket.local_addr().unwrap().ip() {
             std::net::IpAddr::V4(v4) => v4,
@@ -102,10 +110,12 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     .await
     .unwrap();
 
-    // Bound to 0.0.0.0, not 127.0.0.1: this upstream must be reachable both
-    // via "localhost" (every Host-based test entry below) and via the
-    // discovered non-loopback address the Range-based tests dial (loopback
-    // itself can never be an approved Range -- see `local_non_loopback_ipv4`).
+    // Bound to 0.0.0.0, not 127.0.0.1: this upstream must be reachable via
+    // the discovered non-loopback address both every Host-based test entry
+    // below and the Range-based tests dial (loopback itself can never be
+    // approved -- I10's FilteringResolver denies it unconditionally, and
+    // for the same reason it can never be an approved Range either -- see
+    // `local_non_loopback_ipv4`).
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -137,10 +147,13 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 ///
 /// `with_range_entries` gates whether the catalog also gets the two
 /// `Range`-based entries ("ranged", "ranged-credentialled"): building them
-/// calls `local_non_loopback_ipv4()`, which needs a real outbound-routable
-/// network interface and panics without one. Every test that doesn't
-/// exercise a `Range` entry passes `false` here so it stays runnable in a
-/// fully network-isolated sandbox.
+/// calls `local_non_loopback_ipv4()` an extra time each, which needs a real
+/// outbound-routable network interface and panics without one -- but every
+/// `Destination::Host` entry below now calls it too (I10's FilteringResolver
+/// denies loopback unconditionally, so "localhost" no longer works as a
+/// stand-in), so this function's own network requirement no longer depends
+/// on `with_range_entries`; that flag now only controls whether the two
+/// `Range` entries themselves are present.
 async fn spawn_broker(
     upstream: SocketAddr,
     secret_dir: &std::path::Path,
@@ -151,7 +164,7 @@ async fn spawn_broker(
         CatalogEntry {
             id: "up".to_string(),
             destination: Destination::Host {
-                host: "localhost".to_string(),
+                host: local_non_loopback_ipv4().to_string(),
                 port: upstream.port(),
             },
             scheme: UpstreamScheme::Https,
@@ -166,7 +179,7 @@ async fn spawn_broker(
         CatalogEntry {
             id: "open".to_string(),
             destination: Destination::Host {
-                host: "localhost".to_string(),
+                host: local_non_loopback_ipv4().to_string(),
                 port: upstream.port(),
             },
             scheme: UpstreamScheme::Https,
@@ -235,7 +248,7 @@ async fn spawn_broker(
         CatalogEntry {
             id: "bad-secret".to_string(),
             destination: Destination::Host {
-                host: "localhost".to_string(),
+                host: local_non_loopback_ipv4().to_string(),
                 port: upstream.port(),
             },
             scheme: UpstreamScheme::Https,
@@ -254,7 +267,7 @@ async fn spawn_broker(
         CatalogEntry {
             id: "oauth-body".to_string(),
             destination: Destination::Host {
-                host: "localhost".to_string(),
+                host: local_non_loopback_ipv4().to_string(),
                 port: upstream.port(),
             },
             scheme: UpstreamScheme::Https,
@@ -275,7 +288,7 @@ async fn spawn_broker(
         CatalogEntry {
             id: "oauth-basic".to_string(),
             destination: Destination::Host {
-                host: "localhost".to_string(),
+                host: local_non_loopback_ipv4().to_string(),
                 port: upstream.port(),
             },
             scheme: UpstreamScheme::Https,
@@ -309,14 +322,57 @@ async fn spawn_broker(
             credential_ref: None,
         },
     );
+    entries.push(
+        // I10: a Host entry whose configured host is a literal IPv4
+        // address inside the declared internal-range deny-list.
+        // hyper-util's `HttpConnector` skips the DNS resolver hook
+        // entirely for a literal-IP host, so this entry exercises
+        // `proxy.rs`'s pre-dial `literal_host_denied` check, not
+        // `FilteringResolver` -- see `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
+        CatalogEntry {
+            id: "denied-internal".to_string(),
+            destination: Destination::Host {
+                host: "10.96.5.5".to_string(),
+                port: upstream.port(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        },
+    );
+    entries.push(
+        // I10: a Host entry whose configured host is a genuine hostname
+        // ("localhost", not `.svc.cluster.local`-exempt) that resolves to
+        // an address the deny-list rejects. Unlike "denied-internal" above,
+        // this one IS a real hostname, so hyper-util does hand it to
+        // `FilteringResolver` -- this is the DNS-hook half of I10, not the
+        // pre-dial literal-IP check.
+        CatalogEntry {
+            id: "denied-hostname".to_string(),
+            destination: Destination::Host {
+                host: "localhost".to_string(),
+                port: upstream.port(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        },
+    );
     let catalog = Catalog { entries };
-    // "203.0.113.0/24" is RFC 5737 TEST-NET-3 -- guaranteed never to be a
-    // real assigned address, so it never collides with whatever
-    // `local_non_loopback_ipv4` returns on the host running this test. It
-    // only exists to satisfy `validate_ranges`'s fail-closed "a Range entry
-    // needs a declared internal range" guard; it is not the range under
-    // test.
-    let internal_ranges: Vec<ipnet::Ipv4Net> = vec!["203.0.113.0/24".parse().unwrap()];
+    // "203.0.113.0/24" (RFC 5737 TEST-NET-3) satisfies validate_ranges'
+    // fail-closed "a Range entry needs a declared internal range" guard,
+    // unrelated to the range under test. "10.96.0.0/12" is what makes the
+    // "denied-internal" entry above actually get denied -- matches this
+    // project's own minikube service CIDR convention (broker.yaml's
+    // KUBECLAW_INTERNAL_RANGES). "denied-hostname" above is denied by the
+    // unconditional, non-overridable `127.0.0.0/8` loopback rule instead,
+    // regardless of either declared range.
+    let internal_ranges: Vec<ipnet::Ipv4Net> = vec![
+        "203.0.113.0/24".parse().unwrap(),
+        "10.96.0.0/12".parse().unwrap(),
+    ];
     let catalog = catalog
         .into_servable(&internal_ranges, None)
         .expect("test catalog's Range entries should pass validate_ranges");
@@ -331,7 +387,7 @@ async fn spawn_broker(
         // `build_http_client`), so there is exactly one definition of spec
         // E14's two settings, not a hand-built test client that could
         // silently drift from what production actually ships.
-        http: kubeclaw_broker::proxy::hardened_client_builder()
+        http: kubeclaw_broker::proxy::hardened_client_builder(&internal_ranges, None)
             // Trusting only our own freshly-minted, test-only self-signed
             // cert — never a production setting.
             .danger_accept_invalid_certs(true)
@@ -1597,6 +1653,135 @@ async fn a_credentialled_range_entry_with_a_working_secret_is_audited_as_allowed
     );
 }
 
+/// I10, pre-dial literal-IP check: a Host entry whose configured host is
+/// already an IPv4 literal inside the internal-range deny-list is refused
+/// with 403 and an audit `decision=denied` line, never dialed --
+/// hyper-util's `HttpConnector` would otherwise skip `FilteringResolver`
+/// entirely for this shape of entry (see `dns_filter::literal_host_denied`'s
+/// doc). `spawn_broker`'s "open" entry (a real upstream, 200 OK) is the
+/// positive control in the SAME test run, proving the deny-list is scoped
+/// to this one entry, not a global failure of the client.
+#[tokio::test]
+async fn a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    // Positive control: an ordinary passthrough entry to the real
+    // upstream still succeeds.
+    let ok = reqwest::Client::new()
+        .get(format!("http://{broker}/open/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    // The entry under test: its configured host is already a literal IPv4
+    // address inside the declared internal-range deny-list.
+    let denied = reqwest::Client::new()
+        .get(format!("http://{broker}/denied-internal/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let new_lines: Vec<String> = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .to_vec();
+    let matching: Vec<&String> = new_lines
+        .iter()
+        .filter(|l| l.contains("entry=denied-internal"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected exactly one audit line for entry=denied-internal: {new_lines:?}"
+    );
+    assert!(
+        matching[0].contains("decision=denied"),
+        "missing decision=denied: {}",
+        matching[0]
+    );
+}
+
+/// I10, `FilteringResolver` (DNS-hook) half: a Host entry whose configured
+/// host is a genuine hostname -- `"localhost"`, not `.svc.cluster.local`
+/// exempt -- that resolves to an address the deny-list rejects (loopback,
+/// tier one, unconditional) is refused with 403 and an audit
+/// `decision=denied` line, never dialed. Unlike
+/// `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`,
+/// this entry's host is NOT an IP literal, so hyper-util does hand it to
+/// `FilteringResolver` -- this test exercises the real reqwest/hyper dial
+/// path through that resolver, not the pre-dial literal-IP check.
+/// `spawn_broker`'s "open" entry is the positive control in the SAME test
+/// run, same reasoning as the sibling test above.
+#[tokio::test]
+async fn a_host_entry_whose_hostname_resolves_into_the_deny_list_is_forbidden_with_an_audit_line() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    // Positive control: an ordinary passthrough entry to the real
+    // upstream still succeeds.
+    let ok = reqwest::Client::new()
+        .get(format!("http://{broker}/open/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    // The entry under test: its configured host is the genuine hostname
+    // "localhost", which resolves to 127.0.0.1 -- denied unconditionally.
+    let denied = reqwest::Client::new()
+        .get(format!("http://{broker}/denied-hostname/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let new_lines: Vec<String> = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .to_vec();
+    let matching: Vec<&String> = new_lines
+        .iter()
+        .filter(|l| l.contains("entry=denied-hostname"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected exactly one audit line for entry=denied-hostname: {new_lines:?}"
+    );
+    assert!(
+        matching[0].contains("decision=denied"),
+        "missing decision=denied: {}",
+        matching[0]
+    );
+}
+
 /// Spec E14: the broker must never follow a redirect -- an upstream inside
 /// an approved range (or, today, even a plain Host entry) could otherwise
 /// redirect the secret-holding broker to an in-cluster address. A 3xx must
@@ -1615,7 +1800,8 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
     .await
     .unwrap();
     // Bound to 0.0.0.0, matching `spawn_echo_upstream`: `spawn_broker`'s
-    // "open" entry dials this upstream via the hostname "localhost".
+    // "open" entry dials this upstream via `local_non_loopback_ipv4()` (I10:
+    // "localhost" is no longer usable here -- see that function's doc).
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
