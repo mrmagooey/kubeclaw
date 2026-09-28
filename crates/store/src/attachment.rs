@@ -159,13 +159,35 @@ impl std::error::Error for BlobGone {}
 /// row is already gone (swept in the race window before this lock, or
 /// never existed), this returns `BlobGone` instead of letting a bare FK
 /// violation propagate.
+///
+/// Fix round 2: the locking pass runs over a SORTED, DEDUPLICATED copy of
+/// `sha256_list`, not `sha256_list` itself. Locking in caller-given order
+/// is a deadlock risk: two concurrent binds on the SAME
+/// `channel_instance_id` that share two or more blobs but present them in
+/// opposite orders (message 1 binds `[A, B]`, message 2 binds `[B, A]` --
+/// e.g. two replies independently forwarding the same pair of images)
+/// would each lock their first blob, then block on the other's -- a
+/// classic deadlock cycle. Postgres's own detector aborts one side (fails
+/// safe, no hang), but that abort is a bare, non-`BlobGone` `sqlx::Error`,
+/// which defeats this exact function's reason for existing: giving the
+/// caller a distinguishable, retryable outcome instead of an opaque
+/// database error. Sorting first means any two transactions that share
+/// blobs always attempt to lock them in the same relative order, so the
+/// cycle can't form. The insert loop below still runs over the ORIGINAL
+/// `sha256_list` order -- `ord` must still track each reference block's
+/// position in `content`, unaffected by lock order -- and by the time it
+/// runs, every referenced row is already locked, so it cannot itself race
+/// or deadlock.
 pub async fn bind_attachments(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     message_id: i64,
     channel_instance_id: &str,
     sha256_list: &[String],
 ) -> anyhow::Result<()> {
-    for (ord, sha256) in sha256_list.iter().enumerate() {
+    let mut lock_order: Vec<&str> = sha256_list.iter().map(String::as_str).collect();
+    lock_order.sort_unstable();
+    lock_order.dedup();
+    for sha256 in lock_order {
         let locked: Option<(String,)> = sqlx::query_as(
             "SELECT sha256 FROM blob WHERE channel_instance_id = $1 AND sha256 = $2 FOR UPDATE",
         )
@@ -174,8 +196,11 @@ pub async fn bind_attachments(
         .fetch_optional(&mut **tx)
         .await?;
         if locked.is_none() {
-            return Err(BlobGone(sha256.clone()).into());
+            return Err(BlobGone(sha256.to_string()).into());
         }
+    }
+
+    for (ord, sha256) in sha256_list.iter().enumerate() {
         sqlx::query(
             "INSERT INTO message_attachment (message_id, channel_instance_id, sha256, ord) \
              VALUES ($1, $2, $3, $4)",

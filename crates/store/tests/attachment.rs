@@ -330,3 +330,71 @@ async fn insert_blob_derives_size_from_the_actual_bytes_not_the_caller_claimed_v
         .unwrap();
     assert_eq!(stored, 3);
 }
+
+/// Fix round 2 regression test: `bind_attachments` locks referenced blob
+/// rows in a sorted, deduplicated order (to avoid a lock-ordering
+/// deadlock against a concurrent bind of the same blobs in the opposite
+/// order), but must still INSERT `message_attachment` rows in the
+/// ORIGINAL caller-given order, `ord` included -- and a caller-given list
+/// containing a repeated sha256 must still produce one row per list
+/// position, not be silently deduplicated away by the internal lock pass.
+/// This list is deliberately neither sorted nor deduplicated (`c, a, b,
+/// a`) so a bug that let the lock pass's sorted/deduped copy leak into the
+/// insert loop would be caught.
+#[tokio::test]
+async fn bind_attachments_inserts_in_the_original_order_even_with_duplicates_and_reversed_input() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-lockorder").await;
+    let sha_c = "c".repeat(64);
+    insert_blob(&pool, "chan-lockorder", SHA_A, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let sha_b = "b".repeat(64);
+    insert_blob(&pool, "chan-lockorder", &sha_b, "image/png", 3, b"def")
+        .await
+        .unwrap();
+    insert_blob(&pool, "chan-lockorder", &sha_c, "image/png", 3, b"ghi")
+        .await
+        .unwrap();
+
+    let conv = load_or_create_conversation(&pool, "chan-lockorder", "conv-4")
+        .await
+        .unwrap();
+    let message_id: i64 = sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content) VALUES ($1, 'user', '[]'::jsonb) RETURNING id",
+    )
+    .bind(conv.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let given = vec![
+        sha_c.clone(),
+        SHA_A.to_string(),
+        sha_b.clone(),
+        SHA_A.to_string(),
+    ];
+    let mut tx = pool.begin().await.unwrap();
+    bind_attachments(&mut tx, message_id, "chan-lockorder", &given)
+        .await
+        .expect("all four referenced blobs are live");
+    tx.commit().await.unwrap();
+
+    let ords: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT sha256, ord FROM message_attachment WHERE message_id = $1 ORDER BY ord",
+    )
+    .bind(message_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ords,
+        vec![
+            (sha_c, 0),
+            (SHA_A.to_string(), 1),
+            (sha_b, 2),
+            (SHA_A.to_string(), 3),
+        ],
+        "ord must track the ORIGINAL caller order, unaffected by the internal sorted lock order"
+    );
+}
