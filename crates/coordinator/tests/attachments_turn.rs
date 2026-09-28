@@ -196,6 +196,21 @@ fn test_deps(
     keyring: Option<KeyRing>,
     sink: Arc<RecordingSink>,
 ) -> TurnDeps {
+    test_deps_with_window(pool, llm, capabilities, keyring, sink, 200_000)
+}
+
+/// (fix round 3) Sibling to `test_deps` with a caller-chosen
+/// `context_window_tokens` -- the IRREDUCIBLE_ERROR regression test needs
+/// a small window so an over-budget caption is reachable without an
+/// enormous string.
+fn test_deps_with_window(
+    pool: PgPool,
+    llm: Arc<FakeLlm>,
+    capabilities: Arc<dyn kubeclaw_coordinator::CapabilityClient>,
+    keyring: Option<KeyRing>,
+    sink: Arc<RecordingSink>,
+    context_window_tokens: u32,
+) -> TurnDeps {
     TurnDeps {
         pool: pool.clone(),
         policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
@@ -207,7 +222,7 @@ fn test_deps(
         keyring,
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
-        context_window_tokens: 200_000,
+        context_window_tokens,
         oidc: None,
         matrix: None,
     }
@@ -665,5 +680,104 @@ async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
     assert!(
         ended2.1.is_none(),
         "with a working hook, audio must not fail the turn: {ended2:?}"
+    );
+}
+
+/// (fix round 3, quality review finding #1) Regression test for the
+/// render-cap escape: before the fix, an attachment-bearing user message's
+/// array-shaped content (A6) skipped `render`'s per-message `cap_text`
+/// entirely (only bare-string content was capped), so an oversized caption
+/// rode along uncapped on every prompt. With a small enough context
+/// window, that alone was enough to push `build_prompt`'s estimate over
+/// `context::threshold` on the very turn that appends it -- and since a
+/// single-message tail has no safe cut at all (`choose_cut`/`safe_cuts`
+/// need at least 2 rows), `compact()` immediately hit
+/// `context::IRREDUCIBLE_ERROR` rather than folding anything away. Both
+/// turns below must succeed cleanly (no error at all, not even a caught
+/// one) -- proving the caption is actually capped before it ever reaches
+/// the estimate, not just that SOME error is avoided.
+#[tokio::test]
+async fn a_huge_caption_alongside_an_attachment_does_not_blow_the_context_window() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    let sha = "9".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    // At the minimum allowed context window (64,000 tokens): the render
+    // budget is 32,000 chars and the compaction threshold is 48,000
+    // tokens. An UNCAPPED 300,000-char caption alone prices at roughly
+    // 75,000 chars/4 tokens (plus a fixed 1,600 for the image block) --
+    // comfortably over threshold, and with the tail at just this one
+    // message, `compact()` has no safe cut to fall back on. A CAPPED
+    // caption (~32,000 chars) prices at roughly 8,000 + 1,600 tokens --
+    // comfortably under threshold, so the fixed code never even attempts
+    // compaction on turn 1.
+    let huge_caption = "c".repeat(300_000);
+
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        text_reply("noted"),
+        text_reply("still here"),
+    ]));
+    let deps = test_deps_with_window(
+        pool.clone(),
+        llm.clone(),
+        no_capabilities(),
+        None,
+        sink.clone(),
+        kubeclaw_coordinator::turn::context::MIN_CONTEXT_WINDOW_TOKENS,
+    );
+
+    let ctx1 = test_ctx(conv, principal, "chan-a", "t-1");
+    let outcome1 = run_turn(
+        &deps,
+        ctx1,
+        Some(huge_caption),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(
+        outcome1.is_ok(),
+        "run_turn itself must not error: {outcome1:?}"
+    );
+    let ended1 = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called for turn 1");
+    assert!(
+        ended1.1.is_none(),
+        "turn 1 (the huge caption itself) must succeed cleanly, not IRREDUCIBLE_ERROR or any \
+         other turn error: {ended1:?}"
+    );
+
+    // The next turn on the same conversation must also succeed -- the
+    // oversized message is already durably persisted (A6: committed
+    // before `build_prompt` is ever called), so if it rode along uncapped
+    // it would keep wedging every later turn the same way, not just the
+    // first one.
+    let ctx2 = test_ctx(conv, principal, "chan-a", "t-2");
+    let outcome2 = run_turn(&deps, ctx2, Some("anything else".to_string()), Vec::new()).await;
+    assert!(
+        outcome2.is_ok(),
+        "run_turn itself must not error: {outcome2:?}"
+    );
+    let ended2 = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called for turn 2");
+    assert!(
+        ended2.1.is_none(),
+        "the next turn must not fail either -- the capped caption must not wedge the \
+         conversation: {ended2:?}"
     );
 }

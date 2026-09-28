@@ -819,7 +819,7 @@ async fn run_turn_body(
                 if let Some(gone) = e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
                     tracing::warn!(
                         channel_instance = ?ctx.channel_instance,
-                        sha256 = %gone.0,
+                        sha256 = ?gone.0,
                         "rejecting turn: attachment blob is gone (swept or never uploaded)"
                     );
                 }

@@ -251,7 +251,51 @@ pub fn render(messages: &[StoredMessage], window: u32) -> (Vec<Message>, Vec<Opt
                         let over = text.chars().count() > budget;
                         (serde_json::json!(cap_text(&text, budget, m.id)), over)
                     }
-                    None => (m.content.clone(), false),
+                    // (fix round 3, quality review finding #1) Array-shaped
+                    // content -- an attachment-bearing user message (A6:
+                    // `kubeclaw_attachment` reference blocks alongside the
+                    // user's own caption, already run through
+                    // `resolve_attachment_blocks` (A8) by the time this
+                    // sees it, so a `kubeclaw_attachment` block here has
+                    // already become `image` or a text placeholder in the
+                    // normal path) used to pass through completely
+                    // untouched: an uncapped caption would be resent in
+                    // full on every later prompt and could push every
+                    // subsequent turn over `context::IRREDUCIBLE_ERROR`
+                    // once it can no longer be cut -- a one-message,
+                    // conversation-wide availability bug. Caps every
+                    // `{"type":"text"}` block's own `text` field against
+                    // the SAME per-message `budget` every string-shaped
+                    // user row already gets; every other block type
+                    // (`image`, `kubeclaw_attachment` if one somehow still
+                    // reaches here unresolved) is left byte-for-byte
+                    // untouched -- those are priced by `IMAGE_BLOCK_TOKENS`
+                    // in `tokens_of`, not char-capped, and capping an
+                    // `image` block's base64 `data` field would corrupt
+                    // A8's resolved bytes.
+                    None => match m.content.as_array() {
+                        Some(blocks) => {
+                            let mut any_over = false;
+                            let rewritten: Vec<serde_json::Value> = blocks
+                                .iter()
+                                .map(|b| {
+                                    if b.get("type").and_then(|t| t.as_str()) != Some("text") {
+                                        return b.clone();
+                                    }
+                                    let Some(text) = b.get("text").and_then(|t| t.as_str()) else {
+                                        return b.clone();
+                                    };
+                                    any_over |= text.chars().count() > budget;
+                                    serde_json::json!({
+                                        "type": "text",
+                                        "text": cap_text(text, budget, m.id),
+                                    })
+                                })
+                                .collect();
+                            (serde_json::json!(rewritten), any_over)
+                        }
+                        None => (m.content.clone(), false),
+                    },
                 };
                 elided.push(if capped { Some(m.id) } else { None });
                 Message {
@@ -675,6 +719,70 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("full content retained as message 9"));
+        assert_eq!(elided_big, vec![Some(9)]);
+    }
+
+    /// (fix round 3, quality review finding #1) The array-shaped
+    /// equivalent of `user_text_is_capped_only_over_budget` above -- an
+    /// attachment-bearing user message (A6/A8) carries its caption as a
+    /// `{"type":"text"}` block alongside an `image` block, not a bare
+    /// string, so it used to silently escape `cap_text` entirely (the
+    /// `m.content.as_str()` check is `None` for an array). Same budget,
+    /// same thresholds as the string-shaped test, plus the `image` block
+    /// must be preserved byte-for-byte (never char-capped -- it's priced
+    /// by `IMAGE_BLOCK_TOKENS`, not `cap_text`).
+    #[test]
+    fn array_shaped_user_content_caps_its_text_block_like_the_string_shaped_equivalent() {
+        let image_block = serde_json::json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"},
+        });
+
+        // Positive control: an under-budget caption is left byte-for-byte
+        // untouched, same as the string-shaped case.
+        let ok = vec![StoredMessage {
+            id: 1,
+            role: StoreRole::User,
+            content: serde_json::json!([
+                {"type": "text", "text": "u".repeat(32_000)},
+                image_block.clone(),
+            ]),
+            prompt_tokens: None,
+        }];
+        let (r_ok, elided_ok) = render(&ok, W);
+        assert_eq!(
+            r_ok[0].content, ok[0].content,
+            "under budget, byte-identical"
+        );
+        assert_eq!(elided_ok, vec![None]);
+
+        // Over budget: the text block gets the exact same cap/marker the
+        // string-shaped test asserts, and the image block is preserved
+        // exactly.
+        let big = vec![StoredMessage {
+            id: 9,
+            role: StoreRole::User,
+            content: serde_json::json!([
+                {"type": "text", "text": "u".repeat(32_001)},
+                image_block.clone(),
+            ]),
+            prompt_tokens: None,
+        }];
+        let (r_big, elided_big) = render(&big, W);
+        let blocks = r_big[0].content.as_array().expect("array content");
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(
+            blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("full content retained as message 9"),
+            "the text block must be capped exactly like the string-shaped equivalent: {:?}",
+            blocks[0]
+        );
+        assert_eq!(
+            blocks[1], image_block,
+            "the image block must be left byte-for-byte untouched, never char-capped"
+        );
         assert_eq!(elided_big, vec![Some(9)]);
     }
 
