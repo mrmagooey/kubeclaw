@@ -1,0 +1,644 @@
+//! Task 3 (docs/specs/2026-09-27-v2-attachments.md A5, A6, A8, A9, A10):
+//! attachments threaded through a real turn against a real Postgres, a
+//! FakeLlm, and a FakeCapability.
+//!
+//! Fixture conventions (policy, `TurnDeps`, `TurnContext`, capability
+//! seeding) copied from `capability_hooks.rs` -- the only other test file
+//! in this crate that already exercises `HookKind::OnAttachment` against a
+//! real `SqlPolicyEngine` and a `FakeCapability`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use kubeclaw_broker::KeyRing;
+use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::jobs::FakeJobRunner;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::{
+    run_turn, OutboundSink, TurnContext, TurnDeps, TURN_ERROR_MESSAGE,
+};
+use kubeclaw_coordinator::{CallResult, FakeCapability, RouteOutcome};
+use kubeclaw_proto::channel::AttachmentRef;
+use kubeclaw_store::conversation::load_or_create_conversation;
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+// ---------- fixtures (this repo's convention: per-test-file, not shared;
+// copied from capability_hooks.rs) ----------
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(id)
+    .bind(username)
+    .bind(format!("{username}@example.com"))
+    .execute(pool)
+    .await
+    .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn insert_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+async fn grant_role(
+    pool: &PgPool,
+    subject_kind: &str,
+    subject_id: &str,
+    verb: &str,
+    resource: &str,
+) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .expect("insert role_binding");
+}
+
+/// Grants `resource` to `principal` AND to `channel_instance`'s ceiling --
+/// effective access is grants ∩ ceiling (architecture §7 step 6).
+async fn grant(pool: &PgPool, principal: &PrincipalId, channel_instance: &str, resource: &str) {
+    grant_role(pool, "user", &principal.0.to_string(), "invoke", resource).await;
+    grant_role(
+        pool,
+        "channel_instance",
+        channel_instance,
+        "invoke",
+        resource,
+    )
+    .await;
+}
+
+async fn seed_capability(pool: &PgPool, name: &str, endpoint: &str, hooks: &[&str]) {
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+         VALUES ($1, $2, $3, '{}', $4)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(endpoint)
+    .bind(hooks)
+    .execute(pool)
+    .await
+    .expect("insert capability_manifest");
+}
+
+fn test_ctx(
+    conversation: kubeclaw_coordinator::ids::ConversationId,
+    principal: PrincipalId,
+    channel_instance: &str,
+    turn_id: &str,
+) -> TurnContext {
+    TurnContext {
+        conversation,
+        principal,
+        channel_instance: channel_instance.to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: TurnId(turn_id.to_string()),
+    }
+}
+
+/// Records `send_end`'s arguments so a test can assert on the turn's
+/// terminal outcome without a live channel connection -- same role
+/// `turn_loop.rs`'s own `RecordingSink` plays, trimmed to just the one
+/// field this file's assertions need.
+#[derive(Default)]
+struct RecordingSink {
+    ended: Mutex<Option<(String, Option<String>)>>,
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for RecordingSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
+    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, _text_delta: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _turn_id: &str,
+        text: &str,
+        error: Option<String>,
+    ) -> anyhow::Result<RouteOutcome> {
+        *self.ended.lock().unwrap() = Some((text.to_string(), error));
+        Ok(RouteOutcome::Delivered)
+    }
+}
+
+fn test_deps(
+    pool: PgPool,
+    llm: Arc<FakeLlm>,
+    capabilities: Arc<dyn kubeclaw_coordinator::CapabilityClient>,
+    keyring: Option<KeyRing>,
+    sink: Arc<RecordingSink>,
+) -> TurnDeps {
+    TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+        llm,
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink,
+        builtins: vec![],
+        capabilities,
+        keyring,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+    }
+}
+
+fn attachment_ref(sha256: &str, mime: &str, size: u64) -> AttachmentRef {
+    AttachmentRef {
+        uri: format!("blob:sha256:{sha256}"),
+        mime: mime.to_string(),
+        size,
+        sha256: sha256.to_string(),
+    }
+}
+
+fn text_reply(text: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta(text.to_string()),
+        StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
+    ]
+}
+
+fn no_capabilities() -> Arc<dyn kubeclaw_coordinator::CapabilityClient> {
+    Arc::new(FakeCapability::new(vec![], HashMap::new()))
+}
+
+// ---------- tests ----------
+
+#[tokio::test]
+async fn an_inbound_referencing_another_instances_blob_is_rejected_control_the_owner_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_channel(&pool, "chan-b").await;
+    let sha = "a".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+
+    // chan-b never uploaded this blob -- the inbound is rejected.
+    let conv_b = load_or_create_conversation(&pool, "chan-b", "thread-1")
+        .await
+        .unwrap();
+    let ctx_b = test_ctx(conv_b, principal, "chan-b", "t-b");
+    let sink_b = Arc::new(RecordingSink::default());
+    // Scripted with a REAL reply, not an empty script: an empty script
+    // would make an ownership bypass indistinguishable from a correct
+    // rejection, since both end up producing `TURN_ERROR_MESSAGE` (a
+    // bypassed turn would hit "no more scripted turns" instead of the
+    // ownership bail, and still report the same generic error text) --
+    // exactly the false-negative this mutation check exists to catch.
+    let llm_b = Arc::new(FakeLlm::scripted(vec![text_reply(
+        "should never be reached",
+    )]));
+    let deps_b = test_deps(
+        pool.clone(),
+        llm_b.clone(),
+        no_capabilities(),
+        None,
+        sink_b.clone(),
+    );
+    let outcome = run_turn(
+        &deps_b,
+        ctx_b,
+        Some("look".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "run_turn itself still delivers a terminal message on a turn error"
+    );
+    let ended_b = sink_b
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(ended_b.1.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert!(
+        llm_b.requests().is_empty(),
+        "an ownership-rejected turn must never reach the LLM at all"
+    );
+
+    // Positive control: chan-a (the real owner) succeeds.
+    let conv_a = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx_a = test_ctx(conv_a, principal, "chan-a", "t-a");
+    let sink_a = Arc::new(RecordingSink::default());
+    let deps_a = test_deps(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![text_reply("ok")])),
+        no_capabilities(),
+        None,
+        sink_a.clone(),
+    );
+    let outcome_ok = run_turn(
+        &deps_a,
+        ctx_a,
+        Some("look".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(outcome_ok.is_ok());
+    let ended_a = sink_a
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert!(
+        ended_a.1.is_none(),
+        "the owning instance's turn must complete normally: {ended_a:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_with_an_owned_image_delivers_a_resolved_image_block_to_the_fake_provider() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    let sha = "c".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let ctx = test_ctx(conv, principal, "chan-a", "t-1");
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![text_reply("got it")]));
+    let deps = test_deps(pool.clone(), llm.clone(), no_capabilities(), None, sink);
+
+    let outcome = run_turn(
+        &deps,
+        ctx,
+        Some("look at this".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(outcome.is_ok());
+
+    let reqs = llm.requests();
+    let req = reqs.last().expect("a request was sent");
+    let expected_data = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b"abc")
+    };
+    let has_image_block = req.messages.iter().any(|m| {
+        m.content
+            .as_array()
+            .map(|blocks| {
+                blocks.iter().any(|b| {
+                    b["type"] == "image"
+                        && b["source"]["media_type"] == "image/png"
+                        && b["source"]["data"] == expected_data
+                })
+            })
+            .unwrap_or(false)
+    });
+    assert!(
+        has_image_block,
+        "the current turn's image reference must resolve to a real image block: {:?}",
+        req.messages
+    );
+}
+
+#[tokio::test]
+async fn a_second_turn_sees_the_first_turns_image_only_as_the_historical_placeholder() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    let sha = "d".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        text_reply("first"),
+        text_reply("second"),
+    ]));
+    let deps = test_deps(pool.clone(), llm.clone(), no_capabilities(), None, sink);
+
+    let ctx1 = test_ctx(conv, principal, "chan-a", "t-1");
+    run_turn(
+        &deps,
+        ctx1,
+        Some("look".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await
+    .unwrap();
+
+    let ctx2 = test_ctx(conv, principal, "chan-a", "t-2");
+    run_turn(&deps, ctx2, Some("second msg".to_string()), Vec::new())
+        .await
+        .unwrap();
+
+    let reqs = llm.requests();
+    let second_req = reqs.last().expect("the second turn's request was sent");
+    let has_placeholder = second_req.messages.iter().any(|m| {
+        m.content
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b["type"] == "text" && b["text"] == "[attachment: image/png, 3 bytes]")
+            })
+            .unwrap_or(false)
+    });
+    assert!(
+        has_placeholder,
+        "the first turn's image must appear as the historical placeholder in the second turn's \
+         prompt: {:?}",
+        second_req.messages
+    );
+    let has_image_block = second_req.messages.iter().any(|m| {
+        m.content
+            .as_array()
+            .map(|blocks| blocks.iter().any(|b| b["type"] == "image"))
+            .unwrap_or(false)
+    });
+    assert!(
+        !has_image_block,
+        "no real image bytes must reach a later turn's prompt: {:?}",
+        second_req.messages
+    );
+}
+
+#[tokio::test]
+async fn on_attachment_capability_output_is_spliced_and_a_failure_produces_a_turn_error() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    seed_capability(
+        &pool,
+        "transcriber",
+        "http://transcriber.test/mcp",
+        &["kubeclaw/on_attachment"],
+    )
+    .await;
+    grant(&pool, &principal, "chan-a", "capability:transcriber").await;
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+    let sha = "e".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let keyring = KeyRing::generate("test");
+
+    // Positive: a working on_attachment capability's output is spliced
+    // into the model's prompt (same splice_prompt mechanism on_turn_pre
+    // already proves in capability_hooks.rs).
+    let mut results = HashMap::new();
+    results.insert(
+        "kubeclaw/on_attachment".to_string(),
+        CallResult {
+            content: serde_json::json!([{"type": "text", "text": "injected context"}]),
+            is_error: false,
+        },
+    );
+    let working: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
+        Arc::new(FakeCapability::new(vec![], results));
+    let llm = Arc::new(FakeLlm::scripted(vec![text_reply("ok")]));
+    let sink = Arc::new(RecordingSink::default());
+    let deps = test_deps(
+        pool.clone(),
+        llm.clone(),
+        working,
+        Some(keyring.clone()),
+        sink,
+    );
+    let ctx = test_ctx(conv, principal, "chan-a", "t-1");
+    run_turn(
+        &deps,
+        ctx,
+        Some("look".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await
+    .unwrap();
+    let reqs = llm.requests();
+    let req = reqs.last().expect("a request was sent");
+    let has_injected = req.messages.iter().any(|m| {
+        m.content
+            .as_array()
+            .map(|blocks| blocks.iter().any(|b| b["text"] == "injected context"))
+            .unwrap_or(false)
+    });
+    assert!(
+        has_injected,
+        "on_attachment's output must be spliced into the prompt: {:?}",
+        req.messages
+    );
+
+    // Negative: an unreachable capability for the same hook fails the
+    // turn closed -- Ok(RouteOutcome) with the generic turn-error message
+    // delivered, never a panic or a silently dropped attachment. Scripted
+    // with a REAL reply, not an empty script: an empty script would make a
+    // fail-closed bypass indistinguishable from a correct rejection (both
+    // end up reporting `TURN_ERROR_MESSAGE`, one from the hook failure,
+    // the other from "no more scripted turns") -- exactly the
+    // false-negative this mutation check exists to catch.
+    let broken: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
+        Arc::new(FakeCapability::unreachable());
+    let sink2 = Arc::new(RecordingSink::default());
+    let llm2 = Arc::new(FakeLlm::scripted(vec![text_reply(
+        "should never be reached",
+    )]));
+    let deps2 = test_deps(
+        pool.clone(),
+        llm2.clone(),
+        broken,
+        Some(keyring),
+        sink2.clone(),
+    );
+    let ctx2 = test_ctx(conv, principal, "chan-a", "t-2");
+    let outcome = run_turn(
+        &deps2,
+        ctx2,
+        Some("look".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "run_turn itself still delivers a terminal message on a turn error"
+    );
+    let ended2 = sink2
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(ended2.1.as_deref(), Some(TURN_ERROR_MESSAGE));
+    assert!(
+        llm2.requests().is_empty(),
+        "a fail-closed on_attachment failure must reject the turn before ever reaching the LLM"
+    );
+}
+
+#[tokio::test]
+async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    let sha = "f".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "audio/wav", 3, b"abc")
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = test_deps(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![])),
+        no_capabilities(),
+        None,
+        sink.clone(),
+    );
+    let ctx = test_ctx(conv, principal, "chan-a", "t-1");
+    let outcome = run_turn(
+        &deps,
+        ctx,
+        Some("listen".to_string()),
+        vec![attachment_ref(&sha, "audio/wav", 3)],
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "run_turn itself still delivers a terminal message on a turn error"
+    );
+    let ended = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert_eq!(ended.1.as_deref(), Some(TURN_ERROR_MESSAGE));
+
+    // Positive control: the SAME audio attachment, with a working
+    // on_attachment capability registered, completes normally -- proving
+    // the failure above is "no hook registered", not "audio can never
+    // work".
+    seed_capability(
+        &pool,
+        "transcriber",
+        "http://transcriber.test/mcp",
+        &["kubeclaw/on_attachment"],
+    )
+    .await;
+    grant(&pool, &principal, "chan-a", "capability:transcriber").await;
+    let mut results = HashMap::new();
+    results.insert(
+        "kubeclaw/on_attachment".to_string(),
+        CallResult {
+            content: serde_json::json!([{"type": "text", "text": "transcript: hello"}]),
+            is_error: false,
+        },
+    );
+    let working: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
+        Arc::new(FakeCapability::new(vec![], results));
+    let keyring = KeyRing::generate("test");
+    let llm = Arc::new(FakeLlm::scripted(vec![text_reply("heard it")]));
+    let sink2 = Arc::new(RecordingSink::default());
+    let deps2 = test_deps(pool.clone(), llm, working, Some(keyring), sink2.clone());
+    let ctx2 = test_ctx(conv, principal, "chan-a", "t-2");
+    let outcome2 = run_turn(
+        &deps2,
+        ctx2,
+        Some("listen again".to_string()),
+        vec![attachment_ref(&sha, "audio/wav", 3)],
+    )
+    .await;
+    assert!(outcome2.is_ok());
+    let ended2 = sink2
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert!(
+        ended2.1.is_none(),
+        "with a working hook, audio must not fail the turn: {ended2:?}"
+    );
+}

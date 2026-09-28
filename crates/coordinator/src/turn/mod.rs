@@ -15,14 +15,17 @@ use crate::jobs::{JobResult, JobRunner, ToolInvocation};
 use crate::llm::{CompletionRequest, LlmProvider, Message, Role, StreamEvent, ToolDef};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::RouteOutcome;
+use base64::Engine;
 use futures::StreamExt;
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
+use kubeclaw_proto::channel::AttachmentRef;
 use kubeclaw_store::conversation::{
     append_message, insert_summary_if_newer, load_context, LoadedContext, Role as StoreRole,
     StoredMessage,
 };
 use kubeclaw_store::PrincipalId;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tools::{
     authorize_capability, authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool,
@@ -118,6 +121,32 @@ pub struct TurnDeps {
     /// case, the same fail-closed rule `oidc: None` already enforces for
     /// `oidc_jwt` channels.
     pub matrix: Option<Arc<MatrixVerifier>>,
+}
+
+/// A9: one MCP content block per attachment, wrapped under an
+/// `"attachments"` key (a JSON-RPC `arguments` object, matching
+/// `on_turn_pre`'s own `{}` convention -- never a bare array). Pure: both
+/// inputs are already fully resolved by the caller.
+fn attachment_hook_payload(
+    owned: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+) -> serde_json::Value {
+    let blocks: Vec<serde_json::Value> = owned
+        .iter()
+        .map(|b| {
+            let kind = if b.mime.starts_with("image/") {
+                "image"
+            } else {
+                "audio"
+            };
+            serde_json::json!({
+                "type": kind,
+                "data": resolved.get(&b.sha256).cloned().unwrap_or_default(),
+                "mimeType": b.mime,
+            })
+        })
+        .collect();
+    serde_json::json!({ "attachments": blocks })
 }
 
 fn job_result_to_content(result: JobResult) -> serde_json::Value {
@@ -463,6 +492,7 @@ fn splice_prompt(
 /// still over threshold right after a fresh compaction is a genuine
 /// anomaly (pathological hook context or tool catalog, spec §7), not
 /// something a second attempt would fix.
+#[allow(clippy::too_many_arguments)]
 async fn build_prompt(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -471,9 +501,15 @@ async fn build_prompt(
     hook_mark: i64,
     injected: &[serde_json::Value],
     tool_defs: &[ToolDef],
+    current_message_id: Option<i64>,
+    resolved_images: &HashMap<String, String>,
 ) -> anyhow::Result<Vec<Message>> {
     for pass in 0..2 {
-        let (rendered, _elided) = context::render(&ctxw.messages, window);
+        let source_messages = match current_message_id {
+            Some(id) => context::resolve_attachment_blocks(&ctxw.messages, id, resolved_images),
+            None => ctxw.messages.clone(),
+        };
+        let (rendered, _elided) = context::render(&source_messages, window);
         let summary_msg = ctxw
             .summary
             .as_ref()
@@ -513,7 +549,11 @@ async fn compact(
     window: u32,
     estimate: u64,
 ) -> anyhow::Result<()> {
-    let (rendered, elided) = context::render(&ctxw.messages, window);
+    // A8: a summarization pass never re-sends real image bytes -- message
+    // id `0` never matches a real row, so every reference block becomes
+    // the historical placeholder.
+    let placeholders = context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new());
+    let (rendered, elided) = context::render(&placeholders, window);
     let cut = context::choose_cut(&ctxw.messages, &rendered, window)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
     let mut messages: Vec<Message> = ctxw
@@ -591,6 +631,7 @@ async fn run_turn_body(
     deps: &TurnDeps,
     ctx: &TurnContext,
     user_message: Option<String>,
+    attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<String> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -635,25 +676,137 @@ async fn run_turn_body(
         QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
     }
 
-    if let Some(text) = &user_message {
-        // Bare string, not `{"text": text}` (Task 10 fix): `Message.content`
-        // is documented (crates/coordinator/src/llm/mod.rs) as "exactly
-        // the JSON shape that has to go out over HTTP" -- `AnthropicProvider`
-        // forwards it verbatim as the wire `content` field, and Anthropic's
-        // Messages API takes a plain string or an array of content blocks
-        // for user turns, never an arbitrary object. `FakeLlm` (used by
-        // this crate's own integration tests) never inspects request
-        // content at all, so this only ever surfaced once a shape-checking
-        // fake (this task's `reference/fake-llm`) sat on the other end of
-        // a real `AnthropicProvider` call.
-        append_message(
+    // A5: every attachment this inbound named must belong to THIS channel
+    // instance. `AttachmentRef.uri` is `blob:sha256:<hex>` (A3); anything
+    // else, or any sha256 this instance never uploaded, fails the whole
+    // turn closed -- content addressing without an ownership check would
+    // let any channel probe for or reuse another channel's uploaded bytes
+    // by guessing a hash. Identity comes only from `ctx.channel_instance`
+    // (the verified turn context), never from a field on `attachments`
+    // itself -- a mismatched sha256/mime/size in the inbound's own
+    // `AttachmentRef` cannot override the stored row: `fetch_owned_blob`
+    // is looked up by `sha256` alone, and every value used from here on
+    // (`owned_blobs`) is the DATABASE's row, not the inbound's claim.
+    let mut owned_blobs: Vec<kubeclaw_store::attachment::BlobRow> =
+        Vec::with_capacity(attachments.len());
+    for a in &attachments {
+        let Some(sha256) = a.uri.strip_prefix("blob:sha256:") else {
+            tracing::warn!(
+                channel_instance = ?ctx.channel_instance,
+                uri = ?a.uri,
+                "rejecting inbound: attachment uri is not a well-formed blob:sha256:<hex> reference"
+            );
+            anyhow::bail!("malformed attachment reference");
+        };
+        match kubeclaw_store::attachment::fetch_owned_blob(
             &deps.pool,
-            ctx.conversation,
-            "user",
-            &serde_json::json!(text),
-            None,
+            &ctx.channel_instance,
+            sha256,
         )
-        .await?;
+        .await?
+        {
+            Some(row) => owned_blobs.push(row),
+            None => {
+                tracing::warn!(
+                    channel_instance = ?ctx.channel_instance,
+                    sha256 = ?sha256,
+                    "rejecting inbound: attachment not owned by this channel instance"
+                );
+                anyhow::bail!("attachment ownership check failed");
+            }
+        }
+    }
+
+    // A9: every owned attachment's bytes, base64-encoded, fetched once and
+    // reused for both the on_attachment hook payload (below) and A8's
+    // current-turn image resolution (in build_prompt) -- never read from
+    // the blob store twice for the same turn.
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    for blob in &owned_blobs {
+        let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
+            &deps.pool,
+            &ctx.channel_instance,
+            &blob.sha256,
+        )
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "attachment sha256={} vanished between resolution and use in the same turn",
+                blob.sha256
+            )
+        })?;
+        resolved.insert(
+            blob.sha256.clone(),
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+        );
+    }
+
+    let mut current_message_id: Option<i64> = None;
+    if let Some(text) = &user_message {
+        if owned_blobs.is_empty() {
+            // Bare string, not `{"text": text}` (Task 10 fix): `Message.content`
+            // is documented (crates/coordinator/src/llm/mod.rs) as "exactly
+            // the JSON shape that has to go out over HTTP" -- `AnthropicProvider`
+            // forwards it verbatim as the wire `content` field, and Anthropic's
+            // Messages API takes a plain string or an array of content blocks
+            // for user turns, never an arbitrary object. `FakeLlm` (used by
+            // this crate's own integration tests) never inspects request
+            // content at all, so this only ever surfaced once a shape-checking
+            // fake (this task's `reference/fake-llm`) sat on the other end of
+            // a real `AnthropicProvider` call.
+            let id = append_message(
+                &deps.pool,
+                ctx.conversation,
+                "user",
+                &serde_json::json!(text),
+                None,
+            )
+            .await?;
+            current_message_id = Some(id);
+        } else {
+            // A6: reference blocks, never bytes -- `content` never carries
+            // raw attachment bytes, only `sha256`/`mime`/`size`, bound to
+            // the message row via `message_attachment` in the same
+            // transaction (`bind_attachments`, locked in sorted order to
+            // avoid a deadlock across concurrent binds).
+            let mut blocks: Vec<serde_json::Value> = Vec::new();
+            if !text.is_empty() {
+                blocks.push(serde_json::json!({"type": "text", "text": text}));
+            }
+            for blob in &owned_blobs {
+                blocks.push(serde_json::json!({
+                    "type": "kubeclaw_attachment",
+                    "sha256": blob.sha256,
+                    "mime": blob.mime,
+                    "size": blob.size,
+                }));
+            }
+            let shas: Vec<String> = owned_blobs.iter().map(|b| b.sha256.clone()).collect();
+            let id = kubeclaw_store::conversation::append_user_message_with_attachments(
+                &deps.pool,
+                ctx.conversation,
+                &serde_json::json!(blocks),
+                &ctx.channel_instance,
+                &shas,
+            )
+            .await
+            .map_err(|e| {
+                // `BlobGone` -> a clean turn error, never a raw sqlx/FK
+                // error surfaced through the generic `?` path below.
+                match e.downcast_ref::<kubeclaw_store::attachment::BlobGone>() {
+                    Some(gone) => {
+                        tracing::warn!(
+                            channel_instance = ?ctx.channel_instance,
+                            sha256 = %gone.0,
+                            "rejecting turn: attachment blob is gone (swept or never uploaded)"
+                        );
+                        anyhow::anyhow!("attachment blob is no longer available")
+                    }
+                    None => e,
+                }
+            })?;
+            current_message_id = Some(id);
+        }
     }
 
     // Step 6: visible tool list.
@@ -668,23 +821,36 @@ async fn run_turn_body(
     )
     .await?;
 
-    // Step 7: on_attachment then on_turn_pre (architecture §6.3).
+    // Step 7: on_attachment (A9), then on_turn_pre (architecture §6.3).
     //
-    // `on_attachment` has nothing to run over here: attachment payloads are
-    // not yet threaded from the wire message into `TurnContext`/`run_turn`
-    // (the blob server `config.rs` notes as unbuilt in M2a is the missing
-    // piece) -- so there is no attachment content to check "only when the
-    // turn actually has attachments" against. `run_hooks` for
-    // `HookKind::OnAttachment` is fully implemented and unit-tested
-    // (`capability_hooks.rs`); wiring it in here is a one-line call once an
-    // attachment payload reaches this point.
     // Injected context is never persisted via `append_message` -- it is a
     // per-turn contribution from the capability, not part of the stored
     // conversation history: a stale or since-revoked hook's output must
     // not leak into later turns. It is instead spliced into every prompt
     // this turn builds, by `splice_prompt` via `hook_mark` below.
-    let injected_context =
-        hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?;
+    let mut injected_context = Vec::new();
+    if !owned_blobs.is_empty() {
+        let payload = attachment_hook_payload(&owned_blobs, &resolved);
+        let attachment_injected =
+            hooks::run_hooks(deps, ctx, hooks::HookKind::OnAttachment, payload).await?;
+        // A10: `OnAttachment` fails closed (an `Err` above already
+        // propagated via `?` on any registered-but-broken hook), so
+        // reaching here with an audio attachment and NO injected content
+        // can only mean no capability is registered for
+        // `kubeclaw/on_attachment` at all -- never that one ran and had
+        // nothing to say (a registered, authorized, successfully-dialled
+        // capability always contributes its own `content`, even an empty
+        // one, as a non-empty Vec entry).
+        if owned_blobs.iter().any(|b| b.mime.starts_with("audio/"))
+            && attachment_injected.is_empty()
+        {
+            anyhow::bail!("audio attachments need a transcription capability; none is enabled");
+        }
+        injected_context.extend(attachment_injected);
+    }
+    injected_context.extend(
+        hooks::run_hooks(deps, ctx, hooks::HookKind::OnTurnPre, serde_json::json!({})).await?,
+    );
 
     // What this turn prompts with (spec §3/§7): the latest persisted
     // summary, if any, plus every message after it. Kept in memory and
@@ -722,6 +888,8 @@ async fn run_turn_body(
             hook_mark,
             &injected_context,
             &tool_defs,
+            current_message_id,
+            &resolved,
         )
         .await?;
         let req = CompletionRequest {
@@ -909,12 +1077,13 @@ pub async fn run_turn(
     deps: &TurnDeps,
     ctx: TurnContext,
     user_message: Option<String>,
+    attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a
     // future edit adding an early return here.
-    let outcome = match run_turn_body(deps, &ctx, user_message).await {
+    let outcome = match run_turn_body(deps, &ctx, user_message, attachments).await {
         Ok(final_text) => {
             deps.outbound
                 .send_end(&ctx.turn_id.0, &final_text, None)

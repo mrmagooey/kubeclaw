@@ -64,13 +64,60 @@ pub fn threshold(window: u32) -> u64 {
     window as u64 * 3 / 4
 }
 
+/// A8: a resolved image content block is counted at this fixed cost,
+/// never by its base64 length -- an unbounded per-length count would let
+/// a single 5 MiB image look like millions of tokens to the compaction
+/// estimator (coherence review C1). `ponytail:` a conservative, hand-
+/// picked constant, not a real per-image token model Anthropic hasn't
+/// published; revisit if a provider ever documents its own image pricing.
+pub const IMAGE_BLOCK_TOKENS: u64 = 1_600;
+
 /// chars/4 of `v` serialized, rounded up -- the estimator's fallback unit
 /// everywhere a real provider-reported token count (`prompt_tokens`) isn't
 /// available. Ceiling division: floor would undercount by up to
 /// `CHARS_PER_TOKEN - 1` chars, and an estimator that undercounts risks
 /// missing the compaction threshold rather than tripping it early.
+///
+/// UNLESS `v` contains a resolved `{"type":"image"}` block anywhere, in
+/// which case each block in `v`'s own top-level array is priced
+/// individually (an image block at the fixed `IMAGE_BLOCK_TOKENS`,
+/// everything else at its own chars/4) rather than serializing the whole
+/// array as one blob (A8). This conditional split means every value with
+/// NO image block -- which is every value any pre-existing test ever
+/// constructs -- gets the exact legacy byte-for-byte computation; only a
+/// genuine image block changes the answer.
 pub fn tokens_of(v: &serde_json::Value) -> u64 {
+    if contains_image_block(v) {
+        return image_aware_tokens(v);
+    }
     v.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
+}
+
+fn contains_image_block(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Array(items) => items.iter().any(contains_image_block),
+        serde_json::Value::Object(map) => map.get("type").and_then(|t| t.as_str()) == Some("image"),
+        _ => false,
+    }
+}
+
+fn image_aware_tokens(v: &serde_json::Value) -> u64 {
+    match v.as_array() {
+        Some(blocks) => blocks
+            .iter()
+            .map(|b| {
+                if b.get("type").and_then(|t| t.as_str()) == Some("image") {
+                    IMAGE_BLOCK_TOKENS
+                } else {
+                    b.to_string().chars().count().div_ceil(CHARS_PER_TOKEN) as u64
+                }
+            })
+            .sum(),
+        // `content` is always an array of blocks in this codebase; a bare
+        // image object is not a shape anything produces, kept as a safe
+        // fallback rather than unreachable!().
+        None => IMAGE_BLOCK_TOKENS,
+    }
 }
 
 /// The unsplittable cap unit for one user message or one tool-result group
@@ -290,6 +337,66 @@ pub fn frame_summary(content: &str, retained_ids: &[i64]) -> Message {
         role: Role::User,
         content: serde_json::json!(text),
     }
+}
+
+/// A8: rewrites every `kubeclaw_attachment` reference block (schema §4) in
+/// `messages` into either a real Anthropic image content block -- only
+/// when `message.id == current_message_id` AND `resolved_images` has this
+/// attachment's sha256 AND its stored mime is `image/*` -- or the text
+/// placeholder `[attachment: <mime>, <size> bytes]` in every other case (a
+/// historical message, an audio attachment even on the current turn, or a
+/// current-turn image this call wasn't handed a resolution for). Pure and
+/// synchronous: `resolved_images` (sha256 -> base64 data) is fetched by
+/// the caller (`turn::mod`'s step 7, which reuses the exact same bytes for
+/// the `on_attachment` hook payload, so nothing here re-reads the blob
+/// store). Runs BEFORE `render`, so render's capping and `tokens_of`'s
+/// per-block counting only ever see the final on-wire shape.
+pub fn resolve_attachment_blocks(
+    messages: &[StoredMessage],
+    current_message_id: i64,
+    resolved_images: &HashMap<String, String>,
+) -> Vec<StoredMessage> {
+    messages
+        .iter()
+        .map(|m| {
+            let Some(blocks) = m.content.as_array() else {
+                return m.clone();
+            };
+            if !blocks
+                .iter()
+                .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("kubeclaw_attachment"))
+            {
+                return m.clone();
+            }
+            let is_current = m.id == current_message_id;
+            let rewritten: Vec<serde_json::Value> = blocks
+                .iter()
+                .map(|b| {
+                    if b.get("type").and_then(|t| t.as_str()) != Some("kubeclaw_attachment") {
+                        return b.clone();
+                    }
+                    let sha256 = b["sha256"].as_str().unwrap_or("");
+                    let mime = b["mime"].as_str().unwrap_or("application/octet-stream");
+                    let size = b["size"].as_i64().unwrap_or(0);
+                    if is_current && mime.starts_with("image/") {
+                        if let Some(data) = resolved_images.get(sha256) {
+                            return serde_json::json!({
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": mime, "data": data},
+                            });
+                        }
+                    }
+                    serde_json::json!({
+                        "type": "text",
+                        "text": format!("[attachment: {mime}, {size} bytes]"),
+                    })
+                })
+                .collect();
+            let mut out = m.clone();
+            out.content = serde_json::json!(rewritten);
+            out
+        })
+        .collect()
 }
 
 /// Estimates this turn's prompt size (D2). Prefers a provider-reported
@@ -786,5 +893,113 @@ mod tests {
         ];
         let (_, elided) = render(&m, W);
         assert_eq!(elided, vec![None, None, None], "neither block over budget");
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn tokens_of_counts_a_resolved_image_block_at_the_fixed_constant_not_by_base64_length() {
+        // A near-6-MB base64 string would be ~1.5M "chars/4" tokens under
+        // the old whole-value estimator -- proving this is the actual
+        // regression coherence review round 1 (C1) found.
+        let huge_base64 = "A".repeat(6_000_000);
+        let content = serde_json::json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": huge_base64}}
+        ]);
+        assert_eq!(tokens_of(&content), IMAGE_BLOCK_TOKENS);
+    }
+
+    #[test]
+    fn tokens_of_leaves_a_non_image_array_unchanged_from_the_legacy_computation() {
+        let content = serde_json::json!([{"type": "text", "text": "hello there"}]);
+        let legacy = content
+            .to_string()
+            .chars()
+            .count()
+            .div_ceil(CHARS_PER_TOKEN) as u64;
+        assert_eq!(tokens_of(&content), legacy);
+    }
+
+    #[test]
+    fn tokens_of_mixed_array_counts_the_image_block_fixed_and_the_text_block_by_chars() {
+        let content = serde_json::json!([
+            {"type": "text", "text": "look at this"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(1000)}}
+        ]);
+        let text_block_tokens = serde_json::json!({"type": "text", "text": "look at this"})
+            .to_string()
+            .chars()
+            .count()
+            .div_ceil(CHARS_PER_TOKEN) as u64;
+        assert_eq!(tokens_of(&content), text_block_tokens + IMAGE_BLOCK_TOKENS);
+    }
+
+    fn attachment_message(id: i64, sha256: &str, mime: &str, size: i64) -> StoredMessage {
+        StoredMessage {
+            id,
+            role: StoreRole::User,
+            content: serde_json::json!([
+                {"type": "kubeclaw_attachment", "sha256": sha256, "mime": mime, "size": size}
+            ]),
+            prompt_tokens: None,
+        }
+    }
+
+    #[test]
+    fn the_current_turns_image_reference_resolves_to_a_real_image_block() {
+        let mut resolved = HashMap::new();
+        resolved.insert("abc123".to_string(), "QUJD".to_string()); // base64("ABC")
+        let messages = vec![attachment_message(5, "abc123", "image/png", 3)];
+        let out = resolve_attachment_blocks(&messages, 5, &resolved);
+        let block = &out[0].content[0];
+        assert_eq!(block["type"], "image");
+        assert_eq!(block["source"]["media_type"], "image/png");
+        assert_eq!(block["source"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn a_historical_messages_image_reference_becomes_the_text_placeholder_even_though_bytes_are_available(
+    ) {
+        let mut resolved = HashMap::new();
+        resolved.insert("abc123".to_string(), "QUJD".to_string());
+        let messages = vec![attachment_message(5, "abc123", "image/png", 3)];
+        // current_message_id = 6, NOT 5 -- this message is "historical"
+        // relative to the current turn, even though its bytes ARE in
+        // `resolved` (proving the cut is by message id, not by data
+        // availability).
+        let out = resolve_attachment_blocks(&messages, 6, &resolved);
+        assert_eq!(out[0].content[0]["type"], "text");
+        assert_eq!(
+            out[0].content[0]["text"],
+            "[attachment: image/png, 3 bytes]"
+        );
+    }
+
+    #[test]
+    fn an_audio_reference_on_the_current_turn_is_still_the_placeholder_never_bytes() {
+        let mut resolved = HashMap::new();
+        resolved.insert("abc123".to_string(), "QUJD".to_string());
+        let messages = vec![attachment_message(5, "abc123", "audio/wav", 3)];
+        let out = resolve_attachment_blocks(&messages, 5, &resolved);
+        assert_eq!(out[0].content[0]["type"], "text");
+        assert_eq!(
+            out[0].content[0]["text"],
+            "[attachment: audio/wav, 3 bytes]"
+        );
+    }
+
+    #[test]
+    fn a_message_with_no_attachment_reference_is_returned_unchanged() {
+        let messages = vec![StoredMessage {
+            id: 1,
+            role: StoreRole::User,
+            content: serde_json::json!("plain text, no attachments"),
+            prompt_tokens: None,
+        }];
+        let out = resolve_attachment_blocks(&messages, 1, &HashMap::new());
+        assert_eq!(out[0].content, messages[0].content);
     }
 }
