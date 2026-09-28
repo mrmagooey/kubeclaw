@@ -707,6 +707,35 @@ whole-branch review):
     see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
     remains from this; removed rather than left stale.)
 
+### From the audit read surface, S3-T3 (gap closure)
+
+`GET /admin/audit/authz` (grant `admin:audit`, covered by the bootstrap
+`admin:*` wildcard with no per-kind matcher code -- verified end to end)
+and `kubeclaw-admin audit authz` now read back the `authz_audit` rows
+`SqlPolicyEngine::authorize` has always written (audit finding N3):
+filters on `user` (resolved to a principal, 404 if unknown), `verdict`,
+`resource` (exact match) and `since` (RFC3339, inclusive lower bound),
+newest-first, keyset-paginated via `before_id` (no offset). Read-only, so
+no escalation guard -- but it IS gated behind its own admin grant, same as
+every other `admin:*` route, since a read here exposes other principals'
+activity, unlike a config-only list route.
+
+Worth knowing, not a risk: `require_admin_grant`'s own grant check is
+itself an `authorize()` call, so every `GET /admin/audit/authz` request
+writes one `resource = "admin:audit"` row before it reads anything back --
+the audit surface observes itself. This is not new to this task (every
+existing admin route already does the same thing); it just becomes visible
+here because this is the first route that reads `authz_audit` back.
+
+77. **No new index for `verdict`/`resource`/`since` filters.** `principal`
+    alone is covered by the existing `authz_audit_principal_idx`, and
+    `id DESC` ordering/pagination is PK-backed; a bare `verdict`,
+    `resource` or `since` filter with none of those still scans the whole
+    table. Accepted for now: this is an admin-only, low-volume, ad-hoc
+    query surface over a table gap audit N3 itself frames as "modest" for
+    a single install. Add a composite index (e.g. `(verdict, id)` /
+    `(resource, id)`) if that assumption stops holding.
+
 ### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
 
 71. **A compromised broker can use DNS as an exfiltration channel (R1).**

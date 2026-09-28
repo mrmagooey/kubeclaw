@@ -101,6 +101,9 @@ enum Command {
     /// removing a member changes whether they hold every one of those
     /// roles.
     Group(GroupArgs),
+    /// Read the authorization audit log (S3-T3, gap audit N3). Requires
+    /// admin:audit. Read-only -- no escalation guard.
+    Audit(AuditArgs),
 }
 
 #[derive(Args)]
@@ -504,6 +507,40 @@ enum GroupAction {
         group: String,
         #[arg(long)]
         username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct AuditArgs {
+    #[command(subcommand)]
+    action: AuditAction,
+}
+
+#[derive(Subcommand)]
+enum AuditAction {
+    /// List authorization audit log rows (S3-T3), newest first. Every
+    /// filter is optional and independently combinable. `--before-id`
+    /// paginates: rows with id < the given id, no offset.
+    Authz {
+        /// Filter to one principal by username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// "allow" or "deny".
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Exact resource string match, e.g. "tool:web_search".
+        #[arg(long)]
+        resource: Option<String>,
+        /// RFC3339 timestamp; only rows at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// 1..=1000, default 100.
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        before_id: Option<i64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1564,6 +1601,47 @@ async fn run() -> anyhow::Result<()> {
                     let body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
+            }
+        },
+        Command::Audit(AuditArgs { action }) => match action {
+            AuditAction::Authz {
+                user,
+                verdict,
+                resource,
+                since,
+                limit,
+                before_id,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["audit", "authz"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(u) = &user {
+                        q.append_pair("user", u);
+                    }
+                    if let Some(v) = &verdict {
+                        q.append_pair("verdict", v);
+                    }
+                    if let Some(r) = &resource {
+                        q.append_pair("resource", r);
+                    }
+                    if let Some(s) = &since {
+                        q.append_pair("since", s);
+                    }
+                    if let Some(l) = limit {
+                        q.append_pair("limit", &l.to_string());
+                    }
+                    if let Some(b) = before_id {
+                        q.append_pair("before_id", &b.to_string());
+                    }
+                }
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
     }

@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
+mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
@@ -273,6 +274,10 @@ pub fn router(state: Arc<AdminState>) -> Router {
             "/admin/groups/:name/members/:username",
             put(group_routes::add_group_member_route)
                 .delete(group_routes::remove_group_member_route),
+        )
+        .route(
+            "/admin/audit/authz",
+            get(audit_routes::list_authz_audit_route),
         )
         .with_state(state)
 }
