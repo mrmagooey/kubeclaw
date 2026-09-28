@@ -464,11 +464,14 @@ async fn adding_a_member_requires_dominating_every_role_bound_to_the_group() {
     );
 }
 
-/// Removing a member never requires dominance (S3-T2 brief's explicit
-/// ruling): the SAME narrow `admin:groups`-only actor who was refused
-/// adding a member to a role-bound group above can still remove one.
+/// The escalation guard, symmetric on the DELETE side too (controller
+/// ruling correcting this task's original brief -- see `identity::
+/// remove_member`'s doc comment): an admin holding only `admin:groups`
+/// cannot remove a member from a group bound to a role granting `invoke
+/// tool:*` (403); the same admin, once ALSO granted `invoke tool:*`
+/// (dominating the bound role), succeeds (positive control).
 #[tokio::test]
-async fn removing_a_member_needs_no_dominance_check() {
+async fn removing_a_member_requires_dominating_every_role_bound_to_the_group() {
     let (pool, _c) = test_pool().await;
     let narrow = seed_local_user(&pool, "narrow-remover", "correct-horse-battery-8").await;
     grant(&pool, &narrow, "admin", "admin:groups").await;
@@ -495,6 +498,24 @@ async fn removing_a_member_needs_no_dominance_check() {
     let client = reqwest::Client::new();
     let token = login(&client, addr, "narrow-remover", "correct-horse-battery-8").await;
 
+    let refused = client
+        .delete(format!(
+            "http://{addr}/admin/groups/priv-group-2/members/member-to-remove"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "an admin:groups-only actor must not be able to remove a member from a group bound to a \
+         role granting invoke tool:*"
+    );
+
+    // Positive control: once the actor also dominates the bound role, the
+    // same remove succeeds.
+    grant(&pool, &narrow, "invoke", "tool:*").await;
     let removed = client
         .delete(format!(
             "http://{addr}/admin/groups/priv-group-2/members/member-to-remove"
@@ -506,8 +527,7 @@ async fn removing_a_member_needs_no_dominance_check() {
     assert_eq!(
         removed.status(),
         reqwest::StatusCode::NO_CONTENT,
-        "removing a member must not be dominance-guarded, even from a group bound to a role \
-         the actor does not dominate"
+        "an actor who dominates the bound role must be able to remove a member"
     );
 }
 
@@ -637,7 +657,7 @@ async fn group_membership_changes_the_members_effective_grants() {
         "after joining the group, effective_grants must include the bound role's grant"
     );
 
-    identity::remove_member(&pool, "grant-group", "grant-target")
+    identity::remove_member(&pool, "grant-group", "grant-target", |_| Ok(()))
         .await
         .expect("remove_member");
     let after_remove = policy.effective_grants(member).await.unwrap();

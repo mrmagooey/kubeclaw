@@ -853,26 +853,37 @@ where
 /// "nothing to remove", reported identically as 404 by the admin route,
 /// matching every other `delete_*`'s missing-row convention in this crate.
 ///
-/// **No escalation/dominance guard, by the S3-T2 brief's explicit ruling**
-/// ("removing a member needs no dominance check -- revocation"). Recorded
-/// here for anyone auditing this against `rbac::delete_binding`'s own
-/// escalation guard, since the two are NOT actually symmetric: unbinding a
-/// role (`delete_binding`) IS dominance-guarded (deleting a rival admin's
-/// binding to a role that outranks the actor is itself gated), but removing
-/// a single user from a group membership is not. This is a deliberate,
-/// brief-directed asymmetry, not an oversight -- flagged in this task's own
-/// report as worth a second look, since the same "strip a rival's access"
-/// argument `binding_routes.rs`'s doc comment makes for guarding `DELETE`
-/// arguably applies here too (an `admin:groups`-only actor can remove ANY
-/// user, including one who out-ranks them, from a group bound to a
-/// privileged role). Locked on `group:<group_name>`, same key `add_member`/
-/// `delete_group` use, so this serialises against a concurrent `add_member`
-/// on the same group.
-pub async fn remove_member(
+/// **Escalation-guarded, symmetric with `add_member` (controller ruling,
+/// correcting this task's own original brief).** The brief's first draft
+/// said removal needs no dominance check ("revocation"), citing
+/// `binding_routes.rs`'s "unbinding" as precedent -- but that precedent
+/// (`rbac::delete_binding`) IS dominance-guarded: "an actor who does not
+/// dominate the role could otherwise strip a rival admin's own binding to
+/// a role that outranks them, which is itself a privilege action worth
+/// gating" (that file's own doc comment). The identical argument applies
+/// here -- an `admin:groups`-only actor could otherwise remove ANY user,
+/// including one who out-ranks them, from a group bound to a privileged
+/// role, di-escalating a rival with no grant of their own to justify it.
+/// So `check` is the SAME kind of closure `add_member` takes: given the
+/// UNION of every role currently bound to the group, does the actor
+/// dominate it? Locking discipline is identical to `add_member`'s too --
+/// `group:<group_name>` first, then every currently-bound role's
+/// `role:<name>` lock in name-sorted order, then the union of their
+/// permissions is loaded and `check` is run against it, all before the
+/// membership row itself is even looked at. `check` runs before the
+/// "is this actually a member" / "is this an IdP-sourced row" checks
+/// below (fail-fast/cheaper only, not the safety mechanism: `tx` is never
+/// committed on `Err`, so a `?` return here undoes nothing because
+/// nothing has been written yet).
+pub async fn remove_member<F>(
     pool: &PgPool,
     group_name: &str,
     username: &str,
-) -> anyhow::Result<bool> {
+    check: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("group:{group_name}"))
@@ -896,6 +907,34 @@ pub async fn remove_member(
     let Some(user_id) = user_id else {
         return Ok(false);
     };
+
+    let bound_roles: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, r.name FROM role_binding rb JOIN role r ON r.id = rb.role_id \
+         WHERE rb.subject_kind = 'group' AND rb.subject_id = $1 ORDER BY r.name",
+    )
+    .bind(group_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for (_, role_name) in &bound_roles {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("role:{role_name}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let role_ids: Vec<uuid::Uuid> = bound_roles.iter().map(|(id, _)| *id).collect();
+    let permissions: Vec<Permission> = sqlx::query_as::<_, (String, String)>(
+        "SELECT verb, resource FROM role_permission WHERE role_id = ANY($1)",
+    )
+    .bind(&role_ids)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(verb, resource)| Permission { verb, resource })
+    .collect();
+
+    check(&permissions)?;
 
     let source: Option<String> =
         sqlx::query_scalar("SELECT source FROM group_member WHERE group_id = $1 AND user_id = $2")

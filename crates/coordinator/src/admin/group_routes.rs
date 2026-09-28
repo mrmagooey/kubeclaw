@@ -5,14 +5,17 @@
 //! as every other admin route (`admin:*` from the bootstrap admin already
 //! covers it).
 //!
-//! `PUT .../members/:username` is the escalation-guarded write (A9's group
-//! analogue, security-critical -- see `kubeclaw_store::identity::
-//! add_member`'s own doc comment for the guard and its TOCTOU-safety).
-//! `DELETE .../members/:username` is NOT escalation-guarded, by the S3-T2
-//! brief's explicit ruling ("removing a member needs no dominance check --
-//! revocation") -- see `add_member`'s sibling `remove_member`'s doc comment
-//! for why this is a deliberate asymmetry with `binding_routes.rs`'s
-//! dominance-guarded `DELETE`, not an oversight.
+//! Both `PUT` and `DELETE .../members/:username` are escalation-guarded
+//! (A9's group analogue, security-critical -- see `kubeclaw_store::
+//! identity::add_member`/`remove_member`'s own doc comments for the guard
+//! and its TOCTOU-safety). Controller ruling: an earlier draft of this
+//! task's brief said `DELETE` needed no dominance check ("revocation"),
+//! citing `binding_routes.rs`'s "unbinding" as precedent -- but that
+//! precedent (`rbac::delete_binding`) IS dominance-guarded, for exactly
+//! the reason that also applies here (an `admin:groups`-only actor could
+//! otherwise strip a rival admin's access by removing them from a group
+//! bound to a role that outranks the actor), so `DELETE` carries the same
+//! guard as `PUT`, not a carve-out.
 
 use std::sync::Arc;
 
@@ -247,14 +250,20 @@ pub async fn add_group_member_route(
 }
 
 /// `DELETE /admin/groups/:name/members/:username` (S3-T2): removes
-/// `username`'s LOCAL membership. **No escalation guard** -- see this
-/// module's own doc comment and `identity::remove_member`'s for why this is
-/// a deliberate, brief-directed asymmetry with `binding_routes.rs`'s
-/// dominance-guarded `DELETE`. 404 if not a member (or the group/user is
-/// unknown -- indistinguishable from "not a member" by design, same
-/// "missing row, not an error" convention `identity::remove_member` itself
-/// follows). 409 if the only membership row is IdP-sourced, naming the
-/// issuer.
+/// `username`'s LOCAL membership. **Escalation-guarded**, symmetric with
+/// `PUT` -- see this module's own doc comment and `identity::
+/// remove_member`'s for the controller ruling that corrected this task's
+/// original brief (removal is exactly as dominance-sensitive as addition:
+/// an actor could otherwise strip a rival admin's access via a group
+/// membership they hold no grant to touch). Order: auth, grant, actor's
+/// own effective grants (fail-closed: a 500 on `Err`, never proceeds as
+/// if the actor held everything), then `identity::remove_member` with a
+/// `check` closure built from those grants -- same `dominance_check`
+/// helper `add_group_member_route` uses. 404 if not a member (or the
+/// group/user is unknown -- indistinguishable from "not a member" by
+/// design, same "missing row, not an error" convention `identity::
+/// remove_member` itself follows). 409 if the only membership row is
+/// IdP-sourced, naming the issuer.
 pub async fn remove_group_member_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -267,7 +276,16 @@ pub async fn remove_group_member_route(
         .await
         .map_err(no_body)?;
 
-    match identity::remove_member(&state.pool, &name, &username).await {
+    let actor_grants = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+
+    let result =
+        identity::remove_member(&state.pool, &name, &username, dominance_check(actor_grants)).await;
+
+    match result {
         Ok(true) => {
             tracing::info!(
                 admin = %principal.0, kind = "group_member", group = ?name,
@@ -276,6 +294,12 @@ pub async fn remove_group_member_route(
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(no_body(StatusCode::NOT_FOUND)),
+        Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
+            let err = e.downcast_ref::<NotDominated>().unwrap();
+            let target = format!("{name}/{username}");
+            escalation::log_refusal(principal, "group_member", &target, "remove", err);
+            Err((StatusCode::FORBIDDEN, err.to_string()))
+        }
         Err(e)
             if e.downcast_ref::<identity::GroupMemberManagedByIdp>()
                 .is_some() =>

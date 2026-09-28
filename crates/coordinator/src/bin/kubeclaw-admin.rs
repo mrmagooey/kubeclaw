@@ -95,10 +95,11 @@ enum Command {
     /// grants no permission.
     Quota(QuotaArgs),
     /// Create, list, delete a local group, or manage its membership (S3-T2).
-    /// Requires admin:groups. `add-member` is escalation-guarded (A9's group
-    /// analogue): the actor must dominate the union of every role bound to
-    /// the group, since adding a member grants them every one of those
-    /// roles. `remove-member` is NOT escalation-guarded (revocation).
+    /// Requires admin:groups. Both `add-member` and `remove-member` are
+    /// escalation-guarded (A9's group analogue): the actor must dominate
+    /// the union of every role bound to the group, since adding OR
+    /// removing a member changes whether they hold every one of those
+    /// roles.
     Group(GroupArgs),
 }
 
