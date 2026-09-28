@@ -60,20 +60,9 @@ spec:
         - name: data
           emptyDir: {}
 ---
-# M2e piece A (Task 11): `clusterIP` is pinned so the broker's catalog
-# (a static file, not a live Kubernetes lookup) can name this Service's
-# real address as a literal IPv4 `Destination::Tunnel` entry
-# (`tunnel-postgres-ip` in broker.yaml) -- proving spec T5's "denies the
-# database's real ClusterIP", the exact address a compromised local-cred
-# adapter would try if it ignored its catalog entry, not a decoy. Chosen
-# inside 10.96.0.0/12 (this cluster's service CIDR, part of
-# `KUBECLAW_INTERNAL_RANGES`), avoiding 10.96.0.1 (apiserver) and
-# 10.96.0.10/10.96.0.53 (kube-dns/restricted-dns) -- verified free via
-# `kubectl get svc -A` against the live cluster before picking it.
-# `clusterIP` is immutable on an existing Service, so a re-pin requires
-# deleting and re-applying this Service object (never the Deployment or any
-# PVC -- there is none here, `data` above is an `emptyDir`, ephemeral by
-# this file's own top comment, so nothing is lost by that delete/recreate).
+# No pinned clusterIP here: the e2e overlay pins one
+# (e2e/manifests/postgres-clusterip-patch.yaml) for its Tunnel deny test.
+# Production lets Kubernetes allocate it.
 apiVersion: v1
 kind: Service
 metadata:
