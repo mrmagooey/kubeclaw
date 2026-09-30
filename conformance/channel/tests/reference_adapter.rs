@@ -135,6 +135,9 @@ async fn run_reference_adapter_conformance(declare_streaming: &str) {
         .env("KUBECLAW_CHANNEL_INSTANCE_ID", "http-local")
         .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", &cred_path)
         .env("KUBECLAW_HTTP_BIND", "127.0.0.1:0")
+        // Required by the adapter since attachments (A12); the conformance
+        // suite sends no attachments, so nothing ever dials this address.
+        .env("KUBECLAW_BLOB_BASE_URL", "http://127.0.0.1:1")
         .env("KUBECLAW_CHANNEL_DECLARE_STREAMING", declare_streaming)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

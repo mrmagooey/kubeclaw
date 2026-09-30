@@ -92,8 +92,8 @@ async fn read_status_code(stream: TcpStream, within: Duration) -> u16 {
 /// F2: a client that stalls mid-body against `/authenticate` (which
 /// reads its full JSON body before responding) is terminated by
 /// `request_timeout` rather than left open. Positive control in the same
-/// test: a normal, complete `/authenticate` call against the SAME
-/// short-timeout state still succeeds well within it.
+/// test: a normal, complete request against the SAME short-timeout state
+/// still gets its real answer well within it.
 #[tokio::test]
 async fn a_stalled_admin_request_is_terminated_positive_control_a_normal_request_succeeds() {
     let (pool, _c) = test_pool().await;
@@ -148,18 +148,21 @@ async fn a_stalled_admin_request_is_terminated_positive_control_a_normal_request
         "must fire close to the configured timeout, not some much larger fallback: waited {elapsed:?}"
     );
 
-    // Positive control: the SAME short-timeout state still serves a
-    // normal, complete request.
+    // Positive control: the SAME short-timeout state still answers a
+    // normal, complete request instead of cutting it off. A cheap route
+    // (no token -> 401 before any hashing or DB work), not /authenticate:
+    // argon2 in a debug build plus the login's DB round trips can exceed a
+    // 300ms budget on a loaded host, which would make this control measure
+    // host speed rather than the timeout layer.
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("http://{addr}/authenticate"))
-        .json(&serde_json::json!({
-            "type": "local",
-            "username": "alice",
-            "password": "alice password 123",
-        }))
+        .get(format!("http://{addr}/admin/whoami"))
         .send()
         .await
-        .expect("send /authenticate request");
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        .expect("send /admin/whoami request");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a complete request must get its real answer, not a 408"
+    );
 }
