@@ -442,6 +442,17 @@ tier by URL, because T2 and T3 pods cannot reach the coordinator:
 Size is capped by `Features.max_message_bytes`. Blobs are garbage-collected
 with their conversation.
 
+> **Amended 2026-09-27** (`docs/specs/2026-09-27-v2-attachments.md`, gap/attachments
+> milestone): storage is Postgres `bytea`, not a PVC (A1) — a PVC is RWO and pins
+> the coordinator to one node; `bytea` reuses the only datastore the coordinator
+> already reaches, bounded by a 5 MiB per-attachment ceiling. Size is capped at
+> 5 MiB raw, independent of `Features.max_message_bytes` (A2) — that field is the
+> inbound wire/text cap (M2b), not a fit for a photo's realistic size. GC is an
+> opportunistic sweep of unreferenced blobs older than a 1 hour grace, not a
+> conversation-delete cascade (A7) — no code path deletes a conversation today,
+> so in practice a referenced blob lives exactly as long as its message history
+> does; the sweep reclaims bytes the moment that changes.
+
 ## 7. A turn, end to end
 
 1. `Inbound` arrives on an authenticated channel stream.

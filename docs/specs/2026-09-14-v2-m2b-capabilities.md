@@ -154,20 +154,12 @@ nowhere to carry one, and the architecture spec pins these as defaults of the
 hook *kind*. An override would require a schema migration for no requirement
 anyone has stated.
 
-**`on_attachment` is implemented but not yet reachable.** It is built,
-unit-tested, and fail-closed exactly as this table says — but no production
-call site invokes it, because attachment payloads are never threaded into
-`TurnContext`. That is not an oversight in this milestone: attachments arrive
-via a coordinator blob endpoint that **does not exist** (M2a's final review
-found the declared port 9001 has no listener and its Service is a facade).
-A hook cannot be wired to a pipeline that has not been built.
-
-So the honest statement is: `on_attachment` is ready for the attachment
-pipeline, and will start firing the moment one lands. Until then, step 7 runs
-`on_turn_pre` only. Whoever builds the blob path owns threading the payload
-through and deleting this paragraph — and should check the fail-closed
-behaviour end to end at that point, since today it is proven only against a
-fake.
+**RESOLVED** (gap/attachments milestone, `docs/specs/2026-09-27-v2-attachments.md`).
+The blob endpoint this paragraph called "does not exist" is now bound on
+`blob_bind` (:9001); `Inbound.attachments` is threaded into the turn loop,
+ownership-checked, and `on_attachment` now runs for real at step 7 — fail-closed
+behavior is proven end to end against a real capability
+(`reference/capability-echo`'s `kubeclaw/on_attachment` hook), not just the fake.
 
 Hooks are discovered at `tools/list` — any `kubeclaw/`-prefixed tool a
 capability reports becomes a hook and is hidden from the model — and the whole
@@ -175,8 +167,9 @@ capability reports becomes a hook and is hidden from the model — and the whole
 itself one.
 
 **Attachment content.** Capabilities receive content inline in the MCP call
-using MCP's native image and audio content blocks (§6.5); blobs live on the
-coordinator's PVC and T2 cannot reach the coordinator to fetch them. M2b sets an
+using MCP's native image and audio content blocks (§6.5); blobs live in
+Postgres `bytea` (amended 2026-09-27, A1 — see the attachments spec) and T2
+cannot reach the coordinator to fetch them anyway. M2b sets an
 explicit **inline-content ceiling** for what the coordinator will inline into an
 MCP call. This is distinct from `Features.max_message_bytes`, which is an
 *inbound* channel wire cap and does not bound outbound inlining. Content over

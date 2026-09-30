@@ -87,6 +87,7 @@ Plus a follow-up that shaped the whole security design:
 | **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
 | **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
+| **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **On branch `gap/attachments`, pending the e2e gate and merge** |
 
 ### Current numbers
 
@@ -132,6 +133,9 @@ Plus a follow-up that shaped the whole security design:
   built as a container image directly by `cluster-up.sh`, never a host
   binary this harness prebuilds.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
+- **New with the attachments milestone (`gap/attachments`): `[PLACEHOLDER — controller
+  to fill in the real workspace/e2e counts and commit SHA after this branch's
+  e2e gate; do not merge with this line still present]`.**
 
 ---
 
@@ -165,6 +169,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Broker proxy + credential stamping | `crates/broker/src/proxy.rs` |
 | Token minting/verification | `crates/broker/src/token.rs` |
 | Identity reconciliation | `crates/store/src/identity.rs` |
+| Attachment blob server + storage | `crates/coordinator/src/blob.rs`, `crates/store/src/attachment.rs` |
 
 ---
 
@@ -186,9 +191,13 @@ bugs** — they were decided deliberately.
    `KeyRing` has no revoke operation at all).
 7. The hand-rolled MCP client may prove non-conformant against some
    third-party server; the §2 bail-out to the `rmcp` SDK stands.
-8. **`on_attachment` is built, tested and dormant** — attachments arrive via a
-   blob endpoint that does not exist (port 9001 is declared in manifests with
-   no listener). Whoever builds the blob path owns wiring it.
+8. **RESOLVED** (gap/attachments milestone, `docs/specs/2026-09-27-v2-attachments.md`).
+   The blob endpoint now exists (`crates/coordinator/src/blob.rs`, bound on
+   `blob_bind`/:9001); `Inbound.attachments` is threaded through
+   `run_turn`/`run_turn_body`, ownership-checked against the new `blob` table,
+   and `kubeclaw/on_attachment` now fires for real at step 7. Whoever built the
+   blob path (this milestone) also checked the fail-closed behavior end to end
+   against a real capability, closing this risk's own stated condition.
 9. The bail-out gate passed against the MCP project's own "Everything"
    conformance server but **is not reproducible from this repo** — the image
    was built locally and neither it nor the driving test is committed.
@@ -678,6 +687,35 @@ Limits added, and where:
     rejected outright for killing every channel session at that duration,
     and there is no tonic-level "session has been idle N seconds with no
     application traffic" primitive to fall back to instead.
+
+### From the attachments milestone, `docs/specs/2026-09-27-v2-attachments.md` §7
+
+Numbering: renumber at merge (v2 has 69-76, gap/admin-2 adds 77-79).
+
+70. **Postgres as blob store (R1).** Large binaries in `bytea` grow WAL and
+    backups. Mitigated by the 5 MiB ceiling and the image/audio-only mime
+    allow-list. Upgrade path: swap in object storage behind the same
+    `POST /v1/blobs` API.
+71. **Channel-declared mime is not sniffed (R2).** A channel can label bytes
+    wrongly; the consumers (Anthropic's API, the MCP capability) reject
+    malformed content themselves. Same trust boundary T1 already has for text.
+72. **Tools see no attachments (R3).** `/workspace` materialisation for tool
+    Jobs is unbuilt — a tool simply never receives an attached file. A new
+    injection mechanism (an init container, or a per-turn volume) is a
+    separate design.
+73. **No upload quota (R4).** Uploads are size-capped, not quota-metered. A
+    misbehaving authenticated channel can fill the `blob` table until the
+    orphan sweep reclaims it an hour later.
+74. **Blob retention tracks message history, not "with the conversation" (R5).**
+    No code path deletes a `conversation` today, so a referenced blob lives
+    exactly as long as its message history does. If conversation-delete ever
+    lands, the `message` cascade frees the reference and the sweep reclaims
+    the bytes.
+75. **Several attachments can exceed the hook payload ceiling together (R6).**
+    One 5 MiB attachment fits `MAX_INLINE_CONTENT_BYTES` with headroom to
+    spare, but several on one message can still exceed it combined —
+    `on_attachment` then fails closed with a clear error; the user can resend
+    fewer.
 
 ### Matrix bot provisioning runbook (M16)
 
