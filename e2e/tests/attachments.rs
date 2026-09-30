@@ -249,10 +249,16 @@ fn an_audio_attachment_without_on_attachment_capability_is_refused() -> Result<(
         .find(|e| e["done"] == true)
         .ok_or_else(|| anyhow!("HARNESS_BROKEN: no done event in SSE stream: {body}"))?;
     let text = done["text"].as_str().unwrap_or_default();
-    assert_eq!(
-        text, "audio attachments need a transcription capability; none is enabled",
-        "A10's exact wire text must reach the channel when no on_attachment capability \
-         is registered, got: {text}"
+    // channel-http renders a turn error as its Debug form,
+    // `Error { code: "turn_error", message: "<wire text>" }` (the same
+    // rendering quota_admin.rs matches against) -- so assert the exact A10
+    // wire text as the quoted message, and that it came as a turn_error.
+    assert!(
+        text.contains(
+            r#"message: "audio attachments need a transcription capability; none is enabled""#
+        ) && text.contains(r#"code: "turn_error""#),
+        "A10's exact wire text must reach the channel as a turn_error when no \
+         on_attachment capability is registered, got: {text}"
     );
     Ok(())
 }
