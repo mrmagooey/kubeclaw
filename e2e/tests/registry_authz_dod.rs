@@ -552,6 +552,14 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // incremental) -- so this reads the role's CURRENT permissions first
     // and unions in only the two this test needs, through the real admin
     // API, rather than overwriting whatever else may already be there.
+    //
+    // This GET-then-PUT round trip is not atomic across callers: two
+    // processes racing it against the same global role can lose one
+    // side's update. It relies on the e2e suite running serially
+    // (`--test-threads=1`, binaries invoked one at a time, never
+    // nextest) -- running e2e tests in parallel would reintroduce that
+    // lost-update race as flakes here and in `unverified_ceiling.rs`'s
+    // own `set_unverified_ceiling`.
     let (ok, current_json, stderr) = run_admin_cli(
         &admin_binary,
         &admin_addr,

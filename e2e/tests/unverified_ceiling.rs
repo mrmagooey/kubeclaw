@@ -96,6 +96,13 @@ fn write_credential_file(name: &str, credential: &str) -> std::path::PathBuf {
 /// never mask a real assertion failure or panic) -- callers that need to
 /// know whether the round trip itself succeeded check the returned `bool`;
 /// `Cleanup::drop` discards it.
+///
+/// This GET-then-PUT round trip is not atomic across callers: two processes
+/// racing it against the same global role can lose one side's update. It
+/// relies on the e2e suite running serially (`--test-threads=1`, binaries
+/// invoked one at a time, never nextest) -- running e2e tests in parallel
+/// would reintroduce that lost-update race as flakes here and in
+/// `registry_authz_dod.rs`'s own widening block.
 fn set_unverified_ceiling(
     admin_binary: &std::path::Path,
     admin_addr: &str,
@@ -119,7 +126,9 @@ fn set_unverified_ceiling(
             .cloned()
             .unwrap_or_default();
     let remove_resources: Vec<String> = remove.iter().map(|r| format!("tool:{r}")).collect();
-    permissions.retain(|p| !remove_resources.iter().any(|r| p["resource"] == *r));
+    permissions.retain(|p| {
+        !(p["verb"] == "invoke" && remove_resources.iter().any(|r| p["resource"] == *r))
+    });
     for name in add {
         let resource = format!("tool:{name}");
         let already = permissions
