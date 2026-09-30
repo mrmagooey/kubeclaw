@@ -19,11 +19,20 @@
 //! `debug_headers` assertion already reads it this way
 //! (`headers["headers"].as_array()`, then `h[0]`/`h[1]`); this file
 //! follows the identical pattern rather than `.as_object()`.
+//!
+//! Run with `--test-threads=1` (the same requirement every other file in
+//! this directory documents, e.g. `turn.rs`/`install_e2e.rs`): both tests
+//! here call `bring_up_broker_and_coordinator()`, which restarts the
+//! shared `broker`/`coordinator` Deployments and reseeds the shared
+//! signing key -- a second test running concurrently against the SAME
+//! live cluster would race that reseed/restart.
 mod support;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
+use anyhow::{bail, Context};
 use support::*;
 
 const CATALOG_ENTRY: &str = "ws-echo";
@@ -34,16 +43,55 @@ const CATALOG_ENTRY: &str = "ws-echo";
 /// used the same way by `range_egress.rs`/`install_e2e.rs`.
 const TOKEN_HEADER: &str = "x-kubeclaw-token";
 
+/// Per-call I/O bound on the hand-rolled client below. `irc.rs`'s own
+/// `TestConn` establishes this directory's convention for a
+/// hand-rolled-protocol-over-TCP client: every read is bounded, and a
+/// bound elapsing is a normal, clearly-named outcome, never an unbounded
+/// block. `std::net::TcpStream` has no async runtime here to route
+/// through `tokio::time::timeout` the way `irc.rs` does, so the
+/// equivalent bound is `set_read_timeout`/`set_write_timeout` on the
+/// socket itself, set immediately after connecting, with a timed-out
+/// `io::Error` turned into a `bail!` naming the step rather than an
+/// opaque I/O error.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One read attempt bounded by `IO_TIMEOUT` (set on `stream` by the
+/// caller). A `WouldBlock`/`TimedOut` error -- what a blocking
+/// `TcpStream` with a read timeout set actually returns once the bound
+/// elapses -- becomes a clear `bail!` naming `step`, never an opaque I/O
+/// error silently swallowed by `?`; a hung broker (accepts the
+/// connection, then never responds, or responds only partially) must
+/// fail this test loudly instead of blocking the serial e2e gate
+/// forever.
+fn read_step(stream: &mut TcpStream, buf: &mut [u8], step: &str) -> anyhow::Result<usize> {
+    match stream.read(buf) {
+        Ok(n) => Ok(n),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            bail!("timed out after {IO_TIMEOUT:?} waiting for {step}")
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {step}")),
+    }
+}
+
 fn ws_roundtrip(addr: &str, token: &str) -> anyhow::Result<(u16, Option<String>)> {
     let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let req = format!(
         "GET /{CATALOG_ENTRY}/ws-echo HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{TOKEN_HEADER}: {token}\r\n\r\n"
     );
-    stream.write_all(req.as_bytes())?;
+    stream
+        .write_all(req.as_bytes())
+        .context("writing the WS handshake request")?;
     let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf)?;
+    let n = read_step(&mut stream, &mut buf, "the WS handshake response")?;
     let head = String::from_utf8_lossy(&buf[..n]).to_string();
     let status: u16 = head
         .split_whitespace()
@@ -60,9 +108,17 @@ fn ws_roundtrip(addr: &str, token: &str) -> anyhow::Result<(u16, Option<String>)
     for (i, b) in payload.iter().enumerate() {
         frame.push(b ^ mask[i % 4]);
     }
-    stream.write_all(&frame)?;
+    stream
+        .write_all(&frame)
+        .context("writing the echoed text frame")?;
     let mut resp = [0u8; 64];
-    let _n = stream.read(&mut resp)?;
+    // ponytail: assumes a single unfragmented text frame under 126 bytes
+    // with no interleaved control frame (no opcode check, no
+    // extended-length (126/127) handling) -- fine for fake-llm's
+    // `/ws-echo`, which only ever answers an 8-byte echo and never sends
+    // an unsolicited Ping/Close; revisit if that upstream's behavior
+    // changes.
+    let _n = read_step(&mut stream, &mut resp, "the echoed WS frame")?;
     let len = (resp[1] & 0x7f) as usize;
     Ok((
         status,

@@ -753,12 +753,20 @@ fn broker_and_coordinator_dockerfiles_never_pass_cargo_build_features() {
         let path = repo_root().join(dockerfile);
         let contents =
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {dockerfile}: {e}"));
+        // `.find()`'s own diagnostic-only match: names the build line in
+        // the panic message, but is NOT what the assertion below gates
+        // on -- a `.lines().find()` check would only ever see the FIRST
+        // matching line, silently missing a backslash-continued
+        // multi-line `RUN` (the flag would land on a later line) or a
+        // second `cargo build` invocation later in the file. Neither
+        // Dockerfile has a legitimate reason for `--features` to appear
+        // ANYWHERE, so the real gate is a whole-file substring check.
         let build_line = contents
             .lines()
             .find(|l| l.contains("cargo build"))
             .unwrap_or_else(|| panic!("{dockerfile} has no `cargo build` line to check"));
         assert!(
-            !build_line.contains("--features"),
+            !contents.contains("--features"),
             "{dockerfile}'s build command must never pass --features, or test-support \
              (or any other test-only feature) could reach the shipped binary; got: {build_line}"
         );
