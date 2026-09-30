@@ -174,6 +174,19 @@ Plus a follow-up that shaped the whole security design:
   against channel-http's `Error { code, message }` rendering of a turn
   error; the product behaviour was already correct. After fixing the
   assertion, the suite passed 4/4.
+- **Combined gate: D4 unverified ceiling + D5 OIDC groups (2026-09-30,
+  `gap/final-3` @ `02e013da`):** **1300 workspace tests** pass across 92
+  binaries, 0 failing and 2 ignored. **69 e2e tests** across 21 suites (plus
+  the 3 `#[ignore]`d install mutation checks), all passing on a fresh
+  cluster. Newly added: `unverified_ceiling` (1) and `identity`'s OIDC
+  groups-claim test (1). The previous gate's own log shows 67 non-ignored
+  e2e tests, not the 68 its bullet states. The first run gave 65/69, with
+  4 failures. Three were D4 defects: the admin API rejected the built-in
+  `tool:kubeclaw/...` resource names (fixed: one `/` namespace separator is
+  now allowed), and the cap denied every scheduled turn on an unverified
+  channel (fixed with the U9 exemption, risk 91). The fourth was a D5 test
+  fixture that registered its capability under a name the shared
+  capability-echo's token audience rejects.
 
 ---
 
