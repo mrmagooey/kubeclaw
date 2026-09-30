@@ -860,13 +860,35 @@ fn an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role() -> Result<(
          ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']",
     )?;
 
-    // Two pid-suffixed capabilities: one the positive half will be allowed
-    // to call (via the "authors" group this identity is really in), one
-    // the negative half will be refused (via a group it is really not
-    // in) -- never the same capability, so a bug that only checked "is
-    // there ANY grant" rather than "is there a grant via THIS group"
-    // could not pass both halves by accident.
-    let allowed_capability = format!("groups-rbac-allowed-{pid}");
+    // Two DIFFERENT capabilities: one the positive half will be allowed to
+    // call (via the "authors" group this identity is really in), one the
+    // negative half will be refused (via a group it is really not in) --
+    // never the same capability, so a bug that only checked "is there ANY
+    // grant" rather than "is there a grant via THIS group" could not pass
+    // both halves by accident.
+    //
+    // The ALLOWED one is deliberately the literal name "echo", not
+    // pid-suffixed like every other capability/role/group name in this
+    // test: `reference/capability-echo`'s own identity-token verification
+    // pins the token's `aud` to its own `KUBECLAW_CAPABILITY_NAME`
+    // (spec S5, cross-capability replay rejection), and this e2e cluster's
+    // shared `capability-echo` Deployment is built with that env var fixed
+    // to `"echo"` (e2e/manifests/capability-echo.yaml) -- the same reason
+    // every OTHER e2e test that actually DISPATCHES through this fixture
+    // (capability.rs, attachments.rs) registers it under that exact
+    // literal name too. A dynamically pid-suffixed name here would mint a
+    // token this fixture's own `aud` check always rejects, which is
+    // exactly what happened the first time this test ran for real:
+    // `capability unreachable while listing tools ... identity token
+    // rejected: InvalidAudience`, fail-open-omitted from the visible list,
+    // then "unknown tool" the moment the turn tried to call it -- nothing
+    // to do with OIDC, groups, or D4's unverified-ceiling cap (this
+    // channel is `oidc_jwt`-verified throughout, so that cap never even
+    // applies here). The REFUSED capability never needs to be dispatched
+    // at all (authorize() denies it before any network call), so it stays
+    // pid-suffixed for the same isolation reason every other name in this
+    // test is.
+    let allowed_capability = "echo".to_string();
     let refused_capability = format!("groups-rbac-refused-{pid}");
     let channel_credential = seed_e2e_fixture_web_channel(
         "web-e2e",
