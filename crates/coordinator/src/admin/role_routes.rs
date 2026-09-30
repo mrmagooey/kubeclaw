@@ -240,7 +240,7 @@ pub async fn delete_role_route(
         .await
         .map_err(no_body)?;
 
-    if rbac::is_protected_role_name(&name) {
+    if rbac::is_bind_or_delete_protected_role_name(&name) {
         return Err((StatusCode::CONFLICT, format!("role {name:?} is protected")));
     }
 

@@ -367,6 +367,50 @@ async fn create_binding_allows_binding_admin_to_a_user_but_still_refuses_a_group
     assert!(schedule_err.downcast_ref::<ProtectedRole>().is_some());
 }
 
+/// D4 U4, the security property under test: unlike `admin`, binding
+/// `unverified-ceiling` is refused for EVERY subject kind, with no
+/// exemption -- proving the `role_name != "admin"` carve-out in
+/// `create_binding` does not accidentally cover it too. Positive
+/// control: an ordinary role still binds fine to the same user.
+///
+/// Mutation that must make this test fail: change
+/// `is_bind_or_delete_protected_role_name(role_name) && role_name !=
+/// "admin"` to also exempt `"unverified-ceiling"` (e.g. `&& role_name !=
+/// "admin" && role_name != "unverified-ceiling"`).
+#[tokio::test]
+async fn create_binding_refuses_unverified_ceiling_for_every_subject_kind_with_no_exemption() {
+    let (pool, _c) = test_pool().await;
+    seed_user(&pool, "judy").await;
+
+    let err = create_binding(&pool, "unverified-ceiling", "user", "judy", |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<ProtectedRole>().is_some());
+
+    let group_err = create_binding(&pool, "unverified-ceiling", "group", "some-group", |_| {
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(group_err.downcast_ref::<ProtectedRole>().is_some());
+
+    // Positive control: an ordinary role, same user, binds fine.
+    put_role(
+        &pool,
+        "ordinary-role",
+        &[Permission {
+            verb: "invoke".to_string(),
+            resource: "tool:x".to_string(),
+        }],
+    )
+    .await
+    .unwrap();
+    let ok = create_binding(&pool, "ordinary-role", "user", "judy", |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(matches!(ok, CreateBindingOutcome::Created));
+}
+
 /// A6, the same refusal on the UNBIND side: `delete_binding` also refuses a
 /// `schedule-invoke-*` role. Positive control: deleting an ordinary
 /// existing binding succeeds.

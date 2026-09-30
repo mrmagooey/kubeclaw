@@ -231,6 +231,12 @@ impl PolicyEngine for SqlPolicyEngine {
         // the PRE-cap channel ceiling only when the cap actually applied,
         // so the decision branch below can tell U6's distinct reason
         // apart from the ordinary one.
+        // ponytail: `load_channel_ceiling`/`load_channel_verification`/
+        // `load_unverified_ceiling` below are three separate statements
+        // with no shared snapshot (no transaction), so a concurrent write
+        // between them could see a torn mix of old and new state; accepted
+        // because it self-corrects on the very next `authorize()` call --
+        // add a snapshotting transaction if that window ever needs closing.
         let (ceiling, capped_from) = if let Some(channel) = &req.channel {
             let raw = self.load_channel_ceiling(&channel.0).await?;
             let verification = self.load_channel_verification(&channel.0).await?;
