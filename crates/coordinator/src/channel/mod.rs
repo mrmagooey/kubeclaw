@@ -749,7 +749,7 @@ async fn handle_inbound_body(
         conversation_ref: inbound.conversation_ref,
         turn_id: TurnId(turn_id),
     };
-    if let Err(e) = run_turn(&deps, ctx, Some(inbound.text)).await {
+    if let Err(e) = run_turn(&deps, ctx, Some(inbound.text), inbound.attachments).await {
         // `run_turn` itself only ever returns Err if `send_end` (its own
         // terminal step) failed to send -- the turn's own outcome, success
         // or failure, was already delivered before this point.
@@ -797,6 +797,22 @@ async fn verify_and_resolve_oidc_principal(
     let principal = kubeclaw_store::identity::resolve_or_provision_oidc(&deps.pool, &identity)
         .await
         .map_err(|e| anyhow::anyhow!("resolving/provisioning the verified OIDC subject: {e}"))?;
+
+    // S3-T4: refuse a disabled account here too, not only via
+    // `run_turn_body`'s own chokepoint check -- the caller (`handle_inbound_
+    // body`) maps any `Err` from this function to the same generic
+    // "verified identity ... not available" rejection every other
+    // verification failure on this path uses, so this never reaches the
+    // model either way, but failing here is cheaper (skips the group
+    // reconciliation write below for an account that cannot act anyway).
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_optional(&deps.pool)
+            .await?;
+    if active != Some(true) {
+        anyhow::bail!("resolved principal is disabled");
+    }
 
     // Reconciled against the verified issuer, never a wire field -- a claim
     // can only ever touch memberships sourced from that same issuer (spec

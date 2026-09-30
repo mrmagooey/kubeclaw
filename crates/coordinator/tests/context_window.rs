@@ -264,7 +264,7 @@ async fn setup_conv(pool: &PgPool, chan: &str) -> (PrincipalId, ConversationId) 
 async fn run(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
     tokio::time::timeout(
         Duration::from_secs(10),
-        run_turn(deps, ctx, Some(user_message.to_string())),
+        run_turn(deps, ctx, Some(user_message.to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")

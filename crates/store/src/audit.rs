@@ -1,0 +1,79 @@
+//! Read-only queries over `authz_audit` (S3-T3, gap-closure audit finding
+//! N3: the coordinator writes one row per `authorize()` decision --
+//! `crates/policy/src/sql.rs`'s `SqlPolicyEngine::write_audit` -- but
+//! until this task nothing read them back. Architecture spec §4.3 frames
+//! the audit log as answering "why couldn't Bob use the browser tool?";
+//! this module is the read side the coordinator's `GET /admin/audit/authz`
+//! route (`crates/coordinator/src/admin/audit_routes.rs`) calls.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// One `authz_audit` row, joined against `"user"` for a human-readable
+/// `principal_username` -- mirrors the coordinator's own `quota::
+/// list_buckets`'s `LEFT JOIN` pattern for the same reason:
+/// `authz_audit.principal` is deliberately NOT
+/// foreign-keyed to `"user"` (migration `0004_audit_quota.sql`'s own doc
+/// comment -- an audit row must never disappear just because the user it
+/// names was later deleted), so a row naming a since-deleted user must
+/// still resolve here, just with `principal_username: None` instead of
+/// failing the query. The built-in anonymous principal (`0010_anonymous_
+/// principal.sql`) is a real `"user"` row with `username = "anonymous"`,
+/// so it resolves to `Some("anonymous")` like any other principal -- `None`
+/// means "the user this row named no longer exists", not "anonymous".
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AuditRow {
+    pub id: i64,
+    pub principal_username: Option<String>,
+    pub resource: String,
+    pub verb: String,
+    pub verdict: String,
+    pub reason: String,
+    pub turn_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Every filter is optional and independently combinable: `principal`
+/// (already resolved from a `user` query param by the caller -- the 404 for
+/// an unknown username is handled there, not here), `verdict`, `resource`
+/// (exact match), `since` (inclusive lower bound on `created_at`), and
+/// `before_id` (keyset pagination: rows with `id < before_id`, no offset --
+/// simple and index-friendly, per the S3-T3 brief). Newest first
+/// (`ORDER BY id DESC`, satisfied by the primary key's own btree -- no
+/// filter here needs a new index: `principal` alone is already covered by
+/// `authz_audit_principal_idx`, and `verdict`/`resource`/`since` are
+/// admin-only, low-volume, ad-hoc filters over a table this install's audit
+/// trail keeps append-only-but-modest; add one if that stops being true).
+pub async fn list_authz_audit(
+    pool: &PgPool,
+    principal: Option<Uuid>,
+    verdict: Option<&str>,
+    resource: Option<&str>,
+    since: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> anyhow::Result<Vec<AuditRow>> {
+    let rows = sqlx::query_as(
+        r#"SELECT a.id, u.username AS principal_username, a.resource, a.verb,
+                  a.verdict, a.reason, a.turn_id, a.created_at
+           FROM authz_audit a
+           LEFT JOIN "user" u ON u.id = a.principal
+           WHERE ($1::uuid IS NULL OR a.principal = $1)
+             AND ($2::text IS NULL OR a.verdict = $2)
+             AND ($3::text IS NULL OR a.resource = $3)
+             AND ($4::timestamptz IS NULL OR a.created_at >= $4)
+             AND ($5::bigint IS NULL OR a.id < $5)
+           ORDER BY a.id DESC
+           LIMIT $6"#,
+    )
+    .bind(principal)
+    .bind(verdict)
+    .bind(resource)
+    .bind(since)
+    .bind(before_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

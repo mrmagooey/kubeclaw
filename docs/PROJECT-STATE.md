@@ -1,6 +1,6 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-28. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-09-29. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
@@ -89,7 +89,8 @@ Plus a follow-up that shaped the whole security design:
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 | **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
 | **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
-| **Attachments** | Blob upload + turn threading (`docs/specs/2026-09-27-v2-attachments.md`) | In progress on `gap/attachments` |
+| **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
 
 ### Current numbers
 
@@ -154,6 +155,25 @@ Plus a follow-up that shaped the whole security design:
   - Deleting `broker-dns-ingress` makes the non-broker-query negative fail; it passes again after restore.
   - Pointing the broker back at `restricted-dns` makes `external-echo` fail; it passes again after restore.
   - The I10 resolver-filter mutation was run at integration level (`crates/broker/tests/proxy.rs`: removing the `dns_resolver` hook turns the `localhost` denial into 200), reproduced independently by three reviewers, and not rebuilt into a live broker image.
+- **Combined gate: attachments + admin batch 2 (2026-09-29, `gap/final-2`
+  @ `07edccea`):** **1274 workspace tests** pass across 92 binaries, 0
+  failing and 2 ignored. The first run gave 1270/4:
+  - Three failures were test-harness bugs the merge exposed. The channel
+    conformance harness didn't set the now-required
+    `KUBECLAW_BLOB_BASE_URL`. The admin-timeout positive control used a full
+    argon2 login under a 300ms budget.
+  - One failure was a full disk (Postgres "No space left on device").
+  - All four passed on rerun after the fixes (`7fa7c6a7`) and freeing disk
+    space.
+
+  **68 e2e tests** across 20 suites, all passing on a fresh cluster. Newly
+  added: `attachments` (4: image turn, audio via `on_attachment`, the A10
+  negative, T1-can/T3-cannot reach :9001), `audit_admin` (1), `user_disable`
+  (1). The first run gave 67/68. The A10 negative asserted exact equality
+  against channel-http's `Error { code, message }` rendering of a turn
+  error; the product behaviour was already correct. After fixing the
+  assertion, the suite passed 4/4.
+
 ---
 
 ## 3. What is built
@@ -187,6 +207,8 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Broker proxy + credential stamping | `crates/broker/src/proxy.rs` |
 | Token minting/verification | `crates/broker/src/token.rs` |
 | Identity reconciliation | `crates/store/src/identity.rs` |
+| Attachment blob server + storage | `crates/coordinator/src/blob.rs`, `crates/store/src/attachment.rs` |
+| Attachment ownership check + prompt resolution (image block / historical placeholder / render cap) | `crates/coordinator/src/turn/mod.rs` (`AttachmentNotOwned`/`AttachmentGone`), `crates/coordinator/src/turn/context.rs` |
 
 ---
 
@@ -208,9 +230,13 @@ bugs** — they were decided deliberately.
    `KeyRing` has no revoke operation at all).
 7. The hand-rolled MCP client may prove non-conformant against some
    third-party server; the §2 bail-out to the `rmcp` SDK stands.
-8. **`on_attachment` is built, tested and dormant** — attachments arrive via a
-   blob endpoint that does not exist (port 9001 is declared in manifests with
-   no listener). Whoever builds the blob path owns wiring it.
+8. **RESOLVED** (gap/attachments milestone, `docs/specs/2026-09-27-v2-attachments.md`).
+   The blob endpoint now exists (`crates/coordinator/src/blob.rs`, bound on
+   `blob_bind`/:9001); `Inbound.attachments` is threaded through
+   `run_turn`/`run_turn_body`, ownership-checked against the new `blob` table,
+   and `kubeclaw/on_attachment` now fires for real at step 7. Whoever built the
+   blob path (this milestone) also checked the fail-closed behavior end to end
+   against a real capability, closing this risk's own stated condition.
 9. The bail-out gate passed against the MCP project's own "Everything"
    conformance server but **is not reproducible from this repo** — the image
    was built locally and neither it nor the driving test is committed.
@@ -561,6 +587,22 @@ bugs** — they were decided deliberately.
     :username`, grant `admin:groups` — see "From group administration,
     S3-T2" below for the one residual risk it introduces) — the "no user
     disable" half of A22 is unchanged, still tracked here.
+    **RESOLVED (S3-T4).** `"user".status` is now enforced on every
+    authentication and authorization path, not just schedules: the SQL
+    `PolicyEngine::authorize` chokepoint denies every decision for a
+    disabled principal unconditionally (tool/capability/hook/admin-route/
+    channel-access checks all route through it with no per-caller change);
+    local login and the admin OIDC authenticator both refuse a disabled
+    account with the same generic failure a wrong password gets (no
+    enumeration oracle); an admin session already issued to a
+    since-disabled principal is rejected on its next use; a channel turn
+    for a disabled principal is refused with the same "not permitted" text
+    `QuotaDecision::AnonymousDenied` uses, before the LLM is ever called.
+    `POST /admin/users/{username}/disable|enable` (grant `admin:users`)
+    add the verb itself — escalation-guarded (A10, self-disable refused,
+    last-active-`admin:*`-holder lockout mirroring A14), idempotent — and
+    `kubeclaw-admin user disable|enable`. See "From user disable/enable,
+    S3-T4" below for the one accepted residual risk this introduces.
 50. **Anonymous quota administration gap.** Anonymous identities on a
     channel have no quota administration yet, so they are refused ("not
     permitted: this identity has no access on this channel",
@@ -707,6 +749,120 @@ whole-branch review):
     see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
     remains from this; removed rather than left stale.)
 
+### From the audit read surface, S3-T3 (gap closure)
+
+`GET /admin/audit/authz` (grant `admin:audit`, covered by the bootstrap
+`admin:*` wildcard with no per-kind matcher code -- verified end to end)
+and `kubeclaw-admin audit authz` now read back the `authz_audit` rows
+`SqlPolicyEngine::authorize` has always written (audit finding N3):
+filters on `user` (resolved to a principal, 404 if unknown), `verdict`,
+`resource` (exact match) and `since` (RFC3339, inclusive lower bound),
+newest-first, keyset-paginated via `before_id` (no offset). Read-only, so
+no escalation guard -- but it IS gated behind its own admin grant, same as
+every other `admin:*` route, since a read here exposes other principals'
+activity, unlike a config-only list route.
+
+Worth knowing, not a risk: `require_admin_grant`'s own grant check is
+itself an `authorize()` call, so every `GET /admin/audit/authz` request
+writes one `resource = "admin:audit"` row before it reads anything back --
+the audit surface observes itself. This is not new to this task (every
+existing admin route already does the same thing); it just becomes visible
+here because this is the first route that reads `authz_audit` back.
+
+77. **No new index for `verdict`/`resource`/`since` filters.** `principal`
+    alone is covered by the existing `authz_audit_principal_idx`, and
+    `id DESC` ordering/pagination is PK-backed; a bare `verdict`,
+    `resource` or `since` filter with none of those still scans the whole
+    table. Accepted for now: this is an admin-only, low-volume, ad-hoc
+    query surface over a table gap audit N3 itself frames as "modest" for
+    a single install. Add a composite index (e.g. `(verdict, id)` /
+    `(resource, id)`) if that assumption stops holding.
+
+### From user disable/enable, S3-T4 (gap closure)
+
+`"user".status` (risk 49) is now enforced everywhere `authorize()` is --
+`SqlPolicyEngine::authorize` denies unconditionally for a disabled or
+nonexistent principal, before any grant is even loaded, so every caller
+(tool/capability/hook invocation, `require_admin_grant`, channel-access
+checks) fails closed with no per-caller change. `effective_grants` is
+DELIBERATELY left unfiltered by status (see its own doc comment in
+`crates/policy/src/sql.rs`): the admin surface's escalation guards
+(`set_password_route`, `/admin/identities` link/unlink, role/binding/group
+routes, and this task's own disable/enable routes) call it directly to
+reason about a target's NOMINAL grants regardless of current status --
+zeroing it would make every one of those guards trivially pass against a
+disabled target, which is exactly backwards for `/admin/users/:username/
+enable`: a narrow admin re-enabling a disabled superadmin must still fail
+dominance. Local login and the admin OIDC authenticator both refuse a
+disabled account (same generic failure a wrong password/an unresolvable
+credential already gets -- no new enumeration oracle); an admin session
+already issued to a since-disabled principal dies on its next use
+(`authenticated_principal` checks status on every lookup, not a
+session-sweep on disable), and re-`enable`ing the same principal does NOT
+resurrect that pre-disable session (fix round 2, code-quality review):
+`"user".status_changed_at` (migration `0022_user_status_changed_at.sql`)
+is stamped in the same `UPDATE` as every status transition, disable or
+enable either way, and `authenticated_principal` refuses any session
+whose own `issued_at` predates it -- DB-anchored rather than an in-memory
+`SessionStore` sweep, because a sweep would only ever reach whichever
+coordinator replica served the disable request, not every replica holding
+a copy of that session once more than one exists. `issued_at` itself is
+also read from Postgres's own `now()` at login time (fix round 3,
+code-quality review), not the coordinator process's wall clock -- both
+sides of the `issued_at >= status_changed_at` comparison are the SAME
+clock domain, so the comparison needs no skew margin and cannot be
+defeated by coordinator/database clock drift (a real risk on a topology
+where they run on different hosts). A channel turn for a
+disabled principal is
+refused before the LLM is ever called, with the same "not permitted" text
+`QuotaDecision::AnonymousDenied` renders (`turn::PrincipalDisabled`).
+`POST /admin/users/{username}/disable|enable` (grant `admin:users`):
+self-action refused (409), A10 dominance-guarded (403) against the
+target's real grants, idempotent (204 whether or not the target's status
+actually changed), and refuses (409) disabling the last
+ACTIVE user directly holding `(admin, admin:*)` (mirrors A14's binding-
+route lockout). `kubeclaw-admin user disable|enable`.
+
+78. **The last-active-admin lockout guard is unreachable through a single,
+    honest, sequential HTTP request.** Guard (a) (self-action refused) and
+    guard (b) (A10 dominance, which for an `admin:*`-holding target can
+    only be satisfied by an actor who ALSO holds `admin:*`, per
+    `kubeclaw_policy`'s `SUPERUSER` containment rule) together mean that
+    whenever a route call legitimately reaches `rbac::set_user_status`'s
+    lockout check, the actor is necessarily a DIFFERENT, still-active
+    `admin:*` holder -- so "at least one other active holder remains" is
+    always true. The guard is not dead code: it protects a direct
+    store-level caller (a future migration or bootstrap script bypassing
+    the route's dominance precondition) and closes a genuine race between
+    two DIFFERENT `admin:*` holders disabling each other at once (their
+    per-target `user:<username>` advisory locks don't serialize against
+    each other; `set_user_status` takes a second, fixed
+    `admin-lockout-guard` lock specifically to close this). Tested directly
+    at the store layer (`crates/coordinator/tests/admin_user_disable.rs`'s
+    `set_user_status_refuses_disabling_the_last_active_admin_holder`), not
+    provable through the HTTP route without an actual concurrent race.
+    Accepted: a route-level integration test would need genuine
+    thread-level synchronization to hit the race window deterministically,
+    disproportionate to what this defense-in-depth guard is protecting
+    against.
+79. **In-flight turns are not retroactively killed.** A turn already past
+    `run_turn_body`'s disabled-principal check (S3-T4's own chokepoint)
+    when a concurrent disable commits runs to completion for that one
+    turn -- the model can still produce a text-only reply. Any further
+    TOOL call inside that same turn IS caught (`run_one_tool_call`'s
+    step-9 re-authorize goes through the same gated `authorize()`), and
+    the principal's NEXT turn is refused outright. Same shape as the
+    pre-existing "revoked grant mid-conversation" risk `turn/mod.rs`'s own
+    step-9 comment already accepts; not a new risk category, just this
+    task's instance of it. A narrower instance of the identical shape lives
+    one layer further down the stack too (code-quality review, fix round
+    1): `SqlPolicyEngine::authorize`'s status read (`sql.rs`'s early-return
+    check) and its grant load (`effective_grants`, a separate query moments
+    later) are not in one transaction or snapshot, so a disable committing
+    in the gap between them could let that ONE `authorize()` call use a
+    status value that is at most microseconds stale -- bounded to a single
+    call, since the next one re-reads it fresh.
+
 ### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
 
 71. **A compromised broker can use DNS as an exfiltration channel (R1).**
@@ -765,6 +921,79 @@ whole-branch review):
     (`echo-upstream`, `fake-llm`, `fake-public-dns` — off-cluster stand-ins
     with no `kubeclaw.io/*` labels, never part of the trust-tier model)
     are explicitly exempted in that test and were not touched.
+
+### From the attachments gap-closure milestone, F1 follow-up (att-f1-brief.md)
+
+Pre-merge follow-up on `gap/attachments`: the coordinator's three listeners
+(gRPC :9000, admin REST :9002, blob upload :9001) had no per-connection read
+timeout and no concurrency cap (Task 2 quality review finding) — a client
+trickling bytes could hold a connection indefinitely, and N concurrent blob
+uploads cost up to N × 5 MiB with nothing bounding N.
+
+Limits added, and where:
+- `crates/coordinator/src/blob.rs`: `BlobState::request_timeout` (default
+  `DEFAULT_REQUEST_TIMEOUT` = 120s, sized for a full 5 MiB upload on a slow
+  link) and `BlobState::max_concurrent_uploads` (default
+  `DEFAULT_MAX_CONCURRENT_UPLOADS` = 16, i.e. ≤80 MiB buffered at once) —
+  both `BlobState` fields with production consts as defaults, overridable via
+  `with_request_timeout`/`with_max_concurrent_uploads` (tests only). Over the
+  concurrency limit is refused immediately (503), never queued.
+- `crates/coordinator/src/admin/mod.rs`: `AdminState::request_timeout`
+  (default `DEFAULT_REQUEST_TIMEOUT` = 30s), same "state field with a
+  production-const default, test-only builder override" shape. No
+  concurrency cap (admin traffic is low-rate, operator-only, per the
+  controller design decision).
+- `crates/coordinator/src/bin/kubeclaw-coordinator.rs`: `HEADER_READ_TIMEOUT`
+  (10s, shared by the admin and blob listeners via
+  `kubeclaw_coordinator::net::serve_with_header_timeout`, which bypasses
+  `axum::serve` to reach hyper's HTTP/1 `header_read_timeout` and guard
+  against a slowloris client trickling the request line/headers themselves —
+  a whole-request timeout never sees that, since it only starts once hyper
+  has assembled a complete `Request`); `GRPC_HTTP2_KEEPALIVE_INTERVAL` (30s),
+  `GRPC_HTTP2_KEEPALIVE_TIMEOUT` (20s), `GRPC_TCP_KEEPALIVE` (60s) for the
+  gRPC listener.
+- The gRPC `ChannelService` (:9000) deliberately gets NO whole-request
+  timeout: channels hold long-lived bidirectional streams
+  (`ChannelService::Register` sessions), and tonic's `Server::timeout()`
+  applies to those streams too — it would silently end every live channel
+  session at that duration. HTTP2/TCP keepalive is the substitute: it reaps
+  a dead/stalled peer without touching a healthy long-lived stream.
+
+80. **A gRPC channel stream can still idle forever** even with keepalive
+    configured. Keepalive only reaps a peer that stops *acknowledging pings*
+    (dead connection, dropped network path); it does nothing for a peer
+    that's still connected and answering pings but simply never advances its
+    own session. Accepted: the alternative (a whole-request timeout) was
+    rejected outright for killing every channel session at that duration,
+    and there is no tonic-level "session has been idle N seconds with no
+    application traffic" primitive to fall back to instead.
+
+### From the attachments milestone, `docs/specs/2026-09-27-v2-attachments.md` §7
+
+81. **Postgres as blob store (R1).** Large binaries in `bytea` grow WAL and
+    backups. Mitigated by the 5 MiB ceiling and the image/audio-only mime
+    allow-list. Upgrade path: swap in object storage behind the same
+    `POST /v1/blobs` API.
+82. **Channel-declared mime is not sniffed (R2).** A channel can label bytes
+    wrongly; the consumers (Anthropic's API, the MCP capability) reject
+    malformed content themselves. Same trust boundary T1 already has for text.
+83. **Tools see no attachments (R3).** `/workspace` materialisation for tool
+    Jobs is unbuilt — a tool simply never receives an attached file. A new
+    injection mechanism (an init container, or a per-turn volume) is a
+    separate design.
+84. **No upload quota (R4).** Uploads are size-capped, not quota-metered. A
+    misbehaving authenticated channel can fill the `blob` table until the
+    orphan sweep reclaims it an hour later.
+85. **Blob retention tracks message history, not "with the conversation" (R5).**
+    No code path deletes a `conversation` today, so a referenced blob lives
+    exactly as long as its message history does. If conversation-delete ever
+    lands, the `message` cascade frees the reference and the sweep reclaims
+    the bytes.
+86. **Several attachments can exceed the hook payload ceiling together (R6).**
+    One 5 MiB attachment fits `MAX_INLINE_CONTENT_BYTES` with headroom to
+    spare, but several on one message can still exceed it combined —
+    `on_attachment` then fails closed with a clear error; the user can resend
+    fewer.
 
 ### Matrix bot provisioning runbook (M16)
 

@@ -313,7 +313,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("hi".to_string())),
+        run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")
@@ -421,7 +421,7 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("hi".to_string())),
+        run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")
@@ -593,7 +593,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("go".to_string())),
+        run_turn(&deps, ctx, Some("go".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")
@@ -724,7 +724,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
     // assertion.
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        run_turn(&deps, ctx, Some("loop please".to_string())),
+        run_turn(&deps, ctx, Some("loop please".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must terminate, not hang, once the model never stops calling tools")
@@ -803,7 +803,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("hello".to_string())),
+        run_turn(&deps, ctx, Some("hello".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")
@@ -918,7 +918,7 @@ async fn run_turn_completes_normally_after_a_transient_429_from_the_llm() {
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("hello".to_string())),
+        run_turn(&deps, ctx, Some("hello".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")
@@ -967,7 +967,7 @@ async fn run_turn_sends_a_terminal_error_when_the_llm_retries_are_exhausted() {
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("hello".to_string())),
+        run_turn(&deps, ctx, Some("hello".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")
@@ -1119,6 +1119,7 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
                     turn_id: TurnId(turn_id.to_string()),
                 },
                 Some(n.to_string()),
+                Vec::new(),
             ),
         )
         .await
@@ -1232,7 +1233,7 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("run the oom tool".to_string())),
+        run_turn(&deps, ctx, Some("run the oom tool".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")

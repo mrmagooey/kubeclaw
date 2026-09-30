@@ -136,3 +136,117 @@ pub async fn set_password_route(
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
+
+/// `POST /admin/users/:username/disable` and `/enable` (S3-T4, A16/A22).
+/// Both share this one handler, parameterized on `to_active` -- disable and
+/// enable are the same guarded write with the target status flipped, and
+/// splitting them into two near-identical functions would just be two
+/// places the same three guards could drift apart.
+///
+/// Order (fail-closed throughout, same discipline as `set_password_route`):
+/// auth, grant, resolve target (404), (a) refuse acting on yourself, (b) the
+/// A10 dominance guard against the target's effective grants, (c) inside
+/// `rbac::set_user_status`: the structural last-active-admin lockout guard
+/// (disable only) and the actual write. Idempotent: a target already at the
+/// requested status is 204, same as a real flip -- disable/enable are
+/// desired-state verbs, not edge-triggered events (S3-T4 brief).
+async fn set_user_status_route(
+    state: Arc<AdminState>,
+    headers: HeaderMap,
+    username: String,
+    to_active: bool,
+    action: &'static str,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let principal = authenticated_principal(&state, &headers)
+        .await
+        .map_err(no_body)?;
+    require_admin_grant(state.policy.as_ref(), principal, GRANT)
+        .await
+        .map_err(no_body)?;
+
+    let target_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(&username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let Some(target_id) = target_id else {
+        return Err((StatusCode::NOT_FOUND, String::new()));
+    };
+
+    // (a) An actor can never act on their own account through this route --
+    // matching `set_password_route`'s narrower A10 guard in spirit, but
+    // unconditional rather than dominance-based: an actor trivially
+    // dominates themselves, so the dominance guard below could never catch
+    // this on its own, and self-disable would otherwise let an admin lock
+    // themselves out with no one else needing to be involved at all. 409,
+    // the same convention `AnonymousPrincipalProtected` and `AdminLockout`
+    // already use for "this write is structurally refused", not a 400 (the
+    // request itself is well-formed).
+    if target_id == principal.0 {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("cannot {action} your own account"),
+        ));
+    }
+
+    // (b) A10: the target-user escalation guard, identical in shape to
+    // `set_password_route`'s -- a narrow admin must not be able to disable
+    // (or, symmetrically, re-enable) a user whose grants they do not
+    // dominate. `effective_grants` reports the target's NOMINAL grants,
+    // never zeroed for a disabled principal (`SqlPolicyEngine::
+    // effective_grants`'s own doc comment) -- load-bearing for `enable`
+    // specifically: the target IS disabled at the moment this runs, and a
+    // guard computed against a zeroed grant set would trivially pass for
+    // every actor, which is exactly the escalation this guard exists to
+    // stop.
+    let actor_grants = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let target_grants = state
+        .policy
+        .effective_grants(PrincipalId(target_id))
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
+        escalation::log_refusal(principal, "user", &username, action, &err);
+        return Err((StatusCode::FORBIDDEN, err.to_string()));
+    }
+
+    match rbac::set_user_status(&state.pool, &username, to_active).await {
+        Ok(Some(outcome)) => {
+            let outcome_str = match outcome {
+                rbac::SetUserStatusOutcome::Changed => "changed",
+                rbac::SetUserStatusOutcome::Unchanged => "unchanged",
+            };
+            // (fu-e1-style) `name` is `?` (Debug), not `%`: see
+            // `set_password_route`'s identical reasoning -- an
+            // OIDC-provisioned username is not charset-restricted.
+            tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action, outcome = outcome_str, "admin rbac set-status");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(None) => Err((StatusCode::NOT_FOUND, String::new())),
+        Err(e) if e.downcast_ref::<rbac::LastActiveAdminLockout>().is_some() => {
+            Err((StatusCode::CONFLICT, e.to_string()))
+        }
+        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+    }
+}
+
+pub async fn disable_user_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    set_user_status_route(state, headers, username, false, "disable").await
+}
+
+pub async fn enable_user_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    set_user_status_route(state, headers, username, true, "enable").await
+}

@@ -1,0 +1,328 @@
+//! The attachment blob upload server (docs/specs/2026-09-27-v2-attachments.md
+//! A2, A3, A4, A7), bound to `blob_bind` (:9001) -- the port M2a declared
+//! in every manifest and left dead ever since (`CoordinatorConfig::blob_bind`'s
+//! own doc comment). Authenticated with the SAME `verify_channel_credential`
+//! the gRPC `Register` frame uses (A3); T2/T3 cannot reach this port at all
+//! (§3.1's T1-only NetworkPolicy clause, unchanged by this file).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use futures::StreamExt;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+
+/// A2: 5 MiB raw per attachment, independent of `Features.max_message_bytes`.
+pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+
+/// A2's own compile-time check: this ceiling's base64 form (4/3 inflation)
+/// plus a 64 KiB JSON-envelope allowance must stay under the unchanged
+/// `hooks::MAX_INLINE_CONTENT_BYTES` (8 MiB) -- otherwise a full-size
+/// attachment would guarantee-fail the `on_attachment` hook's own inline
+/// ceiling on every call, which is exactly the bug N1 (coherence review
+/// round 2) found against the OLD 8 MiB raw ceiling.
+const _ATTACHMENT_FITS_INLINE_CEILING: () = {
+    let base64_len = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+    let envelope = 64 * 1024;
+    assert!(
+        base64_len + envelope < crate::turn::hooks::MAX_INLINE_CONTENT_BYTES,
+        "MAX_ATTACHMENT_BYTES's base64 form plus envelope no longer fits inside MAX_INLINE_CONTENT_BYTES"
+    );
+};
+
+/// A4: images the LLM can consume inline, plus every audio type (for
+/// `on_attachment`-driven transcription). Anything else is 415.
+const ALLOWED_IMAGE_MIME: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+pub fn mime_allowed(mime: &str) -> bool {
+    ALLOWED_IMAGE_MIME.contains(&mime) || mime.starts_with("audio/")
+}
+
+/// F1 follow-up (att-f1-brief.md): whole-request timeout for a blob
+/// upload, sized for a full `MAX_ATTACHMENT_BYTES` transfer on a slow
+/// link (not typical-case latency). A stalled upload (headers done, body
+/// trickling or stopped) is terminated at this point and answered 408.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// F1 follow-up: max uploads the server will read a body for at once.
+/// `read_capped_body` buffers up to `MAX_ATTACHMENT_BYTES` per in-flight
+/// upload, so N concurrent uploads cost up to N x 5 MiB with nothing
+/// bounding N -- this caps that at `DEFAULT_MAX_CONCURRENT_UPLOADS` x
+/// 5 MiB (~80 MiB). Requests over the limit are refused immediately with
+/// 503 rather than queued: the brief allowed either "wait briefly or get
+/// 503"; an immediate refusal is the one that never grows a wait queue of
+/// its own (no new buffering behavior to reason about).
+pub const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
+
+pub struct BlobState {
+    pub pool: sqlx::PgPool,
+    /// See `DEFAULT_REQUEST_TIMEOUT`. A state field (not a baked-in
+    /// constant on the layer) so a test can use a short duration instead
+    /// of waiting on production's 120s -- never an env var or a
+    /// `cfg(test)` branch.
+    pub request_timeout: Duration,
+    /// See `DEFAULT_MAX_CONCURRENT_UPLOADS`.
+    pub max_concurrent_uploads: usize,
+}
+
+impl BlobState {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self {
+            pool,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS,
+        }
+    }
+
+    /// Test-only override -- production always constructs via `new` and
+    /// keeps `DEFAULT_REQUEST_TIMEOUT`.
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Test-only override -- production always constructs via `new` and
+    /// keeps `DEFAULT_MAX_CONCURRENT_UPLOADS`.
+    pub fn with_max_concurrent_uploads(mut self, max_concurrent_uploads: usize) -> Self {
+        self.max_concurrent_uploads = max_concurrent_uploads;
+        self
+    }
+}
+
+enum CapOutcome {
+    Ok { bytes: Vec<u8>, sha256_hex: String },
+    TooLarge,
+}
+
+/// Reads `body` incrementally, hashing as it goes, aborting as soon as
+/// the cumulative size exceeds `MAX_ATTACHMENT_BYTES` -- A3's "rejected
+/// mid-read, not after buffering the whole thing". Never returns a
+/// buffer larger than the cap plus one chunk's worth of overshoot.
+async fn read_capped_body(body: Body) -> anyhow::Result<CapOutcome> {
+    let mut stream = body.into_data_stream();
+    let mut hasher = Sha256::new();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| anyhow::anyhow!("reading upload body: {e}"))?;
+        if buf.len() + chunk.len() > MAX_ATTACHMENT_BYTES {
+            return Ok(CapOutcome::TooLarge);
+        }
+        hasher.update(&chunk);
+        buf.extend_from_slice(&chunk);
+    }
+    let sha256_hex = format!("{:x}", hasher.finalize());
+    Ok(CapOutcome::Ok {
+        bytes: buf,
+        sha256_hex,
+    })
+}
+
+fn bearer_credential(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string)
+}
+
+const INSTANCE_HEADER: &str = "x-kubeclaw-instance";
+
+async fn upload_blob(
+    State(state): State<Arc<BlobState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> axum::response::Response {
+    let Some(instance_id) = headers
+        .get(INSTANCE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing x-kubeclaw-instance header",
+        )
+            .into_response();
+    };
+    let Some(credential) = bearer_credential(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "missing authorization: Bearer <credential> header",
+        )
+            .into_response();
+    };
+    let mime = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !mime_allowed(&mime) {
+        tracing::warn!(instance_id = ?instance_id, mime = ?mime, "rejecting blob upload: mime not in the attachment allow-list");
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "mime type not allowed for attachments",
+        )
+            .into_response();
+    }
+
+    // Auth checked (and mime-rejected) BEFORE the body is read at all --
+    // an unauthenticated or bad-credential request never causes the
+    // server to buffer/hash a single byte of it.
+    match crate::channel::auth::verify_channel_credential(&state.pool, &instance_id, &credential)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            // Debug-escaped: never leak whether `instance_id` exists, only
+            // that the presented credential was refused.
+            tracing::warn!(instance_id = ?instance_id, "rejecting blob upload: credential did not match this channel instance");
+            return (
+                StatusCode::UNAUTHORIZED,
+                "credential did not match this channel instance",
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "blob upload credential verification failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "credential verification failed",
+            )
+                .into_response();
+        }
+    }
+
+    let (bytes, sha256_hex) = match read_capped_body(body).await {
+        Ok(CapOutcome::Ok { bytes, sha256_hex }) => (bytes, sha256_hex),
+        Ok(CapOutcome::TooLarge) => {
+            tracing::warn!(instance_id = ?instance_id, "rejecting blob upload: exceeds MAX_ATTACHMENT_BYTES");
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("attachment exceeds the {MAX_ATTACHMENT_BYTES}-byte ceiling"),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "reading blob upload body failed");
+            return (StatusCode::BAD_REQUEST, "failed to read upload body").into_response();
+        }
+    };
+    let size = bytes.len() as i64;
+
+    let blob = match kubeclaw_store::attachment::insert_blob(
+        &state.pool,
+        &instance_id,
+        &sha256_hex,
+        &mime,
+        size,
+        &bytes,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance_id, "storing blob failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storing attachment failed",
+            )
+                .into_response();
+        }
+    };
+
+    // A7: opportunistic, best-effort -- a failed sweep must never fail
+    // the upload it happened to ride along with.
+    if let Err(e) = kubeclaw_store::attachment::sweep_orphaned_blobs(&state.pool).await {
+        tracing::warn!(error = %e, "opportunistic blob GC sweep failed");
+    }
+
+    let body: Value = json!({
+        "uri": format!("blob:sha256:{}", blob.sha256),
+        "mime": blob.mime,
+        "size": blob.size,
+        "sha256": blob.sha256,
+    });
+    (StatusCode::CREATED, Json(body)).into_response()
+}
+
+/// F1 follow-up: rejects a request outright (503) once
+/// `state.max_concurrent_uploads` uploads are already being read, rather
+/// than queuing it -- see `DEFAULT_MAX_CONCURRENT_UPLOADS`'s doc comment
+/// for why. Wraps the whole router (auth, mime-check, AND body read), so
+/// a queued-out request never even reaches `verify_channel_credential`,
+/// let alone `read_capped_body`.
+async fn concurrency_limit_layer(
+    State(permits): State<Arc<Semaphore>>,
+    req: Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    match permits.try_acquire() {
+        Ok(_permit) => next.run(req).await,
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent uploads",
+        )
+            .into_response(),
+    }
+}
+
+pub fn router(state: Arc<BlobState>) -> Router {
+    let request_timeout = state.request_timeout;
+    let permits = Arc::new(Semaphore::new(state.max_concurrent_uploads));
+    Router::new()
+        .route("/v1/blobs", post(upload_blob))
+        // Outermost first: the concurrency gate runs before the
+        // per-request timer starts, so a 503 never counts against
+        // `request_timeout`'s budget.
+        .layer(middleware::from_fn_with_state(
+            request_timeout,
+            crate::net::request_timeout_layer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            permits,
+            concurrency_limit_layer,
+        ))
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_four_image_types_and_every_audio_type_are_allowed() {
+        assert!(mime_allowed("image/png"));
+        assert!(mime_allowed("image/jpeg"));
+        assert!(mime_allowed("image/gif"));
+        assert!(mime_allowed("image/webp"));
+        assert!(mime_allowed("audio/wav"));
+        assert!(mime_allowed("audio/mpeg"));
+    }
+
+    #[test]
+    fn every_other_mime_is_rejected() {
+        assert!(!mime_allowed("application/pdf"));
+        assert!(!mime_allowed("text/plain"));
+        assert!(!mime_allowed("video/mp4"));
+        // Positive control above (audio/wav) already proves the wildcard
+        // itself works; this proves it doesn't over-match a near-miss.
+        assert!(!mime_allowed("audiophile/wav"));
+    }
+
+    #[test]
+    fn the_ceiling_fits_inside_the_inline_content_ceiling() {
+        // The compile-time assertion above already enforces this at
+        // build time; this test exists so a future accidental relaxation
+        // of that assertion into a non-fatal check is still caught at
+        // runtime.
+        let base64_len = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+        assert!(base64_len + 64 * 1024 < crate::turn::hooks::MAX_INLINE_CONTENT_BYTES);
+    }
+}

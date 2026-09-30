@@ -1249,6 +1249,13 @@ pub fn channel_http_binary() -> Result<std::path::PathBuf> {
 pub struct ChannelHttpProcess {
     child: std::process::Child,
     pub http_addr: String,
+    /// A12: kept alive for the life of the process -- `child` holds
+    /// `KUBECLAW_BLOB_BASE_URL` pointed at this port-forward's local port,
+    /// so dropping it early would break every attachment upload the
+    /// adapter tries for as long as it keeps running. Declared after
+    /// `child` so Drop order kills the adapter process first and tears
+    /// the port-forward down only once nothing is using it anymore.
+    _blob_pf: PortForward,
 }
 
 impl ChannelHttpProcess {
@@ -1274,6 +1281,15 @@ impl ChannelHttpProcess {
         credential_file: &std::path::Path,
         extra_env: &[(&str, &str)],
     ) -> Result<ChannelHttpProcess> {
+        // A12: the adapter now uploads attachments to the coordinator's blob
+        // server (:9001), a plain HTTP listener separate from the gRPC
+        // stream `coordinator_addr` above dials -- needs its own
+        // port-forward, started here rather than threaded through every
+        // caller, since none of them need to see this address for anything
+        // else.
+        let blob_pf = PortForward::start("coordinator", 9001)?;
+        let blob_base_url = format!("http://127.0.0.1:{}", blob_pf.local_port);
+
         let http_port = free_port();
         let http_addr = format!("127.0.0.1:{http_port}");
         let mut cmd = Command::new(binary);
@@ -1281,6 +1297,7 @@ impl ChannelHttpProcess {
             .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
             .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
             .env("KUBECLAW_HTTP_BIND", &http_addr)
+            .env("KUBECLAW_BLOB_BASE_URL", &blob_base_url)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for (k, v) in extra_env {
@@ -1298,7 +1315,11 @@ impl ChannelHttpProcess {
                 .send()
             {
                 if r.status().is_success() {
-                    return Ok(ChannelHttpProcess { child, http_addr });
+                    return Ok(ChannelHttpProcess {
+                        child,
+                        http_addr,
+                        _blob_pf: blob_pf,
+                    });
                 }
             }
             if Instant::now() >= deadline {

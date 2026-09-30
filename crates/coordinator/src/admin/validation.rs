@@ -236,6 +236,34 @@ pub fn quota_refill_error(refill_per_second: f64) -> Option<&'static str> {
     }
 }
 
+/// S3-T3 (audit read surface): `GET /admin/audit/authz`'s `verdict` filter
+/// must be exactly `"allow"` or `"deny"` when given -- these are the only
+/// two values `authz_audit.verdict`'s own CHECK constraint ever allows
+/// (migration `0004_audit_quota.sql`), so an unrecognized value is a client
+/// typo, not a valid third state. Rejecting it here (rather than binding it
+/// straight into the `WHERE verdict = $2` filter) keeps a typo like
+/// `"alow"` from silently returning zero rows forever instead of an error.
+pub fn audit_verdict_error(verdict: Option<&str>) -> Option<&'static str> {
+    match verdict {
+        None | Some("allow") | Some("deny") => None,
+        Some(_) => Some("verdict must be \"allow\" or \"deny\""),
+    }
+}
+
+/// S3-T3: `limit` defaults to 100 when omitted, and must be in `1..=1000`
+/// when given -- 0 (fetches nothing, almost certainly a caller mistake) and
+/// anything above 1000 (an unbounded scan dressed up as a query parameter)
+/// are both rejected rather than silently clamped, so a caller relying on
+/// "I asked for 5000 and got 1000" finds out immediately, not by miscounting
+/// rows later.
+pub fn audit_limit(limit: Option<i64>) -> Result<i64, &'static str> {
+    match limit {
+        None => Ok(100),
+        Some(n) if (1..=1000).contains(&n) => Ok(n),
+        Some(_) => Err("limit must be between 1 and 1000"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +655,35 @@ mod tests {
         assert!(quota_refill_error(-1.0).is_some());
         assert!(quota_refill_error(f64::NAN).is_some());
         assert!(quota_refill_error(f64::INFINITY).is_some());
+    }
+
+    #[test]
+    fn audit_verdict_error_accepts_allow_deny_and_absent_rejects_everything_else() {
+        // Positive controls.
+        assert_eq!(audit_verdict_error(None), None);
+        assert_eq!(audit_verdict_error(Some("allow")), None);
+        assert_eq!(audit_verdict_error(Some("deny")), None);
+
+        // The property under test. Mutation that must make this fail:
+        // dropping either literal arm, or a wildcard `Some(_) => None`.
+        assert!(audit_verdict_error(Some("alow")).is_some());
+        assert!(audit_verdict_error(Some("Allow")).is_some());
+        assert!(audit_verdict_error(Some("")).is_some());
+    }
+
+    #[test]
+    fn audit_limit_defaults_to_100_and_bounds_to_1_to_1000() {
+        // Positive controls.
+        assert_eq!(audit_limit(None), Ok(100));
+        assert_eq!(audit_limit(Some(1)), Ok(1));
+        assert_eq!(audit_limit(Some(1000)), Ok(1000));
+        assert_eq!(audit_limit(Some(500)), Ok(500));
+
+        // The property under test. Mutation that must make this fail:
+        // `(1..=1000)` widened to `(0..=1000)` or `(1..=1001)` /
+        // `.contains` dropped.
+        assert!(audit_limit(Some(0)).is_err());
+        assert!(audit_limit(Some(1001)).is_err());
+        assert!(audit_limit(Some(-1)).is_err());
     }
 }

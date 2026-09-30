@@ -177,6 +177,47 @@ pub async fn append_message(
     Ok(id)
 }
 
+/// A6: appends a `user`-role message whose `content` carries at least one
+/// `kubeclaw_attachment` reference block, and binds every one of them to
+/// `message_attachment` in the SAME transaction as the message insert --
+/// the two rows a turn commits together can never be observed
+/// half-committed, and a crash between them cannot happen at all.
+/// `attachment_shas` lists each referenced blob's sha256 in the same
+/// order its reference block appears in `content` (`ord`, matching
+/// `message_attachment`'s PK). For an attachment-free user message, use
+/// `append_message` instead -- this function is specifically for the
+/// array-of-blocks shape A6 requires once at least one attachment is
+/// present.
+pub async fn append_user_message_with_attachments(
+    pool: &PgPool,
+    conv: ConversationId,
+    content: &serde_json::Value,
+    channel_instance_id: &str,
+    attachment_shas: &[String],
+) -> anyhow::Result<i64> {
+    let scrubbed;
+    let content = if contains_nul(content) {
+        let mut owned = content.clone();
+        scrub_nul(&mut owned);
+        scrubbed = owned;
+        &scrubbed
+    } else {
+        content
+    };
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
+         VALUES ($1, 'user', $2, NULL) RETURNING id",
+    )
+    .bind(conv.0)
+    .bind(content)
+    .fetch_one(&mut *tx)
+    .await?;
+    crate::attachment::bind_attachments(&mut tx, id, channel_instance_id, attachment_shas).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// Loads what a turn actually prompts with (spec §3): the latest summary
 /// (if any) plus every message after the point it was inserted at. With no
 /// summary yet, that point is message id 0, so every message comes back --

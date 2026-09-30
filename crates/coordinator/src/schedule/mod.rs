@@ -413,7 +413,8 @@ async fn fire_one(
     // most one undelivered result", and the result becomes undelivered the
     // moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, true).await?;
-    let route_outcome = crate::turn::run_turn(deps, ctx, Some(row.payload.clone())).await?;
+    let route_outcome =
+        crate::turn::run_turn(deps, ctx, Some(row.payload.clone()), Vec::new()).await?;
 
     // Cleared only on genuine delivery (M2a spec §6.3): `Buffered`,
     // `Deduped` and `UnknownInstance` all mean the terminal message has NOT
