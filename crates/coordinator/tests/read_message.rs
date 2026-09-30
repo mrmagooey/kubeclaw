@@ -227,7 +227,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
 async fn run(deps: &TurnDeps, ctx: TurnContext, user_message: &str) {
     tokio::time::timeout(
         Duration::from_secs(10),
-        run_turn(deps, ctx, Some(user_message.to_string())),
+        run_turn(deps, ctx, Some(user_message.to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")

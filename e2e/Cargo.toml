@@ -37,3 +37,7 @@ tokio-rustls = "0.26"
 # turn.rs - the same `chrono::DateTime<Utc>` type the Interface Contract
 # already uses for `Trigger::OneShot`.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# attachments.rs only: base64-encodes attachment bytes for the wire
+# (channel-http's MessageRequest.attachments[].data_base64), same version
+# crates/coordinator already pins.
+base64 = "0.22"

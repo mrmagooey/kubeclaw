@@ -1,0 +1,236 @@
+//! Attachment blob storage (docs/specs/2026-09-27-v2-attachments.md A1,
+//! A5, A6, A7). Content-addressed by `(channel_instance_id, sha256)`
+//! (migration 0021) -- bytes never leave this module keyed any other way,
+//! which is what makes `fetch_owned_blob`'s ownership check a single
+//! indexed lookup rather than a join.
+
+use sqlx::PgPool;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobRow {
+    pub channel_instance_id: String,
+    pub sha256: String,
+    pub mime: String,
+    pub size: i64,
+}
+
+/// A3/A5: computes nothing itself -- `mime`/`size`/`sha256`/`bytes` are
+/// already the server's own measurements by the time this is called
+/// (`crates/coordinator/src/blob.rs`'s streaming reader). Dedupes on
+/// `(channel_instance_id, sha256)`: a second upload of bytes this
+/// instance already stored is a no-op that still returns the ORIGINAL
+/// row's `mime`/`size` (A5: "the coordinator takes mime/size from its
+/// own row"), never whatever the second call happened to present.
+pub async fn insert_blob(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    sha256: &str,
+    mime: &str,
+    size: i64,
+    bytes: &[u8],
+) -> anyhow::Result<BlobRow> {
+    // Fix round 1: `size` is intentionally never bound below -- the stored
+    // size is always `octet_length(bytes)`, derived from what is actually
+    // written, not trusted from the caller (a future caller, or a Task 2
+    // streaming-reader bug, could otherwise claim an undersized `size` while
+    // storing an oversized `bytes` value and sail past the 5 MiB ceiling
+    // CHECK). Kept as a parameter for the interface contract Task 2/3 build
+    // against; the one legitimate reason a caller's `size` can legitimately
+    // disagree with `bytes.len()` is exactly the dedupe path this function
+    // already handles (a stale re-presentation of an already-stored blob's
+    // metadata), which this derivation makes moot rather than rejects.
+    let _ = size;
+    // Still binds `bytes` even though `ON CONFLICT DO NOTHING` may discard
+    // it -- checking `fetch_owned_blob` first and skipping the `INSERT` on a
+    // hit would reopen a TOCTOU window between that check and this insert
+    // (another dedupe racing in between), so the wire cost of resending an
+    // already-stored payload is the accepted trade-off.
+    sqlx::query(
+        "INSERT INTO blob (channel_instance_id, sha256, mime, size, bytes) \
+         VALUES ($1, $2, $3, octet_length($4), $4) \
+         ON CONFLICT (channel_instance_id, sha256) DO NOTHING",
+    )
+    .bind(channel_instance_id)
+    .bind(sha256)
+    .bind(mime)
+    .bind(bytes)
+    .execute(pool)
+    .await?;
+    let (mime, size): (String, i64) = sqlx::query_as(
+        "SELECT mime, size FROM blob WHERE channel_instance_id = $1 AND sha256 = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(sha256)
+    .fetch_one(pool)
+    .await?;
+    Ok(BlobRow {
+        channel_instance_id: channel_instance_id.to_string(),
+        sha256: sha256.to_string(),
+        mime,
+        size,
+    })
+}
+
+/// A5: an `Inbound` may reference only blobs its OWN channel instance
+/// uploaded. `None` is the single fail-closed outcome for the caller
+/// (`turn::mod`'s ownership check) whether the sha256 was never uploaded
+/// at all or was uploaded by a DIFFERENT instance -- the primary key is
+/// `(channel_instance_id, sha256)`, so there is no third case.
+pub async fn fetch_owned_blob(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    sha256: &str,
+) -> anyhow::Result<Option<BlobRow>> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT mime, size FROM blob WHERE channel_instance_id = $1 AND sha256 = $2",
+    )
+    .bind(channel_instance_id)
+    .bind(sha256)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(mime, size)| BlobRow {
+        channel_instance_id: channel_instance_id.to_string(),
+        sha256: sha256.to_string(),
+        mime,
+        size,
+    }))
+}
+
+/// The raw bytes of an owned blob -- used by the turn loop to build both
+/// the `on_attachment` hook payload (A9) and the current turn's resolved
+/// image block (A8). Scoped by `channel_instance_id` for the same
+/// ownership reason as `fetch_owned_blob`; callers that already ran that
+/// check pass the same instance id here.
+pub async fn fetch_blob_bytes(
+    pool: &PgPool,
+    channel_instance_id: &str,
+    sha256: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let row: Option<(Vec<u8>,)> =
+        sqlx::query_as("SELECT bytes FROM blob WHERE channel_instance_id = $1 AND sha256 = $2")
+            .bind(channel_instance_id)
+            .bind(sha256)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(bytes,)| bytes))
+}
+
+/// Fix round 1 (code-quality review): `bind_attachments` raced
+/// `sweep_orphaned_blobs` -- between the caller's ownership check
+/// (`fetch_owned_blob`, a bare `SELECT`) and this function's own
+/// `message_attachment` insert, a concurrent sweep could see the blob as
+/// still-unreferenced and delete it, turning the insert into a bare FK
+/// violation that `bind_attachments` had no way to distinguish from any
+/// other database error. `bind_attachments` now returns this instead: the
+/// referenced blob was gone (already swept, or never existed) by the time
+/// its row was locked. Downcastable from the `anyhow::Error` the function
+/// returns, same convention as `registry::InUse`/`identity::UnknownUsername`
+/// -- callers (Task 3's turn loop) match `e.downcast_ref::<BlobGone>()` to
+/// turn this into a clean turn error instead of propagating a raw
+/// `sqlx::Error`.
+#[derive(Debug)]
+pub struct BlobGone(pub String);
+
+impl std::fmt::Display for BlobGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "blob {:?} is no longer available (swept or never uploaded)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for BlobGone {}
+
+/// A6: binds `message_id` to every attachment it references, `ord`
+/// tracking each one's position in `content`'s reference-block array.
+/// Takes an open transaction (not a `PgPool`) so the caller
+/// (`conversation::append_user_message_with_attachments`) can commit the
+/// message row and its bindings atomically -- a crash between the two
+/// must never happen.
+///
+/// Fix round 1: before inserting each `message_attachment` row, locks its
+/// `blob` row with `SELECT ... FOR UPDATE` in the SAME transaction. A
+/// concurrent `sweep_orphaned_blobs`'s `DELETE` blocks on that lock until
+/// this transaction commits or rolls back -- by commit time the row is
+/// genuinely referenced, so the sweep's `NOT EXISTS` check (which it
+/// re-evaluates after acquiring its own lock) correctly skips it. If the
+/// row is already gone (swept in the race window before this lock, or
+/// never existed), this returns `BlobGone` instead of letting a bare FK
+/// violation propagate.
+///
+/// Fix round 2: the locking pass runs over a SORTED, DEDUPLICATED copy of
+/// `sha256_list`, not `sha256_list` itself. Locking in caller-given order
+/// is a deadlock risk: two concurrent binds on the SAME
+/// `channel_instance_id` that share two or more blobs but present them in
+/// opposite orders (message 1 binds `[A, B]`, message 2 binds `[B, A]` --
+/// e.g. two replies independently forwarding the same pair of images)
+/// would each lock their first blob, then block on the other's -- a
+/// classic deadlock cycle. Postgres's own detector aborts one side (fails
+/// safe, no hang), but that abort is a bare, non-`BlobGone` `sqlx::Error`,
+/// which defeats this exact function's reason for existing: giving the
+/// caller a distinguishable, retryable outcome instead of an opaque
+/// database error. Sorting first means any two transactions that share
+/// blobs always attempt to lock them in the same relative order, so the
+/// cycle can't form. The insert loop below still runs over the ORIGINAL
+/// `sha256_list` order -- `ord` must still track each reference block's
+/// position in `content`, unaffected by lock order -- and by the time it
+/// runs, every referenced row is already locked, so it cannot itself race
+/// or deadlock.
+pub async fn bind_attachments(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    message_id: i64,
+    channel_instance_id: &str,
+    sha256_list: &[String],
+) -> anyhow::Result<()> {
+    let mut lock_order: Vec<&str> = sha256_list.iter().map(String::as_str).collect();
+    lock_order.sort_unstable();
+    lock_order.dedup();
+    for sha256 in lock_order {
+        let locked: Option<(String,)> = sqlx::query_as(
+            "SELECT sha256 FROM blob WHERE channel_instance_id = $1 AND sha256 = $2 FOR UPDATE",
+        )
+        .bind(channel_instance_id)
+        .bind(sha256)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if locked.is_none() {
+            return Err(BlobGone(sha256.to_string()).into());
+        }
+    }
+
+    for (ord, sha256) in sha256_list.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO message_attachment (message_id, channel_instance_id, sha256, ord) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(message_id)
+        .bind(channel_instance_id)
+        .bind(sha256)
+        .bind(ord as i32)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// A7: deletes every blob older than the 1 hour orphan grace with no
+/// surviving `message_attachment` reference. One `DELETE`, run
+/// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --
+/// this crate adds no scheduler. Honest ceiling (accepted risk R5): no
+/// code path deletes a `conversation` today, so in practice a referenced
+/// blob lives exactly as long as its message history does; this sweep
+/// only reclaims what is ALREADY unreferenced.
+pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "DELETE FROM blob b WHERE b.created_at < now() - interval '1 hour' \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM message_attachment ma \
+             WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256 \
+         )",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}

@@ -749,7 +749,7 @@ async fn handle_inbound_body(
         conversation_ref: inbound.conversation_ref,
         turn_id: TurnId(turn_id),
     };
-    if let Err(e) = run_turn(&deps, ctx, Some(inbound.text)).await {
+    if let Err(e) = run_turn(&deps, ctx, Some(inbound.text), inbound.attachments).await {
         // `run_turn` itself only ever returns Err if `send_end` (its own
         // terminal step) failed to send -- the turn's own outcome, success
         // or failure, was already delivered before this point.

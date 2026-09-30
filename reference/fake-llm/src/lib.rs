@@ -54,6 +54,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::Engine;
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -125,6 +126,22 @@ fn blocks_of(content: &Value) -> &[Value] {
         Value::Array(blocks) => blocks.as_slice(),
         _ => &[],
     }
+}
+
+/// The last message's own `image` content block, if it has one -- the
+/// signal this fake stands in for "the model saw an attached image"
+/// (docs/specs/2026-09-27-v2-attachments.md §6). Scoped to the LAST
+/// message only, the same reasoning `last_message_has_tool_result` uses:
+/// history persists across turns, so a whole-history scan would answer
+/// "was an image EVER attached in this conversation", not "is one part of
+/// THIS call".
+fn last_message_image_block(messages: &[WireMessage]) -> Option<&Value> {
+    messages.last().and_then(|m| match &m.content {
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("image")),
+        _ => None,
+    })
 }
 
 /// True if `message` carries a `tool_use` block with the given id.
@@ -388,6 +405,17 @@ pub fn decide_reply(
                 .map(|m| extract_text(&m.content))
                 .unwrap_or_default(),
         ));
+    }
+    if let Some(img) = last_message_image_block(messages) {
+        let media_type = img["source"]["media_type"].as_str().unwrap_or("unknown");
+        let data_b64 = img["source"]["data"].as_str().unwrap_or("");
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        return Ok(ScriptedReply::Text(format!(
+            "saw image {media_type} {decoded_len}"
+        )));
     }
     if last_message_has_tool_result(messages) {
         return Ok(ScriptedReply::Text(format!(
@@ -975,6 +1003,27 @@ mod tests {
         assert_eq!(
             decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
             ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
+        );
+    }
+
+    #[test]
+    fn decide_reply_reports_the_media_type_and_decoded_length_of_an_attached_image() {
+        let raw_bytes = b"not a real png but exactly 27 bytes";
+        let b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(raw_bytes)
+        };
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "look at this"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+            ]),
+        }];
+        let reply = decide_reply(None, &messages).unwrap();
+        assert_eq!(
+            reply,
+            ScriptedReply::Text(format!("saw image image/png {}", raw_bytes.len()))
         );
     }
 

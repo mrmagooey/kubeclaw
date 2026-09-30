@@ -462,7 +462,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
 
     tokio::time::timeout(
         Duration::from_secs(10),
-        run_turn(&deps, ctx, Some("hi".to_string())),
+        run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
     )
     .await
     .expect("run_turn must not hang")

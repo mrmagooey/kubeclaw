@@ -448,6 +448,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "kubeclaw-broker",
  "reqwest",
  "serde",
@@ -926,6 +927,7 @@ name = "fake-llm"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures",
  "http-body-util",
  "serde",
@@ -1914,14 +1916,19 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "axum",
+ "base64 0.22.1",
  "futures",
  "kubeclaw-proto",
+ "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tonic",
+ "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
@@ -2045,6 +2052,8 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
@@ -2057,6 +2066,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "testcontainers",
  "testcontainers-modules",
@@ -2064,6 +2074,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "uuid",
