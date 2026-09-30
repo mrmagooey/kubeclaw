@@ -78,15 +78,36 @@ fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
 
 /// A minimal upstream that reports exactly what it received, so tests
 /// assert on what the broker actually forwarded rather than trusting it.
+///
+/// `headers` mirrors every header name/value this handler actually
+/// received, lowercased (the `http`/`axum` crates already normalize
+/// `HeaderName::as_str()` to lowercase) -- fix round 1 (W15 spec review
+/// finding 1): the request-leg half of `strip_hop_by_hop_and_ws_header_names`
+/// wiring (`proxy.rs`'s `out_headers.remove` loop) had no wire-level
+/// integration test; `authorization`/`body`/`query` alone can't prove
+/// `Connection`/`Upgrade`/`Sec-WebSocket-*` never reached the upstream. A
+/// header present more than once keeps only the last value seen -- fine for
+/// this test double, since every fixture that reads `headers` here sets
+/// each name at most once.
 async fn echo_handler(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let received_headers: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                serde_json::Value::String(value.to_str().unwrap_or("").to_string()),
+            )
+        })
+        .collect();
     Json(serde_json::json!({
         "authorization": authorization,
         "body": String::from_utf8_lossy(&body).to_string(),
         "query": uri.query(),
+        "headers": received_headers,
     }))
 }
 
@@ -1972,6 +1993,80 @@ async fn positive_control_an_ordinary_request_to_the_same_entry_is_unaffected() 
         .unwrap();
 
     assert_eq!(resp.status(), 200);
+}
+
+/// Fix round 1 (W15 spec review finding 1): wire-level proof for the
+/// *request* leg of `strip_hop_by_hop_and_ws_header_names`'s wiring
+/// (`proxy.rs`'s `out_headers.remove` loop, right after the existing
+/// `Authorization` strip) -- distinct from
+/// `an_upstream_101_on_the_ordinary_http_path_becomes_an_opaque_502_with_an_audit_line`,
+/// which only proves the *response* leg (a `101` reply is rewritten) and
+/// would keep passing even if the request-leg removal loop were deleted
+/// outright, since its own upstream trigger is path-gated, not
+/// header-gated. `echo_handler`'s `headers` field (fix round 1) reports
+/// exactly what the upstream received, so this test can assert on the wire
+/// value rather than trusting `proxy_handler`'s own internal state.
+///
+/// Sends one of each category W15 covers -- the fixed RFC 9110 §7.6.1 set
+/// (`Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`), a
+/// `Sec-WebSocket-*` pair, and a header named only inside `Connection`'s
+/// value (`x-connection-named`, not itself hop-by-hop by name) -- plus one
+/// ordinary header as the positive control: if the whole request-leg strip
+/// were silently disabled, an ordinary header surviving too would still
+/// look like a pass, so the real assertion is "the hop-by-hop/WS set is
+/// gone, and the ordinary header specifically is not."
+#[tokio::test]
+async fn request_leg_stripping_is_verified_at_the_wire_hop_by_hop_and_ws_headers_never_reach_the_upstream(
+) {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/anything"))
+        .header(axum::http::header::CONNECTION, "x-connection-named")
+        .header("x-connection-named", "should-be-stripped")
+        .header(axum::http::header::UPGRADE, "websocket")
+        .header("keep-alive", "timeout=5, max=1000")
+        .header("te", "trailers")
+        .header("trailer", "x-some-trailer")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("x-ordinary-marker", "should-survive")
+        .send()
+        .await
+        .unwrap();
+
+    // Not the `/trigger-101` path, so this is the ordinary (non-101)
+    // response path -- confirms the request still succeeds end to end,
+    // not just that some headers were dropped from a failed request.
+    assert_eq!(resp.status(), 200);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    let received = echoed["headers"]
+        .as_object()
+        .expect("echo_handler always returns a headers object");
+
+    for stripped in [
+        "connection",
+        "upgrade",
+        "keep-alive",
+        "te",
+        "trailer",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "x-connection-named",
+    ] {
+        assert!(
+            !received.contains_key(stripped),
+            "'{stripped}' must never reach the upstream, but the echo shows: {received:?}"
+        );
+    }
+    assert_eq!(
+        received.get("x-ordinary-marker").and_then(|v| v.as_str()),
+        Some("should-survive"),
+        "an ordinary header must still reach the upstream unchanged (positive control): {received:?}"
+    );
 }
 
 /// Task 3 (T1/T3/T4/T5/T7/T8/T9/T13(ii)/T14/T15/T19): the CONNECT tunnel
