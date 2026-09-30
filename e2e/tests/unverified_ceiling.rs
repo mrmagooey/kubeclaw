@@ -1,17 +1,45 @@
 // e2e/tests/unverified_ceiling.rs
 //
 // D4 (docs/specs/2026-09-29-v2-unverified-ceiling.md, U8c): the dedicated
-// proof that the restricted ceiling actually gates a real turn. Uses
-// seed_e2e_fixture (the fixture's own channel is always verification =
-// 'none', hardcoded in kubeclaw-coordinator.rs's run_seed_e2e_fixture),
-// and U8(a) means every FIXTURE-GRANTED tool is already widened into
-// unverified-ceiling by seed-e2e-fixture itself -- so this test grants
-// TWO tools through the channel's own ceiling role, but only ONE of them
-// (the fixture-widened one) ends up in unverified-ceiling; the SECOND
-// uses a pid-unique name this test alone widens and cleans up (U8c),
-// insulating its own negative control from the fact that
-// unverified-ceiling is a single, long-lived, accumulating GLOBAL role
-// shared with every other e2e/integration test (U8c's accepted risk).
+// proof that the restricted ceiling actually gates a real turn. Spec §3
+// E2E, bullet 1 is explicit: "registers its own unverified channel-http
+// instance through the admin API (not the fixture widening)" -- so, unlike
+// every other e2e suite in this directory, this test does NOT call
+// `seed_e2e_fixture` (fix round 1: the first version of this file did, and
+// spec review correctly flagged that as bypassing the very authz surface
+// U8 is supposed to exercise -- `seed_e2e_fixture`'s own doc comment says
+// outright that it "bypasses the coordinator's own authz path"). Every
+// write below -- channel type, channel instance, tools, role, user,
+// bindings, identity link -- goes through the real `kubeclaw-admin`
+// CLI/HTTP surface, mirroring `registry_authz_dod.rs`'s own
+// no-fixture-at-all registration pattern.
+//
+// Two pid-unique tools are registered and granted through the SAME role,
+// bound both to the test's own user and to the channel instance's own
+// ceiling (mirroring how `seed-e2e-fixture`'s `grant_resource` binds one
+// role to both subject kinds at once) -- so both tools are equally visible
+// to the user's own permissions and the channel's own ceiling. Only
+// `tool_a` is then explicitly widened into the GLOBAL `unverified-ceiling`
+// role (an explicit, commented operator step, the same shape as
+// `registry_authz_dod.rs`'s own U8(b) widening) before the positive
+// dispatch check; `tool_b` is left un-widened as the negative control,
+// then widened via `kubeclaw-admin` as the positive control proving an
+// operator can turn it on. Both widenings are removed again by the
+// `Cleanup` Drop guard (best-effort, panic-safe), so this test's own
+// pid-unique names never accumulate in the shared, long-lived
+// `unverified-ceiling` role across runs (U8c's accepted-risk framing:
+// accumulation is harmless for names nothing else ever grants, but there is
+// no reason to leave clutter behind when cleanup is cheap).
+//
+// What still can't go through the admin API, and why: `kubeclaw-admin` has
+// no `user delete` subcommand (grep confirms -- only `create`/
+// `set-password`/`disable`/`enable`), so the user row this test creates is
+// never deleted, exactly like `registry_authz_dod.rs`'s own `dod-alice` is
+// never deleted by ITS Cleanup either (only role/binding/identity, which
+// cascade). Unlike `dod-alice`, this test's username is pid-unique, so the
+// leftover row can never collide with a later run -- harmless clutter, not
+// worked around with a raw SQL DELETE that would dodge the "through the
+// admin API" instruction for no real gain.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh`; shares the live
 // cluster with every other suite, same reasoning as turn.rs's own header.
@@ -25,12 +53,28 @@ use kubeclaw_broker::KeyRing;
 
 use support::*;
 
+/// Synthetic-but-well-formed digest, same literal `registry_authz_dod.rs`
+/// uses for its own channel type image: never pulled by Kubernetes for a
+/// verification=none adapter run out-of-cluster (`channel_http_binary()`
+/// below builds and runs it locally).
+const CHANNEL_IMAGE_DIGEST: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
         bring_up_broker_and_coordinator()
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
+}
+
+fn write_json_file(name: &str, body: &serde_json::Value) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-unverified-ceiling-{name}-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, serde_json::to_vec(body).expect("serialise")).expect("write json file");
+    path
 }
 
 fn write_credential_file(name: &str, credential: &str) -> std::path::PathBuf {
@@ -42,40 +86,499 @@ fn write_credential_file(name: &str, credential: &str) -> std::path::PathBuf {
     path
 }
 
-/// U8(c): a pid-unique tool name, so this test's own negative control
-/// can never be defeated by another test's (or a prior run's)
-/// accumulated widening of the GLOBAL unverified-ceiling role.
-fn pid_unique_tool_name() -> String {
-    format!("d4_probe_{}", std::process::id())
+/// Read-modify-write against the GLOBAL `unverified-ceiling` role, through
+/// the real admin API/CLI -- `role put` REPLACES a role's entire permission
+/// set (desired state, not incremental), and this role is shared with every
+/// other e2e/integration test's own accumulated widenings (U8c), so this
+/// never overwrites, only adds (`add`) or removes (`remove`) the specific
+/// `tool:<name>` resources this test owns. Used both mid-test (widening)
+/// and from `Cleanup::drop` (best-effort removal, so a failure here must
+/// never mask a real assertion failure or panic) -- callers that need to
+/// know whether the round trip itself succeeded check the returned `bool`;
+/// `Cleanup::drop` discards it.
+fn set_unverified_ceiling(
+    admin_binary: &std::path::Path,
+    admin_addr: &str,
+    token: &str,
+    add: &[&str],
+    remove: &[&str],
+) -> Result<bool> {
+    let (ok, current_json, _stderr) = run_admin_cli(
+        admin_binary,
+        admin_addr,
+        &["role", "get", "unverified-ceiling", "--token", token],
+        None,
+    )?;
+    if !ok {
+        return Ok(false);
+    }
+    let mut permissions: Vec<serde_json::Value> =
+        serde_json::from_str::<serde_json::Value>(&current_json)
+            .context("parsing unverified-ceiling's current permissions")?["permissions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+    let remove_resources: Vec<String> = remove.iter().map(|r| format!("tool:{r}")).collect();
+    permissions.retain(|p| !remove_resources.iter().any(|r| p["resource"] == *r));
+    for name in add {
+        let resource = format!("tool:{name}");
+        let already = permissions
+            .iter()
+            .any(|p| p["verb"] == "invoke" && p["resource"] == resource);
+        if !already {
+            permissions.push(serde_json::json!({"verb": "invoke", "resource": resource}));
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-unverified-ceiling-widen-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        serde_json::json!({"permissions": permissions}).to_string(),
+    )
+    .context("writing the unverified-ceiling permission file")?;
+    let (ok, _out, _stderr) = run_admin_cli(
+        admin_binary,
+        admin_addr,
+        &[
+            "role",
+            "put",
+            "unverified-ceiling",
+            "--file",
+            path.to_str().unwrap(),
+            "--token",
+            token,
+        ],
+        None,
+    )?;
+    let _ = std::fs::remove_file(&path);
+    Ok(ok)
+}
+
+/// Best-effort teardown, built as a Drop guard (rather than cleanup calls
+/// only at the end of the happy path) so it fires on a panic partway
+/// through too -- same reasoning as `registry_authz_dod.rs`'s own
+/// `Cleanup`. Every op inside `drop` is a `let _ =`. All names here are
+/// pid-unique (this run's process id embedded in every one), so this can
+/// never collide with another suite's or another run's fixture rows.
+struct Cleanup {
+    admin_binary: std::path::PathBuf,
+    admin_addr: String,
+    token: String,
+    channel_type: String,
+    channel_instance_id: String,
+    ceiling_role: String,
+    username: String,
+    tool_a: String,
+    tool_b: String,
+    files: Vec<std::path::PathBuf>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        // U8(c): remove exactly this run's own widenings from the GLOBAL
+        // unverified-ceiling role again, so neither tool name is left
+        // behind for a later test/run to inherit. Best-effort: a failure
+        // here must never mask the real test failure.
+        let _ = set_unverified_ceiling(
+            &self.admin_binary,
+            &self.admin_addr,
+            &self.token,
+            &[],
+            &[&self.tool_a, &self.tool_b],
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                &self.ceiling_role,
+                "--subject-kind",
+                "user",
+                "--subject",
+                &self.username,
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                &self.ceiling_role,
+                "--subject-kind",
+                "channel_instance",
+                "--subject",
+                &self.channel_instance_id,
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "unlink-identity",
+                "--provider",
+                &format!("channel:{}", self.channel_instance_id),
+                "--subject",
+                "e2e-user",
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &["role", "delete", &self.ceiling_role, "--token", &self.token],
+            None,
+        );
+        for tool_name in [&self.tool_a, &self.tool_b] {
+            let _ = run_admin_cli(
+                &self.admin_binary,
+                &self.admin_addr,
+                &[
+                    "registry",
+                    "delete",
+                    "tool",
+                    "--name",
+                    tool_name,
+                    "--token",
+                    &self.token,
+                ],
+                None,
+            );
+        }
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "channel-instance",
+                "delete",
+                &self.channel_instance_id,
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "registry",
+                "delete",
+                "channel",
+                "--name",
+                &self.channel_type,
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        // No `user delete` CLI subcommand exists (see this file's own
+        // header) -- the user row is intentionally left behind, harmless
+        // because `self.username` is pid-unique.
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 #[test]
 fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widened() -> Result<()> {
     let _ring = broker_and_coordinator();
-    let tool_a = "d4_allowed_always"; // fixed: seed-e2e-fixture's own U8(a) widening covers it.
-    let tool_b = pid_unique_tool_name();
+    let pid = std::process::id();
 
-    let credential = seed_e2e_fixture(
-        "http-e2e-d4",
-        "d4-user",
-        &[tool_a, &tool_b],
-        &[
-            (tool_a, "tool-http-get:e2e", "echo-passthrough"),
-            (&tool_b, "tool-http-get:e2e", "echo-passthrough"),
-        ],
+    let channel_type = format!("d4-ceiling-type-{pid}");
+    let channel_instance_id = format!("d4-ceiling-http-{pid}");
+    let tool_a = format!("d4_tool_a_{pid}");
+    let tool_b = format!("d4_tool_b_{pid}");
+    let ceiling_role = format!("d4-ceiling-role-{pid}");
+    let username = format!("d4-ceiling-user-{pid}");
+
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let admin_binary = admin_cli_binary()?;
+
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+
+    // Idempotent re-run: the admin ACCOUNT this suite seeds for itself is a
+    // fixed name (unlike everything else in this test, which is
+    // pid-unique) -- `kubeclaw-store seed` fails outright if it already
+    // exists (its own doc comment: "re-seeding never silently resets an
+    // existing admin's password"), same reasoning as
+    // `registry_authz_dod.rs`'s own pre-delete of `e2e-dod-admin`.
+    psql_scalar(r#"DELETE FROM "user" WHERE username = 'e2e-d4-admin'"#)?;
+    seed_local_admin(&database_url, "e2e-d4-admin", "d4-correct-horse-battery")
+        .context("seeding the local admin via kubeclaw-store seed")?;
+
+    let (ok, token, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &["login", "--username", "e2e-d4-admin", "--password-stdin"],
+        Some("d4-correct-horse-battery\n"),
     )?;
-    let credential_file = write_credential_file("d4", &credential);
+    assert!(ok, "login must succeed, stderr: {stderr}");
 
+    let mut cleanup = Cleanup {
+        admin_binary: admin_binary.clone(),
+        admin_addr: admin_addr.clone(),
+        token: token.clone(),
+        channel_type: channel_type.clone(),
+        channel_instance_id: channel_instance_id.clone(),
+        ceiling_role: ceiling_role.clone(),
+        username: username.clone(),
+        tool_a: tool_a.clone(),
+        tool_b: tool_b.clone(),
+        files: Vec::new(),
+    };
+
+    // Step 1: register the channel type (verification: none, the whole
+    // point of this test) and a channel instance of it -- through the real
+    // admin API, no fixture.
+    let channel_type_file = write_json_file(
+        "channel-type",
+        &serde_json::json!({
+            "type": channel_type,
+            "image": format!("registry.example/kubeclaw-channel-http-d4@sha256:{CHANNEL_IMAGE_DIGEST}"),
+            "credential_mode": "brokered",
+            "verification": "none",
+            "allowed_entries": [],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 65536}
+        }),
+    );
+    cleanup.files.push(channel_type_file.clone());
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "registry",
+            "put",
+            "channel",
+            "--file",
+            channel_type_file.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(
+        ok,
+        "registering the channel type must succeed, stderr: {stderr}"
+    );
+
+    let instance_file = write_json_file(
+        "instance",
+        &serde_json::json!({"id": channel_instance_id, "type": channel_type, "config": {}}),
+    );
+    cleanup.files.push(instance_file.clone());
+    let (ok, out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "channel-instance",
+            "put",
+            "--file",
+            instance_file.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(ok, "PUT channel-instance must succeed, stderr: {stderr}");
+    let credential = out.trim().to_string();
+    assert_eq!(
+        credential.len(),
+        64,
+        "minted credential must be 64 hex chars: {out:?}"
+    );
+
+    // Step 2: register both tools -- real, digest-pinned, runnable (the
+    // same registry-addon image every other real-admin-API e2e test uses),
+    // through the admin API.
+    let tool_image =
+        resolve_registry_digest_ref("e2e").context("resolving the registry-addon digest ref")?;
+    for tool_name in [&tool_a, &tool_b] {
+        let tool_file = write_json_file(
+            tool_name,
+            &serde_json::json!({
+                "name": tool_name, "image": tool_image, "description": "d4 ceiling probe",
+                "args_json_schema": {"type": "object"}, "credentials": ["echo-passthrough"],
+                "resources": {}, "timeout_seconds": 30, "needs_workspace": false
+            }),
+        );
+        cleanup.files.push(tool_file.clone());
+        let (ok, _out, stderr) = run_admin_cli(
+            &admin_binary,
+            &admin_addr,
+            &[
+                "registry",
+                "put",
+                "tool",
+                "--file",
+                tool_file.to_str().unwrap(),
+                "--token",
+                &token,
+            ],
+            None,
+        )?;
+        assert!(ok, "registering {tool_name} must succeed, stderr: {stderr}");
+    }
+
+    // Step 3: ONE role granting invoke on both tools, bound to both the
+    // test's own user (its grant) and the channel instance (its ceiling) --
+    // mirrors how `seed-e2e-fixture`'s own `grant_resource` binds a single
+    // role to both subject kinds. Both tools start EQUALLY visible to the
+    // user's own permissions and the channel's own ceiling; only
+    // `unverified-ceiling` (widened below, per tool, one at a time) decides
+    // which one a turn can actually reach.
+    let ceiling_role_file = write_json_file(
+        "ceiling-role",
+        &serde_json::json!({"permissions": [
+            {"verb": "invoke", "resource": format!("tool:{tool_a}")},
+            {"verb": "invoke", "resource": format!("tool:{tool_b}")},
+            {"verb": "invoke", "resource": "credential:echo-passthrough"}
+        ]}),
+    );
+    cleanup.files.push(ceiling_role_file.clone());
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "role",
+            "put",
+            &ceiling_role,
+            "--file",
+            ceiling_role_file.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(ok, "put {ceiling_role} must succeed, stderr: {stderr}");
+
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &["user", "create", "--username", &username, "--token", &token],
+        None,
+    )?;
+    assert!(ok, "create user {username} must succeed, stderr: {stderr}");
+
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "binding",
+            "create",
+            "--role",
+            &ceiling_role,
+            "--subject-kind",
+            "user",
+            "--subject",
+            &username,
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(
+        ok,
+        "bind {ceiling_role} -> {username} must succeed, stderr: {stderr}"
+    );
+
+    // Bind the SAME role as the channel's own ceiling. At this point
+    // NEITHER tool is in unverified-ceiling yet, so U5's write-time warning
+    // (POST /admin/bindings, printed by the CLI) must name both -- the
+    // bonus, end-to-end proof that U5 and U2 agree about what's capped.
+    let (ok, bind_out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "binding",
+            "create",
+            "--role",
+            &ceiling_role,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            &channel_instance_id,
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(
+        ok,
+        "bind {ceiling_role} -> {channel_instance_id} must succeed, stderr: {stderr}"
+    );
+    assert!(
+        bind_out.contains(&format!("invoke tool:{tool_b}")),
+        "U5: binding an unverified channel's ceiling role must warn about every capped \
+         permission -- expected a warning naming tool:{tool_b}, got: {bind_out:?}"
+    );
+
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "link-identity",
+            "--provider",
+            &format!("channel:{channel_instance_id}"),
+            "--subject",
+            "e2e-user",
+            "--username",
+            &username,
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(
+        ok,
+        "link identity e2e-user -> {username} must succeed, stderr: {stderr}"
+    );
+
+    // U8(b)-style explicit, commented operator widening for tool_a: an
+    // unverified channel's ceiling ships capped to EMPTY (migration 0023),
+    // so even a tool this test wants to prove dispatches at all must be
+    // deliberately let in first -- same operator action
+    // `registry_authz_dod.rs` takes for `dod_probe`.
+    let widened = set_unverified_ceiling(&admin_binary, &admin_addr, &token, &[&tool_a], &[])?;
+    assert!(
+        widened,
+        "widening unverified-ceiling for {tool_a} must succeed"
+    );
+
+    let credential_file = write_credential_file("d4", &credential);
+    cleanup.files.push(credential_file.clone());
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
-    let adapter =
-        ChannelHttpProcess::start(&binary, &coordinator_addr, "http-e2e-d4", &credential_file)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        &channel_instance_id,
+        &credential_file,
+    )?;
 
     let client = reqwest::blocking::Client::new();
 
-    // tool_a: fixture-granted, U8(a) already widened unverified-ceiling
-    // for it -- must dispatch.
+    // tool_a: explicitly widened into unverified-ceiling above -- must
+    // dispatch.
     let resp_a = client
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&serde_json::json!({
@@ -96,11 +599,14 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
         .to_string();
     assert!(
         text_a.contains("tool result received:"),
-        "tool_a is fixture-widened into unverified-ceiling and must dispatch: {text_a:?}"
+        "tool_a is explicitly widened into unverified-ceiling and must dispatch: {text_a:?}"
     );
 
-    // tool_b: bound to the channel's ceiling, but NEVER added to
-    // unverified-ceiling yet -- must be invisible.
+    // tool_b: bound to the channel's ceiling and the user's own role
+    // identically to tool_a, but NEVER added to unverified-ceiling yet --
+    // must be invisible. Non-vacuous: tool_b is a real, registered,
+    // bound tool, so its invisibility is attributable only to the
+    // unverified-ceiling cap.
     let resp_b1 = client
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&serde_json::json!({
@@ -128,74 +634,11 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
 
     // Positive control: an operator explicitly widens unverified-ceiling
     // for tool_b through the real admin CLI -- afterwards it dispatches.
-    let admin_binary = admin_cli_binary()?;
-    let admin_pf = PortForward::start("coordinator", 9002)?;
-    let admin_addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
-    let database_url = format!(
-        "postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"
+    let widened = set_unverified_ceiling(&admin_binary, &admin_addr, &token, &[&tool_b], &[])?;
+    assert!(
+        widened,
+        "widening unverified-ceiling for {tool_b} must succeed"
     );
-    seed_local_admin(&database_url, "e2e-d4-admin", "d4-correct-horse-battery")?;
-    let (ok, token, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &["login", "--username", "e2e-d4-admin", "--password-stdin"],
-        Some("d4-correct-horse-battery\n"),
-    )?;
-    assert!(ok, "login must succeed, stderr: {stderr}");
-
-    // Read-modify-write -- same reasoning as registry_authz_dod.rs's own
-    // U8(b) widening: `role put` replaces the WHOLE permission set, and
-    // unverified-ceiling is shared with every other test's accumulated
-    // widenings (U8c) -- an unconditional PUT here would erase them.
-    let widen_path = std::env::temp_dir().join(format!(
-        "kubeclaw-e2e-unverified-ceiling-widen-{}.json",
-        std::process::id()
-    ));
-    let widen_role = |extra: Option<&str>| -> Result<()> {
-        let (ok, current_json, stderr) = run_admin_cli(
-            &admin_binary,
-            &admin_addr,
-            &["role", "get", "unverified-ceiling", "--token", &token],
-            None,
-        )?;
-        assert!(ok, "get unverified-ceiling must succeed, stderr: {stderr}");
-        let mut permissions: Vec<serde_json::Value> =
-            serde_json::from_str::<serde_json::Value>(&current_json)
-                .context("parsing unverified-ceiling's current permissions")?["permissions"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-        permissions.retain(|p| p["resource"] != format!("tool:{tool_b}"));
-        if let Some(extra) = extra {
-            permissions.push(serde_json::json!({"verb": "invoke", "resource": extra}));
-        }
-        std::fs::write(
-            &widen_path,
-            serde_json::json!({"permissions": permissions}).to_string(),
-        )
-        .context("writing the unverified-ceiling permission file")?;
-        let (ok, _out, stderr) = run_admin_cli(
-            &admin_binary,
-            &admin_addr,
-            &[
-                "role",
-                "put",
-                "unverified-ceiling",
-                "--file",
-                widen_path.to_str().unwrap(),
-                "--token",
-                &token,
-            ],
-            None,
-        )?;
-        assert!(
-            ok,
-            "widening unverified-ceiling must succeed, stderr: {stderr}"
-        );
-        Ok(())
-    };
-
-    widen_role(Some(&format!("tool:{tool_b}")))?;
 
     let resp_b2 = client
         .post(format!("http://{}/message", adapter.http_addr))
@@ -222,10 +665,10 @@ fn a_second_tool_stays_invisible_under_unverified_ceiling_until_explicitly_widen
         "tool_b must dispatch once unverified-ceiling is explicitly widened: {text_b2:?}"
     );
 
-    // U8(c): idempotent cleanup -- remove exactly this run's pid-unique
-    // grant again, so a re-run (or any later test) never inherits it.
-    widen_role(None)?;
-    let _ = std::fs::remove_file(&widen_path);
-
+    // U8(c): idempotent cleanup of BOTH this run's widenings (tool_a and
+    // tool_b), plus every admin-created row and temp file, happens in
+    // `Cleanup::drop` when `cleanup` goes out of scope at the end of this
+    // function -- panic-safe, unlike an explicit call reachable only at the
+    // tail of the happy path.
     Ok(())
 }
