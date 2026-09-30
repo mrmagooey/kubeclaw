@@ -1640,9 +1640,6 @@ own literals, `reference/fake-llm` (new `/ws-echo` route),
 `e2e/manifests/broker-catalog-patch.yaml`, `e2e/tests/{websocket.rs,
 install_render.rs}`, plus this file and the two specs above.
 
-Scope: 16 commits since `v2` @ `4544f141`, 29 files changed,
-+3575/-22.
-
 Deviations from the design, and why — see the D3 spec's own new
 "Implementation deltas" section (§6): a runtime Host re-check alongside
 the schema-level gate, a 5-header allow-list (not the full header set)
