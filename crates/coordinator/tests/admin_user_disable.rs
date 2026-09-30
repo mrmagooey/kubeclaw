@@ -350,6 +350,89 @@ async fn disable_route_refuses_a_narrow_admin_disabling_a_broader_one_but_allows
     assert_eq!(status_of(&pool, "escalation-plain-user").await, "disabled");
 }
 
+/// Guard (b), A10, the OTHER direction -- fix round 1 (spec-compliance
+/// review finding): a narrow admin (`admin:users` only) cannot RE-ENABLE a
+/// broader, currently-disabled admin (`admin:*`) either -- 403, status
+/// stays `disabled`. This is the exact scenario the report's "Deviation
+/// from the brief" section names as the whole reason `authorize()` is
+/// gated instead of zeroing `effective_grants`: if the dominance check
+/// here used a status-zeroed grant set, a narrow admin could re-enable a
+/// disabled superadmin with no dominance check at all (the "disabled"
+/// target would show zero grants, trivially "dominated"). Positive
+/// control: the same narrow admin CAN re-enable a dominated (disabled,
+/// zero-grant) target. Mutation that must make this fail: delete the
+/// `not_dominated` check from `set_user_status_route` (same guard,
+/// same code path, both directions -- see this file's mutation-check
+/// command for the disable direction above, which exercises this
+/// identical guard).
+#[tokio::test]
+async fn enable_route_refuses_a_narrow_admin_reenabling_a_broader_disabled_admin_but_allows_a_dominated_target(
+) {
+    let (pool, _c) = test_pool().await;
+    // A SECOND broad admin does the disabling, so the target ends up
+    // disabled without ever tripping the self-action guard or the
+    // last-active-admin lockout (broad2 remains active and admin:* the
+    // whole time).
+    let broad = seed_local_user(&pool, "reenable-broad-admin", "correct-horse-battery-116").await;
+    grant(&pool, &broad, "admin", "admin:*").await;
+    let broad2 =
+        seed_local_user(&pool, "reenable-broad-admin-2", "correct-horse-battery-117").await;
+    grant(&pool, &broad2, "admin", "admin:*").await;
+    let narrow = seed_local_user(&pool, "reenable-narrow-admin", "correct-horse-battery-118").await;
+    grant(&pool, &narrow, "admin", "admin:users").await;
+    let plain_disabled =
+        seed_local_user(&pool, "reenable-plain-user", "correct-horse-battery-119").await;
+    let _ = plain_disabled;
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let broad2_token = login(
+        &client,
+        addr,
+        "reenable-broad-admin-2",
+        "correct-horse-battery-117",
+    )
+    .await;
+
+    // Disable both targets via broad2 (a dominating actor), before the
+    // narrow admin ever gets involved.
+    let d1 = disable(&client, addr, &broad2_token, "reenable-broad-admin").await;
+    assert_eq!(d1.status(), reqwest::StatusCode::NO_CONTENT);
+    let d2 = disable(&client, addr, &broad2_token, "reenable-plain-user").await;
+    assert_eq!(d2.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(status_of(&pool, "reenable-broad-admin").await, "disabled");
+    assert_eq!(status_of(&pool, "reenable-plain-user").await, "disabled");
+
+    let narrow_token = login(
+        &client,
+        addr,
+        "reenable-narrow-admin",
+        "correct-horse-battery-118",
+    )
+    .await;
+
+    // The assertion under test: the narrow admin cannot re-enable the
+    // disabled BROAD admin.
+    let refused = enable(&client, addr, &narrow_token, "reenable-broad-admin").await;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let body = refused.text().await.unwrap();
+    assert!(
+        body.contains("admin") && body.contains("admin:*"),
+        "403 body must name the specific uncovered grant: {body}"
+    );
+    assert_eq!(
+        status_of(&pool, "reenable-broad-admin").await,
+        "disabled",
+        "a refused enable must leave the target disabled"
+    );
+
+    // Positive control: the same narrow admin CAN re-enable a dominated
+    // (disabled, zero-grant) target.
+    let allowed = enable(&client, addr, &narrow_token, "reenable-plain-user").await;
+    assert_eq!(allowed.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(status_of(&pool, "reenable-plain-user").await, "active");
+}
+
 /// Guard (c), exercised directly at the store layer
 /// (`kubeclaw_store::rbac::set_user_status`): disabling the LAST active
 /// user holding `admin:*` is refused (`LastActiveAdminLockout`), status
