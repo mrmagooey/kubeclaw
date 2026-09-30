@@ -33,7 +33,7 @@ One namespace per install. Five pod classes:
 
 | Tier | Pod | K8s API | Holds | Egress |
 |---|---|---|---|---|
-| T0 trusted | `coordinator` | Jobs + pod status, own ns only | DB creds, token signing key, blob PVC | Postgres, K8s API, broker, capabilities |
+| T0 trusted | `coordinator` | Jobs + pod status, own ns only | DB creds, token signing key, blob bytea rows (amended 2026-09-27, A1) | Postgres, K8s API, broker, capabilities |
 | T1 semi | `channel-<instance>` | none | nothing (brokered) or a local device credential | broker, coordinator |
 | T2 low | `capability-<name>` | none | nothing | broker |
 | T3 untrusted | tool Job pod | no SA token mounted | nothing | broker |
@@ -351,7 +351,8 @@ exit 0  success
 /var/run/kubeclaw/token   capability token — a file, not an env var, because env
                           leaks to `ps`, crash dumps and child processes
 env                       base-url overrides from the credential catalog
-/workspace                attachments materialised as files (see §6.5)
+/workspace                attachments materialised as files (see §6.5 --
+                          NOT BUILT as of the attachments milestone, R3)
 ```
 
 The payload shapes deliberately mirror MCP's `CallToolResult` even though the
@@ -451,7 +452,13 @@ with their conversation.
 > opportunistic sweep of unreferenced blobs older than a 1 hour grace, not a
 > conversation-delete cascade (A7) — no code path deletes a conversation today,
 > so in practice a referenced blob lives exactly as long as its message history
-> does; the sweep reclaims bytes the moment that changes.
+> does; the sweep reclaims bytes the moment that changes. The "Tools get their
+> attachments materialised as files under `/workspace`" bullet above is design
+> intent, not yet built: this milestone threads attachments to the LLM and to
+> capabilities only (§6.5's other bullet, and `on_attachment`); `/workspace`
+> materialisation for tool Jobs needs a new injection mechanism and is out of
+> scope here (accepted risk R3, `docs/specs/2026-09-27-v2-attachments.md` §7;
+> PROJECT-STATE risk 72).
 
 ## 7. A turn, end to end
 

@@ -253,9 +253,10 @@ test**.
    off-the-shelf server up front.
 5. **M2b ships no RAG or transcription capability image** — only the client and
    hooks that make them possible.
-6. **`on_attachment` never fires in a real turn**, because attachments cannot
-   arrive — the blob endpoint it depends on does not exist. Implemented,
-   tested against a fake, and dormant. See §6.
+6. **RESOLVED** (gap/attachments milestone, `docs/specs/2026-09-27-v2-attachments.md`).
+   `on_attachment` now fires in a real turn: the blob endpoint it depends on
+   is bound, and fail-closed behavior is proven end to end against a real
+   capability, not just a fake. See §6.
 6. **The §2 bail-out gate passed once, and is not reproducible from this
    repo.** The hand-rolled `HttpMcpClient` was proven against the MCP
    project's own "Everything" conformance server (`modelcontextprotocol/

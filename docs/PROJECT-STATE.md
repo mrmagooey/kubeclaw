@@ -170,6 +170,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Token minting/verification | `crates/broker/src/token.rs` |
 | Identity reconciliation | `crates/store/src/identity.rs` |
 | Attachment blob server + storage | `crates/coordinator/src/blob.rs`, `crates/store/src/attachment.rs` |
+| Attachment ownership check + prompt resolution (image block / historical placeholder / render cap) | `crates/coordinator/src/turn/mod.rs` (`AttachmentNotOwned`/`AttachmentGone`), `crates/coordinator/src/turn/context.rs` |
 
 ---
 
