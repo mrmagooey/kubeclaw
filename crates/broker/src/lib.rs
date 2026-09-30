@@ -17,6 +17,7 @@ pub mod connect;
 pub mod dns_filter;
 pub mod proxy;
 pub mod token;
+pub mod websocket;
 
 pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, RangeError, SecretRef,
@@ -27,6 +28,7 @@ pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValu
 pub use token::{
     Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY, TYP_TUNNEL,
 };
+pub use websocket::production_client_config;
 
 /// T1/T15: the broker's real, top-level request dispatch on the 8443
 /// listener -- a hand-rolled `tower::Service`, not an axum route, so that a

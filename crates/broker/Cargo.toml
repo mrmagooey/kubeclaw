@@ -46,9 +46,43 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # dependency (used by kubeclaw-coordinator/-store/-policy), just not
 # previously needed by this crate.
 async-trait = { workspace = true }
+# D3 W16: production's WS-dialer TLS root store, identical to the set
+# reqwest's own `rustls-tls` feature already uses (confirmed: broker's
+# reqwest dependency below requests `rustls-tls` with
+# `default-features = false`, which resolves to `rustls-tls-webpki-roots`,
+# not native-roots) -- no new Cargo.lock entry, this crate was already
+# pulling webpki-roots in transitively via reqwest/kube-client.
+webpki-roots = "1"
+# D3 W13: originates the WS branch's own upstream TLS, the same way
+# tokio_rustls is already used as a dev-dependency for this crate's own
+# test TLS server (tests/proxy.rs). Promoted to a real dependency because
+# production now needs a TLS *client* connector, not just a test server.
+tokio-rustls = "0.26"
+# D3: hyper::client::conn::http1::SendRequest needs an http::Request<B>
+# where B: hyper::body::Body; the WS handshake has no body, so Empty is
+# all that's needed. Already resolved transitively via hyper-util;
+# promoted to a direct dependency for the same reason as the three above.
+http-body-util = "0.1"
+rustls = "0.23"
+
+[features]
+# D3 W16: gates the ONE constructor
+# (`websocket::client_config_with_roots`) that lets a test trust its own
+# throwaway CA. Off by default; crates/broker/Dockerfile's build command
+# never passes --features, so this can never reach the shipped binary --
+# guarded by e2e/tests/install_render.rs (Task 5).
+test-support = []
 
 [dev-dependencies]
 tempfile = "3"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rcgen = "0.13"
-rustls = "0.23"
+# D3 W16: the self dev-dependency pattern that lets tests/websocket_dial.rs
+# and tests/websocket.rs (external test binaries, which link this crate
+# as a dependency like any other) reach client_config_with_roots. Safe
+# under the workspace's resolver = "2" (root Cargo.toml): dev-dependency
+# edges are exempt from the cycle check, and activating a feature only
+# through a dev-dependency edge does not leak into a normal (non-test)
+# build of the same package in the same cargo invocation -- confirmed by
+# the round-3 coherence review against this exact resolver version.
+kubeclaw-broker = { path = ".", features = ["test-support"] }

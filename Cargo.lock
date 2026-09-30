@@ -1893,10 +1893,12 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "form_urlencoded",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
  "jsonwebtoken",
+ "kubeclaw-broker",
  "kubeclaw-proto",
  "percent-encoding",
  "rand 0.8.8",
@@ -1907,7 +1909,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower 0.4.13",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
