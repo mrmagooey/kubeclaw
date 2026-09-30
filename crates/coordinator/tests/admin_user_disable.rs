@@ -280,6 +280,96 @@ async fn an_existing_admin_session_is_rejected_the_instant_its_principal_is_disa
     );
 }
 
+/// (S3-T4 fix round 2, code-quality review "Important" finding) Re-enabling
+/// a principal must NOT resurrect a session issued before they were
+/// disabled -- a session is a GATE the status check above already closes,
+/// but closing it is not the same as revoking it, and a bare status check
+/// alone would let the exact same pre-disable token start working again
+/// the instant the principal is re-enabled, with no re-authentication at
+/// all. `"user".status_changed_at` (migration `0022_user_status_changed_at
+/// .sql`) closes this: it moves forward on every status transition, disable
+/// AND enable, so a session's `issued_at` (captured once, at login) is
+/// always older than it after ANY subsequent transition, not just the
+/// disabling one.
+///
+/// Three-part sequence, one continuous test so the SAME token is what's
+/// checked throughout: disable -> old token rejected (already covered
+/// above, re-asserted here for the full before/after story); enable -> the
+/// SAME old token is STILL rejected (the resurrection case this finding is
+/// about); a FRESH login after enable works (positive control -- enabling
+/// the principal at all is not broken, only the stale token stays dead).
+#[tokio::test]
+async fn reenabling_a_principal_does_not_resurrect_a_session_issued_before_the_disable() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "resurrect-root", "correct-horse-battery-120").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let _victim = seed_local_user(&pool, "resurrect-victim", "correct-horse-battery-121").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let root_token = login(&client, addr, "resurrect-root", "correct-horse-battery-120").await;
+
+    let old_token = login(
+        &client,
+        addr,
+        "resurrect-victim",
+        "correct-horse-battery-121",
+    )
+    .await;
+
+    let whoami = |token: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/admin/whoami"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    assert_eq!(
+        whoami(old_token.clone()).await.status(),
+        reqwest::StatusCode::OK,
+        "control: the token works before any disable"
+    );
+
+    let d = disable(&client, addr, &root_token, "resurrect-victim").await;
+    assert_eq!(d.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        whoami(old_token.clone()).await.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the old token must be rejected once disabled"
+    );
+
+    let e = enable(&client, addr, &root_token, "resurrect-victim").await;
+    assert_eq!(e.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        whoami(old_token.clone()).await.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the SAME pre-disable token must still be rejected after re-enable -- re-enabling must \
+         never resurrect a session issued before the disable"
+    );
+
+    // Positive control: a FRESH login, issued after the enable, works.
+    let new_token = login(
+        &client,
+        addr,
+        "resurrect-victim",
+        "correct-horse-battery-121",
+    )
+    .await;
+    assert_ne!(
+        new_token, old_token,
+        "control: the fresh login must actually be a different token"
+    );
+    assert_eq!(
+        whoami(new_token).await.status(),
+        reqwest::StatusCode::OK,
+        "a freshly issued token, issued after the enable, must work"
+    );
+}
+
 /// Guard (a): an actor can never disable (or enable) their own account
 /// through this route, even a superuser -- self-lockout is refused
 /// unconditionally, not via the dominance guard (which a self-check would

@@ -772,7 +772,16 @@ disabled account (same generic failure a wrong password/an unresolvable
 credential already gets -- no new enumeration oracle); an admin session
 already issued to a since-disabled principal dies on its next use
 (`authenticated_principal` checks status on every lookup, not a
-session-sweep on disable); a channel turn for a disabled principal is
+session-sweep on disable), and re-`enable`ing the same principal does NOT
+resurrect that pre-disable session (fix round 2, code-quality review):
+`"user".status_changed_at` (migration `0022_user_status_changed_at.sql`)
+is stamped in the same `UPDATE` as every status transition, disable or
+enable either way, and `authenticated_principal` refuses any session
+whose own `issued_at` predates it -- DB-anchored rather than an in-memory
+`SessionStore` sweep, because a sweep would only ever reach whichever
+coordinator replica served the disable request, not every replica holding
+a copy of that session once more than one exists; a channel turn for a
+disabled principal is
 refused before the LLM is ever called, with the same "not permitted" text
 `QuotaDecision::AnonymousDenied` renders (`turn::PrincipalDisabled`).
 `POST /admin/users/{username}/disable|enable` (grant `admin:users`):
@@ -813,7 +822,14 @@ route lockout). `kubeclaw-admin user disable|enable`.
     the principal's NEXT turn is refused outright. Same shape as the
     pre-existing "revoked grant mid-conversation" risk `turn/mod.rs`'s own
     step-9 comment already accepts; not a new risk category, just this
-    task's instance of it.
+    task's instance of it. A narrower instance of the identical shape lives
+    one layer further down the stack too (code-quality review, fix round
+    1): `SqlPolicyEngine::authorize`'s status read (`sql.rs`'s early-return
+    check) and its grant load (`effective_grants`, a separate query moments
+    later) are not in one transaction or snapshot, so a disable committing
+    in the gap between them could let that ONE `authorize()` call use a
+    status value that is at most microseconds stale -- bounded to a single
+    call, since the next one re-reads it fresh.
 
 ### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
 

@@ -90,6 +90,15 @@ const SESSION_TTL: Duration = Duration::from_secs(3600);
 struct Session {
     principal: PrincipalId,
     expires_at: Instant,
+    /// (S3-T4 fix round 2) Wall-clock time this token was issued --
+    /// `Instant` (above) is monotonic but has no relationship to a
+    /// Postgres `TIMESTAMPTZ`, so a second, wall-clock timestamp is needed
+    /// to compare against `"user".status_changed_at`. This is the field
+    /// that makes `enable` not silently resurrect a session issued before
+    /// the principal was disabled: `authenticated_principal` refuses any
+    /// session whose `issued_at` predates the principal's most recent
+    /// status transition, disable or enable either way.
+    issued_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// In-memory bearer-token store.
@@ -101,6 +110,14 @@ struct Session {
 /// the coordinator ever runs more than one replica or needs sessions to
 /// survive a restart: persist `(token_hash, principal, expires_at)` in
 /// Postgres instead of this map.
+///
+/// (S3-T4 fix round 2) This is also why disable-time session revocation is
+/// DB-anchored (`"user".status_changed_at`, checked on every lookup) rather
+/// than sweeping this map on disable: a sweep here would only ever reach
+/// whichever coordinator replica happened to serve the disable request,
+/// silently missing every session held by another one the moment a second
+/// replica exists. The DB check is correct regardless of how many replicas
+/// exist.
 #[derive(Default)]
 struct SessionStore {
     sessions: RwLock<HashMap<String, Session>>,
@@ -116,18 +133,19 @@ impl SessionStore {
             Session {
                 principal,
                 expires_at: Instant::now() + SESSION_TTL,
+                issued_at: chrono::Utc::now(),
             },
         );
         token
     }
 
-    async fn lookup(&self, token: &str) -> Option<PrincipalId> {
+    async fn lookup(&self, token: &str) -> Option<(PrincipalId, chrono::DateTime<chrono::Utc>)> {
         let sessions = self.sessions.read().await;
         let session = sessions.get(token)?;
         if session.expires_at < Instant::now() {
             return None;
         }
-        Some(session.principal)
+        Some((session.principal, session.issued_at))
     }
 }
 
@@ -326,7 +344,7 @@ async fn authenticated_principal(
     headers: &HeaderMap,
 ) -> Result<PrincipalId, StatusCode> {
     let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let principal = state
+    let (principal, issued_at) = state
         .sessions
         .lookup(token)
         .await
@@ -337,20 +355,31 @@ async fn authenticated_principal(
     // `authorize()` call -- checked here, on every lookup, rather than by
     // sweeping `SessionStore` on disable (smaller, and race-free: there is
     // no window where a session outlives its principal's disable by more
-    // than this one query). `Some(false)`/`None` (disabled, or the row is
-    // gone) both refuse the same as an invalid token -- no distinguishing
+    // than this one query).
+    //
+    // (fix round 2) A bare status check alone is a GATE, not a REVOCATION:
+    // it stops a disabled principal's session immediately, but does
+    // nothing to a session that was live BEFORE the disable once the same
+    // principal is later re-enabled -- the token would silently start
+    // working again with zero further action from whoever holds it. The
+    // `issued_at < status_changed_at` half closes that: `status_changed_at`
+    // moves forward on every disable AND every enable
+    // (`rbac::set_user_status`), so a token issued before the most recent
+    // transition (of either kind) is refused, and a token issued at or
+    // after it (a fresh login post-enable) is not. `Some((false, _))`
+    // (disabled), `Some((true, changed_at))` with a stale `issued_at`, and
+    // `None` (the row is gone) all refuse identically -- no distinguishing
     // detail on the wire.
-    let active: Option<bool> =
-        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+    let row: Option<(bool, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as(r#"SELECT status = 'active', status_changed_at FROM "user" WHERE id = $1"#)
             .bind(principal.0)
             .fetch_optional(&state.pool)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if active != Some(true) {
-        return Err(StatusCode::UNAUTHORIZED);
+    match row {
+        Some((true, status_changed_at)) if issued_at >= status_changed_at => Ok(principal),
+        _ => Err(StatusCode::UNAUTHORIZED),
     }
-
-    Ok(principal)
 }
 
 /// The one authorization check every `admin:*` endpoint shares: ceiling RBAC

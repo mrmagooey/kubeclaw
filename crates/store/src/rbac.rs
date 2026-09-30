@@ -238,6 +238,15 @@ pub enum SetUserStatusOutcome {
 /// a group binding (`create_binding`/`put_role`'s own `GroupSuperuserRefused`
 /// guards), so this mirrors that same exclusion rather than introducing a
 /// new one.
+///
+/// (S3-T4 fix round 2) A real status flip also stamps `status_changed_at =
+/// now()`, in the same `UPDATE` -- this is what lets `authenticated_principal`
+/// (`admin/mod.rs`) refuse a bearer token issued before the most recent
+/// disable/enable transition, so re-enabling a principal never silently
+/// resurrects a session that was live before they were disabled. An
+/// `Unchanged` call (the branch above, already returned) touches neither
+/// column: idempotency means "no write happened," not "the timestamp moved
+/// anyway."
 pub async fn set_user_status(
     pool: &PgPool,
     username: &str,
@@ -314,7 +323,14 @@ pub async fn set_user_status(
         }
     }
 
-    sqlx::query(r#"UPDATE "user" SET status = $2 WHERE id = $1"#)
+    // S3-T4 fix round 2: `status_changed_at` is stamped in the SAME
+    // statement that flips `status`, never a separate write -- the two
+    // must never be able to observe different values of "did the status
+    // just change" (a session-lookup race between them, however narrow,
+    // would defeat the point: `authenticated_principal` compares a
+    // session's `issued_at` against this exact column to refuse a token
+    // issued before the most recent disable/enable transition).
+    sqlx::query(r#"UPDATE "user" SET status = $2, status_changed_at = now() WHERE id = $1"#)
         .bind(id)
         .bind(target_status)
         .execute(&mut *tx)
