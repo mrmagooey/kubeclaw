@@ -19,7 +19,8 @@ use tokio_rustls::TlsConnector;
 
 use crate::catalog::{Destination, UpstreamScheme};
 use crate::connect::{
-    audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, resolve_and_check, TunnelConcurrency,
+    audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, emit, resolve_and_check,
+    TunnelConcurrency,
 };
 use crate::proxy::{
     opaque_error, stamp_credential, strip_hop_by_hop_and_ws_header_names, AppState,
@@ -521,7 +522,23 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
             );
         }
     };
-    tokio::spawn(conn.with_upgrades());
+    // Final review, finding #1: `conn.with_upgrades()`'s `Result` used to
+    // be dropped outright -- a post-handshake connection-driver error
+    // (a protocol violation or I/O error on the upstream leg) was
+    // silently lost, unlike every other failure path in this function.
+    // Not a security decision (the handshake already succeeded), just an
+    // operational failure worth a log line. `entry_id` is cloned in,
+    // same as the pipe-close task further down clones it for its own
+    // `audit_tunnel_close` call -- this one is still in scope below and
+    // must not be moved out of here.
+    let conn_driver_entry_id = entry_id.clone();
+    tokio::spawn(async move {
+        if let Err(e) = conn.with_upgrades().await {
+            emit(format!(
+                "kubeclaw-broker: ws_conn_driver_error entry={conn_driver_entry_id} err={e:?}"
+            ));
+        }
+    });
 
     let mut path_and_query = upstream_path.clone();
     if let Some(q) = uri.query() {
@@ -640,7 +657,16 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
         let (client_upgraded, upstream_upgraded) =
             match tokio::try_join!(workload_upgrade, upstream_upgrade) {
                 Ok(pair) => pair,
-                Err(_) => return,
+                Err(e) => {
+                    // Final review, finding #2: matches connect::handle's
+                    // own (now fixed, identically) single-upgrade Err arm
+                    // -- every other exit path here gets at least a log
+                    // line; this one used to return silently.
+                    emit(format!(
+                        "kubeclaw-broker: ws_upgrade_join_error entry={entry_id} err={e:?}"
+                    ));
+                    return;
+                }
             };
         let mut client_io = hyper_util::rt::TokioIo::new(client_upgraded);
         let mut upstream_io = hyper_util::rt::TokioIo::new(upstream_upgraded);

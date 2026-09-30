@@ -157,6 +157,11 @@ pub struct AppState {
     /// actually cap anything.
     pub tunnel_concurrency: Arc<crate::connect::TunnelConcurrency>,
     /// T8: the idle timeout applied to an established tunnel's byte copy.
+    /// Final review, finding #4: also bounds an established WebSocket
+    /// pipe's byte copy (`websocket::handle`, D3 W4) -- the same field,
+    /// not a second one, since both are the identical
+    /// `connect::copy_with_idle_timeout` call with the identical "no max
+    /// lifetime, idle timeout only" policy (W4/R92 mirrors T8 exactly).
     pub tunnel_idle_timeout: std::time::Duration,
     /// D3 W10: a SEPARATE counter map from `tunnel_concurrency` -- catalog
     /// entry ids are not proven unique across `Destination` kinds, so a

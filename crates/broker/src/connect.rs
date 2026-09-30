@@ -199,7 +199,12 @@ fn find_tunnel_entry<'a>(
 /// `line`, not the individual fields: each caller's own format string stays
 /// its own (the two events have different fields), only the "now emit it"
 /// tail is shared.
-fn emit(line: String) {
+///
+/// `pub(crate)`: final-review fix round -- `websocket::handle`'s own
+/// upgrade-join and connection-driver error logging (findings #1/#2)
+/// reuses this exact sink-push-plus-eprintln tail rather than a second
+/// copy.
+pub(crate) fn emit(line: String) {
     if let Some(sink) = crate::proxy::LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
@@ -336,6 +341,15 @@ impl CheckError {
 /// safe half of. The returned address is what gets dialed directly, by IP,
 /// never by re-resolving `host` a second time (closes the TOCTOU where a
 /// second lookup could return a different, unchecked address).
+///
+/// Final review, finding #3: this is stricter than the ordinary HTTP
+/// path's `dns_filter::FilteringResolver` on a mixed answer -- that
+/// resolver keeps every surviving (non-denied) address and dials one of
+/// those, where this function fails the whole resolution instead; both
+/// are fail-closed, they just draw the "how much of a mixed answer do
+/// you trust" line in different places (documented identically at
+/// `docs/PROJECT-STATE.md`'s own "address policy is stricter than the
+/// HTTP path on a mixed DNS answer" note).
 ///
 /// `exempt`: D3 fix round 2 (Task 5's spec review, finding #1) -- when
 /// `true`, every resolved address skips the `ipv4_is_denied` check
@@ -636,7 +650,19 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
-            Err(_) => return,
+            Err(e) => {
+                // Final review, finding #2: every OTHER exit path in this
+                // function gets at least a `-`-reason audit line; this one
+                // used to return silently. Not a security decision (the
+                // token/deny-list checks already ran, the 200 was already
+                // sent), just an operational failure worth a log line --
+                // same `emit` tail `audit_tunnel`/`audit_tunnel_close` use,
+                // not a full `tunnel_audit` line (no `decision=` to report).
+                emit(format!(
+                    "kubeclaw-broker: tunnel_upgrade_error entry={entry_id} err={e:?}"
+                ));
+                return;
+            }
         };
         let mut upgraded = hyper_util::rt::TokioIo::new(upgraded);
         let mut upstream = upstream;
