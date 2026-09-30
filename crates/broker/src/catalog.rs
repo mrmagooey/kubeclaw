@@ -229,6 +229,18 @@ pub struct CatalogEntry {
     pub base_url_envs: BTreeMap<String, String>,
     #[serde(default)]
     pub credential_ref: Option<SecretRef>,
+    /// D3 (docs/specs/2026-09-30-v2-broker-websocket.md, W2): opt-in for
+    /// `websocket::handle`'s parallel branch in `BrokerService::call`.
+    /// `#[serde(default)]` so every catalog written before this field
+    /// existed keeps deserialising unchanged. The JSON schema only
+    /// permits this key on a Host entry (W3) -- a Range/Tunnel entry
+    /// naming it fails schema validation before this field is ever
+    /// populated. `websocket::handle` additionally re-checks
+    /// `entry.destination` at runtime (spec delta 1): a `Catalog` built
+    /// directly in Rust, bypassing `from_json`'s schema gate, could
+    /// otherwise carry `websocket: true` on a non-Host entry in memory.
+    #[serde(default)]
+    pub websocket: bool,
 }
 
 impl CatalogEntry {
@@ -334,6 +346,7 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "position",
     "base_url_envs",
     "credential_ref",
+    "websocket",
 ];
 
 /// Builds a precise, operator-facing message for the two catalog schema
@@ -377,6 +390,24 @@ fn legible_catalog_entry_error(v: &serde_json::Value, pointer: &str) -> Option<S
     }
 
     None
+}
+
+/// D3 W5: a WS handshake is a bodyless GET, so `Body`/`Basic` credential
+/// positions (which stamp into a form body) are meaningless for a
+/// `websocket: true` entry. Fails closed at catalog-load time rather
+/// than silently no-opping or erroring confusingly at request time.
+fn validate_websocket_position(catalog: &Catalog) -> anyhow::Result<()> {
+    for entry in &catalog.entries {
+        if entry.websocket && !matches!(entry.position, CredentialPosition::Header) {
+            anyhow::bail!(
+                "catalog entry {:?} sets websocket: true with a body/basic credential \
+                 position; a WebSocket handshake carries no body, so a websocket entry may \
+                 only use position: header (or omit position, which defaults to header)",
+                entry.id
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Loopback, link-local (which includes the cloud metadata address
@@ -455,6 +486,7 @@ impl Catalog {
             return Err(anyhow::anyhow!(message));
         }
         let catalog: Catalog = serde_json::from_value(v.clone())?;
+        validate_websocket_position(&catalog)?;
         Ok(catalog)
     }
 
@@ -872,7 +904,19 @@ mod tests {
         let host_keys = branch_keys(host_branch);
         let range_keys = branch_keys(range_branch);
 
-        let host_only: BTreeSet<String> = host_keys.difference(&range_keys).cloned().collect();
+        // D3 (W2/W3): `websocket` is Host-exclusive in the schema (added only
+        // to the Host oneOf branch), but it is not part of the Host-vs-Range
+        // *shape* differentiation `HOST_ONLY_KEYS` encodes for
+        // `legible_catalog_entry_error`'s mixed-shape detection (host+port vs
+        // cidr+ports) -- excluded from this specific diff so the drift check
+        // keeps pinning that pairing rather than every schema-level
+        // difference between the two branches. It's still covered by the
+        // union assertion below via `CATALOG_ENTRY_ALLOWED_KEYS`.
+        let host_only: BTreeSet<String> = host_keys
+            .difference(&range_keys)
+            .filter(|k| k.as_str() != "websocket")
+            .cloned()
+            .collect();
         let range_only: BTreeSet<String> = range_keys.difference(&host_keys).cloned().collect();
 
         let expected_host_only: BTreeSet<String> =
@@ -1245,5 +1289,66 @@ mod tests {
             &[],
             Some(api)
         ));
+    }
+
+    fn websocket_catalog_json(position: serde_json::Value) -> serde_json::Value {
+        json!({
+            "entries": [
+                {
+                    "id": "ws-upstream",
+                    "host": "ws.upstream.test",
+                    "port": 443,
+                    "position": position,
+                    "base_url_envs": {},
+                    "websocket": true
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_websocket_entry_with_header_position_parses() {
+        let catalog = Catalog::from_json(&websocket_catalog_json(json!("header"))).unwrap();
+        assert!(catalog.entries[0].websocket);
+    }
+
+    #[test]
+    fn a_websocket_entry_with_body_position_is_rejected() {
+        let bad = websocket_catalog_json(json!({"type": "body", "field": "client_secret"}));
+        let err = Catalog::from_json(&bad).unwrap_err().to_string();
+        assert!(err.contains("ws-upstream"));
+        assert!(err.contains("websocket: true"));
+    }
+
+    #[test]
+    fn a_websocket_entry_with_basic_position_is_rejected() {
+        let bad = websocket_catalog_json(json!({"type": "basic", "username_field": "client_id"}));
+        assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn a_websocket_field_on_a_range_entry_fails_schema_validation() {
+        let bad = json!({"entries":[{"id":"r","cidr":"192.168.49.0/24","ports":[443],
+                                      "position":"header","base_url_envs":{},"websocket":true}]});
+        let err = Catalog::from_json(&bad).unwrap_err().to_string();
+        assert!(
+            err.contains("failed schema validation"),
+            "a Range entry naming `websocket` has no allowed-keys branch to match; got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_websocket_field_on_a_tunnel_entry_fails_schema_validation() {
+        let bad =
+            json!({"entries":[{"id":"t","tunnel_host":"x","tunnel_port":9000,"websocket":true}]});
+        assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn an_entry_omitting_websocket_defaults_to_false() {
+        // Positive control / backward-compat: every catalog written before
+        // this field existed must keep parsing with websocket == false.
+        let catalog = Catalog::from_json(&sample_catalog_json()).unwrap();
+        assert!(!catalog.entries[0].websocket);
     }
 }
