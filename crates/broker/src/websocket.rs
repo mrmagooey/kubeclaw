@@ -37,17 +37,46 @@ pub(crate) fn host_header_value(host: &str, port: u16, scheme: UpstreamScheme) -
     }
 }
 
-/// D3 W16: the one place `rustls::ClientConfig` policy (protocol
-/// versions, no client certificate) is decided -- both
+/// D3 W16: the one place `rustls::ClientConfig` policy (crypto provider,
+/// protocol versions, ALPN, no client certificate) is decided -- both
 /// `production_client_config` and the test-only
 /// `client_config_with_roots` below build from this, differing only in
 /// which root store they hand it.
+///
+/// Fix round 2 #1: deliberately does *not* call the bare
+/// `rustls::ClientConfig::builder()`. That constructor resolves the
+/// process-wide *default* `CryptoProvider`
+/// (`CryptoProvider::get_default_or_install_from_crate_features`) and
+/// panics if more than one crypto backend is linked and none has been
+/// installed yet -- which is exactly this workspace's situation
+/// (`Cargo.lock`: `rustls` depends on both `ring` and `aws-lc-rs`
+/// transitively, via different dependents choosing different rustls crypto
+/// features). The broker's own `main()` never calls `install_default()`
+/// (only test harnesses do, e.g. `tests/proxy.rs`'s
+/// `ensure_crypto_provider`), so the bare `builder()` would have panicked
+/// on the very first production WS dial. Mirrors reqwest's own defensive
+/// construction (`reqwest::async_impl::client`, `Client::build_inner`):
+/// honor a process-wide default if something else already installed one,
+/// otherwise build a fresh `ring` provider for this config alone --
+/// *never* call `install_default()` from library code, since that would
+/// race/conflict with whatever else in the process wants to install its
+/// own default.
 fn client_config_from_roots(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring's and aws-lc-rs's default cipher suites both support the default TLS protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // D3 W17/fix round 2 #2: the WS upgrade is spoken over hyper's HTTP/1
+    // client by hand (`dial_upstream`/Task 4's `websocket::handle`), which
+    // has no h2 support -- without pinning ALPN to http/1.1, a server that
+    // prefers h2 could negotiate it and every byte after the TLS handshake
+    // would be uninterpretable framing to this dialer.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
 }
 
 /// D3 W16: production's WS-dialer trust store -- the identical
@@ -225,6 +254,14 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fix round 2 #2: pins ALPN to http/1.1 only -- the WS dialer speaks
+    /// hyper's hand-rolled HTTP/1 client, which cannot handle h2 framing.
+    #[test]
+    fn production_client_config_negotiates_http_1_1_only() {
+        let config = production_client_config();
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
 
     #[test]
     fn host_header_value_drops_the_default_https_port() {
