@@ -330,3 +330,87 @@ async fn a_token_omitting_aud_or_iss_entirely_is_rejected() {
         "a token with NO iss claim must be rejected, not silently accepted"
     );
 }
+
+// -- S3-T4: OIDC admin login refuses a disabled account (design decision 2) --
+
+async fn test_pool() -> (
+    sqlx::PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<
+        testcontainers_modules::postgres::Postgres,
+    >,
+) {
+    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+/// A verified, correctly-signed ID token already proves the caller's
+/// identity cryptographically -- there is no password-style enumeration
+/// oracle to protect here, just the same fail-closed rule every other
+/// authentication path enforces (S3-T4 design decision 2). Positive
+/// control: the same token authenticates successfully both before the
+/// disable (first login, which also JIT-provisions the account) and again
+/// after re-enabling.
+#[tokio::test]
+async fn oidc_admin_login_refuses_a_disabled_account_and_allows_it_again_once_reenabled() {
+    use kubeclaw_coordinator::auth::{Authenticator, Credentials, OidcAuthenticator, Principal};
+
+    let (pool, _container) = test_pool().await;
+    let (private, public) = rsa_keypair();
+    let (_server, verifier) = verifier_with_jwks(vec![jwk_json("kid-a", &public)]).await;
+    let authenticator = OidcAuthenticator::new(std::sync::Arc::new(verifier), pool.clone());
+    let token = sign(&private, "kid-a", &good_claims());
+
+    // Positive control: first login while active succeeds (and JIT-
+    // provisions the user -- `resolve_or_provision_oidc`).
+    let Principal::User(id) = authenticator
+        .authenticate(&Credentials::Oidc {
+            id_token: token.clone(),
+        })
+        .await
+        .expect("first OIDC login must succeed and provision the account");
+
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(id.0)
+        .execute(&pool)
+        .await
+        .expect("disable the account");
+
+    let refused = authenticator
+        .authenticate(&Credentials::Oidc {
+            id_token: token.clone(),
+        })
+        .await;
+    assert!(
+        refused.is_err(),
+        "a disabled account must be refused even with a cryptographically valid token"
+    );
+
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(id.0)
+        .execute(&pool)
+        .await
+        .expect("re-enable the account");
+
+    let allowed = authenticator
+        .authenticate(&Credentials::Oidc { id_token: token })
+        .await;
+    assert!(
+        allowed.is_ok(),
+        "re-enabling must restore OIDC login: {allowed:?}"
+    );
+}

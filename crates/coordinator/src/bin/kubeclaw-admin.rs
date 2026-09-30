@@ -245,6 +245,25 @@ enum UserAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Disable a local user (S3-T4): denies every authorize() decision for
+    /// them (tool/capability/hook/admin/channel-access), refuses local and
+    /// OIDC login, kills any admin session already issued to them, and
+    /// refuses their next channel turn -- all without touching their role
+    /// bindings, which `enable` restores unchanged. Requires admin:users,
+    /// escalation-guarded (A10) like `set-password`; refuses disabling
+    /// yourself or the last active admin:* holder.
+    Disable {
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Re-enable a previously disabled local user (S3-T4). Same guards as
+    /// `disable`.
+    Enable {
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -1162,6 +1181,36 @@ async fn run() -> anyhow::Result<()> {
                     .post(admin_url(&cli.url, &["users", &username, "password"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({ "password": password }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            UserAction::Disable {
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "disable"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            UserAction::Enable {
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["users", &username, "enable"])?)
+                    .bearer_auth(&token)
                     .send()
                     .await?;
                 let status = resp.status();

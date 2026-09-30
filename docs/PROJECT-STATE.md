@@ -561,6 +561,22 @@ bugs** — they were decided deliberately.
     :username`, grant `admin:groups` — see "From group administration,
     S3-T2" below for the one residual risk it introduces) — the "no user
     disable" half of A22 is unchanged, still tracked here.
+    **RESOLVED (S3-T4).** `"user".status` is now enforced on every
+    authentication and authorization path, not just schedules: the SQL
+    `PolicyEngine::authorize` chokepoint denies every decision for a
+    disabled principal unconditionally (tool/capability/hook/admin-route/
+    channel-access checks all route through it with no per-caller change);
+    local login and the admin OIDC authenticator both refuse a disabled
+    account with the same generic failure a wrong password gets (no
+    enumeration oracle); an admin session already issued to a
+    since-disabled principal is rejected on its next use; a channel turn
+    for a disabled principal is refused with the same "not permitted" text
+    `QuotaDecision::AnonymousDenied` uses, before the LLM is ever called.
+    `POST /admin/users/{username}/disable|enable` (grant `admin:users`)
+    add the verb itself — escalation-guarded (A10, self-disable refused,
+    last-active-`admin:*`-holder lockout mirroring A14), idempotent — and
+    `kubeclaw-admin user disable|enable`. See "From user disable/enable,
+    S3-T4" below for the one accepted residual risk this introduces.
 50. **Anonymous quota administration gap.** Anonymous identities on a
     channel have no quota administration yet, so they are refused ("not
     permitted: this identity has no access on this channel",
@@ -735,6 +751,69 @@ here because this is the first route that reads `authz_audit` back.
     query surface over a table gap audit N3 itself frames as "modest" for
     a single install. Add a composite index (e.g. `(verdict, id)` /
     `(resource, id)`) if that assumption stops holding.
+
+### From user disable/enable, S3-T4 (gap closure)
+
+`"user".status` (risk 49) is now enforced everywhere `authorize()` is --
+`SqlPolicyEngine::authorize` denies unconditionally for a disabled or
+nonexistent principal, before any grant is even loaded, so every caller
+(tool/capability/hook invocation, `require_admin_grant`, channel-access
+checks) fails closed with no per-caller change. `effective_grants` is
+DELIBERATELY left unfiltered by status (see its own doc comment in
+`crates/policy/src/sql.rs`): the admin surface's escalation guards
+(`set_password_route`, `/admin/identities` link/unlink, role/binding/group
+routes, and this task's own disable/enable routes) call it directly to
+reason about a target's NOMINAL grants regardless of current status --
+zeroing it would make every one of those guards trivially pass against a
+disabled target, which is exactly backwards for `/admin/users/:username/
+enable`: a narrow admin re-enabling a disabled superadmin must still fail
+dominance. Local login and the admin OIDC authenticator both refuse a
+disabled account (same generic failure a wrong password/an unresolvable
+credential already gets -- no new enumeration oracle); an admin session
+already issued to a since-disabled principal dies on its next use
+(`authenticated_principal` checks status on every lookup, not a
+session-sweep on disable); a channel turn for a disabled principal is
+refused before the LLM is ever called, with the same "not permitted" text
+`QuotaDecision::AnonymousDenied` renders (`turn::PrincipalDisabled`).
+`POST /admin/users/{username}/disable|enable` (grant `admin:users`):
+self-action refused (409), A10 dominance-guarded (403) against the
+target's real grants, idempotent (204 whether or not the target's status
+actually changed), and refuses (409) disabling the last
+ACTIVE user directly holding `(admin, admin:*)` (mirrors A14's binding-
+route lockout). `kubeclaw-admin user disable|enable`.
+
+78. **The last-active-admin lockout guard is unreachable through a single,
+    honest, sequential HTTP request.** Guard (a) (self-action refused) and
+    guard (b) (A10 dominance, which for an `admin:*`-holding target can
+    only be satisfied by an actor who ALSO holds `admin:*`, per
+    `kubeclaw_policy`'s `SUPERUSER` containment rule) together mean that
+    whenever a route call legitimately reaches `rbac::set_user_status`'s
+    lockout check, the actor is necessarily a DIFFERENT, still-active
+    `admin:*` holder -- so "at least one other active holder remains" is
+    always true. The guard is not dead code: it protects a direct
+    store-level caller (a future migration or bootstrap script bypassing
+    the route's dominance precondition) and closes a genuine race between
+    two DIFFERENT `admin:*` holders disabling each other at once (their
+    per-target `user:<username>` advisory locks don't serialize against
+    each other; `set_user_status` takes a second, fixed
+    `admin-lockout-guard` lock specifically to close this). Tested directly
+    at the store layer (`crates/coordinator/tests/admin_user_disable.rs`'s
+    `set_user_status_refuses_disabling_the_last_active_admin_holder`), not
+    provable through the HTTP route without an actual concurrent race.
+    Accepted: a route-level integration test would need genuine
+    thread-level synchronization to hit the race window deterministically,
+    disproportionate to what this defense-in-depth guard is protecting
+    against.
+79. **In-flight turns are not retroactively killed.** A turn already past
+    `run_turn_body`'s disabled-principal check (S3-T4's own chokepoint)
+    when a concurrent disable commits runs to completion for that one
+    turn -- the model can still produce a text-only reply. Any further
+    TOOL call inside that same turn IS caught (`run_one_tool_call`'s
+    step-9 re-authorize goes through the same gated `authorize()`), and
+    the principal's NEXT turn is refused outright. Same shape as the
+    pre-existing "revoked grant mid-conversation" risk `turn/mod.rs`'s own
+    step-9 comment already accepts; not a new risk category, just this
+    task's instance of it.
 
 ### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
 

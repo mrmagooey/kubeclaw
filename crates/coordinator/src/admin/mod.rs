@@ -186,6 +186,14 @@ pub fn router(state: Arc<AdminState>) -> Router {
             "/admin/users/:username/password",
             post(user_routes::set_password_route),
         )
+        .route(
+            "/admin/users/:username/disable",
+            post(user_routes::disable_user_route),
+        )
+        .route(
+            "/admin/users/:username/enable",
+            post(user_routes::enable_user_route),
+        )
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",
@@ -318,11 +326,31 @@ async fn authenticated_principal(
     headers: &HeaderMap,
 ) -> Result<PrincipalId, StatusCode> {
     let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    state
+    let principal = state
         .sessions
         .lookup(token)
         .await
-        .ok_or(StatusCode::UNAUTHORIZED)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    // S3-T4: a session issued before its principal was disabled must stop
+    // working immediately, not merely lose every grant on the next
+    // `authorize()` call -- checked here, on every lookup, rather than by
+    // sweeping `SessionStore` on disable (smaller, and race-free: there is
+    // no window where a session outlives its principal's disable by more
+    // than this one query). `Some(false)`/`None` (disabled, or the row is
+    // gone) both refuse the same as an invalid token -- no distinguishing
+    // detail on the wire.
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if active != Some(true) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    Ok(principal)
 }
 
 /// The one authorization check every `admin:*` endpoint shares: ceiling RBAC

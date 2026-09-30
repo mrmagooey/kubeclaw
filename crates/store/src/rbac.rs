@@ -178,6 +178,152 @@ pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyh
     Ok(res.rows_affected() == 1)
 }
 
+// ---------- disable/enable (S3-T4, A16/A22) ----------
+
+/// A `set_user_status` call would disable the last remaining ACTIVE user
+/// holding a literal `(admin, admin:*)` grant. Mirrors `AdminLockout` (A14)
+/// -- distinct type so the admin route can map it to 409 the same way, and
+/// so a caller's `match` can tell it apart from the escalation guard's own
+/// `403` (`escalation::NotDominated`), which is a different failure: this
+/// one is structural (the INSTALL would have no administrator left), not
+/// actor-specific.
+#[derive(Debug)]
+pub struct LastActiveAdminLockout;
+impl std::fmt::Display for LastActiveAdminLockout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to disable the last active user holding admin:*"
+        )
+    }
+}
+impl std::error::Error for LastActiveAdminLockout {}
+
+/// `set_user_status`'s outcome: `Changed` on a real status flip, `Unchanged`
+/// when `username` was already at `to_active`'s target status -- disable/
+/// enable are desired-state verbs (idempotent, per the admin route's own
+/// contract), not edge-triggered events, so calling either twice in a row
+/// is not an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetUserStatusOutcome {
+    Changed,
+    Unchanged,
+}
+
+/// Sets `username`'s `"user".status` to `'active'` (`to_active: true`) or
+/// `'disabled'` (S3-T4, A16/A22). Returns `Ok(None)` for an unknown
+/// username, matching every other `set_*`/`delete_*` "missing row" shape in
+/// this crate.
+///
+/// The actor's own escalation/dominance guard (A10, the target's-effective-
+/// grants check `not_dominated`) and the disable-self refusal are the
+/// CALLER's job (the admin route), same division of labor as
+/// `set_password`: this function performs no actor-aware authorization at
+/// all. What it DOES enforce is the guard below, which is structural, not
+/// actor-specific -- no actor should ever be able to trigger it, dominance
+/// or not.
+///
+/// Locked on `user:<username>` (advisory lock, same construction every
+/// other write in this module uses for its own lock key) so the lockout
+/// count and the `UPDATE` are atomic against a concurrent disable of a
+/// DIFFERENT admin: two concurrent calls that would otherwise both count
+/// "1 other active admin remaining" and both proceed, leaving zero, instead
+/// serialize -- whichever commits first is counted by the second.
+///
+/// Refuses (`LastActiveAdminLockout`, mirrors A14) disabling the last
+/// ACTIVE user holding `(admin, admin:*)` via a DIRECT `subject_kind='user'`
+/// role binding -- checked only when `to_active == false`; enabling can
+/// only ever add an active admin:* holder back, never remove one. Group-
+/// bound roles never count: A12 already makes `admin:*` unreachable through
+/// a group binding (`create_binding`/`put_role`'s own `GroupSuperuserRefused`
+/// guards), so this mirrors that same exclusion rather than introducing a
+/// new one.
+pub async fn set_user_status(
+    pool: &PgPool,
+    username: &str,
+    to_active: bool,
+) -> anyhow::Result<Option<SetUserStatusOutcome>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("user:{username}"))
+        .execute(&mut *tx)
+        .await?;
+
+    let row: Option<(uuid::Uuid, String)> =
+        sqlx::query_as(r#"SELECT id, status FROM "user" WHERE username = $1 FOR UPDATE"#)
+            .bind(username)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((id, current_status)) = row else {
+        return Ok(None);
+    };
+
+    let target_status = if to_active { "active" } else { "disabled" };
+    if current_status == target_status {
+        tx.commit().await?;
+        return Ok(Some(SetUserStatusOutcome::Unchanged));
+    }
+
+    if !to_active {
+        // Only relevant when the TARGET itself directly holds `admin:*` --
+        // disabling anyone else can never reduce the active admin:* holder
+        // count, so skip the guard (and its lock) entirely rather than
+        // running a query whose answer never matters. (Fix: an earlier
+        // version ran this unconditionally, so disabling ANY user in an
+        // install with zero admin:* holders at all -- e.g. one where the
+        // sole administrator only holds `admin:users` -- was wrongly
+        // refused.)
+        let target_holds_admin_star: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM role_binding rb \
+             JOIN role_permission rp ON rp.role_id = rb.role_id \
+             WHERE rb.subject_kind = 'user' AND rb.subject_id = $1 \
+                AND rp.verb = 'admin' AND rp.resource = 'admin:*')",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if target_holds_admin_star {
+            // A second, FIXED advisory lock (distinct from `user:<username>`
+            // above), taken only on this path: serializes this count+guard
+            // against every OTHER concurrent disable of a DIFFERENT admin:*
+            // holder, which the per-username lock alone does not -- two
+            // requests disabling two DIFFERENT admin:* holders lock two
+            // DIFFERENT `user:<username>` keys, so without this they could
+            // each read "at least one other active holder remains" before
+            // either commits, and both succeed, leaving zero. This is the
+            // one path worth paying a global lock for; every other disable/
+            // enable call (the overwhelming majority) never touches it.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('admin-lockout-guard', 0))")
+                .execute(&mut *tx)
+                .await?;
+
+            let remaining_active_admins: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT rb.subject_id) FROM role_binding rb \
+                 JOIN role_permission rp ON rp.role_id = rb.role_id \
+                    AND rp.verb = 'admin' AND rp.resource = 'admin:*' \
+                 JOIN \"user\" u ON u.id::text = rb.subject_id \
+                 WHERE rb.subject_kind = 'user' AND u.status = 'active' AND u.id != $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if remaining_active_admins == 0 {
+                return Err(LastActiveAdminLockout.into());
+            }
+        }
+    }
+
+    sqlx::query(r#"UPDATE "user" SET status = $2 WHERE id = $1"#)
+        .bind(id)
+        .bind(target_status)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(Some(SetUserStatusOutcome::Changed))
+}
+
 // ---------- roles (Task 9, A5/A6) ----------
 
 /// `true` for the one role every admin bootstrap depends on (`admin`,
@@ -1085,5 +1231,29 @@ mod tests {
         assert!(Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .is_ok());
+    }
+
+    /// (S3-T4) `set_user_status`'s two outcomes are distinct values, not
+    /// interchangeable -- the admin route logs which one happened
+    /// (`outcome_str`), and a caller that ever collapsed them (e.g. via a
+    /// `derive(PartialEq)` bug) would render every disable as "changed"
+    /// even a no-op idempotent call.
+    #[test]
+    fn set_user_status_outcome_changed_and_unchanged_are_distinct() {
+        assert_ne!(
+            SetUserStatusOutcome::Changed,
+            SetUserStatusOutcome::Unchanged
+        );
+    }
+
+    /// (S3-T4) `LastActiveAdminLockout`'s message names what it refuses --
+    /// the admin route surfaces this `Display` text verbatim in the 409
+    /// body, so an operator reading it must be told WHY, not just that
+    /// something was refused.
+    #[test]
+    fn last_active_admin_lockout_message_names_the_reason() {
+        let msg = LastActiveAdminLockout.to_string();
+        assert!(msg.contains("last active"), "{msg}");
+        assert!(msg.contains("admin:*"), "{msg}");
     }
 }

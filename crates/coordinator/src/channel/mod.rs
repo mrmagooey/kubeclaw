@@ -798,6 +798,22 @@ async fn verify_and_resolve_oidc_principal(
         .await
         .map_err(|e| anyhow::anyhow!("resolving/provisioning the verified OIDC subject: {e}"))?;
 
+    // S3-T4: refuse a disabled account here too, not only via
+    // `run_turn_body`'s own chokepoint check -- the caller (`handle_inbound_
+    // body`) maps any `Err` from this function to the same generic
+    // "verified identity ... not available" rejection every other
+    // verification failure on this path uses, so this never reaches the
+    // model either way, but failing here is cheaper (skips the group
+    // reconciliation write below for an account that cannot act anyway).
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(principal.0)
+            .fetch_optional(&deps.pool)
+            .await?;
+    if active != Some(true) {
+        anyhow::bail!("resolved principal is disabled");
+    }
+
     // Reconciled against the verified issuer, never a wire field -- a claim
     // can only ever touch memberships sourced from that same issuer (spec
     // §4), so it cannot reach another issuer's or an administrator's grants.

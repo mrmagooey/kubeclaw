@@ -55,8 +55,8 @@ impl Authenticator for LocalAuthenticator {
             anyhow::bail!("local authenticator does not accept this credential type");
         };
 
-        let row: Option<(uuid::Uuid, Option<String>)> =
-            sqlx::query_as(r#"SELECT id, password_hash FROM "user" WHERE username = $1"#)
+        let row: Option<(uuid::Uuid, Option<String>, String)> =
+            sqlx::query_as(r#"SELECT id, password_hash, status FROM "user" WHERE username = $1"#)
                 .bind(username)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -67,9 +67,9 @@ impl Authenticator for LocalAuthenticator {
         // entire point: skipping it turns response time into a username
         // oracle. `user_id` stays `None` so the result cannot be a match no
         // matter what the comparison below returns.
-        let (user_id, hash) = match row {
-            Some((id, Some(hash))) => (Some(id), hash),
-            _ => (None, dummy_hash().to_string()),
+        let (user_id, hash, status) = match row {
+            Some((id, Some(hash), status)) => (Some(id), hash, status),
+            _ => (None, dummy_hash().to_string(), String::new()),
         };
 
         // A malformed stored hash (should never happen -- every writer is
@@ -87,7 +87,21 @@ impl Authenticator for LocalAuthenticator {
             .unwrap_or(false);
 
         match (user_id, matched) {
-            (Some(id), true) => Ok(Principal::User(kubeclaw_store::PrincipalId(id))),
+            (Some(id), true) if status == "active" => {
+                Ok(Principal::User(kubeclaw_store::PrincipalId(id)))
+            }
+            // S3-T4: a correct password for a DISABLED account is still
+            // refused, with the exact same generic message every other
+            // failure on this path returns below -- a disabled account
+            // must be indistinguishable from a wrong password on the wire.
+            // The real reason is worth a log line (Debug-escaped: `username`
+            // has no charset restriction once an OIDC-provisioned account
+            // exists, see `identity::resolve_or_provision_oidc`'s own doc
+            // comment) for an operator debugging "why can't X log in".
+            (Some(_), true) => {
+                tracing::info!(username = ?username, "local login refused: account is disabled");
+                anyhow::bail!("authentication failed")
+            }
             // One generic message for "no such user" and "wrong password"
             // alike (spec's second security property): the text must never
             // contain the username, the password, or the word "user", or
