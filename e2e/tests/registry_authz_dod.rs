@@ -535,6 +535,71 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
         "bind dod-ceiling -> dod-http must succeed, stderr: {stderr}"
     );
 
+    // U8(b) (docs/specs/2026-09-29-v2-unverified-ceiling.md): this test
+    // registers its OWN verification: 'none' channel outside
+    // seed-e2e-fixture (this file's own module doc: the whole point is
+    // the real admin API, no fixture). D4's authorize()-time cap means
+    // dod-http's ceiling is now ALSO intersected with role
+    // unverified-ceiling's own permissions, which ships EMPTY (migration
+    // 0023). Without widening it here, Step 5 below (dod_probe dispatch)
+    // would fail exactly like the ceiling negative control in Step 6 is
+    // SUPPOSED to for dod_other -- D4 would turn this test's own
+    // POSITIVE assertion into a false negative.
+    //
+    // unverified-ceiling is a single GLOBAL role shared with every other
+    // e2e/integration test's own widenings (U8c), and `role put`
+    // REPLACES a role's entire permission set (desired state, not
+    // incremental) -- so this reads the role's CURRENT permissions first
+    // and unions in only the two this test needs, through the real admin
+    // API, rather than overwriting whatever else may already be there.
+    let (ok, current_json, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &["role", "get", "unverified-ceiling", "--token", &token],
+        None,
+    )?;
+    assert!(ok, "get unverified-ceiling must succeed, stderr: {stderr}");
+    let mut widened_permissions: Vec<serde_json::Value> =
+        serde_json::from_str::<serde_json::Value>(&current_json)
+            .context("parsing unverified-ceiling's current permissions")?["permissions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+    for (verb, resource) in [
+        ("invoke", "tool:dod_probe"),
+        ("invoke", "credential:echo-passthrough"),
+    ] {
+        let already = widened_permissions
+            .iter()
+            .any(|p| p["verb"] == verb && p["resource"] == resource);
+        if !already {
+            widened_permissions.push(serde_json::json!({"verb": verb, "resource": resource}));
+        }
+    }
+    let widen_file = write_json_file(
+        "widen-unverified-ceiling",
+        &serde_json::json!({"permissions": widened_permissions}),
+    );
+    cleanup.files.push(widen_file.clone());
+    let (ok, _out, stderr) = run_admin_cli(
+        &admin_binary,
+        &admin_addr,
+        &[
+            "role",
+            "put",
+            "unverified-ceiling",
+            "--file",
+            widen_file.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    )?;
+    assert!(
+        ok,
+        "widening unverified-ceiling for dod-http (U8b) must succeed, stderr: {stderr}"
+    );
+
     let (ok, _out, stderr) = run_admin_cli(
         &admin_binary,
         &admin_addr,

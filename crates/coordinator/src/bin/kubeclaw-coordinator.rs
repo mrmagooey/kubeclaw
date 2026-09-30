@@ -871,6 +871,32 @@ async fn grant_resource(
     .execute(&mut **tx)
     .await
     .context("inserting role_binding for the channel ceiling")?;
+    // D4 U8(a): every seed-e2e-fixture channel is verification='none'
+    // (unverified, hardcoded above) -- D4's authorize()-time cap
+    // intersects an unverified channel's ceiling with role
+    // unverified-ceiling's own permissions. Without also widening that
+    // role here, every fixture-granted resource would become invisible
+    // to every e2e/integration test using this fixture the instant D4
+    // ships. Idempotent (role_permission's own (role_id, verb, resource)
+    // PK, ON CONFLICT DO NOTHING): this command re-runs against the same
+    // long-lived database on every invocation (see this function's own
+    // doc comment), and unverified-ceiling is a single GLOBAL row this
+    // fixture never deletes/recreates (unlike the per-resource role
+    // above), so a second grant of the same resource must be a no-op.
+    let unverified_ceiling_role_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE name = 'unverified-ceiling'")
+            .fetch_one(&mut **tx)
+            .await
+            .context("looking up the unverified-ceiling role (migration 0023 must have run)")?;
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2) \
+         ON CONFLICT (role_id, verb, resource) DO NOTHING",
+    )
+    .bind(unverified_ceiling_role_id)
+    .bind(resource)
+    .execute(&mut **tx)
+    .await
+    .context("widening unverified-ceiling for the e2e fixture (U8a)")?;
     Ok(())
 }
 
