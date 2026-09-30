@@ -32,7 +32,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use kubeclaw_policy::{Grant, PermissionSet, ResourceRef};
+use kubeclaw_policy::{first_uncovered, is_unverified, Grant, PermissionSet, ResourceRef};
 use kubeclaw_store::rbac::{
     self, AdminLockout, AnonymousBindingRefused, Binding, CreateBindingOutcome,
     GroupSuperuserRefused, InvalidSubjectKind, Permission, ProtectedRole, UnknownRole,
@@ -81,14 +81,22 @@ pub(crate) struct CreateBindingResponse {
 /// moment they bind, not only later via `kubeclaw-admin audit authz`.
 /// Non-empty only when `subject_kind == "channel_instance"`, the target
 /// instance's channel type is unverified (same fail-closed rule as
-/// `sql.rs`'s `authorize()`: a missing `channel_manifest` row counts as
-/// unverified too), and the just-bound role grants at least one
-/// permission `unverified-ceiling` does not cover. Each such permission
-/// is named `"{verb} {resource}"`, the exact wire vocabulary
-/// `escalation::verb_str`/`NotDominated` already use elsewhere in this
-/// crate. Any failure here is swallowed by the caller (this is a
-/// best-effort informational read, never allowed to fail the write it
-/// rides along with).
+/// `sql.rs`'s `authorize()`, and literally the SAME classification --
+/// `kubeclaw_policy::is_unverified` -- so the two can never drift apart),
+/// and the just-bound role grants at least one permission `unverified-
+/// ceiling` does not FULLY cover. "Fully cover" is `first_uncovered`'s
+/// existing subsumption check (`resource::matches_pattern`), not mere
+/// non-empty overlap: a role granting `tool:*` against a ceiling that
+/// only grants `tool:a` must warn (the ceiling still narrows it down to
+/// exactly `tool:a` at bind time) even though the two sets DO intersect --
+/// `PermissionSet::effective(...).is_empty()` would miss this case
+/// entirely (quality-review follow-up). Each such permission is named
+/// `"{verb} {resource}"`, the exact wire vocabulary `escalation::
+/// verb_str`/`NotDominated` already use elsewhere in this crate. Any
+/// failure here is swallowed by the caller (this is a best-effort
+/// informational read, never allowed to fail the write it rides along
+/// with) but is traced via `tracing::warn!` first, so a failed read is
+/// never wire-indistinguishable from "nothing to warn about."
 async fn unverified_cap_warnings(
     pool: &sqlx::PgPool,
     role_name: &str,
@@ -105,11 +113,7 @@ async fn unverified_cap_warnings(
     .bind(subject)
     .fetch_optional(pool)
     .await?;
-    let is_unverified = !matches!(
-        verification.as_deref(),
-        Some("oidc_jwt") | Some("matrix_event")
-    );
-    if !is_unverified {
+    if !is_unverified(verification.as_deref()) {
         return Ok(Vec::new());
     }
     let Some(role) = rbac::get_role(pool, role_name).await? else {
@@ -127,9 +131,7 @@ async fn unverified_cap_warnings(
                 verb: escalation::parse_verb(&p.verb),
                 resource: ResourceRef(p.resource.clone()),
             }]);
-            PermissionSet::effective(&single, Some(&restricted_set))
-                .0
-                .is_empty()
+            first_uncovered(&restricted_set, &single).is_some()
         })
         .map(|p| format!("{} {}", p.verb, p.resource))
         .collect())
@@ -186,10 +188,29 @@ pub async fn create_binding_route(
                 subject_kind = %body.subject_kind, subject = ?body.subject, action = "create",
                 "admin rbac binding create"
             );
-            let warnings =
-                unverified_cap_warnings(&state.pool, &body.role, &body.subject_kind, &body.subject)
-                    .await
-                    .unwrap_or_default();
+            let warnings = unverified_cap_warnings(
+                &state.pool,
+                &body.role,
+                &body.subject_kind,
+                &body.subject,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                // (quality-review follow-up) a failed advisory read must
+                // not be wire-indistinguishable from "nothing to warn
+                // about" -- the binding write above already succeeded and
+                // is NOT rolled back for this, but the failure itself must
+                // leave a trace somewhere. `?` (Debug) on both the error
+                // and the identifying fields, matching `escalation::
+                // log_refusal`'s pattern elsewhere in this crate; none of
+                // role/subject_kind/subject/the error is a secret.
+                tracing::warn!(
+                    role = ?body.role, subject_kind = ?body.subject_kind,
+                    subject = ?body.subject, error = ?e,
+                    "admin rbac binding create: unverified-ceiling warning check failed, proceeding with no warnings"
+                );
+                Vec::new()
+            });
             Ok((
                 StatusCode::CREATED,
                 Json(CreateBindingResponse { warnings }),

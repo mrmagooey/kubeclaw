@@ -359,6 +359,12 @@ pub async fn set_user_status(
 /// UUID's lowercase `Display` form (`schedule.rs`), so there is no
 /// differently-cased string that both collides with a real schedule role
 /// and evades this check.
+///
+/// **A DELETE or bind call site should use `is_bind_or_delete_protected_
+/// role_name` below instead** (quality-review follow-up, D4 Task 2): it is
+/// strictly wider (covers everything this function does, plus
+/// `unverified-ceiling`), and only PUT is safe to gate on this narrower
+/// check alone.
 pub fn is_protected_role_name(name: &str) -> bool {
     name == "admin" || name.starts_with("schedule-invoke-")
 }

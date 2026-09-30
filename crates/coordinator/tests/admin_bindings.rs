@@ -1776,3 +1776,56 @@ async fn binding_create_response_carries_warnings_only_for_an_unverified_target(
         "a verified target must carry no warnings field at all: {verified_body:?}"
     );
 }
+
+/// U5, quality-review follow-up: a WILDCARD role permission must also
+/// warn when `unverified-ceiling` only covers part of what it matches --
+/// not just when the two sets have zero overlap. `unverified-ceiling`
+/// grants only `tool:a`; the bound role grants `tool:*`. The two
+/// intersect (`resource::intersect("tool:*", "tool:a") == Some("tool:a")`),
+/// so the OLD `PermissionSet::effective(...).is_empty()` check would have
+/// missed this entirely -- `first_uncovered` catches it because
+/// `unverified-ceiling`'s `tool:a` does not SUBSUME the role's `tool:*`.
+#[tokio::test]
+async fn binding_create_response_warns_on_a_wildcard_permission_only_partially_covered() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-warnings-wildcard", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_instance(&pool, "inst-warn-wildcard").await; // verification = 'none'
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-warnings-wildcard", "root password 123").await;
+
+    put_role(
+        &client,
+        addr,
+        &token,
+        "unverified-ceiling",
+        json!([{"verb": "invoke", "resource": "tool:a"}]),
+    )
+    .await;
+    put_role(
+        &client,
+        addr,
+        &token,
+        "wildcard-warn-role",
+        json!([{"verb": "invoke", "resource": "tool:*"}]),
+    )
+    .await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "wildcard-warn-role", "subject_kind": "channel_instance", "subject": "inst-warn-wildcard"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let body: Value = resp.json().await.unwrap();
+    let warnings = body["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        warnings,
+        vec![json!("invoke tool:*")],
+        "a wildcard grant only partially covered by unverified-ceiling must still warn, naming the role's own permission: {body:?}"
+    );
+}

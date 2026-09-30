@@ -53,7 +53,14 @@ fn rows_to_permission_set(rows: Vec<(String, String)>) -> anyhow::Result<Permiss
 /// and `None` (no `channel_manifest` row) both count. Fail closed by
 /// construction: this can only ever narrow (return `true` for) an
 /// unrecognized state, never widen.
-fn is_unverified(verification: Option<&str>) -> bool {
+///
+/// `pub` (quality-review follow-up, D4 Task 2): `crates/coordinator/src/
+/// admin/binding_routes.rs`'s U5 `unverified_cap_warnings` needs the exact
+/// same classification to decide whether to compute a warning at all, and
+/// a hand-copied second definition would silently drift if a third
+/// verification method is ever added here without a corresponding edit
+/// there. Reused via `kubeclaw_policy::is_unverified`, not duplicated.
+pub fn is_unverified(verification: Option<&str>) -> bool {
     !matches!(verification, Some("oidc_jwt") | Some("matrix_event"))
 }
 
