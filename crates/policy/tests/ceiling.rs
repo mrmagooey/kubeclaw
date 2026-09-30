@@ -60,6 +60,34 @@ async fn add_group_member(pool: &PgPool, group_id: Uuid, user_id: Uuid) {
         .expect("insert group_member");
 }
 
+/// Registers a real `channel_manifest`/`channel_instance` row pair with
+/// the given `verification` -- needed since D4 (spec-delta 1): a channel
+/// id with role_binding rows but no backing manifest row is now treated
+/// as unverified and capped, which several pre-D4 tests in this file
+/// never intended to exercise.
+async fn insert_channel(pool: &PgPool, id: &str, verification: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', $3, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .bind(verification)
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
 async fn grant_role(
     pool: &PgPool,
     subject_kind: &str,
@@ -99,6 +127,13 @@ async fn ceiling_narrows_but_never_widens_and_every_decision_is_audited() {
 
     // Alice has a broad, direct grant: any tool, invoke.
     grant_role(&pool, "user", &alice.0.to_string(), "invoke", "tool:*").await;
+
+    // These tests are about ceiling composition, not verification -- D4
+    // (spec-delta 1) treats a channel id with no manifest row as
+    // unverified/capped, which would otherwise flip this test's
+    // `allowed_through_channel` assertion. Registering it as `oidc_jwt`
+    // (verified) keeps this test exercising exactly what it always did.
+    insert_channel(&pool, "slack-prod", "oidc_jwt").await;
 
     // The "slack-prod" channel instance's ceiling only permits web_search.
     grant_role(
@@ -244,6 +279,10 @@ async fn empty_channel_ceiling_denies_even_a_direct_grant() {
     let (pool, _container) = test_pool().await;
 
     let dave = insert_user(&pool, "dave").await;
+    // Same reasoning as slack-prod above -- this test's property (an
+    // UNBOUND channel denies everything) must hold for a reason that has
+    // nothing to do with D4's unverified cap.
+    insert_channel(&pool, "empty-channel", "oidc_jwt").await;
     grant_role(
         &pool,
         "user",
@@ -277,4 +316,240 @@ async fn empty_channel_ceiling_denies_even_a_direct_grant() {
     .await
     .expect("count deny audit rows for dave");
     assert_eq!(deny_count, 1);
+}
+
+/// U1/U2/U6, the core property: an unverified channel's ceiling is
+/// intersected with `unverified-ceiling`'s own permissions.
+/// `tool:*` bound to the channel; `unverified-ceiling` widened to hold
+/// only `tool:a`: `tool:a` is allowed, `tool:b` is denied with the
+/// DISTINCT U6 reason (not the ordinary "channel ceiling does not
+/// permit").
+#[tokio::test]
+async fn unverified_ceiling_caps_a_wide_channel_binding_with_the_distinct_deny_reason() {
+    let (pool, _c) = test_pool().await;
+    let erin = insert_user(&pool, "erin").await;
+    grant_role(&pool, "user", &erin.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "irc-unverified", "none").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "irc-unverified",
+        "invoke",
+        "tool:*",
+    )
+    .await;
+
+    // Migration 0023 seeds unverified-ceiling EMPTY -- widen it directly
+    // (this crate has no admin-route access) to hold only tool:a.
+    let uc_role_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM role WHERE name = 'unverified-ceiling'")
+            .fetch_one(&pool)
+            .await
+            .expect("unverified-ceiling role must exist (migration 0023)");
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'tool:a')",
+    )
+    .bind(uc_role_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+
+    let allowed = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(erin.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:a".to_string()),
+            channel: Some(ChannelInstanceId("irc-unverified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(allowed, Decision::Allow);
+
+    let denied = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(erin.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:b".to_string()),
+            channel: Some(ChannelInstanceId("irc-unverified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match denied {
+        Decision::Deny { reason } => assert!(
+            reason.contains("unverified-ceiling"),
+            "expected the distinct U6 reason, got: {reason:?}"
+        ),
+        Decision::Allow => panic!("tool:b must be capped by unverified-ceiling"),
+    }
+
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(erin.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        reason.contains("unverified-ceiling"),
+        "audit row must carry the distinct reason too: {reason:?}"
+    );
+}
+
+/// Positive control for the test above: the IDENTICAL binding on a
+/// VERIFIED (`oidc_jwt`) instance is NOT capped -- tool:b is allowed.
+#[tokio::test]
+async fn the_same_wide_binding_on_a_verified_instance_is_not_capped() {
+    let (pool, _c) = test_pool().await;
+    let frank = insert_user(&pool, "frank").await;
+    grant_role(&pool, "user", &frank.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "web-verified", "oidc_jwt").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "web-verified",
+        "invoke",
+        "tool:*",
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(frank.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:b".to_string()),
+            channel: Some(ChannelInstanceId("web-verified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(decision, Decision::Allow);
+}
+
+/// U3: unwidened (freshly migrated) unverified-ceiling denies EVERYTHING
+/// on an unverified instance, even a grant the channel's own ceiling
+/// allows.
+#[tokio::test]
+async fn an_unwidened_unverified_ceiling_denies_everything_on_an_unverified_instance() {
+    let (pool, _c) = test_pool().await;
+    let gina = insert_user(&pool, "gina").await;
+    grant_role(&pool, "user", &gina.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "irc-fresh", "none").await;
+    grant_role(&pool, "channel_instance", "irc-fresh", "invoke", "tool:*").await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(gina.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:anything".to_string()),
+            channel: Some(ChannelInstanceId("irc-fresh".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match decision {
+        Decision::Deny { .. } => {}
+        Decision::Allow => {
+            panic!("a freshly-migrated (empty) unverified-ceiling must deny everything")
+        }
+    }
+}
+
+/// The regression this whole design closes: a verification DOWNGRADE
+/// (`oidc_jwt` -> `none`, the exact write path `PUT
+/// /admin/registry/channels/:type` performs with no guard of its own)
+/// caps the very next authorize() call, with zero code change to the
+/// registry route itself -- proving U2's "one chokepoint, not four
+/// write-path guards" claim.
+#[tokio::test]
+async fn a_verification_downgrade_caps_the_next_authorize_call() {
+    let (pool, _c) = test_pool().await;
+    let henry = insert_user(&pool, "henry").await;
+    grant_role(&pool, "user", &henry.0.to_string(), "invoke", "tool:*").await;
+    insert_channel(&pool, "chan-downgrade", "oidc_jwt").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "chan-downgrade",
+        "invoke",
+        "tool:*",
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let before = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(henry.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:x".to_string()),
+            channel: Some(ChannelInstanceId("chan-downgrade".to_string())),
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(
+        before,
+        Decision::Allow,
+        "verified, must be unrestricted before the downgrade"
+    );
+
+    sqlx::query(
+        "UPDATE channel_manifest SET verification = 'none' WHERE type = 'chan-downgrade-type'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let after = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(henry.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:x".to_string()),
+            channel: Some(ChannelInstanceId("chan-downgrade".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match after {
+        Decision::Deny { .. } => {}
+        Decision::Allow => {
+            panic!("a downgrade to verification=none must cap the very next authorize() call")
+        }
+    }
+}
+
+/// Spec-delta 1: a channel id with a role_binding but NO channel_manifest
+/// row at all is treated as unverified (capped), not as "no
+/// restriction."
+#[tokio::test]
+async fn a_channel_with_no_manifest_row_at_all_is_treated_as_unverified() {
+    let (pool, _c) = test_pool().await;
+    let ivy = insert_user(&pool, "ivy").await;
+    grant_role(&pool, "user", &ivy.0.to_string(), "invoke", "tool:*").await;
+    // Deliberately no insert_channel() call -- "ghost-channel" has a
+    // role_binding but no channel_manifest/channel_instance row.
+    grant_role(
+        &pool,
+        "channel_instance",
+        "ghost-channel",
+        "invoke",
+        "tool:*",
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(ivy.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:x".to_string()),
+            channel: Some(ChannelInstanceId("ghost-channel".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match decision {
+        Decision::Deny { .. } => {}
+        Decision::Allow => {
+            panic!("a channel with no manifest row must fail closed (unverified), not unrestricted")
+        }
+    }
 }

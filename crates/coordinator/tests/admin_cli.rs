@@ -1489,3 +1489,130 @@ async fn user_disable_and_enable_work_end_to_end_through_the_cli() {
         target_login_allowed.stderr
     );
 }
+
+/// U5: `kubeclaw-admin binding create` prints a warning line when the
+/// bind targets an unverified channel with a capped permission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binding_create_prints_a_warning_for_an_unverified_target_with_a_gap() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-cli-warn", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_manifest(&pool, "http-cli-warn", "brokered", &[]).await;
+    // seed_channel_manifest hardcodes verification='none' -- see its own
+    // doc comment; that IS what this test needs.
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "root-cli-warn",
+            "--password",
+            "root password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let instance_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-warn-instance-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &instance_path,
+        serde_json::json!({"id": "inst-cli-warn", "type": "http-cli-warn", "config": {}})
+            .to_string(),
+    )
+    .unwrap();
+    let put_instance = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-instance",
+            "put",
+            "--file",
+            instance_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(put_instance.status_ok, "{}", put_instance.stderr);
+
+    let uc_role_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-warn-uc-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &uc_role_path,
+        serde_json::json!({"permissions": [{"verb": "invoke", "resource": "tool:a"}]}).to_string(),
+    )
+    .unwrap();
+    let put_uc = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "put",
+            "unverified-ceiling",
+            "--file",
+            uc_role_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(put_uc.status_ok, "{}", put_uc.stderr);
+
+    let wide_role_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-warn-wide-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &wide_role_path,
+        serde_json::json!({"permissions": [{"verb": "invoke", "resource": "tool:a"}, {"verb": "invoke", "resource": "tool:b"}]}).to_string(),
+    ).unwrap();
+    let put_wide = run_cli(
+        &[
+            "--url",
+            &url,
+            "role",
+            "put",
+            "cli-warn-role",
+            "--file",
+            wide_role_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(put_wide.status_ok, "{}", put_wide.stderr);
+
+    let bind = run_cli(
+        &[
+            "--url",
+            &url,
+            "binding",
+            "create",
+            "--role",
+            "cli-warn-role",
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            "inst-cli-warn",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(bind.status_ok, "{}", bind.stderr);
+    assert!(
+        bind.stdout.contains("invoke tool:b"),
+        "expected the warning naming the capped permission, got stdout: {:?}",
+        bind.stdout
+    );
+}

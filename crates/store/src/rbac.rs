@@ -359,8 +359,29 @@ pub async fn set_user_status(
 /// UUID's lowercase `Display` form (`schedule.rs`), so there is no
 /// differently-cased string that both collides with a real schedule role
 /// and evades this check.
+///
+/// **A DELETE or bind call site should use `is_bind_or_delete_protected_
+/// role_name` below instead** (quality-review follow-up, D4 Task 2): it is
+/// strictly wider (covers everything this function does, plus
+/// `unverified-ceiling`), and only PUT is safe to gate on this narrower
+/// check alone.
 pub fn is_protected_role_name(name: &str) -> bool {
     name == "admin" || name.starts_with("schedule-invoke-")
+}
+
+/// D4 U4: `true` for a role name whose DELETE and BIND are refused via
+/// the admin API. Strictly wider than `is_protected_role_name` (PUT-time
+/// protection): everything protected from PUT is protected here too,
+/// PLUS `unverified-ceiling` -- deleting it would reopen the unverified-
+/// channel cap it enforces, and binding it directly to a user, group, or
+/// channel_instance would let it act as an ordinary grantor/ceiling
+/// contributor instead of the read-by-name sentinel
+/// `SqlPolicyEngine::authorize()` expects. `unverified-ceiling` is
+/// deliberately NOT added to `is_protected_role_name` itself -- an
+/// operator must still be able to `PUT /admin/roles/unverified-ceiling`
+/// to widen or narrow it, exactly like any other role.
+pub fn is_bind_or_delete_protected_role_name(name: &str) -> bool {
+    is_protected_role_name(name) || name == "unverified-ceiling"
 }
 
 fn safe_charset(s: &str) -> bool {
@@ -701,7 +722,7 @@ pub async fn delete_role<F>(pool: &PgPool, name: &str, check: F) -> anyhow::Resu
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
 {
-    if is_protected_role_name(name) {
+    if is_bind_or_delete_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
 
@@ -893,7 +914,7 @@ where
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
-    if is_protected_role_name(role_name) && role_name != "admin" {
+    if is_bind_or_delete_protected_role_name(role_name) && role_name != "admin" {
         return Err(ProtectedRole(role_name.to_string()).into());
     }
 
@@ -1054,7 +1075,7 @@ where
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
-    if is_protected_role_name(role_name) && role_name != "admin" {
+    if is_bind_or_delete_protected_role_name(role_name) && role_name != "admin" {
         // `admin` itself is handled by the lockout guard below, not this
         // blanket refusal -- an admin binding DOES need to be deletable
         // (that is the whole point of A14's guard existing), just not down

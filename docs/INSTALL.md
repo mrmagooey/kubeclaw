@@ -50,7 +50,7 @@ test harness; registering a tool manifest against production Postgres with
 anything other than a `repo@sha256:...` reference is rejected at insert
 time. Push each tool image and record its digest (`docker push` prints it,
 or `docker inspect --format '{{index .RepoDigests 0}}'`) before registering
-it via `kubeclaw-admin registry` (step 11).
+it via `kubeclaw-admin registry` (step 12).
 
 ## 2. Set the image refs
 
@@ -267,12 +267,43 @@ DATABASE_URL="postgres://kubeclaw:<password from step 5>@localhost:5432/kubeclaw
   kubeclaw-store seed --admin-username admin --admin-password-stdin <<<"$(openssl rand -base64 24)"
 ```
 
-Do this first, before step 11's `kubeclaw-admin login` — there is no admin
+Do this first, before step 12's `kubeclaw-admin login` — there is no admin
 account (and no way to authenticate to the admin surface at all) until this
 runs. There is no default credential; skipping this step leaves the
 install with no way to administer it.
 
-## 11. Register manifests and mint credentials
+## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
+
+Every channel type whose manifest declares `"verification": "none"`
+(`docs/specs/2026-09-29-v2-unverified-ceiling.md`) has its ceiling capped
+by role `unverified-ceiling`, which ships **empty** (migration `0023`) —
+fail closed, so an unverified channel confers nothing until you widen it.
+`verification: "oidc_jwt"`/`"matrix_event"` channels are unaffected and
+need no action here.
+
+Decide what an unverified channel (e.g. IRC, whose sender identity is
+server-asserted — PROJECT-STATE risk 68) should be allowed to do at all,
+then widen the role the same way as any other role — logged in first via
+step 12's `kubeclaw-admin login` (you can run this step either before or
+after step 12's manifest registration; only the login/token export needs
+to happen first):
+
+```bash
+cat > /tmp/unverified-ceiling.json <<'EOF'
+{"permissions": [{"verb": "invoke", "resource": "tool:web_search"}]}
+EOF
+kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json
+```
+
+This is a **desired-state** replace (`PUT`), not additive — if you widen
+it again later for a different reason, re-`GET` it first
+(`kubeclaw-admin role get unverified-ceiling`) and include every
+permission you want to keep in the new file, or you will silently narrow
+everything else back out. `unverified-ceiling` cannot itself be deleted
+or bound to a user/group/channel instance — it only ever acts as this
+one structural cap.
+
+## 12. Register manifests and mint credentials
 
 Port-forward the coordinator's admin surface (`deploy/base/coordinator.yaml`
 only exposes it as a `ClusterIP` Service — there is no LoadBalancer/
@@ -328,7 +359,7 @@ kubeclaw-admin channel-token mint \
 names.) Seed the token into the Secret that channel instance's manifest
 expects, the same way as `broker-signing-key`.
 
-## 12. Verify
+## 13. Verify
 
 ```bash
 kubectl get netpol -n kubeclaw

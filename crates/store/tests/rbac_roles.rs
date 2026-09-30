@@ -2,9 +2,9 @@
 //! A5/A6).
 
 use kubeclaw_store::rbac::{
-    delete_role, get_role, is_protected_role_name, list_roles, put_role, valid_resource_string,
-    valid_role_name, valid_verb, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
-    Role, RolePutOutcome,
+    delete_role, get_role, is_bind_or_delete_protected_role_name, is_protected_role_name,
+    list_roles, put_role, valid_resource_string, valid_role_name, valid_verb, InvalidPermission,
+    InvalidRoleName, Permission, ProtectedRole, Role, RolePutOutcome,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -106,6 +106,28 @@ fn is_protected_role_name_flags_admin_and_every_schedule_invoke_role() {
     assert!(!is_protected_role_name("dod-user"));
     assert!(is_protected_role_name("admin"));
     assert!(is_protected_role_name("schedule-invoke-abc123-tool"));
+}
+
+/// D4 U4: `unverified-ceiling` is protected from DELETE/bind but NOT
+/// from PUT -- the split the round-2 coherence review's nit called for.
+/// Mutation that must make this fail: fold `is_bind_or_delete_protected_
+/// role_name`'s extra `|| name == "unverified-ceiling"` disjunct
+/// directly into `is_protected_role_name` instead (which would also
+/// block PUT).
+#[test]
+fn unverified_ceiling_is_delete_and_bind_protected_but_not_put_protected() {
+    assert!(!is_protected_role_name("unverified-ceiling"));
+    assert!(is_bind_or_delete_protected_role_name("unverified-ceiling"));
+    // Positive controls: admin/schedule-invoke-* are protected by BOTH.
+    assert!(is_protected_role_name("admin"));
+    assert!(is_bind_or_delete_protected_role_name("admin"));
+    assert!(is_protected_role_name("schedule-invoke-abc-tool"));
+    assert!(is_bind_or_delete_protected_role_name(
+        "schedule-invoke-abc-tool"
+    ));
+    // An ordinary name is protected by neither.
+    assert!(!is_protected_role_name("dod-user"));
+    assert!(!is_bind_or_delete_protected_role_name("dod-user"));
 }
 
 /// Also covers fix round 2's `ORDER BY` on the old-permission fetch: the
