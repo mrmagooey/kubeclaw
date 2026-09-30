@@ -519,7 +519,12 @@ fn destination_denied_response(
 /// request (stripped from `out_headers`) and the upstream's response
 /// (skipped in the response builder loop) -- one shared computation so the
 /// two legs can never silently diverge.
-fn strip_hop_by_hop_and_ws_header_names(
+///
+/// `pub(crate)`: D3 fix round 1's `websocket::handle` reuses this exact
+/// computation for its own non-101 relay's response-header filtering (W6:
+/// "the same response header filtering as `proxy_handler`") rather than
+/// duplicating it.
+pub(crate) fn strip_hop_by_hop_and_ws_header_names(
     headers: &HeaderMap,
 ) -> std::collections::HashSet<HeaderName> {
     let mut names: std::collections::HashSet<HeaderName> = [

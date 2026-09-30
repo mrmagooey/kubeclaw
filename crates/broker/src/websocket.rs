@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::Empty;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -21,7 +21,9 @@ use crate::catalog::{Destination, UpstreamScheme};
 use crate::connect::{
     audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, resolve_and_check, TunnelConcurrency,
 };
-use crate::proxy::{opaque_error, stamp_credential, AppState};
+use crate::proxy::{
+    opaque_error, stamp_credential, strip_hop_by_hop_and_ws_header_names, AppState,
+};
 use kubeclaw_proto::TOKEN_HEADER;
 
 /// D3 W13: the `Host[:port]` header value rebuilt from the catalog
@@ -546,7 +548,17 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     if upstream_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         // W6: not a denial -- the upstream answered normally (a
         // different subprotocol requirement, or the route doesn't
-        // support WS at all). Relay it as an ordinary response.
+        // support WS at all). Relay it as an ordinary response, with
+        // "the same response header filtering as `proxy_handler`" (W6's
+        // own wording) -- reuses `strip_hop_by_hop_and_ws_header_names`
+        // rather than duplicating it, and skips Content-Length the same
+        // way `proxy_handler`'s own response leg does: the body below is
+        // re-collected into `Body::from(body_bytes)`, which gets its own
+        // framing, so forwarding the upstream's original Content-Length
+        // verbatim could produce a response with two conflicting framing
+        // headers (Transfer-Encoding is already covered -- it's part of
+        // the fixed hop-by-hop set `strip_hop_by_hop_and_ws_header_names`
+        // always includes).
         audit_tunnel(
             "ws",
             &principal,
@@ -556,8 +568,13 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
             "-",
         );
         let status = upstream_resp.status();
+        let resp_headers = upstream_resp.headers().clone();
+        let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
         let mut resp_builder = Response::builder().status(status);
-        for (name, value) in upstream_resp.headers().iter() {
+        for (name, value) in resp_headers.iter() {
+            if strip.contains(name) || name == header::CONTENT_LENGTH {
+                continue;
+            }
             resp_builder = resp_builder.header(name, value);
         }
         let body_bytes = http_body_util::BodyExt::collect(upstream_resp.into_body())
@@ -569,12 +586,29 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    // W7: pass the upstream's handshake-confirmation headers through
-    // byte-for-byte (Sec-WebSocket-Accept/Protocol/Extensions) -- never
-    // recomputed, never inspected beyond forwarding.
+    // W7: pass ONLY the upstream's handshake-confirmation headers
+    // through, by an explicit allow-list -- never the full header set.
+    // An upstream's `101` reply could carry anything alongside the WS
+    // handshake fields it's actually required to (a `Set-Cookie`, a
+    // `Server` banner, a stray custom header a misconfigured route
+    // reflects back) and none of that is meant to reach the workload:
+    // W6/W7 together only ever promise the handshake-confirmation
+    // headers themselves, byte-for-byte, never "whatever else the
+    // upstream happened to send". Case-insensitive by construction --
+    // `HeaderName` equality already normalizes case, so this list matches
+    // regardless of how the upstream capitalized its reply.
+    const ALLOWED_101_RESPONSE_HEADERS: [HeaderName; 5] = [
+        header::UPGRADE,
+        header::CONNECTION,
+        HeaderName::from_static("sec-websocket-accept"),
+        HeaderName::from_static("sec-websocket-protocol"),
+        HeaderName::from_static("sec-websocket-extensions"),
+    ];
     let mut resp101 = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
     for (name, value) in upstream_resp.headers().iter() {
-        resp101 = resp101.header(name, value);
+        if ALLOWED_101_RESPONSE_HEADERS.contains(name) {
+            resp101 = resp101.header(name, value);
+        }
     }
 
     audit_tunnel(

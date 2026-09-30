@@ -98,17 +98,36 @@ async fn ws_echo_upstream() -> (
         headers: axum::http::HeaderMap,
     ) -> impl IntoResponse {
         s.hits.fetch_add(1, Ordering::SeqCst);
-        *s.last_authorization.lock().unwrap() = headers
+        let auth = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        ws.on_upgrade(|mut socket| async move {
+        *s.last_authorization.lock().unwrap() = auth.clone();
+        let mut resp = ws.on_upgrade(|mut socket| async move {
             while let Some(Ok(msg)) = socket.recv().await {
                 if let Message::Text(text) = msg {
                     let _ = socket.send(Message::Text(text)).await;
                 }
             }
-        })
+        });
+        // D3 fix round 1, spec-review finding #3: a worst-case, adversarial
+        // upstream that reflects the credential it just received back in
+        // a response header, plus an unrelated `Set-Cookie` -- every test
+        // in this file drives its handshake through this same upstream, so
+        // the allow-list fix (finding #1) either blocks both from every
+        // 101 response, or a bug here would show up everywhere, not just
+        // in one narrowly-targeted test.
+        if let Some(auth) = auth {
+            resp.headers_mut().insert(
+                "x-upstream-secret",
+                axum::http::HeaderValue::from_str(&auth).unwrap(),
+            );
+        }
+        resp.headers_mut().insert(
+            axum::http::header::SET_COOKIE,
+            axum::http::HeaderValue::from_static("session=abc123"),
+        );
+        resp
     }
 
     let state = S {
@@ -160,8 +179,26 @@ async fn plain_echo_upstream() -> (SocketAddr, CertificateDer<'static>) {
     let addr = listener.local_addr().unwrap();
     drop(listener);
 
-    async fn echo_handler() -> axum::Json<serde_json::Value> {
-        axum::Json(serde_json::json!({"ok": true}))
+    // D3 fix round 1, finding #1/#3: a `connection`/`sec-websocket-protocol`
+    // pair (hop-by-hop / WS-specific, must be stripped by the non-101
+    // relay's own filtering) alongside an ordinary header (must pass
+    // through unchanged -- the positive control that the filter isn't
+    // over-broad).
+    async fn echo_handler() -> impl IntoResponse {
+        let mut resp = axum::Json(serde_json::json!({"ok": true})).into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+        resp.headers_mut().insert(
+            "sec-websocket-protocol",
+            axum::http::HeaderValue::from_static("bogus-protocol"),
+        );
+        resp.headers_mut().insert(
+            "x-ordinary-header",
+            axum::http::HeaderValue::from_static("hello"),
+        );
+        resp
     }
 
     let app = axum::Router::new().route("/ws", axum::routing::get(echo_handler));
@@ -330,6 +367,34 @@ async fn ws_roundtrip(
     let len = (resp[1] & 0x7f) as usize;
     let echoed = String::from_utf8_lossy(&resp[2..2 + len]).to_string();
     Ok((status, Some(echoed)))
+}
+
+/// Like `ws_roundtrip`, but returns the raw response text (status line +
+/// headers + whatever body arrived in the same read) verbatim instead of
+/// just the status code -- for tests that need to inspect, or assert the
+/// ABSENCE of, specific response headers or body content. Never completes
+/// a WS frame exchange (irrelevant to what these tests check), so this is
+/// safe to use against both a 101 and a non-101/error reply.
+async fn raw_ws_response(
+    broker: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+) -> Result<String, std::io::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(broker).await?;
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {broker}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    );
+    if let Some(t) = token {
+        req.push_str(&format!("{}: {t}\r\n", kubeclaw_proto::TOKEN_HEADER));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+
+    let mut buf = vec![0u8; 8192];
+    let n = stream.read(&mut buf).await?;
+    Ok(String::from_utf8_lossy(&buf[..n]).to_string())
 }
 
 #[tokio::test]
@@ -653,5 +718,473 @@ async fn a_body_bearing_handshake_is_refused_with_400_before_dialing() {
         hits.load(Ordering::SeqCst),
         0,
         "upstream must never be dialed for a body-bearing handshake"
+    );
+}
+
+// ---------------------------------------------------------------------
+// D3 fix round 1 (spec-review findings #1-#4)
+// ---------------------------------------------------------------------
+
+/// Finding #1 (101 allow-list) + finding #3 (credential/extra-header
+/// leakage): `ws_echo_upstream`'s handler (above) always reflects the
+/// received `Authorization` value back as `x-upstream-secret` and adds an
+/// unrelated `Set-Cookie`, simulating a worst-case leaky/adversarial
+/// upstream. Neither header -- nor the raw stamped-credential string --
+/// may ever reach the workload; only the handshake-confirmation headers
+/// the W6/W7 allow-list actually names may pass.
+#[tokio::test]
+async fn the_101_response_never_leaks_upstream_supplied_extra_headers_or_the_credential() {
+    let (upstream, _hits, _last_auth, cert) = ws_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_ws_broker(upstream, cert, dir.path(), keyring.clone()).await;
+    let token = keyring
+        .mint(
+            "workload-1",
+            "alice",
+            &[CredentialId("ws-up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+    let head = raw_ws_response(broker, "/ws-up/ws", Some(&token))
+        .await
+        .unwrap();
+    let head_lc = head.to_ascii_lowercase();
+
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "expected a 101, got: {head}"
+    );
+    assert!(
+        !head_lc.contains("x-upstream-secret"),
+        "the upstream's extra header must be dropped by the 101 allow-list: {head}"
+    );
+    assert!(
+        !head_lc.contains("set-cookie"),
+        "an unrelated upstream header must be dropped by the 101 allow-list: {head}"
+    );
+    assert!(
+        !head.contains("s3cr3t-ws"),
+        "the stamped credential must never reach the workload: {head}"
+    );
+    // Positive control: the allow-list isn't over-broad -- the handshake-
+    // confirmation headers it's actually supposed to forward are present.
+    assert!(
+        head_lc.contains("sec-websocket-accept"),
+        "the allow-list must still forward the real handshake headers: {head}"
+    );
+    assert!(
+        head_lc.contains("upgrade: websocket"),
+        "the allow-list must still forward the real handshake headers: {head}"
+    );
+}
+
+/// Finding #1 (non-101 filtering) + finding #3 (credential leakage via
+/// the non-101 relay path): `plain_echo_upstream`'s handler (above)
+/// always adds a hop-by-hop `Connection: close`, a `Sec-WebSocket-Protocol`
+/// (WS-specific), and an ordinary `x-ordinary-header` to its reply. The
+/// `ws-non-101` entry is credentialled (stamped, exactly like `ws-up`),
+/// so this also proves the credential never appears in a non-101 relayed
+/// response.
+#[tokio::test]
+async fn a_non_101_relay_strips_hop_by_hop_and_ws_headers_while_an_ordinary_header_passes() {
+    let (plain_upstream, cert) = plain_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let extra_entry = CatalogEntry {
+        id: "ws-non-101".to_string(),
+        destination: Destination::Host {
+            host: local_non_loopback_ipv4().to_string(),
+            port: plain_upstream.port(),
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: Some(SecretRef {
+            kind: "Secret".to_string(),
+            name: "ws-upstream-key".to_string(),
+            key: "token".to_string(),
+        }),
+        websocket: true,
+    };
+    let broker = spawn_ws_broker_with_extra_entries(
+        plain_upstream,
+        vec![cert],
+        dir.path(),
+        keyring.clone(),
+        vec![extra_entry],
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = keyring
+        .mint(
+            "workload-1",
+            "alice",
+            &[CredentialId("ws-non-101".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+    let head = raw_ws_response(broker, "/ws-non-101/ws", Some(&token))
+        .await
+        .unwrap();
+    let head_lc = head.to_ascii_lowercase();
+
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "expected the relayed 200, got: {head}"
+    );
+    assert!(
+        !head_lc.contains("connection:"),
+        "a hop-by-hop response header must be stripped from the relay: {head}"
+    );
+    assert!(
+        !head_lc.contains("sec-websocket-protocol"),
+        "a Sec-WebSocket-* response header must be stripped from the relay: {head}"
+    );
+    assert!(
+        !head.contains("s3cr3t-ws"),
+        "the stamped credential must never appear in a non-101 relayed response: {head}"
+    );
+    // Positive control: the filter isn't over-broad -- an ordinary header
+    // the upstream sent still passes through.
+    assert!(
+        head_lc.contains("x-ordinary-header: hello"),
+        "an ordinary response header must still be relayed: {head}"
+    );
+}
+
+/// Finding #3, the third response shape: an error response body. Stamping
+/// happens (in memory, on the outbound request) before the dial is
+/// attempted, so a dial failure AFTER a successful stamp is the one
+/// scenario that could plausibly leak the just-stamped secret into an
+/// error body if `opaque_error`'s contract (fixed `public_message`, real
+/// detail server-log-only) were ever violated on this path. Points the
+/// entry at a port nothing listens on (dial refused) using a SECRET VALUE
+/// distinct from every other test's, so a false positive from another
+/// test's credential can't hide a leak.
+#[tokio::test]
+async fn a_dial_failure_after_stamping_never_leaks_the_credential_into_the_error_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    std::fs::create_dir_all(dir.path().join("ws-dial-fail-secret")).unwrap();
+    std::fs::write(
+        dir.path().join("ws-dial-fail-secret").join("token"),
+        "s3cr3t-dial-fail-marker",
+    )
+    .unwrap();
+    let dial_fail_entry = CatalogEntry {
+        id: "ws-dial-fail".to_string(),
+        destination: Destination::Host {
+            host: local_non_loopback_ipv4().to_string(),
+            // Port 1 (TCP port assignment, not a real service): nothing
+            // listens there, so the connect attempt is refused promptly
+            // rather than hanging -- mirrors `tests/proxy.rs`'s own
+            // `127.0.0.1:1` convention for simulating a dial failure.
+            port: 1,
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: Some(SecretRef {
+            kind: "Secret".to_string(),
+            name: "ws-dial-fail-secret".to_string(),
+            key: "token".to_string(),
+        }),
+        websocket: true,
+    };
+    // Reuses `ws_echo_upstream` only so `spawn_ws_broker_with_extra_entries`
+    // has a cert to trust and a (never-dialed-by-this-test) first entry --
+    // the entry under test here is `ws-dial-fail`, which never reaches it.
+    let (upstream, _hits, _last_auth, cert) = ws_echo_upstream().await;
+    let broker = spawn_ws_broker_with_extra_entries(
+        upstream,
+        vec![cert],
+        dir.path(),
+        keyring.clone(),
+        vec![dial_fail_entry],
+        Duration::from_millis(300),
+    )
+    .await;
+    let token = keyring
+        .mint(
+            "workload-1",
+            "alice",
+            &[CredentialId("ws-dial-fail".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+    let head = raw_ws_response(broker, "/ws-dial-fail/ws", Some(&token))
+        .await
+        .unwrap();
+
+    assert!(
+        head.starts_with("HTTP/1.1 502"),
+        "expected a 502 (dial failure), got: {head}"
+    );
+    assert!(
+        !head.contains("s3cr3t-dial-fail-marker"),
+        "the stamped-but-never-sent credential must never leak into the error body: {head}"
+    );
+    assert!(
+        head.contains("upstream request failed"),
+        "expected opaque_error's fixed public message, got: {head}"
+    );
+}
+
+/// Finding #2 (W9): the open/close audit-line pair's actual content --
+/// not just the HTTP status the caller observed -- using `tests/proxy.rs`'s
+/// established `LOG_LINES` pattern (snapshot the length before, assert on
+/// only the lines appended since).
+#[tokio::test]
+async fn ws_open_and_close_audit_lines_carry_the_required_fields() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, _hits, _last_auth, cert) = ws_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_ws_broker(upstream, cert, dir.path(), keyring.clone()).await;
+    let token = keyring
+        .mint(
+            "workload-1",
+            "alice-ws-audit",
+            &[CredentialId("ws-up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    // `upstream.port()` is freshly, randomly assigned per test (this
+    // file's own `ws_echo_upstream` binds an ephemeral port each call),
+    // so this dest string disambiguates this test's own lines from any
+    // other concurrently-running test's -- same purpose as
+    // `tests/proxy.rs`'s own hand-picked MARKER_* constants.
+    let dial_addr = format!("{}:{}", local_non_loopback_ipv4(), upstream.port());
+
+    let (status, echoed) = ws_roundtrip(broker, "/ws-up/ws", Some(&token))
+        .await
+        .unwrap();
+    assert_eq!(status, 101);
+    assert_eq!(echoed.as_deref(), Some("hi"));
+
+    let open_lines: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        open_lines.contains("tunnel_audit event=ws"),
+        "missing the ws open event: {open_lines}"
+    );
+    assert!(
+        open_lines.contains("principal=alice-ws-audit"),
+        "missing principal: {open_lines}"
+    );
+    assert!(
+        open_lines.contains("entry=ws-up"),
+        "missing entry: {open_lines}"
+    );
+    assert!(
+        open_lines.contains(&format!("dest={dial_addr}")),
+        "missing resolved destination: {open_lines}"
+    );
+    assert!(
+        open_lines.contains("decision=allowed"),
+        "missing decision: {open_lines}"
+    );
+
+    // The close line is written from the spawned copy task, asynchronous
+    // with `ws_roundtrip`'s own TCP stream dropping -- poll for it.
+    let mut close_line = String::new();
+    for _ in 0..100 {
+        let joined: String = kubeclaw_broker::proxy::LOG_LINES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()[lines_before..]
+            .join("\n");
+        if joined.contains("event=close") && joined.contains(&dial_addr) {
+            close_line = joined;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        close_line.contains("event=close"),
+        "timed out waiting for the ws close audit line"
+    );
+    assert!(
+        close_line.contains(&format!("dest={dial_addr}")),
+        "missing dest on the close line: {close_line}"
+    );
+    assert!(
+        close_line.contains("bytes_sent="),
+        "missing bytes_sent: {close_line}"
+    );
+    assert!(
+        close_line.contains("bytes_received="),
+        "missing bytes_received: {close_line}"
+    );
+    assert!(
+        close_line.contains("duration_ms="),
+        "missing duration_ms: {close_line}"
+    );
+}
+
+/// Finding #2 (W9): the refusal paths' audit lines, checked for real
+/// content (not just the HTTP status) -- the opt-in gate and the
+/// missing-token gate each produce exactly one `decision=denied` line.
+#[tokio::test]
+async fn ws_refusal_paths_produce_denied_audit_lines() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, _hits, _last_auth, cert) = ws_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_ws_broker(upstream, cert, dir.path(), keyring.clone()).await;
+
+    let (status, _) = ws_roundtrip(broker, "/ws-not-opted-in/ws", None)
+        .await
+        .unwrap();
+    assert_eq!(status, 403);
+
+    let (status, _) = ws_roundtrip(broker, "/ws-up/ws", None).await.unwrap();
+    assert_eq!(status, 401);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("entry=ws-not-opted-in") && logged.contains("decision=denied"),
+        "missing the opt-in gate's denial line: {logged}"
+    );
+    assert!(
+        logged.contains("entry=ws-up") && logged.contains("decision=denied"),
+        "missing the missing-token gate's denial line: {logged}"
+    );
+}
+
+/// Finding #4: spawns a broker whose catalog carries an entry built
+/// directly in Rust, bypassing `Catalog::from_json`'s W3 schema gate
+/// entirely -- so `handle`'s own defense-in-depth `Destination::Host`
+/// re-check (Spec delta 1) gets exercised directly by a `Range`/
+/// `Tunnel`-shaped entry that (incorrectly) carries `websocket: true`,
+/// rather than relying only on "the schema would have rejected this at
+/// catalog-load time" (Task 2's own, separate coverage).
+async fn spawn_recheck_test_broker(
+    entries: Vec<CatalogEntry>,
+    internal_ranges: Vec<ipnet::Ipv4Net>,
+) -> SocketAddr {
+    let catalog = Catalog { entries }
+        .into_servable(&internal_ranges, None)
+        .unwrap();
+    let state = Arc::new(AppState {
+        catalog,
+        keyring: KeyRing::generate("k1"),
+        secrets: Arc::new(FileSecretStore {
+            base_dir: std::env::temp_dir(),
+        }),
+        http: kubeclaw_broker::proxy::hardened_client_builder(&[], None)
+            .build()
+            .unwrap(),
+        internal_ranges,
+        api_server: None,
+        resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
+        tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        tunnel_idle_timeout: Duration::from_millis(300),
+        ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        ws_tls_config: client_config_with_roots(rustls::RootCertStore::empty()),
+    });
+    let router = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
+        )
+        .await;
+    });
+    addr
+}
+
+/// Points `tunnel_host`/`tunnel_port` at a REAL, WS-capable upstream (the
+/// same kind of address an opted-in `Host` entry would use) so the
+/// mutation check on this guard has something real to detect: if the
+/// re-check were removed, this entry would behave exactly like a normal
+/// opted-in `Host` entry and get a 101. Positive control: every other test
+/// in this file (all against genuine `Host` entries) proves the WS branch
+/// itself works when the destination really is `Host`.
+#[tokio::test]
+async fn a_tunnel_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_recheck() {
+    let (upstream, hits, _last_auth, _cert) = ws_echo_upstream().await;
+    let entry = CatalogEntry {
+        id: "ws-tunnel".to_string(),
+        destination: Destination::Tunnel {
+            tunnel_host: local_non_loopback_ipv4().to_string(),
+            tunnel_port: upstream.port(),
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+        websocket: true,
+    };
+    let broker = spawn_recheck_test_broker(vec![entry], vec![]).await;
+
+    let (status, _) = ws_roundtrip(broker, "/ws-tunnel/ws", None).await.unwrap();
+
+    assert_eq!(
+        status, 403,
+        "a Tunnel-shaped entry must never take the WS branch, even with websocket: true"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "upstream must never be dialed"
+    );
+}
+
+/// Same defense-in-depth property, for a `Range`-shaped entry.
+#[tokio::test]
+async fn a_range_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_recheck() {
+    let entry = CatalogEntry {
+        id: "ws-range".to_string(),
+        destination: Destination::Range {
+            cidr: "198.51.100.0/24".to_string(),
+            ports: vec![443],
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+        websocket: true,
+    };
+    let broker =
+        spawn_recheck_test_broker(vec![entry], vec!["203.0.113.0/24".parse().unwrap()]).await;
+
+    let (status, _) = ws_roundtrip(broker, "/ws-range/198.51.100.5:443/ws", None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        status, 403,
+        "a Range-shaped entry must never take the WS branch, even with websocket: true"
     );
 }
