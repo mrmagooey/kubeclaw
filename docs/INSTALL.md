@@ -292,7 +292,7 @@ to happen first):
 cat > /tmp/unverified-ceiling.json <<'EOF'
 {"permissions": [{"verb": "invoke", "resource": "tool:web_search"}]}
 EOF
-kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json --token "$KUBECLAW_ADMIN_TOKEN"
+kubeclaw-admin role put unverified-ceiling --file /tmp/unverified-ceiling.json
 ```
 
 This is a **desired-state** replace (`PUT`), not additive — if you widen
