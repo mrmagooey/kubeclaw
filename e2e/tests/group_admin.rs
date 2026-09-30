@@ -185,12 +185,7 @@ fn group_membership_via_the_cli_gates_a_tool_invocation_end_to_end() -> Result<(
     let (ok, admin_token, stderr) = run_admin_cli(
         &admin_binary,
         &admin_addr,
-        &[
-            "login",
-            "--username",
-            &admin_username,
-            "--password-stdin",
-        ],
+        &["login", "--username", &admin_username, "--password-stdin"],
         Some(&format!("{admin_password}\n")),
     )?;
     if !ok {

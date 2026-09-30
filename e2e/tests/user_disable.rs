@@ -63,7 +63,9 @@ struct UsersCleanup {
 impl Drop for UsersCleanup {
     fn drop(&mut self) {
         for username in &self.usernames {
-            let _ = psql_scalar(&format!(r#"DELETE FROM "user" WHERE username = '{username}'"#));
+            let _ = psql_scalar(&format!(
+                r#"DELETE FROM "user" WHERE username = '{username}'"#
+            ));
         }
     }
 }
@@ -151,7 +153,11 @@ fn disabling_the_fixture_user_refuses_its_next_turn_and_enabling_restores_a_real
         .timeout(Duration::from_secs(60))
         .send()
         .context("POST /message (before disable) failed")?;
-    assert!(before.status().is_success(), "channel-http returned {}", before.status());
+    assert!(
+        before.status().is_success(),
+        "channel-http returned {}",
+        before.status()
+    );
     let before_body = before.text().context("reading before-disable SSE body")?;
     let before_events = parse_sse_events(&before_body);
     let before_done = before_events
@@ -204,7 +210,9 @@ fn disabling_the_fixture_user_refuses_its_next_turn_and_enabling_restores_a_real
         "channel-http returned {}",
         after_disable.status()
     );
-    let after_disable_body = after_disable.text().context("reading while-disabled SSE body")?;
+    let after_disable_body = after_disable
+        .text()
+        .context("reading while-disabled SSE body")?;
     let after_disable_events = parse_sse_events(&after_disable_body);
     let after_disable_done = after_disable_events
         .last()
@@ -252,7 +260,9 @@ fn disabling_the_fixture_user_refuses_its_next_turn_and_enabling_restores_a_real
         "channel-http returned {}",
         after_enable.status()
     );
-    let after_enable_body = after_enable.text().context("reading after-enable SSE body")?;
+    let after_enable_body = after_enable
+        .text()
+        .context("reading after-enable SSE body")?;
     let after_enable_events = parse_sse_events(&after_enable_body);
     let after_enable_done = after_enable_events
         .last()

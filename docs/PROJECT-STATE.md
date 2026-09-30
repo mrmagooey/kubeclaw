@@ -1,6 +1,6 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-28. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-09-29. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
@@ -89,7 +89,8 @@ Plus a follow-up that shaped the whole security design:
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
 | **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
 | **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
-| **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **On branch `gap/attachments`, pending the e2e gate and merge** |
+| **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
 
 ### Current numbers
 
@@ -154,9 +155,24 @@ Plus a follow-up that shaped the whole security design:
   - Deleting `broker-dns-ingress` makes the non-broker-query negative fail; it passes again after restore.
   - Pointing the broker back at `restricted-dns` makes `external-echo` fail; it passes again after restore.
   - The I10 resolver-filter mutation was run at integration level (`crates/broker/tests/proxy.rs`: removing the `dns_resolver` hook turns the `localhost` denial into 200), reproduced independently by three reviewers, and not rebuilt into a live broker image.
-- **New with the attachments milestone (`gap/attachments`): `[PLACEHOLDER — controller
-  to fill in the real workspace/e2e counts and commit SHA after this branch's
-  e2e gate; do not merge with this line still present]`.**
+- **Combined gate: attachments + admin batch 2 (2026-09-29, `gap/final-2`
+  @ `07edccea`):** **1274 workspace tests** pass across 92 binaries, 0
+  failing and 2 ignored. The first run gave 1270/4:
+  - Three failures were test-harness bugs the merge exposed. The channel
+    conformance harness didn't set the now-required
+    `KUBECLAW_BLOB_BASE_URL`. The admin-timeout positive control used a full
+    argon2 login under a 300ms budget.
+  - One failure was a full disk (Postgres "No space left on device").
+  - All four passed on rerun after the fixes (`7fa7c6a7`) and freeing disk
+    space.
+
+  **68 e2e tests** across 20 suites, all passing on a fresh cluster. Newly
+  added: `attachments` (4: image turn, audio via `on_attachment`, the A10
+  negative, T1-can/T3-cannot reach :9001), `audit_admin` (1), `user_disable`
+  (1). The first run gave 67/68. The A10 negative asserted exact equality
+  against channel-http's `Error { code, message }` rendering of a turn
+  error; the product behaviour was already correct. After fixing the
+  assertion, the suite passed 4/4.
 
 ---
 
