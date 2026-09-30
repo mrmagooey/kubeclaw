@@ -418,6 +418,24 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// The real production `Router` -- factored out of `main` (final-review fix,
+/// I1) so a test can exercise the SAME layer stack `main` serves with,
+/// specifically the `/message` route's `DefaultBodyLimit::max(8 MiB)` (A12).
+/// Every pre-existing test that calls `post_message` directly as a bare fn
+/// bypasses this entirely; a test that wants to prove the raised body limit
+/// itself must go through this fn via `tower::ServiceExt::oneshot`, not
+/// reconstruct an equivalent-looking `Router` of its own that could drift
+/// from what `main` actually serves.
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route(
+            "/message",
+            post(post_message).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/healthz", get(healthz))
+        .with_state(state)
+}
+
 async fn post_message(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MessageRequest>,
@@ -700,13 +718,7 @@ async fn main() {
         http: reqwest::Client::new(),
     });
 
-    let app = Router::new()
-        .route(
-            "/message",
-            post(post_message).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
-        )
-        .route("/healthz", get(healthz))
-        .with_state(state);
+    let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&cfg.http_bind).await.unwrap();
     // Report the address actually bound, as a single stable stdout line,
@@ -1125,6 +1137,101 @@ mod tests {
         assert!(
             retried.is_ok(),
             "a retried key must replay the cached failure text via the SSE path, not error again"
+        );
+    }
+
+    // ---- final-review I1 fix: real Router + layer stack coverage ----
+    //
+    // Every test above calls `post_message` directly as a bare fn, which
+    // never exercises the `/message` route's `DefaultBodyLimit::max(8 MiB)`
+    // layer (A12, spec §6's "also through channel-http's `/message`, to
+    // prove the raised body limit"). These two go through `build_router` --
+    // the exact fn `main` calls -- via `tower::ServiceExt::oneshot`, so a
+    // regression that drops the layer, moves it to the wrong route, or
+    // shrinks the constant would fail these, not just a body-size unit
+    // test against a bare struct.
+
+    fn oversized_message_request_body(raw_attachment_bytes: usize) -> String {
+        use base64::Engine;
+        let raw = vec![7u8; raw_attachment_bytes];
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        serde_json::json!({
+            "user": "u1",
+            "conversation": "c1",
+            "text": "hi",
+            "idempotency_key": "k-router",
+            "attachments": [{"mime": "image/png", "data_base64": data_b64}],
+        })
+        .to_string()
+    }
+
+    /// Positive control for the 413 test below: a body between axum's stock
+    /// 2 MiB default (which this exact body would fail under) and the new 8
+    /// MiB ceiling must be accepted -- i.e. this proves the raised limit is
+    /// actually wired onto the real route, not merely that the 413 case
+    /// still 413s (which an entirely MISSING layer would also satisfy).
+    #[tokio::test]
+    async fn router_accepts_a_message_body_between_2_and_8_mib_through_the_real_layer_stack() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/blobs"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "uri": "blob:sha256:big", "mime": "image/png", "size": 2_000_000, "sha256": "big",
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _outbox_rx) = test_state(server.uri(), &dir);
+        let router = build_router(state);
+
+        // 2 MiB raw -> ~2.67 MiB base64 (4/3 inflation) plus a little JSON
+        // envelope -- over axum's 2 MiB stock default, comfortably under
+        // the new 8 MiB ceiling.
+        let body = oversized_message_request_body(2 * 1024 * 1024);
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "test body must itself exceed axum's stock 2 MiB default to be a meaningful positive control"
+        );
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/message")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "a body between 2 and 8 MiB must be accepted by the real route's layer stack"
+        );
+    }
+
+    #[tokio::test]
+    async fn router_rejects_a_message_body_over_8_mib_with_413() {
+        let server = wiremock::MockServer::start().await; // no mocks: must never be reached
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _outbox_rx) = test_state(server.uri(), &dir);
+        let router = build_router(state);
+
+        // 7 MiB raw -> ~9.33 MiB base64, safely over the 8 MiB ceiling
+        // regardless of the surrounding JSON envelope's own overhead.
+        let body = oversized_message_request_body(7 * 1024 * 1024);
+        assert!(body.len() > 8 * 1024 * 1024);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/message")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "a body over the ceiling must be rejected by the layer before ever reaching the \
+             handler, so no upload attempt should ever leave this process"
         );
     }
 
