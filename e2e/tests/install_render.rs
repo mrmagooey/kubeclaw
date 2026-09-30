@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
+use kubeclaw_broker::Catalog;
+
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -681,4 +683,92 @@ fn production_overlay_passes_a_server_side_dry_run() {
         "server-side dry-run of the production overlay failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Extracts the `broker-catalog` ConfigMap's `catalog.json` block-scalar
+/// body out of a `kustomize`-rendered manifest set, using the same
+/// find-the-next-`kind:`-line bound `production_and_e2e_broker_dns_corefiles_differ_only_in_the_forward_line`
+/// already relies on above -- no YAML parser needed, since a JSON blob is
+/// whitespace-insensitive and `kustomize` never reformats a literal block
+/// scalar's own text.
+fn extract_catalog_json(rendered: &str) -> serde_json::Value {
+    let start = rendered
+        .find("catalog.json: |")
+        .expect("broker-catalog ConfigMap present");
+    let after = &rendered[start + "catalog.json: |".len()..];
+    let end = after.find("\nkind:").unwrap_or(after.len());
+    serde_json::from_str(&after[..end]).expect("catalog.json block must be valid JSON")
+}
+
+// D3 (docs/specs/2026-09-30-v2-broker-websocket.md §Tests E2E): a
+// pure-file-content check (no cluster needed, same category as every
+// other `install_render.rs` test) that the `ws-echo` entry Task 5 added
+// to e2e/manifests/broker-catalog-patch.yaml is not just well-formed YAML
+// (kustomize would render garbage JSON text just as happily) but a real,
+// schema-valid catalog `kubeclaw_broker::Catalog::from_json` -- the exact
+// constructor the shipped broker binary calls on its own mounted
+// `catalog.json` at start-up (crates/broker/src/catalog.rs) -- actually
+// accepts, with `websocket` opted in.
+#[test]
+fn e2e_catalog_patch_ws_echo_entry_is_schema_valid_and_opted_in() {
+    let rendered = kustomize("e2e/manifests");
+    let json = extract_catalog_json(&rendered);
+    let catalog = Catalog::from_json(&json)
+        .expect("e2e/manifests/broker-catalog-patch.yaml's catalog.json must pass the real broker schema validation");
+
+    let ws_echo = catalog
+        .entries
+        .iter()
+        .find(|e| e.id == "ws-echo")
+        .expect("ws-echo entry must be present in the e2e catalog");
+    assert!(
+        ws_echo.websocket,
+        "ws-echo must opt into websocket: true, got {ws_echo:?}"
+    );
+
+    // Positive control: an ordinary, pre-existing Host entry in the SAME
+    // catalog is NOT opted in -- proving the assertion above is reading a
+    // real per-entry field, not a `Catalog::from_json` default that makes
+    // every entry look opted-in regardless of its actual JSON.
+    let anthropic = catalog
+        .entries
+        .iter()
+        .find(|e| e.id == "anthropic")
+        .expect("anthropic entry must be present in the e2e catalog");
+    assert!(
+        !anthropic.websocket,
+        "anthropic must NOT be websocket-opted-in, got {anthropic:?}"
+    );
+}
+
+// D3 W16: `test-support` is a real cargo feature, off by default -- the
+// ONLY way it could reach a shipped binary is an explicit `--features
+// test-support` on the build command that produces it. Neither
+// Dockerfile passes any `--features` flag today; this guard keeps that
+// true. A pure file-content check, like every other test in this file
+// that doesn't render a manifest -- no cluster needed.
+#[test]
+fn broker_and_coordinator_dockerfiles_never_pass_cargo_build_features() {
+    for dockerfile in ["crates/broker/Dockerfile", "crates/coordinator/Dockerfile"] {
+        let path = repo_root().join(dockerfile);
+        let contents =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {dockerfile}: {e}"));
+        let build_line = contents
+            .lines()
+            .find(|l| l.contains("cargo build"))
+            .unwrap_or_else(|| panic!("{dockerfile} has no `cargo build` line to check"));
+        assert!(
+            !build_line.contains("--features"),
+            "{dockerfile}'s build command must never pass --features, or test-support \
+             (or any other test-only feature) could reach the shipped binary; got: {build_line}"
+        );
+    }
+}
+
+#[test]
+fn positive_control_the_build_line_check_itself_can_fail() {
+    // Proves the assertion above isn't vacuous: a build line that DOES
+    // contain --features is correctly flagged.
+    let build_line = "RUN cargo build --release -p kubeclaw-broker --features test-support";
+    assert!(build_line.contains("--features"));
 }

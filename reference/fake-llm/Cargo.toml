@@ -20,7 +20,7 @@ name = "fake-llm"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,3 +32,10 @@ base64 = "0.22"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# D3: a real client-side WS round trip against `/ws-echo` (unlike every
+# other route here, `oneshot` alone cannot drive an upgrade -- it never
+# actually switches the connection's protocol). Already resolved at this
+# exact version in Cargo.lock (axum's own `ws` feature pulls it in
+# server-side); pinning it here just adds a client-side dev use of the
+# same dependency, not a new one.
+tokio-tungstenite = "0.24"

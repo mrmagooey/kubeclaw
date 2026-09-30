@@ -47,6 +47,7 @@
 //!   text don't interfere with each other.
 
 use axum::{
+    extract::ws::{Message, WebSocketUpgrade},
     extract::State,
     http::{HeaderMap, StatusCode},
     response::sse::{Event, Sse},
@@ -599,6 +600,38 @@ async fn debug_headers(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "headers": state.last_headers.lock().unwrap().clone() }))
 }
 
+/// D3 (docs/specs/2026-09-30-v2-broker-websocket.md §Tests E2E): a plain
+/// echo WS upstream, standing in for a real WS-speaking provider so the
+/// e2e suite can drive a real upgrade through the live broker. Records
+/// the handshake's headers onto the SAME `last_headers`/`GET
+/// /debug/headers` surface `messages` already uses, so a test can confirm
+/// the broker's stamped credential -- not the workload's own token header
+/// -- is what fake-llm actually saw, with no new debug route needed.
+async fn ws_echo(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    *state.last_headers.lock().unwrap() = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                v.to_str().unwrap_or("<non-utf8>").to_string(),
+            )
+        })
+        .collect();
+    ws.on_upgrade(|mut socket| async move {
+        while let Some(Ok(msg)) = socket.recv().await {
+            if let Message::Text(text) = msg {
+                if socket.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
 async fn messages(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -643,6 +676,7 @@ pub fn app() -> Router {
         .route("/v1/messages", post(messages))
         .route("/healthz", get(healthz))
         .route("/debug/headers", get(debug_headers))
+        .route("/ws-echo", get(ws_echo))
         .with_state(AppState::default())
 }
 
