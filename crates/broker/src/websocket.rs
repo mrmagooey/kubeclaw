@@ -1,17 +1,28 @@
 //! WS upgrade stamping (spec §5.1; D3, docs/specs/2026-09-30-v2-broker-websocket.md).
-//! This file's TLS/dial half (W13/W16/W17) lands first; `is_websocket_upgrade`
-//! and `handle` (the BrokerService::call branch body) are added in the
-//! next task.
+//! This file's TLS/dial half (W13/W16/W17) landed first; `is_websocket_upgrade`
+//! and `handle` below (the `BrokerService::call` branch body, D3 Task 4)
+//! are what actually wire this module into the broker's request dispatch.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use http_body_util::Empty;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-use crate::catalog::UpstreamScheme;
+use crate::catalog::{Destination, UpstreamScheme};
+use crate::connect::{
+    audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, resolve_and_check, TunnelConcurrency,
+};
+use crate::proxy::{opaque_error, stamp_credential, AppState};
+use kubeclaw_proto::TOKEN_HEADER;
 
 /// D3 W13: the `Host[:port]` header value rebuilt from the catalog
 /// entry's own configured hostname -- never from the workload's request,
@@ -19,12 +30,6 @@ use crate::catalog::UpstreamScheme;
 /// scheme's conventional default (443 for wss/https, 80 for ws/http),
 /// matching ordinary browser WS-client behavior and RFC 7230 §5.4's
 /// "MAY be omitted ... if the default port is used" allowance.
-// ponytail: only this file's own unit tests call host_header_value today --
-// Task 4's websocket::handle is its real (in-crate) caller. #[allow(dead_code)]
-// avoids a warning on the production (non-test) build in the meantime,
-// rather than making this pub (which would silence the lint for the wrong
-// reason: it's still not meant to be called from outside this crate).
-#[allow(dead_code)]
 pub(crate) fn host_header_value(host: &str, port: u16, scheme: UpstreamScheme) -> String {
     let is_default = match scheme {
         UpstreamScheme::Https => port == 443,
@@ -190,11 +195,6 @@ impl AsyncWrite for WsUpstreamStream {
 /// bypass certificate validation entirely, regardless of the
 /// `test-support` feature. `tests/websocket_dial.rs` reaches it only
 /// through the `test_support` module below.
-// ponytail: only this file's own unit tests + the test_support re-export
-// call dial_upstream today -- Task 4's websocket::handle is its real
-// (in-crate) caller. #[allow(dead_code)] avoids a warning on the
-// production (non-test, non-test-support) build in the meantime.
-#[allow(dead_code)]
 pub(crate) async fn dial_upstream(
     addr: SocketAddr,
     host: &str,
@@ -251,6 +251,385 @@ pub mod test_support {
     }
 }
 
+/// D3 W14: the gate `BrokerService::call` checks before axum's `Router`
+/// (and therefore its extractor stack) ever sees the request -- mirrors
+/// `connect::is_connect`'s role exactly. Deliberately strict (GET +
+/// all four headers) rather than "any Upgrade-ish header": anything
+/// failing this gate falls through to the ordinary `proxy_handler` path,
+/// which Task 1 (W15) independently hardened against exactly this kind
+/// of request, so there is no unguarded middle ground between the two.
+pub(crate) fn is_websocket_upgrade(req: &Request) -> bool {
+    if req.method() != Method::GET {
+        return false;
+    }
+    let headers = req.headers();
+    let upgrade_is_websocket = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let connection_has_upgrade = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    let version_is_13 = headers
+        .get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok())
+        == Some("13");
+    let has_key = headers.get("sec-websocket-key").is_some();
+    upgrade_is_websocket && connection_has_upgrade && version_is_13 && has_key
+}
+
+fn plain_response(status: StatusCode, msg: &'static str) -> Response {
+    (status, msg).into_response()
+}
+
+/// D3: the branch body, reached only via `BrokerService::call` (never
+/// through the axum `Router`), so `hyper::upgrade::on(req)` below still
+/// has an intact `OnUpgrade` to take -- same precondition `connect::handle`
+/// relies on (see that function's own doc comment).
+pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
+    // W14: reject a body before dialing anything -- this branch runs
+    // ahead of axum's Router, so it never gets DefaultBodyLimit for free.
+    let has_body = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+        || req.headers().contains_key(header::TRANSFER_ENCODING);
+    if has_body {
+        return plain_response(
+            StatusCode::BAD_REQUEST,
+            "websocket handshake must not carry a body",
+        );
+    }
+
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+
+    let Some((entry, upstream_path)) = state.catalog.route(uri.path()) else {
+        return plain_response(StatusCode::NOT_FOUND, "no catalog entry for this path");
+    };
+    let entry_id = entry.id.clone();
+
+    // Spec delta 1: defense in depth alongside the schema-level Host-only
+    // gate (W3) -- refuses even a directly-constructed, non-schema-validated
+    // Catalog carrying websocket: true on a non-Host entry.
+    let Destination::Host {
+        host: dial_host,
+        port: dial_port,
+    } = &entry.destination
+    else {
+        audit_tunnel("ws", "anonymous", &entry_id, uri.path(), "denied", "-");
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "entry '{entry_id}' is not a Host destination; websocket upgrades are Host-only"
+            ),
+            "destination not allowed",
+        );
+    };
+    let dial_host = dial_host.clone();
+    let dial_port = *dial_port;
+
+    if !entry.websocket {
+        audit_tunnel("ws", "anonymous", &entry_id, &dial_host, "denied", "-");
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!("entry '{entry_id}' has not opted into websocket upgrades"),
+            "destination not allowed",
+        );
+    }
+
+    // Token verification -- same shape as proxy_handler's (proxy.rs),
+    // scoped down here since websocket entries always require auth_required()
+    // to be checked the identical way (a websocket entry may still have no
+    // credential_ref -- auth_required() is credential_ref.is_some(), exactly
+    // as for an ordinary Host entry).
+    let mut principal: Option<String> = None;
+    if entry.auth_required() {
+        let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+            audit_tunnel("ws", "anonymous", &entry_id, &dial_host, "denied", "-");
+            return plain_response(StatusCode::UNAUTHORIZED, "missing capability token");
+        };
+        let claims = match state.keyring.verify(token) {
+            Ok(c) => c,
+            Err(e) => {
+                audit_tunnel("ws", "anonymous", &entry_id, &dial_host, "denied", "-");
+                return opaque_error(
+                    StatusCode::UNAUTHORIZED,
+                    format!("token verification failed: {e}"),
+                    "invalid token",
+                );
+            }
+        };
+        if !claims.creds.iter().any(|c| c == &entry_id) {
+            audit_tunnel("ws", &claims.sub, &entry_id, &dial_host, "denied", "-");
+            return opaque_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "token for workload '{}' does not authorize credential '{}'",
+                    claims.workload, entry_id
+                ),
+                "credential not authorized",
+            );
+        }
+        principal = Some(claims.sub);
+    }
+    let principal = principal.unwrap_or_else(|| "anonymous".to_string());
+
+    // I10/T4/T5 parity: resolve + deny-list check, reusing the exact
+    // Tunnel pattern rather than reqwest's FilteringResolver (reqwest is
+    // not in the loop on this path at all).
+    let dial_addr = match resolve_and_check(
+        state.resolver.as_ref(),
+        &dial_host,
+        dial_port,
+        &state.internal_ranges,
+        state.api_server,
+    )
+    .await
+    {
+        Ok(addr) => addr,
+        Err(err) => {
+            audit_tunnel(
+                "ws",
+                &principal,
+                &entry_id,
+                &dial_host,
+                "denied",
+                err.reason(),
+            );
+            return opaque_error(
+                StatusCode::FORBIDDEN,
+                format!("entry '{entry_id}': destination rejected"),
+                "destination not allowed",
+            );
+        }
+    };
+
+    let Some(permit) = TunnelConcurrency::try_acquire(&state.ws_concurrency, &entry_id) else {
+        audit_tunnel(
+            "ws",
+            &principal,
+            &entry_id,
+            &dial_addr.to_string(),
+            "denied",
+            "-",
+        );
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many open websocket pipes for this entry",
+        );
+    };
+
+    // Credential stamping -- reuses proxy_handler's stamp_credential
+    // unmodified. A WS handshake has no body; the Header position (the
+    // only one W5 allows for a websocket entry) never touches it anyway.
+    let mut out_headers = headers.clone();
+    out_headers.remove(header::HOST);
+    out_headers.remove(TOKEN_HEADER);
+    out_headers.remove(header::AUTHORIZATION);
+    if let Some(secret_ref) = &entry.credential_ref {
+        let mut empty_body = axum::body::Bytes::new();
+        if let Err(resp) = stamp_credential(
+            entry,
+            secret_ref,
+            &*state.secrets,
+            &mut empty_body,
+            &mut out_headers,
+        ) {
+            audit_tunnel(
+                "ws",
+                &principal,
+                &entry_id,
+                &dial_addr.to_string(),
+                "denied",
+                "-",
+            );
+            return resp;
+        }
+    }
+    out_headers.insert(
+        header::HOST,
+        HeaderValue::from_str(&host_header_value(&dial_host, dial_port, entry.scheme)).expect(
+            "host[:port] built from validated catalog/dial data is always a valid header value",
+        ),
+    );
+
+    let stream = match dial_upstream(
+        dial_addr,
+        &dial_host,
+        entry.scheme,
+        state.ws_tls_config.clone(),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            audit_tunnel(
+                "ws",
+                &principal,
+                &entry_id,
+                &dial_addr.to_string(),
+                "denied",
+                "-",
+            );
+            return opaque_error(
+                StatusCode::BAD_GATEWAY,
+                format!("dialing entry '{entry_id}' failed: {e:?}"),
+                "upstream request failed",
+            );
+        }
+    };
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
+        .handshake::<_, Empty<axum::body::Bytes>>(io)
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            audit_tunnel(
+                "ws",
+                &principal,
+                &entry_id,
+                &dial_addr.to_string(),
+                "denied",
+                "-",
+            );
+            return opaque_error(
+                StatusCode::BAD_GATEWAY,
+                format!("handshake with entry '{entry_id}' failed: {e:?}"),
+                "upstream request failed",
+            );
+        }
+    };
+    tokio::spawn(conn.with_upgrades());
+
+    let mut path_and_query = upstream_path.clone();
+    if let Some(q) = uri.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+    let mut builder = hyper::Request::builder()
+        .method(Method::GET)
+        .uri(path_and_query);
+    for (name, value) in out_headers.iter() {
+        builder = builder.header(name, value);
+    }
+    let upstream_req = builder
+        .body(Empty::new())
+        .expect("a GET with validated headers and an empty body always builds");
+
+    let mut upstream_resp = match sender.send_request(upstream_req).await {
+        Ok(r) => r,
+        Err(e) => {
+            audit_tunnel(
+                "ws",
+                &principal,
+                &entry_id,
+                &dial_addr.to_string(),
+                "denied",
+                "-",
+            );
+            return opaque_error(
+                StatusCode::BAD_GATEWAY,
+                format!("upstream handshake request to entry '{entry_id}' failed: {e:?}"),
+                "upstream request failed",
+            );
+        }
+    };
+
+    if upstream_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        // W6: not a denial -- the upstream answered normally (a
+        // different subprotocol requirement, or the route doesn't
+        // support WS at all). Relay it as an ordinary response.
+        audit_tunnel(
+            "ws",
+            &principal,
+            &entry_id,
+            &dial_addr.to_string(),
+            "relayed",
+            "-",
+        );
+        let status = upstream_resp.status();
+        let mut resp_builder = Response::builder().status(status);
+        for (name, value) in upstream_resp.headers().iter() {
+            resp_builder = resp_builder.header(name, value);
+        }
+        let body_bytes = http_body_util::BodyExt::collect(upstream_resp.into_body())
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        return resp_builder
+            .body(Body::from(body_bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    // W7: pass the upstream's handshake-confirmation headers through
+    // byte-for-byte (Sec-WebSocket-Accept/Protocol/Extensions) -- never
+    // recomputed, never inspected beyond forwarding.
+    let mut resp101 = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for (name, value) in upstream_resp.headers().iter() {
+        resp101 = resp101.header(name, value);
+    }
+
+    audit_tunnel(
+        "ws",
+        &principal,
+        &entry_id,
+        &dial_addr.to_string(),
+        "allowed",
+        "-",
+    );
+
+    let workload_upgrade = hyper::upgrade::on(req);
+    let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+    let idle_timeout = state.tunnel_idle_timeout;
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let (client_upgraded, upstream_upgraded) =
+            match tokio::try_join!(workload_upgrade, upstream_upgrade) {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+        let mut client_io = hyper_util::rt::TokioIo::new(client_upgraded);
+        let mut upstream_io = hyper_util::rt::TokioIo::new(upstream_upgraded);
+        let (sent, received) =
+            copy_with_idle_timeout(&mut client_io, &mut upstream_io, idle_timeout).await;
+        drop(permit);
+        audit_tunnel_close(
+            &principal,
+            &entry_id,
+            &dial_addr.to_string(),
+            sent,
+            received,
+            started.elapsed().as_millis(),
+        );
+    });
+
+    resp101
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// Note: the credential-position match at stamp time deliberately does not
+// special-case `CredentialPosition::Body`/`Basic` here beyond what
+// `stamp_credential` itself does -- Task 2's catalog-load validation (W5)
+// already guarantees a `websocket: true` entry can never carry
+// `position: body`/`basic` for anything that reached `from_json`; the
+// defense-in-depth case (a directly-constructed `Catalog`) would still
+// route through `stamp_credential`'s existing `Body`/`Basic` branches
+// correctly (they just wouldn't have a meaningful `body` to stamp into,
+// since `empty_body` is always empty on this path) -- not a security gap,
+// since `Header` is the only position this path is specified to support,
+// and a body-less `Body`-position stamp just produces an oddly-empty form
+// body forwarded to an upstream that will reject it as malformed, the
+// same opaque-to-the-workload outcome as any other misconfiguration.
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +679,67 @@ mod tests {
             host_header_value("odd.example.com", 443, UpstreamScheme::Http),
             "odd.example.com:443"
         );
+    }
+
+    fn well_formed_handshake_request(method: Method) -> Request {
+        Request::builder()
+            .method(method)
+            .uri("/anything")
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Positive control for every negative test below: a well-formed GET
+    /// handshake with all four headers passes the gate.
+    #[test]
+    fn is_websocket_upgrade_accepts_a_well_formed_handshake() {
+        assert!(is_websocket_upgrade(&well_formed_handshake_request(
+            Method::GET
+        )));
+    }
+
+    /// W14: a POST (or any non-GET) carrying every WS header still falls
+    /// through to `proxy_handler`, not this branch -- see this fn's own
+    /// doc comment for why there's deliberately no unguarded middle
+    /// ground.
+    #[test]
+    fn is_websocket_upgrade_rejects_a_non_get_method() {
+        assert!(!is_websocket_upgrade(&well_formed_handshake_request(
+            Method::POST
+        )));
+    }
+
+    #[test]
+    fn is_websocket_upgrade_rejects_a_missing_upgrade_header() {
+        let mut req = well_formed_handshake_request(Method::GET);
+        req.headers_mut().remove(header::UPGRADE);
+        assert!(!is_websocket_upgrade(&req));
+    }
+
+    #[test]
+    fn is_websocket_upgrade_rejects_a_connection_header_without_upgrade() {
+        let mut req = well_formed_handshake_request(Method::GET);
+        req.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        assert!(!is_websocket_upgrade(&req));
+    }
+
+    #[test]
+    fn is_websocket_upgrade_rejects_the_wrong_version() {
+        let mut req = well_formed_handshake_request(Method::GET);
+        req.headers_mut()
+            .insert("sec-websocket-version", HeaderValue::from_static("8"));
+        assert!(!is_websocket_upgrade(&req));
+    }
+
+    #[test]
+    fn is_websocket_upgrade_rejects_a_missing_key() {
+        let mut req = well_formed_handshake_request(Method::GET);
+        req.headers_mut().remove("sec-websocket-key");
+        assert!(!is_websocket_upgrade(&req));
     }
 }

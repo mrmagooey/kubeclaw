@@ -460,6 +460,15 @@ async fn spawn_broker(
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        // This file's tests never exercise the WS branch -- see the
+        // `ws_tls_config` field's own doc comment on why an empty root
+        // store is irrelevant to every test here: the same
+        // `danger_accept_invalid_certs` shortcut used for `http` above
+        // already covers this harness's own self-signed-TLS upstream.
+        ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
+            rustls::RootCertStore::empty(),
+        ),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();

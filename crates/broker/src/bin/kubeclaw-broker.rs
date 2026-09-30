@@ -159,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
     });
 
     let router = build_router(state.clone());
@@ -357,5 +359,40 @@ mod tests {
             resp.headers().get(axum::http::header::LOCATION).unwrap(),
             "http://127.0.0.1:1/internal"
         );
+    }
+
+    /// D3 smoke check: builds an `AppState` the exact same way `main()`'s
+    /// own literal does -- including the `ws_tls_config:
+    /// kubeclaw_broker::websocket::production_client_config()` field added
+    /// by this task -- and proves it doesn't panic. This test binary
+    /// (`cargo test --bin kubeclaw-broker`) is its own process, and
+    /// nothing else in it ever calls
+    /// `rustls::crypto::ring::default_provider().install_default()` the
+    /// way `tests/websocket_tls_provider.rs`'s own regression test does
+    /// deliberately avoid doing for *that* binary -- so this test genuinely
+    /// exercises "no process-default `CryptoProvider` installed yet" for
+    /// `main()`'s real call site, not just for `production_client_config`
+    /// in isolation.
+    #[test]
+    fn app_state_construction_with_production_ws_tls_config_does_not_panic() {
+        let catalog = Catalog { entries: vec![] }
+            .into_servable(&[], None)
+            .unwrap();
+        let keyring = KeyRing::generate("k1");
+        let _state = AppState {
+            catalog,
+            keyring,
+            secrets: Arc::new(FileSecretStore {
+                base_dir: std::env::temp_dir(),
+            }),
+            http: build_http_client(&[], None).unwrap(),
+            internal_ranges: vec![],
+            api_server: None,
+            resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
+            tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+            tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+            ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+            ws_tls_config: kubeclaw_broker::websocket::production_client_config(),
+        };
     }
 }

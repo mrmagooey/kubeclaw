@@ -158,6 +158,19 @@ pub struct AppState {
     pub tunnel_concurrency: Arc<crate::connect::TunnelConcurrency>,
     /// T8: the idle timeout applied to an established tunnel's byte copy.
     pub tunnel_idle_timeout: std::time::Duration,
+    /// D3 W10: a SEPARATE counter map from `tunnel_concurrency` -- catalog
+    /// entry ids are not proven unique across `Destination` kinds, so a
+    /// shared map could under/over-count across a Tunnel and a WS-opted
+    /// Host entry that happen to share an id. Same
+    /// `connect::MAX_TUNNELS_PER_ENTRY` cap, a second independent instance.
+    pub ws_concurrency: Arc<crate::connect::TunnelConcurrency>,
+    /// D3 W16: the WS branch's own TLS trust store, built once at startup
+    /// (`websocket::production_client_config()` in the shipped binary).
+    /// Never the same object as anything `hardened_client_builder`
+    /// configures -- this crate's `reqwest::Client` (`AppState.http`) has
+    /// no rustls `ClientConfig` of its own to share; this is new,
+    /// WS-only TLS-client state.
+    pub ws_tls_config: Arc<rustls::ClientConfig>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -216,7 +229,10 @@ pub static LOG_LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
 /// material about catalog topology even when it contains no secret value.
 /// Route every new fallible branch through this rather than formatting `e`
 /// straight into a response body.
-fn opaque_error(
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this same opaque-
+/// error discipline for its own error paths, rather than duplicating it.
+pub(crate) fn opaque_error(
     status: StatusCode,
     log_detail: impl std::fmt::Display,
     public_message: &'static str,
@@ -346,8 +362,13 @@ fn raw_range_target(upstream_path: &str) -> &str {
 // heap for a function that runs once per credentialled request and returns
 // `Err` only on an already-rare failure path (secret store down, malformed
 // request body, unencodable header) -- not worth the extra indirection.
+//
+// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this unmodified for
+// its own (always-empty-body) credential stamping -- see that function's
+// own doc comment for why the `Body`/`Basic` branches here are harmless
+// even though a WS handshake has no meaningful body to stamp into.
 #[allow(clippy::result_large_err)]
-fn stamp_credential(
+pub(crate) fn stamp_credential(
     entry: &CatalogEntry,
     secret_ref: &SecretRef,
     secrets: &dyn SecretStore,

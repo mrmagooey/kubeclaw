@@ -77,6 +77,13 @@ test-support = []
 tempfile = "3"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rcgen = "0.13"
+# D3: tests/websocket.rs's own WS-echo upstream (axum::extract::ws) needs
+# axum's `ws` feature -- test-only, like the dev-dependency edges below:
+# the shipped binary target never pulls in dev-dependencies, so this never
+# reaches production. Resolves against the already-locked tokio-tungstenite
+# 0.24.0 (pulled in transitively via kube-client's own `ws` feature), so
+# this adds no new Cargo.lock package.
+axum = { version = "0.7", features = ["ws"] }
 # D3 W16: the self dev-dependency pattern that lets tests/websocket_dial.rs
 # and tests/websocket.rs (external test binaries, which link this crate
 # as a dependency like any other) reach client_config_with_roots. Safe

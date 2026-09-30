@@ -94,7 +94,13 @@ pub struct TunnelConcurrency {
 /// a borrow of it: the permit outlives `handle`'s own stack frame -- it is
 /// held by the `tokio::spawn`ed, `'static` copy task for as long as the
 /// pipe stays open, long after `handle` has already returned its response.
-struct TunnelPermit {
+///
+/// `pub(crate)`: `try_acquire`'s return type -- promoted alongside it
+/// (D3 Task 4, `websocket.rs`) since a `pub(crate)` fn cannot return a
+/// strictly-private type (E0446). Callers outside this module still never
+/// construct one directly; they only ever hold and eventually `drop` the
+/// value `try_acquire` hands back.
+pub(crate) struct TunnelPermit {
     concurrency: Arc<TunnelConcurrency>,
     entry_id: String,
 }
@@ -104,7 +110,14 @@ impl TunnelConcurrency {
     /// an arbitrary-self-type `self: &Arc<Self>` method, so the permit can
     /// clone (and hold onto) that `Arc` without relying on a receiver form
     /// that's easy to mis-call from a plain `&TunnelConcurrency`.
-    fn try_acquire(arc: &Arc<TunnelConcurrency>, entry_id: &str) -> Option<TunnelPermit> {
+    ///
+    /// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact cap
+    /// logic against its own, separate `AppState.ws_concurrency` instance
+    /// (W10) rather than duplicating the check-then-increment.
+    pub(crate) fn try_acquire(
+        arc: &Arc<TunnelConcurrency>,
+        entry_id: &str,
+    ) -> Option<TunnelPermit> {
         let mut counts = arc.counts.lock().unwrap();
         let count = counts.entry(entry_id.to_string()).or_insert(0);
         if *count >= MAX_TUNNELS_PER_ENTRY {
@@ -220,7 +233,11 @@ fn emit(line: String) {
 /// general "why was this denied" field for the whole handler -- the
 /// client-visible response stays an opaque 403 across all of them either
 /// way; only this internal audit line's detail changes.
-fn audit_tunnel(
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact shape
+/// for its own "ws" event audit lines (W9) rather than duplicating the
+/// escaping/formatting discipline.
+pub(crate) fn audit_tunnel(
     event: &str,
     principal: &str,
     entry_id: &str,
@@ -246,7 +263,10 @@ fn audit_tunnel(
 /// dialled address (still escaped, like every other event's `dest`); the
 /// three metrics are plain numbers appended as their own unescaped fields,
 /// since a `u64`/`u128` can never contain a byte that needs escaping.
-fn audit_tunnel_close(
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact shape
+/// for its own pipe-close audit line (W9).
+pub(crate) fn audit_tunnel_close(
     principal: &str,
     entry_id: &str,
     dest: &str,
@@ -271,7 +291,12 @@ fn audit_tunnel_close(
 /// on a real deny-list hit. The client-facing response is unaffected --
 /// `handle` still returns an opaque 403 for all three; only the internal
 /// audit line's `reason=`/`dest` differ.
-enum CheckError {
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` reuses `resolve_and_check`
+/// (and therefore this error type) directly, rather than re-resolving by
+/// hand -- its variants are already implicitly `pub(crate)`-visible once
+/// the enum itself is.
+pub(crate) enum CheckError {
     /// The resolver itself failed, or returned zero addresses -- no
     /// address was ever resolved, so there is nothing to log but the
     /// requested (unresolved) authority.
@@ -288,7 +313,10 @@ impl CheckError {
     /// The `reason=` value `handle` logs on the audit line -- see
     /// `audit_tunnel`'s own doc comment for why every OTHER call site in
     /// this file just passes the literal `"-"` instead.
-    fn reason(&self) -> &'static str {
+    ///
+    /// `pub(crate)`: D3 Task 4's `websocket::handle` logs this on its own
+    /// denial audit line the same way `connect::handle` does.
+    pub(crate) fn reason(&self) -> &'static str {
         match self {
             CheckError::Resolution(_) => "dns_failed",
             CheckError::Denied { .. } => "deny_list",
@@ -304,7 +332,12 @@ impl CheckError {
 /// safe half of. The returned address is what gets dialed directly, by IP,
 /// never by re-resolving `host` a second time (closes the TOCTOU where a
 /// second lookup could return a different, unchecked address).
-async fn resolve_and_check(
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` calls this directly
+/// (I10/T4/T5 parity) rather than reimplementing the deny-list check --
+/// `reqwest`'s `FilteringResolver` is not in the loop on the WS path at
+/// all, since the upstream dial is hand-rolled.
+pub(crate) async fn resolve_and_check(
     resolver: &dyn Resolver,
     host: &str,
     port: u16,
@@ -350,7 +383,13 @@ async fn resolve_and_check(
 /// side reports EOF or an error, so a half-closed tunnel (one direction
 /// finished, the other still flowing) is not torn down early; the whole
 /// copy ends once both sides are closed or the idle deadline fires.
-async fn copy_with_idle_timeout<A, B>(
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact copy
+/// loop (W4/W9) for an upgraded WS pipe rather than duplicating it -- the
+/// generic `AsyncRead + AsyncWrite` bounds already cover a
+/// `hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>` on both sides, the
+/// same shape a CONNECT tunnel's two ends already use.
+pub(crate) async fn copy_with_idle_timeout<A, B>(
     upgraded: &mut A,
     upstream: &mut B,
     idle: Duration,
@@ -646,6 +685,8 @@ pub async fn spawn_test_broker_with(
         resolver,
         tunnel_concurrency: Arc::new(TunnelConcurrency::default()),
         tunnel_idle_timeout: idle_timeout,
+        ws_concurrency: Arc::new(TunnelConcurrency::default()),
+        ws_tls_config: crate::websocket::production_client_config(),
     });
     let router = crate::proxy::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
