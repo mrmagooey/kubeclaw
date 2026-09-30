@@ -553,3 +553,139 @@ async fn a_channel_with_no_manifest_row_at_all_is_treated_as_unverified() {
         }
     }
 }
+
+/// Gate-4 regression (turn.rs `originated_turn_fires_with_the_pinned_
+/// principal_not_an_injected_one`): the fire-time re-authorization of a
+/// schedule's own resource (`schedule:<uuid>`) must succeed on an
+/// UNVERIFIED channel even with `unverified-ceiling` seeded empty (the
+/// out-of-the-box default, migration 0023) -- exactly the two-binding
+/// shape `grant_schedule_invoke` (crates/store/src/schedule.rs) writes:
+/// one exact-resource grant to the creating user, one to the creating
+/// channel_instance's ceiling. Before the fix this denied unconditionally
+/// (a schedule id is a UUID chosen at creation time, so it can never be
+/// pre-named in `unverified-ceiling`, unlike every other D4 e2e widening).
+#[tokio::test]
+async fn a_schedules_own_fire_time_check_is_exempt_from_the_unverified_cap() {
+    let (pool, _c) = test_pool().await;
+    let frank = insert_user(&pool, "frank").await;
+    insert_channel(&pool, "sched-unverified", "none").await;
+    let schedule_resource = format!("schedule:{}", Uuid::new_v4());
+
+    // Mirrors `grant_schedule_invoke` exactly: the SAME exact resource
+    // granted to both the creating user and the creating channel's
+    // ceiling. `unverified-ceiling` is left at its seeded-empty default --
+    // deliberately not widened, since this is not a capability an
+    // operator ever names.
+    grant_role(
+        &pool,
+        "user",
+        &frank.0.to_string(),
+        "invoke",
+        &schedule_resource,
+    )
+    .await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "sched-unverified",
+        "invoke",
+        &schedule_resource,
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(frank.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef(schedule_resource),
+            channel: Some(ChannelInstanceId("sched-unverified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(
+        decision,
+        Decision::Allow,
+        "a schedule's own exact self-grant must bypass the unverified cap even with \
+         unverified-ceiling empty"
+    );
+}
+
+/// Gate-4 review follow-up: the schedule exemption above must NOT open a
+/// blanket "invoke any schedule" hole. An ordinary, admin-bound
+/// `schedule:*` grant on an unverified channel's ceiling -- syntactically
+/// valid (`rbac::valid_resource_string` accepts `kind:*` for every kind)
+/// but never something `grant_schedule_invoke` itself writes -- must stay
+/// fully capped by `unverified-ceiling`, exactly like `tool:*` or
+/// `credential:*` would. Positive control: the SAME binding on a VERIFIED
+/// channel is not capped (proves this is the unverified-cap path, not a
+/// missing grant).
+#[tokio::test]
+async fn a_schedule_wildcard_grant_stays_capped_by_the_unverified_ceiling() {
+    let (pool, _c) = test_pool().await;
+    let grace = insert_user(&pool, "grace").await;
+    let target_resource = format!("schedule:{}", Uuid::new_v4());
+
+    grant_role(
+        &pool,
+        "user",
+        &grace.0.to_string(),
+        "invoke",
+        &target_resource,
+    )
+    .await;
+
+    insert_channel(&pool, "sched-wildcard-unverified", "none").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "sched-wildcard-unverified",
+        "invoke",
+        "schedule:*",
+    )
+    .await;
+    // unverified-ceiling stays at its seeded-empty default.
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let denied = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(grace.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef(target_resource.clone()),
+            channel: Some(ChannelInstanceId("sched-wildcard-unverified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match denied {
+        Decision::Deny { reason } => assert!(
+            reason.contains("unverified-ceiling"),
+            "a schedule:* grant must stay capped, with the distinct U6 reason: {reason:?}"
+        ),
+        Decision::Allow => panic!(
+            "a schedule:* grant on an unverified channel's ceiling must not let it invoke an \
+             arbitrary schedule id -- only the exact self-grant shape is exempt"
+        ),
+    }
+
+    // Positive control: the identical wildcard binding on a VERIFIED
+    // channel is not capped at all.
+    insert_channel(&pool, "sched-wildcard-verified", "oidc_jwt").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "sched-wildcard-verified",
+        "invoke",
+        "schedule:*",
+    )
+    .await;
+    let allowed = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(grace.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef(target_resource),
+            channel: Some(ChannelInstanceId("sched-wildcard-verified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(allowed, Decision::Allow);
+}

@@ -48,6 +48,70 @@ fn rows_to_permission_set(rows: Vec<(String, String)>) -> anyhow::Result<Permiss
     Ok(PermissionSet(grants))
 }
 
+/// Gate-4 fix (turn.rs `originated_turn_fires_with_the_pinned_principal_
+/// not_an_injected_one`): `schedule:<uuid>` is never an admin-bindable
+/// capability -- `grant_schedule_invoke` (crates/store/src/schedule.rs)
+/// is the only writer, it always grants exactly one freshly-created
+/// schedule's own id to exactly the principal+channel pair that just
+/// passed a FULLY CAPPED `authorize()` for `tool:kubeclaw/schedule_turn`
+/// at creation time, and the role it writes to is `schedule-invoke-*`,
+/// which `put_role`/the bind routes already refuse to let an admin touch
+/// (`rbac::is_protected_role_name`). Intersecting THIS resource with
+/// `unverified-ceiling` on top of that grants nothing new to an
+/// unverified sender -- it only re-checks a permission the same cap
+/// already vetted once -- but it does break every scheduled/originated
+/// turn on an unverified channel outright, since the id is a random UUID
+/// chosen at creation time and so can never be named in
+/// `unverified-ceiling` ahead of time (U8(b)'s "widen it explicitly"
+/// escape hatch is structurally impossible for a resource that doesn't
+/// exist until the moment before it's needed). Evidence: a live e2e run
+/// produced this `authz_audit` row: `deny | channel is unverified;
+/// unverified-ceiling does not permit Invoke on schedule:<uuid> |
+/// schedule:<uuid>`. U1's threat model (arch §4.5, §9 risk 2) is "an
+/// unverified sender must not gain a capability via a wide bound role";
+/// a schedule's own re-authorization token is not a capability in that
+/// sense, so it is out of scope for the cap, not an exception to it.
+///
+/// Deliberately narrower than a bare `starts_with("schedule:")` (review
+/// follow-up): `rbac::valid_resource_string` happily accepts
+/// `"schedule:*"` too (`kind:*` is generically valid for every kind), and
+/// `grant_schedule_invoke` is not the ONLY thing that can put a
+/// `schedule:` permission into an ordinary, admin-created role -- nothing
+/// stops an operator from `PUT`ting `{"verb":"invoke","resource":
+/// "schedule:*"}` into a ROLE THEY NAME THEMSELVES and binding it to an
+/// unverified channel's ceiling (that PUT/bind still goes through the
+/// normal escalation-dominance guard, but U1's whole point is that
+/// dominance is not the guarantee here -- the unverified cap is a SECOND,
+/// independent restriction on top of it). A bare prefix match would treat
+/// that wildcard as "the self-check," exempting it from the cap and
+/// handing an unverified channel exactly the blanket
+/// invoke-any-schedule capability U1 exists to prevent. Requiring the
+/// remainder to parse as a `Uuid` restricts the exemption to the literal
+/// shape `grant_schedule_invoke` ever writes -- a per-instance id that
+/// only comes into being (and only gets bound to this exact
+/// principal+channel pair) after ITS creation already passed the fully
+/// capped `authorize()` for `tool:kubeclaw/schedule_turn`. A wildcard or
+/// any other non-UUID `schedule:` resource is a distinguishable shape and
+/// stays fully subject to the cap, same as `tool:*`/`credential:*` would.
+fn is_schedule_self_resource(resource: &str) -> bool {
+    resource
+        .strip_prefix("schedule:")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// Literal `(verb, resource)` string equality against `set`'s own grants --
+/// deliberately NOT `PermissionSet::allows`/`resource::matches_pattern`,
+/// which would also count a `schedule:*` (or any other wildcard) grant as
+/// covering a concrete `schedule:<uuid>`. Used only to confirm the schedule
+/// self-check exemption is backed by the exact, narrow grant
+/// `grant_schedule_invoke` writes, never a broader one that happens to
+/// dominate it.
+fn has_exact_grant(set: &PermissionSet, verb: Verb, resource: &str) -> bool {
+    set.0
+        .iter()
+        .any(|g| g.verb == verb && g.resource.0 == resource)
+}
+
 /// D4 U1/U3, spec delta 1: true for every `verification` value that is
 /// NOT one of the two cryptographically-checked schemes -- `Some("none")`
 /// and `None` (no `channel_manifest` row) both count. Fail closed by
@@ -237,7 +301,10 @@ impl PolicyEngine for SqlPolicyEngine {
         // guard (design-input.md §4 option (d)). `capped_from` carries
         // the PRE-cap channel ceiling only when the cap actually applied,
         // so the decision branch below can tell U6's distinct reason
-        // apart from the ordinary one.
+        // apart from the ordinary one. Gate-4 fix: `schedule:<uuid>`
+        // fire-time re-checks are exempt (`is_schedule_self_resource`,
+        // doc comment above has the full reasoning + evidence) -- they
+        // are not a bindable capability, so they are out of U1's scope.
         // ponytail: `load_channel_ceiling`/`load_channel_verification`/
         // `load_unverified_ceiling` below are three separate statements
         // with no shared snapshot (no transaction), so a concurrent write
@@ -247,7 +314,22 @@ impl PolicyEngine for SqlPolicyEngine {
         let (ceiling, capped_from) = if let Some(channel) = &req.channel {
             let raw = self.load_channel_ceiling(&channel.0).await?;
             let verification = self.load_channel_verification(&channel.0).await?;
-            if is_unverified(verification.as_deref()) {
+            // The schedule self-check is exempt from the cap ONLY when the
+            // raw channel ceiling holds an EXACT (non-wildcard) grant for
+            // THIS precise `schedule:<uuid>` -- never merely because the
+            // REQUESTED resource looks like one. `has_exact_grant` is a
+            // literal string comparison, not `resource::matches_pattern`,
+            // so a channel ceiling holding `schedule:*` (a syntactically
+            // valid, ordinary admin-bound permission -- see
+            // `is_schedule_self_resource`'s doc comment) never satisfies
+            // it: that wildcard stays fully capped, exactly like
+            // `tool:*`/`credential:*` would. Only the literal shape
+            // `grant_schedule_invoke` writes -- one exact resource string
+            // per schedule, bound to exactly the creating channel --
+            // exempts.
+            let exempt =
+                is_schedule_self_resource(resource) && has_exact_grant(&raw, req.verb, resource);
+            if is_unverified(verification.as_deref()) && !exempt {
                 let restricted = self.load_unverified_ceiling().await?;
                 let capped = PermissionSet::effective(&raw, Some(&restricted));
                 (Some(capped), Some(raw))
@@ -353,5 +435,38 @@ mod tests {
         assert!(is_unverified(Some("OIDC_JWT")));
         assert!(is_unverified(Some("")));
         assert!(is_unverified(Some("matrix")));
+    }
+
+    /// Gate-4 regression: only a literal `schedule:<uuid>` is exempt from
+    /// the unverified-channel cap -- the exact shape `grant_schedule_invoke`
+    /// ever writes. A resource that merely CONTAINS "schedule:" past its
+    /// own kind prefix (e.g. a maliciously-named tool) must not slip
+    /// through via a substring match.
+    #[test]
+    fn is_schedule_self_resource_matches_only_a_literal_schedule_uuid() {
+        assert!(is_schedule_self_resource(
+            "schedule:ea3f5f65-1bbe-4f65-ba5b-e3f505cdf776"
+        ));
+        assert!(!is_schedule_self_resource("tool:schedule:evil"));
+        assert!(!is_schedule_self_resource("tool:kubeclaw/schedule_turn"));
+        assert!(!is_schedule_self_resource("credential:schedule-x"));
+    }
+
+    /// Review follow-up: `"schedule:*"` (and any other non-UUID
+    /// `schedule:`-kind resource) is a DISTINCT, distinguishable shape from
+    /// what `grant_schedule_invoke` ever writes, and `rbac::
+    /// valid_resource_string` accepts it as a syntactically valid
+    /// permission an ordinary admin-created role could name -- so it must
+    /// stay fully subject to the unverified-channel cap, never treated as
+    /// the self-check exemption. A bare `starts_with("schedule:")` would
+    /// have wrongly exempted every one of these, handing an unverified
+    /// channel a blanket "invoke any schedule" grant the moment any role
+    /// bound to its ceiling held it.
+    #[test]
+    fn is_schedule_self_resource_rejects_the_schedule_wildcard_and_non_uuid_names() {
+        assert!(!is_schedule_self_resource("schedule:*"));
+        assert!(!is_schedule_self_resource("schedule:"));
+        assert!(!is_schedule_self_resource("schedule:not-a-uuid"));
+        assert!(!is_schedule_self_resource("schedule:123"));
     }
 }
