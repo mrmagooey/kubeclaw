@@ -402,6 +402,25 @@ fn safe_charset(s: &str) -> bool {
 /// and writes the same desired state must not be rejected as invalid.
 /// Used only for the NAME half of a resource string; the KIND half stays
 /// on `safe_charset` unchanged.
+///
+/// Stronger safety argument than "matching is kind-prefix-scoped and never
+/// treats this as a path" (spec-review follow-up, gate-4): no
+/// attacker/operator-chosen name can ever reach this widened charset at
+/// all. Every REGISTERED tool/capability name is schema-pinned to
+/// `^[a-z0-9_]+$` (`crates/proto/schemas/manifest-tool.schema.json`,
+/// `manifest-capability.schema.json`) -- no hyphen, no slash, enforced
+/// before any manifest write -- and `is_reserved_name`
+/// (crates/coordinator/src/admin/validation.rs) separately refuses any
+/// registered name starting with `kubeclaw`/`kubeclaw_`/`kubeclaw-`,
+/// whose own doc comment states directly: the manifest charset "can never
+/// contain '/', so a literal `kubeclaw/` prefix check would be dead code
+/// -- the coordinator's own built-ins use that separator precisely
+/// because manifests cannot." So `/` in a `tool:`/`capability:` resource
+/// NAME is only ever reachable by the coordinator's own fixed
+/// `kubeclaw/<name>` literals, never by anything a registry caller
+/// supplies -- this charset widening has no exploitable surface, it only
+/// makes the validator stop rejecting a shape the product itself already
+/// produces.
 fn safe_name_charset(s: &str) -> bool {
     !s.is_empty()
         && s.chars().all(|c| {

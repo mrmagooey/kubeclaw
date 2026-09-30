@@ -202,7 +202,11 @@ is an ordinary, operator-editable role (`PUT /admin/roles/unverified-
 ceiling`) — protected only from `DELETE` and from ever being bound to a
 subject, so it can only ever act as this one structural cap, never as a
 grant. Empty by default: an unverified channel confers nothing until an
-operator deliberately widens it (`docs/INSTALL.md`).
+operator deliberately widens it (`docs/INSTALL.md`). **Added 2026-09-30**
+(U9, same spec): a schedule's own fire-time re-authorization on its
+`schedule:<uuid>` resource is exempt from this cap — its id cannot be
+pre-named in `unverified-ceiling`, and schedule creation plus every
+in-turn tool/capability call remain fully capped regardless.
 
 ## 5. Credential broker
 

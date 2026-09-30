@@ -1042,6 +1042,24 @@ Limits added, and where:
     upgrading install's unverified channels were doing before. An
     operator must explicitly widen it post-upgrade (`docs/INSTALL.md`);
     until then, every unverified channel's effective ceiling is nothing.
+91. **ACCEPTED, added 2026-09-30 (gate-4 fix, U9).** A schedule's own
+    fire-time re-authorization (`fire_one`, `crates/coordinator/src/
+    schedule/mod.rs`) is exempt from the unverified-ceiling cap: the
+    exemption fires only for a literal `schedule:<uuid>` resource backed
+    by an exact, non-wildcard grant on the raw channel ceiling
+    (`is_schedule_self_resource` + `has_exact_grant`,
+    `crates/policy/src/sql.rs`) — the one shape `grant_schedule_invoke`
+    ever writes, to exactly the schedule's own creating principal and
+    channel. Schedule creation (`tool:kubeclaw/schedule_turn`) and every
+    tool/capability call inside a fired turn stay fully capped. Accepted
+    because a schedule id is a UUID chosen at creation time and so can
+    never be pre-named in `unverified-ceiling` (U8(b)'s widening step is
+    impossible for it); without the exemption, every scheduled/
+    originated turn on every unverified channel was denied
+    unconditionally, which is worse than the narrow exception. See U9 in
+    `docs/specs/2026-09-29-v2-unverified-ceiling.md` for the full
+    reasoning and `.superpowers/sdd/gap-closure/gate4-debug-report.md`
+    for the evidence that surfaced it.
 
 ### Matrix bot provisioning runbook (M16)
 
