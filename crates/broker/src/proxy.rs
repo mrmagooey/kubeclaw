@@ -33,7 +33,7 @@ use base64::Engine;
 use axum::{
     body::{Body, Bytes},
     extract::State,
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -486,6 +486,50 @@ fn destination_denied_response(
     )
 }
 
+/// RFC 9110 §7.6.1's hop-by-hop request headers, plus every
+/// Sec-WebSocket-* header -- computed fresh per request (not a static
+/// list) because `Connection` can additionally NAME further headers to
+/// treat as hop-by-hop for this one message. W15: `proxy_handler` never
+/// special-cased any of this before -- `Connection`/`Upgrade`/
+/// `Sec-WebSocket-*` passed straight through to `out_headers` (only ever
+/// stripped Host/TOKEN_HEADER/Authorization), which is what let a lenient
+/// upstream's `101` reply leak an uncontrolled byte pipe on ANY Host entry,
+/// opted into `websocket` or not. Used identically for the outbound
+/// request (stripped from `out_headers`) and the upstream's response
+/// (skipped in the response builder loop) -- one shared computation so the
+/// two legs can never silently diverge.
+fn strip_hop_by_hop_and_ws_header_names(
+    headers: &HeaderMap,
+) -> std::collections::HashSet<HeaderName> {
+    let mut names: std::collections::HashSet<HeaderName> = [
+        header::CONNECTION,
+        header::UPGRADE,
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+    ]
+    .into_iter()
+    .collect();
+    for (name, _) in headers.iter() {
+        if name.as_str().starts_with("sec-websocket-") {
+            names.insert(name.clone());
+        }
+    }
+    if let Some(conn) = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+    {
+        for token in conn.split(',') {
+            if let Ok(named) = HeaderName::try_from(token.trim()) {
+                names.insert(named);
+            }
+        }
+    }
+    names
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -512,6 +556,13 @@ async fn proxy_handler(
     // Either way the workload's own Authorization header never reaches the
     // upstream, and it never coexists with the broker's stamped one.
     out_headers.remove(header::AUTHORIZATION);
+
+    // W15: close the leaked-101 path independently of whether this
+    // request also satisfies the new WS branch's own gate (lib.rs) --
+    // see strip_hop_by_hop_and_ws_header_names's doc comment.
+    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
+        out_headers.remove(&name);
+    }
 
     // Verification is gated by auth_required(), not by credential_ref --
     // see the module doc. Resolved before destination resolution below, so
@@ -714,9 +765,40 @@ async fn proxy_handler(
                 "allowed",
             );
             let status = resp.status();
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                // W15: proxy_handler has no upgrade machinery (it already
+                // consumed the workload's request body as Bytes, so
+                // hyper::upgrade::on has nothing left to take) -- relaying
+                // a 101 here would produce exactly the broken,
+                // not-actually-hijacked connection the design research
+                // describes. A genuine WS handshake is handled entirely by
+                // the separate `websocket` branch in `BrokerService::call`;
+                // anything that reaches this function is either not a WS
+                // request at all, or failed that branch's own gate --
+                // either way, a 101 here is always a denial-shaped event,
+                // never a response to relay.
+                audit_line(
+                    principal.as_deref().unwrap_or("anonymous"),
+                    &entry.id,
+                    &format!("{dial_host}:{dial_port}"),
+                    "denied",
+                );
+                return opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "entry '{}': upstream replied 101 Switching Protocols on the non-upgrade path",
+                        entry.id
+                    ),
+                    "upstream request failed",
+                );
+            }
             let resp_headers = resp.headers().clone();
+            let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
             let mut builder = Response::builder().status(status);
             for (name, value) in resp_headers.iter() {
+                if strip.contains(name) {
+                    continue;
+                }
                 // Skip framing headers: the streamed body below gets its own
                 // framing from axum/hyper, and forwarding the upstream's
                 // Content-Length/Transfer-Encoding verbatim can produce a
@@ -855,6 +937,41 @@ mod tests {
             key: "token".into(),
         };
         assert!(store.get(&absolute_name).is_err());
+    }
+
+    #[test]
+    fn hop_by_hop_and_ws_header_names_covers_the_fixed_list_and_connection_named_extras() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("x-custom, upgrade"),
+        );
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            HeaderName::from_static("sec-websocket-key"),
+            HeaderValue::from_static("abc"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-custom"),
+            HeaderValue::from_static("v"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        let strip = strip_hop_by_hop_and_ws_header_names(&headers);
+        assert!(strip.contains(&header::CONNECTION));
+        assert!(strip.contains(&header::UPGRADE));
+        assert!(strip.contains(&HeaderName::from_static("sec-websocket-key")));
+        assert!(
+            strip.contains(&HeaderName::from_static("x-custom")),
+            "a header named inside Connection's value must also be stripped"
+        );
+        assert!(
+            !strip.contains(&header::CONTENT_TYPE),
+            "an ordinary header not named by Connection and not hop-by-hop must survive"
+        );
     }
 
     #[test]

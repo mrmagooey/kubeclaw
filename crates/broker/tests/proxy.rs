@@ -90,6 +90,32 @@ async fn echo_handler(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<serde_j
     }))
 }
 
+/// Behaves exactly like `echo_handler` for an ordinary request (the
+/// positive control every W15 hardening test needs), but replies `101`
+/// for a distinct path (`/trigger-101`) -- the realistic shape of a
+/// lenient/misconfigured upstream that answers *some* requests with `101`,
+/// independent of whether the catalog entry dialing it opted into
+/// `websocket`. Gated on the path rather than the incoming `Upgrade`
+/// header: `proxy_handler`'s own W15 hardening strips `Upgrade`/
+/// `Connection` from the outbound request before it ever reaches this
+/// upstream (that's the request-leg half of the hardening under test), so
+/// an incoming-header gate here would never fire.
+async fn echo_or_101_handler(
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    if uri.path() == "/trigger-101" {
+        return axum::response::Response::builder()
+            .status(101)
+            .header(axum::http::header::UPGRADE, "websocket")
+            .header(axum::http::header::CONNECTION, "Upgrade")
+            .body(axum::body::Body::empty())
+            .unwrap();
+    }
+    echo_handler(uri, headers, body).await.into_response()
+}
+
 /// A real TLS upstream (self-signed cert). The broker's job under test is
 /// to *originate* TLS to the upstream — a plaintext test double would skip
 /// the exact code path (`https://` + rustls) that makes header stamping
@@ -126,7 +152,7 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
         let hits = hits_for_handler.clone();
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
-            echo_handler(uri, headers, body).await
+            echo_or_101_handler(uri, headers, body).await
         }
     });
     tokio::spawn(async move {
@@ -1856,6 +1882,96 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
     // The upstream (which issued the redirect) was dialed exactly once --
     // the broker never made a second hop to the Location it named.
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// W15: `proxy_handler` has no upgrade machinery of its own (Task 1 of the
+/// broker WS-upgrade plan; the WS handshake branch itself is a later
+/// task). A lenient/misconfigured upstream that replies `101` -- regardless
+/// of whether the catalog entry it's attached to opted into `websocket` --
+/// must never have that `101` relayed to the workload: relaying it here
+/// would produce a broken, not-actually-hijacked connection (the workload
+/// thinks it has a byte-opaque pipe; `proxy_handler` already consumed the
+/// request body and has nothing left to hand `hyper::upgrade::on`). The
+/// "open" entry used here carries no `websocket` opt-in at all, proving
+/// the rewrite applies independently of that gate. The client still sends
+/// `Upgrade`/`Connection: Upgrade` (the realistic shape of the request
+/// that would provoke a lenient upstream into replying `101`), even though
+/// this same hardening strips both before the request ever reaches
+/// `echo_or_101_handler` -- see that function's doc comment for why it
+/// gates on the path instead.
+#[tokio::test]
+async fn an_upstream_101_on_the_ordinary_http_path_becomes_an_opaque_502_with_an_audit_line() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/trigger-101"))
+        .header(axum::http::header::UPGRADE, "websocket")
+        .header(axum::http::header::CONNECTION, "Upgrade")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 502);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the upstream WAS dialed -- this proves the 101 was received and rewritten, not that \
+         the request never reached it"
+    );
+    let dest_marker = format!("dest={}:{}", local_non_loopback_ipv4(), upstream.port());
+    let new_lines: Vec<String> = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .to_vec();
+    // `audit_line` and `opaque_error` write two separate lines (the
+    // established one-audit-line-per-denial convention plus the
+    // operator-detail error log `opaque_error` always writes) -- check
+    // each independently rather than requiring both on one line.
+    assert!(
+        new_lines
+            .iter()
+            .any(|l| l.contains(&dest_marker) && l.contains("decision=denied")),
+        "expected a denial audit line naming this request's destination: {new_lines:?}"
+    );
+    assert!(
+        new_lines.iter().any(|l| l.contains("entry 'open'")
+            && l.contains("101 Switching Protocols on the non-upgrade path")),
+        "expected the 101-rewrite log line: {new_lines:?}"
+    );
+}
+
+/// Positive control for the 101-rewrite test above: an ordinary request to
+/// the very same entry (no `Upgrade` header at all) is unaffected -- both
+/// tests share one upstream (`echo_or_101_handler`'s fallback), so this
+/// proves the hardening is conditioned on the upstream's actual `101`
+/// reply, not on some change that broke the entry outright.
+#[tokio::test]
+async fn positive_control_an_ordinary_request_to_the_same_entry_is_unaffected() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/anything"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
 }
 
 /// Task 3 (T1/T3/T4/T5/T7/T8/T9/T13(ii)/T14/T15/T19): the CONNECT tunnel
