@@ -355,6 +355,7 @@ mod tests {
         Catalog {
             entries: vec![
                 CatalogEntry {
+                    websocket: false,
                     id: "tunnel-echo".to_string(),
                     destination: Destination::Tunnel {
                         tunnel_host: "tcp-echo".into(),
@@ -366,6 +367,7 @@ mod tests {
                     credential_ref: None,
                 },
                 CatalogEntry {
+                    websocket: false,
                     id: "anthropic".to_string(),
                     destination: Destination::Host {
                         host: "api.anthropic.com".into(),

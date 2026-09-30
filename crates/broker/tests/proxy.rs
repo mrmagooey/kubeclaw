@@ -209,6 +209,7 @@ async fn spawn_broker(
 ) -> SocketAddr {
     let mut entries = vec![
         CatalogEntry {
+            websocket: false,
             id: "up".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -224,6 +225,7 @@ async fn spawn_broker(
             }),
         },
         CatalogEntry {
+            websocket: false,
             id: "open".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -237,6 +239,7 @@ async fn spawn_broker(
     ];
     if with_range_entries {
         entries.push(CatalogEntry {
+            websocket: false,
             id: "ranged".to_string(),
             destination: Destination::Range {
                 cidr: format!("{}/32", local_non_loopback_ipv4()),
@@ -248,6 +251,7 @@ async fn spawn_broker(
             credential_ref: None,
         });
         entries.push(CatalogEntry {
+            websocket: false,
             id: "ranged-credentialled".to_string(),
             destination: Destination::Range {
                 cidr: format!("{}/32", local_non_loopback_ipv4()),
@@ -271,6 +275,7 @@ async fn spawn_broker(
             // test can confirm this still-security-relevant failure gets an
             // audit line (spec E11) even though it never dials upstream.
             CatalogEntry {
+                websocket: false,
                 id: "ranged-credentialled-bad-secret".to_string(),
                 destination: Destination::Range {
                     cidr: format!("{}/32", local_non_loopback_ipv4()),
@@ -293,6 +298,7 @@ async fn spawn_broker(
         // before touching the filesystem. Exists only so a test can
         // confirm the resulting error never reaches the client.
         CatalogEntry {
+            websocket: false,
             id: "bad-secret".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -312,6 +318,7 @@ async fn spawn_broker(
         // An OAuth2 token-exchange-shaped route: the real client secret
         // is stamped as a form field, never held by the caller.
         CatalogEntry {
+            websocket: false,
             id: "oauth-body".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -333,6 +340,7 @@ async fn spawn_broker(
         // Same real secret, stamped as HTTP Basic instead of a form
         // field — the other shape an OAuth2 token exchange can ask for.
         CatalogEntry {
+            websocket: false,
             id: "oauth-basic".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -358,6 +366,7 @@ async fn spawn_broker(
         // failed upstream dial (502) -- see
         // `a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials`.
         CatalogEntry {
+            websocket: false,
             id: "tunnel-probe".to_string(),
             destination: Destination::Tunnel {
                 tunnel_host: "localhost".to_string(),
@@ -377,6 +386,7 @@ async fn spawn_broker(
         // `proxy.rs`'s pre-dial `literal_host_denied` check, not
         // `FilteringResolver` -- see `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
         CatalogEntry {
+            websocket: false,
             id: "denied-internal".to_string(),
             destination: Destination::Host {
                 host: "10.96.5.5".to_string(),
@@ -396,6 +406,7 @@ async fn spawn_broker(
         // `FilteringResolver` -- this is the DNS-hook half of I10, not the
         // pre-dial literal-IP check.
         CatalogEntry {
+            websocket: false,
             id: "denied-hostname".to_string(),
             destination: Destination::Host {
                 host: "localhost".to_string(),
@@ -2136,6 +2147,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: local_non_loopback_ipv4().to_string(),
@@ -2318,6 +2330,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: tunnel_host.to_string(),
@@ -2517,6 +2530,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-mixed-dns".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: "mixed-dns-test-host".to_string(),
@@ -2675,6 +2689,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: entry_id.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: format!("{entry_id}-host"),
@@ -2947,6 +2962,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-idle".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: local_non_loopback_ipv4().to_string(),
@@ -3066,6 +3082,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: MARKER_ENTRY.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: local_non_loopback_ipv4().to_string(),
