@@ -330,11 +330,17 @@ pub async fn set_user_status(
     // would defeat the point: `authenticated_principal` compares a
     // session's `issued_at` against this exact column to refuse a token
     // issued before the most recent disable/enable transition).
-    sqlx::query(r#"UPDATE "user" SET status = $2, status_changed_at = now() WHERE id = $1"#)
-        .bind(id)
-        .bind(target_status)
-        .execute(&mut *tx)
-        .await?;
+    // `clock_timestamp()`, not `now()`: this runs inside a transaction that
+    // first takes locks, and `now()` is transaction-START time -- it would
+    // backdate the transition by the lock wait, slightly widening the
+    // window in which a session issued just before it still passes.
+    sqlx::query(
+        r#"UPDATE "user" SET status = $2, status_changed_at = clock_timestamp() WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(target_status)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
     Ok(Some(SetUserStatusOutcome::Changed))
