@@ -1091,9 +1091,35 @@ async fn spawn_recheck_test_broker(
     entries: Vec<CatalogEntry>,
     internal_ranges: Vec<ipnet::Ipv4Net>,
 ) -> SocketAddr {
+    spawn_custom_ws_broker(
+        entries,
+        internal_ranges,
+        Arc::new(kubeclaw_broker::connect::TokioResolver),
+        vec![],
+    )
+    .await
+}
+
+/// The general form both `spawn_recheck_test_broker` (finding #4) and the
+/// `.svc.cluster.local` exemption tests below (finding #1) need: full
+/// control over the catalog's `entries`/`internal_ranges` AND the
+/// resolver AND the WS dialer's trust store, none of which
+/// `spawn_ws_broker_with_extra_entries` (which hardcodes `internal_ranges:
+/// vec![]` and the real `TokioResolver`) or `connect::spawn_test_broker_with`
+/// (which hardcodes `internal_ranges: vec![]` too) can provide together.
+async fn spawn_custom_ws_broker(
+    entries: Vec<CatalogEntry>,
+    internal_ranges: Vec<ipnet::Ipv4Net>,
+    resolver: Arc<dyn kubeclaw_broker::connect::Resolver>,
+    trusted_certs: Vec<CertificateDer<'static>>,
+) -> SocketAddr {
     let catalog = Catalog { entries }
         .into_servable(&internal_ranges, None)
         .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in trusted_certs {
+        roots.add(cert).unwrap();
+    }
     let state = Arc::new(AppState {
         catalog,
         keyring: KeyRing::generate("k1"),
@@ -1105,11 +1131,11 @@ async fn spawn_recheck_test_broker(
             .unwrap(),
         internal_ranges,
         api_server: None,
-        resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
+        resolver,
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: Duration::from_millis(300),
         ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
-        ws_tls_config: client_config_with_roots(rustls::RootCertStore::empty()),
+        ws_tls_config: client_config_with_roots(roots),
     });
     let router = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1186,5 +1212,182 @@ async fn a_range_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_
     assert_eq!(
         status, 403,
         "a Range-shaped entry must never take the WS branch, even with websocket: true"
+    );
+}
+
+// ---------------------------------------------------------------------
+// D3 fix round 2 (Task 5's own spec review, finding #1): the WS resolve
+// step's `.svc.cluster.local` exemption.
+// ---------------------------------------------------------------------
+
+/// Like `ws_echo_upstream`, but the cert's SAN is `hostname` instead of
+/// `"localhost"`/the dynamic test IP. `dial_upstream`'s SNI/certificate
+/// validation (W13) is keyed on the catalog entry's own declared
+/// hostname -- never the address a resolver (real or, as in the
+/// exemption tests below, a `FixedResolver`) actually hands back -- so a
+/// test whose catalog entry legitimately names an in-cluster-shaped
+/// hostname needs a cert that matches THAT name, not the dynamic test
+/// IP `FixedResolver` is told to dial.
+async fn ws_echo_upstream_with_hostname_san(
+    hostname: &str,
+) -> (SocketAddr, Arc<AtomicUsize>, CertificateDer<'static>) {
+    ensure_crypto_provider();
+    let CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec![hostname.to_string()]).unwrap();
+    let cert_der = cert.der().clone();
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert.pem().into_bytes(),
+        key_pair.serialize_pem().into_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    #[derive(Clone)]
+    struct S {
+        hits: Arc<AtomicUsize>,
+    }
+
+    async fn ws_handler(ws: WebSocketUpgrade, State(s): State<S>) -> impl IntoResponse {
+        s.hits.fetch_add(1, Ordering::SeqCst);
+        ws.on_upgrade(|mut socket| async move {
+            while let Some(Ok(msg)) = socket.recv().await {
+                if let Message::Text(text) = msg {
+                    let _ = socket.send(Message::Text(text)).await;
+                }
+            }
+        })
+    }
+
+    let state = S { hits: hits.clone() };
+    let app = axum::Router::new()
+        .route("/ws", axum::routing::get(ws_handler))
+        .with_state(state);
+    tokio::spawn(async move {
+        axum_server::bind_rustls(addr, config)
+            .serve(app.into_make_service())
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    (addr, hits, cert_der)
+}
+
+/// The positive half of the pair: a `.svc.cluster.local` hostname
+/// resolving (via `connect::FixedResolver`, ignoring the entry's own
+/// declared hostname entirely -- the exact seam `tests/proxy.rs`'s own
+/// mixed-DNS-answer tests use) into an address this test separately
+/// declares as `internal_ranges`-denied (a `/32` of the real address the
+/// dedicated upstream above is bound to) must still upgrade -- spec W1's
+/// "runs the same steps as `proxy_handler`" includes the exemption
+/// `dns_filter::FilteringResolver` already grants that same hostname
+/// shape on the ordinary HTTP path.
+#[tokio::test]
+async fn a_cluster_local_hostname_resolving_into_a_denied_range_still_upgrades() {
+    const HOSTNAME: &str = "fake-llm.kubeclaw-e2e.svc.cluster.local";
+    let (upstream, hits, cert) = ws_echo_upstream_with_hostname_san(HOSTNAME).await;
+    let denied_addr = SocketAddr::new(
+        std::net::IpAddr::V4(local_non_loopback_ipv4()),
+        upstream.port(),
+    );
+    let denied_range: ipnet::Ipv4Net = format!("{}/32", local_non_loopback_ipv4()).parse().unwrap();
+
+    let entry = CatalogEntry {
+        id: "ws-cluster-local".to_string(),
+        destination: Destination::Host {
+            host: HOSTNAME.to_string(),
+            port: upstream.port(),
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+        websocket: true,
+    };
+    let resolver: Arc<dyn kubeclaw_broker::connect::Resolver> =
+        Arc::new(kubeclaw_broker::connect::FixedResolver(vec![denied_addr]));
+    let broker =
+        spawn_custom_ws_broker(vec![entry], vec![denied_range], resolver, vec![cert]).await;
+
+    let (status, echoed) = ws_roundtrip(broker, "/ws-cluster-local/ws", None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        status, 101,
+        "a .svc.cluster.local hostname must be exempt from the deny-list, even though it \
+         resolved into a range this test declared denied"
+    );
+    assert_eq!(echoed.as_deref(), Some("hi"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// The negative half of the pair: the exact SAME resolved address and the
+/// exact SAME declared-denied range, but a hostname that does NOT end in
+/// `.svc.cluster.local` -- must still be refused, with an audit line.
+/// The dial is never attempted here, so (unlike the positive test above)
+/// this reuses the plain `ws_echo_upstream` -- its cert is irrelevant.
+#[tokio::test]
+async fn a_non_cluster_local_hostname_resolving_into_the_same_denied_range_is_refused() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits, _last_auth, _cert) = ws_echo_upstream().await;
+    let denied_addr = SocketAddr::new(
+        std::net::IpAddr::V4(local_non_loopback_ipv4()),
+        upstream.port(),
+    );
+    let denied_range: ipnet::Ipv4Net = format!("{}/32", local_non_loopback_ipv4()).parse().unwrap();
+
+    let entry = CatalogEntry {
+        id: "ws-not-cluster-local".to_string(),
+        destination: Destination::Host {
+            host: "fake-llm.example.com".to_string(),
+            port: upstream.port(),
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: None,
+        websocket: true,
+    };
+    let resolver: Arc<dyn kubeclaw_broker::connect::Resolver> =
+        Arc::new(kubeclaw_broker::connect::FixedResolver(vec![denied_addr]));
+    let broker = spawn_custom_ws_broker(vec![entry], vec![denied_range], resolver, vec![]).await;
+
+    let (status, _) = ws_roundtrip(broker, "/ws-not-cluster-local/ws", None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        status, 403,
+        "a non-.svc.cluster.local hostname resolving into a declared-denied range must still \
+         be refused"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "upstream must never be dialed"
+    );
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("entry=ws-not-cluster-local") && logged.contains("decision=denied"),
+        "missing the deny-list refusal's audit line: {logged}"
     );
 }

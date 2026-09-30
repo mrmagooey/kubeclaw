@@ -386,12 +386,24 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     // I10/T4/T5 parity: resolve + deny-list check, reusing the exact
     // Tunnel pattern rather than reqwest's FilteringResolver (reqwest is
     // not in the loop on this path at all).
+    //
+    // D3 fix round 2 (Task 5's spec review, finding #1): a WS upgrade on
+    // a `Host` entry must resolve under EXACTLY the same address policy
+    // as that entry's ordinary HTTP requests (spec W1) -- which already
+    // exempts a `.svc.cluster.local` name from the deny-list via
+    // `dns_filter::FilteringResolver`. Reuses `dns_filter`'s own
+    // `is_cluster_local_exempt` (the single definition of that exemption)
+    // rather than a second copy, so the WS and ordinary HTTP paths cannot
+    // independently drift. Tunnel's own call site (`connect::handle`)
+    // always passes `false` here -- its stricter, unexempted policy is
+    // unchanged.
     let dial_addr = match resolve_and_check(
         state.resolver.as_ref(),
         &dial_host,
         dial_port,
         &state.internal_ranges,
         state.api_server,
+        crate::dns_filter::is_cluster_local_exempt(&dial_host),
     )
     .await
     {

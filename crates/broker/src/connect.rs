@@ -296,6 +296,10 @@ pub(crate) fn audit_tunnel_close(
 /// (and therefore this error type) directly, rather than re-resolving by
 /// hand -- its variants are already implicitly `pub(crate)`-visible once
 /// the enum itself is.
+///
+/// `Debug`: D3 fix round 2's own unit test on `resolve_and_check`'s
+/// `exempt` parameter calls `.expect()` on a `Result<_, CheckError>`.
+#[derive(Debug)]
 pub(crate) enum CheckError {
     /// The resolver itself failed, or returned zero addresses -- no
     /// address was ever resolved, so there is nothing to log but the
@@ -333,6 +337,20 @@ impl CheckError {
 /// never by re-resolving `host` a second time (closes the TOCTOU where a
 /// second lookup could return a different, unchecked address).
 ///
+/// `exempt`: D3 fix round 2 (Task 5's spec review, finding #1) -- when
+/// `true`, every resolved address skips the `ipv4_is_denied` check
+/// entirely (still held to the IPv4-only rule below). `connect::handle`
+/// (Tunnel) always passes `false`: Tunnel's stricter, unexempted policy
+/// is unchanged. `websocket::handle` passes
+/// `dns_filter::is_cluster_local_exempt(host)`: a WS upgrade on a `Host`
+/// entry must resolve under EXACTLY the same address policy as that same
+/// entry's ordinary HTTP requests (spec W1's "runs the same steps as
+/// `proxy_handler`"), which already exempts a `.svc.cluster.local` name
+/// via `dns_filter::FilteringResolver` -- without this, any WS-opted
+/// `Host` entry naming a real in-cluster Service would be denied by the
+/// Service CIDR in `KUBECLAW_INTERNAL_RANGES`, something the identical,
+/// non-WS entry (same host/port) never was.
+///
 /// `pub(crate)`: D3 Task 4's `websocket::handle` calls this directly
 /// (I10/T4/T5 parity) rather than reimplementing the deny-list check --
 /// `reqwest`'s `FilteringResolver` is not in the loop on the WS path at
@@ -343,6 +361,7 @@ pub(crate) async fn resolve_and_check(
     port: u16,
     internal_ranges: &[ipnet::Ipv4Net],
     api_server: Option<Ipv4Addr>,
+    exempt: bool,
 ) -> Result<SocketAddr, CheckError> {
     let addrs: Vec<SocketAddr> = resolver
         .lookup(host, port)
@@ -358,7 +377,7 @@ pub(crate) async fn resolve_and_check(
         let SocketAddr::V4(v4) = addr else {
             return Err(CheckError::NotIpv4 { addr: *addr });
         };
-        if ipv4_is_denied(*v4.ip(), internal_ranges, api_server) {
+        if !exempt && ipv4_is_denied(*v4.ip(), internal_ranges, api_server) {
             return Err(CheckError::Denied { addr: *addr });
         }
         first_ipv4.get_or_insert(*addr);
@@ -528,12 +547,17 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
     // `CheckError`'s own doc comment for why a plain `String` error used
     // to make a deny-list hit and a DNS failure indistinguishable on this
     // exact path.
+    //
+    // D3 fix round 2: `exempt` is always `false` here -- Tunnel's
+    // stricter, unexempted policy is unchanged (see `resolve_and_check`'s
+    // own doc comment for why `websocket::handle`'s call site differs).
     let dial_addr = match resolve_and_check(
         state.resolver.as_ref(),
         &host,
         port,
         &state.internal_ranges,
         state.api_server,
+        false,
     )
     .await
     {
@@ -704,6 +728,29 @@ pub async fn spawn_test_broker_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D3 fix round 2 (Task 5's own spec review, finding #1): `exempt`
+    /// bypasses `ipv4_is_denied` entirely, mirroring
+    /// `dns_filter::filter_addrs`'s own `exempt || !ipv4_is_denied(..)`
+    /// shape -- proven directly against `resolve_and_check`, with `false`
+    /// (Tunnel's own, unchanged behavior) as the positive control that
+    /// this same setup is genuinely denied without it.
+    #[tokio::test]
+    async fn resolve_and_check_exempt_bypasses_the_deny_list() {
+        let denied_addr: SocketAddr = "10.96.5.5:443".parse().unwrap();
+        let resolver = FixedResolver(vec![denied_addr]);
+        let ranges: Vec<ipnet::Ipv4Net> = vec!["10.96.0.0/12".parse().unwrap()];
+
+        let err = resolve_and_check(&resolver, "svc.internal", 443, &ranges, None, false)
+            .await
+            .expect_err("positive control: not exempt, must be denied");
+        assert!(matches!(err, CheckError::Denied { addr } if addr == denied_addr));
+
+        let addr = resolve_and_check(&resolver, "svc.internal", 443, &ranges, None, true)
+            .await
+            .expect("exempt must bypass the deny-list for the SAME address");
+        assert_eq!(addr, denied_addr);
+    }
 
     // Follow-up fix (item 7): `copy_with_idle_timeout`'s generic bounds
     // (`AsyncRead + AsyncWrite + Unpin`, not the concrete
