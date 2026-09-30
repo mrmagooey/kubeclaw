@@ -995,6 +995,27 @@ Limits added, and where:
     `on_attachment` then fails closed with a clear error; the user can resend
     fewer.
 
+### From D5 (gap-closure, audit finding N4): OIDC group claims
+
+87. **RESOLVED.** `reference/channel-web` used to hardcode `scope=openid` in
+    its `/authorize` redirect with no config knob at all
+    (`build_authorize_url`, `main.rs`) — no spec-compliant IdP ever put a
+    `groups` claim in the resulting ID token, so the coordinator's
+    group-based RBAC sync (`kubeclaw_store::identity::reconcile_groups`,
+    unconditionally run on every verified `oidc_jwt` turn since M2c) could
+    never receive one in production, from any IdP, regardless of how many
+    groups an admin bound roles to. Fixed by a new `KUBECLAW_OIDC_SCOPES`
+    env var (space-separated, defaults to `"openid"` alone — backward
+    compatible, no group claim requested unless a deployer opts in;
+    refuses to start if set without `openid` in it). `e2e/manifests/
+    channel-web.yaml` now sets it to `"openid groups email profile"`,
+    proved end to end by `e2e/tests/identity.rs`'s
+    `an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role`
+    (compile-checked only, per this repo's e2e convention — not run by the
+    implementer). See risk 10 above: this does not change the "stale grant
+    until next login" shape, it only makes the claim reach the coordinator
+    at all.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any

@@ -380,6 +380,17 @@ fn login_via_dex(
         hop1.contains(&format!("client_id={OIDC_CLIENT_ID}")),
         "channel-web's /login must redirect to Dex with the configured client_id: {hop1}"
     );
+    // D5 (gap-closure): channel-web must request the `groups` scope
+    // (KUBECLAW_OIDC_SCOPES, channel-web.yaml) -- without it, no
+    // spec-compliant IdP (Dex included) ever puts a `groups` claim in the
+    // ID token, and the coordinator's group-based RBAC sync
+    // (`reconcile_groups`) has nothing to reconcile. Asserted here, at
+    // hop 1, so a future revert of that config fails loudly right away
+    // rather than three hops later as an opaque "unknown tool".
+    assert!(
+        hop1.contains("scope=") && hop1.contains("groups"),
+        "channel-web's /login must request the groups scope: {hop1}"
+    );
     let auth_url = rewrite_location(&hop1, dex_local_base);
 
     // Hop 2: Dex's /auth picks the (only) connector -- mockCallback --
@@ -697,5 +708,480 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
          downgraded to anonymous: {bad_done:?}"
     );
 
+    Ok(())
+}
+
+// ---------- test 3: an OIDC login's groups claim gates a tool via a group-bound role ----------
+//
+// D5 (gap-closure, audit finding N4): proves the whole pipeline the M2c
+// spec specced but nothing end-to-end exercised until now -- a real,
+// Dex-verified `groups` claim, reconciled by the coordinator's own
+// `reconcile_groups` (never a hand-inserted grant), actually gates a real
+// tool invocation through a group-bound role. Companion product fix:
+// `reference/channel-web` used to hardcode `scope=openid`, so no IdP ever
+// sent a `groups` claim at all -- see `login_via_dex`'s scope assertion
+// above and `KUBECLAW_OIDC_SCOPES` in `e2e/manifests/channel-web.yaml`.
+//
+// Re-runnability note (see the research this brief cites): Dex's
+// `mockCallback` connector always asserts the SAME fixed identity and
+// always claims exactly `groups: ["authors"]` -- that identity and that
+// group name are shared fixture state across every run on this cluster,
+// never pid-suffixed. Only the role/binding/capability names below are.
+
+fn write_json_file(name: &str, body: &serde_json::Value) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-identity-{name}-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, serde_json::to_vec(body).expect("serialise")).expect("write json file");
+    path
+}
+
+/// Best-effort teardown for the two pid-suffixed role/binding pairs this
+/// test creates, on `Drop` so it fires even if an assertion panics
+/// partway through (same shape as `group_admin.rs`'s `Cleanup`).
+/// Deliberately never touches group `authors` or `negative_group`
+/// themselves, nor the JIT-provisioned OIDC user row -- all three are
+/// shared fixture state a concurrent run may still depend on, and
+/// `authors` membership is self-healing (re-reconciled from the claim on
+/// every login) regardless of what this leaves behind.
+struct GroupRbacCleanup {
+    admin_binary: std::path::PathBuf,
+    admin_addr: String,
+    token: String,
+    role: String,
+    negative_role: String,
+    negative_group: String,
+    files: Vec<std::path::PathBuf>,
+}
+
+impl Drop for GroupRbacCleanup {
+    fn drop(&mut self) {
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                &self.role,
+                "--subject-kind",
+                "group",
+                "--subject",
+                "authors",
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                &self.role,
+                "--subject-kind",
+                "channel_instance",
+                "--subject",
+                "web-e2e",
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &["role", "delete", &self.role, "--token", &self.token],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                &self.negative_role,
+                "--subject-kind",
+                "group",
+                "--subject",
+                &self.negative_group,
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                &self.negative_role,
+                "--subject-kind",
+                "channel_instance",
+                "--subject",
+                "web-e2e",
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        let _ = run_admin_cli(
+            &self.admin_binary,
+            &self.admin_addr,
+            &[
+                "role",
+                "delete",
+                &self.negative_role,
+                "--token",
+                &self.token,
+            ],
+            None,
+        );
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+#[test]
+fn an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    let pid = std::process::id();
+
+    psql_scalar(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) \
+         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']",
+    )?;
+
+    // Two pid-suffixed capabilities: one the positive half will be allowed
+    // to call (via the "authors" group this identity is really in), one
+    // the negative half will be refused (via a group it is really not
+    // in) -- never the same capability, so a bug that only checked "is
+    // there ANY grant" rather than "is there a grant via THIS group"
+    // could not pass both halves by accident.
+    let allowed_capability = format!("groups-rbac-allowed-{pid}");
+    let refused_capability = format!("groups-rbac-refused-{pid}");
+    let channel_credential = seed_e2e_fixture_web_channel(
+        "web-e2e",
+        "web-native-unused",
+        &[
+            (allowed_capability.as_str(), CAPABILITY_ENDPOINT, &[]),
+            (refused_capability.as_str(), CAPABILITY_ENDPOINT, &[]),
+        ],
+    )?;
+    psql_scalar("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'web'")?;
+
+    let minted = mint_channel_token_via_cli(
+        "e2e-oidc-web-admin",
+        "oidc-web-admin-pw-e2e",
+        "web",
+        "oidc-token",
+        "channel-web",
+    )
+    .context("minting channel-web's token via channel-token mint")?;
+    let workload_token = minted.token.clone();
+
+    create_binary_secret_multi(
+        "channel-web-credentials",
+        &[
+            ("credential", channel_credential.as_bytes()),
+            ("token", workload_token.as_bytes()),
+        ],
+    )?;
+
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/channel-web",
+    ])
+    .context("restarting channel-web after seeding its credentials Secret")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/channel-web",
+        "--timeout=120s",
+    ])
+    .context("channel-web never became ready after its credentials Secret was seeded")?;
+    wait_for_ready("dex")?;
+    wait_for_ready("capability-echo")?;
+
+    let dex_pf = PortForward::start("dex", 5556)?;
+    let web_pf = PortForward::start("channel-web", 8080)?;
+    let dex_base = format!("http://127.0.0.1:{}", dex_pf.local_port);
+    let web_base = format!("http://127.0.0.1:{}", web_pf.local_port);
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let conversation = format!("conv-groups-rbac-{pid}");
+    let id_token = login_via_dex(&client, &dex_base, &web_base, &conversation)
+        .context("driving the OIDC Authorization Code + PKCE flow against the real Dex")?;
+
+    // First message: JIT-provisions this fixed mock identity if nothing
+    // has ever linked it yet, and -- the property under test -- this is
+    // also exactly the call that runs `reconcile_groups` against THIS
+    // login's own `groups: ["authors"]` claim (channel/mod.rs's
+    // `verify_and_resolve_oidc_principal`, on every oidc_jwt turn), so
+    // membership is self-healing on every run regardless of what a prior
+    // run's (deliberately incomplete) cleanup left behind.
+    let jit_resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        &conversation,
+        "hello",
+        &format!("turn-groups-jit-{pid}"),
+    )?;
+    assert!(
+        jit_resp.status().is_success(),
+        "a verified-but-zero-grant turn must still complete, not error: {}",
+        jit_resp.status()
+    );
+
+    let (principal_id, principal_username) = find_oidc_provisioned_user()?;
+    assert!(
+        principal_username.starts_with(&format!("oidc:{DEX_ISSUER}:")),
+        "a JIT-provisioned username must be 'oidc:<issuer>:<subject>': {principal_username}"
+    );
+
+    // Direct proof the sync really happened, sourced from the verified
+    // issuer -- not merely "some row named authors exists".
+    let group_source = psql_scalar(&format!(
+        "SELECT gm.source FROM group_member gm JOIN \"group\" g ON g.id = gm.group_id \
+         WHERE gm.user_id = '{principal_id}' AND g.name = 'authors'"
+    ))?;
+    assert_eq!(
+        group_source,
+        format!("oidc:{DEX_ISSUER}"),
+        "the 'authors' membership must be sourced from the verified issuer, proving it came \
+         from reconcile_groups against a real ID token, not any other path"
+    );
+
+    // Role 1 (positive): grants the allowed capability to group
+    // "authors" -- this identity's real, IdP-verified membership -- and
+    // to the channel's own ceiling (both halves of the intersection
+    // `SqlPolicyEngine::authorize` requires).
+    let role_name = format!("d5-groups-role-{pid}");
+    let role_file = write_json_file(
+        "role",
+        &serde_json::json!({"permissions": [
+            {"verb": "invoke", "resource": format!("capability:{allowed_capability}")}
+        ]}),
+    );
+    // Role 2 (negative): grants the refused capability to a group this
+    // identity is NOT a member of. Any name other than "authors" works --
+    // Dex's mockCallback only ever claims `["authors"]` -- so this proves
+    // "wrong group" rather than merely "no grant exists" (the positive
+    // half above already proves a grant CAN reach this principal).
+    let negative_group = format!("editors-{pid}");
+    let negative_role_name = format!("d5-groups-role-refused-{pid}");
+    let negative_role_file = write_json_file(
+        "role-refused",
+        &serde_json::json!({"permissions": [
+            {"verb": "invoke", "resource": format!("capability:{refused_capability}")}
+        ]}),
+    );
+
+    let cleanup = GroupRbacCleanup {
+        admin_binary: minted.admin_binary.clone(),
+        admin_addr: minted.admin_addr.clone(),
+        token: minted.admin_token.clone(),
+        role: role_name.clone(),
+        negative_role: negative_role_name.clone(),
+        negative_group: negative_group.clone(),
+        files: vec![role_file.clone(), negative_role_file.clone()],
+    };
+
+    let (ok, _out, stderr) = run_admin_cli(
+        &minted.admin_binary,
+        &minted.admin_addr,
+        &[
+            "role",
+            "put",
+            &role_name,
+            "--file",
+            role_file.to_str().unwrap(),
+            "--token",
+            &minted.admin_token,
+        ],
+        None,
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin role put (allowed) failed: {stderr}");
+    }
+    let (ok, _out, stderr) = run_admin_cli(
+        &minted.admin_binary,
+        &minted.admin_addr,
+        &[
+            "binding",
+            "create",
+            "--role",
+            &role_name,
+            "--subject-kind",
+            "group",
+            "--subject",
+            "authors",
+            "--token",
+            &minted.admin_token,
+        ],
+        None,
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin binding create (group authors) failed: {stderr}");
+    }
+    let (ok, _out, stderr) = run_admin_cli(
+        &minted.admin_binary,
+        &minted.admin_addr,
+        &[
+            "binding",
+            "create",
+            "--role",
+            &role_name,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            "web-e2e",
+            "--token",
+            &minted.admin_token,
+        ],
+        None,
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin binding create (channel_instance ceiling, allowed) failed: {stderr}");
+    }
+
+    let (ok, _out, stderr) = run_admin_cli(
+        &minted.admin_binary,
+        &minted.admin_addr,
+        &[
+            "role",
+            "put",
+            &negative_role_name,
+            "--file",
+            negative_role_file.to_str().unwrap(),
+            "--token",
+            &minted.admin_token,
+        ],
+        None,
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin role put (refused) failed: {stderr}");
+    }
+    let (ok, _out, stderr) = run_admin_cli(
+        &minted.admin_binary,
+        &minted.admin_addr,
+        &[
+            "binding",
+            "create",
+            "--role",
+            &negative_role_name,
+            "--subject-kind",
+            "group",
+            "--subject",
+            &negative_group,
+            "--token",
+            &minted.admin_token,
+        ],
+        None,
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin binding create (group {negative_group}) failed: {stderr}");
+    }
+    let (ok, _out, stderr) = run_admin_cli(
+        &minted.admin_binary,
+        &minted.admin_addr,
+        &[
+            "binding",
+            "create",
+            "--role",
+            &negative_role_name,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            "web-e2e",
+            "--token",
+            &minted.admin_token,
+        ],
+        None,
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin binding create (channel_instance ceiling, refused) failed: {stderr}");
+    }
+
+    // Positive assertion: a fresh turn, same verified identity -- group
+    // "authors" now grants the allowed capability, and the real reply
+    // comes back (never a vacuous "no error" check).
+    let allowed_resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        &conversation,
+        &format!("CALL_TOOL:{allowed_capability}__echo:{{\"text\":\"groups-rbac-{pid}\"}}"),
+        &format!("turn-groups-allowed-{pid}"),
+    )?;
+    assert!(
+        allowed_resp.status().is_success(),
+        "channel-web returned {}",
+        allowed_resp.status()
+    );
+    let allowed_body = allowed_resp
+        .text()
+        .context("reading allowed-turn SSE body")?;
+    let allowed_events = parse_sse_events(&allowed_body);
+    let allowed_done = allowed_events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events at all for the allowed turn: {allowed_body}"));
+    let allowed_text = allowed_done["text"].as_str().unwrap_or_default();
+    assert!(
+        allowed_text.contains(&format!("groups-rbac-{pid}")) && allowed_text.contains(&principal_id),
+        "a role bound to the OIDC-verified 'authors' group membership must let the turn call \
+         the allowed capability, with the capability's own real reply coming back: {allowed_done:?}"
+    );
+
+    // Negative control, SAME test: a role bound to a group this identity
+    // is NOT a member of grants nothing, even though a real grant exists
+    // for it and even though the channel ceiling for it is also in
+    // place -- isolating the group-membership variable specifically,
+    // never "no grant exists at all" (which the positive half above
+    // already proves this harness can tell apart from a real grant).
+    let refused_resp = post_message(
+        &client,
+        &web_base,
+        &id_token,
+        &conversation,
+        &format!("CALL_TOOL:{refused_capability}__echo:{{\"text\":\"should-not-run\"}}"),
+        &format!("turn-groups-refused-{pid}"),
+    )?;
+    assert!(
+        refused_resp.status().is_success(),
+        "channel-web returned {}",
+        refused_resp.status()
+    );
+    let refused_body = refused_resp
+        .text()
+        .context("reading refused-turn SSE body")?;
+    let refused_events = parse_sse_events(&refused_body);
+    let refused_done = refused_events
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events at all for the refused turn: {refused_body}"));
+    let refused_text = refused_done["text"].as_str().unwrap_or_default();
+    assert!(
+        refused_text.contains("unknown tool") && refused_text.contains(&refused_capability),
+        "a group this identity is not a member of must grant nothing, even with a real role \
+         bound to it: {refused_done:?}"
+    );
+
+    drop(cleanup);
     Ok(())
 }

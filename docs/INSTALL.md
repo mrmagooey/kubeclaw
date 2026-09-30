@@ -234,6 +234,18 @@ container env (they are read as `Option`s in `CoordinatorConfig::from_env`,
 `crates/coordinator/src/config.rs` — a coordinator with none of them set
 still starts) and skip the corresponding catalog entries.
 
+If you want group-based RBAC to work over OIDC (a role bound to
+`--subject-kind group`, populated from your IdP's own group claim), set
+`KUBECLAW_OIDC_SCOPES` on `reference/channel-web`'s Deployment to a
+space-separated scope list that includes `groups` alongside `openid`
+(e.g. `"openid groups email profile"` — see `e2e/manifests/channel-web.yaml`).
+The coordinator's `groups` claim sync (`kubeclaw_store::identity::reconcile_groups`)
+has always run unconditionally on every verified turn, but until this scope
+is requested no ID token carries a `groups` claim at all, from any
+spec-compliant IdP — the default (`openid` alone, backward compatible) never
+requests it. `channel-web` refuses to start if `KUBECLAW_OIDC_SCOPES` is set
+without `openid` in it.
+
 ## 9. Catalog Host entries and internal addresses (I10)
 
 The broker checks every `Host` catalog entry's resolved address against the
