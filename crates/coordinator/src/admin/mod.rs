@@ -98,6 +98,18 @@ struct Session {
     /// the principal was disabled: `authenticated_principal` refuses any
     /// session whose `issued_at` predates the principal's most recent
     /// status transition, disable or enable either way.
+    ///
+    /// (fix round 3, code-quality review) Read from Postgres's own `now()`
+    /// at issuance (`SessionStore::issue`), NOT `chrono::Utc::now()` on the
+    /// coordinator process -- `status_changed_at` is a Postgres timestamp,
+    /// and comparing it against a value from a DIFFERENT clock (the
+    /// coordinator's) would compare two independent wall clocks with zero
+    /// margin. On a topology where the coordinator and Postgres run on
+    /// different hosts (any real Kubernetes deployment), clock drift
+    /// between them could either resurrect a stale token (skew one way) or
+    /// falsely reject a brand-new one (skew the other way). Sourcing both
+    /// values from the SAME clock removes the skew entirely rather than
+    /// merely bounding it with a margin.
     issued_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -124,7 +136,19 @@ struct SessionStore {
 }
 
 impl SessionStore {
-    async fn issue(&self, principal: PrincipalId) -> String {
+    /// (fix round 3) Takes `issued_at` from Postgres's own `now()` rather
+    /// than the coordinator's wall clock -- see `Session::issued_at`'s doc
+    /// comment for why. One extra query per login only: `/authenticate` is
+    /// a rare, human-driven operation, never the hot per-request lookup
+    /// path (`authenticated_principal`, which does its own separate query
+    /// already and does not go through this function at all). Fails
+    /// closed on a DB error -- `?` propagates before any session is
+    /// created, so a DB outage refuses login rather than issuing a session
+    /// with no verifiable `issued_at`.
+    async fn issue(&self, pool: &sqlx::PgPool, principal: PrincipalId) -> anyhow::Result<String> {
+        let issued_at: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
+
         // High-entropy, machine-generated bearer token -- same construction
         // `seed-e2e-fixture` already uses for its channel credential.
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -133,10 +157,10 @@ impl SessionStore {
             Session {
                 principal,
                 expires_at: Instant::now() + SESSION_TTL,
-                issued_at: chrono::Utc::now(),
+                issued_at,
             },
         );
-        token
+        Ok(token)
     }
 
     async fn lookup(&self, token: &str) -> Option<(PrincipalId, chrono::DateTime<chrono::Utc>)> {
@@ -327,7 +351,13 @@ async fn authenticate(
         .authenticate(&creds)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let token = state.sessions.issue(id).await;
+    // (fix round 3) Fails closed: a DB error here means no session is
+    // created at all, never a session with an unverifiable `issued_at`.
+    let token = state
+        .sessions
+        .issue(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(AuthenticateResponse { token }))
 }
 
@@ -626,5 +656,52 @@ async fn unlink_identity_route(
         Ok(false) => Err(StatusCode::NOT_FOUND),
         Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (S3-T4 fix round 3, code-quality review) `SessionStore::issue` must
+    /// read `issued_at` from Postgres, not compute it locally -- proven
+    /// here by showing issuance fails closed (creates no session at all)
+    /// when that read cannot happen. If `issued_at` were ever changed back
+    /// to a local `chrono::Utc::now()` call, this test would start failing
+    /// (issuance would succeed with no database involved at all), which is
+    /// exactly the regression this test exists to catch.
+    ///
+    /// No Docker/testcontainers dependency and no timing sensitivity:
+    /// `connect_lazy` parses the URL but opens no connection, and the
+    /// first real connection attempt -- triggered by `issue`'s own `SELECT
+    /// now()` -- is a loopback TCP connect to a port nothing listens on,
+    /// which the kernel refuses immediately and deterministically. There
+    /// is no race window and nothing to be flaky about: either the
+    /// connection can be established or it cannot, and on this address it
+    /// never can.
+    #[tokio::test]
+    async fn issue_fails_closed_and_creates_no_session_when_the_database_is_unreachable() {
+        // A short `acquire_timeout` (default 30s) keeps this test's own
+        // runtime deterministic and fast -- a refused loopback connection
+        // fails in microseconds, but the pool's default retry/backoff
+        // window would otherwise pad every run of this test by up to 30
+        // real seconds for no benefit.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/nope")
+            .expect("connect_lazy only parses the URL, it never touches the network");
+        let store = SessionStore::default();
+        let principal = PrincipalId(Uuid::new_v4());
+
+        let result = store.issue(&pool, principal).await;
+        assert!(
+            result.is_err(),
+            "issuance must fail closed when the database is unreachable, not silently \
+             succeed with a locally-computed timestamp: {result:?}"
+        );
+        assert!(
+            store.sessions.read().await.is_empty(),
+            "a failed issuance must leave no session behind"
+        );
     }
 }

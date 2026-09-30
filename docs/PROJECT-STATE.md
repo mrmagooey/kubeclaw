@@ -780,7 +780,13 @@ enable either way, and `authenticated_principal` refuses any session
 whose own `issued_at` predates it -- DB-anchored rather than an in-memory
 `SessionStore` sweep, because a sweep would only ever reach whichever
 coordinator replica served the disable request, not every replica holding
-a copy of that session once more than one exists; a channel turn for a
+a copy of that session once more than one exists. `issued_at` itself is
+also read from Postgres's own `now()` at login time (fix round 3,
+code-quality review), not the coordinator process's wall clock -- both
+sides of the `issued_at >= status_changed_at` comparison are the SAME
+clock domain, so the comparison needs no skew margin and cannot be
+defeated by coordinator/database clock drift (a real risk on a topology
+where they run on different hosts). A channel turn for a
 disabled principal is
 refused before the LLM is ever called, with the same "not permitted" text
 `QuotaDecision::AnonymousDenied` renders (`turn::PrincipalDisabled`).
