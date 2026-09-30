@@ -674,6 +674,28 @@ async fn run_turn_body(
         .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
         .await?;
 
+    // S3-T4: disabled principal. `authorize()` (`kubeclaw_policy::sql`)
+    // already denies every grant for a disabled user, but that alone would
+    // just leave the model talking with zero visible tools -- the same
+    // "conversation, zero tools" shape architecture §4.2 deliberately gives
+    // an UNRESOLVED (anonymous) identity. A disable is not that: it must
+    // refuse the turn outright, mirroring `QuotaDecision::AnonymousDenied`'s
+    // fail-closed rule immediately below, and -- like that check -- before
+    // the LLM is ever called. Covers both an inbound turn (`channel::mod::
+    // handle_inbound`) and an originated one (`schedule::fire_one`, which
+    // already checks status itself before ever calling `run_turn` -- this is
+    // redundant there, not a gap, and keeps a single second-line check for
+    // every caller of `run_turn` regardless of how future callers resolve
+    // `ctx.principal`).
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+            .bind(ctx.principal.0)
+            .fetch_optional(&deps.pool)
+            .await?;
+    if active != Some(true) {
+        return Err(PrincipalDisabled.into());
+    }
+
     // Step 5: quota.
     match quota::check_and_consume(
         &deps.pool,
@@ -1109,6 +1131,10 @@ fn wire_error_text(err: &anyhow::Error) -> String {
         // for the anonymous fail-closed case specifically -- never a
         // numeric retry-after that was never real.
         AnonymousQuotaDenied.to_string()
+    } else if err.downcast_ref::<PrincipalDisabled>().is_some() {
+        // S3-T4: a disabled principal's own state, not an internal
+        // failure -- same distinguishability rule as the quota types.
+        PrincipalDisabled.to_string()
     } else if err
         .downcast_ref::<AudioTranscriptionUnavailable>()
         .is_some()
@@ -1319,6 +1345,26 @@ impl std::fmt::Display for AttachmentGone {
 
 impl std::error::Error for AttachmentGone {}
 
+/// (S3-T4) A turn for a principal whose `"user".status` is not `'active'`.
+/// Sibling to `AnonymousQuotaDenied` above -- same "not permitted" wording
+/// (`quota::ANONYMOUS_DENIED_MESSAGE`; a disabled account genuinely has no
+/// access, the same fact that message already states), its own type so
+/// `run_turn` can render it on the wire instead of collapsing it into
+/// `TURN_ERROR_MESSAGE`. This is the caller's own state, not an internal
+/// failure or a leak of anything sensitive: it says nothing `authenticated_
+/// principal`'s 401 for the same case doesn't already say on the admin
+/// surface.
+#[derive(Debug)]
+pub struct PrincipalDisabled;
+
+impl std::fmt::Display for PrincipalDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", quota::ANONYMOUS_DENIED_MESSAGE)
+    }
+}
+
+impl std::error::Error for PrincipalDisabled {}
+
 pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processing this turn";
 
 #[cfg(test)]
@@ -1342,6 +1388,12 @@ mod wire_error_tests {
     #[test]
     fn anonymous_quota_denied_uses_the_fixed_message_never_a_numeric_retry_after() {
         let err: anyhow::Error = AnonymousQuotaDenied.into();
+        assert_eq!(wire_error_text(&err), quota::ANONYMOUS_DENIED_MESSAGE);
+    }
+
+    #[test]
+    fn principal_disabled_uses_the_not_permitted_message_not_the_generic_error() {
+        let err: anyhow::Error = PrincipalDisabled.into();
         assert_eq!(wire_error_text(&err), quota::ANONYMOUS_DENIED_MESSAGE);
     }
 

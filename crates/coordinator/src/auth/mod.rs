@@ -110,6 +110,21 @@ impl Authenticator for OidcAuthenticator {
         )
         .await?;
 
+        // S3-T4: refuse a disabled account, same generic failure as an
+        // unresolved credential (`CompositeAuthenticator`'s "no OIDC
+        // configured" case below) -- an OIDC ID token already proves the
+        // caller's identity cryptographically, so there is no password-style
+        // enumeration oracle to protect against here, just the same
+        // fail-closed rule every other authentication path enforces.
+        let active: Option<bool> =
+            sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+                .bind(principal.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        if active != Some(true) {
+            anyhow::bail!("authentication failed");
+        }
+
         // Group membership is reconciled on every login, scoped to the
         // verified issuer, exactly as the inbound channel path does it --
         // an admin authenticating by OIDC must not end up with staler

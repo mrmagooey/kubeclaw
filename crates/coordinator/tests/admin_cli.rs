@@ -1365,3 +1365,127 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
 
     let _ = std::fs::remove_file(&cred_out_path);
 }
+
+/// `kubeclaw-admin user disable|enable` (S3-T4), end to end through the
+/// real binary against a real admin server: disable refuses the account's
+/// next login, `users` shows the status flip, and `enable` restores it.
+/// Positive control at each step (login works before disable, `users`
+/// shows `active` before disable, login works again after enable).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_disable_and_enable_work_end_to_end_through_the_cli() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "cli-disable-root", "correct horse battery root").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let target = seed_local_user(&pool, "cli-disable-target", "correct horse battery target").await;
+    let _ = target;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "cli-disable-root",
+            "--password-stdin",
+        ],
+        Some("correct horse battery root\n"),
+    );
+    assert!(login.status_ok, "root login must exit 0: {}", login.stderr);
+    let token = login.stdout.trim().to_string();
+
+    // Positive control: `users` shows the target active before disable.
+    let users_before = run_cli(&["--url", &url, "users", "--token", &token], None);
+    assert!(users_before.status_ok);
+    assert!(
+        users_before
+            .stdout
+            .lines()
+            .any(|l| l.contains("cli-disable-target") && l.contains("active")),
+        "target must show active before disable: {}",
+        users_before.stdout
+    );
+
+    let disable = run_cli(
+        &[
+            "--url",
+            &url,
+            "user",
+            "disable",
+            "cli-disable-target",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        disable.status_ok,
+        "user disable must exit 0: {}",
+        disable.stderr
+    );
+
+    let users_after = run_cli(&["--url", &url, "users", "--token", &token], None);
+    assert!(users_after.status_ok);
+    assert!(
+        users_after
+            .stdout
+            .lines()
+            .any(|l| l.contains("cli-disable-target") && l.contains("disabled")),
+        "target must show disabled after disable: {}",
+        users_after.stdout
+    );
+
+    // The disabled target can no longer log in.
+    let target_login_refused = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "cli-disable-target",
+            "--password-stdin",
+        ],
+        Some("correct horse battery target\n"),
+    );
+    assert!(
+        !target_login_refused.status_ok,
+        "a disabled account must not be able to log in"
+    );
+
+    let enable = run_cli(
+        &[
+            "--url",
+            &url,
+            "user",
+            "enable",
+            "cli-disable-target",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        enable.status_ok,
+        "user enable must exit 0: {}",
+        enable.stderr
+    );
+
+    // Positive control: re-enabled, login works again.
+    let target_login_allowed = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "cli-disable-target",
+            "--password-stdin",
+        ],
+        Some("correct horse battery target\n"),
+    );
+    assert!(
+        target_login_allowed.status_ok,
+        "a re-enabled account must be able to log in again: {}",
+        target_login_allowed.stderr
+    );
+}

@@ -1,0 +1,22 @@
+-- crates/store/migrations/0022_user_status_changed_at.sql
+
+-- S3-T4 fix round 2 (code-quality review, "session resurrection on
+-- re-enable"): a bearer token issued before a disable must not silently
+-- resume working merely because the same principal is later re-enabled
+-- while that token is still within its TTL. `SessionStore`
+-- (crates/coordinator/src/admin/mod.rs) is in-memory and per-coordinator-
+-- replica, so revoking sessions AT disable time would only ever reach
+-- whichever replica happened to serve that one request -- insufficient the
+-- moment a second replica exists, and this must not silently regress when
+-- one is added. DB-anchored instead: stamped on every status transition
+-- (`rbac::set_user_status`, same `UPDATE` statement that flips `status`),
+-- and compared against each session's own `issued_at` on every lookup
+-- (`authenticated_principal`) -- a session issued strictly before the most
+-- recent status change is rejected, disable or enable either way.
+--
+-- Existing rows default to `now()` at migration time. This is fine, not a
+-- gap: `SessionStore` is in-memory (its own doc comment), so no session
+-- survives a coordinator restart, and a migration only ever runs as part
+-- of one -- there is no session in existence, for any user, at the moment
+-- this default is computed.
+ALTER TABLE "user" ADD COLUMN status_changed_at TIMESTAMPTZ NOT NULL DEFAULT now();

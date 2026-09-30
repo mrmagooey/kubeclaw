@@ -571,6 +571,22 @@ bugs** — they were decided deliberately.
     :username`, grant `admin:groups` — see "From group administration,
     S3-T2" below for the one residual risk it introduces) — the "no user
     disable" half of A22 is unchanged, still tracked here.
+    **RESOLVED (S3-T4).** `"user".status` is now enforced on every
+    authentication and authorization path, not just schedules: the SQL
+    `PolicyEngine::authorize` chokepoint denies every decision for a
+    disabled principal unconditionally (tool/capability/hook/admin-route/
+    channel-access checks all route through it with no per-caller change);
+    local login and the admin OIDC authenticator both refuse a disabled
+    account with the same generic failure a wrong password gets (no
+    enumeration oracle); an admin session already issued to a
+    since-disabled principal is rejected on its next use; a channel turn
+    for a disabled principal is refused with the same "not permitted" text
+    `QuotaDecision::AnonymousDenied` uses, before the LLM is ever called.
+    `POST /admin/users/{username}/disable|enable` (grant `admin:users`)
+    add the verb itself — escalation-guarded (A10, self-disable refused,
+    last-active-`admin:*`-holder lockout mirroring A14), idempotent — and
+    `kubeclaw-admin user disable|enable`. See "From user disable/enable,
+    S3-T4" below for the one accepted residual risk this introduces.
 50. **Anonymous quota administration gap.** Anonymous identities on a
     channel have no quota administration yet, so they are refused ("not
     permitted: this identity has no access on this channel",
@@ -716,6 +732,120 @@ whole-branch review):
     guard as `PUT`, mirroring `add_member`'s lock discipline exactly —
     see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
     remains from this; removed rather than left stale.)
+
+### From the audit read surface, S3-T3 (gap closure)
+
+`GET /admin/audit/authz` (grant `admin:audit`, covered by the bootstrap
+`admin:*` wildcard with no per-kind matcher code -- verified end to end)
+and `kubeclaw-admin audit authz` now read back the `authz_audit` rows
+`SqlPolicyEngine::authorize` has always written (audit finding N3):
+filters on `user` (resolved to a principal, 404 if unknown), `verdict`,
+`resource` (exact match) and `since` (RFC3339, inclusive lower bound),
+newest-first, keyset-paginated via `before_id` (no offset). Read-only, so
+no escalation guard -- but it IS gated behind its own admin grant, same as
+every other `admin:*` route, since a read here exposes other principals'
+activity, unlike a config-only list route.
+
+Worth knowing, not a risk: `require_admin_grant`'s own grant check is
+itself an `authorize()` call, so every `GET /admin/audit/authz` request
+writes one `resource = "admin:audit"` row before it reads anything back --
+the audit surface observes itself. This is not new to this task (every
+existing admin route already does the same thing); it just becomes visible
+here because this is the first route that reads `authz_audit` back.
+
+77. **No new index for `verdict`/`resource`/`since` filters.** `principal`
+    alone is covered by the existing `authz_audit_principal_idx`, and
+    `id DESC` ordering/pagination is PK-backed; a bare `verdict`,
+    `resource` or `since` filter with none of those still scans the whole
+    table. Accepted for now: this is an admin-only, low-volume, ad-hoc
+    query surface over a table gap audit N3 itself frames as "modest" for
+    a single install. Add a composite index (e.g. `(verdict, id)` /
+    `(resource, id)`) if that assumption stops holding.
+
+### From user disable/enable, S3-T4 (gap closure)
+
+`"user".status` (risk 49) is now enforced everywhere `authorize()` is --
+`SqlPolicyEngine::authorize` denies unconditionally for a disabled or
+nonexistent principal, before any grant is even loaded, so every caller
+(tool/capability/hook invocation, `require_admin_grant`, channel-access
+checks) fails closed with no per-caller change. `effective_grants` is
+DELIBERATELY left unfiltered by status (see its own doc comment in
+`crates/policy/src/sql.rs`): the admin surface's escalation guards
+(`set_password_route`, `/admin/identities` link/unlink, role/binding/group
+routes, and this task's own disable/enable routes) call it directly to
+reason about a target's NOMINAL grants regardless of current status --
+zeroing it would make every one of those guards trivially pass against a
+disabled target, which is exactly backwards for `/admin/users/:username/
+enable`: a narrow admin re-enabling a disabled superadmin must still fail
+dominance. Local login and the admin OIDC authenticator both refuse a
+disabled account (same generic failure a wrong password/an unresolvable
+credential already gets -- no new enumeration oracle); an admin session
+already issued to a since-disabled principal dies on its next use
+(`authenticated_principal` checks status on every lookup, not a
+session-sweep on disable), and re-`enable`ing the same principal does NOT
+resurrect that pre-disable session (fix round 2, code-quality review):
+`"user".status_changed_at` (migration `0022_user_status_changed_at.sql`)
+is stamped in the same `UPDATE` as every status transition, disable or
+enable either way, and `authenticated_principal` refuses any session
+whose own `issued_at` predates it -- DB-anchored rather than an in-memory
+`SessionStore` sweep, because a sweep would only ever reach whichever
+coordinator replica served the disable request, not every replica holding
+a copy of that session once more than one exists. `issued_at` itself is
+also read from Postgres's own `now()` at login time (fix round 3,
+code-quality review), not the coordinator process's wall clock -- both
+sides of the `issued_at >= status_changed_at` comparison are the SAME
+clock domain, so the comparison needs no skew margin and cannot be
+defeated by coordinator/database clock drift (a real risk on a topology
+where they run on different hosts). A channel turn for a
+disabled principal is
+refused before the LLM is ever called, with the same "not permitted" text
+`QuotaDecision::AnonymousDenied` renders (`turn::PrincipalDisabled`).
+`POST /admin/users/{username}/disable|enable` (grant `admin:users`):
+self-action refused (409), A10 dominance-guarded (403) against the
+target's real grants, idempotent (204 whether or not the target's status
+actually changed), and refuses (409) disabling the last
+ACTIVE user directly holding `(admin, admin:*)` (mirrors A14's binding-
+route lockout). `kubeclaw-admin user disable|enable`.
+
+78. **The last-active-admin lockout guard is unreachable through a single,
+    honest, sequential HTTP request.** Guard (a) (self-action refused) and
+    guard (b) (A10 dominance, which for an `admin:*`-holding target can
+    only be satisfied by an actor who ALSO holds `admin:*`, per
+    `kubeclaw_policy`'s `SUPERUSER` containment rule) together mean that
+    whenever a route call legitimately reaches `rbac::set_user_status`'s
+    lockout check, the actor is necessarily a DIFFERENT, still-active
+    `admin:*` holder -- so "at least one other active holder remains" is
+    always true. The guard is not dead code: it protects a direct
+    store-level caller (a future migration or bootstrap script bypassing
+    the route's dominance precondition) and closes a genuine race between
+    two DIFFERENT `admin:*` holders disabling each other at once (their
+    per-target `user:<username>` advisory locks don't serialize against
+    each other; `set_user_status` takes a second, fixed
+    `admin-lockout-guard` lock specifically to close this). Tested directly
+    at the store layer (`crates/coordinator/tests/admin_user_disable.rs`'s
+    `set_user_status_refuses_disabling_the_last_active_admin_holder`), not
+    provable through the HTTP route without an actual concurrent race.
+    Accepted: a route-level integration test would need genuine
+    thread-level synchronization to hit the race window deterministically,
+    disproportionate to what this defense-in-depth guard is protecting
+    against.
+79. **In-flight turns are not retroactively killed.** A turn already past
+    `run_turn_body`'s disabled-principal check (S3-T4's own chokepoint)
+    when a concurrent disable commits runs to completion for that one
+    turn -- the model can still produce a text-only reply. Any further
+    TOOL call inside that same turn IS caught (`run_one_tool_call`'s
+    step-9 re-authorize goes through the same gated `authorize()`), and
+    the principal's NEXT turn is refused outright. Same shape as the
+    pre-existing "revoked grant mid-conversation" risk `turn/mod.rs`'s own
+    step-9 comment already accepts; not a new risk category, just this
+    task's instance of it. A narrower instance of the identical shape lives
+    one layer further down the stack too (code-quality review, fix round
+    1): `SqlPolicyEngine::authorize`'s status read (`sql.rs`'s early-return
+    check) and its grant load (`effective_grants`, a separate query moments
+    later) are not in one transaction or snapshot, so a disable committing
+    in the gap between them could let that ONE `authorize()` call use a
+    status value that is at most microseconds stale -- bounded to a single
+    call, since the next one re-reads it fresh.
 
 ### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
 

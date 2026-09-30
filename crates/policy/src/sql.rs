@@ -135,6 +135,33 @@ impl PolicyEngine for SqlPolicyEngine {
         let principal_id = req.principal.0.to_string();
         let resource = req.resource.0.as_str();
 
+        // S3-T4: a disabled (or deleted) principal is denied unconditionally,
+        // before any grant is even loaded -- this is the one chokepoint
+        // every tool invocation, capability, hook, admin route
+        // (`require_admin_grant`), and channel-access check already funnels
+        // through, so gating it here covers all of them with no per-caller
+        // change. Deliberately NOT implemented by zeroing `effective_grants`
+        // for a disabled principal (its own doc comment above explains why:
+        // the admin surface's escalation guards -- set-password, the
+        // disable/enable routes themselves, role/binding/group routes --
+        // call `effective_grants` directly to reason about a target's
+        // NOMINAL permission set regardless of whether they are currently
+        // active. Zeroing it here would make every one of those guards
+        // trivially pass against a disabled target, which is exactly
+        // backwards for `/admin/users/:username/enable`: a narrow admin
+        // re-enabling a disabled superadmin must still fail dominance.
+        let active: Option<bool> =
+            sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1::uuid"#)
+                .bind(&principal_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if active != Some(true) {
+            let reason = "principal is disabled or does not exist".to_string();
+            self.write_audit(&principal_id, req.verb, resource, "deny", &reason)
+                .await?;
+            return Ok(Decision::Deny { reason });
+        }
+
         let user_grants = self.effective_grants(req.principal).await?;
 
         let ceiling = match &req.channel {
@@ -177,6 +204,13 @@ impl PolicyEngine for SqlPolicyEngine {
     /// No audit row: this is a read used by administration guards (A9/A10),
     /// not an authorization decision (`authorize` is the only call site
     /// that writes `authz_audit`).
+    ///
+    /// (S3-T4) Deliberately NOT filtered by `"user".status`: it reports the
+    /// principal's NOMINAL grants (what they hold via `role_binding`,
+    /// active or not), which is what a dominance guard needs to reason
+    /// about -- including `/admin/users/:username/enable`'s own guard,
+    /// which by definition runs against a currently-disabled target.
+    /// `authorize` (above) is the one place `"user".status` is enforced.
     async fn effective_grants(
         &self,
         principal: kubeclaw_store::PrincipalId,
