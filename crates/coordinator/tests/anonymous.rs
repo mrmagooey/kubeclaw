@@ -53,8 +53,14 @@ async fn seed_user(pool: &PgPool) -> PrincipalId {
 async fn insert_channel(pool: &PgPool, id: &str) {
     let ty = format!("{id}-type");
     sqlx::query(
+        // D4 (docs/specs/2026-09-29-v2-unverified-ceiling.md, spec delta
+        // 2): this file's test channels never tested verification/ceiling
+        // -- restriction behavior. Registered as 'oidc_jwt' (verified) so
+        // the new unverified-channel cap in `SqlPolicyEngine::authorize()`
+        // does not apply here, keeping every existing assertion in this
+        // file testing exactly what it always did.
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
+         VALUES ($1, $2, 'brokered', 'oidc_jwt', '{}'::jsonb)",
     )
     .bind(&ty)
     .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))

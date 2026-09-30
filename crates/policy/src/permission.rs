@@ -468,4 +468,85 @@ mod tests {
         assert!(effective.0.is_empty());
         assert!(!effective.allows(Verb::Invoke, "tool_admin:x"));
     }
+
+    /// D4 U1/U2: the cap `SqlPolicyEngine::authorize()` applies is nothing
+    /// but a SECOND `PermissionSet::effective` call -- the channel's own
+    /// ceiling intersected against `unverified-ceiling`'s permissions,
+    /// before that result is intersected against the user's grants. This
+    /// test exercises exactly that composition, at the pure level, with no
+    /// database involved.
+    #[test]
+    fn unverified_cap_narrows_a_wide_channel_ceiling_to_the_restricted_set() {
+        let user = grants(&[(Verb::Invoke, "tool:*")]);
+        let channel_ceiling = grants(&[(Verb::Invoke, "tool:*")]);
+        let unverified_ceiling = grants(&[(Verb::Invoke, "tool:a")]);
+
+        let capped_ceiling = PermissionSet::effective(&channel_ceiling, Some(&unverified_ceiling));
+        let effective = PermissionSet::effective(&user, Some(&capped_ceiling));
+
+        assert!(effective.allows(Verb::Invoke, "tool:a"));
+        assert!(!effective.allows(Verb::Invoke, "tool:b"));
+    }
+
+    /// U3: an empty restricted set (the migration's own seeded default)
+    /// yields an empty effective set no matter how wide the channel's own
+    /// ceiling is.
+    #[test]
+    fn an_empty_restricted_set_yields_an_empty_effective_set_even_with_a_wide_channel_ceiling() {
+        let user = grants(&[(Verb::Invoke, "tool:*")]);
+        let channel_ceiling = grants(&[(Verb::Invoke, "tool:*")]);
+        let unverified_ceiling = PermissionSet(vec![]);
+
+        let capped_ceiling = PermissionSet::effective(&channel_ceiling, Some(&unverified_ceiling));
+        let effective = PermissionSet::effective(&user, Some(&capped_ceiling));
+
+        assert!(effective.0.is_empty());
+        assert!(!effective.allows(Verb::Invoke, "tool:a"));
+    }
+
+    /// Positive control for the two tests above: a grant present in BOTH
+    /// the channel's own ceiling and the restricted set survives -- proves
+    /// the cap is a real intersection, not something that always empties
+    /// the result regardless of overlap.
+    #[test]
+    fn unverified_cap_does_not_shrink_a_grant_the_restricted_set_also_allows() {
+        let user = grants(&[(Verb::Invoke, "tool:a")]);
+        let channel_ceiling = grants(&[(Verb::Invoke, "tool:a")]);
+        let unverified_ceiling = grants(&[(Verb::Invoke, "tool:a")]);
+
+        let capped_ceiling = PermissionSet::effective(&channel_ceiling, Some(&unverified_ceiling));
+        let effective = PermissionSet::effective(&user, Some(&capped_ceiling));
+
+        assert!(effective.allows(Verb::Invoke, "tool:a"));
+    }
+
+    /// U7: holding the literal SUPERUSER grant does not exempt a principal
+    /// from the unverified cap -- `dominates`'s carve-out (permission.rs's
+    /// own doc comment above `SUPERUSER`) applies ONLY inside `dominates`/
+    /// `first_uncovered`, never inside `effective`/`allows`, which is the
+    /// ordinary turn/authorize() path this cap is part of.
+    #[test]
+    fn a_superuser_grant_is_still_capped_by_the_unverified_restriction() {
+        let user = PermissionSet(vec![
+            Grant {
+                verb: SUPERUSER.0,
+                resource: ResourceRef(SUPERUSER.1.to_string()),
+            },
+            Grant {
+                verb: Verb::Invoke,
+                resource: ResourceRef("tool:x".to_string()),
+            },
+        ]);
+        let channel_ceiling = grants(&[(Verb::Invoke, "tool:*")]);
+        let unverified_ceiling = grants(&[(Verb::Invoke, "tool:y")]); // deliberately NOT tool:x
+
+        let capped_ceiling = PermissionSet::effective(&channel_ceiling, Some(&unverified_ceiling));
+        let effective = PermissionSet::effective(&user, Some(&capped_ceiling));
+
+        assert!(
+            !effective.allows(Verb::Invoke, "tool:x"),
+            "SUPERUSER must not exempt a principal from the unverified-channel cap"
+        );
+        assert!(effective.0.is_empty());
+    }
 }
