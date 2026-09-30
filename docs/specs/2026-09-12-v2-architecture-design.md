@@ -277,6 +277,18 @@ the real key from its Secret, stamps the credential, originates TLS to
 `api.anthropic.com`, and streams the response back. WebSocket upgrades are
 stamped at the handshake, after which the connection is a byte pipe.
 
+**Amended 2026-09-30** (`docs/specs/2026-09-30-v2-broker-websocket.md`, gap D3).
+This was unimplemented until this date — `proxy_handler` had no upgrade
+machinery and `reqwest` (its outbound client) has no client-side upgrade
+API. Implemented as a third parallel branch in `BrokerService::call`,
+alongside the existing CONNECT branch: a catalog entry must explicitly opt
+in (`websocket: true`, Host entries only, header credential position
+only); the credential is stamped once, at the handshake, exactly as this
+paragraph already said; there is no maximum pipe lifetime (an idle
+timeout and a per-entry concurrency cap still apply), so a pipe outlives
+its token's later expiry or revocation by design, the same accepted
+tradeoff the CONNECT tunnel (§5.5) already makes.
+
 ### 5.2 Why a central Deployment, not a per-pod sidecar
 
 A NetworkPolicy is scoped to a *pod*, not a container. With a sidecar it cannot

@@ -1,6 +1,6 @@
 # KubeClaw v2 — Broker WebSocket upgrade stamping (gap D3)
 
-STATUS: PROPOSED (2026-09-30)
+STATUS: IMPLEMENTED (2026-09-30)
 
 Base: `v2` @ `bea2f136`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md` §5.1.
 
@@ -115,3 +115,51 @@ Every refusal/negative test has a positive control in the same file proving the 
 - Architecture spec §5.1: an "Amended 2026-09-30" note after the WebSocket sentence, pointing at this spec and summarizing W1–W17's scope (Host-only, explicit opt-in, no max lifetime, header-only credential position).
 - `docs/PROJECT-STATE.md`: a new "From the broker WebSocket milestone" risks section (R92–R96 above, renumbered to continue from whatever D4/D5 land at by merge time), a status-row update, and current test-count numbers once run.
 - Catalog docs (wherever `credential_ref`/`position`/`scheme` are documented for operators — `crates/broker/src/catalog.rs`'s own module/struct doc comments, and any standalone catalog-format doc under `docs/`): the new `websocket: bool` field, its Host-only/header-position-only restrictions, and a worked example entry.
+
+## 6. Implementation deltas
+
+Rulings and fix-round changes, made during Tasks 1–5, that deviate from
+the design text above (§2's decision table and assembled design). Recorded
+here rather than silently left as an unexplained diff between spec and code.
+
+- **Runtime Host re-check (defense in depth alongside W3).** The design
+  table treats Host-only as a schema-level gate. The shipped
+  `websocket::handle` additionally re-checks `entry.destination` at
+  request time and refuses (opaque `403`) if it is not `Destination::Host`
+  — a `Catalog` constructed directly in Rust, bypassing
+  `Catalog::from_json`'s schema validation, could otherwise carry
+  `websocket: true` on a non-Host entry in memory. Belt-and-suspenders,
+  not a change to the Host-only policy itself.
+- **`101` response headers relayed via a 5-header allow-list, not
+  "unmodified."** W7 says the `Sec-WebSocket-*` set (and `Upgrade`/
+  `Connection`) "pass through unmodified in both directions." The request
+  leg does exactly that. The response leg, on a `101`, instead relays
+  only an explicit allow-list of five headers (`Upgrade`, `Connection`,
+  `Sec-WebSocket-Accept`, `Sec-WebSocket-Protocol`,
+  `Sec-WebSocket-Extensions`) rather than the upstream's full header set —
+  a quality-review finding: an upstream's `101` reply could carry a
+  `Set-Cookie` or other header never intended to reach the workload, and
+  W6/W7 together only ever promised the handshake-confirmation fields
+  themselves, not "whatever else the upstream happened to send."
+- **Resolve policy: exempt parameter, and stricter-than-HTTP on a mixed
+  DNS answer.** Not present in the original design table at all — added
+  in a Task 5 spec-review fix round after the e2e review found the WS
+  path (as first implemented) would deny any `.svc.cluster.local` target,
+  unlike the identical entry's ordinary HTTP traffic. `connect::
+  resolve_and_check` gained an `exempt: bool` parameter; `websocket::
+  handle` passes `dns_filter::is_cluster_local_exempt(host)`, matching the
+  HTTP path's exemption. The two paths still diverge on one edge case:
+  `resolve_and_check` refuses the whole resolution if any address in a
+  mixed DNS answer is denied or non-IPv4, where `dns_filter::
+  FilteringResolver` (the HTTP path) keeps the surviving addresses. Both
+  are fail-closed; the WS path is simply the stricter of the two here.
+- **Test-only dial access via a `test_support` wrapper module, not a
+  public `dial_upstream`.** A spec-review finding (Task 3) flagged that a
+  plain `pub fn dial_upstream` accepting an arbitrary `rustls::
+  ClientConfig` would let any dependent crate bypass certificate
+  validation, regardless of `test-support`. Fixed by keeping
+  `websocket::dial_upstream` `pub(crate)` and adding a `#[cfg(feature =
+  "test-support")] pub mod test_support` wrapper (return-type-erased to
+  `impl AsyncRead + AsyncWrite`) as the only cross-crate entry point,
+  reachable only via this crate's own `[dev-dependencies]` self-edge.
+  `client_config_with_roots` is gated the same way, for the same reason.

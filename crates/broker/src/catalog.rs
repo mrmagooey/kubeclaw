@@ -231,14 +231,21 @@ pub struct CatalogEntry {
     pub credential_ref: Option<SecretRef>,
     /// D3 (docs/specs/2026-09-30-v2-broker-websocket.md, W2): opt-in for
     /// `websocket::handle`'s parallel branch in `BrokerService::call`.
-    /// `#[serde(default)]` so every catalog written before this field
-    /// existed keeps deserialising unchanged. The JSON schema only
-    /// permits this key on a Host entry (W3) -- a Range/Tunnel entry
-    /// naming it fails schema validation before this field is ever
-    /// populated. `websocket::handle` additionally re-checks
-    /// `entry.destination` at runtime (spec delta 1): a `Catalog` built
-    /// directly in Rust, bypassing `from_json`'s schema gate, could
-    /// otherwise carry `websocket: true` on a non-Host entry in memory.
+    /// Defaults to `false` (`#[serde(default)]`), so every catalog
+    /// written before this field existed keeps deserialising unchanged --
+    /// a client-supplied `Upgrade` header can never silently change which
+    /// limits apply to an entry the operator never opted in. Host-only
+    /// (W3): the JSON schema only permits this key on a Host entry -- a
+    /// Range/Tunnel entry naming it fails schema validation before this
+    /// field is ever populated. `websocket::handle` additionally
+    /// re-checks `entry.destination` at runtime (spec delta 1): a
+    /// `Catalog` built directly in Rust, bypassing `from_json`'s schema
+    /// gate, could otherwise carry `websocket: true` on a non-Host entry
+    /// in memory. Header-position-only (W5): `websocket: true` combined
+    /// with `position: body`/`basic` is rejected at catalog load
+    /// (`validate_websocket_position` below) -- a WS handshake is a
+    /// bodyless GET, so a position that stamps into a form body has
+    /// nothing to stamp into. See the D3 spec for the full rationale.
     #[serde(default)]
     pub websocket: bool,
 }
