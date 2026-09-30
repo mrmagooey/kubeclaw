@@ -87,6 +87,15 @@ spec:
               value: "kubeclaw-web"
             - name: KUBECLAW_OIDC_REDIRECT_URI
               value: "http://channel-web.kubeclaw-e2e.svc.cluster.local:8080/callback"
+            # D5 (gap-closure): request the groups claim so the
+            # coordinator's group-based RBAC sync (reconcile_groups) has
+            # something real to reconcile -- Dex's mockCallback connector
+            # (dex.yaml) only emits `groups: ["authors"]` when `groups` is
+            # in the requested scope. `openid` alone (this adapter's
+            # default) never gets group membership out of any spec-
+            # compliant IdP, Dex included.
+            - name: KUBECLAW_OIDC_SCOPES
+              value: "openid groups email profile"
             # Through the broker (this pod's real egress) -- the
             # "oidc-token" catalog id is the credentialled, body/basic-
             # stamped entry Task 8 must add to broker-catalog.yaml.

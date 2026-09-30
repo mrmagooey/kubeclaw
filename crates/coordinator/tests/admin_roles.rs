@@ -382,6 +382,48 @@ async fn the_admin_role_is_immutable_to_put_and_delete() {
     assert_eq!(delete_resp.status(), reqwest::StatusCode::CONFLICT);
 }
 
+/// D4 U4: `unverified-ceiling` is the mirror image of `admin`'s
+/// protection -- PUT succeeds (an operator can widen/narrow it), DELETE
+/// is refused with 409. Uses a superuser actor (`admin:*`) so the
+/// escalation guard never blocks the PUT itself, keeping the test
+/// focused on the protected-name behavior.
+#[tokio::test]
+async fn unverified_ceiling_put_succeeds_but_delete_is_refused_with_409() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-unverified-ceiling", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(
+        &client,
+        addr,
+        "root-unverified-ceiling",
+        "root password 123",
+    )
+    .await;
+
+    let put_resp = client
+        .put(format!("http://{addr}/admin/roles/unverified-ceiling"))
+        .bearer_auth(&token)
+        .json(&json!({"permissions": [{"verb": "invoke", "resource": "tool:probe"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        put_resp.status().is_success(),
+        "PUT unverified-ceiling must succeed, got {}",
+        put_resp.status()
+    );
+
+    let delete_resp = client
+        .delete(format!("http://{addr}/admin/roles/unverified-ceiling"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.status(), reqwest::StatusCode::CONFLICT);
+}
+
 /// GET on a missing role is 404; DELETE on a missing role is 404; LIST
 /// includes a created role; DELETE on an existing role succeeds and it is
 /// then gone.

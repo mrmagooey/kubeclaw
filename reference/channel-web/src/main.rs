@@ -73,6 +73,18 @@ struct Config {
     /// process deliberately never holds.
     oidc_client_id: String,
     oidc_redirect_uri: String,
+    /// Space-separated scopes requested at `/authorize`. Defaults to
+    /// `"openid"` alone -- backward compatible, and no group claim is ever
+    /// requested unless a deployer opts in via `KUBECLAW_OIDC_SCOPES`. This
+    /// matters because the coordinator's group-based RBAC sync
+    /// (`crates/coordinator/src/auth/oidc.rs`'s `groups` claim, reconciled
+    /// by `kubeclaw_store::identity::reconcile_groups` on every turn) can
+    /// only ever see a `groups` claim if the ID token's *requesting scope*
+    /// asked for it -- an IdP has no other way to know this deployment
+    /// wants it. Not requested by default because some IdPs reject an
+    /// unrecognized scope outright, so widening the request is the
+    /// deployer's call, not this adapter's.
+    oidc_scopes: String,
     /// The full broker-fronted URL for the credentialled token-exchange
     /// catalog entry, e.g.
     /// `http://broker.kubeclaw-e2e.svc.cluster.local:8443/oidc-token/token`.
@@ -109,6 +121,12 @@ impl Config {
                 .expect("KUBECLAW_OIDC_CLIENT_ID must be set"),
             oidc_redirect_uri: std::env::var("KUBECLAW_OIDC_REDIRECT_URI")
                 .expect("KUBECLAW_OIDC_REDIRECT_URI must be set"),
+            oidc_scopes: {
+                let raw =
+                    std::env::var("KUBECLAW_OIDC_SCOPES").unwrap_or_else(|_| "openid".to_string());
+                validate_oidc_scopes(&raw)
+                    .unwrap_or_else(|e| panic!("KUBECLAW_OIDC_SCOPES invalid: {e}"))
+            },
             broker_token_url: std::env::var("KUBECLAW_BROKER_TOKEN_URL")
                 .expect("KUBECLAW_BROKER_TOKEN_URL must be set"),
             broker_token_file: std::env::var("KUBECLAW_BROKER_TOKEN_FILE")
@@ -256,6 +274,20 @@ impl LoginStore {
     }
 }
 
+/// Validates and normalizes a space-separated OIDC scope list: refuses
+/// (returns `Err`) unless `openid` is one of the tokens (OIDC Core S3.1.2.1
+/// requires it on every request), and collapses any stray whitespace by
+/// re-joining the split tokens with a single space. Failing this at
+/// startup beats sending a non-OIDC-compliant request the IdP could reject
+/// downstream in a far more confusing way.
+fn validate_oidc_scopes(raw: &str) -> Result<String, String> {
+    let scopes: Vec<&str> = raw.split_whitespace().collect();
+    if !scopes.contains(&"openid") {
+        return Err(format!("must include \"openid\", got {raw:?}"));
+    }
+    Ok(scopes.join(" "))
+}
+
 /// The IdP-bound URL `/login` redirects the browser to. A pure function of
 /// its inputs so it can be unit-tested without a running server.
 fn build_authorize_url(cfg: &Config, oauth_state: &str, challenge: &str) -> String {
@@ -263,7 +295,7 @@ fn build_authorize_url(cfg: &Config, oauth_state: &str, challenge: &str) -> Stri
         .append_pair("response_type", "code")
         .append_pair("client_id", &cfg.oidc_client_id)
         .append_pair("redirect_uri", &cfg.oidc_redirect_uri)
-        .append_pair("scope", "openid")
+        .append_pair("scope", &cfg.oidc_scopes)
         .append_pair("state", oauth_state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
@@ -838,6 +870,7 @@ mod tests {
             oidc_authorize_url: "https://idp.example.com/authorize".to_string(),
             oidc_client_id: "kubeclaw-web".to_string(),
             oidc_redirect_uri: "https://web.example.com/callback".to_string(),
+            oidc_scopes: "openid".to_string(),
             broker_token_url,
             broker_token_file: "/dev/null".to_string(),
         }
@@ -1016,11 +1049,52 @@ mod tests {
         assert_eq!(pairs.get("client_id"), Some(&cfg.oidc_client_id));
         assert_eq!(pairs.get("redirect_uri"), Some(&cfg.oidc_redirect_uri));
         assert_eq!(pairs.get("response_type"), Some(&"code".to_string()));
+        // Default config requests `openid` alone -- no group claim unless a
+        // deployer opts in via KUBECLAW_OIDC_SCOPES (see the two tests
+        // below).
+        assert_eq!(pairs.get("scope"), Some(&"openid".to_string()));
         // The claim under test, stated positively: never "plain".
         assert_ne!(
             pairs.get("code_challenge_method"),
             Some(&"plain".to_string())
         );
+    }
+
+    #[test]
+    fn authorize_url_carries_configured_scopes_beyond_openid_correctly_encoded() {
+        let mut cfg = test_cfg("http://broker/oidc-token/token".to_string());
+        cfg.oidc_scopes =
+            validate_oidc_scopes("openid groups email profile").expect("valid scope list");
+        let url = build_authorize_url(&cfg, "the-state", "the-challenge");
+
+        // Encoded correctly: the raw query string carries no literal space
+        // (form_urlencoded's own escaping, `+` or `%20`), and decoding it
+        // back yields the exact space-separated scope string requested.
+        let (_, query) = url.split_once('?').expect("must have a query string");
+        assert!(
+            !query.contains(' '),
+            "the scope value must be encoded, not a literal space in the URL: {query}"
+        );
+        let pairs: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            pairs.get("scope"),
+            Some(&"openid groups email profile".to_string())
+        );
+    }
+
+    #[test]
+    fn oidc_scopes_missing_openid_is_refused() {
+        assert!(
+            validate_oidc_scopes("groups email").is_err(),
+            "a scope list without openid must be refused, not silently accepted"
+        );
+        // Positive control, same function: openid alone, and openid plus
+        // extras, are both accepted -- proving the refusal above is about
+        // the missing token, not validate_oidc_scopes rejecting everything.
+        assert!(validate_oidc_scopes("openid").is_ok());
+        assert!(validate_oidc_scopes("openid groups").is_ok());
     }
 
     // ---- Inbound construction ----

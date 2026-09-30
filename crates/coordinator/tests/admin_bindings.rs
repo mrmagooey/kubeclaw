@@ -1647,3 +1647,185 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
         }
     }
 }
+
+/// D4 U4: `POST /admin/bindings` refuses `unverified-ceiling` for every
+/// subject_kind with 409, no exemption. Positive control: an ordinary
+/// role still binds fine to the same channel instance.
+#[tokio::test]
+async fn binding_create_refuses_unverified_ceiling_for_every_subject_kind() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-bind-refuse", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_instance(&pool, "inst-refuse").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-bind-refuse", "root password 123").await;
+
+    for (kind, subject) in [
+        ("user", "root-bind-refuse"),
+        ("channel_instance", "inst-refuse"),
+    ] {
+        let resp = client
+            .post(format!("http://{addr}/admin/bindings"))
+            .bearer_auth(&token)
+            .json(&json!({"role": "unverified-ceiling", "subject_kind": kind, "subject": subject}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "binding unverified-ceiling to a {kind} must be refused"
+        );
+    }
+
+    // Positive control: an ordinary role binds fine to the same instance.
+    put_role(
+        &client,
+        addr,
+        &token,
+        "ordinary-bindable-role",
+        json!([{"verb": "invoke", "resource": "tool:x"}]),
+    )
+    .await;
+    let ok_resp = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "ordinary-bindable-role", "subject_kind": "channel_instance", "subject": "inst-refuse"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::CREATED);
+}
+
+/// U5: `POST /admin/bindings`'s response carries `warnings` naming the
+/// capped permission when the target is unverified and the role is
+/// wider than `unverified-ceiling`; absent for a verified target with
+/// the identical role.
+#[tokio::test]
+async fn binding_create_response_carries_warnings_only_for_an_unverified_target() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-warnings", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_instance(&pool, "inst-warn-unverified").await; // verification = 'none'
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ('http-verified', $1, 'brokered', 'oidc_jwt', '{}'::jsonb) ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(format!("ghcr.io/x/http-verified@sha256:{}", "1".repeat(64)))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config) VALUES ('inst-warn-verified', 'http-verified', '{}'::jsonb)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-warnings", "root password 123").await;
+
+    // unverified-ceiling only permits tool:a; role grants tool:a and tool:b.
+    put_role(
+        &client,
+        addr,
+        &token,
+        "unverified-ceiling",
+        json!([{"verb": "invoke", "resource": "tool:a"}]),
+    )
+    .await;
+    put_role(
+        &client,
+        addr,
+        &token,
+        "warn-role",
+        json!([
+            {"verb": "invoke", "resource": "tool:a"},
+            {"verb": "invoke", "resource": "tool:b"}
+        ]),
+    )
+    .await;
+
+    let unverified_resp = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "warn-role", "subject_kind": "channel_instance", "subject": "inst-warn-unverified"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unverified_resp.status(), reqwest::StatusCode::CREATED);
+    let body: Value = unverified_resp.json().await.unwrap();
+    let warnings = body["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        warnings,
+        vec![json!("invoke tool:b")],
+        "tool:b is the one permission unverified-ceiling does not cover"
+    );
+
+    let verified_resp = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "warn-role", "subject_kind": "channel_instance", "subject": "inst-warn-verified"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verified_resp.status(), reqwest::StatusCode::CREATED);
+    let verified_body: Value = verified_resp.json().await.unwrap();
+    assert!(
+        verified_body.get("warnings").is_none(),
+        "a verified target must carry no warnings field at all: {verified_body:?}"
+    );
+}
+
+/// U5, quality-review follow-up: a WILDCARD role permission must also
+/// warn when `unverified-ceiling` only covers part of what it matches --
+/// not just when the two sets have zero overlap. `unverified-ceiling`
+/// grants only `tool:a`; the bound role grants `tool:*`. The two
+/// intersect (`resource::intersect("tool:*", "tool:a") == Some("tool:a")`),
+/// so the OLD `PermissionSet::effective(...).is_empty()` check would have
+/// missed this entirely -- `first_uncovered` catches it because
+/// `unverified-ceiling`'s `tool:a` does not SUBSUME the role's `tool:*`.
+#[tokio::test]
+async fn binding_create_response_warns_on_a_wildcard_permission_only_partially_covered() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-warnings-wildcard", "root password 123").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_channel_instance(&pool, "inst-warn-wildcard").await; // verification = 'none'
+
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "root-warnings-wildcard", "root password 123").await;
+
+    put_role(
+        &client,
+        addr,
+        &token,
+        "unverified-ceiling",
+        json!([{"verb": "invoke", "resource": "tool:a"}]),
+    )
+    .await;
+    put_role(
+        &client,
+        addr,
+        &token,
+        "wildcard-warn-role",
+        json!([{"verb": "invoke", "resource": "tool:*"}]),
+    )
+    .await;
+
+    let resp = client
+        .post(format!("http://{addr}/admin/bindings"))
+        .bearer_auth(&token)
+        .json(&json!({"role": "wildcard-warn-role", "subject_kind": "channel_instance", "subject": "inst-warn-wildcard"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let body: Value = resp.json().await.unwrap();
+    let warnings = body["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        warnings,
+        vec![json!("invoke tool:*")],
+        "a wildcard grant only partially covered by unverified-ceiling must still warn, naming the role's own permission: {body:?}"
+    );
+}

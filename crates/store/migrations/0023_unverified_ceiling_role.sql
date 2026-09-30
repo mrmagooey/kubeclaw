@@ -1,0 +1,21 @@
+-- crates/store/migrations/0023_unverified_ceiling_role.sql
+--
+-- D4 (docs/specs/2026-09-29-v2-unverified-ceiling.md, U1/U3): architecture
+-- spec §4.5 promises "policy caps unverified channel instances to a
+-- restricted ceiling" -- nothing enforced that promise until this
+-- migration plus crates/policy/src/sql.rs's authorize() change land
+-- together. `unverified-ceiling` IS the restricted-ceiling policy object:
+-- for a channel instance whose manifest has verification = 'none', the
+-- effective channel ceiling becomes ceiling(instance) ∩
+-- permissions(unverified-ceiling), read by NAME -- this role is never
+-- bound to anything via role_binding (U4; see
+-- crates/store/src/rbac.rs's is_bind_or_delete_protected_role_name).
+--
+-- Seeded EMPTY (U3): fail closed. An unverified channel's ceiling is
+-- empty out of the box; an operator deliberately widens this role with
+-- the SAME `kubeclaw-admin role put unverified-ceiling` verb used for
+-- every other role (docs/INSTALL.md). `ON CONFLICT (name) DO NOTHING`
+-- makes this migration idempotent the same way `seed.rs`'s own
+-- bootstrap-admin role insert already is (defence in depth -- migrations
+-- otherwise only ever run once per database).
+INSERT INTO role (name) VALUES ('unverified-ceiling') ON CONFLICT (name) DO NOTHING;

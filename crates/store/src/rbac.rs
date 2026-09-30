@@ -359,8 +359,29 @@ pub async fn set_user_status(
 /// UUID's lowercase `Display` form (`schedule.rs`), so there is no
 /// differently-cased string that both collides with a real schedule role
 /// and evades this check.
+///
+/// **A DELETE or bind call site should use `is_bind_or_delete_protected_
+/// role_name` below instead** (quality-review follow-up, D4 Task 2): it is
+/// strictly wider (covers everything this function does, plus
+/// `unverified-ceiling`), and only PUT is safe to gate on this narrower
+/// check alone.
 pub fn is_protected_role_name(name: &str) -> bool {
     name == "admin" || name.starts_with("schedule-invoke-")
+}
+
+/// D4 U4: `true` for a role name whose DELETE and BIND are refused via
+/// the admin API. Strictly wider than `is_protected_role_name` (PUT-time
+/// protection): everything protected from PUT is protected here too,
+/// PLUS `unverified-ceiling` -- deleting it would reopen the unverified-
+/// channel cap it enforces, and binding it directly to a user, group, or
+/// channel_instance would let it act as an ordinary grantor/ceiling
+/// contributor instead of the read-by-name sentinel
+/// `SqlPolicyEngine::authorize()` expects. `unverified-ceiling` is
+/// deliberately NOT added to `is_protected_role_name` itself -- an
+/// operator must still be able to `PUT /admin/roles/unverified-ceiling`
+/// to widen or narrow it, exactly like any other role.
+pub fn is_bind_or_delete_protected_role_name(name: &str) -> bool {
+    is_protected_role_name(name) || name == "unverified-ceiling"
 }
 
 fn safe_charset(s: &str) -> bool {
@@ -369,16 +390,50 @@ fn safe_charset(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Same charset as `safe_charset` plus `-` (e2e definition-of-done fix:
-/// real resource NAMES already contain hyphens the original charset
+/// Same charset as `safe_charset` plus `-` and `/` (e2e definition-of-done
+/// fix: real resource NAMES already contain hyphens the original charset
 /// rejected -- channel_instance ids (`^[a-z0-9-]+$`), catalog credential
 /// ids (`^[a-z0-9-]+$`), and schedule ids (UUIDs, which are hyphenated).
+/// `/` was added for gate-4 (registry_authz_dod / unverified_ceiling): every
+/// coordinator built-in tool is namespaced `kubeclaw/<name>` (see
+/// `READ_MESSAGE_TOOL`, `SCHEDULE_TURN_TOOL`), so `tool:kubeclaw/read_message`
+/// is a real, already-granted resource string (crates/coordinator/tests/
+/// read_message.rs, turn_loop.rs) -- a PUT that reads back a role holding it
+/// and writes the same desired state must not be rejected as invalid.
 /// Used only for the NAME half of a resource string; the KIND half stays
 /// on `safe_charset` unchanged.
+///
+/// Stronger safety argument than "matching is kind-prefix-scoped and never
+/// treats this as a path" (spec-review follow-up, gate-4): no
+/// attacker/operator-chosen name can ever reach this widened charset at
+/// all. Every REGISTERED tool/capability name is schema-pinned to
+/// `^[a-z0-9_]+$` (`crates/proto/schemas/manifest-tool.schema.json`,
+/// `manifest-capability.schema.json`) -- no hyphen, no slash, enforced
+/// before any manifest write -- and `is_reserved_name`
+/// (crates/coordinator/src/admin/validation.rs) separately refuses any
+/// registered name starting with `kubeclaw`/`kubeclaw_`/`kubeclaw-`,
+/// whose own doc comment states directly: the manifest charset "can never
+/// contain '/', so a literal `kubeclaw/` prefix check would be dead code
+/// -- the coordinator's own built-ins use that separator precisely
+/// because manifests cannot." So `/` in a `tool:`/`capability:` resource
+/// NAME is only ever reachable by the coordinator's own fixed
+/// `kubeclaw/<name>` literals, never by anything a registry caller
+/// supplies -- this charset widening has no exploitable surface, it only
+/// makes the validator stop rejecting a shape the product itself already
+/// produces.
 fn safe_name_charset(s: &str) -> bool {
     !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && s.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' || c == '/'
+        })
+        // `/` is only meaningful as a SINGLE namespace separator (the
+        // `kubeclaw/<name>` builtin-tool convention) -- a leading or
+        // trailing slash, or a run of two or more, is not a real name
+        // any current caller produces, and letting it through would widen
+        // the charset further than the one shape this fix exists for.
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
 }
 
 /// `"kind:name"` or `"kind:*"` (A5) -- closes the "free text, no CHECK" gap
@@ -701,7 +756,7 @@ pub async fn delete_role<F>(pool: &PgPool, name: &str, check: F) -> anyhow::Resu
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
 {
-    if is_protected_role_name(name) {
+    if is_bind_or_delete_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
 
@@ -893,7 +948,7 @@ where
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
-    if is_protected_role_name(role_name) && role_name != "admin" {
+    if is_bind_or_delete_protected_role_name(role_name) && role_name != "admin" {
         return Err(ProtectedRole(role_name.to_string()).into());
     }
 
@@ -1054,7 +1109,7 @@ where
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
-    if is_protected_role_name(role_name) && role_name != "admin" {
+    if is_bind_or_delete_protected_role_name(role_name) && role_name != "admin" {
         // `admin` itself is handled by the lockout guard below, not this
         // blanket refusal -- an admin binding DOES need to be deletable
         // (that is the whole point of A14's guard existing), just not down
@@ -1207,6 +1262,39 @@ mod tests {
         assert!(!valid_username("alice bob"));
         assert!(!valid_username("alice:bob"));
         assert!(!valid_username("alice/bob"));
+    }
+
+    /// gate-4 regression (registry_authz_dod / unverified_ceiling): a
+    /// coordinator built-in's resource string (`tool:kubeclaw/read_message`,
+    /// `tool:kubeclaw/schedule_turn`) must round-trip through `put_role`'s
+    /// validator, since a widen-the-ceiling PUT reads back a role already
+    /// holding it. Genuinely malformed strings (uppercase, a second colon,
+    /// no colon at all) must still be rejected -- the fix widens the NAME
+    /// charset, not the grammar.
+    #[test]
+    fn valid_resource_string_accepts_slash_namespaced_builtin_tool_names_and_rejects_malformed_ones(
+    ) {
+        assert!(valid_resource_string("tool:kubeclaw/read_message"));
+        assert!(valid_resource_string("tool:kubeclaw/schedule_turn"));
+        assert!(valid_resource_string("channel:slack-prod"));
+        assert!(valid_resource_string("tool:*"));
+        assert!(!valid_resource_string("tool:KUBECLAW/read_message"));
+        assert!(!valid_resource_string("tool:a:b"));
+        assert!(!valid_resource_string("no-colon-here"));
+        assert!(!valid_resource_string("tool:"));
+        // `/` is only a single namespace separator, not a general path
+        // character -- these shapes stay rejected even though bare `/` is
+        // now allowed.
+        assert!(!valid_resource_string("tool:/leading"));
+        assert!(!valid_resource_string("tool:trailing/"));
+        assert!(!valid_resource_string("tool:a//b"));
+        // Quality-review follow-up: `*` combined with `/` is rejected too.
+        // `name == "*"` is checked by EXACT equality before falling through
+        // to `safe_name_charset`, and `safe_name_charset` itself rejects
+        // `*` as a character -- so a wildcard can never be partial or
+        // prefixed, only the whole name.
+        assert!(!valid_resource_string("tool:kubeclaw/*"));
+        assert!(!valid_resource_string("tool:*/x"));
     }
 
     #[test]

@@ -91,6 +91,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
 | **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (unverified ceiling, D4)** | Architecture spec §4.5's "restricted ceiling" for `verification: 'none'` channels, enforced at `authorize()` via a new per-install `unverified-ceiling` role (`docs/specs/2026-09-29-v2-unverified-ceiling.md`) | **Merged to `v2`** (2026-09-29) |
 
 ### Current numbers
 
@@ -173,6 +174,19 @@ Plus a follow-up that shaped the whole security design:
   against channel-http's `Error { code, message }` rendering of a turn
   error; the product behaviour was already correct. After fixing the
   assertion, the suite passed 4/4.
+- **Combined gate: D4 unverified ceiling + D5 OIDC groups (2026-09-30,
+  `gap/final-3` @ `02e013da`):** **1300 workspace tests** pass across 92
+  binaries, 0 failing and 2 ignored. **69 e2e tests** across 21 suites (plus
+  the 3 `#[ignore]`d install mutation checks), all passing on a fresh
+  cluster. Newly added: `unverified_ceiling` (1) and `identity`'s OIDC
+  groups-claim test (1). The previous gate's own log shows 67 non-ignored
+  e2e tests, not the 68 its bullet states. The first run gave 65/69, with
+  4 failures. Three were D4 defects: the admin API rejected the built-in
+  `tool:kubeclaw/...` resource names (fixed: one `/` namespace separator is
+  now allowed), and the cap denied every scheduled turn on an unverified
+  channel (fixed with the U9 exemption, risk 91). The fourth was a D5 test
+  fixture that registered its capability under a name the shared
+  capability-echo's token audience rejects.
 
 ---
 
@@ -711,7 +725,13 @@ whole-branch review):
     coordinator trusts the adapter's SASL `account` IRCv3 tag
     (`verification: none`); a compromised adapter or IRC server can assert
     any account. Same risk class as risk 13 (verification is a per-scheme
-    field, not every scheme is cryptographically checkable).
+    field, not every scheme is cryptographically checkable). **Bounded
+    since D4** (`docs/specs/2026-09-29-v2-unverified-ceiling.md`):
+    whatever identity is impersonated is capped by role
+    `unverified-ceiling`, which is empty by default — the blast radius of
+    a forged SASL account is no longer "whatever the channel's own
+    ceiling grants," only "whatever an operator has deliberately widened
+    into `unverified-ceiling`."
 
 ### From quota administration, S3-T1 (gap closure)
 69. **Named principals stay unmetered unless a bucket is provisioned
@@ -994,6 +1014,65 @@ Limits added, and where:
     spare, but several on one message can still exceed it combined —
     `on_attachment` then fails closed with a clear error; the user can resend
     fewer.
+
+### From D5 (gap-closure, audit finding N4): OIDC group claims
+
+87. **RESOLVED.** `reference/channel-web` used to hardcode `scope=openid` in
+    its `/authorize` redirect with no config knob at all
+    (`build_authorize_url`, `main.rs`) — no spec-compliant IdP ever put a
+    `groups` claim in the resulting ID token, so the coordinator's
+    group-based RBAC sync (`kubeclaw_store::identity::reconcile_groups`,
+    unconditionally run on every verified `oidc_jwt` turn since M2c) could
+    never receive one in production, from any IdP, regardless of how many
+    groups an admin bound roles to. Fixed by a new `KUBECLAW_OIDC_SCOPES`
+    env var (space-separated, defaults to `"openid"` alone — backward
+    compatible, no group claim requested unless a deployer opts in;
+    refuses to start if set without `openid` in it). `e2e/manifests/
+    channel-web.yaml` now sets it to `"openid groups email profile"`,
+    proved end to end by `e2e/tests/identity.rs`'s
+    `an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role`
+    (compile-checked only, per this repo's e2e convention — not run by the
+    implementer). See risk 10 above: this does not change the "stale grant
+    until next login" shape, it only makes the claim reach the coordinator
+    at all.
+
+### From the unverified-ceiling gap closure, D4 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`)
+
+88. **A bound role wider than `unverified-ceiling` sits in the database
+    looking wider than it acts (R1).** `GET /admin/bindings` shows the
+    full bound role; only `authorize()`'s effective decision (and the
+    distinct U6 audit reason) reveals the narrowing. Mitigated by
+    `POST /admin/bindings`'s `warnings` field (U5) at bind time and the
+    distinct `authz_audit` reason at decision time.
+89. **One install-wide cap for every unverified channel type (R2).**
+    `unverified-ceiling` is global, not per-channel-type — an install
+    running both IRC and a second, less-trusted unverified adapter cannot
+    give them different restricted ceilings. Per-type caps are future
+    work if that distinction becomes needed.
+90. **Existing installs get empty ceilings on unverified channels when
+    they upgrade (R3).** Intentional (fail closed, U3) — migration
+    `0023` seeds `unverified-ceiling` empty regardless of what an
+    upgrading install's unverified channels were doing before. An
+    operator must explicitly widen it post-upgrade (`docs/INSTALL.md`);
+    until then, every unverified channel's effective ceiling is nothing.
+91. **ACCEPTED, added 2026-09-30 (gate-4 fix, U9).** A schedule's own
+    fire-time re-authorization (`fire_one`, `crates/coordinator/src/
+    schedule/mod.rs`) is exempt from the unverified-ceiling cap: the
+    exemption fires only for a literal `schedule:<uuid>` resource backed
+    by an exact, non-wildcard grant on the raw channel ceiling
+    (`is_schedule_self_resource` + `has_exact_grant`,
+    `crates/policy/src/sql.rs`) — the one shape `grant_schedule_invoke`
+    ever writes, to exactly the schedule's own creating principal and
+    channel. Schedule creation (`tool:kubeclaw/schedule_turn`) and every
+    tool/capability call inside a fired turn stay fully capped. Accepted
+    because a schedule id is a UUID chosen at creation time and so can
+    never be pre-named in `unverified-ceiling` (U8(b)'s widening step is
+    impossible for it); without the exemption, every scheduled/
+    originated turn on every unverified channel was denied
+    unconditionally, which is worse than the narrow exception. See U9 in
+    `docs/specs/2026-09-29-v2-unverified-ceiling.md` for the full
+    reasoning and `.superpowers/sdd/gap-closure/gate4-debug-report.md`
+    for the evidence that surfaced it.
 
 ### Matrix bot provisioning runbook (M16)
 

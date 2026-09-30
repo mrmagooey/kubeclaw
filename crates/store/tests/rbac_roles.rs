@@ -2,9 +2,9 @@
 //! A5/A6).
 
 use kubeclaw_store::rbac::{
-    delete_role, get_role, is_protected_role_name, list_roles, put_role, valid_resource_string,
-    valid_role_name, valid_verb, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
-    Role, RolePutOutcome,
+    delete_role, get_role, is_bind_or_delete_protected_role_name, is_protected_role_name,
+    list_roles, put_role, valid_resource_string, valid_role_name, valid_verb, InvalidPermission,
+    InvalidRoleName, Permission, ProtectedRole, Role, RolePutOutcome,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -57,6 +57,16 @@ fn valid_resource_string_accepts_kind_name_and_kind_star_and_rejects_malformed_s
     ));
     assert!(valid_resource_string("tool:x"));
     assert!(valid_resource_string("tool:*"));
+    // Gate-4 fix: every coordinator built-in tool is namespaced
+    // `kubeclaw/<name>` (`tool:kubeclaw/read_message`,
+    // `tool:kubeclaw/schedule_turn` -- crates/coordinator/src), and that
+    // resource string is already granted directly in crates/coordinator/
+    // tests/{read_message,turn_loop}.rs. A `PUT /admin/roles` that reads
+    // back a role already holding it (registry_authz_dod.rs's DoD,
+    // unverified_ceiling.rs) must not reject re-submitting the same
+    // desired state -- `/` is now part of the name charset, but only as a
+    // single namespace separator (see the rejected shapes below).
+    assert!(valid_resource_string("tool:kubeclaw/read_message"));
 
     // Rejected: empty name, empty kind, uppercase in the name, whitespace
     // in the name, a wildcard KIND (only the name may be `*`), no colon at
@@ -71,10 +81,20 @@ fn valid_resource_string_accepts_kind_name_and_kind_star_and_rejects_malformed_s
     assert!(!valid_resource_string("tool"));
     assert!(!valid_resource_string("tool:a:b"));
 
-    // Regression coverage retained from before this fix: uppercase kind,
-    // and `/` (never part of either charset) in the name.
+    // Regression coverage retained from before this fix: uppercase kind.
     assert!(!valid_resource_string("Tool:x"));
-    assert!(!valid_resource_string("tool:x/y"));
+
+    // Gate-4 fix, continued: `tool:x/y` (a single internal slash) is now
+    // VALID -- the assertion this used to be (`!valid_resource_string(
+    // "tool:x/y")`) is exactly the bug (see the module doc comment on the
+    // positive assertion above). But `/` is only a single namespace
+    // separator, not a general path character: a leading/trailing slash
+    // or a doubled slash is not a shape any real caller produces, and
+    // must stay rejected.
+    assert!(valid_resource_string("tool:x/y"));
+    assert!(!valid_resource_string("tool:/y"));
+    assert!(!valid_resource_string("tool:x/"));
+    assert!(!valid_resource_string("tool:x//y"));
 }
 
 #[test]
@@ -106,6 +126,28 @@ fn is_protected_role_name_flags_admin_and_every_schedule_invoke_role() {
     assert!(!is_protected_role_name("dod-user"));
     assert!(is_protected_role_name("admin"));
     assert!(is_protected_role_name("schedule-invoke-abc123-tool"));
+}
+
+/// D4 U4: `unverified-ceiling` is protected from DELETE/bind but NOT
+/// from PUT -- the split the round-2 coherence review's nit called for.
+/// Mutation that must make this fail: fold `is_bind_or_delete_protected_
+/// role_name`'s extra `|| name == "unverified-ceiling"` disjunct
+/// directly into `is_protected_role_name` instead (which would also
+/// block PUT).
+#[test]
+fn unverified_ceiling_is_delete_and_bind_protected_but_not_put_protected() {
+    assert!(!is_protected_role_name("unverified-ceiling"));
+    assert!(is_bind_or_delete_protected_role_name("unverified-ceiling"));
+    // Positive controls: admin/schedule-invoke-* are protected by BOTH.
+    assert!(is_protected_role_name("admin"));
+    assert!(is_bind_or_delete_protected_role_name("admin"));
+    assert!(is_protected_role_name("schedule-invoke-abc-tool"));
+    assert!(is_bind_or_delete_protected_role_name(
+        "schedule-invoke-abc-tool"
+    ));
+    // An ordinary name is protected by neither.
+    assert!(!is_protected_role_name("dod-user"));
+    assert!(!is_bind_or_delete_protected_role_name("dod-user"));
 }
 
 /// Also covers fix round 2's `ORDER BY` on the old-permission fetch: the

@@ -1307,6 +1307,19 @@ async fn run() -> anyhow::Result<()> {
                     let body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
+                // U5: an unverified-channel bind still succeeds, but may
+                // narrow silently -- print any warnings so the operator
+                // sees it at the moment they act.
+                let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::json!({}));
+                if let Some(warnings) = body.get("warnings").and_then(|w| w.as_array()) {
+                    for w in warnings {
+                        if let Some(w) = w.as_str() {
+                            println!(
+                                "warning: channel is unverified; unverified-ceiling does not permit {w}"
+                            );
+                        }
+                    }
+                }
             }
             BindingAction::Delete {
                 role,
