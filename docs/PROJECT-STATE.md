@@ -91,6 +91,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
 | **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (unverified ceiling, D4)** | Architecture spec §4.5's "restricted ceiling" for `verification: 'none'` channels, enforced at `authorize()` via a new per-install `unverified-ceiling` role (`docs/specs/2026-09-29-v2-unverified-ceiling.md`) | **Merged to `v2`** (2026-09-29) |
 
 ### Current numbers
 
@@ -711,7 +712,13 @@ whole-branch review):
     coordinator trusts the adapter's SASL `account` IRCv3 tag
     (`verification: none`); a compromised adapter or IRC server can assert
     any account. Same risk class as risk 13 (verification is a per-scheme
-    field, not every scheme is cryptographically checkable).
+    field, not every scheme is cryptographically checkable). **Bounded
+    since D4** (`docs/specs/2026-09-29-v2-unverified-ceiling.md`):
+    whatever identity is impersonated is capped by role
+    `unverified-ceiling`, which is empty by default — the blast radius of
+    a forged SASL account is no longer "whatever the channel's own
+    ceiling grants," only "whatever an operator has deliberately widened
+    into `unverified-ceiling`."
 
 ### From quota administration, S3-T1 (gap closure)
 69. **Named principals stay unmetered unless a bucket is provisioned
@@ -994,6 +1001,26 @@ Limits added, and where:
     spare, but several on one message can still exceed it combined —
     `on_attachment` then fails closed with a clear error; the user can resend
     fewer.
+
+### From the unverified-ceiling gap closure, D4 (`docs/specs/2026-09-29-v2-unverified-ceiling.md`)
+
+88. **A bound role wider than `unverified-ceiling` sits in the database
+    looking wider than it acts (R1).** `GET /admin/bindings` shows the
+    full bound role; only `authorize()`'s effective decision (and the
+    distinct U6 audit reason) reveals the narrowing. Mitigated by
+    `POST /admin/bindings`'s `warnings` field (U5) at bind time and the
+    distinct `authz_audit` reason at decision time.
+89. **One install-wide cap for every unverified channel type (R2).**
+    `unverified-ceiling` is global, not per-channel-type — an install
+    running both IRC and a second, less-trusted unverified adapter cannot
+    give them different restricted ceilings. Per-type caps are future
+    work if that distinction becomes needed.
+90. **Existing installs get empty ceilings on unverified channels when
+    they upgrade (R3).** Intentional (fail closed, U3) — migration
+    `0023` seeds `unverified-ceiling` empty regardless of what an
+    upgrading install's unverified channels were doing before. An
+    operator must explicitly widen it post-upgrade (`docs/INSTALL.md`);
+    until then, every unverified channel's effective ceiling is nothing.
 
 ### Matrix bot provisioning runbook (M16)
 

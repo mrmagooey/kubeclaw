@@ -190,6 +190,20 @@ A channel manifest declares `verified_identity: true | false`.
 Each adapter earns its trust level. Verification code for a given provider
 lives in the coordinator, but only for adapters that opt in.
 
+**Amended 2026-09-29** (`docs/specs/2026-09-29-v2-unverified-ceiling.md`,
+D4): the "restricted ceiling" above is now concrete. A per-install role
+named `unverified-ceiling` (seeded empty, migration `0023`) caps every
+`verification: 'none'` channel instance's ceiling: `effective_ceiling =
+ceiling(channel_instance) ∩ permissions(unverified-ceiling)`, enforced at
+the single `authorize()` chokepoint (`crates/policy/src/sql.rs`), before
+the principal's own grants are intersected in. `verification:
+'oidc_jwt'`/`'matrix_event'` channels are unaffected. `unverified-ceiling`
+is an ordinary, operator-editable role (`PUT /admin/roles/unverified-
+ceiling`) — protected only from `DELETE` and from ever being bound to a
+subject, so it can only ever act as this one structural cap, never as a
+grant. Empty by default: an unverified channel confers nothing until an
+operator deliberately widens it (`docs/INSTALL.md`).
+
 ## 5. Credential broker
 
 **Invariant: the broker is the only component in the system holding a plaintext
