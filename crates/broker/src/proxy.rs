@@ -758,12 +758,6 @@ async fn proxy_handler(
 
     match upstream_req.send().await {
         Ok(resp) => {
-            audit_line(
-                principal.as_deref().unwrap_or("anonymous"),
-                &entry.id,
-                &format!("{dial_host}:{dial_port}"),
-                "allowed",
-            );
             let status = resp.status();
             if status == StatusCode::SWITCHING_PROTOCOLS {
                 // W15: proxy_handler has no upgrade machinery (it already
@@ -777,6 +771,15 @@ async fn proxy_handler(
                 // request at all, or failed that branch's own gate --
                 // either way, a 101 here is always a denial-shaped event,
                 // never a response to relay.
+                //
+                // Fix round 2 (quality review finding 1): this check -- and
+                // its "denied" audit line -- must run *before* the
+                // unconditional "allowed" line below, not after. Logging
+                // "allowed" first and then "denied" here reproduced the
+                // exact contradictory-audit-lines bug the I10 comment a few
+                // lines up (on the literal-IP/resolver-denial checks) was
+                // written to eliminate: one request must produce exactly
+                // one decision line, never both.
                 audit_line(
                     principal.as_deref().unwrap_or("anonymous"),
                     &entry.id,
@@ -792,6 +795,12 @@ async fn proxy_handler(
                     "upstream request failed",
                 );
             }
+            audit_line(
+                principal.as_deref().unwrap_or("anonymous"),
+                &entry.id,
+                &format!("{dial_host}:{dial_port}"),
+                "allowed",
+            );
             let resp_headers = resp.headers().clone();
             let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
             let mut builder = Response::builder().status(status);
@@ -803,6 +812,9 @@ async fn proxy_handler(
                 // framing from axum/hyper, and forwarding the upstream's
                 // Content-Length/Transfer-Encoding verbatim can produce a
                 // response with two conflicting framing headers.
+                // TRANSFER_ENCODING is now always already in `strip` (it's
+                // part of W15's fixed hop-by-hop set) -- this check is dead
+                // for it and kept only for CONTENT_LENGTH, which isn't.
                 if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
                     continue;
                 }
@@ -942,9 +954,15 @@ mod tests {
     #[test]
     fn hop_by_hop_and_ws_header_names_covers_the_fixed_list_and_connection_named_extras() {
         let mut headers = HeaderMap::new();
+        // Fix round 2 (quality review finding 2): "X-Custom" is
+        // deliberately mixed-case here, not "x-custom" -- `HeaderName`'s
+        // own `TryFrom<&str>` normalizes casing when parsing a
+        // `Connection`-named token (verified independently by the
+        // reviewer), so this exercises that case-insensitivity directly
+        // rather than resting on it going untested.
         headers.insert(
             header::CONNECTION,
-            HeaderValue::from_static("x-custom, upgrade"),
+            HeaderValue::from_static("X-Custom, upgrade"),
         );
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         headers.insert(

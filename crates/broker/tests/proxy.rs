@@ -1972,6 +1972,19 @@ async fn an_upstream_101_on_the_ordinary_http_path_becomes_an_opaque_502_with_an
             && l.contains("101 Switching Protocols on the non-upgrade path")),
         "expected the 101-rewrite log line: {new_lines:?}"
     );
+    // Fix round 2 (quality review finding 1): a leaked-101 request used to
+    // also log an unconditional "allowed" line for this exact
+    // principal/entry/dest before the SWITCHING_PROTOCOLS check ever ran --
+    // the same contradictory-audit-lines bug the I10 comment in proxy.rs
+    // (a few lines above the 101 check) documents fixing for the
+    // resolver/literal-IP denial paths. One request must produce exactly
+    // one decision line, never both "allowed" and "denied".
+    assert!(
+        !new_lines
+            .iter()
+            .any(|l| l.contains(&dest_marker) && l.contains("decision=allowed")),
+        "a leaked-101 request must never also log \"allowed\" for the same destination: {new_lines:?}"
+    );
 }
 
 /// Positive control for the 101-rewrite test above: an ordinary request to
