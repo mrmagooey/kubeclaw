@@ -6,16 +6,19 @@
 //! (§3.1's T1-only NetworkPolicy clause, unchanged by this file).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 /// A2: 5 MiB raw per attachment, independent of `Features.max_message_bytes`.
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
@@ -43,8 +46,55 @@ pub fn mime_allowed(mime: &str) -> bool {
     ALLOWED_IMAGE_MIME.contains(&mime) || mime.starts_with("audio/")
 }
 
+/// F1 follow-up (att-f1-brief.md): whole-request timeout for a blob
+/// upload, sized for a full `MAX_ATTACHMENT_BYTES` transfer on a slow
+/// link (not typical-case latency). A stalled upload (headers done, body
+/// trickling or stopped) is terminated at this point and answered 408.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// F1 follow-up: max uploads the server will read a body for at once.
+/// `read_capped_body` buffers up to `MAX_ATTACHMENT_BYTES` per in-flight
+/// upload, so N concurrent uploads cost up to N x 5 MiB with nothing
+/// bounding N -- this caps that at `DEFAULT_MAX_CONCURRENT_UPLOADS` x
+/// 5 MiB (~80 MiB). Requests over the limit are refused immediately with
+/// 503 rather than queued: the brief allowed either "wait briefly or get
+/// 503"; an immediate refusal is the one that never grows a wait queue of
+/// its own (no new buffering behavior to reason about).
+pub const DEFAULT_MAX_CONCURRENT_UPLOADS: usize = 16;
+
 pub struct BlobState {
     pub pool: sqlx::PgPool,
+    /// See `DEFAULT_REQUEST_TIMEOUT`. A state field (not a baked-in
+    /// constant on the layer) so a test can use a short duration instead
+    /// of waiting on production's 120s -- never an env var or a
+    /// `cfg(test)` branch.
+    pub request_timeout: Duration,
+    /// See `DEFAULT_MAX_CONCURRENT_UPLOADS`.
+    pub max_concurrent_uploads: usize,
+}
+
+impl BlobState {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self {
+            pool,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS,
+        }
+    }
+
+    /// Test-only override -- production always constructs via `new` and
+    /// keeps `DEFAULT_REQUEST_TIMEOUT`.
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Test-only override -- production always constructs via `new` and
+    /// keeps `DEFAULT_MAX_CONCURRENT_UPLOADS`.
+    pub fn with_max_concurrent_uploads(mut self, max_concurrent_uploads: usize) -> Self {
+        self.max_concurrent_uploads = max_concurrent_uploads;
+        self
+    }
 }
 
 enum CapOutcome {
@@ -202,9 +252,43 @@ async fn upload_blob(
     (StatusCode::CREATED, Json(body)).into_response()
 }
 
+/// F1 follow-up: rejects a request outright (503) once
+/// `state.max_concurrent_uploads` uploads are already being read, rather
+/// than queuing it -- see `DEFAULT_MAX_CONCURRENT_UPLOADS`'s doc comment
+/// for why. Wraps the whole router (auth, mime-check, AND body read), so
+/// a queued-out request never even reaches `verify_channel_credential`,
+/// let alone `read_capped_body`.
+async fn concurrency_limit_layer(
+    State(permits): State<Arc<Semaphore>>,
+    req: Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    match permits.try_acquire() {
+        Ok(_permit) => next.run(req).await,
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent uploads",
+        )
+            .into_response(),
+    }
+}
+
 pub fn router(state: Arc<BlobState>) -> Router {
+    let request_timeout = state.request_timeout;
+    let permits = Arc::new(Semaphore::new(state.max_concurrent_uploads));
     Router::new()
         .route("/v1/blobs", post(upload_blob))
+        // Outermost first: the concurrency gate runs before the
+        // per-request timer starts, so a 503 never counts against
+        // `request_timeout`'s budget.
+        .layer(middleware::from_fn_with_state(
+            request_timeout,
+            crate::net::request_timeout_layer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            permits,
+            concurrency_limit_layer,
+        ))
         .with_state(state)
 }
 

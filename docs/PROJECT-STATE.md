@@ -633,6 +633,52 @@ whole-branch review):
     any account. Same risk class as risk 13 (verification is a per-scheme
     field, not every scheme is cryptographically checkable).
 
+### From the attachments gap-closure milestone, F1 follow-up (att-f1-brief.md)
+
+Pre-merge follow-up on `gap/attachments`: the coordinator's three listeners
+(gRPC :9000, admin REST :9002, blob upload :9001) had no per-connection read
+timeout and no concurrency cap (Task 2 quality review finding) — a client
+trickling bytes could hold a connection indefinitely, and N concurrent blob
+uploads cost up to N × 5 MiB with nothing bounding N.
+
+Limits added, and where:
+- `crates/coordinator/src/blob.rs`: `BlobState::request_timeout` (default
+  `DEFAULT_REQUEST_TIMEOUT` = 120s, sized for a full 5 MiB upload on a slow
+  link) and `BlobState::max_concurrent_uploads` (default
+  `DEFAULT_MAX_CONCURRENT_UPLOADS` = 16, i.e. ≤80 MiB buffered at once) —
+  both `BlobState` fields with production consts as defaults, overridable via
+  `with_request_timeout`/`with_max_concurrent_uploads` (tests only). Over the
+  concurrency limit is refused immediately (503), never queued.
+- `crates/coordinator/src/admin/mod.rs`: `AdminState::request_timeout`
+  (default `DEFAULT_REQUEST_TIMEOUT` = 30s), same "state field with a
+  production-const default, test-only builder override" shape. No
+  concurrency cap (admin traffic is low-rate, operator-only, per the
+  controller design decision).
+- `crates/coordinator/src/bin/kubeclaw-coordinator.rs`: `HEADER_READ_TIMEOUT`
+  (10s, shared by the admin and blob listeners via
+  `kubeclaw_coordinator::net::serve_with_header_timeout`, which bypasses
+  `axum::serve` to reach hyper's HTTP/1 `header_read_timeout` and guard
+  against a slowloris client trickling the request line/headers themselves —
+  a whole-request timeout never sees that, since it only starts once hyper
+  has assembled a complete `Request`); `GRPC_HTTP2_KEEPALIVE_INTERVAL` (30s),
+  `GRPC_HTTP2_KEEPALIVE_TIMEOUT` (20s), `GRPC_TCP_KEEPALIVE` (60s) for the
+  gRPC listener.
+- The gRPC `ChannelService` (:9000) deliberately gets NO whole-request
+  timeout: channels hold long-lived bidirectional streams
+  (`ChannelService::Register` sessions), and tonic's `Server::timeout()`
+  applies to those streams too — it would silently end every live channel
+  session at that duration. HTTP2/TCP keepalive is the substitute: it reaps
+  a dead/stalled peer without touching a healthy long-lived stream.
+
+69. **A gRPC channel stream can still idle forever** even with keepalive
+    configured. Keepalive only reaps a peer that stops *acknowledging pings*
+    (dead connection, dropped network path); it does nothing for a peer
+    that's still connected and answering pings but simply never advances its
+    own session. Accepted: the alternative (a whole-request timeout) was
+    rejected outright for killing every channel session at that duration,
+    and there is no tonic-level "session has been idle N seconds with no
+    application traffic" primitive to fall back to instead.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any

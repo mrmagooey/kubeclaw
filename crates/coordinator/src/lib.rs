@@ -12,6 +12,7 @@ pub mod config;
 pub mod ids;
 pub mod jobs;
 pub mod llm;
+pub mod net;
 pub mod quota;
 pub mod schedule;
 pub mod turn;

@@ -26,6 +26,35 @@ const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 /// trip, not a whole turn.
 const CAPABILITY_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// F1 follow-up (att-f1-brief.md): header-read timeout shared by the
+/// admin and blob HTTP listeners (see `serve_admin`/`serve_blob` below,
+/// which both go through `kubeclaw_coordinator::net::serve_with_header_timeout`
+/// to reach it) -- guards against a client that trickles the request
+/// line/headers themselves (slowloris). NOT applied to the gRPC listener,
+/// see `GRPC_HTTP2_KEEPALIVE_INTERVAL`'s doc comment below.
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// F1 follow-up: gRPC (:9000) HTTP2 keepalive ping interval. The gRPC
+/// `ChannelService` holds LONG-LIVED bidirectional streams (channel
+/// `Register` sessions) -- a whole-request timeout (tonic's own
+/// `Server::timeout()`) would apply to those streams too and silently end
+/// every live channel session at this duration, so this deliberately does
+/// NOT set one. HTTP2 keepalive pings instead reap a dead/stalled peer
+/// (dropped connection, hung client) without touching a healthy
+/// long-lived stream.
+const GRPC_HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a gRPC peer has to ack a keepalive ping before the connection
+/// is considered dead and closed. Paired with
+/// `GRPC_HTTP2_KEEPALIVE_INTERVAL` above.
+const GRPC_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// TCP-level keepalive on the gRPC listener, alongside the HTTP2-level
+/// keepalive above -- catches a peer whose TCP connection has gone dark
+/// below the HTTP2 layer entirely (e.g. a dropped network path with no
+/// RST/FIN ever delivered).
+const GRPC_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The explicit opt-in gate for `seed-e2e-fixture` (Task 10 fix). A plain
 /// function, not inlined into `main`, so the exact-match condition (not
 /// merely "some truthy string") has a unit test.
@@ -388,7 +417,7 @@ async fn run_server() -> anyhow::Result<()> {
     // alongside admin REST above and gRPC ChannelService below, on the
     // bind address `CoordinatorConfig::blob_bind` has declared since M2a
     // with nothing behind it until now.
-    let blob_state = Arc::new(BlobState { pool: pool.clone() });
+    let blob_state = Arc::new(BlobState::new(pool.clone()));
     let blob_bind = config.blob_bind;
     tokio::spawn(async move {
         if let Err(e) = serve_blob(blob_bind, blob_state).await {
@@ -398,6 +427,9 @@ async fn run_server() -> anyhow::Result<()> {
 
     tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
     Server::builder()
+        .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+        .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
         .add_service(ChannelServiceServer::new(service))
         .serve(config.grpc_bind)
         .await?;
@@ -405,15 +437,18 @@ async fn run_server() -> anyhow::Result<()> {
 }
 
 /// Serves the admin REST API (architecture §8) on its own bind address --
-/// a plain `axum::serve` loop, the same shape `reference/channel-http`'s
-/// `main` already uses for its HTTP listener.
+/// via `net::serve_with_header_timeout` rather than a plain `axum::serve`
+/// loop (F1 follow-up: `axum::serve` doesn't expose hyper's
+/// `header_read_timeout`, see that function's doc comment). The
+/// whole-request timeout itself is wired inside `admin_router` from
+/// `AdminState::request_timeout`.
 async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyhow::Result<()> {
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding admin REST listener on {bind}"))?;
     tracing::info!(%bind, "admin REST API listening");
-    axum::serve(listener, app)
+    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
         .await
         .context("serving admin REST API")?;
     Ok(())
@@ -421,14 +456,17 @@ async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyh
 
 /// Serves the attachment blob upload server (spec A3) on its own bind
 /// address -- the port M2a's manifest always declared but nothing ever
-/// listened on (`CoordinatorConfig::blob_bind`'s doc comment).
+/// listened on (`CoordinatorConfig::blob_bind`'s doc comment). Via
+/// `net::serve_with_header_timeout`, same reasoning as `serve_admin`
+/// above; the whole-request timeout and concurrency cap are wired inside
+/// `blob_router` from `BlobState`'s fields.
 async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow::Result<()> {
     let app = kubeclaw_coordinator::blob_router(state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding blob upload listener on {bind}"))?;
     tracing::info!(%bind, "attachment blob upload server listening");
-    axum::serve(listener, app)
+    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
         .await
         .context("serving attachment blob upload server")?;
     Ok(())
@@ -879,5 +917,25 @@ mod tests {
         );
 
         std::env::remove_var("KUBECLAW_ALLOW_SEED_FIXTURE");
+    }
+
+    /// F1 follow-up: this only asserts the exact chain `run_server` uses
+    /// compiles and the configured durations are sane -- tonic's `Server`
+    /// builder has no getters, so there is no way to assert the values
+    /// took effect without actually driving traffic through a live
+    /// connection (out of scope for a deterministic unit test; per the
+    /// brief, no flaky timing test). What matters most here is what's
+    /// absent: `.timeout(..)` is never called, since it would apply to
+    /// channels' long-lived bidi streams too (see
+    /// `GRPC_HTTP2_KEEPALIVE_INTERVAL`'s doc comment).
+    #[test]
+    fn grpc_server_builder_configures_keepalive_with_no_whole_request_timeout() {
+        let _builder = Server::builder()
+            .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+            .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE));
+        assert!(GRPC_HTTP2_KEEPALIVE_INTERVAL > std::time::Duration::ZERO);
+        assert!(GRPC_HTTP2_KEEPALIVE_TIMEOUT > std::time::Duration::ZERO);
+        assert!(GRPC_TCP_KEEPALIVE > std::time::Duration::ZERO);
     }
 }

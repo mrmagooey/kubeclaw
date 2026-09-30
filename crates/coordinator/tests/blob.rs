@@ -57,7 +57,7 @@ async fn insert_channel_with_credential(pool: &PgPool, id: &str, credential: &st
 /// address, matching `crates/coordinator/tests/channel_service.rs`'s own
 /// spawn-a-real-server pattern.
 async fn spawn_blob_server(pool: PgPool) -> String {
-    let state = Arc::new(BlobState { pool });
+    let state = Arc::new(BlobState::new(pool));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = blob_router(state);

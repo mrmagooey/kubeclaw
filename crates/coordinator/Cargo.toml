@@ -53,6 +53,21 @@ clap = { version = "4", features = ["derive", "env"] }
 # The admin REST surface (Task 2, architecture §8) -- same version
 # reference/channel-http already uses for its own axum router.
 axum = "0.7"
+# F1 follow-up (att-f1-brief.md): src/net.rs's `serve_with_header_timeout`
+# bypasses `axum::serve` (which "doesn't support any configuration", per
+# its own doc comment) to reach hyper's HTTP/1 `header_read_timeout` --
+# axum's own `serve.rs` uses exactly this crate the same way internally.
+# Version pin matches what axum 0.7.9 already pulls transitively (see
+# Cargo.lock), so this adds no new version to resolve.
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+# Only for naming the `hyper::body::Incoming` type `net.rs`'s adapter
+# service converts from -- hyper-util's own "server-auto" feature already
+# pulls in the hyper feature set (http1/http2) this needs.
+hyper = "1"
+# The `tower_service::Service` trait `net.rs` needs to drive an
+# `axum::Router` by hand (bypassing `axum::serve`) -- a zero-dependency
+# crate providing only the trait, already present transitively via axum.
+tower-service = "0.3"
 # Local-account password verification (Task 2, spec §2) -- same version
 # crates/store/Cargo.toml already uses for the M1 seed CLI's hashing, so
 # both sides of "hash on seed, verify on login" share one set of params.

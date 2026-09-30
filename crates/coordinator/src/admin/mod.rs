@@ -149,7 +149,18 @@ pub struct AdminState {
     /// key.
     pub keyring: KeyRing,
     sessions: SessionStore,
+    /// F1 follow-up (att-f1-brief.md): whole-request timeout, see
+    /// `DEFAULT_REQUEST_TIMEOUT`'s doc comment. A state field (not a
+    /// baked-in constant) so a test can use a short duration -- `new`
+    /// always sets the production default; only `with_request_timeout`
+    /// (test-only) changes it.
+    pub request_timeout: Duration,
 }
+
+/// F1 follow-up: whole-request timeout for the admin REST listener
+/// (:9002) -- unlike the blob listener, no concurrency cap: admin
+/// requests are small, low-rate, and operator-only.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl AdminState {
     pub fn new(
@@ -168,11 +179,29 @@ impl AdminState {
             connections,
             keyring,
             sessions: SessionStore::default(),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// Test-only override -- production always constructs via `new` and
+    /// keeps `DEFAULT_REQUEST_TIMEOUT`.
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
     }
 }
 
 pub fn router(state: Arc<AdminState>) -> Router {
+    let request_timeout = state.request_timeout;
+    router_routes()
+        .layer(axum::middleware::from_fn_with_state(
+            request_timeout,
+            crate::net::request_timeout_layer,
+        ))
+        .with_state(state)
+}
+
+fn router_routes() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/authenticate", post(authenticate))
         .route(
@@ -249,7 +278,6 @@ pub fn router(state: Arc<AdminState>) -> Router {
             "/admin/channel-tokens",
             post(channel_token_routes::mint_channel_token_route),
         )
-        .with_state(state)
 }
 
 #[derive(Serialize)]
