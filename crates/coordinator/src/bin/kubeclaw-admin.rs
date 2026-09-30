@@ -90,6 +90,17 @@ enum Command {
     /// same as channel-instance's credential handling: to stdout, or to
     /// `--credential-out <file>` at mode 0600.
     ChannelToken(ChannelTokenArgs),
+    /// Set (upsert), list or remove a quota bucket (S3-T1). Requires
+    /// admin:quota. No escalation guard -- a bucket bounds consumption, it
+    /// grants no permission.
+    Quota(QuotaArgs),
+    /// Create, list, delete a local group, or manage its membership (S3-T2).
+    /// Requires admin:groups. Both `add-member` and `remove-member` are
+    /// escalation-guarded (A9's group analogue): the actor must dominate
+    /// the union of every role bound to the group, since adding OR
+    /// removing a member changes whether they hold every one of those
+    /// roles.
+    Group(GroupArgs),
 }
 
 #[derive(Args)]
@@ -383,6 +394,121 @@ enum ChannelTokenAction {
     },
 }
 
+#[derive(Args)]
+struct QuotaArgs {
+    #[command(subcommand)]
+    action: QuotaAction,
+}
+
+/// Exactly one of `--user`/`--channel-instance` must be supplied -- enforced
+/// by clap's `required(true)`/`multiple(false)` group, same shape as
+/// `LoginPassword` below. The server independently re-validates this
+/// (`admin::validation::quota_subject_error`) -- this is a client-side
+/// convenience, not the only check.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct QuotaSubjectArg {
+    /// A username, including the built-in anonymous principal's own
+    /// username, "anonymous". Setting a bucket for "anonymous" is the ONLY
+    /// way to enable anonymous access on this kind at all -- with no
+    /// bucket, every anonymous call is denied (unlike a named user, whose
+    /// missing bucket means unrestricted). Deleting it again returns
+    /// anonymous access on this kind to denied, not to unrestricted.
+    #[arg(long)]
+    user: Option<String>,
+    /// A channel instance id. A channel-keyed bucket bounds every principal
+    /// on that channel instance, independent of any per-principal bucket --
+    /// the operator's install-wide lever (architecture spec §4.4).
+    #[arg(long)]
+    channel_instance: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum QuotaAction {
+    /// Upsert a quota bucket. On create, tokens start full (= capacity); on
+    /// an update that shrinks capacity, tokens are clamped down to it.
+    Set {
+        #[command(flatten)]
+        subject: QuotaSubjectArg,
+        /// One of: llm_turn, tool_invocation, schedule_create, schedule_fire.
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        capacity: f64,
+        #[arg(long)]
+        refill_per_second: f64,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List every quota bucket.
+    List(TokenArg),
+    /// Remove a quota bucket. WARNING: for a named user this makes that
+    /// kind UNRESTRICTED again (a missing bucket is opt-in, not deny); for
+    /// the anonymous user ("--user anonymous") this makes that kind DENIED
+    /// again -- the two are not symmetric, see `set`'s own help text.
+    Delete {
+        #[command(flatten)]
+        subject: QuotaSubjectArg,
+        #[arg(long)]
+        kind: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct GroupArgs {
+    #[command(subcommand)]
+    action: GroupAction,
+}
+
+#[derive(Subcommand)]
+enum GroupAction {
+    /// Create a local group.
+    Create {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List every group with local/IdP member counts.
+    List(TokenArg),
+    /// Delete a group. Refused (409) while any role is still bound to it --
+    /// unbind first (`kubeclaw-admin binding delete`).
+    Delete {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List a group's members (username + source: "local" or "oidc:<issuer>").
+    Members {
+        name: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Add a user to a group with source "local". Escalation-guarded: the
+    /// actor must dominate the union of every role bound to this group.
+    /// Idempotent -- already a member (any source) succeeds with no change.
+    AddMember {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a user's LOCAL membership from a group. Refused (409) if the
+    /// membership is IdP-managed -- remove it at the identity provider
+    /// instead.
+    RemoveMember {
+        #[arg(long)]
+        group: String,
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
 /// Exactly one of these two must be supplied -- enforced by clap's
 /// `required(true)`/`multiple(false)` group at argument-parsing stage, the
 /// same shape `crates/store/src/bin/kubeclaw-store.rs`'s `AdminPassword`
@@ -540,6 +666,37 @@ fn channel_token_request(
     }
     if let Some(ttl_secs) = ttl_secs {
         body["ttl_secs"] = serde_json::json!(ttl_secs);
+    }
+    body
+}
+
+/// The `PUT`/`DELETE /admin/quota` request body. `subject` always carries
+/// both `user`/`channel_instance` keys (one `Some`, one `None` --
+/// `QuotaSubjectArg`'s own clap group already guarantees exactly one), since
+/// the server's `AdminJson` deserializes `Option<String>` fields whether
+/// present-as-null or simply absent identically; this is just the more
+/// literal wire shape of the two. `kind`/`capacity`/`refill_per_second` are
+/// omitted entirely for `delete`, which needs only `subject`+`kind`.
+fn quota_subject_request(
+    subject: &QuotaSubjectArg,
+    kind: Option<&str>,
+    capacity: Option<f64>,
+    refill_per_second: Option<f64>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "subject": {
+            "user": subject.user,
+            "channel_instance": subject.channel_instance,
+        },
+    });
+    if let Some(kind) = kind {
+        body["kind"] = serde_json::json!(kind);
+    }
+    if let Some(capacity) = capacity {
+        body["capacity"] = serde_json::json!(capacity);
+    }
+    if let Some(refill_per_second) = refill_per_second {
+        body["refill_per_second"] = serde_json::json!(refill_per_second);
     }
     body
 }
@@ -1253,6 +1410,162 @@ async fn run() -> anyhow::Result<()> {
                 output_credential(minted, &credential_out)?;
             }
         },
+        Command::Quota(QuotaArgs { action }) => match action {
+            QuotaAction::Set {
+                subject,
+                kind,
+                capacity,
+                refill_per_second,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .put(admin_url(&cli.url, &["quota"])?)
+                    .bearer_auth(&token)
+                    .json(&quota_subject_request(
+                        &subject,
+                        Some(&kind),
+                        Some(capacity),
+                        Some(refill_per_second),
+                    ))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            QuotaAction::List(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["quota"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            QuotaAction::Delete {
+                subject,
+                kind,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["quota"])?)
+                    .bearer_auth(&token)
+                    .json(&quota_subject_request(&subject, Some(&kind), None, None))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+        },
+        Command::Group(GroupArgs { action }) => match action {
+            GroupAction::Create {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["groups"])?)
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "name": name }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            GroupAction::List(TokenArg { token }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["groups"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            GroupAction::Delete {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["groups", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            GroupAction::Members {
+                name,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["groups", &name, "members"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            GroupAction::AddMember {
+                group,
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .put(admin_url(
+                        &cli.url,
+                        &["groups", &group, "members", &username],
+                    )?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+            GroupAction::RemoveMember {
+                group,
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(
+                        &cli.url,
+                        &["groups", &group, "members", &username],
+                    )?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+            }
+        },
     }
 
     Ok(())
@@ -1836,5 +2149,160 @@ mod tests {
             "t",
         ])
         .is_err());
+    }
+
+    /// The clap-level half of "exactly one subject" (S3-T1): `set` requires
+    /// exactly one of `--user`/`--channel-instance`, mirroring
+    /// `login_requires_exactly_one_password_source`'s three-case shape.
+    #[test]
+    fn quota_set_requires_exactly_one_of_user_or_channel_instance() {
+        // Neither: parse error.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "set",
+            "--kind",
+            "llm_turn",
+            "--capacity",
+            "10",
+            "--refill-per-second",
+            "1",
+            "--token",
+            "t",
+        ])
+        .is_err());
+
+        // Both: parse error.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "set",
+            "--user",
+            "alice",
+            "--channel-instance",
+            "http-1",
+            "--kind",
+            "llm_turn",
+            "--capacity",
+            "10",
+            "--refill-per-second",
+            "1",
+            "--token",
+            "t",
+        ])
+        .is_err());
+
+        // Exactly one: parses.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "set",
+            "--user",
+            "alice",
+            "--kind",
+            "llm_turn",
+            "--capacity",
+            "10",
+            "--refill-per-second",
+            "1",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "set",
+            "--channel-instance",
+            "http-1",
+            "--kind",
+            "llm_turn",
+            "--capacity",
+            "10",
+            "--refill-per-second",
+            "1",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+    }
+
+    /// Same clap group, exercised through `delete` -- `capacity`/
+    /// `refill-per-second` are not delete's flags at all, so this also pins
+    /// that `delete` needs only `subject`+`kind`+`token`.
+    #[test]
+    fn quota_delete_requires_exactly_one_of_user_or_channel_instance() {
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "delete",
+            "--kind",
+            "llm_turn",
+            "--token",
+            "t",
+        ])
+        .is_err());
+
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "quota",
+            "delete",
+            "--user",
+            "anonymous",
+            "--kind",
+            "llm_turn",
+            "--token",
+            "t",
+        ])
+        .is_ok());
+    }
+
+    /// `quota_subject_request` is the one place the CLI's two `Option<
+    /// String>` flags become the server's wire shape -- pins that both keys
+    /// are always present (one `Some`, one `null`), never omitted, and that
+    /// `kind`/`capacity`/`refill_per_second` are included only when given
+    /// (the `delete` call site passes `None` for the latter two).
+    #[test]
+    fn quota_subject_request_carries_both_subject_keys_and_only_the_given_optional_fields() {
+        let user_subject = QuotaSubjectArg {
+            user: Some("alice".to_string()),
+            channel_instance: None,
+        };
+        let set_body =
+            quota_subject_request(&user_subject, Some("llm_turn"), Some(10.0), Some(1.0));
+        assert_eq!(
+            set_body,
+            serde_json::json!({
+                "subject": {"user": "alice", "channel_instance": null},
+                "kind": "llm_turn",
+                "capacity": 10.0,
+                "refill_per_second": 1.0,
+            })
+        );
+
+        let channel_subject = QuotaSubjectArg {
+            user: None,
+            channel_instance: Some("http-1".to_string()),
+        };
+        let delete_body = quota_subject_request(&channel_subject, Some("llm_turn"), None, None);
+        assert_eq!(
+            delete_body,
+            serde_json::json!({
+                "subject": {"user": null, "channel_instance": "http-1"},
+                "kind": "llm_turn",
+            })
+        );
     }
 }

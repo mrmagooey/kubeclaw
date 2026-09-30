@@ -112,10 +112,21 @@ impl SecretStore for FileSecretStore {
 /// additional setting the production binary never should (the test
 /// harness's `.danger_accept_invalid_certs(true)`, trusting only its own
 /// freshly-minted self-signed cert) can still chain it before `.build()`.
-pub fn hardened_client_builder() -> reqwest::ClientBuilder {
+///
+/// Also installs `dns_filter::FilteringResolver` as this client's DNS
+/// resolver (I10): every caller built from this starting point gets the
+/// internal-range deny-list applied to DNS resolution, not just the
+/// redirect/proxy settings above.
+pub fn hardened_client_builder(
+    internal_ranges: &[ipnet::Ipv4Net],
+    api_server: Option<std::net::Ipv4Addr>,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .dns_resolver(std::sync::Arc::new(
+            crate::dns_filter::FilteringResolver::new(internal_ranges.to_vec(), api_server),
+        ))
 }
 
 /// Everything a running broker needs to serve a request. Constructed once
@@ -277,9 +288,12 @@ pub(crate) fn escape_for_audit_line(s: &str) -> String {
 /// entry (spec E11): principal, entry id, destination, and the decision —
 /// never a body, never a token. Every request that resolves to a `Range`
 /// entry gets one line regardless of outcome (`"allowed"` or `"denied"`);
-/// a `Host` entry currently only logs `"allowed"` (its denials already go
-/// through `opaque_error`, and containment risk is what motivates auditing
-/// every attempt here, not the long-established Host/credential path).
+/// a `Host` entry logs `"allowed"` always, and now (I10) also logs
+/// `"denied"` for an internal-range deny-list hit -- via
+/// `destination_denied_response`, shared by both the ways such a hit can be
+/// caught (`FilteringResolver`, for a genuine hostname; the pre-dial
+/// literal-IP check, for a configured address hyper-util's connector would
+/// otherwise never hand to that resolver at all).
 ///
 /// `"anonymous"` covers every case with no principal to report: a `Host`
 /// entry with no `credential_ref` (no token needed at all), and a `Range`
@@ -442,6 +456,36 @@ fn stamp_credential(
     Ok(())
 }
 
+/// I10: the one response a `Host` destination's internal-range denial ever
+/// produces, however it was caught -- `FilteringResolver` denying every
+/// address a genuine hostname resolved to, or the pre-dial literal-IP check
+/// below denying a catalog entry whose configured host is already an IP
+/// literal (hyper-util's `HttpConnector` skips the DNS resolver hook
+/// entirely for a literal-IP host, so that shape of entry would otherwise
+/// reach the deny-list check by neither path). Both callers share this
+/// rather than each formatting their own audit line and response, so the
+/// two can never drift apart.
+fn destination_denied_response(
+    principal: Option<&str>,
+    entry_id: &str,
+    dial_host: &str,
+    dial_port: u16,
+) -> Response {
+    audit_line(
+        principal.unwrap_or("anonymous"),
+        entry_id,
+        &format!("{dial_host}:{dial_port}"),
+        "denied",
+    );
+    opaque_error(
+        StatusCode::FORBIDDEN,
+        format!(
+            "entry '{entry_id}': destination '{dial_host}' is not allowed by the internal-range deny-list"
+        ),
+        "destination not allowed",
+    )
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -573,6 +617,32 @@ async fn proxy_handler(
         }
     };
 
+    // I10: hyper-util's `HttpConnector` skips the DNS resolver hook
+    // entirely whenever a request's host is already an IP literal (checked
+    // against the actual hyper-util 0.1.20 source: "If the host is already
+    // an IP addr ... skip resolving the dns"), so `FilteringResolver` never
+    // sees a `Host` entry configured with a literal address -- the
+    // deny-list must be checked here too, before any credential is stamped
+    // or a dial attempted. Scoped to `Host` only: a `Range` entry's
+    // resolved address is already guaranteed non-denied by
+    // `validate_ranges` at catalog-load time (its whole declared CIDR can
+    // never overlap the deny-list), and a `Tunnel` entry already returned
+    // above.
+    if matches!(entry.destination, Destination::Host { .. }) {
+        if let Some(true) = crate::dns_filter::literal_host_denied(
+            &dial_host,
+            &state.internal_ranges,
+            state.api_server,
+        ) {
+            return destination_denied_response(
+                principal.as_deref(),
+                &entry.id,
+                &dial_host,
+                dial_port,
+            );
+        }
+    }
+
     if let Some(secret_ref) = &entry.credential_ref {
         // All of this block's failure branches funnel through this single
         // `Err(Response)` exit below, rather than each `return`ing directly
@@ -603,12 +673,17 @@ async fn proxy_handler(
     // entry here is a true passthrough (no token was required either); a
     // `Range` entry here still required a token above, just no secret.
 
-    audit_line(
-        principal.as_deref().unwrap_or("anonymous"),
-        &entry.id,
-        &format!("{dial_host}:{dial_port}"),
-        "allowed",
-    );
+    // I10: the "allowed" audit line used to fire here, unconditionally,
+    // before the dial was even attempted -- that was fine as long as
+    // nothing past this point could still deny the request. Once
+    // `FilteringResolver` could deny a genuine-hostname `Host` entry from
+    // *inside* `.send().await` (below), logging "allowed" here as well
+    // produced two, contradictory audit lines for one request (one
+    // "allowed", one "denied"). So this now only logs on an actual
+    // response (`Ok(resp)` below) -- an ordinary connection failure still
+    // gets no audit line at all, exactly as before (only `opaque_error`'s
+    // own log line), and a resolver/literal-IP denial gets exactly one
+    // line, "denied", never preceded by a spurious "allowed".
 
     // Reattach the query string (if any) verbatim. Routing and the
     // traversal check above both operate on `uri.path()`/`upstream_path`
@@ -632,6 +707,12 @@ async fn proxy_handler(
 
     match upstream_req.send().await {
         Ok(resp) => {
+            audit_line(
+                principal.as_deref().unwrap_or("anonymous"),
+                &entry.id,
+                &format!("{dial_host}:{dial_port}"),
+                "allowed",
+            );
             let status = resp.status();
             let resp_headers = resp.headers().clone();
             let mut builder = Response::builder().status(status);
@@ -652,11 +733,23 @@ async fn proxy_handler(
                 .body(Body::from_stream(resp.bytes_stream()))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(e) => opaque_error(
-            StatusCode::BAD_GATEWAY,
-            format!("upstream request to entry '{}' failed: {e}", entry.id),
-            "upstream request failed",
-        ),
+        Err(e) => {
+            if crate::dns_filter::is_resolver_denied(&e) {
+                // I10: every resolved address for this dial was rejected
+                // by the internal-range deny-list (or every answer was
+                // non-IPv4) -- a security-relevant denial, not an
+                // ordinary upstream failure, so it gets the same
+                // audit-line treatment every other denial in this
+                // function does (spec E11's own reasoning).
+                destination_denied_response(principal.as_deref(), &entry.id, &dial_host, dial_port)
+            } else {
+                opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream request to entry '{}' failed: {e}", entry.id),
+                    "upstream request failed",
+                )
+            }
+        }
     }
 }
 

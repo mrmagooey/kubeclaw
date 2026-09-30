@@ -31,9 +31,15 @@ pub const NAMESPACE: &str = "kubeclaw-e2e";
 // the single source of truth). `KeyRing::generate(kid)` below fixes it.
 pub const SIGNING_KID: &str = "e2e-kid-1";
 
-pub fn kubectl(args: &[&str]) -> Result<String> {
+/// Shared body for `kubectl`/`kubectl_run_rm` below -- the two differ in
+/// exactly one thing (the child's stdin), so this is the one place that
+/// spawns the process and checks its exit status (quality-review round 2,
+/// finding #5: the two were previously a verbatim duplicate of each other
+/// except for that one field).
+fn kubectl_with_stdin(args: &[&str], stdin: Stdio) -> Result<String> {
     let out = Command::new("kubectl")
         .args(args)
+        .stdin(stdin)
         .output()
         .context("failed to spawn kubectl - is it on PATH?")?;
     if !out.status.success() {
@@ -45,6 +51,28 @@ pub fn kubectl(args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn kubectl(args: &[&str]) -> Result<String> {
+    // `Stdio::inherit()`: `Command::output()`'s own documented default for
+    // stdin when left unconfigured -- spelled out explicitly here now that
+    // this shares a body with `kubectl_run_rm`'s deliberately different
+    // choice below.
+    kubectl_with_stdin(args, Stdio::inherit())
+}
+
+/// Same contract as `kubectl` above, but for a `kubectl run --rm -i ...`
+/// invocation specifically: `kubectl`'s inherited stdin blocks a `-i`
+/// attach waiting for THIS process's stdin to reach EOF -- which, under
+/// this harness, it never does (the exact hang `seed_e2e_fixture`'s own
+/// doc comment above documents finding, confirmed directly: `kubectl get
+/// pod` showed `Succeeded` while `.output()` sat blocked for 13+ minutes).
+/// An explicit null stdin closes immediately, so kubectl's own exit
+/// follows the pod's, the same fix every `seed_e2e_*` function already
+/// applies inline -- extracted here so a second `-i` caller (the install
+/// e2e DNS probe pods) doesn't inline it a second time.
+pub fn kubectl_run_rm(args: &[&str]) -> Result<String> {
+    kubectl_with_stdin(args, Stdio::null())
 }
 
 pub fn kubectl_apply(yaml: &str) -> Result<()> {
@@ -469,6 +497,52 @@ pub fn deployment_logs(name: &str) -> Result<String> {
     kubectl(&["-n", NAMESPACE, "logs", &format!("deployment/{name}")])
 }
 
+/// Counts `deployment_logs(deployment)`'s lines matching `matches` right
+/// now. Paired with `wait_for_a_new_matching_log_line` below for the
+/// standard "assert a log line appeared as a result of THIS test's own
+/// action" shape: read this BEFORE the action, then poll for the count to
+/// rise, rather than a bare post-action content match, which a stale line
+/// left over from a prior run of the same test (against a persistent,
+/// not-restarted-between-runs cluster) could otherwise satisfy for free.
+pub fn count_matching_log_lines(deployment: &str, matches: impl Fn(&str) -> bool) -> Result<usize> {
+    Ok(deployment_logs(deployment)?
+        .lines()
+        .filter(|l| matches(l))
+        .count())
+}
+
+/// Bounded poll for a NEW line matching `matches` in `deployment_logs
+/// (deployment)` -- generalizes `tests/tunnel.rs`'s own
+/// `wait_for_a_new_denial_audit_line`/`count_denied_audit_lines`
+/// before/after-count technique (kept local to that file, since its own
+/// matcher is specific to `tunnel_audit`'s `event=`/`dest=` fields) for a
+/// second caller whose audit line is shaped differently (the broker's
+/// plain `audit ... entry=<id> decision=<decision>` lines, `proxy.rs`'s
+/// own `audit_line`, which carries no `event=` field at all) rather than
+/// have it reimplement the identical "immediate read races log-visibility
+/// latency, AND a stale line can otherwise satisfy a bare match" reasoning
+/// a third time.
+pub fn wait_for_a_new_matching_log_line(
+    deployment: &str,
+    before: usize,
+    matches: impl Fn(&str) -> bool,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if count_matching_log_lines(deployment, &matches)? > before {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "deployment/{deployment} never logged a new matching line (count stayed at \
+                 {before}) within {timeout:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 pub fn job_succeeded(name: &str) -> Result<bool> {
     let json = kubectl(&["get", "job", name, "-n", NAMESPACE, "-o", "json"])?;
     let v: serde_json::Value = serde_json::from_str(&json)
@@ -674,6 +748,96 @@ pub fn seed_e2e_fixture(
     // directly: `kubectl get pod` showed `Succeeded` while this call sat
     // blocked in `.output()` for 13+ minutes). An explicit null stdin
     // closes immediately, so kubectl's own exit follows the pod's.
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
+/// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
+/// override (`--register-tool-resources`) -- e.g. giving one fixture tool a
+/// tiny memory limit to reproduce architecture spec §7.2's Job-OOM failure
+/// mode against a real cluster. `register_tools` is `(name, image,
+/// credential_id, resources_json)`; pass `"{}"` for `resources_json` to get
+/// the exact same tool `seed_e2e_fixture` would register.
+///
+/// Copied rather than parameterized into `seed_e2e_fixture` itself -- same
+/// reasoning as this module's other near-duplicate seed functions
+/// (`seed_e2e_fixture_web_channel`'s doc comment): a one-line divergence
+/// turning into a shared function's extra parameter would touch every
+/// existing caller (`turn.rs`'s other two tests, `capability.rs`, ...) for
+/// a distinction only this one caller needs.
+pub fn seed_e2e_fixture_with_tool_resources(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str, &str)],
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "http".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    for t in grant_tools {
+        args.push("--grant-tool".into());
+        args.push((*t).into());
+    }
+    for (name, image, credential_id, resources_json) in register_tools {
+        args.push("--register-tool".into());
+        args.push(format!("{name}:{image}:{credential_id}"));
+        args.push("--register-tool-resources".into());
+        args.push(format!("{name}:{resources_json}"));
+    }
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
     let out = Command::new("kubectl")
         .args(&full_args)
         .stdin(Stdio::null())

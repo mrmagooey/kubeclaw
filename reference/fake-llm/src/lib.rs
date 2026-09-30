@@ -35,6 +35,16 @@
 //!   text verbatim, letting an e2e test confirm a compacted conversation
 //!   still opens with the coordinator's summary framing
 //!   (`"[Automatic summary of earlier conversation..."`).
+//! - `RETRY_ONCE_429` anywhere in the LAST message's text makes the fake
+//!   answer the first request carrying that exact text with a bare HTTP 429
+//!   (no body), then answer the identical retry normally -- letting an e2e
+//!   test prove `AnthropicProvider::complete`'s bounded retry (architecture
+//!   spec §7.2) actually recovers a transient overload end-to-end, through
+//!   the real broker, not just against a wiremock fake in `anthropic.rs`'s
+//!   own unit tests. Keyed on the exact message text (a per-process
+//!   `HashSet`, `AppState::retry_once_fired`) rather than a single global
+//!   flag, so two independent turns each using their own distinct trigger
+//!   text don't interfere with each other.
 
 use axum::{
     extract::State,
@@ -48,6 +58,7 @@ use base64::Engine;
 use futures::stream::{self, BoxStream};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +70,9 @@ pub struct AppState {
     /// same "observe what really happened" style as e2e/tests/egress.rs's
     /// echo-upstream `/headers` check.
     last_headers: Arc<Mutex<Vec<(String, String)>>>,
+    /// Exact last-message texts that have already fired the
+    /// `RETRY_ONCE_429` directive once -- see this module's doc comment.
+    retry_once_fired: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +95,29 @@ pub struct MessagesRequest {
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
+const RETRY_ONCE_429_TRIGGER: &str = "RETRY_ONCE_429";
+
+/// Implements the `RETRY_ONCE_429` directive documented in this crate's
+/// module docs: `Some(429 response)` the first time this exact request's
+/// last message carries the trigger text, `None` (let the request proceed
+/// normally) every time after. A pure-ish function taking `&AppState`
+/// rather than a bare bool so a unit test can drive it directly without
+/// spinning up the axum app.
+fn maybe_retry_once_429(state: &AppState, messages: &[WireMessage]) -> Option<Response> {
+    let text = messages
+        .last()
+        .map(|m| extract_text(&m.content))
+        .unwrap_or_default();
+    if !text.contains(RETRY_ONCE_429_TRIGGER) {
+        return None;
+    }
+    let mut fired = state.retry_once_fired.lock().unwrap();
+    if fired.insert(text) {
+        Some((StatusCode::TOO_MANY_REQUESTS, "retry-once trigger fired").into_response())
+    } else {
+        None
+    }
+}
 
 /// The content blocks of a single message, or `&[]` for a bare-string
 /// message — shared by `validate_wire_shape`'s block scans.
@@ -577,6 +614,10 @@ async fn messages(
         })
         .collect();
 
+    if let Some(retry_once) = maybe_retry_once_429(&state, &req.messages) {
+        return retry_once;
+    }
+
     if let Err(msg) = validate_wire_shape(&req.messages) {
         return (StatusCode::BAD_REQUEST, msg).into_response();
     }
@@ -647,6 +688,28 @@ mod tests {
             assert!(std::str::from_utf8(f.as_bytes()).is_ok());
         }
         assert_eq!(fragments.concat(), json);
+    }
+
+    #[test]
+    fn retry_once_429_fires_exactly_once_then_lets_the_same_request_through() {
+        let state = AppState::default();
+        let messages = vec![msg("user", json!("RETRY_ONCE_429 please retry me"))];
+
+        let first = maybe_retry_once_429(&state, &messages)
+            .expect("the first request carrying the trigger must be told to retry");
+        assert_eq!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let second = maybe_retry_once_429(&state, &messages);
+        assert!(
+            second.is_none(),
+            "the identical retry must be let through, not 429'd again"
+        );
+
+        // Positive control: an otherwise-identical request with no trigger
+        // text is never held back, proving the 429 above really came from
+        // the directive rather than from every request failing once.
+        let plain = vec![msg("user", json!("please retry me"))];
+        assert!(maybe_retry_once_429(&state, &plain).is_none());
     }
 
     #[test]

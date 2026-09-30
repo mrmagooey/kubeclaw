@@ -32,3 +32,8 @@ base64 = "0.22"
 
 [dev-dependencies]
 wiremock = "0.6"
+tempfile = "3"
+# The shared protocol conformance harness (spec §12): tests/conformance.rs
+# drives its run_channel_suite_on directly, the same way
+# channel-irc/channel-matrix do.
+kubeclaw-conformance-channel = { path = "../../conformance/channel" }

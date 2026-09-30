@@ -6,8 +6,11 @@
 //!
 //! - `channel_matrix_conforms_to_the_shared_protocol_suite` drives
 //!   `conformance/channel`'s own generic `run_channel_suite_on` harness --
-//!   the same one `channel-http`/`channel-web` are checked against -- and
-//!   asserts `report.failed.is_empty()` across all 7 checks. This only
+//!   the same one `channel-http` (via
+//!   `conformance/channel/tests/reference_adapter.rs`), `channel-irc` and
+//!   `channel-web` (each via their own `tests/conformance.rs`) are each
+//!   independently checked against -- and asserts `report.failed.is_empty()`
+//!   across all 7 checks. This only
 //!   became possible once `conformance/channel`'s
 //!   `native_identity_unnamespaced` check was narrowed (fix round 1, item
 //!   2) to reject only a pre-applied `channel:` prefix rather than any `:`

@@ -1,6 +1,6 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-27. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-09-28. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
@@ -8,7 +8,7 @@ The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
 (CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
 the channel manifest, centralized channel-token minting) are both merged to
 `v2`** (§5f), followed by the IRC channel, a reference vehicle for the
-tunnel path (§5h). Signal stays undesigned; the next milestone is not chosen yet.
+tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. Attachments are in progress on `gap/attachments`. Signal is still undesigned.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -87,6 +87,8 @@ Plus a follow-up that shaped the whole security design:
 | **IRC channel** | Reference-vehicle adapter over the CONNECT tunnel path, in place of Signal for now (`docs/specs/2026-09-26-v2-irc-channel.md`) | **Merged to `v2`** |
 | **Signal adapter** | The Signal adapter itself (libsignal or signal-cli) | **Not started** (not designed yet) |
 | **Context-window management** | — | **Merged to `v2`** (with the follow-up fixes, items 18-21) |
+| **Production install path** | `deploy/base` + production/e2e kustomize overlays, broker-only forwarding resolver (`broker-dns`), I10 post-resolution/pre-dial deny-list on Host entries, `docs/INSTALL.md` operator runbook (`docs/specs/2026-09-27-v2-install.md`) | **Merged to `v2`** (gap closure, 2026-09-28) |
+| **Gap closure (bounded)** | LLM 429/overload retry, channel-web conformance + Job OOM coverage, quota administration, local group administration (from the 2026-09-27 architecture gap audit) | **Merged to `v2`** (2026-09-28) |
 | **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **On branch `gap/attachments`, pending the e2e gate and merge** |
 
 ### Current numbers
@@ -133,6 +135,25 @@ Plus a follow-up that shaped the whole security design:
   built as a container image directly by `cluster-up.sh`, never a host
   binary this harness prebuilds.
 - `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` clean
+- **Gap-closure gate (2026-09-28, `gap/final-integration` @ `43c891f2` +
+  the paired-DNS-probe parser fix `6f0097c4`):** **1187 workspace tests**, 0
+  failures, 2 ignored, across 84 binaries. **61 e2e tests** across 17 suites,
+  all passing: `capability` (2), `context` (1), `egress` (4), `findings` (1),
+  `group_admin` (1), `identity` (3), `install_e2e` (4, +3 `#[ignore]`d
+  documented mutation checks), `install_render` (19, one of them a live
+  `kubectl apply --dry-run=server`), `irc` (1), `matrix` (1), `quota_admin`
+  (1), `range_egress` (8), `registry` (1), `registry_addon` (3),
+  `registry_authz_dod` (1), `tunnel` (5), `turn` (5). The first full run gave
+  60/61. The one failure was an e2e harness bug: the paired DNS probe queried
+  the same FQDN twice and credited one query with the other's answer. After
+  the fix, `install_e2e` passed 4/4 on the same fresh cluster.
+  `range_egress::broker_refuses_to_start_without_declared_internal_ranges`
+  failed once under host load (~20) in the earlier bounded-integration run
+  and passed alone; it passed in this run.
+- **Install mutation checks run live (2026-09-28):**
+  - Deleting `broker-dns-ingress` makes the non-broker-query negative fail; it passes again after restore.
+  - Pointing the broker back at `restricted-dns` makes `external-echo` fail; it passes again after restore.
+  - The I10 resolver-filter mutation was run at integration level (`crates/broker/tests/proxy.rs`: removing the `dns_resolver` hook turns the `localhost` denial into 200), reproduced independently by three reviewers, and not rebuilt into a live broker image.
 - **New with the attachments milestone (`gap/attachments`): `[PLACEHOLDER — controller
   to fill in the real workspace/e2e counts and commit SHA after this branch's
   e2e gate; do not merge with this line still present]`.**
@@ -158,6 +179,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Mechanism | Location |
 |---|---|
 | Turn loop | `crates/coordinator/src/turn/mod.rs` |
+| LLM provider (Anthropic), incl. bounded 429/503/529 retry with backoff before the turn error path | `crates/coordinator/src/llm/anthropic.rs` |
 | Tool list + capability qualification | `crates/coordinator/src/turn/tools.rs` |
 | Hooks | `crates/coordinator/src/turn/hooks.rs` |
 | Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
@@ -544,12 +566,28 @@ bugs** — they were decided deliberately.
     local login, OIDC, or channel resolution unless those paths also
     changed, which this cycle does not do. Removing bindings is the
     available revocation mechanism.
+    **PARTIALLY RESOLVED (S3-T2).** Local group membership management now
+    exists (`POST/GET/DELETE /admin/groups`, `PUT/DELETE .../members/
+    :username`, grant `admin:groups` — see "From group administration,
+    S3-T2" below for the one residual risk it introduces) — the "no user
+    disable" half of A22 is unchanged, still tracked here.
 50. **Anonymous quota administration gap.** Anonymous identities on a
     channel have no quota administration yet, so they are refused ("not
     permitted: this identity has no access on this channel",
     `QuotaDecision::AnonymousDenied`, fail-closed); anonymous conversation
     in production needs a future quota-admin surface — next-milestone
     candidate.
+    **RESOLVED (S3-T1).** `PUT|GET|DELETE /admin/quota`
+    (`crates/coordinator/src/admin/quota_routes.rs`, grant `admin:quota`)
+    and `kubeclaw-admin quota set|list|delete` let an operator provision a
+    `quota_bucket` row for any subject, including the anonymous principal
+    (`--user anonymous`, resolved through the same `"user"` table lookup as
+    any other username — `0010_anonymous_principal.sql`'s real row, no
+    special-casing needed). Once a bucket exists for it,
+    `check_and_consume` allows the anonymous principal instead of
+    fail-closed-denying it; deleting that bucket returns it to denied. See
+    risk 69 for the corresponding accepted risk on the named-principal
+    side.
 51. **`revoke_self` cross-session cancellation.** The post-attach
     credential re-check can spuriously cancel a second session that also
     holds the same stale (rotated-away) credential — acceptable, that
@@ -643,6 +681,101 @@ whole-branch review):
     any account. Same risk class as risk 13 (verification is a per-scheme
     field, not every scheme is cryptographically checkable).
 
+### From quota administration, S3-T1 (gap closure)
+69. **Named principals stay unmetered unless a bucket is provisioned
+    (by design).** `check_and_consume`'s existing ponytail (a missing
+    bucket for a named principal or channel instance means unrestricted,
+    not fail-closed) is unchanged by the new admin surface — provisioning
+    is opt-in per subject, there is still no bucket-provisioning hook on
+    user creation. The accepted mitigation is the same lever risk 50's
+    resolution describes for anonymous: a `channel_instance`-keyed bucket
+    bounds *every* principal on that channel independent of any
+    per-principal bucket, so an operator who wants an install-wide ceiling
+    sets one bucket per channel instance rather than one per user.
+
+### From group administration, S3-T2 (gap closure)
+
+70. **`delete_group` does not lock out a concurrent group-bind.** A role
+    can be bound to a group (`rbac::create_binding`, locked on
+    `role:<role_name>`) in the gap between `delete_group`'s own
+    "no bound roles" check and its `DELETE`, since the two take different
+    advisory-lock keys and `role_binding.subject_id` carries no foreign
+    key (0002_rbac.sql: referential integrity across subject kinds is an
+    application concern). Narrows an already-existing design tradeoff
+    rather than introducing a new one; upgrade path in
+    `kubeclaw_store::identity::delete_group`'s own doc comment.
+
+    (A prior draft of this section also carried a risk noting that
+    removing a group member was not dominance-guarded. Controller ruling:
+    that was a bug in this task's own brief, not an accepted risk — the
+    brief's cited precedent, `binding_routes.rs`'s `DELETE /admin/
+    bindings`, IS dominance-guarded, and the same "an actor who does not
+    dominate the role could otherwise strip a rival admin's access"
+    argument applies identically to group membership. `DELETE /admin/
+    groups/{name}/members/{username}` now carries the same escalation
+    guard as `PUT`, mirroring `add_member`'s lock discipline exactly —
+    see `kubeclaw_store::identity::remove_member`'s doc comment. No risk
+    remains from this; removed rather than left stale.)
+
+### From the production install path, `docs/specs/2026-09-27-v2-install.md` §5
+
+71. **A compromised broker can use DNS as an exfiltration channel (R1).**
+    The broker can now resolve arbitrary external names via `broker-dns`.
+    A compromised broker already holds every secret (architecture spec §9 risk 1's class), so
+    this adds no new capability of consequence. T0-T3 are unchanged —
+    still on restricted-dns, still with no forward.
+72. **Catalog/policy/deny-list drift (R2).** `broker-catalog`,
+    `broker-egress`, and `KUBECLAW_INTERNAL_RANGES` must be kept in sync
+    by hand (same three-way coupling risk 36 already names). An omission
+    fails closed but is hard to debug. `docs/INSTALL.md` documents the
+    procedure; generating the policy from the catalog is future work.
+73. **Bootstrap remains manual CLI (R3).** `init-keyring`,
+    `kubeclaw-store seed`, `channel-token mint` are documented operator
+    steps, not automated — spec §8 forbids a default admin credential,
+    and automating the seed needs its own secret-delivery design this
+    milestone did not build.
+74. **Pinned ClusterIPs must fall inside the cluster's Service CIDR
+    (R4).** `restricted-dns` (`10.96.0.53`), `broker-dns` (`10.96.0.54`).
+    `docs/INSTALL.md` §3 documents the patch point for a cluster whose
+    CIDR differs.
+75. **The production overlay is never rolled out in CI (R5).** No CI
+    cluster exists (risk 16) to roll it out against; it is validated by
+    render (`e2e/tests/install_render.rs`'s unit-level assertions) and a
+    live server-side dry-run, never a real `kubectl apply` to a running
+    production-shaped cluster. e2e rolls out the same `deploy/base` with
+    a two-line diff from production (image refs, the Corefile's
+    `forward` upstream) as the closest available substitute.
+76. **RESOLVED** (gap-closure follow-up, branch `gap/install`).
+    `restricted-dns` has no egress NetworkPolicy of its own (found
+    during this review, not fixed here). Every `NetworkPolicy` in
+    `deploy/base/networkpolicy.yaml` that names `app: restricted-dns` does
+    so only as a destination in some other pod's egress rule
+    (`kubeclaw-workload-egress`, `coordinator-egress`) — no policy's
+    `podSelector` selects `restricted-dns` itself. Kubernetes' "no
+    matching NetworkPolicy means allow" semantics therefore leave
+    `restricted-dns`'s own egress completely unrestricted — the same shape
+    `deploy/base/networkpolicy.yaml`'s own `postgres-egress` policy
+    comment ("Final-review Fix C") already names and closed for
+    `postgres` in this same file, but `restricted-dns` was never given the
+    equivalent policy. `restricted-dns` needs egress only to the apiserver for its
+    `kubernetes` plugin (the same `ipBlock`/`CiliumNetworkPolicy` pairing
+    `coordinator-egress`/`coordinator-egress-apiserver` and
+    `broker-dns-egress`/`broker-dns-egress-apiserver` already use) — this
+    is accepted as an open item, not closed by this milestone.
+    Closed by adding `NetworkPolicy/restricted-dns-egress` +
+    `CiliumNetworkPolicy/restricted-dns-egress-apiserver`
+    (`deploy/base/restricted-dns.yaml`), scoped to the apiserver only (no
+    DNS/port-53 clause — `restricted-dns` forwards nothing). Guarded by a
+    new general assertion, `e2e/tests/install_render.rs`'s
+    `every_workload_is_selected_by_an_egress_networkpolicy`, which renders
+    both `deploy/overlays/production` and `e2e/manifests` and fails if
+    *any* Deployment/Job pod template is unselected by an Egress
+    NetworkPolicy (mutation-checked: deleting the new policy makes it
+    fail with exactly this pod). Three e2e-only fixture Deployments
+    (`echo-upstream`, `fake-llm`, `fake-public-dns` — off-cluster stand-ins
+    with no `kubeclaw.io/*` labels, never part of the trust-tier model)
+    are explicitly exempted in that test and were not touched.
+
 ### From the attachments gap-closure milestone, F1 follow-up (att-f1-brief.md)
 
 Pre-merge follow-up on `gap/attachments`: the coordinator's three listeners
@@ -680,7 +813,7 @@ Limits added, and where:
   session at that duration. HTTP2/TCP keepalive is the substitute: it reaps
   a dead/stalled peer without touching a healthy long-lived stream.
 
-69. **A gRPC channel stream can still idle forever** even with keepalive
+80. **A gRPC channel stream can still idle forever** even with keepalive
     configured. Keepalive only reaps a peer that stops *acknowledging pings*
     (dead connection, dropped network path); it does nothing for a peer
     that's still connected and answering pings but simply never advances its
@@ -691,28 +824,26 @@ Limits added, and where:
 
 ### From the attachments milestone, `docs/specs/2026-09-27-v2-attachments.md` §7
 
-Numbering: renumber at merge (v2 has 69-76, gap/admin-2 adds 77-79).
-
-70. **Postgres as blob store (R1).** Large binaries in `bytea` grow WAL and
+81. **Postgres as blob store (R1).** Large binaries in `bytea` grow WAL and
     backups. Mitigated by the 5 MiB ceiling and the image/audio-only mime
     allow-list. Upgrade path: swap in object storage behind the same
     `POST /v1/blobs` API.
-71. **Channel-declared mime is not sniffed (R2).** A channel can label bytes
+82. **Channel-declared mime is not sniffed (R2).** A channel can label bytes
     wrongly; the consumers (Anthropic's API, the MCP capability) reject
     malformed content themselves. Same trust boundary T1 already has for text.
-72. **Tools see no attachments (R3).** `/workspace` materialisation for tool
+83. **Tools see no attachments (R3).** `/workspace` materialisation for tool
     Jobs is unbuilt — a tool simply never receives an attached file. A new
     injection mechanism (an init container, or a per-turn volume) is a
     separate design.
-73. **No upload quota (R4).** Uploads are size-capped, not quota-metered. A
+84. **No upload quota (R4).** Uploads are size-capped, not quota-metered. A
     misbehaving authenticated channel can fill the `blob` table until the
     orphan sweep reclaims it an hour later.
-74. **Blob retention tracks message history, not "with the conversation" (R5).**
+85. **Blob retention tracks message history, not "with the conversation" (R5).**
     No code path deletes a `conversation` today, so a referenced blob lives
     exactly as long as its message history does. If conversation-delete ever
     lands, the `message` cascade frees the reference and the sweep reclaims
     the bytes.
-75. **Several attachments can exceed the hook payload ceiling together (R6).**
+86. **Several attachments can exceed the hook payload ceiling together (R6).**
     One 5 MiB attachment fits `MAX_INLINE_CONTENT_BYTES` with headroom to
     spare, but several on one message can still exceed it combined —
     `on_attachment` then fails closed with a clear error; the user can resend

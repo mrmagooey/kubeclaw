@@ -2,7 +2,7 @@
 # (architecture §3.1, final line): it gets its own static egress policy
 # below — Postgres, the Kubernetes API, the broker, and capabilities —
 # instead of joining the shared kubeclaw-workload-egress policy that
-# T1/T2/T3 pods use (e2e/manifests/networkpolicy.yaml).
+# T1/T2/T3 pods use (deploy/base/networkpolicy.yaml).
 #
 # Env var surface (KUBECLAW_GRPC_BIND, KUBECLAW_DATABASE_URL,
 # KUBECLAW_BLOB_BIND, KUBECLAW_NAMESPACE, KUBECLAW_CATALOG_PATH,
@@ -32,7 +32,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: coordinator
-  namespace: kubeclaw-e2e
   labels:
     app: coordinator
 spec:
@@ -60,7 +59,7 @@ spec:
         nameservers: ["10.96.0.53"]
       # The one pod class in this system that legitimately needs Kubernetes
       # API access at all (architecture §3 trust-tier table: "Jobs + pod
-      # status, own ns only"). Every other manifest in e2e/manifests/ sets
+      # status, own ns only"). Every other manifest in this system sets
       # this to false.
       automountServiceAccountToken: true
       # Same reasoning as broker.yaml: the Secret volume below is
@@ -150,7 +149,6 @@ apiVersion: v1
 kind: Service
 metadata:
   name: coordinator
-  namespace: kubeclaw-e2e
   labels:
     app: coordinator
 spec:
@@ -171,7 +169,6 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: coordinator-egress
-  namespace: kubeclaw-e2e
 spec:
   podSelector:
     matchLabels:
@@ -192,7 +189,7 @@ spec:
     # `kubernetes.default` Service's ClusterIP, which is always the first
     # address in the cluster's service CIDR. minikube's default service CIDR
     # is 10.96.0.0/12, so that address is 10.96.0.1 — the same subnet
-    # e2e/manifests/restricted-dns.yaml already pins its own Service's
+    # deploy/base/restricted-dns.yaml already pins its own Service's
     # ClusterIP into (10.96.0.53).
     #
     # Task 10 finding: this ipBlock rule alone does NOT work under Cilium
@@ -225,7 +222,7 @@ spec:
     # ingress ALLOW <- coordinator"). No capability pod exists until M2b —
     # this clause is real production policy that currently matches nothing,
     # not a placeholder, the same documented gap
-    # e2e/manifests/networkpolicy.yaml already carries for its own
+    # deploy/base/networkpolicy.yaml already carries for its own
     # coordinator-shaped clauses.
     - to:
         - podSelector:
@@ -255,7 +252,6 @@ apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: coordinator-egress-apiserver
-  namespace: kubeclaw-e2e
 spec:
   endpointSelector:
     matchLabels:

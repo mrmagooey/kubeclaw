@@ -186,6 +186,56 @@ pub fn channel_security_posture_diff_for_log(
     })
 }
 
+/// S3-T1 (quota administration): `PUT`/`DELETE /admin/quota`'s subject must
+/// name exactly one of `user`/`channel_instance` -- neither is a 400
+/// ("no subject given"), both is a 400 too ("ambiguous, pick one"), same
+/// posture as `mode_mismatched_allowed_entries`'s "fail closed on anything
+/// unexpected" above. Returns the message for a 400 response, `None` when
+/// exactly one is given.
+pub fn quota_subject_error(
+    user: Option<&str>,
+    channel_instance: Option<&str>,
+) -> Option<&'static str> {
+    match (user.is_some(), channel_instance.is_some()) {
+        (true, true) => {
+            Some("subject must name exactly one of \"user\" or \"channel_instance\", not both")
+        }
+        (false, false) => Some("subject must name exactly one of \"user\" or \"channel_instance\""),
+        _ => None,
+    }
+}
+
+/// S3-T1: `capacity` must be finite and strictly positive -- a zero or
+/// negative capacity bucket can never hold a token to consume, which is
+/// not what an operator asking for a *quota* meant (that's what deleting
+/// the bucket entirely already does, per the admin route's own doc comment
+/// on unrestricted-vs-denied). `NaN` fails closed via the `>` comparison
+/// itself (`NaN > 0.0` is `false`), but `+Infinity` does NOT (`f64::INFINITY
+/// > 0.0` is `true` in IEEE 754) -- a JSON body naming a huge-exponent
+/// literal (e.g. `"capacity": 1e400`) deserializes to `f64::INFINITY`
+/// without a parse error, and Postgres's `numeric` type happily stores
+/// `Infinity`, so without the explicit `.is_finite()` check below an
+/// `admin:quota` holder could silently provision an unbounded bucket.
+pub fn quota_capacity_error(capacity: f64) -> Option<&'static str> {
+    if capacity.is_finite() && capacity > 0.0 {
+        None
+    } else {
+        Some("capacity must be a finite number greater than 0")
+    }
+}
+
+/// S3-T1: `refill_per_second` must be zero or positive and finite -- a
+/// negative rate has no sane token-bucket meaning, and `check_and_consume`'s
+/// own `refill`/`retry_after_secs` math (crate::quota) assumes a
+/// non-negative, finite rate.
+pub fn quota_refill_error(refill_per_second: f64) -> Option<&'static str> {
+    if refill_per_second.is_finite() && refill_per_second >= 0.0 {
+        None
+    } else {
+        Some("refill_per_second must be a finite number >= 0")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +579,53 @@ mod tests {
                 new_verification: "oidc_jwt".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn quota_subject_error_accepts_exactly_one_of_user_or_channel_instance() {
+        // Positive controls: exactly one given, either way round.
+        assert_eq!(quota_subject_error(Some("alice"), None), None);
+        assert_eq!(quota_subject_error(None, Some("http-1")), None);
+
+        // The property under test. Mutation that must make this fail: only
+        // check the "both" arm, or only the "neither" arm.
+        assert!(quota_subject_error(None, None).is_some());
+        assert!(quota_subject_error(Some("alice"), Some("http-1")).is_some());
+    }
+
+    #[test]
+    fn quota_capacity_error_requires_finite_and_strictly_positive() {
+        // Positive control.
+        assert_eq!(quota_capacity_error(1.0), None);
+        assert_eq!(quota_capacity_error(0.5), None);
+
+        // The property under test. Mutation that must make this fail: `>=
+        // 0.0` instead of `> 0.0`.
+        assert!(quota_capacity_error(0.0).is_some());
+        assert!(quota_capacity_error(-1.0).is_some());
+        assert!(quota_capacity_error(f64::NAN).is_some());
+
+        // I1 regression (code-quality review): `f64::INFINITY > 0.0` is
+        // `true` in IEEE 754, so the bare `> 0.0` check this function used
+        // to have accepted infinite capacity -- a JSON body naming a
+        // huge-exponent literal (`"capacity": 1e400`) deserializes to
+        // exactly this value with no parse error. Mutation that must make
+        // this fail: drop the `capacity.is_finite()` conjunct.
+        assert!(
+            quota_capacity_error(f64::INFINITY).is_some(),
+            "infinite capacity must be rejected, not silently accepted"
+        );
+    }
+
+    #[test]
+    fn quota_refill_error_requires_finite_and_non_negative() {
+        // Positive controls: zero is a valid (if useless) refill rate.
+        assert_eq!(quota_refill_error(0.0), None);
+        assert_eq!(quota_refill_error(2.5), None);
+
+        // The property under test.
+        assert!(quota_refill_error(-1.0).is_some());
+        assert!(quota_refill_error(f64::NAN).is_some());
+        assert!(quota_refill_error(f64::INFINITY).is_some());
     }
 }

@@ -1,0 +1,154 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: broker-catalog
+data:
+  catalog.json: |
+    {
+      "entries": []
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker
+  labels:
+    app: broker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: broker
+  template:
+    metadata:
+      labels:
+        app: broker
+    spec:
+      # Matches spec §3: the broker holds every plaintext secret but has no
+      # Kubernetes API access at all — it reads credentials from mounted
+      # Secret files, never from the apiserver.
+      automountServiceAccountToken: false
+      # I5: the broker points at its own dedicated forwarding resolver,
+      # broker-dns (deploy/base/broker-dns.yaml) -- not restricted-dns, the
+      # resolver every other workload pod (T1/T2/T3) stays on, unchanged.
+      # broker-dns is what lets a Host-entry catalog upstream resolve at
+      # all (it forwards; restricted-dns never does), and is itself
+      # forward-scoped to the broker alone by NetworkPolicy (ingress:
+      # only app=broker) plus I10's post-resolution deny-list, so I5 does
+      # not reopen the DNS-rebinding path restricted-dns's no-forward
+      # policy exists to close. Final-review Fix C: `broker-egress`
+      # (deploy/base/networkpolicy.yaml) restricts this pod's egress to
+      # its catalogued upstreams plus broker-dns -- never the cluster's
+      # default kube-dns. With no override here, this pod's DNS queries
+      # would go to kube-dns, which `broker-egress` grants no path to, and
+      # every catalog upstream lookup (echo-upstream, fake-llm) would fail
+      # before the first proxied request ever left this pod.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.54"]
+      # Kubernetes Secret volume files are always root-owned; there is no
+      # way to change that owning UID, only the *group*, via fsGroup. This
+      # is what lets the image's own `USER nonroot` (uid/gid 65532) read the
+      # signing-key file at all: fsGroup makes the mounted file's group
+      # 65532, and `KeyRing::load` (crates/broker/src/token.rs) accepts
+      # group-readable (0440) as of the 2026-09-12 fix - it originally
+      # rejected group-*or*-world-readable, which forced this container to
+      # run as root (the only UID that could ever satisfy 0400 on a
+      # root-owned file), strictly worse than the world-readable file the
+      # check existed to prevent. Verified directly against this cluster.
+      securityContext:
+        fsGroup: 65532
+      containers:
+        - name: broker
+          image: kubeclaw-broker:e2e
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8443
+          env:
+            - name: KUBECLAW_CATALOG_PATH
+              value: /etc/kubeclaw/catalog.json
+            - name: KUBECLAW_SECRETS_DIR
+              value: /var/run/secrets/kubeclaw
+            - name: KUBECLAW_INTERNAL_RANGES
+              # minikube/kubeadm defaults for this cluster's pod and service
+              # CIDRs (spec E6: the broker refuses to start without this,
+              # once any catalog entry is a Range). Deliberately disjoint
+              # from 192.168.58.0/24 above (this cluster's actual
+              # docker-driver node subnet, verified against the live node --
+              # not the 192.168.49.0/24 driver default) -- that disjointness
+              # is what lets range-probe load at all.
+              value: "10.244.0.0/16,10.96.0.0/12"
+          volumeMounts:
+            # Both catalog.json and keyring.json land in the same directory
+            # (/etc/kubeclaw) via subPath rather than mounting the ConfigMap
+            # as a whole directory there: a whole-directory volume mount at
+            # /etc/kubeclaw plus a second, subPath-mounted file nested inside
+            # it fails at the container-runtime level (`runc create failed:
+            # ... not a directory: Are you trying to mount a directory onto
+            # a file (or vice-versa)?`) - verified against this exact
+            # distroless base image. Two subPath mounts into an otherwise
+            # unmounted directory avoids the conflict entirely.
+            - name: catalog
+              mountPath: /etc/kubeclaw/catalog.json
+              subPath: catalog.json
+              readOnly: true
+            - name: broker-credentials
+              mountPath: /var/run/secrets/kubeclaw/broker-credentials
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/kubeclaw/keyring.json
+              subPath: keyring.json
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8443
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: catalog
+          configMap:
+            name: broker-catalog
+        - name: broker-credentials
+          secret:
+            # Created imperatively by cluster-up.sh, not committed to git.
+            secretName: broker-credentials
+        - name: signing-key
+          secret:
+            # Created imperatively by Task 16's test setup (KeyRing::generate,
+            # serialised via KeyRing::to_json, seeded here) - not by
+            # cluster-up.sh. This Pod sits in ContainerCreating until that
+            # Secret exists; that ordering is deliberate (see Task 16 for why
+            # the key is never sent to the broker over the network). The
+            # subPath mount above also means kubelet never live-refreshes
+            # this file from a later Secret update, so there's no path by
+            # which a running broker's key could be swapped out from under it.
+            secretName: broker-signing-key
+            # A Secret volume's default file mode is 0644 (group *and*
+            # world readable) - verified against a real cluster, where that
+            # default made the broker crash-loop with "refusing to load
+            # keyring ... mode 644 is world-readable". `KeyRing::load`
+            # rejects world-readable but permits group-readable (as of the
+            # 2026-09-12 fix), and combined with the pod's `fsGroup: 65532`
+            # above, 0440 (octal, per Kubernetes' YAML convention for this
+            # field) is exactly what lets the image's non-root `nonroot`
+            # user read this file without ever needing to run as root.
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker
+  labels:
+    app: broker
+spec:
+  selector:
+    app: broker
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443

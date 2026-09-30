@@ -97,13 +97,32 @@ docker build -t kubeclaw-channel-matrix:e2e -f "${REPO_ROOT}/${CHANNEL_MATRIX_CR
 docker build -t kubeclaw-channel-irc:e2e -f "${REPO_ROOT}/${CHANNEL_IRC_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
-kubectl apply -f "${SCRIPT_DIR}/manifests/namespace.yaml"
+# namespace.yaml now lives in deploy/base (Task 2, I1-I4/I7) and is only
+# namespace-transformed to "${NAMESPACE}" when the full overlay below is
+# applied via `kubectl apply -k` -- but secrets are seeded into this
+# namespace before that point, so it must exist first. Idempotent create;
+# the later `kubectl apply -k` reapplies the same Namespace object (with
+# its kubeclaw.io/e2e label) and converges to the same end state.
+kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
 
 echo "== pulling the real Dex OIDC provider image into minikube's docker daemon (M2c Task 8) =="
 docker pull dexidp/dex:v2.41.1
 
 echo "== pulling the real Conduit Matrix homeserver image into minikube's docker daemon (M2d Task 1) =="
 docker pull matrixconduit/matrix-conduit:v0.10.13@sha256:b0d24248e94f944ca49f90f10c429e3d65f4472bdde25661ecea9840134fb133
+
+# install_e2e.rs's DNS-probe tests (Task 5) schedule a fresh `busybox:1.36`
+# Pod per assertion, on demand, mid-test-run -- unlike dex/conduit above,
+# which a Deployment this script itself creates pulls once at bring-up.
+# Pre-pulling here means the FIRST probe Pod of a cold cluster doesn't pay
+# a cold registry pull against `kubectl run`'s own default
+# `--pod-running-timeout=1m0s`, which a slow/rate-limited pull could
+# plausibly trip (quality-review round 2 finding #5) -- and, folded into
+# the DNS-probe helper's own PROBE-RAN/NSLOOKUP-EXIT self-reporting (round
+# 2 findings #1/#2), a probe Pod that never got scheduled at all is now a
+# hard harness failure rather than a silently-accepted "negative."
+echo "== pulling busybox into minikube's docker daemon (Task 5 DNS probes) =="
+docker pull busybox:1.36
 
 echo "== seeding the upstream credentials the broker will stamp (test fixtures, not committed to git) =="
 kubectl create secret generic broker-credentials \
@@ -358,34 +377,13 @@ docker run -d --name ergo-ext \
   -v "${ERGO_TLS_DIR}:/ircd" \
   "${ERGO_IMAGE}"
 
-echo "== applying restricted DNS, echo upstream, broker, postgres, fake-llm, coordinator, capability-echo, network policy =="
-kubectl apply -f "${SCRIPT_DIR}/manifests/restricted-dns.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/echo-upstream.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/broker.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/postgres.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/fake-llm.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator-rbac.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/coordinator.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/capability-echo.yaml"
-# M2c Task 8: the real Dex OIDC provider the coordinator's OIDC verifier
-# and channel-web's token exchange both front through the broker catalog
-# (broker.yaml's oidc-jwks/oidc-token entries).
-kubectl apply -f "${SCRIPT_DIR}/manifests/dex.yaml"
-# M2d Task 1: the real Conduit Matrix homeserver, same "prove it against
-# something that didn't come from this repo's own design" reasoning as
-# Dex above. Depends on the conduit-registration Secret seeded above.
-kubectl apply -f "${SCRIPT_DIR}/manifests/conduit.yaml"
-# Pends on the channel-web-credentials Secret (gRPC session credential +
-# broker capability token), which -- like broker.yaml's broker-signing-key
-# -- is not created here; Task 8's live-cluster e2e test setup creates it,
-# together with the oidc-token/oidc-jwks catalog entries and the
-# channel_manifest DB row this adapter needs to do anything useful. This
-# Pod is expected to sit in ContainerCreating until then.
-kubectl apply -f "${SCRIPT_DIR}/manifests/channel-web.yaml"
-kubectl apply -f "${SCRIPT_DIR}/manifests/networkpolicy.yaml"
+echo "== applying the e2e overlay (deploy/base + fixtures) =="
+kubectl apply -k "${SCRIPT_DIR}/manifests"
 
 echo "== waiting for workloads to come up =="
 kubectl -n "${NAMESPACE}" rollout status deployment/restricted-dns --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/broker-dns --timeout=120s
+kubectl -n "${NAMESPACE}" rollout status deployment/fake-public-dns --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/echo-upstream --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/postgres --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s

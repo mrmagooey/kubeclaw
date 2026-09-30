@@ -1,0 +1,90 @@
+namespace: kubeclaw-e2e
+resources:
+  - ../../deploy/base
+  - echo-upstream.yaml
+  - fake-llm.yaml
+  - dex.yaml
+  - conduit.yaml
+  - capability-echo.yaml
+  - channel-web.yaml
+  - fake-public-dns.yaml
+patches:
+  - target:
+      kind: Namespace
+      name: kubeclaw
+    patch: |-
+      - op: add
+        path: /metadata/labels
+        value:
+          kubeclaw.io/e2e: "true"
+  - path: broker-catalog-patch.yaml
+    target:
+      kind: ConfigMap
+      name: broker-catalog
+  - path: broker-egress-patch.yaml
+    target:
+      kind: NetworkPolicy
+      name: broker-egress
+  - path: postgres-clusterip-patch.yaml
+    target:
+      kind: Service
+      name: postgres
+  - path: broker-dns-corefile-patch.yaml
+    target:
+      kind: ConfigMap
+      name: broker-dns-corefile
+  - target:
+      kind: ClusterRole
+      name: kubeclaw-restricted-dns
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-restricted-dns-e2e
+  - target:
+      kind: ClusterRoleBinding
+      name: kubeclaw-restricted-dns
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-restricted-dns-e2e
+      - op: replace
+        path: /roleRef/name
+        value: kubeclaw-restricted-dns-e2e
+  - target:
+      kind: ClusterRole
+      name: kubeclaw-broker-dns
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-broker-dns-e2e
+  - target:
+      kind: ClusterRoleBinding
+      name: kubeclaw-broker-dns
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: kubeclaw-broker-dns-e2e
+      - op: replace
+        path: /roleRef/name
+        value: kubeclaw-broker-dns-e2e
+replacements:
+  - source:
+      kind: Namespace
+      fieldPath: metadata.name
+    targets:
+      - select:
+          kind: Deployment
+          name: coordinator
+        fieldPaths:
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_NAMESPACE].value
+      - select:
+          kind: Deployment
+          name: coordinator
+        fieldPaths:
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_ANTHROPIC_BASE_URL].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_MATRIX_VERIFY_URL].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_OIDC_ISSUER].value
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_BROKER_OIDC_JWKS_URL].value
+        options:
+          delimiter: "."
+          index: 1
