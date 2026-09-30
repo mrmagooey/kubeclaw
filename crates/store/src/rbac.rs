@@ -1288,6 +1288,13 @@ mod tests {
         assert!(!valid_resource_string("tool:/leading"));
         assert!(!valid_resource_string("tool:trailing/"));
         assert!(!valid_resource_string("tool:a//b"));
+        // Quality-review follow-up: `*` combined with `/` is rejected too.
+        // `name == "*"` is checked by EXACT equality before falling through
+        // to `safe_name_charset`, and `safe_name_charset` itself rejects
+        // `*` as a character -- so a wildcard can never be partial or
+        // prefixed, only the whole name.
+        assert!(!valid_resource_string("tool:kubeclaw/*"));
+        assert!(!valid_resource_string("tool:*/x"));
     }
 
     #[test]

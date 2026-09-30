@@ -106,6 +106,27 @@ fn is_schedule_self_resource(resource: &str) -> bool {
 /// self-check exemption is backed by the exact, narrow grant
 /// `grant_schedule_invoke` writes, never a broader one that happens to
 /// dominate it.
+///
+/// Residual assumption (quality-review follow-up): this only checks that
+/// SOME role bound to the channel's ceiling grants this exact literal
+/// string -- it does not verify the grant actually came from
+/// `grant_schedule_invoke`'s own `schedule-invoke-<id>-*` role. Nothing
+/// here stops an admin from `PUT`ting `{"verb":"invoke","resource":
+/// "schedule:<some-real-uuid>"}` into an ordinary, self-named role and
+/// binding it to an unverified channel's ceiling by hand -- that would
+/// satisfy both `is_schedule_self_resource` and this check exactly like a
+/// real `grant_schedule_invoke` grant would. This is inert today, not
+/// enforced: `authorize()` is called with a `schedule:`-kind resource from
+/// exactly one call site in the whole codebase, `fire_one`
+/// (crates/coordinator/src/schedule/mod.rs), and it always authorizes
+/// `row.principal` -- the schedule's own pinned creator, never an
+/// attacker/caller-supplied principal -- so there is no live path from
+/// "controls an unverified channel" to "gets an arbitrary schedule fired"
+/// even with such a hand-placed grant in the ceiling. If a second
+/// `authorize()` call site for a `schedule:` resource is ever added,
+/// re-check this: the safety argument lives in "nothing else calls
+/// `authorize()` this way," not in anything `has_exact_grant`/
+/// `is_schedule_self_resource` themselves verify.
 fn has_exact_grant(set: &PermissionSet, verb: Verb, resource: &str) -> bool {
     set.0
         .iter()
@@ -468,5 +489,26 @@ mod tests {
         assert!(!is_schedule_self_resource("schedule:"));
         assert!(!is_schedule_self_resource("schedule:not-a-uuid"));
         assert!(!is_schedule_self_resource("schedule:123"));
+    }
+
+    /// Quality-review follow-up: `Uuid::parse_str` is more lenient than the
+    /// one canonical (lowercase, hyphenated, `Display`-formatted) shape
+    /// `grant_schedule_invoke` ever writes -- it also accepts uppercase hex
+    /// and a braced form (among others). Recorded here as an explicit fact,
+    /// not left as an unverified claim in prose: this is harmless because
+    /// `has_exact_grant` is plain string equality against `raw`, and the
+    /// only writer of a `schedule:` permission today always builds it via
+    /// `format!("schedule:{}", schedule_id.0)` on a `Uuid`, whose `Display`
+    /// is always canonical -- so `raw` can never contain one of these
+    /// looser forms unless an admin hand-placed it (the same residual
+    /// provenance assumption `has_exact_grant`'s own doc comment names).
+    #[test]
+    fn is_schedule_self_resource_is_lenient_about_uuid_formatting_like_uuid_parse_str_is() {
+        assert!(is_schedule_self_resource(
+            "schedule:AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+        ));
+        assert!(is_schedule_self_resource(
+            "schedule:{ea3f5f65-1bbe-4f65-ba5b-e3f505cdf776}"
+        ));
     }
 }
