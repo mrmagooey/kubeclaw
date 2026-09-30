@@ -57,6 +57,16 @@ fn valid_resource_string_accepts_kind_name_and_kind_star_and_rejects_malformed_s
     ));
     assert!(valid_resource_string("tool:x"));
     assert!(valid_resource_string("tool:*"));
+    // Gate-4 fix: every coordinator built-in tool is namespaced
+    // `kubeclaw/<name>` (`tool:kubeclaw/read_message`,
+    // `tool:kubeclaw/schedule_turn` -- crates/coordinator/src), and that
+    // resource string is already granted directly in crates/coordinator/
+    // tests/{read_message,turn_loop}.rs. A `PUT /admin/roles` that reads
+    // back a role already holding it (registry_authz_dod.rs's DoD,
+    // unverified_ceiling.rs) must not reject re-submitting the same
+    // desired state -- `/` is now part of the name charset, but only as a
+    // single namespace separator (see the rejected shapes below).
+    assert!(valid_resource_string("tool:kubeclaw/read_message"));
 
     // Rejected: empty name, empty kind, uppercase in the name, whitespace
     // in the name, a wildcard KIND (only the name may be `*`), no colon at
@@ -71,10 +81,20 @@ fn valid_resource_string_accepts_kind_name_and_kind_star_and_rejects_malformed_s
     assert!(!valid_resource_string("tool"));
     assert!(!valid_resource_string("tool:a:b"));
 
-    // Regression coverage retained from before this fix: uppercase kind,
-    // and `/` (never part of either charset) in the name.
+    // Regression coverage retained from before this fix: uppercase kind.
     assert!(!valid_resource_string("Tool:x"));
-    assert!(!valid_resource_string("tool:x/y"));
+
+    // Gate-4 fix, continued: `tool:x/y` (a single internal slash) is now
+    // VALID -- the assertion this used to be (`!valid_resource_string(
+    // "tool:x/y")`) is exactly the bug (see the module doc comment on the
+    // positive assertion above). But `/` is only a single namespace
+    // separator, not a general path character: a leading/trailing slash
+    // or a doubled slash is not a shape any real caller produces, and
+    // must stay rejected.
+    assert!(valid_resource_string("tool:x/y"));
+    assert!(!valid_resource_string("tool:/y"));
+    assert!(!valid_resource_string("tool:x/"));
+    assert!(!valid_resource_string("tool:x//y"));
 }
 
 #[test]

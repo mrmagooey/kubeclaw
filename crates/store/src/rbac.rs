@@ -390,16 +390,31 @@ fn safe_charset(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Same charset as `safe_charset` plus `-` (e2e definition-of-done fix:
-/// real resource NAMES already contain hyphens the original charset
+/// Same charset as `safe_charset` plus `-` and `/` (e2e definition-of-done
+/// fix: real resource NAMES already contain hyphens the original charset
 /// rejected -- channel_instance ids (`^[a-z0-9-]+$`), catalog credential
 /// ids (`^[a-z0-9-]+$`), and schedule ids (UUIDs, which are hyphenated).
+/// `/` was added for gate-4 (registry_authz_dod / unverified_ceiling): every
+/// coordinator built-in tool is namespaced `kubeclaw/<name>` (see
+/// `READ_MESSAGE_TOOL`, `SCHEDULE_TURN_TOOL`), so `tool:kubeclaw/read_message`
+/// is a real, already-granted resource string (crates/coordinator/tests/
+/// read_message.rs, turn_loop.rs) -- a PUT that reads back a role holding it
+/// and writes the same desired state must not be rejected as invalid.
 /// Used only for the NAME half of a resource string; the KIND half stays
 /// on `safe_charset` unchanged.
 fn safe_name_charset(s: &str) -> bool {
     !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && s.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' || c == '/'
+        })
+        // `/` is only meaningful as a SINGLE namespace separator (the
+        // `kubeclaw/<name>` builtin-tool convention) -- a leading or
+        // trailing slash, or a run of two or more, is not a real name
+        // any current caller produces, and letting it through would widen
+        // the charset further than the one shape this fix exists for.
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("//")
 }
 
 /// `"kind:name"` or `"kind:*"` (A5) -- closes the "free text, no CHECK" gap
@@ -1228,6 +1243,32 @@ mod tests {
         assert!(!valid_username("alice bob"));
         assert!(!valid_username("alice:bob"));
         assert!(!valid_username("alice/bob"));
+    }
+
+    /// gate-4 regression (registry_authz_dod / unverified_ceiling): a
+    /// coordinator built-in's resource string (`tool:kubeclaw/read_message`,
+    /// `tool:kubeclaw/schedule_turn`) must round-trip through `put_role`'s
+    /// validator, since a widen-the-ceiling PUT reads back a role already
+    /// holding it. Genuinely malformed strings (uppercase, a second colon,
+    /// no colon at all) must still be rejected -- the fix widens the NAME
+    /// charset, not the grammar.
+    #[test]
+    fn valid_resource_string_accepts_slash_namespaced_builtin_tool_names_and_rejects_malformed_ones(
+    ) {
+        assert!(valid_resource_string("tool:kubeclaw/read_message"));
+        assert!(valid_resource_string("tool:kubeclaw/schedule_turn"));
+        assert!(valid_resource_string("channel:slack-prod"));
+        assert!(valid_resource_string("tool:*"));
+        assert!(!valid_resource_string("tool:KUBECLAW/read_message"));
+        assert!(!valid_resource_string("tool:a:b"));
+        assert!(!valid_resource_string("no-colon-here"));
+        assert!(!valid_resource_string("tool:"));
+        // `/` is only a single namespace separator, not a general path
+        // character -- these shapes stay rejected even though bare `/` is
+        // now allowed.
+        assert!(!valid_resource_string("tool:/leading"));
+        assert!(!valid_resource_string("tool:trailing/"));
+        assert!(!valid_resource_string("tool:a//b"));
     }
 
     #[test]
