@@ -188,7 +188,12 @@ A channel manifest declares `verified_identity: true | false`.
   channel instances to a restricted ceiling.
 
 Each adapter earns its trust level. Verification code for a given provider
-lives in the coordinator, but only for adapters that opt in.
+lives in the coordinator, but only for adapters that opt in. This is opt-in
+*per adapter*, not open-ended: the verification scheme itself is a closed
+set (`channel_manifest.verification`, migration
+`0014_channel_verification.sql`) dispatched by a `match` in the
+coordinator — a wholly new cryptographic scheme needs a coordinator code
+change and a migration, not just a new adapter (PROJECT-STATE risk 97).
 
 **Amended 2026-09-29** (`docs/specs/2026-09-29-v2-unverified-ceiling.md`,
 D4): the "restricted ceiling" above is now concrete. A per-install role
@@ -619,6 +624,12 @@ the production consumer that will eventually sit behind it. That risk is
 accepted as the cost of the locked contracts-first ordering, and it is the
 first thing M2 retires.
 
+**Amended 2026-09-30.** M2's turn loop has since merged, and the
+coordinator is now a real production consumer of the channel gRPC
+protocol — proven live in `e2e/tests/{turn,matrix,irc,identity}.rs`. The
+M1-era risk this paragraph describes no longer holds at HEAD; it was
+retired exactly as promised.
+
 ## 12. Testing
 
 - **Unit** — policy evaluation (the ceiling rule especially), manifest
@@ -651,3 +662,10 @@ omitted:
   M1, including rejection cases. The tool *payload* schema (§6.2) is the
   exception: it does have an M1 consumer, the tool conformance harness, and is
   covered at integration level.
+
+  **Amended 2026-09-30.** The admin API this bullet deferred to M2 has
+  since shipped (both registry milestone cycles). e2e now does cover
+  schema-rejection end to end: `e2e/tests/registry.rs`'s malformed-manifest
+  test asserts a `PUT` through `kubeclaw-admin` is rejected with
+  `"manifest rejected"`. This bullet's "no M1 e2e coverage" is still true
+  of M1 itself, but is no longer true of HEAD.

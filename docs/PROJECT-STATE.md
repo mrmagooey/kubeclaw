@@ -194,8 +194,10 @@ Plus a follow-up that shaped the whole security design:
 
 ### Crates
 `crates/`: `broker`, `coordinator`, `policy`, `proto`, `store`
-`reference/`: `capability-echo`, `channel-http`, `channel-web`, `fake-llm`, `tool-http-get`
+`reference/`: `capability-echo`, `channel-http`, `channel-irc`, `channel-local`, `channel-matrix`, `channel-web`, `fake-llm`, `tcp-echo`, `tool-http-get`
 `conformance/`: `channel`, `tool`
+`e2e/`: its own Cargo workspace (`kubeclaw-e2e`), not a top-level member — manifests, cluster-up/down scripts, the live-cluster suite
+`deploy/`: not a crate — `base/` + `overlays/production/` kustomize, the packaged install path (§5's production install work)
 
 ### The turn loop (architecture §7)
 1-3 inbound, signature verification, identity resolution → 4 load conversation
@@ -1073,6 +1075,25 @@ Limits added, and where:
     `docs/specs/2026-09-29-v2-unverified-ceiling.md` for the full
     reasoning and `.superpowers/sdd/gap-closure/gate4-debug-report.md`
     for the evidence that surfaced it.
+
+### From the 2026-09-27 gap-closure audit, record-only items
+
+97. **The channel verification scheme is a closed enum, not an open
+    extension point.** `channel_manifest.verification` is
+    `CHECK (verification IN ('none','oidc_jwt','matrix_event'))`
+    (`crates/store/migrations/0014_channel_verification.sql`), dispatched
+    by an exhaustive `match` in `crates/coordinator/src/channel/mod.rs`.
+    A third party can ship a channel adapter today under
+    `verification: 'none'` (now bounded by the D4 unverified-ceiling,
+    risks 88-91 above, `docs/specs/2026-09-29-v2-unverified-ceiling.md`),
+    but a genuinely new cryptographically-verified scheme (e.g. an
+    HMAC-signing provider that is neither OIDC nor Matrix) needs a
+    coordinator code change plus a migration, not just a new adapter
+    image. "Pluggable" (architecture spec locked decision, §2) holds for
+    the trust-none case only. Accepted: the closed enum is what makes
+    each scheme's verification code auditable in one place rather than
+    adapter-supplied; widen it if and when a second real scheme is
+    needed.
 
 ### Matrix bot provisioning runbook (M16)
 
