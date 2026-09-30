@@ -87,16 +87,14 @@ pub fn client_config_with_roots(roots: rustls::RootCertStore) -> Arc<rustls::Cli
 /// avoids a trait-object's extra indirection for what is, per connection,
 /// a very hot read/write path (every WS frame byte flows through this).
 ///
-/// `pub`, not `pub(crate)`: it is `dial_upstream`'s return type, and
-/// `tests/websocket_dial.rs` (an external integration-test binary that
-/// links this crate like any other dependency, per the self
-/// `[dev-dependencies]` edge -- `pub(crate)` is never visible across that
-/// boundary) needs to hold the value `dial_upstream` returns. `#[doc(hidden)]`
-/// keeps it out of the crate's rendered public API docs, matching
-/// `connect::spawn_test_broker`'s existing precedent for a symbol that is
-/// `pub` only so integration tests can reach it.
-#[doc(hidden)]
-pub enum WsUpstreamStream {
+/// `pub(crate)`: only `BrokerService::call` (in-crate, Task 4) is meant to
+/// construct one of these. It is *not* plain `pub` -- a dependent crate
+/// like `kubeclaw-coordinator` (which depends on `kubeclaw-broker` as an
+/// ordinary, non-dev dependency) must never see a public entry point that
+/// can hold, and therefore drive, a raw upstream dial. `tests/websocket_dial.rs`
+/// reaches it only through the `test_support` module below, which is
+/// itself gated on `test-support` -- see that module's doc.
+pub(crate) enum WsUpstreamStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
 }
@@ -155,14 +153,20 @@ impl AsyncWrite for WsUpstreamStream {
 /// (`production_client_config()` in the shipped binary; a
 /// `test-support`-gated config in tests).
 ///
-/// `pub`, not `pub(crate)`: `tests/websocket_dial.rs` calls this directly
-/// as an external integration-test binary, which can only see this
-/// crate's `pub` surface (see `WsUpstreamStream`'s doc for why). Kept
-/// `#[doc(hidden)]`, same as `connect::spawn_test_broker`, since it is not
-/// part of the crate's intended public API -- only `BrokerService::call`
-/// (in-crate, Task 4) and tests reach it.
-#[doc(hidden)]
-pub async fn dial_upstream(
+/// `pub(crate)`: the only caller inside the shipped binary is
+/// `BrokerService::call` (in-crate, Task 4). Deliberately *not* plain
+/// `pub` -- this function takes a raw `Arc<rustls::ClientConfig>`, and a
+/// public entry point that accepts one would let any dependent crate (not
+/// just a `#[cfg(test)]` build of this one) hand it an insecure config and
+/// bypass certificate validation entirely, regardless of the
+/// `test-support` feature. `tests/websocket_dial.rs` reaches it only
+/// through the `test_support` module below.
+// ponytail: only this file's own unit tests + the test_support re-export
+// call dial_upstream today -- Task 4's websocket::handle is its real
+// (in-crate) caller. #[allow(dead_code)] avoids a warning on the
+// production (non-test, non-test-support) build in the meantime.
+#[allow(dead_code)]
+pub(crate) async fn dial_upstream(
     addr: SocketAddr,
     host: &str,
     scheme: UpstreamScheme,
@@ -178,6 +182,43 @@ pub async fn dial_upstream(
             let tls = connector.connect(server_name, tcp).await?;
             Ok(WsUpstreamStream::Tls(Box::new(tls)))
         }
+    }
+}
+
+/// D3 W16: the *only* way `dial_upstream` (otherwise `pub(crate)`) is
+/// reachable from outside this crate -- gated behind the `test-support`
+/// feature, off by default and never passed to
+/// `crates/broker/Dockerfile`'s build command, for the same reason
+/// `client_config_with_roots` is gated: a plain `pub fn dial_upstream`
+/// would let *any* dependent crate (e.g. `kubeclaw-coordinator`, which
+/// depends on `kubeclaw-broker` as an ordinary, non-dev dependency) hand
+/// it an arbitrary `rustls::ClientConfig` and bypass certificate
+/// validation, regardless of whether that dependent crate itself is under
+/// test. Reachable only via this crate's own `[dev-dependencies]`
+/// self-edge, exactly like `client_config_with_roots`.
+///
+/// This wrapper returns `impl AsyncRead + AsyncWrite`, not
+/// `WsUpstreamStream`, so the crate-private return type never needs to
+/// become `pub` either -- `tests/websocket_dial.rs` only ever calls
+/// `AsyncReadExt`/`AsyncWriteExt` methods on the result, never names the
+/// concrete type.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncRead, AsyncWrite};
+
+    use crate::catalog::UpstreamScheme;
+
+    pub async fn dial_upstream(
+        addr: SocketAddr,
+        host: &str,
+        scheme: UpstreamScheme,
+        tls_config: Arc<rustls::ClientConfig>,
+    ) -> std::io::Result<impl AsyncRead + AsyncWrite + Send + Unpin> {
+        super::dial_upstream(addr, host, scheme, tls_config).await
     }
 }
 

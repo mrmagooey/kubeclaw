@@ -9,7 +9,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use kubeclaw_broker::catalog::UpstreamScheme;
-use kubeclaw_broker::websocket::{client_config_with_roots, dial_upstream};
+use kubeclaw_broker::websocket::client_config_with_roots;
+use kubeclaw_broker::websocket::test_support::dial_upstream;
 use rcgen::{CertificateParams, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
