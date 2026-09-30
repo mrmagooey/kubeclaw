@@ -331,13 +331,11 @@ async fn concurrent_uploads_over_the_limit_are_503_positive_control_under_the_li
         "Content-Length: 1000000\r\n",
     )
     .await;
-    // Give the server a moment to accept the connection and dispatch it
-    // into the router (acquiring the permit) before relying on it being
-    // held.
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Positive control: with only 1/2 permits in use, a normal complete
-    // upload still succeeds.
+    // Positive control: with at most 1/2 permits in use, a normal complete
+    // upload still succeeds -- no synchronization needed here: whether or
+    // not `stalled_a`'s permit has landed yet, at most 2 permits could be
+    // in flight at once, which is still within the limit of 2.
     let client = reqwest::Client::new();
     let resp_ok = client
         .post(format!("http://{addr}/v1/blobs"))
@@ -359,10 +357,38 @@ async fn concurrent_uploads_over_the_limit_are_503_positive_control_under_the_li
         "Content-Length: 1000000\r\n",
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Now both permits are held -- an extra upload is refused immediately.
-    let resp_full = client
+    // Now both permits should be held -- an extra upload is refused. Both
+    // stalled connections' dispatch/permit-acquisition is otherwise
+    // unobservable from here, so this polls (bounded by `deadline`)
+    // instead of guessing a fixed sleep: each attempt is itself a real,
+    // harmless probe (a 201 just means it raced ahead of the permits
+    // landing and gets retried).
+    let poll_bound = Duration::from_secs(3);
+    let deadline = Instant::now() + poll_bound;
+    let mut status = probe_over_limit(&client, addr).await;
+    while status != reqwest::StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        status = probe_over_limit(&client, addr).await;
+    }
+    assert_eq!(
+        status,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "expected 503 once both permits are held, even after polling for {poll_bound:?}"
+    );
+
+    drop(stalled_a);
+    drop(stalled_b);
+}
+
+/// One over-the-limit probe upload for `concurrent_uploads_over_the_limit_...`
+/// above -- factored out so the poll loop there can retry it without
+/// duplicating the request.
+async fn probe_over_limit(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+) -> reqwest::StatusCode {
+    client
         .post(format!("http://{addr}/v1/blobs"))
         .header("x-kubeclaw-instance", "chan-conc")
         .header("authorization", "Bearer secret-conc")
@@ -370,9 +396,6 @@ async fn concurrent_uploads_over_the_limit_are_503_positive_control_under_the_li
         .body(b"over the concurrency limit".to_vec())
         .send()
         .await
-        .expect("over-limit upload request");
-    assert_eq!(resp_full.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-
-    drop(stalled_a);
-    drop(stalled_b);
+        .expect("over-limit upload request")
+        .status()
 }
