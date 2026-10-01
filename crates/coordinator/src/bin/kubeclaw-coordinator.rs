@@ -934,10 +934,21 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         // that name, independent of what any earlier seed call left
         // behind.
         let needs_workspace = args.workspace_tool.iter().any(|n| n == &tool.name);
+        // GATE8 fix-round review: also refresh `credentials` on conflict
+        // (mirroring the `capability_manifest` upsert a few blocks below,
+        // which already does `DO UPDATE SET endpoint = EXCLUDED.endpoint,
+        // hooks = EXCLUDED.hooks`), not just `needs_workspace`. Without
+        // this, a row poisoned by a pre-fix seed run -- or any future seed
+        // call that changes a tool's credential id across runs -- never
+        // self-heals when the (now-fixed) command re-seeds the same tool
+        // name; this debug session's own `tool_workspace_read`/`_plain`
+        // rows needed a manual `UPDATE` to clear exactly because of this
+        // gap.
         sqlx::query(
             "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
              VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6) \
-             ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace",
+             ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
+             credentials = EXCLUDED.credentials",
         )
         .bind(&tool.name)
         .bind(&tool.image)
@@ -962,21 +973,25 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // One hop: `invoke` on `credential:<id>` for every credential a
     // GRANTED tool's matching --register-tool declares (M2a spec §5.4's
     // stated equivalence between "who can use the tool" and "who can
-    // spend the credential it needs"). GATE8 debug: skipped when
-    // `credential_id` is empty (`tool_manifest_credentials`'s own "no
-    // credential" sentinel, same reasoning) -- granting `credential:`
-    // (an empty resource name) is not merely useless, it is actively
-    // harmful: `grant_resource` also widens the GLOBAL `unverified-
-    // ceiling` role with whatever resource it is given, and
-    // `credential:` fails `kubeclaw_store::rbac::valid_resource_string`
-    // (empty name), so this seed command would otherwise permanently
-    // poison that one shared row for every later test in the same
-    // database that fetches and re-submits `unverified-ceiling`'s
-    // permission set (its own GET-then-PUT admin round trip then fails
-    // with "not a valid resource string" for a reason that has nothing
-    // to do with what that test is checking).
+    // spend the credential it needs"). GATE8 debug: skipped when the tool
+    // has no credential -- granting `credential:` (an empty resource
+    // name) is not merely useless, it is actively harmful: `grant_resource`
+    // also widens the GLOBAL `unverified-ceiling` role with whatever
+    // resource it is given, and `credential:` fails
+    // `kubeclaw_store::rbac::valid_resource_string` (empty name), so this
+    // seed command would otherwise permanently poison that one shared row
+    // for every later test in the same database that fetches and
+    // re-submits `unverified-ceiling`'s permission set (its own
+    // GET-then-PUT admin round trip then fails with "not a valid resource
+    // string" for a reason that has nothing to do with what that test is
+    // checking). GATE8 fix-round review: "has no credential" is tested via
+    // `tool_manifest_credentials` itself (the same function whose own
+    // empty-vec result is what makes granting pointless), not a second,
+    // independent `.is_empty()` spelling of the same concept -- one place
+    // defines what "no credential" means for this seed command.
     for tool in &register_tools {
-        if args.grant_tool.iter().any(|t| t == &tool.name) && !tool.credential_id.is_empty() {
+        let has_credential = !tool_manifest_credentials(&tool.credential_id).is_empty();
+        if args.grant_tool.iter().any(|t| t == &tool.name) && has_credential {
             grant_resource(
                 &mut tx,
                 &args.channel_instance_id,
