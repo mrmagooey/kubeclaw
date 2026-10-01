@@ -982,10 +982,15 @@ impl K8sJobRunner {
             InitWait::Running(pod_name) => pod_name,
         };
 
+        // Task 2 (gap/followups-g1b): borrows straight from `attachments`
+        // -- no byte clone. `encode_frames` takes `&[(&str, &str, &[u8])]`
+        // precisely so this collect only copies pointers/lengths, never
+        // attachment bytes (which `encode_frames` itself still has to copy
+        // exactly once, into its own output buffer).
         let payload = crate::workspace_frame::encode_frames(
             &attachments
                 .iter()
-                .map(|a| (a.sha256.clone(), a.mime.clone(), a.bytes.clone()))
+                .map(|a| (a.sha256.as_str(), a.mime.as_str(), a.bytes.as_slice()))
                 .collect::<Vec<_>>(),
         );
         let feed_err = match timeout(

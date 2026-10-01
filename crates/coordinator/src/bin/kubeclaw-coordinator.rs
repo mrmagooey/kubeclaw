@@ -1299,7 +1299,10 @@ mod tests {
             "audio/wav".to_string(),
             b"bbbbb".to_vec(),
         );
-        let encoded = encode_frames(&[a.clone(), b.clone()]);
+        let encoded = encode_frames(&[
+            (a.0.as_str(), a.1.as_str(), a.2.as_slice()),
+            (b.0.as_str(), b.1.as_str(), b.2.as_slice()),
+        ]);
 
         unpack_workspace(dir.path(), &mut &encoded[..]).expect("valid stream unpacks");
 
@@ -1339,7 +1342,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"abc".to_vec();
         let sha = sha256_hex(&bytes);
-        let mut encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let mut encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         let last = encoded.len() - 1;
         encoded[last] ^= 0xFF;
 
@@ -1360,7 +1363,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"xyz".to_vec();
         let sha = sha256_hex(&bytes);
-        let encoded = encode_frames(&[(sha.clone(), "image/png".to_string(), bytes)]);
+        let encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         unpack_workspace(dir.path(), &mut &encoded[..]).unwrap();
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.path().join(format!("0-{}.png", &sha[..16])))
@@ -1386,7 +1389,7 @@ mod tests {
         let target_name = format!("0-{}.png", &sha[..16]);
         std::os::unix::fs::symlink("/nonexistent-elsewhere", dir.path().join(&target_name))
             .unwrap();
-        let encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
         assert!(!dir.path().join("manifest.json").exists());
         // The symlink itself must be untouched (still a symlink, never
@@ -1417,7 +1420,10 @@ mod tests {
         let second_path = dir.path().join(format!("1-{}.wav", &b.0[..16]));
         std::fs::write(&second_path, b"pre-existing").unwrap();
 
-        let encoded = encode_frames(&[a.clone(), b.clone()]);
+        let encoded = encode_frames(&[
+            (a.0.as_str(), a.1.as_str(), a.2.as_slice()),
+            (b.0.as_str(), b.1.as_str(), b.2.as_slice()),
+        ]);
         let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
         assert!(format!("{err:#}").contains("creating"));
 
