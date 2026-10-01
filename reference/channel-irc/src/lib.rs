@@ -2919,27 +2919,30 @@ async fn connect_through_tunnel_with_timeout(
     }
 }
 
-/// rustls 0.23 links both the `ring` and `aws-lc-rs` crypto backends when
-/// this crate is built as part of the whole workspace: `cargo build
-/// --workspace` / `cargo test --workspace` unify features across every
-/// crate that depends on the same `rustls` version, and some sibling
-/// crate elsewhere in the workspace requests `ring` where this crate's
-/// own `Cargo.toml` asks for nothing beyond the default `aws_lc_rs`. With
-/// two backends compiled in, rustls can no longer auto-select a default
-/// provider, and every unguarded `ClientConfig::builder()` /
-/// `ServerConfig::builder()` call panics (`CryptoProvider::
-/// get_default_or_install_from_crate_features`'s documented behavior).
-/// Installing one explicitly, once, before the first such call removes
-/// the ambiguity for the rest of the process. `aws_lc_rs` is `rustls`'s
-/// own default feature -- always compiled in for this crate whether it's
+/// rustls 0.23 links both the `ring` and `aws-lc-rs` crypto backends if
+/// this crate's own `Cargo.toml` ever asks for `aws_lc_rs` (rustls's
+/// default feature) while a sibling crate elsewhere in the workspace
+/// requests `ring` -- `cargo build --workspace` / `cargo test
+/// --workspace` unify features across every crate that depends on the
+/// same `rustls` version. With two backends compiled in, rustls can no
+/// longer auto-select a default provider, and every unguarded
+/// `ClientConfig::builder()` / `ServerConfig::builder()` call panics
+/// (`CryptoProvider::get_default_or_install_from_crate_features`'s
+/// documented behavior) -- the D3/gate-6 regression
+/// (crates/coordinator/tests/rustls_crypto_provider_unification.rs).
+/// This crate's `Cargo.toml` is pinned to `default-features = false` +
+/// `ring` only (matching crates/broker/Cargo.toml's choice), so `ring` is
+/// the one provider feature ever compiled in, whether this crate is
 /// built standalone (`-p kubeclaw-channel-irc`) or as part of the
-/// workspace, unlike `ring`, which is only present at all under
-/// workspace-unified features -- so it's the one choice guaranteed
-/// available either way.
+/// workspace. Installing it explicitly, once, before the first builder
+/// call removes any reliance on rustls's own crate-feature
+/// auto-selection (which only fires when exactly one provider feature is
+/// compiled in, and would otherwise silently break if that ever
+/// changed).
 fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
 

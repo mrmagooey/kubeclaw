@@ -46,14 +46,15 @@ pub struct TestTlsIdentity {
 
 impl TestTlsIdentity {
     /// See rustls 0.23's ambiguous-default-provider note on
-    /// `src/lib.rs`'s own `ensure_crypto_provider`: a workspace-unified
-    /// build links both the `ring` and `aws-lc-rs` backends, so the first
-    /// `ServerConfig::builder()` call in *this* process (the test binary,
-    /// not the adapter's own process) needs its own guarded install too.
+    /// `src/lib.rs`'s own `ensure_crypto_provider`: this crate's
+    /// `Cargo.toml` pins `rustls`/`tokio-rustls` to `ring` only, so the
+    /// first `ServerConfig::builder()` call in *this* process (the test
+    /// binary, not the adapter's own process) needs its own guarded
+    /// install of that same provider too.
     fn ensure_crypto_provider() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let _ = rustls::crypto::ring::default_provider().install_default();
         });
     }
 

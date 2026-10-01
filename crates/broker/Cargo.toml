@@ -63,8 +63,9 @@ webpki-roots = "1"
 # `runtime-tokio-rustls` already requests (coordinator depends on this
 # crate) -- two crypto backends compiled into one process, which makes
 # `rustls::ClientConfig::builder()`'s process-default lookup ambiguous and
-# panic (hit by sqlx's own TLS connector setup, right after migrations
-# run). Pinned to `ring` only -- the same provider `websocket.rs`'s
+# panic (hit inside a dependency's own TLS setup -- most likely
+# kube-client's, possibly sqlx's -- right after migrations run). Pinned
+# to `ring` only -- the same provider `websocket.rs`'s
 # `client_config_from_roots` falls back to and sqlx already selects -- so
 # the graph resolves to exactly one provider again, as it did before this
 # crate had any non-dev rustls dependency. `logging`/`tls12` kept to match

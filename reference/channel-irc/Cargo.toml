@@ -21,8 +21,19 @@ async-stream = "0.3"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 anyhow = { workspace = true }
-tokio-rustls = "0.26"
-rustls = "0.23"
+# Gate-6 follow-up: both crates default to the `aws_lc_rs` provider
+# feature. Left at defaults, `cargo build/test --workspace` (this
+# project's documented full gate) unifies that onto the single
+# workspace-wide `rustls` instance alongside the `ring` feature
+# crates/broker and crates/store/sqlx already request -- two crypto
+# backends compiled into one process, reintroducing the exact D3/gate-6
+# regression (rustls's process-default CryptoProvider lookup becomes
+# ambiguous and panics) into the `--workspace` build even though no
+# shipped binary depends on this crate. Pinned to `ring` only, matching
+# crates/broker/Cargo.toml's choice; `ensure_crypto_provider` below
+# installs the `ring` provider explicitly to match.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 # Bounds the IRC line reader (main.rs's irc_connection_once): tonic already
