@@ -1903,10 +1903,17 @@ and the tunnel path already did. See §4's new risk 101 for the one case
 main-container path now matches the workspace-prep path's error
 posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
 (fix round 1)" note above in §5j for the full account, including the new
-`mock_apiserver_tests` module and risk 102's residual gap.
+`mock_apiserver_tests` module and risk 102's residual gap. Separately,
+`workspace_frame::encode_frames` now takes borrowed
+`&[(&str, &str, &[u8])]`, so `feed_workspace` no longer clones each
+attachment's bytes before framing them. This changes no behaviour.
 
 Files touched: `crates/broker/src/{proxy.rs,websocket.rs}`,
-`crates/coordinator/src/jobs/k8s.rs`, plus this file.
+`crates/broker/tests/proxy.rs`, `crates/coordinator/src/{jobs/k8s.rs,
+workspace_frame.rs,bin/kubeclaw-coordinator.rs}`,
+`crates/coordinator/tests/{attachments_turn.rs,unpack_workspace_cli.rs}`,
+`crates/coordinator/Cargo.toml` and `Cargo.lock` (the dev-deps `tower`,
+`http` and `http-body-util`, all already resolved), plus this file.
 
 ---
 
