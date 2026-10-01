@@ -135,6 +135,105 @@ enum InitWait {
     },
 }
 
+/// The result of waiting for the Job's pod, post-feed (final-review
+/// finding 1): either the main "tool" container reached `Running`
+/// (ready to attach-and-feed, the ordinary case), or the workspace init
+/// container was observed `Terminated` with a NON-ZERO exit AFTER it had
+/// already been successfully fed -- e.g. an OS/fs-level fault inside
+/// `unpack-workspace` after accepting the stream. Distinct from the two
+/// cases `feed_workspace`/`wait_for_init_container` already fast-fail
+/// (Terminated-before-Running, or the feed itself timing out/erroring):
+/// this one happens strictly after `feed_workspace` already returned
+/// success, at which point the main container's own `container_statuses`
+/// (what the pre-existing wait loop matches on) has nothing to match --
+/// without this, the pod would silently poll until the full outer
+/// per-attempt timeout elapsed and surface as an unattributable
+/// `JobResult::Timeout` instead of the real init-container exit/log.
+enum PodWait {
+    Running(String),
+    InitFailedAfterFeed {
+        pod_name: String,
+        exit_code: i32,
+        reason: Option<String>,
+    },
+}
+
+/// Pure classification for `wait_for_pod`'s polling loop, split out for
+/// testability exactly like `container_has_really_run`/`terminated_exit`
+/// above: `Ok(None)` means "keep polling" (the common case); `Ok(Some(_))`
+/// is a terminal `PodWait` the loop should return immediately;
+/// `Err` only if a terminal state was reached but the pod inexplicably
+/// has no name (mirrors the pre-existing `.context("pod had no name")`
+/// behavior for the Running case, now shared with the new
+/// `InitFailedAfterFeed` case).
+///
+/// A Terminated init container with exit code `0` (success) is NOT a
+/// terminal state here -- it's the expected, ordinary outcome of a
+/// successful feed while the main container is still waiting on init
+/// containers to finish, so this function falls through to "keep
+/// polling" for it, exactly as it did before this init-container check
+/// existed at all.
+fn classify_pod_wait(
+    pod: &k8s_openapi::api::core::v1::Pod,
+    init_container_name: &str,
+) -> anyhow::Result<Option<PodWait>> {
+    let phase = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.clone())
+        .unwrap_or_default();
+    // Task 10 fix, found by actually running this against a live
+    // cluster: a Pod stuck `Pending` on a stuck image pull doesn't
+    // always stay `Pending` until this runner's own outer timeout --
+    // Kubernetes' own `activeDeadlineSeconds` (set in `build_job_spec`,
+    // deliberately shorter than this runner's outer timeout; see
+    // `TIMEOUT_SLACK`'s doc comment) kills the Job first, flipping the
+    // Pod straight to `Failed` with no container ever having run. This
+    // runner would then attach to a Pod with nothing to attach to, and
+    // the apiserver answers the WebSocket upgrade with a bare `500
+    // Internal Server Error` -- surfacing as an ordinary attach failure
+    // instead of the `Timeout` this scenario actually is.
+    //
+    // The subtlety, observed directly on a live cluster: a container
+    // killed before it ever started still gets a SYNTHETIC `terminated`
+    // state, so testing `terminated.is_some()` does not exclude it. The
+    // real transition is
+    //
+    //     phase=Failed started=false state={"terminated":{
+    //       "exitCode":137,"finishedAt":null,"startedAt":null,
+    //       "reason":"ContainerStatusUnknown",
+    //       "message":"The container could not be located when
+    //                  the pod was terminated"}}
+    //
+    // visible for well under a second before the Pod is deleted
+    // outright, which is why a slow poll never sees it and this failed
+    // intermittently. `started_at` is the honest discriminator and the
+    // one used here: a container that genuinely ran always carries one,
+    // and a container killed before it started never does. Preferred
+    // over matching `reason == "ContainerStatusUnknown"`, which is a
+    // Kubernetes implementation detail rather than a contract.
+    //
+    // Keeping a killed-before-it-ever-ran Pod indistinguishable from one
+    // still stuck `Pending` means both fall through to `run()`'s own
+    // outer `tokio::time::timeout`, exactly as `run_and_collect`'s doc
+    // comment already promises.
+    if phase == "Running" || container_has_really_run(pod) {
+        let name = pod.metadata.name.clone().context("pod had no name")?;
+        return Ok(Some(PodWait::Running(name)));
+    }
+    if let Some((exit_code, reason)) = init_container_terminated(pod, init_container_name) {
+        if exit_code != 0 {
+            let name = pod.metadata.name.clone().context("pod had no name")?;
+            return Ok(Some(PodWait::InitFailedAfterFeed {
+                pod_name: name,
+                exit_code,
+                reason,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// For each credential the tool declares, look up its catalog entry and
 /// fold in that entry's `base_url_envs` — the env vars a tool's own SDK
 /// reads to find the broker instead of the real upstream (architecture spec
@@ -683,7 +782,38 @@ impl K8sJobRunner {
             }
         }
 
-        let pod_name = self.wait_for_pod(&pods, job_name).await?;
+        let pod_name = match self.wait_for_pod(&pods, job_name).await? {
+            PodWait::Running(name) => name,
+            // Final-review finding 1: the init container was already fed
+            // successfully (we're past `feed_workspace`'s own return) but
+            // then exited non-zero before the main container ever
+            // started -- fail fast with its real exit code/log instead
+            // of letting the main-container wait below poll out the full
+            // outer timeout with nothing to match.
+            PodWait::InitFailedAfterFeed {
+                pod_name,
+                exit_code,
+                reason,
+            } => {
+                let log = self
+                    .fetch_container_log(&pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
+                    .await;
+                tracing::error!(
+                    job = %job_name,
+                    tool = %tool.name,
+                    turn_id = %inv.turn_id,
+                    exit_code,
+                    reason = ?reason,
+                    "workspace init container exited non-zero after a successful feed"
+                );
+                return Ok(interpret_completion(
+                    exit_code,
+                    reason.as_deref(),
+                    &log,
+                    &log,
+                ));
+            }
+        };
         self.attach_and_feed_stdin(
             &pods,
             &pod_name,
@@ -866,58 +996,22 @@ impl K8sJobRunner {
         .unwrap_or_default()
     }
 
-    async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<String> {
+    /// Polls until the main "tool" container reaches `Running`, OR
+    /// (final-review finding 1) the workspace init container is observed
+    /// `Terminated` with a non-zero exit AFTER a successful feed --
+    /// see `classify_pod_wait`, which this loop delegates every decision
+    /// to, and `PodWait`'s own doc comment for why the second case needs
+    /// catching here at all.
+    async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<PodWait> {
         loop {
             let list = pods
                 .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
                 .await?;
             if let Some(pod) = list.items.into_iter().next() {
-                let phase = pod
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.phase.clone())
-                    .unwrap_or_default();
-                // Task 10 fix, found by actually running this against a live
-                // cluster: a Pod stuck `Pending` on a stuck image pull
-                // doesn't always stay `Pending` until this runner's own
-                // outer timeout -- Kubernetes' own `activeDeadlineSeconds`
-                // (set in `build_job_spec`, deliberately shorter than this
-                // runner's outer timeout; see `TIMEOUT_SLACK`'s doc comment)
-                // kills the Job first, flipping the Pod straight to `Failed`
-                // with no container ever having run. This runner would then
-                // attach to a Pod with nothing to attach to, and the
-                // apiserver answers the WebSocket upgrade with a bare
-                // `500 Internal Server Error` -- surfacing as an ordinary
-                // attach failure instead of the `Timeout` this scenario
-                // actually is.
-                //
-                // The subtlety, observed directly on a live cluster: a
-                // container killed before it ever started still gets a
-                // SYNTHETIC `terminated` state, so testing `terminated
-                // .is_some()` does not exclude it. The real transition is
-                //
-                //     phase=Failed started=false state={"terminated":{
-                //       "exitCode":137,"finishedAt":null,"startedAt":null,
-                //       "reason":"ContainerStatusUnknown",
-                //       "message":"The container could not be located when
-                //                  the pod was terminated"}}
-                //
-                // visible for well under a second before the Pod is deleted
-                // outright, which is why a slow poll never sees it and this
-                // failed intermittently. `started_at` is the honest
-                // discriminator and the one used here: a container that
-                // genuinely ran always carries one, and a container killed
-                // before it started never does. Preferred over matching
-                // `reason == "ContainerStatusUnknown"`, which is a
-                // Kubernetes implementation detail rather than a contract.
-                //
-                // Keeping a killed-before-it-ever-ran Pod indistinguishable
-                // from one still stuck `Pending` means both fall through to
-                // `run()`'s own outer `tokio::time::timeout`, exactly as
-                // `run_and_collect`'s doc comment already promises.
-                let container_ran = container_has_really_run(&pod);
-                if phase == "Running" || container_ran {
-                    return pod.metadata.name.context("pod had no name");
+                if let Some(outcome) =
+                    classify_pod_wait(&pod, super::WORKSPACE_INIT_CONTAINER_NAME)?
+                {
+                    return Ok(outcome);
                 }
             }
             sleep(POLL_INTERVAL).await;
@@ -1943,6 +2037,142 @@ mod spec_tests {
             init_container_terminated(&pod, "kubeclaw-workspace-init"),
             None
         );
+    }
+
+    /// Final-review finding 1: the actual regression guard. The init
+    /// container was fed successfully and later exits non-zero (e.g. an
+    /// OS/fs-level fault inside `unpack-workspace`) WHILE the main "tool"
+    /// container is still `Waiting: PodInitializing` -- before this fix,
+    /// `classify_pod_wait`'s predecessor logic only recognized the main
+    /// container's own state, so this fixture would have fallen through
+    /// to "keep polling" forever (until the outer per-attempt timeout).
+    /// `classify_pod_wait` must instead classify this as
+    /// `InitFailedAfterFeed`, carrying the init container's real exit
+    /// code/reason.
+    #[test]
+    fn classify_pod_wait_fast_fails_on_a_post_feed_non_zero_init_exit() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "kubeclaw-tool-abc-1" },
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 1,
+                        "startedAt": "2026-09-30T10:00:00Z",
+                        "finishedAt": "2026-09-30T10:00:01Z",
+                        "reason": "Error",
+                        "message": "failed to write attachment: no space left on device"
+                    }}
+                }],
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"waiting": {"reason": "PodInitializing"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        let outcome = classify_pod_wait(&pod, "kubeclaw-workspace-init")
+            .expect("classification must not error")
+            .expect(
+                "a post-feed non-zero init exit must be a terminal outcome, not 'keep polling'",
+            );
+        match outcome {
+            PodWait::InitFailedAfterFeed {
+                pod_name,
+                exit_code,
+                reason,
+            } => {
+                assert_eq!(pod_name, "kubeclaw-tool-abc-1");
+                assert_eq!(exit_code, 1);
+                assert_eq!(reason, Some("Error".to_string()));
+            }
+            PodWait::Running(_) => panic!("must not be classified as Running"),
+        }
+    }
+
+    /// Positive control for the test above: a Terminated init container
+    /// with exit code `0` (the expected success case for a feed that
+    /// completed before the main container started) must NOT be a
+    /// terminal outcome -- the loop must keep polling for the main
+    /// container, exactly as before this fix.
+    #[test]
+    fn classify_pod_wait_keeps_polling_on_a_post_feed_zero_init_exit() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "kubeclaw-tool-abc-1" },
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 0,
+                        "startedAt": "2026-09-30T10:00:00Z",
+                        "finishedAt": "2026-09-30T10:00:01Z",
+                        "reason": "Completed"
+                    }}
+                }],
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"waiting": {"reason": "PodInitializing"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(classify_pod_wait(&pod, "kubeclaw-workspace-init")
+            .expect("classification must not error")
+            .is_none());
+    }
+
+    /// Positive control: the ordinary success path (main container
+    /// Running, no attachments/init container involved at all) must
+    /// still classify as `Running`, unaffected by this fix.
+    #[test]
+    fn classify_pod_wait_recognizes_the_main_container_running_with_no_init_container_at_all() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "kubeclaw-tool-abc-1" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "docker://sha256:abc",
+                    "ready": true,
+                    "restartCount": 0,
+                    "started": true,
+                    "state": {"running": {"startedAt": "2026-09-30T10:00:00Z"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        match classify_pod_wait(&pod, "kubeclaw-workspace-init")
+            .expect("classification must not error")
+            .expect("a running main container must be a terminal outcome")
+        {
+            PodWait::Running(name) => assert_eq!(name, "kubeclaw-tool-abc-1"),
+            PodWait::InitFailedAfterFeed { .. } => {
+                panic!("expected Running, got InitFailedAfterFeed")
+            }
+        }
     }
 
     #[test]

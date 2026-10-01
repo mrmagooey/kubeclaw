@@ -191,10 +191,28 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
         .collect()
 }
 
-/// Build a description for a registry tool, appending the workspace note if needed.
+/// Build a description for a registry tool, appending the workspace note
+/// if needed. Final-review finding 2: a plain `format!("{} {NOTE}", ...)`
+/// unconditionally inserts a single space, which produces a run-on
+/// sentence for an author description with no terminal punctuation (e.g.
+/// `"Reads a file This tool can read files attached..."`). `trim_end`
+/// drops any trailing whitespace first so the punctuation check looks at
+/// the description's real last character, and the separator becomes
+/// `". "` only when that character isn't already one of `.`/`!`/`?`.
 fn registry_tool_description(row: &ToolManifestRow) -> String {
     if row.needs_workspace {
-        format!("{} {WORKSPACE_TOOL_NOTE}", row.description)
+        let desc = row.description.trim_end();
+        if desc.is_empty() {
+            // No author text to join onto -- just the note, no leading
+            // separator.
+            return WORKSPACE_TOOL_NOTE.to_string();
+        }
+        let sep = if desc.ends_with(['.', '!', '?']) {
+            " "
+        } else {
+            ". "
+        };
+        format!("{desc}{sep}{WORKSPACE_TOOL_NOTE}")
     } else {
         row.description.clone()
     }
@@ -420,10 +438,14 @@ mod description_tests {
     use crate::jobs::ToolManifestRow;
 
     fn tool(needs_workspace: bool) -> ToolManifestRow {
+        tool_with_description("does a thing", needs_workspace)
+    }
+
+    fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
             name: "t".to_string(),
             image: "example.com/t@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-            description: "does a thing".to_string(),
+            description: description.to_string(),
             args_json_schema: serde_json::json!({}),
             credentials: vec![],
             resources: serde_json::json!({}),
@@ -432,12 +454,15 @@ mod description_tests {
         }
     }
 
+    /// Final-review finding 2: "does a thing" has no terminal
+    /// punctuation, so the separator must be ". " (not a bare space) --
+    /// otherwise this reads as a run-on sentence.
     #[test]
     fn a_workspace_tool_gets_the_fixed_sentence_appended() {
         let desc = registry_tool_description(&tool(true));
         assert_eq!(
             desc,
-            "does a thing This tool can read files attached to the user's current message."
+            "does a thing. This tool can read files attached to the user's current message."
         );
     }
 
@@ -446,5 +471,51 @@ mod description_tests {
     #[test]
     fn a_non_workspace_tool_keeps_its_plain_description() {
         assert_eq!(registry_tool_description(&tool(false)), "does a thing");
+    }
+
+    /// Final-review finding 2, the actual regression guard: a
+    /// description that ALREADY ends in terminal punctuation must get a
+    /// bare space, not a doubled "`.. `" or similar.
+    #[test]
+    fn a_workspace_tool_whose_description_already_ends_in_punctuation_gets_a_bare_space() {
+        let desc = registry_tool_description(&tool_with_description("Reads a file.", true));
+        assert_eq!(
+            desc,
+            "Reads a file. This tool can read files attached to the user's current message."
+        );
+    }
+
+    /// `!`/`?` are also terminal punctuation, not just `.`.
+    #[test]
+    fn exclamation_and_question_marks_also_count_as_terminal_punctuation() {
+        assert_eq!(
+            registry_tool_description(&tool_with_description("Reads fast!", true)),
+            "Reads fast! This tool can read files attached to the user's current message."
+        );
+        assert_eq!(
+            registry_tool_description(&tool_with_description("Reads what?", true)),
+            "Reads what? This tool can read files attached to the user's current message."
+        );
+    }
+
+    /// Final-review finding 2: an empty author description must produce
+    /// just the fixed note, with no leading separator/space at all.
+    #[test]
+    fn an_empty_description_produces_just_the_note_with_no_leading_space() {
+        assert_eq!(
+            registry_tool_description(&tool_with_description("", true)),
+            "This tool can read files attached to the user's current message."
+        );
+    }
+
+    /// Trailing whitespace on the author's own description must not
+    /// leak into the joined sentence as a doubled space before the
+    /// separator.
+    #[test]
+    fn trailing_whitespace_on_the_description_is_trimmed_before_joining() {
+        assert_eq!(
+            registry_tool_description(&tool_with_description("does a thing   ", true)),
+            "does a thing. This tool can read files attached to the user's current message."
+        );
     }
 }
