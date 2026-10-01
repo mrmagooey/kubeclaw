@@ -12,6 +12,11 @@
 // - T1 can reach coordinator:9001 (positive control); a T3-labelled probe
 //   pod (the same kubeclaw.io/tier the coordinator stamps on every tool
 //   Job, crates/coordinator/src/jobs/k8s.rs) cannot.
+// - Tool workspace attachments (docs/specs/2026-09-30-v2-tool-attachments.md):
+//   a needs_workspace tool receives the current message's image under
+//   /workspace with the exact sha256; no attachment -> empty manifest; a
+//   tool without needs_workspace sees nothing; and a broken workspace-init
+//   image fails only that tool call while the turn completes (R-TA5).
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with
 // e2e/manifests/capability-echo.yaml applied, and must run with
@@ -690,7 +695,14 @@ struct WorkspaceInitImageGuard;
 
 impl Drop for WorkspaceInitImageGuard {
     fn drop(&mut self) {
-        let _ = set_workspace_init_image(REAL_WORKSPACE_INIT_IMAGE);
+        if let Err(e) = set_workspace_init_image(REAL_WORKSPACE_INIT_IMAGE) {
+            // Loud on purpose: every later test would otherwise fail against a
+            // coordinator still pointed at the broken init image.
+            eprintln!(
+                "WorkspaceInitImageGuard: FAILED to restore KUBECLAW_WORKSPACE_INIT_IMAGE \
+                 to {REAL_WORKSPACE_INIT_IMAGE}; later tests will misbehave: {e:?}"
+            );
+        }
     }
 }
 
