@@ -245,6 +245,23 @@ pub fn build_job_spec(
             const SIZE_LIMIT_HEADROOM_BYTES: u64 = 1024 * 1024;
             workspace_volume["emptyDir"]["sizeLimit"] =
                 serde_json::json!((total_bytes + SIZE_LIMIT_HEADROOM_BYTES).to_string());
+            // R-TA3 (task-2-quality-review.md finding 1): requests == limits
+            // on both fields so this container can never downgrade a tool
+            // pod's QoS class. Kubernetes computes QoS over EVERY container
+            // in the pod, init containers included -- `Guaranteed` requires
+            // every one of them to set equal cpu+memory requests/limits. A
+            // tool whose own `resources` are deliberately set for
+            // `Guaranteed` QoS (the only documented way in this codebase to
+            // protect a workload from eviction under memory pressure --
+            // e2e/manifests/conduit.yaml's own comment) would otherwise be
+            // silently downgraded to `Burstable` the moment this init
+            // container is added. Fixed, not derived from `tool.resources`:
+            // this container's own workload (decode a stream the
+            // coordinator already caps at WORKSPACE_MAX_BYTES, plus a fixed
+            // coordinator-binary footprint) has nothing to do with whatever
+            // the tool itself declares.
+            const WORKSPACE_INIT_CPU: &str = "200m";
+            const WORKSPACE_INIT_MEMORY: &str = "128Mi";
             init_containers.push(serde_json::json!({
                 "name": super::WORKSPACE_INIT_CONTAINER_NAME,
                 "image": workspace_init_image,
@@ -256,6 +273,10 @@ pub fn build_job_spec(
                     "readOnlyRootFilesystem": true,
                     "allowPrivilegeEscalation": false,
                     "capabilities": { "drop": ["ALL"] }
+                },
+                "resources": {
+                    "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
+                    "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
                 },
                 "volumeMounts": [
                     { "name": "workspace", "mountPath": inv.workspace }
@@ -1032,6 +1053,26 @@ mod spec_tests {
         assert_eq!(
             init["securityContext"]["capabilities"]["drop"],
             serde_json::json!(["ALL"])
+        );
+        // R-TA3: requests == limits on both cpu and memory, so this
+        // container can never downgrade a tool pod's QoS class away from
+        // `Guaranteed` (Kubernetes computes QoS over every container in
+        // the pod, init containers included).
+        assert_eq!(
+            init["resources"]["requests"]["cpu"],
+            serde_json::json!("200m")
+        );
+        assert_eq!(
+            init["resources"]["requests"]["memory"],
+            serde_json::json!("128Mi")
+        );
+        assert_eq!(
+            init["resources"]["limits"]["cpu"],
+            serde_json::json!("200m")
+        );
+        assert_eq!(
+            init["resources"]["limits"]["memory"],
+            serde_json::json!("128Mi")
         );
         let mounts = init["volumeMounts"].as_array().unwrap();
         assert_eq!(
