@@ -1349,6 +1349,111 @@ async fn the_audit_line_names_principal_entry_and_destination_with_no_body() {
     );
 }
 
+/// R-G1-1 follow-up to d21aff74 (spec-compliance review of the
+/// verify_capability_token/strip_inbound_auth_headers refactor): a `Host`
+/// entry's token-verification denial (missing/invalid/expired/wrong-
+/// entry) must get the same audit line a `Range` entry's does -- every
+/// other `Host`-path denial already gets one (the literal-IP deny-list
+/// check, the leaked-101 check), so a bad token being the one silent
+/// exception was a gap, not a deliberate asymmetry. Positive control in
+/// the same test: a valid token against the same entry still produces
+/// its ordinary "allowed" line.
+#[tokio::test]
+async fn a_bad_token_on_a_host_entry_produces_a_denied_audit_line() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let dest_host = local_non_loopback_ipv4();
+    // Valid signature, valid expiry -- but names a credential other than
+    // "up", same shape as `token_without_the_requested_credential_is_forbidden`.
+    let bad_token = keyring
+        .mint(
+            "test-workload",
+            "user:mallory",
+            &[CredentialId("some-other-credential".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let good_token = keyring
+        .mint(
+            "test-workload",
+            "user:alice",
+            &[CredentialId("up".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .header("x-kubeclaw-token", bad_token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let logged: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .join("\n");
+    assert!(
+        logged.contains("principal=user:mallory"),
+        "missing principal: {logged}"
+    );
+    assert!(logged.contains("entry=up"), "missing entry id: {logged}");
+    assert!(
+        logged.contains(&format!("dest={dest_host}:{}", upstream.port())),
+        "missing destination: {logged}"
+    );
+    assert!(
+        logged.contains("decision=denied"),
+        "missing denied decision: {logged}"
+    );
+
+    // Positive control: a valid token against the same entry still
+    // produces the ordinary "allowed" line, unaffected by the fix above.
+    let lines_before_allowed = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/up/v1/messages"))
+        .header("x-kubeclaw-token", good_token)
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let logged_allowed: String = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before_allowed..]
+        .join("\n");
+    assert!(
+        logged_allowed.contains("principal=user:alice"),
+        "missing principal: {logged_allowed}"
+    );
+    assert!(
+        logged_allowed.contains("decision=allowed"),
+        "missing allowed decision: {logged_allowed}"
+    );
+}
+
 /// Coordinator ruling (Tasks 2+3 fix round 1, item 1; extended in the
 /// Tasks 2+3 review's fix round): `principal` comes straight from a JWT
 /// `sub` claim, which `token.rs` places no charset constraint on. A
