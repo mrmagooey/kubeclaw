@@ -222,6 +222,16 @@ Plus a follow-up that shaped the whole security design:
   `8ecd7643` makes the seed upsert refresh credentials. It was verified by
   rerunning `attachments`, `registry_authz_dod`, `unverified_ceiling` and
   `turn` on the gate cluster (all passed).
+- **Gate: group 1 follow-ups (2026-10-01, `gap/final-g1` @ `20616802`):**
+  **1433 workspace tests** pass across 98 binaries, 0 failing and 2
+  ignored; **80 e2e tests** across 22 suites (plus the 3 `#[ignore]`d install
+  mutation checks), all passing on a fresh cluster. The e2e set is unchanged
+  from the tool-attachments gate. The +16 workspace tests are:
+  - broker: the shared-helper unit tests (+7) and the Host-entry
+    token-denial audit integration test (+1);
+  - coordinator: the `tool_job_failed` unit tests (+3), the
+    `mock_apiserver_tests` (+4) and the `attachments_turn`
+    main-container-failure test (+1).
 
 ---
 
