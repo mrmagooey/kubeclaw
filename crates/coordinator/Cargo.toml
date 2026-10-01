@@ -99,3 +99,15 @@ testcontainers-modules = { version = "0.11", features = ["postgres"] }
 # coordinator only ever *verifies* against keys an IdP publishes.
 rsa = "0.9"
 rand = "0.8"
+# Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s.rs's own
+# `#[cfg(test)]` module build a real `kube::Client` over a fake (non-
+# cluster) apiserver via `Client::new(service, ns)` (kube 0.95 accepts any
+# `tower::Service`), so `K8sJobRunner::attempt`/`run_and_collect` can be
+# exercised directly with an injected list/get/create failure -- no new
+# version to resolve: `tower` (incl. its "util" feature, for
+# `tower::util::service_fn`), `http`, and `http-body-util` are already
+# pulled in transitively by `kube`/`kube-client` at these exact versions
+# (see Cargo.lock); this only names them so test code can `use` them.
+tower = { version = "0.4", features = ["util"] }
+http = "1"
+http-body-util = "0.1"
