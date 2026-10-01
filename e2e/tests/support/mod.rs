@@ -769,6 +769,92 @@ pub fn seed_e2e_fixture(
         })
 }
 
+/// Like `seed_e2e_fixture`, but additionally marks every name in
+/// `workspace_tools` (already present in `register_tools`)
+/// `needs_workspace = true` via the `--workspace-tool` flag
+/// (docs/specs/2026-09-30-v2-tool-attachments.md).
+pub fn seed_e2e_fixture_with_workspace_tool(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grant_tools: &[&str],
+    register_tools: &[(&str, &str, &str)],
+    workspace_tools: &[&str],
+) -> Result<String> {
+    let mut args: Vec<String> = vec![
+        "seed-e2e-fixture".into(),
+        "--database-url".into(),
+        format!("postgres://kubeclaw:kubeclaw-e2e-password@postgres.{NAMESPACE}.svc.cluster.local:5432/kubeclaw"),
+        "--channel-instance-id".into(),
+        channel_instance_id.into(),
+        "--channel-type".into(),
+        "http".into(),
+        "--principal-username".into(),
+        principal_username.into(),
+    ];
+    for t in grant_tools {
+        args.push("--grant-tool".into());
+        args.push((*t).into());
+    }
+    for (name, image, credential_id) in register_tools {
+        args.push("--register-tool".into());
+        args.push(format!("{name}:{image}:{credential_id}"));
+    }
+    for name in workspace_tools {
+        args.push("--workspace-tool".into());
+        args.push((*name).into());
+    }
+    let pod_name = format!("seed-{channel_instance_id}");
+    let _ = Command::new("kubectl")
+        .args([
+            "delete",
+            "pod",
+            &pod_name,
+            "-n",
+            NAMESPACE,
+            "--ignore-not-found",
+            "--wait=true",
+        ])
+        .output();
+    let mut full_args: Vec<&str> = vec![
+        "run",
+        &pod_name,
+        "-n",
+        NAMESPACE,
+        "--restart=Never",
+        "--rm",
+        "-i",
+        "--image=kubeclaw-coordinator:e2e",
+        "--image-pull-policy=Never",
+        "--env=KUBECLAW_ALLOW_SEED_FIXTURE=1",
+        "--command",
+        "--",
+        "kubeclaw-coordinator",
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    full_args.extend(arg_refs.iter());
+    // See `seed_e2e_fixture`'s own comment above for why stdin is
+    // explicitly null.
+    let out = Command::new("kubectl")
+        .args(&full_args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to spawn kubectl run for seed-e2e-fixture")?;
+    if !out.status.success() {
+        bail!(
+            "seed-e2e-fixture failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("CHANNEL_CREDENTIAL="))
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!("seed-e2e-fixture produced no CHANNEL_CREDENTIAL= line: {stdout}")
+        })
+}
+
 /// Same shape as `seed_e2e_fixture`, plus a per-tool `resources` JSONB
 /// override (`--register-tool-resources`) -- e.g. giving one fixture tool a
 /// tiny memory limit to reproduce architecture spec §7.2's Job-OOM failure

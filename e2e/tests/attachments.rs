@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use kubeclaw_broker::KeyRing;
+use sha2::{Digest, Sha256};
 
 use support::*;
 
@@ -91,6 +92,17 @@ const ONE_PIXEL_PNG: &[u8] = &[
 ];
 
 const AUDIO_BYTES: &[u8] = b"pretend-this-is-a-wav-file-1234"; // 32 bytes
+
+/// Hex sha256 of `bytes` -- used to assert the reference
+/// `tool-workspace-read` tool's reply names the EXACT same digest the test
+/// itself computed of the bytes it sent, proving real bytes reached a file
+/// the tool actually read (not merely that a file of the right size
+/// existed).
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
 
 // ---------- test 1: image turn, positive ----------
 
@@ -420,6 +432,313 @@ fn t1_can_reach_coordinator_blob_port_t3_cannot() -> Result<()> {
     assert_ne!(
         t3_exit, 0,
         "a T3-labelled pod must NOT be able to reach coordinator:9001 (curl exit 0 means it connected): {t3_logs}"
+    );
+    Ok(())
+}
+
+// ---------- test 5: workspace-read tool sees the turn's attachment ----------
+
+const WORKSPACE_TOOL_IMAGE: &str = "tool-workspace-read:e2e";
+
+/// Posts a message with `text` and, if `attachment` is `Some`, one
+/// attachment of that mime/bytes -- the same POST/SSE-read shape test 1
+/// above uses, shared here since tests 5-8 all need exactly this and
+/// nothing else about them differs.
+fn post_message_and_read_reply(
+    http_addr: &str,
+    conversation: &str,
+    idempotency_key: &str,
+    text: &str,
+    attachment: Option<(&str, &[u8])>,
+) -> Result<String> {
+    let mut body = serde_json::json!({
+        "user": "e2e-user",
+        "conversation": conversation,
+        "text": text,
+        "idempotency_key": idempotency_key,
+    });
+    if let Some((mime, bytes)) = attachment {
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        body["attachments"] = serde_json::json!([{"mime": mime, "data_base64": data_b64}]);
+    }
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .post(format!("http://{http_addr}/message"))
+        .json(&body)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .context("POST /message failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-http returned {}",
+        resp.status()
+    );
+    let response_body = resp.text()?;
+    let events = parse_sse_events(&response_body);
+    let done = events
+        .iter()
+        .find(|e| e["done"] == true)
+        .ok_or_else(|| anyhow!("HARNESS_BROKEN: no done event in SSE stream: {response_body}"))?;
+    Ok(done["text"].as_str().unwrap_or_default().to_string())
+}
+
+#[test]
+fn channel_http_posts_a_png_and_the_workspace_tool_reports_its_sha256() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    let credential = seed_e2e_fixture_with_workspace_tool(
+        "attach-ws",
+        "ws-user",
+        &["tool_workspace_read"],
+        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
+        &["tool_workspace_read"],
+    )?;
+    let credential_file = write_credential_file("ws", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter =
+        ChannelHttpProcess::start(&binary, &coordinator_addr, "attach-ws", &credential_file)?;
+
+    let expected_sha = sha256_hex(ONE_PIXEL_PNG);
+    let text = post_message_and_read_reply(
+        &adapter.http_addr,
+        "conv-ws",
+        "attach-ws-1",
+        "read my attached file",
+        Some(("image/png", ONE_PIXEL_PNG)),
+    )?;
+    assert!(
+        text.contains(&expected_sha),
+        "expected tool-workspace-read's reply to name the attachment's real sha256 ({expected_sha}), got: {text}"
+    );
+    Ok(())
+}
+
+/// Negative control (spec §7's e2e list): the SAME fixture, but the tool
+/// is registered WITHOUT the workspace-tool flag -- it must report zero
+/// files even though the turn carries an attachment, proving the manifest
+/// flag (not merely "this turn had an attachment") gates delivery.
+#[test]
+fn the_same_tool_without_needs_workspace_sees_no_attachments() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    let credential = seed_e2e_fixture(
+        "attach-ws-neg",
+        "ws-neg-user",
+        &["tool_workspace_read"],
+        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
+    )?; // no --workspace-tool this time
+
+    let credential_file = write_credential_file("ws-neg", &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "attach-ws-neg",
+        &credential_file,
+    )?;
+
+    let text = post_message_and_read_reply(
+        &adapter.http_addr,
+        "conv-ws-neg",
+        "attach-ws-neg-1",
+        "read my attached file",
+        Some(("image/png", ONE_PIXEL_PNG)),
+    )?;
+    assert!(
+        text.contains("saw 0 files"),
+        "a tool with needs_workspace: false must see no attachments even though this turn \
+         carries one, got: {text}"
+    );
+    Ok(())
+}
+
+/// Positive control for the negative control above: the SAME
+/// `needs_workspace: true` tool as test 5, but this turn carries NO
+/// attachment at all -- the manifest is absent (never written, since
+/// `needs_workspace: true && attachments non-empty` is the gate for even
+/// adding the init container), and `tool-workspace-read` treats that
+/// identically to an empty array, reporting zero files. Proves test 5's
+/// sha256 match isn't a tautology of "this tool always reports something
+/// resembling a hash" -- it genuinely depends on an attachment existing.
+#[test]
+fn the_same_workspace_tool_with_no_attachment_this_turn_reports_zero_files() -> Result<()> {
+    let _ring = broker_and_coordinator();
+    let credential = seed_e2e_fixture_with_workspace_tool(
+        "attach-ws-empty",
+        "ws-empty-user",
+        &["tool_workspace_read"],
+        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
+        &["tool_workspace_read"],
+    )?;
+    let credential_file = write_credential_file("ws-empty", &credential);
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "attach-ws-empty",
+        &credential_file,
+    )?;
+
+    let text = post_message_and_read_reply(
+        &adapter.http_addr,
+        "conv-ws-empty",
+        "attach-ws-empty-1",
+        "read my attached file (there isn't one)",
+        None,
+    )?;
+    assert!(
+        text.contains("saw 0 files"),
+        "a needs_workspace: true tool called on a turn with NO attachment must still see zero \
+         files (an absent manifest, never an init container run with nothing to feed), got: {text}"
+    );
+    Ok(())
+}
+
+// ---------- test 8 (R-TA5): a forced workspace-prep failure ----------
+
+/// The coordinator's own `KUBECLAW_WORKSPACE_INIT_IMAGE` env value this
+/// cluster ships with (e2e/manifests/coordinator.yaml, A14) -- the value
+/// `WorkspaceInitImageGuard` restores on drop. Hardcoded, matching every
+/// other seed helper's own hardcoded `kubeclaw-coordinator:e2e` image
+/// string in this suite (`support::seed_e2e_fixture`'s `--image=` literal).
+const REAL_WORKSPACE_INIT_IMAGE: &str = "kubeclaw-coordinator:e2e";
+
+/// A locally-pullable image already used elsewhere in this very file
+/// (`probe_job_manifest`'s `BLOB_PROBE_SCRIPT` container, test 4 above) --
+/// reused here, rather than building a brand-new throwaway image, as the
+/// R-TA5 stand-in for a broken `kubeclaw-workspace-init` container.
+/// `build_job_spec` (crates/coordinator/src/jobs/k8s.rs) gives this
+/// container only `args: ["unpack-workspace", "<path>"]`, no `command`
+/// override -- so with THIS image swapped in, the pod actually execs
+/// `curl unpack-workspace <path>`, which curl rejects immediately (neither
+/// argument is a URL it can dispatch) and exits non-zero without ever
+/// reading stdin. No production code changes; see this test's own doc
+/// comment for why this, not a race on the real `unpack-workspace`
+/// binary's own stdin-timeout/attach-failure paths, is what gets swapped
+/// in here.
+const BROKEN_WORKSPACE_INIT_IMAGE: &str = "curlimages/curl:8.10.1";
+
+/// RAII guard: restores `KUBECLAW_WORKSPACE_INIT_IMAGE` on the shared
+/// `deployment/coordinator` to its real value and waits for a stable
+/// rollout -- runs on `Drop`, including on a test panic/assertion
+/// failure (unwind still runs `Drop`), so a failed run of the one test
+/// that breaks this value never leaves the shared e2e cluster's
+/// coordinator pointed at a non-functional init image for every test
+/// that runs after it.
+struct WorkspaceInitImageGuard;
+
+impl Drop for WorkspaceInitImageGuard {
+    fn drop(&mut self) {
+        let _ = set_workspace_init_image(REAL_WORKSPACE_INIT_IMAGE);
+    }
+}
+
+fn set_workspace_init_image(image: &str) -> Result<()> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "set",
+        "env",
+        "deployment/coordinator",
+        &format!("KUBECLAW_WORKSPACE_INIT_IMAGE={image}"),
+    ])?;
+    restart_deployment_and_wait_stable("coordinator", "app=coordinator")
+}
+
+/// R-TA5 (controller ruling extending this milestone's e2e task): proves,
+/// on the real cluster, that a `needs_workspace: true` tool call whose
+/// init container cannot run still fails only THAT tool call -- an
+/// opaque, per-call error the model sees -- and the turn otherwise
+/// completes, rather than aborting the whole turn or silently dropping
+/// the attachment.
+///
+/// How the failure is forced: `KUBECLAW_WORKSPACE_INIT_IMAGE` is a single
+/// coordinator-wide config value (A14) -- there is no per-tool or
+/// per-call way to break only one Job's own init container without
+/// touching production code. The least-invasive option that needed none
+/// is used instead: temporarily point this shared env var at
+/// `BROKEN_WORKSPACE_INIT_IMAGE` (an image already pulled elsewhere in
+/// this suite), restart `deployment/coordinator`, run exactly one turn
+/// against it, then restore the real image via `WorkspaceInitImageGuard`
+/// before any other test can observe the broken value. This is the same
+/// "mutate shared cluster state for one test, restore via a guard"
+/// pattern `install_render.rs`'s own `NamespaceGuard` and this suite's
+/// `relax_tool_image_check_for_local_images` already use.
+///
+/// What this asserts, and why not the LITERAL opaque sentence: ANY
+/// `JobResult::Error` (both `workspace_failed`'s fixed placeholder text
+/// AND a real exit-code/log-tail from `interpret_completion`) is rendered
+/// identically by `turn/mod.rs` as `"tool exited <code>: <tail>"` --
+/// `curl unpack-workspace <path>` fails near-instantly, almost certainly
+/// observed by `wait_for_init_container`'s poll loop as already
+/// `Terminated` (kubelet's own status-sync cadence is coarser than
+/// curl's near-instant exit, so the FIRST status this polls ever sees is
+/// typically already terminal) -- which takes the real-exit-code branch,
+/// not `workspace_failed`'s fixed "the tool's workspace could not be
+/// prepared" sentence (that placeholder is reserved for a `wait_for_init_
+/// container` polling error, an outright `attach` failure, or the 30s
+/// `WORKSPACE_FEED_TIMEOUT` elapsing -- none of which this near-instant
+/// failure reliably reaches without racing exact cluster timing in a way
+/// that would make this test flaky). Both branches are real, product-code
+/// `JobResult::Error` outcomes and both satisfy A6's actual contract
+/// ("fails that tool call with an opaque tool error... the model sees");
+/// asserting the common `"tool exited "` wrapper (and that the SUCCESS
+/// text never appears) is what's actually deterministic to check here.
+/// The narrower fixed-sentence branch is already covered without a
+/// cluster by crates/coordinator/src/jobs/k8s.rs's own unit tests (added
+/// in tasks 1-4, e.g. the tests around `workspace_failed`'s literal text).
+#[test]
+fn a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_completes() -> Result<()>
+{
+    let _ring = broker_and_coordinator();
+    let credential = seed_e2e_fixture_with_workspace_tool(
+        "attach-ws-broken",
+        "ws-broken-user",
+        &["tool_workspace_read"],
+        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
+        &["tool_workspace_read"],
+    )?;
+    let credential_file = write_credential_file("ws-broken", &credential);
+
+    set_workspace_init_image(BROKEN_WORKSPACE_INIT_IMAGE)
+        .context("failed to swap KUBECLAW_WORKSPACE_INIT_IMAGE to the broken stand-in image")?;
+    let _restore = WorkspaceInitImageGuard;
+
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &coordinator_addr,
+        "attach-ws-broken",
+        &credential_file,
+    )?;
+
+    let text = post_message_and_read_reply(
+        &adapter.http_addr,
+        "conv-ws-broken",
+        "attach-ws-broken-1",
+        "read my attached file",
+        Some(("image/png", ONE_PIXEL_PNG)),
+    )?;
+    // The turn itself completed (a `done` SSE event was found at all --
+    // `post_message_and_read_reply` already asserts that), and the tool
+    // call inside it failed with an opaque, per-call error rather than
+    // either silently succeeding or aborting the whole turn.
+    assert!(
+        text.contains("tool exited"),
+        "expected the broken workspace init container to surface as an opaque per-call tool \
+         failure (\"tool exited <code>: ...\"), got: {text}"
+    );
+    assert!(
+        !text.contains("saw "),
+        "the tool must not report success when its workspace could not be prepared, got: {text}"
     );
     Ok(())
 }

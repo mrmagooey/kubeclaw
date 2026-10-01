@@ -668,6 +668,13 @@ struct SeedFixtureArgs {
     /// enough even though the JSON value itself may contain many.
     #[arg(long = "register-tool-resources")]
     register_tool_resources: Vec<String>,
+    /// Tool names (already named in a `--register-tool` entry) to mark
+    /// `needs_workspace = true` -- a separate flag rather than a third
+    /// `:`-delimited field on `--register-tool`, since only e2e
+    /// fixtures for THIS milestone need it and every existing
+    /// `--register-tool` caller is unaffected.
+    #[arg(long = "workspace-tool")]
+    workspace_tool: Vec<String>,
 }
 
 struct ParsedTool {
@@ -899,6 +906,19 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
+    }
+
+    // `--workspace-tool` (docs/specs/2026-09-30-v2-tool-attachments.md):
+    // flips `needs_workspace` on an already-inserted fixture tool. Applied
+    // after the insert loop above, never folded into it, since the column
+    // default stays `false` for every other fixture tool untouched by this
+    // flag.
+    for name in &args.workspace_tool {
+        sqlx::query("UPDATE tool_manifest SET needs_workspace = true WHERE name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("marking '{name}' needs_workspace = true"))?;
     }
 
     for tool_name in &args.grant_tool {

@@ -773,6 +773,66 @@ fn broker_and_coordinator_dockerfiles_never_pass_cargo_build_features() {
     }
 }
 
+/// A14 (docs/specs/2026-09-30-v2-tool-attachments.md): extracts the
+/// coordinator Deployment's own `image:` value and the
+/// `KUBECLAW_WORKSPACE_INIT_IMAGE` env var's `value:` from one rendered
+/// multi-document YAML string, by locating the `kind: Deployment` /
+/// `name: coordinator` document and scanning its lines -- matches this
+/// file's existing no-YAML-parser, string-based convention.
+/// `.trim_matches('"')` on both: confirmed against a real
+/// `kubectl kustomize` render that neither value is actually quoted
+/// today, but stripped defensively anyway (same reasoning
+/// `parse_labels_block` above already applies to a matchLabels value) so
+/// a future kustomize emitter change that starts quoting a value
+/// containing `:` can't silently break this guard.
+fn coordinator_image_and_workspace_init_image(rendered: &str) -> (String, String) {
+    let doc = rendered
+        .split("\n---")
+        .find(|d| d.contains("kind: Deployment") && d.contains("name: coordinator"))
+        .expect("rendered output must contain the coordinator Deployment");
+    let image = doc
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("image: "))
+        .expect("coordinator container must declare an image")
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let mut lines = doc.lines();
+    let env_value = loop {
+        let line = lines
+            .next()
+            .expect("KUBECLAW_WORKSPACE_INIT_IMAGE env var must be present");
+        if line.trim() == "- name: KUBECLAW_WORKSPACE_INIT_IMAGE" {
+            let value_line = lines.next().expect("env var must have a value line");
+            break value_line
+                .trim_start()
+                .strip_prefix("value: ")
+                .expect("expected a literal value, not a valueFrom")
+                .trim()
+                .trim_matches('"')
+                .to_string();
+        }
+    };
+    (image, env_value)
+}
+
+#[test]
+fn production_overlay_keeps_the_workspace_init_image_equal_to_the_coordinator_image() {
+    let rendered = kustomize("deploy/overlays/production");
+    let (image, env_value) = coordinator_image_and_workspace_init_image(&rendered);
+    assert_eq!(
+        image, env_value,
+        "KUBECLAW_WORKSPACE_INIT_IMAGE must equal the coordinator container's own image in production"
+    );
+}
+
+#[test]
+fn e2e_manifests_keeps_the_workspace_init_image_equal_to_the_coordinator_image() {
+    let rendered = kustomize("e2e/manifests");
+    let (image, env_value) = coordinator_image_and_workspace_init_image(&rendered);
+    assert_eq!(image, env_value);
+}
+
 #[test]
 fn positive_control_the_build_line_check_itself_can_fail() {
     // Proves the assertion above isn't vacuous: a build line that DOES
