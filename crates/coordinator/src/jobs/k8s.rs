@@ -601,9 +601,57 @@ fn workspace_failed(
     }
 }
 
+/// Task 1 (gap/followups-g1b, review finding: "the main-container path
+/// still ends the whole turn on an infra failure, inconsistently with
+/// `workspace_failed` above"): the same fixed, opaque `JobResult` shape
+/// as `workspace_failed`, for the main "tool" container's own analogous
+/// infrastructure failures -- none of which have a real container exit
+/// code/log to show the model:
+///
+///   - `jobs.create` failing in `attempt` (the Job this call's main
+///     container will run never gets created at all);
+///   - `wait_for_pod` erroring (an apiserver list/watch failure while
+///     waiting for the main container to reach `Running`);
+///   - `attach_and_feed_stdin` to the MAIN container failing outright
+///     (attach, or the stdin write);
+///   - `wait_for_exit_code` erroring (an apiserver `get` failure while
+///     polling for the main container's exit code).
+///
+/// Deliberately NOT used for `attempt`'s earlier, pre-Job steps
+/// (`credential_ids`, `KeyRing::mint`, the capability token Secret's own
+/// `create`, `resolve_base_url_envs`, `build_job_spec`) -- see each call
+/// site's own comment, but in short: those concern identity, credential
+/// scope, and catalog consistency (security/config-sensitive, and in
+/// `credential_ids`'s case a second, independent authorization gate --
+/// T13(i)) rather than Kubernetes Job/Pod orchestration mechanics, and
+/// stay turn-ending exactly as the review's own preservation list
+/// requires ("authorization denials; caps refusals ... do not touch
+/// those"). Everything from `jobs.create` onward is ordinary cluster
+/// infrastructure, identical in kind to `workspace_failed`'s own
+/// init-container wait/attach/timeout handling.
+fn tool_job_failed(
+    job_name: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    cause: anyhow::Error,
+) -> JobResult {
+    tracing::error!(
+        job = %job_name,
+        tool = %tool.name,
+        turn_id = %inv.turn_id,
+        error = ?cause,
+        "running the tool's main container failed before it produced a result"
+    );
+    JobResult::Error {
+        exit_code: 1,
+        stderr_tail: "the tool could not be run".to_string(),
+    }
+}
+
 /// Guarantees the Job and its token Secret are reaped no matter how
 /// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
-/// spec, a failed `create`), or the pod's whole future being dropped
+/// spec), an early `Ok(tool_job_failed(..))` return (Task 1: a failed
+/// `create`), or the pod's whole future being dropped
 /// mid-flight when `run()`'s outer `timeout` elapses. A plain "reap at the
 /// end of the function" sequence only runs on the paths that reach it: an
 /// early return skips it, and a future that is cancelled by `tokio::time::
@@ -747,9 +795,21 @@ impl K8sJobRunner {
             .name
             .clone()
             .context("Job spec had no name")?;
-        jobs.create(&PostParams::default(), &job_spec)
+        // Task 1: from here on, every failure is ordinary Kubernetes
+        // Job/Pod orchestration mechanics with no real exit code to
+        // report -- fails only this tool call (`tool_job_failed`),
+        // never the whole turn, consistently with `workspace_failed`'s
+        // identical treatment of the init container's own wait/attach
+        // path. The Secret already exists regardless of whether this
+        // `create` succeeds, so `guard` (still armed, `job_name: None`
+        // if this fails) cleans it up either way.
+        if let Err(e) = jobs
+            .create(&PostParams::default(), &job_spec)
             .await
-            .context("creating tool Job")?;
+            .context("creating tool Job")
+        {
+            return Ok(tool_job_failed(&job_name, tool, inv, e));
+        }
         guard.job_name = Some(job_name.clone());
 
         self.run_and_collect(&job_name, tool, inv, attachments)
@@ -782,19 +842,24 @@ impl K8sJobRunner {
             }
         }
 
-        let pod_name = match self.wait_for_pod(&pods, job_name).await? {
-            PodWait::Running(name) => name,
+        // Task 1: `wait_for_pod` itself erroring (an apiserver list/watch
+        // failure) is the main container's own analog of
+        // `wait_for_init_container` erroring in `feed_workspace` above --
+        // fails only this tool call, same as that one, instead of a bare
+        // `?` ending the whole turn.
+        let pod_name = match self.wait_for_pod(&pods, job_name).await {
+            Ok(PodWait::Running(name)) => name,
             // Final-review finding 1: the init container was already fed
             // successfully (we're past `feed_workspace`'s own return) but
             // then exited non-zero before the main container ever
             // started -- fail fast with its real exit code/log instead
             // of letting the main-container wait below poll out the full
             // outer timeout with nothing to match.
-            PodWait::InitFailedAfterFeed {
+            Ok(PodWait::InitFailedAfterFeed {
                 pod_name,
                 exit_code,
                 reason,
-            } => {
+            }) => {
                 let log = self
                     .fetch_container_log(&pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
                     .await;
@@ -813,15 +878,33 @@ impl K8sJobRunner {
                     &log,
                 ));
             }
+            Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e)),
         };
-        self.attach_and_feed_stdin(
-            &pods,
-            &pod_name,
-            super::TOOL_CONTAINER_NAME,
-            &serde_json::to_vec(inv)?,
-        )
-        .await?;
-        let (exit_code, reason) = self.wait_for_exit_code(&pods, &pod_name).await?;
+        // Task 1: both the invocation JSON's own (de facto infallible,
+        // but typed fallible) serialization and the attach/stdin-write to
+        // the MAIN container -- the direct analog of `feed_workspace`'s
+        // own `attach_and_feed_stdin` call for the init container --
+        // fail only this tool call rather than ending the turn.
+        let payload = match serde_json::to_vec(inv) {
+            Ok(p) => p,
+            Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e.into())),
+        };
+        if let Err(e) = self
+            .attach_and_feed_stdin(&pods, &pod_name, super::TOOL_CONTAINER_NAME, &payload)
+            .await
+        {
+            return Ok(tool_job_failed(job_name, tool, inv, e));
+        }
+        // Task 1: polling for the main container's exit code is an
+        // apiserver `get` call like any other here -- an error fails
+        // only this tool call too.
+        let (exit_code, reason) = match self.wait_for_exit_code(&pods, &pod_name).await {
+            Ok(v) => v,
+            Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e)),
+        };
+        // `fetch_output` already swallows its own log-fetch failure into
+        // an empty string (never a bare `?`) -- no change needed here;
+        // see the report's per-site list for why that's already correct.
         let output = self.fetch_output(&pods, &pod_name).await;
         Ok(interpret_completion(
             exit_code,
@@ -2456,5 +2539,74 @@ mod workspace_failed_tests {
         let a = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause A"));
         let b = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause B"));
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod tool_job_failed_tests {
+    use super::*;
+    use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
+
+    fn tool() -> ToolManifestRow {
+        ToolManifestRow {
+            name: "http_get".to_string(),
+            image: "example.com/tool@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+            description: "fetches a URL".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+        }
+    }
+
+    fn invocation() -> ToolInvocation {
+        ToolInvocation {
+            tool: "http_get".to_string(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-00000001".to_string(),
+            workspace: "/workspace/turn-00000001".to_string(),
+        }
+    }
+
+    /// Task 1: ANY main-container infrastructure failure (not a real
+    /// container exit) must produce the fixed, opaque shape -- never the
+    /// real cause's text, which is Debug-escaped to the server log only.
+    #[test]
+    fn tool_job_failed_produces_the_fixed_opaque_job_result() {
+        let result = tool_job_failed(
+            "job-1",
+            &tool(),
+            &invocation(),
+            anyhow::anyhow!("apiserver connection refused: a secret internal detail"),
+        );
+        assert_eq!(
+            result,
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "the tool could not be run".to_string(),
+            }
+        );
+    }
+
+    /// Positive control: two different causes must still map to the
+    /// IDENTICAL opaque result -- proving the message is fixed, not a
+    /// passthrough of `cause`'s own text under a different name.
+    #[test]
+    fn tool_job_failed_is_identical_regardless_of_the_specific_cause() {
+        let a = tool_job_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause A"));
+        let b = tool_job_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause B"));
+        assert_eq!(a, b);
+    }
+
+    /// Distinct from `workspace_failed`'s own opaque text -- a model (or a
+    /// test) reading the stderr tail must be able to tell "the workspace
+    /// couldn't be prepared" apart from "the main container couldn't run,"
+    /// even though neither carries a real exit code.
+    #[test]
+    fn tool_job_failed_text_differs_from_workspace_failed_text() {
+        let main = tool_job_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("x"));
+        let workspace = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("x"));
+        assert_ne!(main, workspace);
     }
 }

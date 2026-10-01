@@ -1166,6 +1166,148 @@ async fn a_workspace_prep_failure_fails_only_that_tool_call_not_the_turn() {
     );
 }
 
+/// Task 1 (gap/followups-g1b): a main-container infrastructure failure --
+/// what `K8sJobRunner` now returns, via `jobs::k8s::tool_job_failed`, for
+/// `wait_for_pod`/`attach_and_feed_stdin`/`wait_for_exit_code` erroring, or
+/// the Job itself never getting created (see that function's own doc
+/// comment for the exact site list and the sites deliberately excluded) --
+/// must surface as an ordinary isError tool result, never a turn-ending
+/// error, exactly as `a_workspace_prep_failure_fails_only_that_tool_call_
+/// not_the_turn` above already proves for the workspace-prep case.
+/// `FakeJobRunner` is the seam here for the same reason that test's own
+/// doc comment gives: it can't exercise `K8sJobRunner`'s real apiserver/
+/// attach machinery without a live cluster (that's `jobs::k8s`'s own
+/// per-site changes, covered by code review plus e2e) -- but it exercises
+/// the exact contract this fix depends on: the turn loop's handling of a
+/// `JobResult::Error` carrying this opaque text must never end the turn.
+#[tokio::test]
+async fn a_main_container_infrastructure_failure_fails_only_that_tool_call_not_the_turn() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_tool(&pool, "broken_tool", false).await;
+    insert_tool(&pool, "plain_tool", false).await;
+    grant(&pool, &principal, "chan-a", "tool:broken_tool").await;
+    grant(&pool, &principal, "chan-a", "tool:plain_tool").await;
+
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "broken_tool".to_string(),
+        JobResult::Error {
+            exit_code: 1,
+            stderr_tail: "the tool could not be run".to_string(),
+        },
+    );
+    canned.insert(
+        "plain_tool".to_string(),
+        JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+    );
+    let runner = Arc::new(FakeJobRunner::new(canned));
+
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "broken_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "call-2".to_string(),
+                name: "plain_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        text_reply("done"),
+    ]));
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = workspace_test_deps(pool.clone(), llm.clone(), runner.clone(), sink.clone());
+    let ctx = test_ctx(conv, principal, "chan-a", "t-1");
+
+    let outcome = run_turn(&deps, ctx, Some("go".to_string()), Vec::new()).await;
+    assert!(
+        outcome.is_ok(),
+        "run_turn itself must not error on a main-container infra failure: {outcome:?}"
+    );
+    let ended = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert!(
+        ended.1.is_none(),
+        "a main-container infra failure must fail only that tool call, never the whole turn: {ended:?}"
+    );
+
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .unwrap()
+        .messages;
+    let tool_results: Vec<_> = history
+        .iter()
+        .filter(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .collect();
+    let broken_result = tool_results
+        .iter()
+        .find(|m| {
+            m.content
+                .get(0)
+                .and_then(|b| b.get("tool_use_id"))
+                .and_then(|v| v.as_str())
+                == Some("call-1")
+        })
+        .expect("a tool_result for call-1 (the broken tool) was persisted");
+    let text = broken_result
+        .content
+        .get(0)
+        .and_then(|b| b.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    assert!(text.contains("the tool could not be run"), "got: {text:?}");
+    let is_error = broken_result
+        .content
+        .get(0)
+        .and_then(|b| b.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(
+        is_error,
+        "the main-container infra failure must surface as isError: true"
+    );
+
+    // Positive control: the later, independent tool call in the SAME
+    // turn still succeeds -- the infra failure didn't poison anything
+    // else in the batch.
+    let plain_result = tool_results
+        .iter()
+        .find(|m| {
+            m.content
+                .get(0)
+                .and_then(|b| b.get("tool_use_id"))
+                .and_then(|v| v.as_str())
+                == Some("call-2")
+        })
+        .expect("a tool_result for call-2 (the plain tool) was persisted");
+    let plain_is_error = plain_result
+        .content
+        .get(0)
+        .and_then(|b| b.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(
+        !plain_is_error,
+        "the later tool call in the same turn must still succeed: {plain_result:?}"
+    );
+}
+
 #[tokio::test]
 async fn exceeding_the_workspace_caps_fails_only_that_tool_call_not_the_turn() {
     let (pool, _c) = test_pool().await;
