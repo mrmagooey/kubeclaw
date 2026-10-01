@@ -1212,14 +1212,33 @@ a workspace that links both `ring` and `aws-lc-rs` transitively.
     same as the main container's own wait today — no worse than existing
     behavior, not independently tunable.
 
-**Note — `wait_for_pod`'s own error posture is unchanged.** The new
-per-call opaque-error handling (R-TA4, `docs/specs/
-2026-09-30-v2-tool-attachments.md` §11) applies only to the new
+**Note — `wait_for_pod`'s own error posture, UPDATED.** At the time this
+milestone shipped, the new per-call opaque-error handling (R-TA4,
+`docs/specs/2026-09-30-v2-tool-attachments.md` §11) applied only to the
 workspace-prep path (`wait_for_init_container`, `WORKSPACE_FEED_TIMEOUT`,
-the init-container feed). The main container's own `wait_for_pod` keeps
-its pre-existing posture: an error there is still `?`-propagated out of
-the attempt as a turn-ending failure, exactly as before this milestone —
-nothing about this feature widened or narrowed that boundary.
+the init-container feed); the main container's own `wait_for_pod`,
+`attach_and_feed_stdin`, and `wait_for_exit_code` still `?`-propagated an
+error out of the attempt as a turn-ending failure. Gap-closure follow-up
+`gap/followups-g1b` closed that inconsistency: every main-container-path
+Kubernetes/apiserver failure from the Job's own `create` onward
+(`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin` to the MAIN
+container, `wait_for_exit_code`) now maps to the same fixed, opaque
+`JobResult::Error` shape via `tool_job_failed` (`jobs::k8s`'s main-
+container analog of `workspace_failed`) — fails only that tool call,
+never the whole turn, consistently with the workspace path. `attempt`'s
+earlier, pre-Job steps (`credential_ids`'s T13(i) tunnel-credential
+gate, `KeyRing::mint`, the token Secret's own `create`,
+`resolve_base_url_envs`, `build_job_spec`) are deliberately unchanged —
+identity/credential-scope/catalog-consistency concerns, not Job/Pod
+orchestration mechanics, so an error there still ends the turn. No new
+e2e coverage was added for this follow-up: unlike the workspace path's
+forced-image-swap failure (deterministically triggerable, see the e2e
+note below), these are apiserver-level failures (a `list`/`get`/`create`
+call itself erroring) with no fault-injection harness in this repo to
+trigger them against a real cluster; covered instead by a `FakeJobRunner`
+integration test proving the shared turn-loop contract
+(`JobResult::Error` → isError, turn completes) and unit tests on
+`tool_job_failed`'s pure mapping.
 
 **Note — the e2e forced-failure test adds wall-clock to the gate, not
 just a test count.** `e2e/tests/attachments.rs`'s
