@@ -327,7 +327,10 @@ code.
   existing `interpret_completion`, which produces the ordinary `"tool
   exited N: <stderr tail>"` shape. `wait_for_pod`'s own pre-existing
   error posture — turn-ending, via `?` — is unchanged; only the new
-  workspace path is per-call.
+  workspace path is per-call. **Superseded 2026-10-01 by
+  `gap/followups-g1b`:** main-container infrastructure failures now fail
+  only that tool call, not the turn — see `docs/PROJECT-STATE.md`'s
+  "`wait_for_pod`'s own error posture, UPDATED (fix round 1)" note (§5j).
 - **R-TA5/R-TA6 — the e2e forced-failure test exercises the Terminated
   path, not the literal opaque sentence.** The plan expected an e2e test
   forcing a workspace-prep failure to see the fixed `"the tool's

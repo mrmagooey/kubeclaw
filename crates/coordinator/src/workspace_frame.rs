@@ -65,17 +65,27 @@ pub struct DecodedAttachment {
     pub bytes: Vec<u8>,
 }
 
-/// `attachments` is `(sha256, mime, bytes)` -- plain tuples, not
+/// `attachments` is `(sha256, mime, bytes)` -- plain borrowed tuples, not
 /// `jobs::WorkspaceAttachment`, so this module has no dependency on
 /// `jobs` (kept acyclic; `jobs::k8s` depends on THIS module, not the
 /// other way around).
-pub fn encode_frames(attachments: &[(String, String, Vec<u8>)]) -> Vec<u8> {
+///
+/// Takes borrowed `&str`/`&[u8]`, not owned `String`/`Vec<u8>` -- Task 2
+/// (gap/followups-g1b): the one real caller (`jobs::k8s::feed_workspace`)
+/// previously had to `.clone()` every attachment's `sha256`/`mime`/`bytes`
+/// just to build the `Vec<(String, String, Vec<u8>)>` this function's old
+/// signature demanded, on top of the copy this function already makes
+/// into `out` -- a second full copy of every attachment's bytes for
+/// nothing. Borrowing lets every caller hand over references to data it
+/// already owns (`WorkspaceAttachment`'s own fields, here) with no clone
+/// at all.
+pub fn encode_frames(attachments: &[(&str, &str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (sha256, mime, bytes) in attachments {
         let header = FrameHeader {
-            mime: mime.clone(),
+            mime: mime.to_string(),
             size: bytes.len() as u64,
-            sha256: sha256.clone(),
+            sha256: sha256.to_string(),
         };
         let header_bytes = serde_json::to_vec(&header).expect("FrameHeader always serializes");
         out.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
@@ -241,7 +251,7 @@ mod tests {
     fn round_trips_a_single_attachment_exactly() {
         let bytes = b"hello workspace".to_vec();
         let sha = sha256_hex(&bytes);
-        let encoded = encode_frames(&[(sha.clone(), "image/png".to_string(), bytes.clone())]);
+        let encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         let decoded = decode_frames(&mut &encoded[..]).expect("valid stream");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].sha256, sha);
@@ -257,7 +267,10 @@ mod tests {
             "audio/wav".to_string(),
             b"bbbbb".to_vec(),
         );
-        let encoded = encode_frames(&[a.clone(), b.clone()]);
+        let encoded = encode_frames(&[
+            (a.0.as_str(), a.1.as_str(), a.2.as_slice()),
+            (b.0.as_str(), b.1.as_str(), b.2.as_slice()),
+        ]);
         let decoded = decode_frames(&mut &encoded[..]).unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].bytes, a.2);
@@ -278,7 +291,7 @@ mod tests {
     fn a_corrupted_body_fails_the_sha256_check() {
         let bytes = b"original".to_vec();
         let sha = sha256_hex(&bytes);
-        let mut encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let mut encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         // Flip one byte inside the body (last byte of the stream).
         let last = encoded.len() - 1;
         encoded[last] ^= 0xFF;
@@ -290,7 +303,7 @@ mod tests {
     fn a_body_len_disagreeing_with_header_size_is_rejected() {
         let bytes = b"abc".to_vec();
         let sha = sha256_hex(&bytes);
-        let encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         // The body_len u32 immediately follows the header JSON; corrupt
         // it to disagree with the header's own "size" field. Simplest
         // reliable way: directly build a tampered stream with a
@@ -310,7 +323,7 @@ mod tests {
     fn a_truncated_stream_mid_body_is_rejected_not_treated_as_done() {
         let bytes = b"0123456789".to_vec();
         let sha = sha256_hex(&bytes);
-        let mut encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let mut encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         encoded.truncate(encoded.len() - 3); // cut off the last 3 body bytes
         let err = decode_frames(&mut &encoded[..]).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("truncated"));
@@ -320,7 +333,7 @@ mod tests {
     fn a_truncated_stream_mid_header_is_rejected() {
         let bytes = b"abc".to_vec();
         let sha = sha256_hex(&bytes);
-        let mut encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let mut encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         // Cut off partway through the header JSON bytes (well past the
         // 4-byte header_len prefix, inside the header payload itself).
         encoded.truncate(6);
@@ -379,11 +392,22 @@ mod tests {
             .collect()
     }
 
+    /// `encode_frames` now borrows -- this is the owned-tuple-to-borrowed
+    /// conversion every test with owned fixture data needs at the call
+    /// site.
+    fn borrowed(frames: &[(String, String, Vec<u8>)]) -> Vec<(&str, &str, &[u8])> {
+        frames
+            .iter()
+            .map(|(s, m, b)| (s.as_str(), m.as_str(), b.as_slice()))
+            .collect()
+    }
+
     /// Positive control for the attachment-count cap: exactly
     /// `WORKSPACE_MAX_ATTACHMENTS` frames must still succeed.
     #[test]
     fn exactly_the_max_attachment_count_succeeds() {
-        let encoded = encode_frames(&one_byte_frames(WORKSPACE_MAX_ATTACHMENTS));
+        let frames = one_byte_frames(WORKSPACE_MAX_ATTACHMENTS);
+        let encoded = encode_frames(&borrowed(&frames));
         let decoded = decode_frames(&mut &encoded[..]).expect("exactly at the cap must succeed");
         assert_eq!(decoded.len(), WORKSPACE_MAX_ATTACHMENTS);
     }
@@ -393,7 +417,8 @@ mod tests {
     /// targets.
     #[test]
     fn a_frame_count_exceeding_the_max_attachments_cap_is_rejected() {
-        let encoded = encode_frames(&one_byte_frames(WORKSPACE_MAX_ATTACHMENTS + 1));
+        let frames = one_byte_frames(WORKSPACE_MAX_ATTACHMENTS + 1);
+        let encoded = encode_frames(&borrowed(&frames));
         let err = decode_frames(&mut &encoded[..]).unwrap_err();
         assert!(err.to_string().contains("attachment count"));
     }
@@ -404,7 +429,7 @@ mod tests {
     fn a_cumulative_body_total_exactly_at_the_cap_succeeds() {
         let bytes = vec![0u8; WORKSPACE_MAX_BYTES];
         let sha = sha256_hex(&bytes);
-        let encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let encoded = encode_frames(&[(sha.as_str(), "image/png", bytes.as_slice())]);
         let decoded = decode_frames(&mut &encoded[..]).expect("exactly at the cap must succeed");
         assert_eq!(decoded.len(), 1);
     }
@@ -419,8 +444,8 @@ mod tests {
         let sha_a = sha256_hex(&a);
         let sha_b = sha256_hex(&b);
         let encoded = encode_frames(&[
-            (sha_a, "image/png".to_string(), a),
-            (sha_b, "image/png".to_string(), b),
+            (sha_a.as_str(), "image/png", a.as_slice()),
+            (sha_b.as_str(), "image/png", b.as_slice()),
         ]);
         let err = decode_frames(&mut &encoded[..]).unwrap_err();
         assert!(err.to_string().contains("cumulative attachment size"));

@@ -23,9 +23,9 @@ use crate::connect::{
     TunnelConcurrency,
 };
 use crate::proxy::{
-    opaque_error, stamp_credential, strip_hop_by_hop_and_ws_header_names, AppState,
+    opaque_error, stamp_credential, strip_hop_by_hop_and_ws_header_names,
+    strip_inbound_auth_headers, verify_capability_token, AppState,
 };
-use kubeclaw_proto::TOKEN_HEADER;
 
 /// D3 W13: the `Host[:port]` header value rebuilt from the catalog
 /// entry's own configured hostname -- never from the workload's request,
@@ -354,33 +354,20 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     // as for an ordinary Host entry).
     let mut principal: Option<String> = None;
     if entry.auth_required() {
-        let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
-            audit_tunnel("ws", "anonymous", &entry_id, &dial_host, "denied", "-");
-            return plain_response(StatusCode::UNAUTHORIZED, "missing capability token");
-        };
-        let claims = match state.keyring.verify(token) {
-            Ok(c) => c,
-            Err(e) => {
-                audit_tunnel("ws", "anonymous", &entry_id, &dial_host, "denied", "-");
-                return opaque_error(
-                    StatusCode::UNAUTHORIZED,
-                    format!("token verification failed: {e}"),
-                    "invalid token",
+        match verify_capability_token(&headers, &state.keyring, &entry_id) {
+            Ok(claims) => principal = Some(claims.sub),
+            Err(refusal) => {
+                audit_tunnel(
+                    "ws",
+                    refusal.principal.as_deref().unwrap_or("anonymous"),
+                    &entry_id,
+                    &dial_host,
+                    "denied",
+                    "-",
                 );
+                return refusal.response;
             }
-        };
-        if !claims.creds.iter().any(|c| c == &entry_id) {
-            audit_tunnel("ws", &claims.sub, &entry_id, &dial_host, "denied", "-");
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "token for workload '{}' does not authorize credential '{}'",
-                    claims.workload, entry_id
-                ),
-                "credential not authorized",
-            );
         }
-        principal = Some(claims.sub);
     }
     let principal = principal.unwrap_or_else(|| "anonymous".to_string());
 
@@ -444,10 +431,7 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     // Credential stamping -- reuses proxy_handler's stamp_credential
     // unmodified. A WS handshake has no body; the Header position (the
     // only one W5 allows for a websocket entry) never touches it anyway.
-    let mut out_headers = headers.clone();
-    out_headers.remove(header::HOST);
-    out_headers.remove(TOKEN_HEADER);
-    out_headers.remove(header::AUTHORIZATION);
+    let mut out_headers = strip_inbound_auth_headers(&headers);
     if let Some(secret_ref) = &entry.credential_ref {
         let mut empty_body = axum::body::Bytes::new();
         if let Err(resp) = stamp_credential(

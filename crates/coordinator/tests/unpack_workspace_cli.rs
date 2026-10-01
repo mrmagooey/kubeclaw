@@ -54,9 +54,9 @@ fn unpack_workspace_subcommand_round_trips_an_attachment_through_real_stdin() {
     let bytes = b"hello from an integration test".to_vec();
     let sha = sha256_hex(&bytes);
     let encoded = kubeclaw_coordinator::workspace_frame::encode_frames(&[(
-        sha.clone(),
-        "image/png".to_string(),
-        bytes.clone(),
+        sha.as_str(),
+        "image/png",
+        bytes.as_slice(),
     )]);
 
     let (success, stdout, stderr) = run_unpack_workspace(dir.path(), &encoded);
@@ -82,9 +82,9 @@ fn unpack_workspace_subcommand_exits_non_zero_and_writes_nothing_on_a_corrupted_
     let bytes = b"will be corrupted".to_vec();
     let sha = sha256_hex(&bytes);
     let mut encoded = kubeclaw_coordinator::workspace_frame::encode_frames(&[(
-        sha,
-        "image/png".to_string(),
-        bytes,
+        sha.as_str(),
+        "image/png",
+        bytes.as_slice(),
     )]);
     let last = encoded.len() - 1;
     encoded[last] ^= 0xFF;

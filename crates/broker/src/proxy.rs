@@ -40,7 +40,7 @@ use axum::{
 };
 
 use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
-use crate::token::{KeyRing, VerifyingKeyRing};
+use crate::token::{Claims, KeyRing, VerifyingKeyRing};
 use kubeclaw_proto::TOKEN_HEADER;
 
 /// The plaintext value of a secret, once read from the store. Never
@@ -349,6 +349,87 @@ fn raw_range_target(upstream_path: &str) -> &str {
     trimmed.split_once('/').map_or(trimmed, |(seg, _)| seg)
 }
 
+/// What `verify_capability_token` hands back on refusal: the exact
+/// `Response` to return (unchanged from what `proxy_handler` and
+/// `websocket::handle` each built inline before this helper existed), plus
+/// the principal to audit the denial with, if any `Claims` were ever
+/// decoded. `None` for "no token presented" and "token didn't verify" --
+/// there is no `Claims` to take a `sub` from in either case (same
+/// "anonymous" fallback both call sites already used); `Some(claims.sub)`
+/// for "verified but doesn't name this entry's credential".
+///
+/// Deliberately does NOT audit itself: which audit function the denial
+/// goes through (`audit_line` vs. `connect`'s `audit_tunnel`) and what
+/// destination string it names (`proxy_handler`'s raw requested range
+/// target or static Host host:port vs. `websocket::handle`'s already-
+/// resolved dial host) differ between call sites in ways this helper has
+/// no business deciding -- see each call site's own comment. Both
+/// `proxy_handler` and `websocket::handle` audit every denial this helper
+/// produces for Host and Range entries; a Tunnel entry reaching
+/// `proxy_handler` with a credential_ref is not audited here (a known,
+/// narrow gap -- see the comment at that call site).
+pub(crate) struct TokenRefusal {
+    pub(crate) response: Response,
+    pub(crate) principal: Option<String>,
+}
+
+/// The capability-token verification shared, byte-for-byte, by
+/// `proxy_handler` (ordinary HTTP requests, this file) and
+/// `websocket::handle` (WS upgrades, websocket.rs): read `TOKEN_HEADER`,
+/// verify it with `keyring.verify` -- a capability/broker token, NEVER a
+/// tunnel token -- and confirm the verified claims name `entry_id`.
+///
+/// `connect::handle`'s CONNECT path verifies with `keyring.verify_tunnel`
+/// instead (a structurally different, non-interchangeable `typ`) and does
+/// NOT call this helper, so a tunnel token can never be accepted here and
+/// a capability token can never open a tunnel through it.
+// Same tradeoff as `stamp_credential` above: this runs once per
+// auth-required request, and `TokenRefusal`'s `Response` is already ~128
+// bytes on the happy path's stack regardless -- boxing it would move that
+// cost to the heap for every call, not just the already-rare refusal path.
+#[allow(clippy::result_large_err)]
+pub(crate) fn verify_capability_token(
+    headers: &HeaderMap,
+    keyring: &KeyRing,
+    entry_id: &str,
+) -> Result<Claims, TokenRefusal> {
+    let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+        return Err(TokenRefusal {
+            response: (StatusCode::UNAUTHORIZED, "missing capability token").into_response(),
+            principal: None,
+        });
+    };
+    let claims = match keyring.verify(token) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(TokenRefusal {
+                response: opaque_error(
+                    StatusCode::UNAUTHORIZED,
+                    format!("token verification failed: {e}"),
+                    "invalid token",
+                ),
+                principal: None,
+            });
+        }
+    };
+    // Fail closed: a *valid* token is necessary but not sufficient -- it
+    // must specifically name this catalog entry's credential id.
+    if !claims.creds.iter().any(|c| c == entry_id) {
+        return Err(TokenRefusal {
+            response: opaque_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "token for workload '{}' does not authorize credential '{}'",
+                    claims.workload, entry_id
+                ),
+                "credential not authorized",
+            ),
+            principal: Some(claims.sub),
+        });
+    }
+    Ok(claims)
+}
+
 /// Stamps `entry`'s credential onto `body`/`out_headers` per `entry.position`
 /// (spec §5). Returns the client-facing `Response` to use, unchanged from
 /// before this function was extracted, if any step fails -- a secret-store
@@ -561,6 +642,28 @@ pub(crate) fn strip_hop_by_hop_and_ws_header_names(
     names
 }
 
+/// The request-leg header prep shared, byte-for-byte, by `proxy_handler`
+/// (this file) and `websocket::handle` (websocket.rs): a clone of the
+/// inbound headers with `Host`, `TOKEN_HEADER` (never meant for an
+/// upstream wire), and any client-supplied `Authorization` removed
+/// unconditionally -- see this module's doc comment for why the workload's
+/// own `Authorization` must never reach the upstream, let alone coexist
+/// with the broker's stamped one.
+///
+/// Each caller applies its own further changes afterward. `proxy_handler`
+/// additionally strips the hop-by-hop/`Sec-WebSocket-*` set via
+/// `strip_hop_by_hop_and_ws_header_names` (W15); `websocket::handle` does
+/// not call that at this point -- it is building a fresh handshake to the
+/// upstream rather than relaying one transparently, so `Connection`/
+/// `Upgrade`/`Sec-WebSocket-*` need to survive here.
+pub(crate) fn strip_inbound_auth_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut out_headers = headers.clone();
+    out_headers.remove(header::HOST);
+    out_headers.remove(TOKEN_HEADER);
+    out_headers.remove(header::AUTHORIZATION);
+    out_headers
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -579,14 +682,12 @@ async fn proxy_handler(
         return (StatusCode::BAD_REQUEST, "path traversal is not allowed").into_response();
     }
 
-    let mut out_headers = headers.clone();
-    out_headers.remove(header::HOST);
-    out_headers.remove(TOKEN_HEADER);
     // Strip unconditionally, first. A credentialled route below replaces
-    // this with the real secret; a passthrough route leaves it removed.
-    // Either way the workload's own Authorization header never reaches the
-    // upstream, and it never coexists with the broker's stamped one.
-    out_headers.remove(header::AUTHORIZATION);
+    // Authorization with the real secret; a passthrough route leaves it
+    // removed. Either way the workload's own Authorization header never
+    // reaches the upstream, and it never coexists with the broker's
+    // stamped one.
+    let mut out_headers = strip_inbound_auth_headers(&headers);
 
     // W15: close the leaked-101 path independently of whether this
     // request also satisfies the new WS branch's own gate (lib.rs) --
@@ -600,65 +701,59 @@ async fn proxy_handler(
     // an unauthenticated caller never learns anything about an approved
     // range (which addresses/ports it covers) from the shape of the error.
     //
-    // `is_range_entry` also scopes the denial audit lines below (spec E11,
-    // coordinator ruling on Tasks 2+3 fix round 1): a containment feature's
-    // denials are the security-relevant events an operator needs ("did
-    // anything try to reach the database"), so every Range-entry request
-    // gets an audit line regardless of outcome. The pre-existing Host path
-    // is unchanged -- its denials still go through `opaque_error` only.
+    // `is_range_entry` also scopes the denial audit lines below it (spec
+    // E11, coordinator ruling on Tasks 2+3 fix round 1) that run *after*
+    // destination resolution (resolve_range_destination's own failure,
+    // stamp_credential's failure): a containment feature's denials there
+    // are the security-relevant events an operator needs ("did anything
+    // try to reach the database"), so every Range-entry request gets an
+    // audit line regardless of outcome, while the Host path there is
+    // covered by its own denial audit lines elsewhere (the literal-IP
+    // deny-list check, the leaked-101 check).
+    //
+    // The token-verification denial immediately below is NOT scoped by
+    // `is_range_entry` (R-G1-1 follow-up, fixing a gap the refactor in
+    // d21aff74 surfaced): a Host entry's missing/invalid/expired/wrong-
+    // entry token is just as much a security-relevant denial as a Range
+    // entry's, and every *other* Host-path denial already gets an audit
+    // line (the literal-IP check, the leaked-101 check) -- a silent
+    // exception specifically for a bad token was an asymmetry, not a
+    // deliberate design choice.
     let is_range_entry = matches!(entry.destination, Destination::Range { .. });
     let mut principal: Option<String> = None;
     if entry.auth_required() {
-        let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
-            if is_range_entry {
-                audit_line(
-                    "anonymous",
-                    &entry.id,
-                    raw_range_target(&upstream_path),
-                    "denied",
-                );
-            }
-            return (StatusCode::UNAUTHORIZED, "missing capability token").into_response();
-        };
-        let claims = match state.keyring.verify(token) {
-            Ok(c) => c,
-            Err(e) => {
-                if is_range_entry {
+        match verify_capability_token(&headers, &state.keyring, &entry.id) {
+            Ok(claims) => principal = Some(claims.sub),
+            Err(refusal) => {
+                // `dial_host`/`dial_port` aren't resolved yet (destination
+                // resolution runs after auth, below) -- a Host entry's
+                // audit `dest` is read straight off its static
+                // `entry.destination`, in the same "host:port" vocabulary
+                // every other Host audit line in this function already
+                // uses (`destination_denied_response`, the leaked-101
+                // line, the "allowed" line). A `Tunnel`-shaped entry can
+                // only reach this far if it also sets `credential_ref`
+                // (unusual -- Tunnel's own refusal, with no audit line
+                // either, happens in the destination-resolution match
+                // below); left un-audited here, matching its pre-existing
+                // behavior, since fixing that is a separate, broader gap
+                // this ruling didn't ask for.
+                let dest = match &entry.destination {
+                    Destination::Range { .. } => Some(raw_range_target(&upstream_path).to_string()),
+                    Destination::Host { host, port } => Some(format!("{host}:{port}")),
+                    Destination::Tunnel { .. } => None,
+                };
+                if let Some(dest) = dest {
                     audit_line(
-                        "anonymous",
+                        refusal.principal.as_deref().unwrap_or("anonymous"),
                         &entry.id,
-                        raw_range_target(&upstream_path),
+                        &dest,
                         "denied",
                     );
                 }
-                return opaque_error(
-                    StatusCode::UNAUTHORIZED,
-                    format!("token verification failed: {e}"),
-                    "invalid token",
-                );
+                return refusal.response;
             }
-        };
-        // Fail closed: a *valid* token is necessary but not sufficient — it
-        // must specifically name this catalog entry's credential id.
-        if !claims.creds.iter().any(|c| c == &entry.id) {
-            if is_range_entry {
-                audit_line(
-                    &claims.sub,
-                    &entry.id,
-                    raw_range_target(&upstream_path),
-                    "denied",
-                );
-            }
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "token for workload '{}' does not authorize credential '{}'",
-                    claims.workload, entry.id
-                ),
-                "credential not authorized",
-            );
         }
-        principal = Some(claims.sub);
     }
 
     // Resolve the actual dial destination: static for Host, parsed and
@@ -881,6 +976,7 @@ async fn proxy_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::CredentialId;
 
     #[test]
     fn escape_for_audit_line_escapes_every_line_breaking_character() {
@@ -1037,5 +1133,137 @@ mod tests {
             key: "token".into(),
         };
         assert_eq!(store.get(&good).unwrap().0, "s3cr3t");
+    }
+
+    fn token_header_map(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(TOKEN_HEADER),
+            HeaderValue::from_str(token).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn verify_capability_token_accepts_a_valid_token_naming_the_entry() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let claims = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
+            .unwrap_or_else(|_| panic!("a valid token naming this entry must verify"));
+        assert_eq!(claims.sub, "user:alice");
+    }
+
+    #[test]
+    fn verify_capability_token_refuses_a_missing_token() {
+        let ring = KeyRing::generate("k1");
+        let refusal = verify_capability_token(&HeaderMap::new(), &ring, "anthropic")
+            .expect_err("no token header must be refused");
+        assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
+        // No `Claims` was ever decoded -- nothing to audit with as a
+        // principal.
+        assert_eq!(refusal.principal, None);
+    }
+
+    #[test]
+    fn verify_capability_token_refuses_an_invalid_token() {
+        let ring = KeyRing::generate("k1");
+        let refusal = verify_capability_token(&token_header_map("not-a-jwt"), &ring, "anthropic")
+            .expect_err("a malformed token must be refused");
+        assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(refusal.principal, None);
+    }
+
+    #[test]
+    fn verify_capability_token_refuses_an_expired_token() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                std::time::Duration::from_secs(0),
+            )
+            .unwrap();
+        // Give the clock a moment to pass `exp` (truncated to whole
+        // seconds by `mint`, so `0` can still verify in the same second it
+        // was minted without this).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let refusal = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
+            .expect_err("an expired token must be refused");
+        assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(refusal.principal, None);
+    }
+
+    #[test]
+    fn verify_capability_token_refuses_a_token_naming_a_different_entry() {
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint(
+                "tool-abc",
+                "user:alice",
+                &[CredentialId("other-entry".into())],
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let refusal = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
+            .expect_err("a token not naming this entry must be refused");
+        assert_eq!(refusal.response.status(), StatusCode::FORBIDDEN);
+        // A `Claims` *was* decoded here (the signature/typ/expiry all
+        // checked out) -- unlike the missing/invalid cases above, the
+        // caller has a real principal to audit the denial with.
+        assert_eq!(refusal.principal, Some("user:alice".to_string()));
+    }
+
+    #[test]
+    fn verify_capability_token_refuses_a_tunnel_token_even_when_it_names_the_entry() {
+        // Positive control for the tunnel/capability boundary: a token
+        // minted via `mint_tunnel` (typ "tunnel") must not verify here --
+        // `verify_capability_token` calls `keyring.verify`, which requires
+        // typ "broker", never `verify_tunnel`.
+        let ring = KeyRing::generate("k1");
+        let token = ring
+            .mint_tunnel(
+                "tool-abc",
+                "user:alice",
+                &[CredentialId("anthropic".into())],
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let refusal = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
+            .expect_err("a tunnel token must never verify as a capability token");
+        assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn strip_inbound_auth_headers_removes_host_token_and_authorization_only() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("upstream.example"));
+        headers.insert(
+            HeaderName::from_static(TOKEN_HEADER),
+            HeaderValue::from_static("secret-token"),
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer client-supplied"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        let out = strip_inbound_auth_headers(&headers);
+        assert!(!out.contains_key(header::HOST));
+        assert!(!out.contains_key(HeaderName::from_static(TOKEN_HEADER)));
+        assert!(!out.contains_key(header::AUTHORIZATION));
+        // Positive control: an ordinary header untouched by this helper
+        // survives.
+        assert!(out.contains_key(header::CONTENT_TYPE));
     }
 }
