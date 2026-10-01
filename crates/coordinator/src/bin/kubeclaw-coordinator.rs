@@ -130,6 +130,17 @@ async fn main() -> anyhow::Result<()> {
             );
             return run_mint_workload_token(args);
         }
+        if cmd == "unpack-workspace" {
+            // A5: no database, no Kubernetes client, no network at all --
+            // this subcommand only ever reads stdin and writes to the
+            // directory it's given, matching the init container's own
+            // withheld-everything-else posture (no token, no env, no SA).
+            let dir = argv
+                .next()
+                .context("unpack-workspace requires a directory argument")?;
+            let mut stdin = std::io::stdin();
+            return unpack_workspace(std::path::Path::new(&dir), &mut stdin);
+        }
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
@@ -190,6 +201,94 @@ fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
         )
         .context("minting workload token")?;
     println!("TOKEN={token}");
+    Ok(())
+}
+
+// ---------- unpack-workspace ----------
+
+/// The init container's own job (spec §4/A5): decode the frame stream
+/// already on stdin, validate it (`workspace_frame::decode_frames`
+/// does the length-bound/size/sha256 checks), write each file at
+/// `<dir>/<index>-<sha256[..16]>.<ext>` with mode 0444, then
+/// `<dir>/manifest.json` (also 0444) -- written LAST and atomically (via
+/// a temp file + rename), so a reader can never observe a manifest naming
+/// a file that isn't there yet, and a crash mid-write never leaves a
+/// manifest.json that looks complete but isn't. Pure over its two inputs
+/// (a directory and anything implementing `Read`), so the temp-dir tests
+/// below never touch real stdin.
+///
+/// Every attachment file is created with `create_new` (`O_CREAT|O_EXCL`),
+/// never `create`/`truncate` -- this refuses to follow an existing
+/// symlink or overwrite an existing file at the computed path, even
+/// though the filename is always derived from `index`+`sha256`+`ext`
+/// (never a header-supplied string) and the directory is a fresh
+/// `emptyDir` this process has not written into before.
+fn unpack_workspace(dir: &std::path::Path, input: &mut impl std::io::Read) -> anyhow::Result<()> {
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let decoded = kubeclaw_coordinator::workspace_frame::decode_frames(input)
+        .context("decoding attachment frame stream")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let mut manifest = Vec::new();
+    for (index, att) in decoded.iter().enumerate() {
+        let ext = kubeclaw_coordinator::workspace_frame::extension_for_mime(&att.mime);
+        let short_sha = &att.sha256[..att.sha256.len().min(16)];
+        let filename = format!("{index}-{short_sha}.{ext}");
+        let path = dir.join(&filename);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        file.write_all(&att.bytes)
+            .with_context(|| format!("writing {}", path.display()))?;
+        // fchmod on the open handle, not a path-based chmod -- no TOCTOU
+        // window, and tightens the file to read-only now that the tool
+        // container never needs to modify an attachment it was handed.
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .with_context(|| format!("setting 0444 on {}", path.display()))?;
+        drop(file);
+        manifest.push(serde_json::json!({
+            "path": path.to_string_lossy(),
+            "mime": att.mime,
+            "size": att.bytes.len(),
+            "sha256": att.sha256,
+        }));
+    }
+
+    // Written last, and atomically: build the full manifest in a temp
+    // file first, chmod it (fchmod, same TOCTOU-free handle-based
+    // tightening as above), then rename it into place. `rename(2)` within
+    // the same directory/filesystem is atomic, so no reader of
+    // `manifest.json` can ever observe a partially-written file, and a
+    // process killed mid-write leaves only the (unreferenced) temp file
+    // behind, never a manifest.json claiming success.
+    let manifest_path = dir.join("manifest.json");
+    let tmp_path = dir.join(".manifest.json.tmp");
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp_path)
+        .with_context(|| format!("creating {}", tmp_path.display()))?;
+    tmp_file
+        .write_all(&serde_json::to_vec(&manifest)?)
+        .with_context(|| format!("writing {}", tmp_path.display()))?;
+    tmp_file
+        .set_permissions(fs::Permissions::from_mode(0o444))
+        .with_context(|| format!("setting 0444 on {}", tmp_path.display()))?;
+    drop(tmp_file);
+    fs::rename(&tmp_path, &manifest_path).with_context(|| {
+        format!(
+            "renaming {} to {}",
+            tmp_path.display(),
+            manifest_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -1041,5 +1140,122 @@ mod tests {
         assert!(GRPC_HTTP2_KEEPALIVE_INTERVAL > std::time::Duration::ZERO);
         assert!(GRPC_HTTP2_KEEPALIVE_TIMEOUT > std::time::Duration::ZERO);
         assert!(GRPC_TCP_KEEPALIVE > std::time::Duration::ZERO);
+    }
+
+    use kubeclaw_coordinator::workspace_frame::encode_frames;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[test]
+    fn unpack_workspace_writes_exactly_the_decoded_files_and_a_matching_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = (sha256_hex(b"aaa"), "image/png".to_string(), b"aaa".to_vec());
+        let b = (
+            sha256_hex(b"bbbbb"),
+            "audio/wav".to_string(),
+            b"bbbbb".to_vec(),
+        );
+        let encoded = encode_frames(&[a.clone(), b.clone()]);
+
+        unpack_workspace(dir.path(), &mut &encoded[..]).expect("valid stream unpacks");
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.as_array().unwrap().len(), 2);
+        assert_eq!(manifest[0]["sha256"], serde_json::json!(a.0));
+        assert_eq!(manifest[0]["mime"], serde_json::json!("image/png"));
+        assert_eq!(manifest[1]["sha256"], serde_json::json!(b.0));
+
+        let written_0 = std::fs::read(dir.path().join(format!("0-{}.png", &a.0[..16]))).unwrap();
+        assert_eq!(written_0, a.2);
+        let written_1 = std::fs::read(dir.path().join(format!("1-{}.wav", &b.0[..16]))).unwrap();
+        assert_eq!(written_1, b.2);
+
+        // No leftover temp file from the manifest's temp+rename step.
+        assert!(!dir.path().join(".manifest.json.tmp").exists());
+    }
+
+    /// Positive control: zero attachments is a valid, successful run --
+    /// an absent-looking directory still gets a `manifest.json` of `[]`.
+    #[test]
+    fn unpack_workspace_with_zero_attachments_writes_an_empty_manifest_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        unpack_workspace(dir.path(), &mut &b""[..]).expect("empty stream is a valid run");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest, serde_json::json!([]));
+    }
+
+    #[test]
+    fn unpack_workspace_rejects_a_corrupted_stream_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"abc".to_vec();
+        let sha = sha256_hex(&bytes);
+        let mut encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0xFF;
+
+        let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
+        // `{err}`/`err.to_string()` only renders the outermost `.context(..)`
+        // message ("decoding attachment frame stream"); `{err:#}` renders
+        // the full `anyhow` chain, which is where "sha256 mismatch" lives.
+        assert!(format!("{err:#}").to_lowercase().contains("sha256"));
+        // Nothing partial was left behind: decode_frames fails before
+        // unpack_workspace ever calls fs::write for ANY file (the whole
+        // stream decodes first).
+        assert!(!dir.path().join("manifest.json").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unpack_workspace_writes_files_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"xyz".to_vec();
+        let sha = sha256_hex(&bytes);
+        let encoded = encode_frames(&[(sha.clone(), "image/png".to_string(), bytes)]);
+        unpack_workspace(dir.path(), &mut &encoded[..]).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join(format!("0-{}.png", &sha[..16])))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o444);
+        let manifest_mode = std::fs::metadata(dir.path().join("manifest.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(manifest_mode & 0o777, 0o444);
+    }
+
+    /// `create_new` means a pre-existing file at the computed path (here,
+    /// simulated by a symlink pointing somewhere this test does not
+    /// control) is refused rather than followed or overwritten.
+    #[test]
+    fn unpack_workspace_refuses_to_follow_a_pre_existing_symlink_at_the_target_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"xyz".to_vec();
+        let sha = sha256_hex(&bytes);
+        let target_name = format!("0-{}.png", &sha[..16]);
+        std::os::unix::fs::symlink("/nonexistent-elsewhere", dir.path().join(&target_name))
+            .unwrap();
+        let encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
+        assert!(!dir.path().join("manifest.json").exists());
+        // The symlink itself must be untouched (still a symlink, never
+        // replaced by a regular file).
+        assert!(std::fs::symlink_metadata(dir.path().join(&target_name))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = err;
     }
 }
