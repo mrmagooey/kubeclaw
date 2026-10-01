@@ -473,6 +473,35 @@ fn interpret_completion(
     }
 }
 
+/// R-TA4: the fixed, opaque `JobResult` for a workspace-prep failure
+/// that has no real container exit code to report -- `wait_for_init_
+/// container` itself erroring, `WORKSPACE_FEED_TIMEOUT` elapsing, or
+/// `attach_and_feed_stdin` failing outright (the init container's own
+/// `Terminated` state is handled separately in `feed_workspace`, via
+/// `interpret_completion`, since that DOES have a real exit code/log).
+/// `exit_code: 1` is a fixed placeholder, matching A6's `"tool exited
+/// N: <stderr tail>"` shape with this opaque text standing in for the
+/// stderr tail. The real cause is Debug-escaped to the server log here,
+/// never shown to the model.
+fn workspace_failed(
+    job_name: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    cause: anyhow::Error,
+) -> JobResult {
+    tracing::error!(
+        job = %job_name,
+        tool = %tool.name,
+        turn_id = %inv.turn_id,
+        error = ?cause,
+        "preparing the tool's workspace failed"
+    );
+    JobResult::Error {
+        exit_code: 1,
+        stderr_tail: "the tool's workspace could not be prepared".to_string(),
+    }
+}
+
 /// Guarantees the Job and its token Secret are reaped no matter how
 /// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
 /// spec, a failed `create`), or the pod's whole future being dropped
@@ -646,61 +675,11 @@ impl K8sJobRunner {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
 
         if !attachments.is_empty() {
-            match self.wait_for_init_container(&pods, job_name).await? {
-                InitWait::Terminated {
-                    pod_name,
-                    exit_code,
-                    reason,
-                } => {
-                    let log = self
-                        .fetch_container_log(&pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
-                        .await;
-                    tracing::error!(
-                        job = %job_name,
-                        tool = %tool.name,
-                        turn_id = %inv.turn_id,
-                        exit_code,
-                        reason = ?reason,
-                        "workspace init container terminated before it ever ran"
-                    );
-                    return Ok(interpret_completion(
-                        exit_code,
-                        reason.as_deref(),
-                        &log,
-                        &log,
-                    ));
-                }
-                InitWait::Running(pod_name) => {
-                    let payload = crate::workspace_frame::encode_frames(
-                        &attachments
-                            .iter()
-                            .map(|a| (a.sha256.clone(), a.mime.clone(), a.bytes.clone()))
-                            .collect::<Vec<_>>(),
-                    );
-                    timeout(
-                        WORKSPACE_FEED_TIMEOUT,
-                        self.attach_and_feed_stdin(
-                            &pods,
-                            &pod_name,
-                            super::WORKSPACE_INIT_CONTAINER_NAME,
-                            &payload,
-                        ),
-                    )
-                    .await
-                    .context("feeding the workspace init container timed out")??;
-                    // A8: one line per successful materialisation -- job,
-                    // tool, turn, count, total bytes, sha256 list (never
-                    // content).
-                    tracing::info!(
-                        job = %job_name,
-                        tool = %tool.name,
-                        turn_id = %inv.turn_id,
-                        count = attachments.len(),
-                        total_bytes = attachments.iter().map(|a| a.bytes.len()).sum::<usize>(),
-                        shas = ?attachments.iter().map(|a| a.sha256.clone()).collect::<Vec<_>>(),
-                        "materialized attachments into tool workspace"
-                    );
-                }
+            if let Some(failure) = self
+                .feed_workspace(&pods, job_name, tool, inv, attachments)
+                .await
+            {
+                return Ok(failure);
             }
         }
 
@@ -720,6 +699,115 @@ impl K8sJobRunner {
             &output,
             &output,
         ))
+    }
+
+    /// R-TA4 (fix round 1): pushes this call's attachments into the
+    /// workspace init container. Returns `None` on success (continue to
+    /// the main container above, unchanged); `Some(JobResult::Error)` on
+    /// ANY workspace-prep failure -- `wait_for_init_container` itself
+    /// erroring (a "waiting" error, e.g. the apiserver list call
+    /// failing), `WORKSPACE_FEED_TIMEOUT` elapsing, or
+    /// `attach_and_feed_stdin` erroring outright.
+    ///
+    /// Before this fix, the timeout/feed-error path propagated via a
+    /// bare `?`/`??`, which `run_and_collect`'s caller chain
+    /// (`attempt` -> `run()` -> `run_one_tool_call`'s own `?`) turned
+    /// into a TURN-ending error -- directly against A6's "fails that
+    /// tool call" requirement. Returning `Ok(failure)` here instead
+    /// means the caller never sees an `Err` for this step at all: the
+    /// turn loop treats it as an ordinary tool result, exactly as A6
+    /// requires, and unlike the pre-existing main-container
+    /// attach/timeout path below `feed_workspace`'s call site
+    /// (deliberately left unchanged -- a `?` there still ends the whole
+    /// turn, same as before this fix). The Job is still reaped
+    /// regardless of which branch returns, since `JobCleanupGuard`
+    /// (`attempt`, `Drop`-based) doesn't care how `run_and_collect`
+    /// resolves.
+    ///
+    /// The init container reaching `Terminated` is handled inline here,
+    /// unchanged from before this fix: it already returns its own
+    /// `JobResult::Error` (the real exit code and log tail, via
+    /// `interpret_completion`) without ever propagating a bare `?`, so it
+    /// already satisfied this same "fail only this call" property --
+    /// this fix only had to catch the paths that didn't.
+    async fn feed_workspace(
+        &self,
+        pods: &Api<Pod>,
+        job_name: &str,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        attachments: &[WorkspaceAttachment],
+    ) -> Option<JobResult> {
+        let init_wait = match self.wait_for_init_container(pods, job_name).await {
+            Ok(w) => w,
+            Err(e) => return Some(workspace_failed(job_name, tool, inv, e)),
+        };
+        let pod_name = match init_wait {
+            InitWait::Terminated {
+                pod_name,
+                exit_code,
+                reason,
+            } => {
+                let log = self
+                    .fetch_container_log(pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
+                    .await;
+                tracing::error!(
+                    job = %job_name,
+                    tool = %tool.name,
+                    turn_id = %inv.turn_id,
+                    exit_code,
+                    reason = ?reason,
+                    "workspace init container terminated before it ever ran"
+                );
+                return Some(interpret_completion(
+                    exit_code,
+                    reason.as_deref(),
+                    &log,
+                    &log,
+                ));
+            }
+            InitWait::Running(pod_name) => pod_name,
+        };
+
+        let payload = crate::workspace_frame::encode_frames(
+            &attachments
+                .iter()
+                .map(|a| (a.sha256.clone(), a.mime.clone(), a.bytes.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let feed_err = match timeout(
+            WORKSPACE_FEED_TIMEOUT,
+            self.attach_and_feed_stdin(
+                pods,
+                &pod_name,
+                super::WORKSPACE_INIT_CONTAINER_NAME,
+                &payload,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_elapsed) => Some(anyhow::anyhow!(
+                "feeding the workspace init container timed out after {WORKSPACE_FEED_TIMEOUT:?}"
+            )),
+        };
+        if let Some(e) = feed_err {
+            return Some(workspace_failed(job_name, tool, inv, e));
+        }
+
+        // A8: one line per successful materialisation -- job, tool,
+        // turn, count, total bytes, sha256 list (never content).
+        tracing::info!(
+            job = %job_name,
+            tool = %tool.name,
+            turn_id = %inv.turn_id,
+            count = attachments.len(),
+            total_bytes = attachments.iter().map(|a| a.bytes.len()).sum::<usize>(),
+            shas = ?attachments.iter().map(|a| a.sha256.clone()).collect::<Vec<_>>(),
+            "materialized attachments into tool workspace"
+        );
+        None
     }
 
     /// Polls until `WORKSPACE_INIT_CONTAINER_NAME` is either Running
@@ -1799,6 +1887,64 @@ mod spec_tests {
         );
     }
 
+    /// Fix round 1 (task-3-spec-review.md finding 3): a Terminated state
+    /// with `exitCode: 0` must still be reported as Terminated (and not
+    /// mistaken for Running) -- the spec review notes this specific race
+    /// (the init container reaching EOF/exit 0 before the coordinator
+    /// ever observes it Running) is believed unreachable in practice
+    /// (`unpack-workspace` blocks on a stdin read only the coordinator's
+    /// own attach can satisfy), but the discriminator itself must not
+    /// special-case exit code -- `init_container_terminated` reports
+    /// whatever exit code the state carries, zero included.
+    #[test]
+    fn a_terminated_init_container_with_exit_code_zero_is_still_terminated() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 0,
+                        "startedAt": null,
+                        "finishedAt": "2026-09-30T10:00:01Z",
+                        "reason": "Completed"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            Some((0, Some("Completed".to_string())))
+        );
+    }
+
+    /// Fix round 1 (task-3-spec-review.md finding 3): the "not yet
+    /// present" case -- a freshly-created Pod whose status hasn't been
+    /// populated with `initContainerStatuses` at all yet (as opposed to
+    /// an entry existing in a `waiting` state). `wait_for_init_container`
+    /// must keep polling here, not panic or misclassify.
+    #[test]
+    fn a_pod_with_no_init_container_statuses_yet_is_neither_running_nor_terminated() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending"
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            None
+        );
+    }
+
     #[test]
     fn active_deadline_matches_the_tools_declared_timeout() {
         let job = build_job_spec(
@@ -2022,5 +2168,63 @@ mod completion_tests {
                 stderr_tail: "signal: killed".to_string()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_failed_tests {
+    use super::*;
+    use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
+
+    fn tool() -> ToolManifestRow {
+        ToolManifestRow {
+            name: "workspace_tool".to_string(),
+            image: "example.com/tool@sha256:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+            description: "needs a workspace".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: true,
+        }
+    }
+
+    fn invocation() -> ToolInvocation {
+        ToolInvocation {
+            tool: "workspace_tool".to_string(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-00000001".to_string(),
+            workspace: "/workspace/turn-00000001".to_string(),
+        }
+    }
+
+    /// R-TA4 (fix round 1): ANY workspace-prep failure (not a real
+    /// container exit) must produce the fixed, opaque shape -- never the
+    /// real cause's text, which is Debug-escaped to the server log only.
+    #[test]
+    fn workspace_failed_produces_the_fixed_opaque_job_result() {
+        let result = workspace_failed(
+            "job-1",
+            &tool(),
+            &invocation(),
+            anyhow::anyhow!("apiserver connection refused: a secret internal detail"),
+        );
+        assert_eq!(
+            result,
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "the tool's workspace could not be prepared".to_string(),
+            }
+        );
+    }
+
+    /// Positive control: two different causes must still map to the
+    /// IDENTICAL opaque result -- proving the message is fixed, not a
+    /// passthrough of `cause`'s own text under a different name.
+    #[test]
+    fn workspace_failed_is_identical_regardless_of_the_specific_cause() {
+        let a = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause A"));
+        let b = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause B"));
+        assert_eq!(a, b);
     }
 }

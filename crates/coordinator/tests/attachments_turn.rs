@@ -920,6 +920,252 @@ async fn a_needs_workspace_tool_receives_exactly_this_turns_owned_attachment() {
     );
 }
 
+/// task-3-spec-review.md finding 2(a): turn 1 carries an owned
+/// attachment (never consumed by a tool call this turn); turn 2, on the
+/// SAME conversation, carries none and calls the needs_workspace tool.
+/// `owned_blobs`/`resolved` are built fresh per `run_turn_body`
+/// invocation from ONLY that invocation's own `attachments` parameter --
+/// never persisted, never carried over -- so turn 2's tool call must see
+/// zero attachments. Proves a prior turn's (or, by the same construction,
+/// another conversation's) blob never leaks into a later turn's
+/// workspace delivery.
+#[tokio::test]
+async fn a_needs_workspace_tool_called_in_a_later_turn_with_no_attachments_receives_none() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_tool(&pool, "workspace_tool", true).await;
+    grant(&pool, &principal, "chan-a", "tool:workspace_tool").await;
+
+    let sha = "3".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "workspace_tool".to_string(),
+        JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+    );
+    let runner = Arc::new(FakeJobRunner::new(canned));
+
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        // Turn 1: a plain text reply -- the attachment rides along but
+        // nothing invokes the workspace tool yet.
+        text_reply("noted"),
+        // Turn 2: calls the workspace tool.
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "workspace_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        text_reply("done"),
+    ]));
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = workspace_test_deps(pool.clone(), llm.clone(), runner.clone(), sink.clone());
+
+    let ctx1 = test_ctx(conv, principal, "chan-a", "t-1");
+    let outcome1 = run_turn(
+        &deps,
+        ctx1,
+        Some("look at this".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(outcome1.is_ok());
+
+    let ctx2 = test_ctx(conv, principal, "chan-a", "t-2");
+    let outcome2 = run_turn(
+        &deps,
+        ctx2,
+        Some("now use the tool".to_string()),
+        Vec::new(),
+    )
+    .await;
+    assert!(outcome2.is_ok());
+    let ended2 = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called for turn 2");
+    assert!(
+        ended2.1.is_none(),
+        "turn 2 must complete cleanly: {ended2:?}"
+    );
+
+    let workspace_calls = runner.received_for("workspace_tool");
+    assert_eq!(workspace_calls.len(), 1);
+    assert!(
+        workspace_calls[0].is_empty(),
+        "a needs_workspace tool called in a later turn with no attachments of its own must \
+         never see an earlier turn's attachment: {:?}",
+        workspace_calls[0]
+    );
+}
+
+/// R-TA4 (task-3-spec-review.md finding 4 / controller ruling): a
+/// JobRunner-reported workspace-prep failure (what `K8sJobRunner` now
+/// returns, via `jobs::k8s::workspace_failed`, for an init-container
+/// wait/feed-timeout/attach error -- see the fix-round-1 addendum in
+/// `task-3-report.md`) must surface as an ordinary isError tool result,
+/// never a turn-ending error. `FakeJobRunner` is the seam here -- it
+/// can't exercise `K8sJobRunner`'s real async attach/timeout machinery
+/// without a live cluster (that's covered by the new pure
+/// `workspace_failed_tests` in `jobs/k8s.rs`, plus Task 5's e2e) -- but
+/// it exercises the exact contract this fix depends on: the turn loop's
+/// handling of a `JobResult::Error` carrying this opaque text must never
+/// end the turn.
+#[tokio::test]
+async fn a_workspace_prep_failure_fails_only_that_tool_call_not_the_turn() {
+    let (pool, _c) = test_pool().await;
+    let principal = insert_user(&pool, "alice").await;
+    insert_channel(&pool, "chan-a").await;
+    insert_tool(&pool, "workspace_tool", true).await;
+    insert_tool(&pool, "plain_tool", false).await;
+    grant(&pool, &principal, "chan-a", "tool:workspace_tool").await;
+    grant(&pool, &principal, "chan-a", "tool:plain_tool").await;
+
+    let sha = "4".repeat(64);
+    kubeclaw_store::attachment::insert_blob(&pool, "chan-a", &sha, "image/png", 3, b"abc")
+        .await
+        .unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-a", "thread-1")
+        .await
+        .unwrap();
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "workspace_tool".to_string(),
+        JobResult::Error {
+            exit_code: 1,
+            stderr_tail: "the tool's workspace could not be prepared".to_string(),
+        },
+    );
+    canned.insert(
+        "plain_tool".to_string(),
+        JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+    );
+    let runner = Arc::new(FakeJobRunner::new(canned));
+
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "workspace_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::ToolCall {
+                id: "call-2".to_string(),
+                name: "plain_tool".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        text_reply("done"),
+    ]));
+
+    let sink = Arc::new(RecordingSink::default());
+    let deps = workspace_test_deps(pool.clone(), llm.clone(), runner.clone(), sink.clone());
+    let ctx = test_ctx(conv, principal, "chan-a", "t-1");
+
+    let outcome = run_turn(
+        &deps,
+        ctx,
+        Some("look".to_string()),
+        vec![attachment_ref(&sha, "image/png", 3)],
+    )
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "run_turn itself must not error on a workspace-prep failure: {outcome:?}"
+    );
+    let ended = sink
+        .ended
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("send_end was called");
+    assert!(
+        ended.1.is_none(),
+        "a workspace-prep failure must fail only that tool call, never the whole turn: {ended:?}"
+    );
+
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .unwrap()
+        .messages;
+    let tool_results: Vec<_> = history
+        .iter()
+        .filter(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .collect();
+    let workspace_result = tool_results
+        .iter()
+        .find(|m| {
+            m.content
+                .get(0)
+                .and_then(|b| b.get("tool_use_id"))
+                .and_then(|v| v.as_str())
+                == Some("call-1")
+        })
+        .expect("a tool_result for call-1 (the workspace tool) was persisted");
+    let text = workspace_result
+        .content
+        .get(0)
+        .and_then(|b| b.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    assert!(
+        text.contains("the tool's workspace could not be prepared"),
+        "got: {text:?}"
+    );
+    let is_error = workspace_result
+        .content
+        .get(0)
+        .and_then(|b| b.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(
+        is_error,
+        "the workspace-prep failure must surface as isError: true"
+    );
+
+    // Positive control: the later, independent tool call in the SAME
+    // turn still succeeds -- the workspace failure didn't poison
+    // anything else in the batch.
+    let plain_result = tool_results
+        .iter()
+        .find(|m| {
+            m.content
+                .get(0)
+                .and_then(|b| b.get("tool_use_id"))
+                .and_then(|v| v.as_str())
+                == Some("call-2")
+        })
+        .expect("a tool_result for call-2 (the plain tool) was persisted");
+    let plain_is_error = plain_result
+        .content
+        .get(0)
+        .and_then(|b| b.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    assert!(
+        !plain_is_error,
+        "the later tool call in the same turn must still succeed: {plain_result:?}"
+    );
+}
+
 #[tokio::test]
 async fn exceeding_the_workspace_caps_fails_only_that_tool_call_not_the_turn() {
     let (pool, _c) = test_pool().await;
