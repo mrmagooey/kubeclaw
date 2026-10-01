@@ -1,7 +1,9 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use fake_llm::app;
+use futures::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -154,6 +156,62 @@ async fn debug_headers_echoes_the_last_messages_request_headers() {
             .iter()
             .any(|h| h[0] == "x-kubeclaw-token" && h[1] == "a-fake-capability-token"),
         "expected the credential header from the /v1/messages call to be echoed back, got: {v}"
+    );
+}
+
+/// D3 (docs/specs/2026-09-30-v2-broker-websocket.md): a real client-side
+/// WS upgrade against `/ws-echo`, round-tripping a text frame end to end
+/// -- `oneshot` (every other test in this file) never actually switches
+/// the connection's protocol, so this is the one route that needs a real
+/// bound listener. Also confirms the handshake landed on the SAME
+/// `last_headers`/`GET /debug/headers` surface the HTTP routes use (see
+/// `debug_headers_echoes_the_last_messages_request_headers` above), by
+/// reusing the identical `AppState` (a clone of the same `Router`, not a
+/// second `app()` call) for both the served listener and the follow-up
+/// `oneshot` check.
+#[tokio::test]
+async fn ws_echo_round_trips_a_text_frame_and_records_the_handshake_headers() {
+    let router = app();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, served).await.unwrap();
+    });
+
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws-echo"))
+        .await
+        .expect("ws upgrade against /ws-echo failed");
+    ws.send(WsMessage::Text("e2e-ping".into())).await.unwrap();
+    let reply = ws
+        .next()
+        .await
+        .expect("connection closed before echoing")
+        .expect("ws read error");
+    assert_eq!(
+        reply.into_text().unwrap(),
+        "e2e-ping",
+        "the echoed text frame must match what was sent"
+    );
+
+    let debug_req = Request::builder()
+        .method("GET")
+        .uri("/debug/headers")
+        .body(Body::empty())
+        .unwrap();
+    let debug_resp = router.oneshot(debug_req).await.unwrap();
+    let bytes = debug_resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let headers = v["headers"]
+        .as_array()
+        .expect("headers field must be an array");
+    assert!(
+        headers.iter().any(|h| h[0] == "upgrade"
+            && h[1]
+                .as_str()
+                .unwrap_or("")
+                .eq_ignore_ascii_case("websocket")),
+        "expected the WS handshake's Upgrade header to be recorded, got: {v}"
     );
 }
 

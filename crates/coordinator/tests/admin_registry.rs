@@ -89,6 +89,7 @@ fn catalog_with(ids: &[&str]) -> Catalog {
         entries: ids
             .iter()
             .map(|id| CatalogEntry {
+                websocket: false,
                 id: id.to_string(),
                 destination: Destination::Host {
                     host: "example.com".to_string(),
@@ -112,6 +113,7 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
     Catalog {
         entries: vec![
             CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: Destination::Tunnel {
                     tunnel_host: "tcp-echo".to_string(),
@@ -123,6 +125,7 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
                 credential_ref: None,
             },
             CatalogEntry {
+                websocket: false,
                 id: "echo-passthrough".to_string(),
                 destination: Destination::Host {
                     host: "example.com".to_string(),
@@ -1036,6 +1039,7 @@ fn tunnel_catalog() -> Catalog {
     Catalog {
         entries: vec![
             CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: Destination::Tunnel {
                     tunnel_host: "tcp-echo".to_string(),
@@ -1047,6 +1051,7 @@ fn tunnel_catalog() -> Catalog {
                 credential_ref: None,
             },
             CatalogEntry {
+                websocket: false,
                 id: "anthropic".to_string(),
                 destination: Destination::Host {
                     host: "api.anthropic.com".to_string(),

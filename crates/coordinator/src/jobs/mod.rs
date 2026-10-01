@@ -219,6 +219,7 @@ mod tests {
     fn tunnel_catalog() -> kubeclaw_broker::Catalog {
         kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: "tcp-echo".into(),

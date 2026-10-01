@@ -54,7 +54,8 @@
                   "name": { "type": "string", "minLength": 1 },
                   "key": { "type": "string", "minLength": 1 }
                 }
-              }
+              },
+              "websocket": { "type": "boolean", "default": false }
             }
           },
           {

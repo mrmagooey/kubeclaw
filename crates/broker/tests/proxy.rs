@@ -78,16 +78,63 @@ fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
 
 /// A minimal upstream that reports exactly what it received, so tests
 /// assert on what the broker actually forwarded rather than trusting it.
+///
+/// `headers` mirrors every header name/value this handler actually
+/// received, lowercased (the `http`/`axum` crates already normalize
+/// `HeaderName::as_str()` to lowercase) -- fix round 1 (W15 spec review
+/// finding 1): the request-leg half of `strip_hop_by_hop_and_ws_header_names`
+/// wiring (`proxy.rs`'s `out_headers.remove` loop) had no wire-level
+/// integration test; `authorization`/`body`/`query` alone can't prove
+/// `Connection`/`Upgrade`/`Sec-WebSocket-*` never reached the upstream. A
+/// header present more than once keeps only the last value seen -- fine for
+/// this test double, since every fixture that reads `headers` here sets
+/// each name at most once.
 async fn echo_handler(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let received_headers: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                serde_json::Value::String(value.to_str().unwrap_or("").to_string()),
+            )
+        })
+        .collect();
     Json(serde_json::json!({
         "authorization": authorization,
         "body": String::from_utf8_lossy(&body).to_string(),
         "query": uri.query(),
+        "headers": received_headers,
     }))
+}
+
+/// Behaves exactly like `echo_handler` for an ordinary request (the
+/// positive control every W15 hardening test needs), but replies `101`
+/// for a distinct path (`/trigger-101`) -- the realistic shape of a
+/// lenient/misconfigured upstream that answers *some* requests with `101`,
+/// independent of whether the catalog entry dialing it opted into
+/// `websocket`. Gated on the path rather than the incoming `Upgrade`
+/// header: `proxy_handler`'s own W15 hardening strips `Upgrade`/
+/// `Connection` from the outbound request before it ever reaches this
+/// upstream (that's the request-leg half of the hardening under test), so
+/// an incoming-header gate here would never fire.
+async fn echo_or_101_handler(
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    if uri.path() == "/trigger-101" {
+        return axum::response::Response::builder()
+            .status(101)
+            .header(axum::http::header::UPGRADE, "websocket")
+            .header(axum::http::header::CONNECTION, "Upgrade")
+            .body(axum::body::Body::empty())
+            .unwrap();
+    }
+    echo_handler(uri, headers, body).await.into_response()
 }
 
 /// A real TLS upstream (self-signed cert). The broker's job under test is
@@ -126,7 +173,7 @@ async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
         let hits = hits_for_handler.clone();
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
-            echo_handler(uri, headers, body).await
+            echo_or_101_handler(uri, headers, body).await
         }
     });
     tokio::spawn(async move {
@@ -162,6 +209,7 @@ async fn spawn_broker(
 ) -> SocketAddr {
     let mut entries = vec![
         CatalogEntry {
+            websocket: false,
             id: "up".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -177,6 +225,7 @@ async fn spawn_broker(
             }),
         },
         CatalogEntry {
+            websocket: false,
             id: "open".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -190,6 +239,7 @@ async fn spawn_broker(
     ];
     if with_range_entries {
         entries.push(CatalogEntry {
+            websocket: false,
             id: "ranged".to_string(),
             destination: Destination::Range {
                 cidr: format!("{}/32", local_non_loopback_ipv4()),
@@ -201,6 +251,7 @@ async fn spawn_broker(
             credential_ref: None,
         });
         entries.push(CatalogEntry {
+            websocket: false,
             id: "ranged-credentialled".to_string(),
             destination: Destination::Range {
                 cidr: format!("{}/32", local_non_loopback_ipv4()),
@@ -224,6 +275,7 @@ async fn spawn_broker(
             // test can confirm this still-security-relevant failure gets an
             // audit line (spec E11) even though it never dials upstream.
             CatalogEntry {
+                websocket: false,
                 id: "ranged-credentialled-bad-secret".to_string(),
                 destination: Destination::Range {
                     cidr: format!("{}/32", local_non_loopback_ipv4()),
@@ -246,6 +298,7 @@ async fn spawn_broker(
         // before touching the filesystem. Exists only so a test can
         // confirm the resulting error never reaches the client.
         CatalogEntry {
+            websocket: false,
             id: "bad-secret".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -265,6 +318,7 @@ async fn spawn_broker(
         // An OAuth2 token-exchange-shaped route: the real client secret
         // is stamped as a form field, never held by the caller.
         CatalogEntry {
+            websocket: false,
             id: "oauth-body".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -286,6 +340,7 @@ async fn spawn_broker(
         // Same real secret, stamped as HTTP Basic instead of a form
         // field — the other shape an OAuth2 token exchange can ask for.
         CatalogEntry {
+            websocket: false,
             id: "oauth-basic".to_string(),
             destination: Destination::Host {
                 host: local_non_loopback_ipv4().to_string(),
@@ -311,6 +366,7 @@ async fn spawn_broker(
         // failed upstream dial (502) -- see
         // `a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials`.
         CatalogEntry {
+            websocket: false,
             id: "tunnel-probe".to_string(),
             destination: Destination::Tunnel {
                 tunnel_host: "localhost".to_string(),
@@ -330,6 +386,7 @@ async fn spawn_broker(
         // `proxy.rs`'s pre-dial `literal_host_denied` check, not
         // `FilteringResolver` -- see `a_host_entry_resolving_to_a_denied_address_is_forbidden_with_an_audit_line`.
         CatalogEntry {
+            websocket: false,
             id: "denied-internal".to_string(),
             destination: Destination::Host {
                 host: "10.96.5.5".to_string(),
@@ -349,6 +406,7 @@ async fn spawn_broker(
         // `FilteringResolver` -- this is the DNS-hook half of I10, not the
         // pre-dial literal-IP check.
         CatalogEntry {
+            websocket: false,
             id: "denied-hostname".to_string(),
             destination: Destination::Host {
                 host: "localhost".to_string(),
@@ -402,6 +460,15 @@ async fn spawn_broker(
         resolver: Arc::new(kubeclaw_broker::connect::TokioResolver),
         tunnel_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
         tunnel_idle_timeout: kubeclaw_broker::connect::DEFAULT_IDLE_TIMEOUT,
+        // This file's tests never exercise the WS branch -- see the
+        // `ws_tls_config` field's own doc comment on why an empty root
+        // store is irrelevant to every test here: the same
+        // `danger_accept_invalid_certs` shortcut used for `http` above
+        // already covers this harness's own self-signed-TLS upstream.
+        ws_concurrency: Arc::new(kubeclaw_broker::connect::TunnelConcurrency::default()),
+        ws_tls_config: kubeclaw_broker::websocket::client_config_with_roots(
+            rustls::RootCertStore::empty(),
+        ),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broker_addr = listener.local_addr().unwrap();
@@ -1858,6 +1925,183 @@ async fn a_redirect_from_upstream_is_returned_to_the_caller_unfollowed() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+/// W15: `proxy_handler` has no upgrade machinery of its own (Task 1 of the
+/// broker WS-upgrade plan; the WS handshake branch itself is a later
+/// task). A lenient/misconfigured upstream that replies `101` -- regardless
+/// of whether the catalog entry it's attached to opted into `websocket` --
+/// must never have that `101` relayed to the workload: relaying it here
+/// would produce a broken, not-actually-hijacked connection (the workload
+/// thinks it has a byte-opaque pipe; `proxy_handler` already consumed the
+/// request body and has nothing left to hand `hyper::upgrade::on`). The
+/// "open" entry used here carries no `websocket` opt-in at all, proving
+/// the rewrite applies independently of that gate. The client still sends
+/// `Upgrade`/`Connection: Upgrade` (the realistic shape of the request
+/// that would provoke a lenient upstream into replying `101`), even though
+/// this same hardening strips both before the request ever reaches
+/// `echo_or_101_handler` -- see that function's doc comment for why it
+/// gates on the path instead.
+#[tokio::test]
+async fn an_upstream_101_on_the_ordinary_http_path_becomes_an_opaque_502_with_an_audit_line() {
+    kubeclaw_broker::proxy::LOG_LINES.get_or_init(Default::default);
+    let lines_before = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .len();
+
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/trigger-101"))
+        .header(axum::http::header::UPGRADE, "websocket")
+        .header(axum::http::header::CONNECTION, "Upgrade")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 502);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the upstream WAS dialed -- this proves the 101 was received and rewritten, not that \
+         the request never reached it"
+    );
+    let dest_marker = format!("dest={}:{}", local_non_loopback_ipv4(), upstream.port());
+    let new_lines: Vec<String> = kubeclaw_broker::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()[lines_before..]
+        .to_vec();
+    // `audit_line` and `opaque_error` write two separate lines (the
+    // established one-audit-line-per-denial convention plus the
+    // operator-detail error log `opaque_error` always writes) -- check
+    // each independently rather than requiring both on one line.
+    assert!(
+        new_lines
+            .iter()
+            .any(|l| l.contains(&dest_marker) && l.contains("decision=denied")),
+        "expected a denial audit line naming this request's destination: {new_lines:?}"
+    );
+    assert!(
+        new_lines.iter().any(|l| l.contains("entry 'open'")
+            && l.contains("101 Switching Protocols on the non-upgrade path")),
+        "expected the 101-rewrite log line: {new_lines:?}"
+    );
+    // Fix round 2 (quality review finding 1): a leaked-101 request used to
+    // also log an unconditional "allowed" line for this exact
+    // principal/entry/dest before the SWITCHING_PROTOCOLS check ever ran --
+    // the same contradictory-audit-lines bug the I10 comment in proxy.rs
+    // (a few lines above the 101 check) documents fixing for the
+    // resolver/literal-IP denial paths. One request must produce exactly
+    // one decision line, never both "allowed" and "denied".
+    assert!(
+        !new_lines
+            .iter()
+            .any(|l| l.contains(&dest_marker) && l.contains("decision=allowed")),
+        "a leaked-101 request must never also log \"allowed\" for the same destination: {new_lines:?}"
+    );
+}
+
+/// Positive control for the 101-rewrite test above: an ordinary request to
+/// the very same entry (no `Upgrade` header at all) is unaffected -- both
+/// tests share one upstream (`echo_or_101_handler`'s fallback), so this
+/// proves the hardening is conditioned on the upstream's actual `101`
+/// reply, not on some change that broke the entry outright.
+#[tokio::test]
+async fn positive_control_an_ordinary_request_to_the_same_entry_is_unaffected() {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/anything"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+}
+
+/// Fix round 1 (W15 spec review finding 1): wire-level proof for the
+/// *request* leg of `strip_hop_by_hop_and_ws_header_names`'s wiring
+/// (`proxy.rs`'s `out_headers.remove` loop, right after the existing
+/// `Authorization` strip) -- distinct from
+/// `an_upstream_101_on_the_ordinary_http_path_becomes_an_opaque_502_with_an_audit_line`,
+/// which only proves the *response* leg (a `101` reply is rewritten) and
+/// would keep passing even if the request-leg removal loop were deleted
+/// outright, since its own upstream trigger is path-gated, not
+/// header-gated. `echo_handler`'s `headers` field (fix round 1) reports
+/// exactly what the upstream received, so this test can assert on the wire
+/// value rather than trusting `proxy_handler`'s own internal state.
+///
+/// Sends one of each category W15 covers -- the fixed RFC 9110 §7.6.1 set
+/// (`Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`), a
+/// `Sec-WebSocket-*` pair, and a header named only inside `Connection`'s
+/// value (`x-connection-named`, not itself hop-by-hop by name) -- plus one
+/// ordinary header as the positive control: if the whole request-leg strip
+/// were silently disabled, an ordinary header surviving too would still
+/// look like a pass, so the real assertion is "the hop-by-hop/WS set is
+/// gone, and the ordinary header specifically is not."
+#[tokio::test]
+async fn request_leg_stripping_is_verified_at_the_wire_hop_by_hop_and_ws_headers_never_reach_the_upstream(
+) {
+    let (upstream, _hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring, false).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/open/anything"))
+        .header(axum::http::header::CONNECTION, "x-connection-named")
+        .header("x-connection-named", "should-be-stripped")
+        .header(axum::http::header::UPGRADE, "websocket")
+        .header("keep-alive", "timeout=5, max=1000")
+        .header("te", "trailers")
+        .header("trailer", "x-some-trailer")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .header("x-ordinary-marker", "should-survive")
+        .send()
+        .await
+        .unwrap();
+
+    // Not the `/trigger-101` path, so this is the ordinary (non-101)
+    // response path -- confirms the request still succeeds end to end,
+    // not just that some headers were dropped from a failed request.
+    assert_eq!(resp.status(), 200);
+    let echoed: serde_json::Value = resp.json().await.unwrap();
+    let received = echoed["headers"]
+        .as_object()
+        .expect("echo_handler always returns a headers object");
+
+    for stripped in [
+        "connection",
+        "upgrade",
+        "keep-alive",
+        "te",
+        "trailer",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "x-connection-named",
+    ] {
+        assert!(
+            !received.contains_key(stripped),
+            "'{stripped}' must never reach the upstream, but the echo shows: {received:?}"
+        );
+    }
+    assert_eq!(
+        received.get("x-ordinary-marker").and_then(|v| v.as_str()),
+        Some("should-survive"),
+        "an ordinary header must still reach the upstream unchanged (positive control): {received:?}"
+    );
+}
+
 /// Task 3 (T1/T3/T4/T5/T7/T8/T9/T13(ii)/T14/T15/T19): the CONNECT tunnel
 /// handler, exercised over a plain (non-TLS) loopback listener --
 /// unlike every other test in this file, a CONNECT handshake is
@@ -1912,6 +2156,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: local_non_loopback_ipv4().to_string(),
@@ -2094,6 +2339,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: tunnel_host.to_string(),
@@ -2293,6 +2539,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-mixed-dns".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: "mixed-dns-test-host".to_string(),
@@ -2451,6 +2698,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: entry_id.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: format!("{entry_id}-host"),
@@ -2723,6 +2971,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: "tunnel-idle".to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: local_non_loopback_ipv4().to_string(),
@@ -2842,6 +3091,7 @@ mod connect_tests {
         let keyring = KeyRing::generate("k1");
         let catalog = kubeclaw_broker::Catalog {
             entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
                 id: MARKER_ENTRY.to_string(),
                 destination: kubeclaw_broker::Destination::Tunnel {
                     tunnel_host: local_non_loopback_ipv4().to_string(),

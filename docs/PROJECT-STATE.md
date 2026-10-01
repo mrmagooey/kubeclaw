@@ -92,6 +92,7 @@ Plus a follow-up that shaped the whole security design:
 | **Attachments** | Blob upload server on `blob_bind`/:9001, Postgres `bytea` storage + GC, `Inbound.attachments` threaded into the turn loop, `on_attachment` firing for real at step 7, `channel-http` as the uploading reference channel (`docs/specs/2026-09-27-v2-attachments.md`) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (unverified ceiling, D4)** | Architecture spec §4.5's "restricted ceiling" for `verification: 'none'` channels, enforced at `authorize()` via a new per-install `unverified-ceiling` role (`docs/specs/2026-09-29-v2-unverified-ceiling.md`) | **Merged to `v2`** (2026-09-29) |
+| **Gap closure (broker WebSocket, D3)** | Architecture spec §5.1's WebSocket upgrade stamping: an opt-in `websocket: true` Host catalog entry gets its credential stamped on the handshake, then becomes an idle-timed, per-entry-capped byte pipe (`docs/specs/2026-09-30-v2-broker-websocket.md`); the plain proxy path now strips hop-by-hop headers and refuses a leaked `101` | **Merged to `v2`** (2026-09-30) |
 
 ### Current numbers
 
@@ -187,6 +188,22 @@ Plus a follow-up that shaped the whole security design:
   channel (fixed with the U9 exemption, risk 91). The fourth was a D5 test
   fixture that registered its capability under a name the shared
   capability-echo's token audience rejects.
+- **Gate: D3 broker WebSocket (2026-09-30, `gap/d3-ws` @ `de72f3dc`):**
+  **1347 workspace tests** pass across 96 binaries, 0 failing and 2
+  ignored. **74 e2e tests** across 22 suites (plus the 3 `#[ignore]`d
+  install mutation checks), all passing on a fresh cluster. Newly added:
+  `websocket` (2: a real upgrade through the live broker with a stamped
+  credential, and a mis-scoped token refused before any dial) and 3
+  `install_render` guards (no `--features` in any Dockerfile; the e2e
+  `ws-echo` catalog entry is schema-valid and opted in; positive control).
+  The first gate failed: the coordinator crash-looped at startup on a
+  rustls "could not determine the process-level CryptoProvider" panic.
+  D3 had made rustls and tokio-rustls normal broker dependencies with
+  their default features, which pulled aws-lc-rs into the coordinator
+  next to sqlx's ring. The fix (`de72f3dc`) pins both to
+  `default-features = false` + ring and adds a coordinator test asserting
+  that exactly one provider reaches each release binary. Workspace tests
+  could not catch this, because every test installs a provider first.
 
 ---
 
@@ -1095,6 +1112,61 @@ Limits added, and where:
     adapter-supplied; widen it if and when a second real scheme is
     needed.
 
+### From the broker WebSocket milestone, docs/specs/2026-09-30-v2-broker-websocket.md §4
+
+92. **Token checked once, at the handshake (W4).** A WS pipe outlives its
+    token's later expiry or revocation -- mirrors risks 58/59 for the
+    identical reason (no clean point to re-check inside a byte-opaque
+    relay without moving toward frame-awareness).
+93. **Host-only (W3).** Range and Tunnel entries cannot opt into a
+    WebSocket upgrade even if an operator wanted one. Extend later if a
+    consumer needs it.
+94. **No maximum pipe lifetime (W4).** Only an idle timeout and a
+    per-entry concurrency cap bound it. Neither the upstream TCP dial
+    (`websocket::dial_upstream`) nor the HTTP/1 handshake that follows it
+    carries its own connect/handshake timeout -- matching the existing
+    CONNECT-tunnel precedent (`connect::handle`'s own `TcpStream::connect`
+    is equally bare): the idle timeout applies to the pipe once it is
+    open, and is what bounds a stalled dial or handshake in practice, not
+    a dedicated deadline on either step.
+95. **Frames/extensions never inspected once the pipe is open.**
+    Network-layer opaque egress, same class as the Tunnel's own byte
+    opacity; bounded by the destination allow-list, idle timeout, and
+    concurrency cap, not content inspection.
+96. **Handshake header size/count bounded only by the broker listener's
+    shared hyper 1.11 HTTP/1 defaults** (100 headers,
+    ~408 KiB read-buffer ceiling), not a WS-specific cap (W17).
+
+**Note — address policy is stricter than the HTTP path on a mixed DNS
+answer.** A WS upgrade on a `Host` entry resolves under the same
+deny-list and `.svc.cluster.local` exemption as that entry's ordinary
+HTTP requests (`dns_filter::is_cluster_local_exempt`, reused by both
+paths) -- but `connect::resolve_and_check` (the WS path's resolver, reused
+from the Tunnel) refuses the *whole* resolution if any address in a mixed
+DNS answer is denied or non-IPv4, where `dns_filter::FilteringResolver`
+(the ordinary HTTP path, via `reqwest`) keeps the surviving addresses and
+denies only the bad ones. Both are fail-closed; the WS path is simply the
+stricter of the two on this one edge case, which can only narrow what a
+WS-opted entry reaches relative to its own HTTP traffic, never widen it.
+
+**Note — W15 `proxy_handler` hardening is a behavior change for every
+Host entry, not just websocket-opted ones.** An upstream `101 Switching
+Protocols` reply on the plain HTTP path (`proxy_handler`) now becomes an
+opaque `502`, and the RFC 9110 hop-by-hop header set plus
+`Sec-WebSocket-*` are stripped from both the request and response legs,
+for every `Host` entry regardless of its `websocket` field. This closes a
+pre-existing latent gap (no upstream replied `101` there before this
+milestone, so it never fired in production) rather than only guarding the
+new branch.
+
+**Note — WS dialer crypto-provider fallback.**
+`websocket::production_client_config` (and its test-only sibling) builds
+its `rustls::ClientConfig` from whatever `CryptoProvider` is already
+installed as the process default, if one is, falling back to a fresh
+`ring` provider only if none is (`client_config_from_roots`) -- avoids a
+startup panic from calling `rustls::ClientConfig::builder()` directly in
+a workspace that links both `ring` and `aws-lc-rs` transitively.
+
 ### Matrix bot provisioning runbook (M16)
 
 Decision M16 (spec §2) calls for an operator runbook rather than any
@@ -1545,6 +1617,52 @@ Verified before merge: workspace 1118 passed, 0 failed,
 binaries at `bdbf978`. Full e2e suite on a fresh
 `cluster-up.sh`: 34 passed, 0 failed across 13 suites at
 `bdbf978`; every pre-existing suite stayed green.
+
+### 5i. Broker WebSocket upgrade stamping — D3 gap closure
+
+`docs/specs/2026-09-30-v2-broker-websocket.md` (STATUS: IMPLEMENTED
+2026-09-30), closing gap D3 from the 2026-09-27 gap-closure audit
+(`broker-topology.md` §2): architecture spec §5.1 promised "WebSocket
+upgrades are stamped at the handshake, after which the connection is a
+byte pipe," but no code path produced that behavior — `proxy_handler` had
+no upgrade machinery and `reqwest` has no client-side upgrade API.
+
+Shipped as a third parallel branch in `BrokerService::call`
+(`crates/broker/src/lib.rs`), alongside the existing CONNECT branch,
+taken when `websocket::is_websocket_upgrade` recognizes a well-formed
+handshake ahead of axum's `Router`. A catalog entry must explicitly opt
+in (`websocket: bool`, `#[serde(default)] = false`, Host-only, header
+credential position only — `crates/broker/src/catalog.rs`); the broker
+authenticates, resolves and deny-list-checks the destination
+(`connect::resolve_and_check`, reused from the Tunnel, now taking an
+`exempt` parameter for the `.svc.cluster.local` case), stamps the
+credential once, dials the upstream itself over `hyper::client::conn::
+http1` (TLS via a dedicated `rustls::ClientConfig` for `wss`, hostname-
+rebuilt `Host`/SNI — `crates/broker/src/websocket.rs`), and on a `101`
+reply upgrades both sides and runs the existing `connect::
+copy_with_idle_timeout` under a new, independent `ws_concurrency` cap.
+Independently, `proxy_handler` (`crates/broker/src/proxy.rs`) was
+hardened to strip hop-by-hop and `Sec-WebSocket-*` headers and turn a
+leaked upstream `101` into an opaque `502`, so the opt-in gate holds even
+for a request that never reaches the new branch. See §4's new "From the
+broker WebSocket milestone" accepted risks (92-96) for what this does not
+close.
+
+Files touched: `crates/broker/src/{lib.rs,proxy.rs,catalog.rs,
+dns_filter.rs,websocket.rs}` (new), `crates/broker/tests/{proxy.rs,
+websocket.rs,websocket_dial.rs,websocket_tls_provider.rs}` (new),
+`crates/proto/schemas/catalog.schema.json`, a handful of coordinator
+call sites populating the new `CatalogEntry::websocket` field on their
+own literals, `reference/fake-llm` (new `/ws-echo` route),
+`e2e/manifests/broker-catalog-patch.yaml`, `e2e/tests/{websocket.rs,
+install_render.rs}`, plus this file and the two specs above.
+
+Deviations from the design, and why — see the D3 spec's own new
+"Implementation deltas" section (§6): a runtime Host re-check alongside
+the schema-level gate, a 5-header allow-list (not the full header set)
+relaying a `101` response, the `exempt` resolve-policy parameter, and
+test-only dial access moved behind a `websocket::test_support` wrapper
+module with `dial_upstream` staying `pub(crate)`.
 
 ---
 

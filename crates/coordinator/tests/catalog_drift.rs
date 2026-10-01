@@ -82,6 +82,7 @@ fn catalog_with(ids: &[&str]) -> Catalog {
         entries: ids
             .iter()
             .map(|id| CatalogEntry {
+                websocket: false,
                 id: id.to_string(),
                 destination: Destination::Host {
                     host: "example.com".to_string(),

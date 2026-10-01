@@ -36,7 +36,18 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use crate::catalog::ipv4_is_denied;
 
 /// True for a hostname the `.svc.cluster.local` exemption covers.
-fn is_cluster_local_exempt(host: &str) -> bool {
+///
+/// `pub(crate)`: D3 fix round 2 (Task 5's spec review, finding #1) --
+/// `connect::resolve_and_check`'s `exempt` parameter, computed by its
+/// `websocket::handle` caller, reuses this exact function rather than a
+/// second `.ends_with(".svc.cluster.local")` copy -- a WS upgrade on a
+/// `Host` entry must resolve under EXACTLY the same address policy as
+/// that entry's ordinary HTTP requests (spec W1), and having one single
+/// definition of the exemption is what makes that guaranteed rather than
+/// merely intended. `connect::handle`'s own (Tunnel) call site never
+/// passes `true` here -- Tunnel's stricter, unexempted policy is
+/// unchanged.
+pub(crate) fn is_cluster_local_exempt(host: &str) -> bool {
     host.ends_with(".svc.cluster.local")
 }
 

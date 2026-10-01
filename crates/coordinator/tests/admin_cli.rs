@@ -1048,6 +1048,7 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
     let catalog = Catalog {
         entries: vec![
             CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo".to_string(),
                 destination: Destination::Tunnel {
                     tunnel_host: "tcp-echo".into(),
@@ -1059,6 +1060,7 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
                 credential_ref: None,
             },
             CatalogEntry {
+                websocket: false,
                 id: "tunnel-echo-2".to_string(),
                 destination: Destination::Tunnel {
                     tunnel_host: "tcp-echo-2".into(),
@@ -1070,6 +1072,7 @@ async fn channel_token_mint_writes_a_verifiable_token_for_both_modes_and_refuses
                 credential_ref: None,
             },
             CatalogEntry {
+                websocket: false,
                 id: "anthropic".to_string(),
                 destination: Destination::Host {
                     host: "example.com".into(),

@@ -1032,6 +1032,7 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "form_urlencoded",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
@@ -1040,10 +1041,13 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tower 0.4.13",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

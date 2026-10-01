@@ -103,6 +103,23 @@
 # refuses both at connect time -- no dial to Postgres is ever attempted (the
 # deny-list check runs before `TcpStream::connect`), so neither entry needs
 # any broker-egress NetworkPolicy clause the way tunnel-echo's does.
+# D3 (docs/specs/2026-09-30-v2-broker-websocket.md §Tests E2E): `ws-echo`
+# is the WS-opted-in Host entry the D3 e2e suite (e2e/tests/websocket.rs)
+# upgrades through. Points at `fake-llm` rather than a third-party WS image
+# for the same reason `anthropic` above already does -- it is first-party,
+# already deployed in this namespace for the LLM-call e2e paths, and the
+# design-input research behind this spec compared it against pulling in a
+# dedicated WS-echo image and found nothing a bespoke image would buy here
+# that `fake-llm`'s own `/ws-echo` route (reference/fake-llm/src/lib.rs)
+# doesn't already cover more cheaply. `scheme: http` for the same reason as
+# every other `fake-llm`/in-cluster entry here: it has no TLS listener.
+# Deliberately reuses the SAME `broker-credentials`/`anthropic-fake-key`
+# secret value `anthropic` already mints against -- a different catalog
+# entry `id` (and therefore a different mintable credential *name*, `claims.creds`
+# checks `entry.id` verbatim) is what separates the two, not a second secret
+# value, matching this file's own existing `matrix-client`/`matrix-verify`
+# pattern (two ids, one shared secret, split by authorization scope rather
+# than by value).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -115,6 +132,7 @@ data:
         { "id": "echo-credentialed", "host": "echo-upstream.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/echo-credentialed" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "demo-secret-token" } },
         { "id": "range-probe", "cidr": "192.168.58.0/24", "ports": [18080], "scheme": "http", "position": "header", "base_url_envs": { "HTTP_GET_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/range-probe" } },
         { "id": "anthropic", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": { "TOOL_BASE_URL": "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic" }, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" } },
+        { "id": "ws-echo", "host": "fake-llm.kubeclaw-e2e.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-fake-key" }, "websocket": true },
         { "id": "oidc-jwks", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": "header", "base_url_envs": {} },
         { "id": "oidc-token", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": { "type": "body", "field": "client_secret" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "oidc-client-secret" } },
         { "id": "matrix-client", "host": "conduit.kubeclaw-e2e.svc.cluster.local", "port": 6167, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "matrix-bot-token" } },

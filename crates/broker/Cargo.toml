@@ -46,9 +46,63 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # dependency (used by kubeclaw-coordinator/-store/-policy), just not
 # previously needed by this crate.
 async-trait = { workspace = true }
+# D3 W16: production's WS-dialer TLS root store, identical to the set
+# reqwest's own `rustls-tls` feature already uses (confirmed: broker's
+# reqwest dependency below requests `rustls-tls` with
+# `default-features = false`, which resolves to `rustls-tls-webpki-roots`,
+# not native-roots) -- no new Cargo.lock entry, this crate was already
+# pulling webpki-roots in transitively via reqwest/kube-client.
+webpki-roots = "1"
+# D3 W13: originates the WS branch's own upstream TLS, the same way
+# tokio_rustls is already used as a dev-dependency for this crate's own
+# test TLS server (tests/proxy.rs). Promoted to a real dependency because
+# production now needs a TLS *client* connector, not just a test server.
+# Gate-6 fix: both crates default to the `aws_lc_rs` provider feature.
+# Left at defaults, that unions `aws_lc_rs` onto the single workspace-wide
+# `rustls` instance alongside the `ring` feature sqlx's
+# `runtime-tokio-rustls` already requests (coordinator depends on this
+# crate) -- two crypto backends compiled into one process, which makes
+# `rustls::ClientConfig::builder()`'s process-default lookup ambiguous and
+# panic (hit by sqlx's own TLS connector setup, right after migrations
+# run). Pinned to `ring` only -- the same provider `websocket.rs`'s
+# `client_config_from_roots` falls back to and sqlx already selects -- so
+# the graph resolves to exactly one provider again, as it did before this
+# crate had any non-dev rustls dependency. `logging`/`tls12` kept to match
+# both crates' previous default behavior (sqlx also requests `tls12` on
+# `rustls`); `std` is required for `RootCertStore`/`ClientConfig`.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+# D3: hyper::client::conn::http1::SendRequest needs an http::Request<B>
+# where B: hyper::body::Body; the WS handshake has no body, so Empty is
+# all that's needed. Already resolved transitively via hyper-util;
+# promoted to a direct dependency for the same reason as the three above.
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[features]
+# D3 W16: gates the ONE constructor
+# (`websocket::client_config_with_roots`) that lets a test trust its own
+# throwaway CA. Off by default; crates/broker/Dockerfile's build command
+# never passes --features, so this can never reach the shipped binary --
+# guarded by e2e/tests/install_render.rs (Task 5).
+test-support = []
 
 [dev-dependencies]
 tempfile = "3"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rcgen = "0.13"
-rustls = "0.23"
+# D3: tests/websocket.rs's own WS-echo upstream (axum::extract::ws) needs
+# axum's `ws` feature -- test-only, like the dev-dependency edges below:
+# the shipped binary target never pulls in dev-dependencies, so this never
+# reaches production. Resolves against the already-locked tokio-tungstenite
+# 0.24.0 (pulled in transitively via kube-client's own `ws` feature), so
+# this adds no new Cargo.lock package.
+axum = { version = "0.7", features = ["ws"] }
+# D3 W16: the self dev-dependency pattern that lets tests/websocket_dial.rs
+# and tests/websocket.rs (external test binaries, which link this crate
+# as a dependency like any other) reach client_config_with_roots. Safe
+# under the workspace's resolver = "2" (root Cargo.toml): dev-dependency
+# edges are exempt from the cycle check, and activating a feature only
+# through a dev-dependency edge does not leak into a normal (non-test)
+# build of the same package in the same cargo invocation -- confirmed by
+# the round-3 coherence review against this exact resolver version.
+kubeclaw-broker = { path = ".", features = ["test-support"] }

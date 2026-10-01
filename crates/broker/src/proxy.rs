@@ -33,7 +33,7 @@ use base64::Engine;
 use axum::{
     body::{Body, Bytes},
     extract::State,
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -157,7 +157,25 @@ pub struct AppState {
     /// actually cap anything.
     pub tunnel_concurrency: Arc<crate::connect::TunnelConcurrency>,
     /// T8: the idle timeout applied to an established tunnel's byte copy.
+    /// Final review, finding #4: also bounds an established WebSocket
+    /// pipe's byte copy (`websocket::handle`, D3 W4) -- the same field,
+    /// not a second one, since both are the identical
+    /// `connect::copy_with_idle_timeout` call with the identical "no max
+    /// lifetime, idle timeout only" policy (W4/R92 mirrors T8 exactly).
     pub tunnel_idle_timeout: std::time::Duration,
+    /// D3 W10: a SEPARATE counter map from `tunnel_concurrency` -- catalog
+    /// entry ids are not proven unique across `Destination` kinds, so a
+    /// shared map could under/over-count across a Tunnel and a WS-opted
+    /// Host entry that happen to share an id. Same
+    /// `connect::MAX_TUNNELS_PER_ENTRY` cap, a second independent instance.
+    pub ws_concurrency: Arc<crate::connect::TunnelConcurrency>,
+    /// D3 W16: the WS branch's own TLS trust store, built once at startup
+    /// (`websocket::production_client_config()` in the shipped binary).
+    /// Never the same object as anything `hardened_client_builder`
+    /// configures -- this crate's `reqwest::Client` (`AppState.http`) has
+    /// no rustls `ClientConfig` of its own to share; this is new,
+    /// WS-only TLS-client state.
+    pub ws_tls_config: Arc<rustls::ClientConfig>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -216,7 +234,10 @@ pub static LOG_LINES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
 /// material about catalog topology even when it contains no secret value.
 /// Route every new fallible branch through this rather than formatting `e`
 /// straight into a response body.
-fn opaque_error(
+///
+/// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this same opaque-
+/// error discipline for its own error paths, rather than duplicating it.
+pub(crate) fn opaque_error(
     status: StatusCode,
     log_detail: impl std::fmt::Display,
     public_message: &'static str,
@@ -346,8 +367,13 @@ fn raw_range_target(upstream_path: &str) -> &str {
 // heap for a function that runs once per credentialled request and returns
 // `Err` only on an already-rare failure path (secret store down, malformed
 // request body, unencodable header) -- not worth the extra indirection.
+//
+// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this unmodified for
+// its own (always-empty-body) credential stamping -- see that function's
+// own doc comment for why the `Body`/`Basic` branches here are harmless
+// even though a WS handshake has no meaningful body to stamp into.
 #[allow(clippy::result_large_err)]
-fn stamp_credential(
+pub(crate) fn stamp_credential(
     entry: &CatalogEntry,
     secret_ref: &SecretRef,
     secrets: &dyn SecretStore,
@@ -486,6 +512,55 @@ fn destination_denied_response(
     )
 }
 
+/// RFC 9110 §7.6.1's hop-by-hop request headers, plus every
+/// Sec-WebSocket-* header -- computed fresh per request (not a static
+/// list) because `Connection` can additionally NAME further headers to
+/// treat as hop-by-hop for this one message. W15: `proxy_handler` never
+/// special-cased any of this before -- `Connection`/`Upgrade`/
+/// `Sec-WebSocket-*` passed straight through to `out_headers` (only ever
+/// stripped Host/TOKEN_HEADER/Authorization), which is what let a lenient
+/// upstream's `101` reply leak an uncontrolled byte pipe on ANY Host entry,
+/// opted into `websocket` or not. Used identically for the outbound
+/// request (stripped from `out_headers`) and the upstream's response
+/// (skipped in the response builder loop) -- one shared computation so the
+/// two legs can never silently diverge.
+///
+/// `pub(crate)`: D3 fix round 1's `websocket::handle` reuses this exact
+/// computation for its own non-101 relay's response-header filtering (W6:
+/// "the same response header filtering as `proxy_handler`") rather than
+/// duplicating it.
+pub(crate) fn strip_hop_by_hop_and_ws_header_names(
+    headers: &HeaderMap,
+) -> std::collections::HashSet<HeaderName> {
+    let mut names: std::collections::HashSet<HeaderName> = [
+        header::CONNECTION,
+        header::UPGRADE,
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+        header::TE,
+        header::TRAILER,
+        header::TRANSFER_ENCODING,
+    ]
+    .into_iter()
+    .collect();
+    for (name, _) in headers.iter() {
+        if name.as_str().starts_with("sec-websocket-") {
+            names.insert(name.clone());
+        }
+    }
+    if let Some(conn) = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+    {
+        for token in conn.split(',') {
+            if let Ok(named) = HeaderName::try_from(token.trim()) {
+                names.insert(named);
+            }
+        }
+    }
+    names
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -512,6 +587,13 @@ async fn proxy_handler(
     // Either way the workload's own Authorization header never reaches the
     // upstream, and it never coexists with the broker's stamped one.
     out_headers.remove(header::AUTHORIZATION);
+
+    // W15: close the leaked-101 path independently of whether this
+    // request also satisfies the new WS branch's own gate (lib.rs) --
+    // see strip_hop_by_hop_and_ws_header_names's doc comment.
+    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
+        out_headers.remove(&name);
+    }
 
     // Verification is gated by auth_required(), not by credential_ref --
     // see the module doc. Resolved before destination resolution below, so
@@ -707,20 +789,63 @@ async fn proxy_handler(
 
     match upstream_req.send().await {
         Ok(resp) => {
+            let status = resp.status();
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                // W15: proxy_handler has no upgrade machinery (it already
+                // consumed the workload's request body as Bytes, so
+                // hyper::upgrade::on has nothing left to take) -- relaying
+                // a 101 here would produce exactly the broken,
+                // not-actually-hijacked connection the design research
+                // describes. A genuine WS handshake is handled entirely by
+                // the separate `websocket` branch in `BrokerService::call`;
+                // anything that reaches this function is either not a WS
+                // request at all, or failed that branch's own gate --
+                // either way, a 101 here is always a denial-shaped event,
+                // never a response to relay.
+                //
+                // Fix round 2 (quality review finding 1): this check -- and
+                // its "denied" audit line -- must run *before* the
+                // unconditional "allowed" line below, not after. Logging
+                // "allowed" first and then "denied" here reproduced the
+                // exact contradictory-audit-lines bug the I10 comment a few
+                // lines up (on the literal-IP/resolver-denial checks) was
+                // written to eliminate: one request must produce exactly
+                // one decision line, never both.
+                audit_line(
+                    principal.as_deref().unwrap_or("anonymous"),
+                    &entry.id,
+                    &format!("{dial_host}:{dial_port}"),
+                    "denied",
+                );
+                return opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "entry '{}': upstream replied 101 Switching Protocols on the non-upgrade path",
+                        entry.id
+                    ),
+                    "upstream request failed",
+                );
+            }
             audit_line(
                 principal.as_deref().unwrap_or("anonymous"),
                 &entry.id,
                 &format!("{dial_host}:{dial_port}"),
                 "allowed",
             );
-            let status = resp.status();
             let resp_headers = resp.headers().clone();
+            let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
             let mut builder = Response::builder().status(status);
             for (name, value) in resp_headers.iter() {
+                if strip.contains(name) {
+                    continue;
+                }
                 // Skip framing headers: the streamed body below gets its own
                 // framing from axum/hyper, and forwarding the upstream's
                 // Content-Length/Transfer-Encoding verbatim can produce a
                 // response with two conflicting framing headers.
+                // TRANSFER_ENCODING is now always already in `strip` (it's
+                // part of W15's fixed hop-by-hop set) -- this check is dead
+                // for it and kept only for CONTENT_LENGTH, which isn't.
                 if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
                     continue;
                 }
@@ -855,6 +980,47 @@ mod tests {
             key: "token".into(),
         };
         assert!(store.get(&absolute_name).is_err());
+    }
+
+    #[test]
+    fn hop_by_hop_and_ws_header_names_covers_the_fixed_list_and_connection_named_extras() {
+        let mut headers = HeaderMap::new();
+        // Fix round 2 (quality review finding 2): "X-Custom" is
+        // deliberately mixed-case here, not "x-custom" -- `HeaderName`'s
+        // own `TryFrom<&str>` normalizes casing when parsing a
+        // `Connection`-named token (verified independently by the
+        // reviewer), so this exercises that case-insensitivity directly
+        // rather than resting on it going untested.
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("X-Custom, upgrade"),
+        );
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            HeaderName::from_static("sec-websocket-key"),
+            HeaderValue::from_static("abc"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-custom"),
+            HeaderValue::from_static("v"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        let strip = strip_hop_by_hop_and_ws_header_names(&headers);
+        assert!(strip.contains(&header::CONNECTION));
+        assert!(strip.contains(&header::UPGRADE));
+        assert!(strip.contains(&HeaderName::from_static("sec-websocket-key")));
+        assert!(
+            strip.contains(&HeaderName::from_static("x-custom")),
+            "a header named inside Connection's value must also be stripped"
+        );
+        assert!(
+            !strip.contains(&header::CONTENT_TYPE),
+            "an ordinary header not named by Connection and not hop-by-hop must survive"
+        );
     }
 
     #[test]

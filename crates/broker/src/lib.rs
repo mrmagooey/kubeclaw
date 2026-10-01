@@ -17,6 +17,7 @@ pub mod connect;
 pub mod dns_filter;
 pub mod proxy;
 pub mod token;
+pub mod websocket;
 
 pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, RangeError, SecretRef,
@@ -27,6 +28,7 @@ pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValu
 pub use token::{
     Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY, TYP_TUNNEL,
 };
+pub use websocket::production_client_config;
 
 /// T1/T15: the broker's real, top-level request dispatch on the 8443
 /// listener -- a hand-rolled `tower::Service`, not an axum route, so that a
@@ -34,7 +36,9 @@ pub use token::{
 /// its extractor stack) ever sees it. `proxy_handler` consumes the request
 /// body as `Bytes`; once that has happened `hyper::upgrade::on` can never
 /// fire, because the upgrade must be taken from the request the
-/// connection driver hands out, before any extractor has consumed it.
+/// connection driver hands out, before any extractor has consumed it. The
+/// same reasoning applies to a WebSocket upgrade handshake, D3,
+/// `websocket.rs`.
 ///
 /// This is axum's own http-proxy example pattern: a `tower::Service` built
 /// from a CONNECT/non-CONNECT branch, wrapping the existing, unmodified
@@ -70,6 +74,8 @@ impl Service<Request> for BrokerService {
         Box::pin(async move {
             if connect::is_connect(&req) {
                 Ok(connect::handle(state, req).await)
+            } else if websocket::is_websocket_upgrade(&req) {
+                Ok(websocket::handle(state, req).await)
             } else {
                 let resp = router.oneshot(req).await;
                 Ok(resp.unwrap_or_else(|err: Infallible| match err {}))
