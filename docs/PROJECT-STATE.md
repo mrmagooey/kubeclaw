@@ -205,6 +205,22 @@ Plus a follow-up that shaped the whole security design:
   `default-features = false` + ring and adds a coordinator test asserting
   that exactly one provider reaches each release binary. Workspace tests
   could not catch this, because every test installs a provider first.
+- **Gate: tool attachments (2026-10-01, `gap/tool-attachments` @ `b5771b86`):**
+  **1417 workspace tests** pass across 98 binaries, 0 failing and 2
+  ignored. **80 e2e tests** across 22 suites (plus the 3 `#[ignore]`d
+  install mutation checks), all passing on a fresh cluster. Newly added:
+  4 `attachments` workspace-tool tests (an exact sha256 round trip,
+  no-attachment and no-`needs_workspace` controls, and a broken init image
+  failing only that tool call) plus 2 `install_render` image-equality
+  guards. The first gate (`0ab70858`) failed 6 tests. The e2e-only
+  `seed-e2e-fixture` stored an empty credential id as `[""]`, so dispatch
+  failed with "no catalog entry", and it granted `credential:` into the
+  global `unverified-ceiling` role, which broke `registry_authz_dod` and
+  `unverified_ceiling`. Production was never affected, because the admin
+  API already rejects both inputs. The fix is `b5771b86`. Follow-up
+  `8ecd7643` makes the seed upsert refresh credentials. It was verified by
+  rerunning `attachments`, `registry_authz_dod`, `unverified_ceiling` and
+  `turn` on the gate cluster (all passed).
 
 ---
 
