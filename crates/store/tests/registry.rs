@@ -158,6 +158,7 @@ fn a_channel(type_: &str) -> ChannelManifest {
             "reactions": false, "max_message_bytes": 65536
         }),
         allowed_entries: vec!["some-credential".to_string()],
+        verification_config: None,
     }
 }
 
@@ -203,6 +204,30 @@ async fn channel_allowed_entries_defaults_to_empty_for_a_pre_existing_row() {
     .unwrap();
     let fetched = get_channel(&pool, "legacy-signal").await.unwrap().unwrap();
     assert_eq!(fetched.allowed_entries, Vec::<String>::new());
+}
+
+/// Risk 97 gap-closure, Task 1: `verification_config` round-trips through
+/// a real `put_channel`/`get_channel` for a `signed_webhook`-typed manifest
+/// -- the same upsert path every other field already proves, now carrying
+/// the new JSONB column too.
+#[tokio::test]
+async fn channel_manifest_verification_config_round_trips_through_put_and_get() {
+    let (pool, _c) = test_pool().await;
+    let m = ChannelManifest {
+        verification: "signed_webhook".to_string(),
+        verification_config: Some(serde_json::json!({
+            "signature_header": "x-slack-signature",
+            "timestamp_header": "x-slack-request-timestamp",
+            "basestring_template": "v0:{timestamp}:{body}",
+            "identity": {"subject_pointer": "/event/user", "namespace_pointer": "/team_id"},
+            "text_pointer": "/event/text",
+            "conversation_pointer": "/event/channel"
+        })),
+        ..a_channel("slack-rt")
+    };
+    put_channel(&pool, &m).await.unwrap();
+    let fetched = get_channel(&pool, "slack-rt").await.unwrap().unwrap();
+    assert_eq!(fetched, m);
 }
 
 #[tokio::test]
@@ -373,9 +398,16 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
 
-    let outcome = put_channel_instance(&pool, "inst-1", "http", &serde_json::json!({"k": "v"}))
-        .await
-        .unwrap();
+    let outcome = put_channel_instance(
+        &pool,
+        "inst-1",
+        "http",
+        &serde_json::json!({"k": "v"}),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let credential = match outcome {
         ChannelInstancePutOutcome::Created { credential } => credential,
         other => panic!("expected Created on a brand-new id, got {other:?}"),
@@ -412,6 +444,8 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
             id: "inst-1".to_string(),
             type_: "http".to_string(),
             config: serde_json::json!({"k": "v"}),
+            verification_credential: None,
+            verification_namespace: None,
         }
     );
 }
@@ -427,7 +461,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
 
-    let created = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({}))
+    let created = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({}), None, None)
         .await
         .unwrap();
     let original_hash: String =
@@ -437,9 +471,16 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
             .unwrap();
     assert!(matches!(created, ChannelInstancePutOutcome::Created { .. }));
 
-    let updated = put_channel_instance(&pool, "inst-2", "http", &serde_json::json!({"new": true}))
-        .await
-        .unwrap();
+    let updated = put_channel_instance(
+        &pool,
+        "inst-2",
+        "http",
+        &serde_json::json!({"new": true}),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(updated, ChannelInstancePutOutcome::Updated);
 
     let after_hash: String =
@@ -464,13 +505,20 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
     seed_channel_manifest(&pool, "http").await;
     seed_channel_manifest(&pool, "matrix").await;
 
-    put_channel_instance(&pool, "inst-3", "http", &serde_json::json!({}))
+    put_channel_instance(&pool, "inst-3", "http", &serde_json::json!({}), None, None)
         .await
         .unwrap();
 
-    let err = put_channel_instance(&pool, "inst-3", "matrix", &serde_json::json!({}))
-        .await
-        .unwrap_err();
+    let err = put_channel_instance(
+        &pool,
+        "inst-3",
+        "matrix",
+        &serde_json::json!({}),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(err.downcast_ref::<TypeChanged>().is_some());
 
     // The row must survive unchanged.
@@ -489,7 +537,7 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
 ) {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    let created = put_channel_instance(&pool, "inst-4", "http", &serde_json::json!({}))
+    let created = put_channel_instance(&pool, "inst-4", "http", &serde_json::json!({}), None, None)
         .await
         .unwrap();
     let ChannelInstancePutOutcome::Created {
@@ -532,7 +580,7 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
 async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    put_channel_instance(&pool, "inst-5", "http", &serde_json::json!({}))
+    put_channel_instance(&pool, "inst-5", "http", &serde_json::json!({}), None, None)
         .await
         .unwrap();
 
@@ -579,7 +627,7 @@ async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
 async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
     let (pool, _c) = test_pool().await;
     seed_channel_manifest(&pool, "http").await;
-    put_channel_instance(&pool, "inst-6", "http", &serde_json::json!({}))
+    put_channel_instance(&pool, "inst-6", "http", &serde_json::json!({}), None, None)
         .await
         .unwrap();
 
@@ -628,4 +676,115 @@ async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
         remaining_bindings, 1,
         "the ceiling binding must survive a refused delete too"
     );
+}
+
+/// Risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-webhook.md, Task 1):
+/// `verification_credential`/`verification_namespace` round-trip through a
+/// real `put_channel_instance`/`get_channel_instance`.
+#[tokio::test]
+async fn put_channel_instance_persists_verification_credential_and_namespace() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "slack").await;
+
+    put_channel_instance(
+        &pool,
+        "slack-1",
+        "slack",
+        &serde_json::json!({}),
+        Some("slack-prod-signing-secret"),
+        Some("T0123456"),
+    )
+    .await
+    .unwrap();
+
+    let got = get_channel_instance(&pool, "slack-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got.verification_credential,
+        Some("slack-prod-signing-secret".to_string())
+    );
+    assert_eq!(got.verification_namespace, Some("T0123456".to_string()));
+}
+
+/// Positive control for the test above: an ordinary (e.g. "http"-typed)
+/// instance is unaffected -- both new columns stay NULL.
+#[tokio::test]
+async fn put_channel_instance_with_no_verification_fields_leaves_them_null() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+
+    put_channel_instance(&pool, "http-1", "http", &serde_json::json!({}), None, None)
+        .await
+        .unwrap();
+
+    let got = get_channel_instance(&pool, "http-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.verification_credential, None);
+    assert_eq!(got.verification_namespace, None);
+}
+
+/// V20: the partial unique index on `verification_credential`, exercised
+/// directly against real Postgres (not just read off the migration file).
+/// Positive control: the first instance that names the credential succeeds
+/// (the test would pass vacuously if `put_channel_instance` itself were
+/// broken and nothing ever got far enough to collide).
+#[tokio::test]
+async fn two_instances_sharing_one_verification_credential_is_refused() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "slack").await;
+
+    put_channel_instance(
+        &pool,
+        "slack-1",
+        "slack",
+        &serde_json::json!({}),
+        Some("shared-secret"),
+        Some("T1"),
+    )
+    .await
+    .unwrap();
+
+    let err = put_channel_instance(
+        &pool,
+        "slack-2",
+        "slack",
+        &serde_json::json!({}),
+        Some("shared-secret"),
+        Some("T2"),
+    )
+    .await
+    .unwrap_err();
+    let db_err = err
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error);
+    assert_eq!(
+        db_err.and_then(|d| d.code().map(|c| c.to_string())),
+        Some("23505".to_string()),
+        "a second instance naming an already-claimed verification_credential must violate the partial unique index"
+    );
+}
+
+/// Positive control for the test above, in the same test so the refusal
+/// can't pass vacuously: many instances with a NULL verification_credential
+/// (the ordinary, non-signed_webhook case) are all allowed -- the partial
+/// index exempts every NULL.
+#[tokio::test]
+async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+
+    for id in ["http-null-1", "http-null-2", "http-null-3"] {
+        put_channel_instance(&pool, id, "http", &serde_json::json!({}), None, None)
+            .await
+            .unwrap();
+    }
+
+    for id in ["http-null-1", "http-null-2", "http-null-3"] {
+        let got = get_channel_instance(&pool, id).await.unwrap().unwrap();
+        assert_eq!(got.verification_credential, None);
+    }
 }

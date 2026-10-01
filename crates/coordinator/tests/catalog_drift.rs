@@ -186,6 +186,7 @@ async fn find_catalog_drift_reports_a_channel_allowed_entries_id_absent_from_the
             verification: "none".to_string(),
             features: serde_json::json!({}),
             allowed_entries: vec!["tunnel-echo".to_string()],
+            verification_config: None,
         },
     )
     .await
@@ -206,6 +207,7 @@ async fn find_catalog_drift_reports_a_channel_allowed_entries_id_absent_from_the
             verification: "none".to_string(),
             features: serde_json::json!({}),
             allowed_entries: vec!["tunnel-echo".to_string(), "stale-entry".to_string()],
+            verification_config: None,
         },
     )
     .await
@@ -244,6 +246,7 @@ async fn log_catalog_drift_warns_on_a_dangling_channel_allowed_entries_id() {
             verification: "none".to_string(),
             features: serde_json::json!({}),
             allowed_entries: vec!["tunnel-echo".to_string(), "stale-entry".to_string()],
+            verification_config: None,
         },
     )
     .await

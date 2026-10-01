@@ -81,7 +81,11 @@ pub async fn put_channel_instance_route(
     let (type_, config) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
-    match registry::put_channel_instance(&state.pool, &id, &type_, &config).await {
+    // ponytail: verification_credential/verification_namespace are always
+    // None here -- Task 1 (store/policy foundation) only; the admin write
+    // path threading them from the request body (and requiring them when
+    // the type's manifest is signed_webhook) is Task 2/4.
+    match registry::put_channel_instance(&state.pool, &id, &type_, &config, None, None).await {
         Ok(ChannelInstancePutOutcome::Created { credential }) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",

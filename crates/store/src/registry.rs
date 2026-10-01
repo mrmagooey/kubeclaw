@@ -60,6 +60,12 @@ pub struct ChannelManifest {
     pub features: serde_json::Value,
     #[serde(default)]
     pub allowed_entries: Vec<String>,
+    /// New, nullable (risk 97 gap-closure): the signed_webhook vendor
+    /// shape. `None` for every none/oidc_jwt/matrix_event row -- the DB
+    /// CHECK (migration 0024) enforces it is `Some` iff `verification ==
+    /// "signed_webhook"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_config: Option<serde_json::Value>,
 }
 
 /// The outcome of a `put_*` upsert: whether the row was freshly created, or
@@ -325,12 +331,13 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     .fetch_optional(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries, verification_config)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (type) DO UPDATE SET
             image = EXCLUDED.image, credential_mode = EXCLUDED.credential_mode,
             verification = EXCLUDED.verification, features = EXCLUDED.features,
-            allowed_entries = EXCLUDED.allowed_entries",
+            allowed_entries = EXCLUDED.allowed_entries,
+            verification_config = EXCLUDED.verification_config",
     )
     .bind(&m.type_)
     .bind(&m.image)
@@ -338,6 +345,7 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     .bind(&m.verification)
     .bind(&m.features)
     .bind(&m.allowed_entries)
+    .bind(&m.verification_config)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -357,10 +365,19 @@ type ChannelRow = (
     String,
     serde_json::Value,
     Vec<String>,
+    Option<serde_json::Value>,
 );
 
 fn channel_from_row(row: ChannelRow) -> ChannelManifest {
-    let (type_, image, credential_mode, verification, features, allowed_entries) = row;
+    let (
+        type_,
+        image,
+        credential_mode,
+        verification,
+        features,
+        allowed_entries,
+        verification_config,
+    ) = row;
     ChannelManifest {
         type_,
         image,
@@ -368,11 +385,12 @@ fn channel_from_row(row: ChannelRow) -> ChannelManifest {
         verification,
         features,
         allowed_entries,
+        verification_config,
     }
 }
 
 const CHANNEL_COLUMNS: &str =
-    "type, image, credential_mode, verification, features, allowed_entries";
+    "type, image, credential_mode, verification, features, allowed_entries, verification_config";
 
 pub async fn get_channel(pool: &PgPool, type_: &str) -> anyhow::Result<Option<ChannelManifest>> {
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
@@ -448,6 +466,13 @@ pub struct ChannelInstance {
     #[serde(rename = "type")]
     pub type_: String,
     pub config: serde_json::Value,
+    /// New, nullable: the per-install signing secret (a broker `Verify`
+    /// catalog entry id) and expected namespace value. Both `None` for
+    /// every non-signed_webhook instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_credential: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_namespace: Option<String>,
 }
 
 /// The outcome of `put_channel_instance` (A4): a fresh instance gets a
@@ -507,6 +532,8 @@ pub async fn put_channel_instance(
     id: &str,
     type_: &str,
     config: &serde_json::Value,
+    verification_credential: Option<&str>,
+    verification_namespace: Option<&str>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -530,11 +557,21 @@ pub async fn put_channel_instance(
                 }
                 .into());
             }
-            sqlx::query("UPDATE channel_instance SET config = $2 WHERE id = $1")
-                .bind(id)
-                .bind(config)
-                .execute(&mut *tx)
-                .await?;
+            // Both new columns are written every call, same cadence as
+            // `config` -- rotating a signing secret is "PUT again with the
+            // new verification_credential", never a separate rotate verb
+            // (unlike the machine-generated bearer credential, which has
+            // its own `rotate_channel_instance_credential`).
+            sqlx::query(
+                "UPDATE channel_instance SET config = $2, verification_credential = $3, \
+                 verification_namespace = $4 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(config)
+            .bind(verification_credential)
+            .bind(verification_namespace)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             Ok(ChannelInstancePutOutcome::Updated)
         }
@@ -542,13 +579,16 @@ pub async fn put_channel_instance(
             let credential = generate_credential();
             let hashed = hash_credential(&credential);
             sqlx::query(
-                "INSERT INTO channel_instance (id, type, config, credential_ref) \
-                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO channel_instance \
+                 (id, type, config, credential_ref, verification_credential, verification_namespace) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(id)
             .bind(type_)
             .bind(config)
             .bind(&hashed)
+            .bind(verification_credential)
+            .bind(verification_namespace)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -557,27 +597,48 @@ pub async fn put_channel_instance(
     }
 }
 
+type ChannelInstanceRow = (
+    String,
+    String,
+    serde_json::Value,
+    Option<String>,
+    Option<String>,
+);
+
+fn channel_instance_from_row(row: ChannelInstanceRow) -> ChannelInstance {
+    let (id, type_, config, verification_credential, verification_namespace) = row;
+    ChannelInstance {
+        id,
+        type_,
+        config,
+        verification_credential,
+        verification_namespace,
+    }
+}
+
+const CHANNEL_INSTANCE_COLUMNS: &str =
+    "id, type, config, verification_credential, verification_namespace";
+
 pub async fn get_channel_instance(
     pool: &PgPool,
     id: &str,
 ) -> anyhow::Result<Option<ChannelInstance>> {
-    let row: Option<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT id, type, config FROM channel_instance WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(id, type_, config)| ChannelInstance { id, type_, config }))
+    let row: Option<ChannelInstanceRow> = sqlx::query_as(&format!(
+        "SELECT {CHANNEL_INSTANCE_COLUMNS} FROM channel_instance WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(channel_instance_from_row))
 }
 
 pub async fn list_channel_instances(pool: &PgPool) -> anyhow::Result<Vec<ChannelInstance>> {
-    let rows: Vec<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT id, type, config FROM channel_instance ORDER BY id")
-            .fetch_all(pool)
-            .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, type_, config)| ChannelInstance { id, type_, config })
-        .collect())
+    let rows: Vec<ChannelInstanceRow> = sqlx::query_as(&format!(
+        "SELECT {CHANNEL_INSTANCE_COLUMNS} FROM channel_instance ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(channel_instance_from_row).collect())
 }
 
 /// Mints a fresh credential for an existing instance and stores its hash;

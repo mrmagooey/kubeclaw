@@ -88,6 +88,32 @@ async fn insert_channel(pool: &PgPool, id: &str, verification: &str) {
     .expect("insert channel_instance");
 }
 
+/// Risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-webhook.md, V9):
+/// like `insert_channel`, but for a `signed_webhook`-typed manifest, which
+/// (migration 0024's `channel_manifest_verification_config_check`) requires
+/// a non-null `verification_config`.
+async fn insert_signed_webhook_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
+         VALUES ($1, $2, 'brokered', 'signed_webhook', '{}'::jsonb, '{\"signature_header\": \"x-sig\"}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert signed_webhook channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
 async fn grant_role(
     pool: &PgPool,
     subject_kind: &str,
@@ -425,6 +451,73 @@ async fn the_same_wide_binding_on_a_verified_instance_is_not_capped() {
         .await
         .expect("authorize");
     assert_eq!(decision, Decision::Allow);
+}
+
+/// V9 (docs/specs/2026-10-01-v2-signed-webhook.md): a `signed_webhook`
+/// channel is NOT capped by the unverified ceiling -- same shape as
+/// `the_same_wide_binding_on_a_verified_instance_is_not_capped` above, but
+/// for the new scheme. Positive control for the cap itself, in the SAME
+/// test so it can't pass vacuously: a sibling `none`-verification channel,
+/// given the identical wide binding, IS still capped -- proving the
+/// allow-list widening is specific to `signed_webhook`, not a general
+/// loosening of the cap.
+#[tokio::test]
+async fn a_signed_webhook_channel_is_not_capped_while_a_sibling_none_channel_still_is() {
+    let (pool, _c) = test_pool().await;
+    let iris = insert_user(&pool, "iris").await;
+    grant_role(&pool, "user", &iris.0.to_string(), "invoke", "tool:*").await;
+
+    insert_signed_webhook_channel(&pool, "slack-verified").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "slack-verified",
+        "invoke",
+        "tool:*",
+    )
+    .await;
+    insert_channel(&pool, "irc-unverified", "none").await;
+    grant_role(
+        &pool,
+        "channel_instance",
+        "irc-unverified",
+        "invoke",
+        "tool:*",
+    )
+    .await;
+
+    let engine = SqlPolicyEngine::new(pool.clone());
+
+    let signed_webhook_decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(iris.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:b".to_string()),
+            channel: Some(ChannelInstanceId("slack-verified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    assert_eq!(
+        signed_webhook_decision,
+        Decision::Allow,
+        "a signed_webhook channel must not be capped by the unverified ceiling"
+    );
+
+    let none_decision = engine
+        .authorize(&AuthzRequest {
+            principal: PrincipalId(iris.0),
+            verb: Verb::Invoke,
+            resource: ResourceRef("tool:b".to_string()),
+            channel: Some(ChannelInstanceId("irc-unverified".to_string())),
+        })
+        .await
+        .expect("authorize");
+    match none_decision {
+        Decision::Deny { .. } => {}
+        Decision::Allow => panic!(
+            "a sibling `none`-verification channel with the identical wide binding must still be capped"
+        ),
+    }
 }
 
 /// U3: unwidened (freshly migrated) unverified-ceiling denies EVERYTHING

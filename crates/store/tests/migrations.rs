@@ -1382,3 +1382,132 @@ async fn migration_0020_backfills_allowed_entries_to_empty_for_a_preexisting_row
         "allowed_entries must be NOT NULL -- an UPDATE setting it to NULL must be rejected"
     );
 }
+
+/// Migration 0024 (risk 97 gap-closure, docs/specs/2026-10-01-v2-signed-
+/// webhook.md): `verification` widens to accept `signed_webhook` too, and
+/// the new `channel_manifest_verification_config_check` enforces
+/// `verification_config` is present IFF `verification = 'signed_webhook'`
+/// -- in both directions. Mutation that must make this test fail: drop
+/// `channel_manifest_verification_config_check` (or replace it with a
+/// one-directional check).
+#[tokio::test]
+async fn signed_webhook_verification_config_check_is_required_iff_the_scheme_is_signed_webhook() {
+    let (pool, _container) = test_pool().await;
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    // Positive control: signed_webhook WITH a config is accepted.
+    let ok = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification, verification_config)
+           VALUES ('chan-signed-ok', $1, 'brokered', 'signed_webhook', '{"signature_header": "x-sig"}'::jsonb)"#,
+    )
+    .bind(format!("ghcr.io/kubeclaw/chan-signed-ok@sha256:{real_digest}"))
+    .execute(&pool)
+    .await;
+    assert!(
+        ok.is_ok(),
+        "signed_webhook with a non-null verification_config must be accepted: {ok:?}"
+    );
+
+    // Negative: signed_webhook WITHOUT a config is rejected.
+    let missing_config = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('chan-signed-missing-config', $1, 'brokered', 'signed_webhook')"#,
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/chan-signed-missing-config@sha256:{real_digest}"
+    ))
+    .execute(&pool)
+    .await;
+    assert!(
+        missing_config.is_err(),
+        "signed_webhook with no verification_config must violate channel_manifest_verification_config_check"
+    );
+
+    // Negative: a non-signed_webhook scheme WITH a config is rejected (the
+    // CHECK's other direction -- config is forbidden everywhere else).
+    let unwanted_config = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification, verification_config)
+           VALUES ('chan-none-with-config', $1, 'brokered', 'none', '{"x": 1}'::jsonb)"#,
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/chan-none-with-config@sha256:{real_digest}"
+    ))
+    .execute(&pool)
+    .await;
+    assert!(
+        unwanted_config.is_err(),
+        "verification = 'none' with a non-null verification_config must violate channel_manifest_verification_config_check"
+    );
+
+    // Positive control, repeated for the ordinary schemes: `none` with NO
+    // config still works exactly as before 0024.
+    let none_ok = sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('chan-none-ok', $1, 'brokered', 'none')"#,
+    )
+    .bind(format!(
+        "ghcr.io/kubeclaw/chan-none-ok@sha256:{real_digest}"
+    ))
+    .execute(&pool)
+    .await;
+    assert!(
+        none_ok.is_ok(),
+        "verification = 'none' with no verification_config must still be accepted: {none_ok:?}"
+    );
+}
+
+/// Migration 0024, V20: `channel_instance_verification_credential_idx` is a
+/// PARTIAL unique index -- it rejects a second row naming an
+/// already-claimed `verification_credential`, but every row with a NULL
+/// `verification_credential` is exempt (the ordinary, non-signed_webhook
+/// case). Both checked directly against real Postgres, not just read off
+/// the migration file. Mutation that must make this test fail: drop
+/// `WHERE verification_credential IS NOT NULL` from the index (making it a
+/// plain unique index), or drop the index entirely.
+#[tokio::test]
+async fn channel_instance_verification_credential_idx_rejects_duplicates_and_allows_many_nulls() {
+    let (pool, _container) = test_pool().await;
+    let real_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('idx-chan', $1, 'brokered', 'none')"#,
+    )
+    .bind(format!("ghcr.io/kubeclaw/idx-chan@sha256:{real_digest}"))
+    .execute(&pool)
+    .await
+    .expect("seed channel_manifest");
+
+    // Positive control: many NULL verification_credential rows are all
+    // allowed -- the partial index does not apply to them at all.
+    for id in ["idx-null-1", "idx-null-2"] {
+        sqlx::query(
+            "INSERT INTO channel_instance (id, type, config) VALUES ($1, 'idx-chan', '{}'::jsonb)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("a NULL verification_credential row must be allowed: {e:?}"));
+    }
+
+    // The property under test: a second instance naming the SAME
+    // verification_credential is refused.
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, verification_credential) \
+         VALUES ('idx-claimed-1', 'idx-chan', '{}'::jsonb, 'shared-secret')",
+    )
+    .execute(&pool)
+    .await
+    .expect("the first claim of a verification_credential must succeed");
+
+    let dup = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, verification_credential) \
+         VALUES ('idx-claimed-2', 'idx-chan', '{}'::jsonb, 'shared-secret')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        dup.is_err(),
+        "a second instance naming an already-claimed verification_credential must violate the partial unique index"
+    );
+}

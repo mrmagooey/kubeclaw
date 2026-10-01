@@ -145,8 +145,15 @@ fn has_exact_grant(set: &PermissionSet, verb: Verb, resource: &str) -> bool {
 /// a hand-copied second definition would silently drift if a third
 /// verification method is ever added here without a corresponding edit
 /// there. Reused via `kubeclaw_policy::is_unverified`, not duplicated.
+///
+/// V9 (docs/specs/2026-10-01-v2-signed-webhook.md): `signed_webhook` joins
+/// `oidc_jwt`/`matrix_event` on the verified side of the allow-list --
+/// purely additive, same shape as adding `matrix_event` was.
 pub fn is_unverified(verification: Option<&str>) -> bool {
-    !matches!(verification, Some("oidc_jwt") | Some("matrix_event"))
+    !matches!(
+        verification,
+        Some("oidc_jwt") | Some("matrix_event") | Some("signed_webhook")
+    )
 }
 
 impl SqlPolicyEngine {
@@ -439,9 +446,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oidc_jwt_and_matrix_event_are_verified_none_and_missing_are_not() {
+    fn oidc_jwt_and_matrix_event_and_signed_webhook_are_verified_none_and_missing_are_not() {
         assert!(!is_unverified(Some("oidc_jwt")));
         assert!(!is_unverified(Some("matrix_event")));
+        assert!(!is_unverified(Some("signed_webhook")));
         assert!(is_unverified(Some("none")));
         assert!(is_unverified(None));
     }

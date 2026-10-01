@@ -604,6 +604,27 @@ async fn handle_inbound_body(
                 }
             }
         }
+        // ponytail: risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-
+        // webhook.md) -- Task 1 only adds the store/policy foundation
+        // (the variant, the migration, is_unverified's widened allow-
+        // list). The real pipeline (`auth::signed_webhook::
+        // verify_signed_webhook`, called from a dedicated arm here) is
+        // Task 5; until then this arm exists only so the match stays
+        // exhaustive, and fails closed exactly like `MatrixEvent`'s "no
+        // verifier configured" arm does.
+        kubeclaw_store::Verification::SignedWebhook => {
+            tracing::error!(
+                instance_id = %instance_id,
+                "rejecting turn: signed_webhook verification is not yet implemented"
+            );
+            reject(
+                &registry,
+                &instance_id,
+                &turn_id,
+                "this channel requires verified identity, which is not available",
+            );
+            return;
+        }
     };
 
     // M2d spec §3-§4 (M7): dedupe only after verification has succeeded --
@@ -864,6 +885,15 @@ fn dedupe_key(
                 Ok(Some(inbound.idempotency_key.clone()))
             }
         }
+        // ponytail: V16's real arm (`sha256_hex(verification_credential ‖
+        // signature)`) is Task 5 -- it needs the verified credential/
+        // signature this function's signature doesn't carry yet.
+        // Unreachable today for the same reason `MatrixEvent`'s doc
+        // comment above gives: `handle_inbound_body`'s own
+        // `SignedWebhook` arm fails closed before dedupe ever runs.
+        kubeclaw_store::Verification::SignedWebhook => Err(anyhow::anyhow!(
+            "signed_webhook dedupe is not implemented yet (Task 5)"
+        )),
     }
 }
 

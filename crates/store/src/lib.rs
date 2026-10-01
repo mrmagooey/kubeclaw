@@ -74,6 +74,13 @@ pub enum Verification {
     /// M2d's Matrix adapter (spec §4/M5): `signed_payload` is the Matrix
     /// event_id, verified by re-fetching the event from the homeserver.
     MatrixEvent,
+    /// Risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-webhook.md):
+    /// a shared-secret HMAC-SHA256 signature over the raw inbound
+    /// request, computed by the broker. Covers Slack/GitHub/Stripe-style
+    /// webhooks with no coordinator code change per vendor -- only
+    /// `channel_manifest.verification_config` + `channel_instance.
+    /// verification_credential`/`.verification_namespace` vary.
+    SignedWebhook,
 }
 
 impl Verification {
@@ -88,6 +95,7 @@ impl Verification {
             "none" => Ok(Self::None),
             "oidc_jwt" => Ok(Self::OidcJwt),
             "matrix_event" => Ok(Self::MatrixEvent),
+            "signed_webhook" => Ok(Self::SignedWebhook),
             other => anyhow::bail!("unrecognized channel_manifest.verification value: {other:?}"),
         }
     }
@@ -97,6 +105,7 @@ impl Verification {
             Self::None => "none",
             Self::OidcJwt => "oidc_jwt",
             Self::MatrixEvent => "matrix_event",
+            Self::SignedWebhook => "signed_webhook",
         }
     }
 }
@@ -128,4 +137,25 @@ pub async fn channel_verification(
         anyhow::anyhow!("no channel_manifest found for instance {channel_instance_id:?}")
     })?;
     Verification::from_db_str(&verification)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_webhook_round_trips_through_db_str() {
+        assert_eq!(
+            Verification::from_db_str("signed_webhook").unwrap(),
+            Verification::SignedWebhook
+        );
+        assert_eq!(Verification::SignedWebhook.as_db_str(), "signed_webhook");
+    }
+
+    #[test]
+    fn an_unrecognized_verification_value_still_fails_closed() {
+        // Positive control for the test above: the fail-closed `bail!` arm
+        // still exists and still rejects, now that a fourth real value exists.
+        assert!(Verification::from_db_str("something_else").is_err());
+    }
 }
