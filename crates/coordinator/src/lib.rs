@@ -16,6 +16,7 @@ pub mod net;
 pub mod quota;
 pub mod schedule;
 pub mod turn;
+pub mod workspace_frame;
 
 pub use admin::{router as admin_router, AdminState};
 pub use auth::{

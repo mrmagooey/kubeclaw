@@ -130,6 +130,23 @@ async fn main() -> anyhow::Result<()> {
             );
             return run_mint_workload_token(args);
         }
+        if cmd == "unpack-workspace" {
+            // A5: no database, no Kubernetes client, no network at all --
+            // this subcommand only ever reads stdin and writes to the
+            // directory it's given, matching the init container's own
+            // withheld-everything-else posture (no token, no env, no SA).
+            let dir = argv
+                .next()
+                .context("unpack-workspace requires a directory argument")?;
+            if argv.next().is_some() {
+                anyhow::bail!(
+                    "unpack-workspace takes exactly one argument (the directory), got extra \
+                     arguments"
+                );
+            }
+            let mut stdin = std::io::stdin();
+            return unpack_workspace(std::path::Path::new(&dir), &mut stdin);
+        }
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
@@ -193,6 +210,127 @@ fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------- unpack-workspace ----------
+
+/// The init container's own job (spec §4/A5): decode the frame stream
+/// already on stdin, validate it (`workspace_frame::decode_frames`
+/// does the length-bound/size/sha256 checks), write each file at
+/// `<dir>/<index>-<sha256[..16]>.<ext>` with mode 0444, then
+/// `<dir>/manifest.json` (also 0444) -- written LAST and atomically (via
+/// a temp file + rename), so a reader can never observe a manifest naming
+/// a file that isn't there yet. On ANY failure after `decode_frames`
+/// returns `Ok` -- a write/fchmod failure on attachment N, a path
+/// collision, a full `emptyDir` -- every path this call already created
+/// (including the manifest's own temp file) is best-effort removed before
+/// the error propagates, so a failed run normally leaves the directory
+/// exactly as it started, not a partial write. "Best-effort": a removal
+/// failure here is swallowed, not escalated -- the original error is
+/// already what gets reported, and this process is about to exit
+/// non-zero regardless. Pure over its two inputs (a directory and
+/// anything implementing `Read`), so the temp-dir tests below never
+/// touch real stdin.
+///
+/// Every attachment file is created with `create_new` (`O_CREAT|O_EXCL`),
+/// never `create`/`truncate` -- this refuses to follow an existing
+/// symlink or overwrite an existing file at the computed path, even
+/// though the filename is always derived from `index`+`sha256`+`ext`
+/// (never a header-supplied string) and the directory is a fresh
+/// `emptyDir` this process has not written into before.
+fn unpack_workspace(dir: &std::path::Path, input: &mut impl std::io::Read) -> anyhow::Result<()> {
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let decoded = kubeclaw_coordinator::workspace_frame::decode_frames(input)
+        .context("decoding attachment frame stream")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    // Every path created from here on is recorded in `written` as soon as
+    // `create_new` succeeds -- before `write_all`/`set_permissions` on
+    // that same file, so a failure on either of those still cleans up the
+    // half-written file it was about to fail on, not just the ones
+    // before it. The whole body runs as one `FnMut` closure purely so
+    // `written` can be populated incrementally and then swept on any
+    // `Err` without a second, parallel function signature to keep in
+    // sync.
+    let mut written: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> anyhow::Result<()> {
+        let mut manifest = Vec::new();
+        for (index, att) in decoded.iter().enumerate() {
+            let ext = kubeclaw_coordinator::workspace_frame::extension_for_mime(&att.mime);
+            let short_sha = &att.sha256[..att.sha256.len().min(16)];
+            let filename = format!("{index}-{short_sha}.{ext}");
+            let path = dir.join(&filename);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            written.push(path.clone());
+            file.write_all(&att.bytes)
+                .with_context(|| format!("writing {}", path.display()))?;
+            // fchmod on the open handle, not a path-based chmod -- no
+            // TOCTOU window, and tightens the file to read-only now that
+            // the tool container never needs to modify an attachment it
+            // was handed.
+            file.set_permissions(fs::Permissions::from_mode(0o444))
+                .with_context(|| format!("setting 0444 on {}", path.display()))?;
+            drop(file);
+            manifest.push(serde_json::json!({
+                "path": path.to_string_lossy(),
+                "mime": att.mime,
+                "size": att.bytes.len(),
+                "sha256": att.sha256,
+            }));
+        }
+
+        // Written last, and atomically: build the full manifest in a temp
+        // file first, chmod it (fchmod, same TOCTOU-free handle-based
+        // tightening as above), then rename it into place. `rename(2)`
+        // within the same directory/filesystem is atomic, so no reader of
+        // `manifest.json` can ever observe a partially-written file, and
+        // a process killed mid-write leaves only the (unreferenced) temp
+        // file behind, never a manifest.json claiming success.
+        let manifest_path = dir.join("manifest.json");
+        let tmp_path = dir.join(".manifest.json.tmp");
+        let mut tmp_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp_path)
+            .with_context(|| format!("creating {}", tmp_path.display()))?;
+        written.push(tmp_path.clone());
+        tmp_file
+            .write_all(&serde_json::to_vec(&manifest)?)
+            .with_context(|| format!("writing {}", tmp_path.display()))?;
+        tmp_file
+            .set_permissions(fs::Permissions::from_mode(0o444))
+            .with_context(|| format!("setting 0444 on {}", tmp_path.display()))?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, &manifest_path).with_context(|| {
+            format!(
+                "renaming {} to {}",
+                tmp_path.display(),
+                manifest_path.display()
+            )
+        })?;
+        // The rename succeeded: `tmp_path` no longer exists under that
+        // name (it's now the live `manifest.json`, which must NEVER be
+        // swept by the cleanup below). Drop it from the list, even though
+        // nothing after this point in the closure can fail.
+        written.pop();
+        Ok(())
+    })();
+
+    if result.is_err() {
+        for path in &written {
+            let _ = fs::remove_file(path);
+        }
+    }
+    result
+}
+
 async fn run_server() -> anyhow::Result<()> {
     // Validated FIRST, before any DB or network work (spec §8, D3): a
     // deployment configured with an unusable window should fail fast at
@@ -245,6 +383,7 @@ async fn run_server() -> anyhow::Result<()> {
         keyring.clone(),
         catalog.clone(),
         config.restricted_dns_ip.clone(),
+        config.workspace_init_image.clone(),
     ));
 
     // `AnthropicProvider` hardcodes the `/anthropic/v1/messages` suffix
@@ -529,6 +668,13 @@ struct SeedFixtureArgs {
     /// enough even though the JSON value itself may contain many.
     #[arg(long = "register-tool-resources")]
     register_tool_resources: Vec<String>,
+    /// Tool names (already named in a `--register-tool` entry) to mark
+    /// `needs_workspace = true` -- a separate flag rather than a third
+    /// `:`-delimited field on `--register-tool`, since only e2e
+    /// fixtures for THIS milestone need it and every existing
+    /// `--register-tool` caller is unaffected.
+    #[arg(long = "workspace-tool")]
+    workspace_tool: Vec<String>,
 }
 
 struct ParsedTool {
@@ -549,6 +695,33 @@ fn parse_register_tool(spec: &str) -> anyhow::Result<ParsedTool> {
         image: image.to_string(),
         credential_id: credential_id.to_string(),
     })
+}
+
+/// GATE8 debug: `--register-tool name:image:` (a trailing empty
+/// `credential_id`) is this fixture's sentinel for "this tool needs no
+/// credential" -- the first e2e tool (`tool-workspace-read`, docs/specs/
+/// 2026-09-30-v2-tool-attachments.md) that never calls the broker at all.
+/// Before this fix, that empty string was stored verbatim as the tool's
+/// ONE credential (`vec![""]`), not as "zero credentials" (`vec![]`) --
+/// indistinguishable, to every downstream reader of `tool_manifest.
+/// credentials`, from a tool that genuinely declares a credential whose id
+/// happens to be empty. `resolve_base_url_envs` (jobs/k8s.rs) then looks
+/// up `""` in the broker catalog on every dispatch, finds no entry (no
+/// catalog id is ever empty), and bails -- turning every call to such a
+/// tool into an opaque turn_error. The real admin `PUT /tool` route can
+/// never produce this: `admin::validation::unknown_credential_ids` already
+/// rejects any credential id absent from the catalog, including `""`,
+/// before the row is ever written -- this seed command is the only writer
+/// that bypasses that check (it talks to the database directly, gated
+/// behind `KUBECLAW_ALLOW_SEED_FIXTURE`). So the fix belongs here, not in
+/// production code: an empty `credential_id` means zero credentials, full
+/// stop.
+fn tool_manifest_credentials(credential_id: &str) -> Vec<String> {
+    if credential_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![credential_id.to_string()]
+    }
 }
 
 struct ParsedToolResources {
@@ -747,16 +920,42 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             .find(|r| r.name == tool.name)
             .map(|r| r.resources_json.as_str())
             .unwrap_or("{}");
+        // `--workspace-tool` (docs/specs/2026-09-30-v2-tool-attachments.md,
+        // task-5 fix round 1, finding 3): `needs_workspace` is bound
+        // explicitly on every seed, in BOTH directions, via `ON CONFLICT
+        // ... DO UPDATE` rather than a one-directional follow-up `UPDATE`
+        // after an `ON CONFLICT DO NOTHING` insert. The original shape
+        // could only ever flip a row to `true` and never back to `false`,
+        // so two e2e tests sharing one Postgres (`broker_and_coordinator`'s
+        // `OnceLock`) and reusing the SAME tool name with different
+        // `--workspace-tool` membership would leak whichever value ran
+        // first, regardless of libtest's run order. This upsert makes
+        // every seed call's own `needs_workspace` the ground truth for
+        // that name, independent of what any earlier seed call left
+        // behind.
+        let needs_workspace = args.workspace_tool.iter().any(|n| n == &tool.name);
+        // GATE8 fix-round review: also refresh `credentials` on conflict
+        // (mirroring the `capability_manifest` upsert a few blocks below,
+        // which already does `DO UPDATE SET endpoint = EXCLUDED.endpoint,
+        // hooks = EXCLUDED.hooks`), not just `needs_workspace`. Without
+        // this, a row poisoned by a pre-fix seed run -- or any future seed
+        // call that changes a tool's credential id across runs -- never
+        // self-heals when the (now-fixed) command re-seeds the same tool
+        // name; this debug session's own `tool_workspace_read`/`_plain`
+        // rows needed a manual `UPDATE` to clear exactly because of this
+        // gap.
         sqlx::query(
             "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, false) \
-             ON CONFLICT (name) DO NOTHING",
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6) \
+             ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
+             credentials = EXCLUDED.credentials",
         )
         .bind(&tool.name)
         .bind(&tool.image)
         .bind(format!("e2e fixture tool {}", tool.name))
-        .bind(vec![tool.credential_id.clone()])
+        .bind(tool_manifest_credentials(&tool.credential_id))
         .bind(resources_json)
+        .bind(needs_workspace)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
@@ -774,9 +973,25 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // One hop: `invoke` on `credential:<id>` for every credential a
     // GRANTED tool's matching --register-tool declares (M2a spec §5.4's
     // stated equivalence between "who can use the tool" and "who can
-    // spend the credential it needs").
+    // spend the credential it needs"). GATE8 debug: skipped when the tool
+    // has no credential -- granting `credential:` (an empty resource
+    // name) is not merely useless, it is actively harmful: `grant_resource`
+    // also widens the GLOBAL `unverified-ceiling` role with whatever
+    // resource it is given, and `credential:` fails
+    // `kubeclaw_store::rbac::valid_resource_string` (empty name), so this
+    // seed command would otherwise permanently poison that one shared row
+    // for every later test in the same database that fetches and
+    // re-submits `unverified-ceiling`'s permission set (its own
+    // GET-then-PUT admin round trip then fails with "not a valid resource
+    // string" for a reason that has nothing to do with what that test is
+    // checking). GATE8 fix-round review: "has no credential" is tested via
+    // `tool_manifest_credentials` itself (the same function whose own
+    // empty-vec result is what makes granting pointless), not a second,
+    // independent `.is_empty()` spelling of the same concept -- one place
+    // defines what "no credential" means for this seed command.
     for tool in &register_tools {
-        if args.grant_tool.iter().any(|t| t == &tool.name) {
+        let has_credential = !tool_manifest_credentials(&tool.credential_id).is_empty();
+        if args.grant_tool.iter().any(|t| t == &tool.name) && has_credential {
             grant_resource(
                 &mut tx,
                 &args.channel_instance_id,
@@ -928,6 +1143,29 @@ mod tests {
         assert!(parse_register_tool("name:image-no-credential").is_err());
     }
 
+    // GATE8 debug regression: an empty credential_id (`--register-tool
+    // name:image:`, the "no credential" sentinel) must store zero
+    // credentials, never `vec![""]` -- `resolve_base_url_envs`
+    // (jobs/k8s.rs) looks up every entry in `tool_manifest.credentials`
+    // against the broker catalog and bails if any id is absent, and no
+    // catalog id is ever empty. Mutation that must make this fail:
+    // `vec![credential_id.to_string()]` unconditionally (the pre-fix
+    // shape).
+    #[test]
+    fn tool_manifest_credentials_treats_an_empty_credential_id_as_zero_credentials() {
+        assert_eq!(tool_manifest_credentials(""), Vec::<String>::new());
+    }
+
+    // Positive control for the above: a real credential id is still
+    // carried through as the tool's one credential, unchanged.
+    #[test]
+    fn tool_manifest_credentials_keeps_a_real_credential_id() {
+        assert_eq!(
+            tool_manifest_credentials("echo-passthrough"),
+            vec!["echo-passthrough".to_string()]
+        );
+    }
+
     #[test]
     fn parse_register_tool_resources_splits_name_first_and_keeps_the_json_value_verbatim() {
         let parsed = parse_register_tool_resources(r#"oom_http_get:{"limits":{"memory":"16Mi"}}"#)
@@ -1041,5 +1279,159 @@ mod tests {
         assert!(GRPC_HTTP2_KEEPALIVE_INTERVAL > std::time::Duration::ZERO);
         assert!(GRPC_HTTP2_KEEPALIVE_TIMEOUT > std::time::Duration::ZERO);
         assert!(GRPC_TCP_KEEPALIVE > std::time::Duration::ZERO);
+    }
+
+    use kubeclaw_coordinator::workspace_frame::encode_frames;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
+
+    #[test]
+    fn unpack_workspace_writes_exactly_the_decoded_files_and_a_matching_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = (sha256_hex(b"aaa"), "image/png".to_string(), b"aaa".to_vec());
+        let b = (
+            sha256_hex(b"bbbbb"),
+            "audio/wav".to_string(),
+            b"bbbbb".to_vec(),
+        );
+        let encoded = encode_frames(&[a.clone(), b.clone()]);
+
+        unpack_workspace(dir.path(), &mut &encoded[..]).expect("valid stream unpacks");
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.as_array().unwrap().len(), 2);
+        assert_eq!(manifest[0]["sha256"], serde_json::json!(a.0));
+        assert_eq!(manifest[0]["mime"], serde_json::json!("image/png"));
+        assert_eq!(manifest[1]["sha256"], serde_json::json!(b.0));
+
+        let written_0 = std::fs::read(dir.path().join(format!("0-{}.png", &a.0[..16]))).unwrap();
+        assert_eq!(written_0, a.2);
+        let written_1 = std::fs::read(dir.path().join(format!("1-{}.wav", &b.0[..16]))).unwrap();
+        assert_eq!(written_1, b.2);
+
+        // No leftover temp file from the manifest's temp+rename step.
+        assert!(!dir.path().join(".manifest.json.tmp").exists());
+    }
+
+    /// Positive control: zero attachments is a valid, successful run --
+    /// an absent-looking directory still gets a `manifest.json` of `[]`.
+    #[test]
+    fn unpack_workspace_with_zero_attachments_writes_an_empty_manifest_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        unpack_workspace(dir.path(), &mut &b""[..]).expect("empty stream is a valid run");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest, serde_json::json!([]));
+    }
+
+    #[test]
+    fn unpack_workspace_rejects_a_corrupted_stream_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"abc".to_vec();
+        let sha = sha256_hex(&bytes);
+        let mut encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0xFF;
+
+        let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
+        // `{err}`/`err.to_string()` only renders the outermost `.context(..)`
+        // message ("decoding attachment frame stream"); `{err:#}` renders
+        // the full `anyhow` chain, which is where "sha256 mismatch" lives.
+        assert!(format!("{err:#}").to_lowercase().contains("sha256"));
+        // Nothing partial was left behind: decode_frames fails before
+        // unpack_workspace ever calls fs::write for ANY file (the whole
+        // stream decodes first).
+        assert!(!dir.path().join("manifest.json").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unpack_workspace_writes_files_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"xyz".to_vec();
+        let sha = sha256_hex(&bytes);
+        let encoded = encode_frames(&[(sha.clone(), "image/png".to_string(), bytes)]);
+        unpack_workspace(dir.path(), &mut &encoded[..]).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join(format!("0-{}.png", &sha[..16])))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o444);
+        let manifest_mode = std::fs::metadata(dir.path().join("manifest.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(manifest_mode & 0o777, 0o444);
+    }
+
+    /// `create_new` means a pre-existing file at the computed path (here,
+    /// simulated by a symlink pointing somewhere this test does not
+    /// control) is refused rather than followed or overwritten.
+    #[test]
+    fn unpack_workspace_refuses_to_follow_a_pre_existing_symlink_at_the_target_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"xyz".to_vec();
+        let sha = sha256_hex(&bytes);
+        let target_name = format!("0-{}.png", &sha[..16]);
+        std::os::unix::fs::symlink("/nonexistent-elsewhere", dir.path().join(&target_name))
+            .unwrap();
+        let encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
+        assert!(!dir.path().join("manifest.json").exists());
+        // The symlink itself must be untouched (still a symlink, never
+        // replaced by a regular file).
+        assert!(std::fs::symlink_metadata(dir.path().join(&target_name))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = err;
+    }
+
+    /// Follow-up fix: a failure on the SECOND attachment (after the first
+    /// has already been written successfully) must clean up the first
+    /// attachment's file too, not just avoid writing a manifest -- a
+    /// failed run leaves the directory as it started, not a partial
+    /// write. Triggers the failure by pre-creating a file at the second
+    /// attachment's own generated path, so its `create_new` fails exactly
+    /// like a real collision would.
+    #[test]
+    fn unpack_workspace_cleans_up_an_already_written_file_when_a_later_attachment_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = (sha256_hex(b"aaa"), "image/png".to_string(), b"aaa".to_vec());
+        let b = (
+            sha256_hex(b"bbbbb"),
+            "audio/wav".to_string(),
+            b"bbbbb".to_vec(),
+        );
+        let second_path = dir.path().join(format!("1-{}.wav", &b.0[..16]));
+        std::fs::write(&second_path, b"pre-existing").unwrap();
+
+        let encoded = encode_frames(&[a.clone(), b.clone()]);
+        let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
+        assert!(format!("{err:#}").contains("creating"));
+
+        let first_path = dir.path().join(format!("0-{}.png", &a.0[..16]));
+        assert!(
+            !first_path.exists(),
+            "the first attachment, already written before the second one failed, must be \
+             cleaned up"
+        );
+        assert!(!dir.path().join("manifest.json").exists());
+        assert!(!dir.path().join(".manifest.json.tmp").exists());
+        // The pre-existing file at the second path is untouched -- it was
+        // never in `written` (its own `create_new` is what failed), so
+        // cleanup must never remove a path this call didn't itself create.
+        assert_eq!(std::fs::read(&second_path).unwrap(), b"pre-existing");
     }
 }

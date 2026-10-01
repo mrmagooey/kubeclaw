@@ -7,6 +7,7 @@ NAMESPACE="kubeclaw-e2e"
 BROKER_CRATE_DIR="crates/broker"
 COORDINATOR_CRATE_DIR="crates/coordinator"
 TOOL_CRATE_DIR="reference/tool-http-get"
+TOOL_WORKSPACE_READ_CRATE_DIR="reference/tool-workspace-read"
 FAKE_LLM_CRATE_DIR="reference/fake-llm"
 CAPABILITY_CRATE_DIR="reference/capability-echo"
 CHANNEL_WEB_CRATE_DIR="reference/channel-web"
@@ -73,6 +74,13 @@ fi
 # e2e/tests/support/mod.rs's `resolve_registry_digest_ref`.
 docker tag tool-http-get:e2e "${REGISTRY_IP}:80/tool-http-get:e2e"
 docker push "${REGISTRY_IP}:80/tool-http-get:e2e"
+
+# reference/tool-workspace-read (docs/specs/2026-09-30-v2-tool-attachments.md):
+# never needs a real digest the way tool-http-get's own A20 test does --
+# built straight into minikube's docker daemon and run with
+# imagePullPolicy: Never, the same local-image treatment as
+# fake-llm:e2e/capability-echo:e2e below.
+docker build -t tool-workspace-read:e2e -f "${REPO_ROOT}/${TOOL_WORKSPACE_READ_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_WORKSPACE_READ_CRATE_DIR}"
 
 docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
 docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"

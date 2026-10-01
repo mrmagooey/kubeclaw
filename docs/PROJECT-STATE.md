@@ -93,6 +93,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (admin batch 2)** | Authorization-audit read surface (`GET /admin/audit/authz`, `kubeclaw-admin audit authz`); user disable/enable enforced on every auth path (policy chokepoint, login refusal without an enumeration oracle, DB-anchored session revocation) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (unverified ceiling, D4)** | Architecture spec §4.5's "restricted ceiling" for `verification: 'none'` channels, enforced at `authorize()` via a new per-install `unverified-ceiling` role (`docs/specs/2026-09-29-v2-unverified-ceiling.md`) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (broker WebSocket, D3)** | Architecture spec §5.1's WebSocket upgrade stamping: an opt-in `websocket: true` Host catalog entry gets its credential stamped on the handshake, then becomes an idle-timed, per-entry-capped byte pipe (`docs/specs/2026-09-30-v2-broker-websocket.md`); the plain proxy path now strips hop-by-hop headers and refuses a leaked `101` | **Merged to `v2`** (2026-09-30) |
+| **Gap closure (tool attachments)** | `/workspace` materialisation for tool Jobs, closing PROJECT-STATE risk 83: a coordinator-owned `kubeclaw-workspace-init` container pushes the current turn's owned attachments over the same `Api::attach` primitive that feeds the main container's stdin, gated on the existing `needs_workspace` manifest flag, capped at 8 files / 20 MiB (`docs/specs/2026-09-30-v2-tool-attachments.md`) | **Merged to `v2`** (2026-09-30) |
 
 ### Current numbers
 
@@ -204,6 +205,22 @@ Plus a follow-up that shaped the whole security design:
   `default-features = false` + ring and adds a coordinator test asserting
   that exactly one provider reaches each release binary. Workspace tests
   could not catch this, because every test installs a provider first.
+- **Gate: tool attachments (2026-10-01, `gap/tool-attachments` @ `b5771b86`):**
+  **1417 workspace tests** pass across 98 binaries, 0 failing and 2
+  ignored. **80 e2e tests** across 22 suites (plus the 3 `#[ignore]`d
+  install mutation checks), all passing on a fresh cluster. Newly added:
+  4 `attachments` workspace-tool tests (an exact sha256 round trip,
+  no-attachment and no-`needs_workspace` controls, and a broken init image
+  failing only that tool call) plus 2 `install_render` image-equality
+  guards. The first gate (`0ab70858`) failed 6 tests. The e2e-only
+  `seed-e2e-fixture` stored an empty credential id as `[""]`, so dispatch
+  failed with "no catalog entry", and it granted `credential:` into the
+  global `unverified-ceiling` role, which broke `registry_authz_dod` and
+  `unverified_ceiling`. Production was never affected, because the admin
+  API already rejects both inputs. The fix is `b5771b86`. Follow-up
+  `8ecd7643` makes the seed upsert refresh credentials. It was verified by
+  rerunning `attachments`, `registry_authz_dod`, `unverified_ceiling` and
+  `turn` on the gate cluster (all passed).
 
 ---
 
@@ -1016,10 +1033,13 @@ Limits added, and where:
 82. **Channel-declared mime is not sniffed (R2).** A channel can label bytes
     wrongly; the consumers (Anthropic's API, the MCP capability) reject
     malformed content themselves. Same trust boundary T1 already has for text.
-83. **Tools see no attachments (R3).** `/workspace` materialisation for tool
-    Jobs is unbuilt — a tool simply never receives an attached file. A new
-    injection mechanism (an init container, or a per-turn volume) is a
-    separate design.
+83. **RESOLVED.** `/workspace` materialisation for tool Jobs is now
+    built (`docs/specs/2026-09-30-v2-tool-attachments.md`): a
+    coordinator-owned init container pushes the current turn's owned
+    attachments over the same `Api::attach` primitive that feeds the
+    main container's stdin, gated on the existing `needs_workspace`
+    manifest flag, with no NetworkPolicy change. See risks 98-100 below
+    for what it accepts.
 84. **No upload quota (R4).** Uploads are size-capped, not quota-metered. A
     misbehaving authenticated channel can fill the `blob` table until the
     orphan sweep reclaims it an hour later.
@@ -1166,6 +1186,52 @@ installed as the process default, if one is, falling back to a fresh
 `ring` provider only if none is (`client_config_from_roots`) -- avoids a
 startup panic from calling `rustls::ClientConfig::builder()` directly in
 a workspace that links both `ring` and `aws-lc-rs` transitively.
+
+### From the tool attachments gap-closure milestone, `docs/specs/2026-09-30-v2-tool-attachments.md` §8
+
+98. **The new workspace caps can block a legitimate multi-file message
+    (R98).** `WORKSPACE_MAX_ATTACHMENTS = 8` / `WORKSPACE_MAX_BYTES = 20
+    MiB` mean a user sharing several full-resolution photos in one
+    message can exceed the byte cap with as few as 4-5 files, well under
+    the file-count cap — only the specific tool call fails; the LLM and
+    `on_attachment` paths for the same message are unaffected. A
+    deliberate, medium-confidence trade-off; tune later if real usage
+    shows this binds often.
+99. **The workspace init container's image is the coordinator's own
+    (R99).** It runs inside an untrusted-adjacent T3-labelled pod with no
+    secret, no service-account token, and no network reachability at
+    all. If its `args` were ever misconfigured to omit the
+    `unpack-workspace` subcommand, the full coordinator server binary
+    would attempt to start inside that pod — a hang/crash bounded by the
+    Job's own timeout, never a credential leak. Mitigated by a unit test
+    pinning the exact `args` the Job spec builder emits.
+100. **The init-container feed has its own timeout; a never-scheduled
+    pod does not (R100).** The new `WORKSPACE_FEED_TIMEOUT` bounds the
+    attach-and-feed step itself; a pod Kubernetes never schedules at all
+    is still bounded only by the existing per-attempt outer timeout, the
+    same as the main container's own wait today — no worse than existing
+    behavior, not independently tunable.
+
+**Note — `wait_for_pod`'s own error posture is unchanged.** The new
+per-call opaque-error handling (R-TA4, `docs/specs/
+2026-09-30-v2-tool-attachments.md` §11) applies only to the new
+workspace-prep path (`wait_for_init_container`, `WORKSPACE_FEED_TIMEOUT`,
+the init-container feed). The main container's own `wait_for_pod` keeps
+its pre-existing posture: an error there is still `?`-propagated out of
+the attempt as a turn-ending failure, exactly as before this milestone —
+nothing about this feature widened or narrowed that boundary.
+
+**Note — the e2e forced-failure test adds wall-clock to the gate, not
+just a test count.** `e2e/tests/attachments.rs`'s
+`a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_completes`
+forces its failure by swapping the cluster-wide
+`KUBECLAW_WORKSPACE_INIT_IMAGE` and restarting `deployment/coordinator`
+(`set_workspace_init_image`), then restores the real image and restarts
+again via a `Drop` guard (`WorkspaceInitImageGuard`) before any other
+test can observe the broken value — two full coordinator rollouts beyond
+what any other single test in the suite needs, each waited out to
+stability. Expect this one test to add noticeably more wall-clock to a
+full e2e run than its position in the test count would suggest.
 
 ### Matrix bot provisioning runbook (M16)
 
@@ -1663,6 +1729,67 @@ the schema-level gate, a 5-header allow-list (not the full header set)
 relaying a `101` response, the `exempt` resolve-policy parameter, and
 test-only dial access moved behind a `websocket::test_support` wrapper
 module with `dial_upstream` staying `pub(crate)`.
+
+### 5j. Tool attachments — `/workspace` materialisation, gap closure
+
+`docs/specs/2026-09-30-v2-tool-attachments.md` (STATUS: IMPLEMENTED
+2026-09-30), closing PROJECT-STATE risk 83: architecture spec §6.5
+promised "Tools get their attachments materialised as files under
+`/workspace`," but nothing ever wrote into the `emptyDir`
+`K8sJobRunner::build_job_spec` already mounted there for a
+`needs_workspace: true` tool — a tool simply never received an attached
+file.
+
+Shipped as a new, coordinator-owned init container,
+`kubeclaw-workspace-init` (the coordinator's own release image, running
+a new `unpack-workspace` subcommand), added to a tool Job's
+`initContainers` only when `needs_workspace: true` *and* the current
+turn's `owned_blobs` is non-empty — the Job spec is byte-identical to
+today in every other case. The coordinator pushes the current turn's
+owned attachments into it over the same `Api::attach` primitive that
+already feeds the main "tool" container's stdin (never a network pull
+from inside the pod — no NetworkPolicy change), using a new shared wire
+format (`workspace_frame`, one frame per attachment, sha256-verified on
+decode) that both the encoder (`jobs::k8s`) and the decoder
+(`unpack-workspace`) import from a single module so the two ends cannot
+drift. The init container writes `<workspace>/attachments/<index>-
+<sha8>.<ext>` per file plus a `manifest.json` describing them, all mode
+`0444`, and either fails closed before a byte reaches the main container
+(Kubernetes guarantees init containers run to completion before any main
+container starts) or doesn't start the attempt at all. Capped at
+`WORKSPACE_MAX_ATTACHMENTS = 8` files / `WORKSPACE_MAX_BYTES = 20 MiB`,
+enforced in the coordinator before any Job is created, with a
+model-visible message naming the breached limit's own value. A
+workspace-prep failure (init-container error, feed timeout, a real
+non-zero exit) fails only that tool call with an opaque or ordinary tool
+error; the turn otherwise continues. A `needs_workspace: true` tool's
+description gains one fixed, model-facing sentence so the model knows it
+can read the current message's attachments. See §4's new "From the tool
+attachments gap-closure milestone" accepted risks (98-100) for what this
+does not close.
+
+Files touched: `crates/coordinator/src/workspace_frame.rs` (new),
+`crates/coordinator/src/turn/workspace.rs` (new), `crates/coordinator/
+src/jobs/{k8s.rs,fake.rs,mod.rs}`, `crates/coordinator/src/bin/
+kubeclaw-coordinator.rs` (new `unpack-workspace` subcommand),
+`crates/coordinator/src/turn/{mod.rs,tools.rs}`, `crates/coordinator/
+src/config.rs` (new `KUBECLAW_WORKSPACE_INIT_IMAGE`), `deploy/base/
+coordinator.yaml`, `deploy/overlays/production/kustomization.yaml` (A14's
+`replacements` entry), `reference/tool-workspace-read` (new),
+`reference/fake-llm` (CALL_TOOL precedence, R-TA7), `e2e/tests/
+{attachments.rs,install_render.rs}`, plus this file and the spec above.
+
+Deviations from the design, and why — see the spec's own
+"Implementation deltas" section (§11): the two caps are defined once in
+`workspace_frame` rather than `turn/workspace.rs` (R-TA2); the init
+container has an explicit, fixed `resources` stanza, `requests == limits`
+(R-TA3); a workspace-prep failure is a per-call opaque error, not a
+turn-ending one, and `wait_for_pod`'s own pre-existing turn-ending
+posture is unchanged (R-TA4); the e2e forced-failure test exercises the
+real-exit-code `"tool exited ..."` path rather than the literal opaque
+sentence, which is unit-covered instead (R-TA5/R-TA6); and `fake-llm`'s
+`CALL_TOOL:` directive now scans ahead of its image-echo shortcut
+(R-TA7).
 
 ---
 

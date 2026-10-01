@@ -9,7 +9,7 @@
 
 use super::{
     credential_ids, tail, JobResult, JobRunner, ToolInvocation, ToolManifestRow,
-    TOOL_TOKEN_MOUNT_PATH,
+    WorkspaceAttachment, TOOL_TOKEN_MOUNT_PATH,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -31,6 +31,14 @@ use tokio::time::{sleep, timeout};
 /// than relying on either alone.
 const TIMEOUT_SLACK: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// A11: bounds the attach+feed step for the workspace init container
+/// specifically, independent of the per-attempt outer timeout -- a
+/// hang here (as opposed to Kubernetes simply never scheduling the
+/// pod, still bounded only by the outer timeout, unchanged) gets its
+/// own clearly-attributable failure rather than silently consuming the
+/// whole attempt's budget.
+const WORKSPACE_FEED_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Whether this Pod's tool container has genuinely started running (or ran
 /// and finished), as opposed to never having started at all.
@@ -68,6 +76,162 @@ fn terminated_exit(pod: &k8s_openapi::api::core::v1::Pod) -> Option<(i32, Option
         .and_then(|cs| cs.state.as_ref())
         .and_then(|s| s.terminated.as_ref())
         .map(|t| (t.exit_code, t.reason.clone()))
+}
+
+/// Looks up `name` in `status.initContainerStatuses` -- the init
+/// equivalent of `container_statuses[0]` above, but by NAME rather than
+/// position, since a pod may one day carry more than one init
+/// container (today it carries at most this one).
+fn init_container_status<'a>(
+    pod: &'a k8s_openapi::api::core::v1::Pod,
+    name: &str,
+) -> Option<&'a k8s_openapi::api::core::v1::ContainerStatus> {
+    pod.status
+        .as_ref()?
+        .init_container_statuses
+        .as_ref()?
+        .iter()
+        .find(|cs| cs.name == name)
+}
+
+/// True once `name` has reached `Running` -- the point at which
+/// `attach_and_feed_stdin` can succeed (a blocking stdin read in the
+/// container's own process simply blocks until a client attaches,
+/// per the coherence review's verified kube-rs/kubelet semantics).
+fn init_container_running(pod: &k8s_openapi::api::core::v1::Pod, name: &str) -> bool {
+    init_container_status(pod, name)
+        .and_then(|cs| cs.state.as_ref())
+        .is_some_and(|s| s.running.is_some())
+}
+
+/// `Some((exit_code, reason))` once `name` has a `terminated` state --
+/// UNLIKE `container_has_really_run`'s `started_at` discriminator, this
+/// does NOT distinguish a synthetic "killed before it ever ran" state
+/// from a genuine run-then-exit: for the init-container wait (A11,
+/// r2 concern 1), BOTH mean "this is never going to reach Running," so
+/// both must fail fast rather than loop out the full outer timeout.
+fn init_container_terminated(
+    pod: &k8s_openapi::api::core::v1::Pod,
+    name: &str,
+) -> Option<(i32, Option<String>)> {
+    init_container_status(pod, name)?
+        .state
+        .as_ref()?
+        .terminated
+        .as_ref()
+        .map(|t| (t.exit_code, t.reason.clone()))
+}
+
+/// The result of waiting for the workspace init container: either it
+/// reached `Running` (ready to attach-and-feed), or it reached
+/// `Terminated` before ever running -- a fast-fail case this wait exists
+/// specifically to distinguish from "still starting."
+enum InitWait {
+    Running(String),
+    Terminated {
+        pod_name: String,
+        exit_code: i32,
+        reason: Option<String>,
+    },
+}
+
+/// The result of waiting for the Job's pod, post-feed (final-review
+/// finding 1): either the main "tool" container reached `Running`
+/// (ready to attach-and-feed, the ordinary case), or the workspace init
+/// container was observed `Terminated` with a NON-ZERO exit AFTER it had
+/// already been successfully fed -- e.g. an OS/fs-level fault inside
+/// `unpack-workspace` after accepting the stream. Distinct from the two
+/// cases `feed_workspace`/`wait_for_init_container` already fast-fail
+/// (Terminated-before-Running, or the feed itself timing out/erroring):
+/// this one happens strictly after `feed_workspace` already returned
+/// success, at which point the main container's own `container_statuses`
+/// (what the pre-existing wait loop matches on) has nothing to match --
+/// without this, the pod would silently poll until the full outer
+/// per-attempt timeout elapsed and surface as an unattributable
+/// `JobResult::Timeout` instead of the real init-container exit/log.
+enum PodWait {
+    Running(String),
+    InitFailedAfterFeed {
+        pod_name: String,
+        exit_code: i32,
+        reason: Option<String>,
+    },
+}
+
+/// Pure classification for `wait_for_pod`'s polling loop, split out for
+/// testability exactly like `container_has_really_run`/`terminated_exit`
+/// above: `Ok(None)` means "keep polling" (the common case); `Ok(Some(_))`
+/// is a terminal `PodWait` the loop should return immediately;
+/// `Err` only if a terminal state was reached but the pod inexplicably
+/// has no name (mirrors the pre-existing `.context("pod had no name")`
+/// behavior for the Running case, now shared with the new
+/// `InitFailedAfterFeed` case).
+///
+/// A Terminated init container with exit code `0` (success) is NOT a
+/// terminal state here -- it's the expected, ordinary outcome of a
+/// successful feed while the main container is still waiting on init
+/// containers to finish, so this function falls through to "keep
+/// polling" for it, exactly as it did before this init-container check
+/// existed at all.
+fn classify_pod_wait(
+    pod: &k8s_openapi::api::core::v1::Pod,
+    init_container_name: &str,
+) -> anyhow::Result<Option<PodWait>> {
+    let phase = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.clone())
+        .unwrap_or_default();
+    // Task 10 fix, found by actually running this against a live
+    // cluster: a Pod stuck `Pending` on a stuck image pull doesn't
+    // always stay `Pending` until this runner's own outer timeout --
+    // Kubernetes' own `activeDeadlineSeconds` (set in `build_job_spec`,
+    // deliberately shorter than this runner's outer timeout; see
+    // `TIMEOUT_SLACK`'s doc comment) kills the Job first, flipping the
+    // Pod straight to `Failed` with no container ever having run. This
+    // runner would then attach to a Pod with nothing to attach to, and
+    // the apiserver answers the WebSocket upgrade with a bare `500
+    // Internal Server Error` -- surfacing as an ordinary attach failure
+    // instead of the `Timeout` this scenario actually is.
+    //
+    // The subtlety, observed directly on a live cluster: a container
+    // killed before it ever started still gets a SYNTHETIC `terminated`
+    // state, so testing `terminated.is_some()` does not exclude it. The
+    // real transition is
+    //
+    //     phase=Failed started=false state={"terminated":{
+    //       "exitCode":137,"finishedAt":null,"startedAt":null,
+    //       "reason":"ContainerStatusUnknown",
+    //       "message":"The container could not be located when
+    //                  the pod was terminated"}}
+    //
+    // visible for well under a second before the Pod is deleted
+    // outright, which is why a slow poll never sees it and this failed
+    // intermittently. `started_at` is the honest discriminator and the
+    // one used here: a container that genuinely ran always carries one,
+    // and a container killed before it started never does. Preferred
+    // over matching `reason == "ContainerStatusUnknown"`, which is a
+    // Kubernetes implementation detail rather than a contract.
+    //
+    // Keeping a killed-before-it-ever-ran Pod indistinguishable from one
+    // still stuck `Pending` means both fall through to `run()`'s own
+    // outer `tokio::time::timeout`, exactly as `run_and_collect`'s doc
+    // comment already promises.
+    if phase == "Running" || container_has_really_run(pod) {
+        let name = pod.metadata.name.clone().context("pod had no name")?;
+        return Ok(Some(PodWait::Running(name)));
+    }
+    if let Some((exit_code, reason)) = init_container_terminated(pod, init_container_name) {
+        if exit_code != 0 {
+            let name = pod.metadata.name.clone().context("pod had no name")?;
+            return Ok(Some(PodWait::InitFailedAfterFeed {
+                pod_name: name,
+                exit_code,
+                reason,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// For each credential the tool declares, look up its catalog entry and
@@ -170,6 +334,11 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
+// ponytail: 9 positional args is the honest shape of "every distinct
+// per-call input this JSON needs" -- a params struct would just move the
+// same 9 fields one level out with no behavior change; revisit if a tenth
+// shows up.
+#[allow(clippy::too_many_arguments)]
 pub fn build_job_spec(
     namespace: &str,
     job_id: &str,
@@ -195,6 +364,19 @@ pub fn build_job_spec(
     // cannot resolve names via kube-dns cannot discover this address any
     // other way.
     dns_ip: &str,
+    // A14: threaded like dns_ip -- the coordinator's own image
+    // reference for the new init container (A5). Unused when
+    // `workspace_attachments_total_bytes` is None, so a tool with no
+    // attachments this call never references it.
+    workspace_init_image: &str,
+    // A7: None when this call has nothing to deliver (no attachments,
+    // or needs_workspace: false) -- the Job spec is then
+    // byte-identical to today, no initContainers key, no sizeLimit.
+    // Some(total) is the SUMMED DECODED byte size of every attachment
+    // this call will feed (already capped by
+    // turn::workspace::build_workspace_attachments before this is
+    // ever called).
+    workspace_attachments_total_bytes: Option<u64>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = job_name(&tool.name, &inv.turn_id, job_id);
 
@@ -215,8 +397,57 @@ pub fn build_job_spec(
         "subPath": "token",
         "readOnly": true
     })];
+    let mut init_containers: Vec<serde_json::Value> = Vec::new();
     if tool.needs_workspace {
-        volumes.push(serde_json::json!({ "name": "workspace", "emptyDir": {} }));
+        let mut workspace_volume = serde_json::json!({ "name": "workspace", "emptyDir": {} });
+        if let Some(total_bytes) = workspace_attachments_total_bytes {
+            // A7: a backstop, not the authoritative bound -- the
+            // coordinator's own pre-Job cap (WORKSPACE_MAX_BYTES) is
+            // what's actually enforced before any byte is sent; this
+            // is kubelet's own periodic eviction check, insurance on
+            // top.
+            const SIZE_LIMIT_HEADROOM_BYTES: u64 = 1024 * 1024;
+            workspace_volume["emptyDir"]["sizeLimit"] =
+                serde_json::json!((total_bytes + SIZE_LIMIT_HEADROOM_BYTES).to_string());
+            // R-TA3 (task-2-quality-review.md finding 1): requests == limits
+            // on both fields so this container can never downgrade a tool
+            // pod's QoS class. Kubernetes computes QoS over EVERY container
+            // in the pod, init containers included -- `Guaranteed` requires
+            // every one of them to set equal cpu+memory requests/limits. A
+            // tool whose own `resources` are deliberately set for
+            // `Guaranteed` QoS (the only documented way in this codebase to
+            // protect a workload from eviction under memory pressure --
+            // e2e/manifests/conduit.yaml's own comment) would otherwise be
+            // silently downgraded to `Burstable` the moment this init
+            // container is added. Fixed, not derived from `tool.resources`:
+            // this container's own workload (decode a stream the
+            // coordinator already caps at WORKSPACE_MAX_BYTES, plus a fixed
+            // coordinator-binary footprint) has nothing to do with whatever
+            // the tool itself declares.
+            const WORKSPACE_INIT_CPU: &str = "200m";
+            const WORKSPACE_INIT_MEMORY: &str = "128Mi";
+            init_containers.push(serde_json::json!({
+                "name": super::WORKSPACE_INIT_CONTAINER_NAME,
+                "image": workspace_init_image,
+                "args": ["unpack-workspace", format!("{}/attachments", inv.workspace)],
+                "stdin": true,
+                "stdinOnce": true,
+                "tty": false,
+                "securityContext": {
+                    "readOnlyRootFilesystem": true,
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": { "drop": ["ALL"] }
+                },
+                "resources": {
+                    "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
+                    "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
+                },
+                "volumeMounts": [
+                    { "name": "workspace", "mountPath": inv.workspace }
+                ]
+            }));
+        }
+        volumes.push(workspace_volume);
         volume_mounts.push(serde_json::json!({ "name": "workspace", "mountPath": inv.workspace }));
     }
 
@@ -224,6 +455,46 @@ pub fn build_job_spec(
         .iter()
         .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
         .collect();
+
+    let mut pod_spec = serde_json::json!({
+        "automountServiceAccountToken": false,
+        "restartPolicy": "Never",
+        "dnsPolicy": "None",
+        "dnsConfig": { "nameservers": [dns_ip] },
+        "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": 65532,
+            "runAsGroup": 65532,
+            // Must equal runAsUser/runAsGroup: this is what
+            // lets the non-root container actually read the
+            // root:root-owned Secret volume mounted below (see
+            // the token volume's comment).
+            "fsGroup": 65532,
+            "seccompProfile": { "type": "RuntimeDefault" }
+        },
+        "containers": [{
+            "name": super::TOOL_CONTAINER_NAME,
+            "image": tool.image,
+            "stdin": true,
+            "stdinOnce": true,
+            "tty": false,
+            "env": env,
+            "resources": tool.resources,
+            "securityContext": {
+                "readOnlyRootFilesystem": true,
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] }
+            },
+            "volumeMounts": volume_mounts
+        }],
+        "volumes": volumes
+    });
+    // Omit the key entirely when there's nothing to add: an explicit
+    // empty Vec would still serialize as "initContainers": [], which is
+    // NOT byte-identical to today's spec (A7's explicit requirement).
+    if !init_containers.is_empty() {
+        pod_spec["initContainers"] = serde_json::json!(init_containers);
+    }
 
     let job_json = serde_json::json!({
         "apiVersion": "batch/v1",
@@ -249,39 +520,7 @@ pub fn build_job_spec(
                         "kubeclaw.io/tool": tool.name
                     }
                 },
-                "spec": {
-                    "automountServiceAccountToken": false,
-                    "restartPolicy": "Never",
-                    "dnsPolicy": "None",
-                    "dnsConfig": { "nameservers": [dns_ip] },
-                    "securityContext": {
-                        "runAsNonRoot": true,
-                        "runAsUser": 65532,
-                        "runAsGroup": 65532,
-                        // Must equal runAsUser/runAsGroup: this is what
-                        // lets the non-root container actually read the
-                        // root:root-owned Secret volume mounted below (see
-                        // the token volume's comment).
-                        "fsGroup": 65532,
-                        "seccompProfile": { "type": "RuntimeDefault" }
-                    },
-                    "containers": [{
-                        "name": "tool",
-                        "image": tool.image,
-                        "stdin": true,
-                        "stdinOnce": true,
-                        "tty": false,
-                        "env": env,
-                        "resources": tool.resources,
-                        "securityContext": {
-                            "readOnlyRootFilesystem": true,
-                            "allowPrivilegeEscalation": false,
-                            "capabilities": { "drop": ["ALL"] }
-                        },
-                        "volumeMounts": volume_mounts
-                    }],
-                    "volumes": volumes
-                }
+                "spec": pod_spec
             }
         }
     });
@@ -330,6 +569,35 @@ fn interpret_completion(
             exit_code: 0,
             stderr_tail,
         },
+    }
+}
+
+/// R-TA4: the fixed, opaque `JobResult` for a workspace-prep failure
+/// that has no real container exit code to report -- `wait_for_init_
+/// container` itself erroring, `WORKSPACE_FEED_TIMEOUT` elapsing, or
+/// `attach_and_feed_stdin` failing outright (the init container's own
+/// `Terminated` state is handled separately in `feed_workspace`, via
+/// `interpret_completion`, since that DOES have a real exit code/log).
+/// `exit_code: 1` is a fixed placeholder, matching A6's `"tool exited
+/// N: <stderr tail>"` shape with this opaque text standing in for the
+/// stderr tail. The real cause is Debug-escaped to the server log here,
+/// never shown to the model.
+fn workspace_failed(
+    job_name: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    cause: anyhow::Error,
+) -> JobResult {
+    tracing::error!(
+        job = %job_name,
+        tool = %tool.name,
+        turn_id = %inv.turn_id,
+        error = ?cause,
+        "preparing the tool's workspace failed"
+    );
+    JobResult::Error {
+        exit_code: 1,
+        stderr_tail: "the tool's workspace could not be prepared".to_string(),
     }
 }
 
@@ -382,6 +650,10 @@ pub struct K8sJobRunner {
     /// `dns_ip` parameter doc comment for why every tool Job needs this
     /// pinned rather than discovered.
     dns_ip: String,
+    /// A14: the coordinator's own image reference for the init
+    /// container `build_job_spec` adds (A5) -- see
+    /// `CoordinatorConfig::workspace_init_image`'s doc comment.
+    workspace_init_image: String,
 }
 
 impl K8sJobRunner {
@@ -391,6 +663,7 @@ impl K8sJobRunner {
         keyring: KeyRing,
         catalog: Catalog,
         dns_ip: String,
+        workspace_init_image: String,
     ) -> Self {
         K8sJobRunner {
             client,
@@ -398,6 +671,7 @@ impl K8sJobRunner {
             keyring,
             catalog,
             dns_ip,
+            workspace_init_image,
         }
     }
 
@@ -406,6 +680,7 @@ impl K8sJobRunner {
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult> {
         let job_id = uuid::Uuid::new_v4().to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
@@ -451,6 +726,7 @@ impl K8sJobRunner {
         };
 
         let base_url_envs = resolve_base_url_envs(&self.catalog, tool)?;
+        let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
         let job_spec = build_job_spec(
             &self.namespace,
             &job_id,
@@ -459,6 +735,12 @@ impl K8sJobRunner {
             &secret_name,
             &base_url_envs,
             &self.dns_ip,
+            &self.workspace_init_image,
+            if attachments.is_empty() {
+                None
+            } else {
+                Some(total_bytes)
+            },
         )?;
         let job_name = job_spec
             .metadata
@@ -470,7 +752,8 @@ impl K8sJobRunner {
             .context("creating tool Job")?;
         guard.job_name = Some(job_name.clone());
 
-        self.run_and_collect(&job_name, inv).await
+        self.run_and_collect(&job_name, tool, inv, attachments)
+            .await
     }
 
     /// Waits for the Job's pod to exist and start, attaches to feed it the
@@ -484,11 +767,60 @@ impl K8sJobRunner {
     async fn run_and_collect(
         &self,
         job_name: &str,
+        tool: &ToolManifestRow,
         inv: &ToolInvocation,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-        let pod_name = self.wait_for_pod(&pods, job_name).await?;
-        self.attach_and_feed_stdin(&pods, &pod_name, inv).await?;
+
+        if !attachments.is_empty() {
+            if let Some(failure) = self
+                .feed_workspace(&pods, job_name, tool, inv, attachments)
+                .await
+            {
+                return Ok(failure);
+            }
+        }
+
+        let pod_name = match self.wait_for_pod(&pods, job_name).await? {
+            PodWait::Running(name) => name,
+            // Final-review finding 1: the init container was already fed
+            // successfully (we're past `feed_workspace`'s own return) but
+            // then exited non-zero before the main container ever
+            // started -- fail fast with its real exit code/log instead
+            // of letting the main-container wait below poll out the full
+            // outer timeout with nothing to match.
+            PodWait::InitFailedAfterFeed {
+                pod_name,
+                exit_code,
+                reason,
+            } => {
+                let log = self
+                    .fetch_container_log(&pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
+                    .await;
+                tracing::error!(
+                    job = %job_name,
+                    tool = %tool.name,
+                    turn_id = %inv.turn_id,
+                    exit_code,
+                    reason = ?reason,
+                    "workspace init container exited non-zero after a successful feed"
+                );
+                return Ok(interpret_completion(
+                    exit_code,
+                    reason.as_deref(),
+                    &log,
+                    &log,
+                ));
+            }
+        };
+        self.attach_and_feed_stdin(
+            &pods,
+            &pod_name,
+            super::TOOL_CONTAINER_NAME,
+            &serde_json::to_vec(inv)?,
+        )
+        .await?;
         let (exit_code, reason) = self.wait_for_exit_code(&pods, &pod_name).await?;
         let output = self.fetch_output(&pods, &pod_name).await;
         Ok(interpret_completion(
@@ -499,85 +831,223 @@ impl K8sJobRunner {
         ))
     }
 
-    async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<String> {
+    /// R-TA4 (fix round 1): pushes this call's attachments into the
+    /// workspace init container. Returns `None` on success (continue to
+    /// the main container above, unchanged); `Some(JobResult::Error)` on
+    /// ANY workspace-prep failure -- `wait_for_init_container` itself
+    /// erroring (a "waiting" error, e.g. the apiserver list call
+    /// failing), `WORKSPACE_FEED_TIMEOUT` elapsing, or
+    /// `attach_and_feed_stdin` erroring outright.
+    ///
+    /// Before this fix, the timeout/feed-error path propagated via a
+    /// bare `?`/`??`, which `run_and_collect`'s caller chain
+    /// (`attempt` -> `run()` -> `run_one_tool_call`'s own `?`) turned
+    /// into a TURN-ending error -- directly against A6's "fails that
+    /// tool call" requirement. Returning `Ok(failure)` here instead
+    /// means the caller never sees an `Err` for this step at all: the
+    /// turn loop treats it as an ordinary tool result, exactly as A6
+    /// requires, and unlike the pre-existing main-container
+    /// attach/timeout path below `feed_workspace`'s call site
+    /// (deliberately left unchanged -- a `?` there still ends the whole
+    /// turn, same as before this fix). The Job is still reaped
+    /// regardless of which branch returns, since `JobCleanupGuard`
+    /// (`attempt`, `Drop`-based) doesn't care how `run_and_collect`
+    /// resolves.
+    ///
+    /// The init container reaching `Terminated` is handled inline here,
+    /// unchanged from before this fix: it already returns its own
+    /// `JobResult::Error` (the real exit code and log tail, via
+    /// `interpret_completion`) without ever propagating a bare `?`, so it
+    /// already satisfied this same "fail only this call" property --
+    /// this fix only had to catch the paths that didn't.
+    async fn feed_workspace(
+        &self,
+        pods: &Api<Pod>,
+        job_name: &str,
+        tool: &ToolManifestRow,
+        inv: &ToolInvocation,
+        attachments: &[WorkspaceAttachment],
+    ) -> Option<JobResult> {
+        let init_wait = match self.wait_for_init_container(pods, job_name).await {
+            Ok(w) => w,
+            Err(e) => return Some(workspace_failed(job_name, tool, inv, e)),
+        };
+        let pod_name = match init_wait {
+            InitWait::Terminated {
+                pod_name,
+                exit_code,
+                reason,
+            } => {
+                let log = self
+                    .fetch_container_log(pods, &pod_name, super::WORKSPACE_INIT_CONTAINER_NAME)
+                    .await;
+                tracing::error!(
+                    job = %job_name,
+                    tool = %tool.name,
+                    turn_id = %inv.turn_id,
+                    exit_code,
+                    reason = ?reason,
+                    "workspace init container terminated before it ever ran"
+                );
+                return Some(interpret_completion(
+                    exit_code,
+                    reason.as_deref(),
+                    &log,
+                    &log,
+                ));
+            }
+            InitWait::Running(pod_name) => pod_name,
+        };
+
+        let payload = crate::workspace_frame::encode_frames(
+            &attachments
+                .iter()
+                .map(|a| (a.sha256.clone(), a.mime.clone(), a.bytes.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let feed_err = match timeout(
+            WORKSPACE_FEED_TIMEOUT,
+            self.attach_and_feed_stdin(
+                pods,
+                &pod_name,
+                super::WORKSPACE_INIT_CONTAINER_NAME,
+                &payload,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(_elapsed) => Some(anyhow::anyhow!(
+                "feeding the workspace init container timed out after {WORKSPACE_FEED_TIMEOUT:?}"
+            )),
+        };
+        if let Some(e) = feed_err {
+            return Some(workspace_failed(job_name, tool, inv, e));
+        }
+
+        // A8: one line per successful materialisation -- job, tool,
+        // turn, count, total bytes, sha256 list (never content).
+        tracing::info!(
+            job = %job_name,
+            tool = %tool.name,
+            turn_id = %inv.turn_id,
+            count = attachments.len(),
+            total_bytes = attachments.iter().map(|a| a.bytes.len()).sum::<usize>(),
+            shas = ?attachments.iter().map(|a| a.sha256.clone()).collect::<Vec<_>>(),
+            "materialized attachments into tool workspace"
+        );
+        None
+    }
+
+    /// Polls until `WORKSPACE_INIT_CONTAINER_NAME` is either Running
+    /// (ready to attach-and-feed) or Terminated (A11/r2 concern 1: a
+    /// bad image digest, a `CreateContainerConfigError`, or the binary
+    /// crashing on startup -- fails fast here rather than leaving the
+    /// outer `wait_for_pod`/outer-timeout path to eventually time the
+    /// whole attempt out with no diagnosable reason).
+    async fn wait_for_init_container(
+        &self,
+        pods: &Api<Pod>,
+        job_name: &str,
+    ) -> anyhow::Result<InitWait> {
         loop {
             let list = pods
                 .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
                 .await?;
             if let Some(pod) = list.items.into_iter().next() {
-                let phase = pod
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.phase.clone())
-                    .unwrap_or_default();
-                // Task 10 fix, found by actually running this against a live
-                // cluster: a Pod stuck `Pending` on a stuck image pull
-                // doesn't always stay `Pending` until this runner's own
-                // outer timeout -- Kubernetes' own `activeDeadlineSeconds`
-                // (set in `build_job_spec`, deliberately shorter than this
-                // runner's outer timeout; see `TIMEOUT_SLACK`'s doc comment)
-                // kills the Job first, flipping the Pod straight to `Failed`
-                // with no container ever having run. This runner would then
-                // attach to a Pod with nothing to attach to, and the
-                // apiserver answers the WebSocket upgrade with a bare
-                // `500 Internal Server Error` -- surfacing as an ordinary
-                // attach failure instead of the `Timeout` this scenario
-                // actually is.
-                //
-                // The subtlety, observed directly on a live cluster: a
-                // container killed before it ever started still gets a
-                // SYNTHETIC `terminated` state, so testing `terminated
-                // .is_some()` does not exclude it. The real transition is
-                //
-                //     phase=Failed started=false state={"terminated":{
-                //       "exitCode":137,"finishedAt":null,"startedAt":null,
-                //       "reason":"ContainerStatusUnknown",
-                //       "message":"The container could not be located when
-                //                  the pod was terminated"}}
-                //
-                // visible for well under a second before the Pod is deleted
-                // outright, which is why a slow poll never sees it and this
-                // failed intermittently. `started_at` is the honest
-                // discriminator and the one used here: a container that
-                // genuinely ran always carries one, and a container killed
-                // before it started never does. Preferred over matching
-                // `reason == "ContainerStatusUnknown"`, which is a
-                // Kubernetes implementation detail rather than a contract.
-                //
-                // Keeping a killed-before-it-ever-ran Pod indistinguishable
-                // from one still stuck `Pending` means both fall through to
-                // `run()`'s own outer `tokio::time::timeout`, exactly as
-                // `run_and_collect`'s doc comment already promises.
-                let container_ran = container_has_really_run(&pod);
-                if phase == "Running" || container_ran {
-                    return pod.metadata.name.context("pod had no name");
+                let pod_name = pod.metadata.name.clone();
+                if let Some((exit_code, reason)) =
+                    init_container_terminated(&pod, super::WORKSPACE_INIT_CONTAINER_NAME)
+                {
+                    return Ok(InitWait::Terminated {
+                        pod_name: pod_name.context("pod had no name")?,
+                        exit_code,
+                        reason,
+                    });
+                }
+                if init_container_running(&pod, super::WORKSPACE_INIT_CONTAINER_NAME) {
+                    return Ok(InitWait::Running(pod_name.context("pod had no name")?));
                 }
             }
             sleep(POLL_INTERVAL).await;
         }
     }
 
-    /// Feeds the invocation JSON to the tool over its Job pod's stdin via
-    /// `Api::attach` — the only Kubernetes primitive that can write to a
-    /// running container's stdin at all. Does not read the attach stream's
-    /// own stdout/stderr back; see `fetch_output`'s doc comment for why.
+    /// `pods/log` scoped to one named container -- `fetch_output`'s
+    /// existing call has no `container` set at all, which only works
+    /// because today it is always called on a single-container pod; a
+    /// failed init container needs ITS OWN log, not whatever
+    /// `LogParams::default()` happens to pick once two containers exist.
+    async fn fetch_container_log(
+        &self,
+        pods: &Api<Pod>,
+        pod_name: &str,
+        container: &str,
+    ) -> String {
+        pods.logs(
+            pod_name,
+            &LogParams {
+                container: Some(container.to_string()),
+                ..LogParams::default()
+            },
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Polls until the main "tool" container reaches `Running`, OR
+    /// (final-review finding 1) the workspace init container is observed
+    /// `Terminated` with a non-zero exit AFTER a successful feed --
+    /// see `classify_pod_wait`, which this loop delegates every decision
+    /// to, and `PodWait`'s own doc comment for why the second case needs
+    /// catching here at all.
+    async fn wait_for_pod(&self, pods: &Api<Pod>, job_name: &str) -> anyhow::Result<PodWait> {
+        loop {
+            let list = pods
+                .list(&kube::api::ListParams::default().labels(&format!("job-name={job_name}")))
+                .await?;
+            if let Some(pod) = list.items.into_iter().next() {
+                if let Some(outcome) =
+                    classify_pod_wait(&pod, super::WORKSPACE_INIT_CONTAINER_NAME)?
+                {
+                    return Ok(outcome);
+                }
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Feeds `bytes` to `container`'s stdin over `Api::attach` -- the
+    /// only Kubernetes primitive that can write to a running
+    /// container's stdin at all. `container` is explicit (A11): kube-rs
+    /// (`AttachParams.container`) only auto-resolves when there is
+    /// exactly ONE entry in `pod.spec.containers` -- it never looks at
+    /// `initContainers` -- so a pod now carrying both the main "tool"
+    /// container and (when attachments exist) the init container needs
+    /// this named explicitly for either. Does not read the attach
+    /// stream's own stdout/stderr back; see `fetch_output`'s doc
+    /// comment for why.
     async fn attach_and_feed_stdin(
         &self,
         pods: &Api<Pod>,
         pod_name: &str,
-        inv: &ToolInvocation,
+        container: &str,
+        bytes: &[u8],
     ) -> anyhow::Result<()> {
         let mut attached = pods
-            .attach(pod_name, &AttachParams::default().stdin(true))
+            .attach(
+                pod_name,
+                &AttachParams::default().container(container).stdin(true),
+            )
             .await
-            .context("attaching to tool pod")?;
+            .with_context(|| format!("attaching to container '{container}'"))?;
 
-        let invocation_bytes = serde_json::to_vec(inv)?;
         if let Some(mut stdin) = attached.stdin() {
             stdin
-                .write_all(&invocation_bytes)
+                .write_all(bytes)
                 .await
-                .context("writing invocation to tool stdin")?;
+                .with_context(|| format!("writing to container '{container}' stdin"))?;
             // Dropping the handle closes the write half, signalling EOF —
             // the tool contract expects exactly one JSON object on stdin,
             // never a stream it has to know when to stop reading.
@@ -631,10 +1101,11 @@ impl JobRunner for K8sJobRunner {
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult> {
         let overall = timeout(
             Duration::from_secs(tool.timeout_seconds as u64) + TIMEOUT_SLACK,
-            self.attempt(tool, inv, principal),
+            self.attempt(tool, inv, principal, attachments),
         )
         .await;
         match overall {
@@ -691,6 +1162,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -716,6 +1189,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -752,6 +1227,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -781,6 +1258,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -847,6 +1326,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -873,6 +1354,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -893,6 +1376,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -901,6 +1386,197 @@ mod spec_tests {
         assert!(!mounts
             .iter()
             .any(|m| m["mountPath"] == serde_json::json!("/workspace")));
+    }
+
+    #[test]
+    fn needs_workspace_true_with_attachments_adds_the_hardened_init_container() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        // Mirrors real production shape (`turn/mod.rs`'s
+        // `workspace: format!("/workspace/{}", ctx.turn_id.0)`), not the
+        // bare "/workspace" the shared `invocation()` fixture uses for
+        // every other test in this module -- this is the one test that
+        // asserts the exact turn-scoped init-container path (A5), so it
+        // needs a turn-scoped `workspace` to assert against.
+        let mut inv = invocation();
+        inv.workspace = format!("/workspace/{}", inv.turn_id);
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &inv,
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            Some(1024),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let init_containers = v["spec"]["template"]["spec"]["initContainers"]
+            .as_array()
+            .expect("initContainers must be present when attachments exist");
+        assert_eq!(init_containers.len(), 1);
+        let init = &init_containers[0];
+        assert_eq!(init["name"], serde_json::json!("kubeclaw-workspace-init"));
+        assert_eq!(init["image"], serde_json::json!("kubeclaw-coordinator:e2e"));
+        assert_eq!(
+            init["args"],
+            serde_json::json!(["unpack-workspace", "/workspace/turn-00000001/attachments"])
+        );
+        assert_eq!(
+            init["securityContext"]["readOnlyRootFilesystem"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            init["securityContext"]["allowPrivilegeEscalation"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            init["securityContext"]["capabilities"]["drop"],
+            serde_json::json!(["ALL"])
+        );
+        // R-TA3: requests == limits on both cpu and memory, so this
+        // container can never downgrade a tool pod's QoS class away from
+        // `Guaranteed` (Kubernetes computes QoS over every container in
+        // the pod, init containers included).
+        assert_eq!(
+            init["resources"]["requests"]["cpu"],
+            serde_json::json!("200m")
+        );
+        assert_eq!(
+            init["resources"]["requests"]["memory"],
+            serde_json::json!("128Mi")
+        );
+        assert_eq!(
+            init["resources"]["limits"]["cpu"],
+            serde_json::json!("200m")
+        );
+        assert_eq!(
+            init["resources"]["limits"]["memory"],
+            serde_json::json!("128Mi")
+        );
+        let mounts = init["volumeMounts"].as_array().unwrap();
+        assert_eq!(
+            mounts.len(),
+            1,
+            "no token mount, no base_url_envs mount on the init container"
+        );
+        assert_eq!(
+            mounts[0]["mountPath"],
+            serde_json::json!("/workspace/turn-00000001")
+        );
+
+        let volumes = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let workspace_vol = volumes
+            .iter()
+            .find(|vo| vo["name"] == serde_json::json!("workspace"))
+            .unwrap();
+        assert_eq!(
+            workspace_vol["emptyDir"]["sizeLimit"],
+            serde_json::json!((1024 + 1024 * 1024).to_string())
+        );
+    }
+
+    /// A6/A7: the actual regression guard -- today's two existing tests
+    /// (`needs_workspace_true_mounts_an_emptydir_at_workspace`,
+    /// `needs_workspace_false_mounts_no_workspace_volume`) never
+    /// exercised "needs_workspace: true AND no attachments this call"
+    /// at all. This is the common case for any workspace tool called
+    /// on a turn with no attachments, and it must be byte-identical to
+    /// today: no initContainers key, no sizeLimit.
+    #[test]
+    fn needs_workspace_true_with_no_attachments_adds_no_init_container_and_no_size_limit() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert!(
+            v["spec"]["template"]["spec"]["initContainers"].is_null(),
+            "no attachments this call must mean no initContainers at all"
+        );
+        let volumes = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let workspace_vol = volumes
+            .iter()
+            .find(|vo| vo["name"] == serde_json::json!("workspace"))
+            .unwrap();
+        assert!(
+            workspace_vol["emptyDir"].get("sizeLimit").is_none(),
+            "no sizeLimit without attachments -- byte-identical to today's plain emptyDir: {{}}"
+        );
+    }
+
+    /// NetworkPolicy regression guard (A1): adding the init container
+    /// must never change the pod's own selector-relevant labels,
+    /// serviceAccount posture, or DNS pinning -- re-run the EXISTING
+    /// assertions these other tests already make, now against a spec
+    /// that also carries the init container.
+    #[test]
+    fn the_init_container_changes_nothing_about_the_pods_networkpolicy_selectors() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            Some(1024),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let pod_spec = &v["spec"]["template"]["spec"];
+        let labels = v["spec"]["template"]["metadata"]["labels"].clone();
+        assert_eq!(labels["kubeclaw.io/workload"], serde_json::json!("true"));
+        assert_eq!(labels["kubeclaw.io/tier"], serde_json::json!("t3"));
+        assert_eq!(
+            pod_spec["automountServiceAccountToken"],
+            serde_json::json!(false)
+        );
+        assert_eq!(pod_spec["dnsPolicy"], serde_json::json!("None"));
+        assert_eq!(
+            pod_spec["dnsConfig"]["nameservers"],
+            serde_json::json!(["10.96.0.53"])
+        );
+    }
+
+    /// R99 guard: pin the exact args so a future refactor can't
+    /// accidentally drop the subcommand and start the full coordinator
+    /// server inside this pod.
+    #[test]
+    fn the_init_container_always_runs_the_unpack_workspace_subcommand_not_the_bare_binary() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            Some(1),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let init = &v["spec"]["template"]["spec"]["initContainers"][0];
+        let args = init["args"].as_array().unwrap();
+        assert_eq!(args[0], serde_json::json!("unpack-workspace"));
     }
 
     #[test]
@@ -922,6 +1598,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -952,6 +1630,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -973,6 +1653,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -994,6 +1676,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1176,6 +1860,321 @@ mod spec_tests {
         );
     }
 
+    /// A11/r2 concern 1: the discriminator `wait_for_init_container`
+    /// polls against. A still-Running init container is the ordinary
+    /// "ready to attach and feed" state.
+    #[test]
+    fn a_running_init_container_is_running_not_terminated() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": true,
+                    "state": {"running": {"startedAt": "2026-09-30T10:00:00Z"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            None
+        );
+    }
+
+    /// A11/r2 concern 1, the fast-fail case this wait exists for: a bad
+    /// image digest, a `CreateContainerConfigError`, or the
+    /// `unpack-workspace` binary crashing on startup all surface as the
+    /// init container reaching `terminated` before the coordinator ever
+    /// gets to attach. UNLIKE `container_has_really_run`'s `started_at`
+    /// discriminator, this must NOT distinguish a synthetic
+    /// "killed before it ever ran" terminated state from a genuine
+    /// run-then-exit -- both mean "never going to reach Running," so
+    /// both must fast-fail here rather than loop out the full outer
+    /// timeout.
+    #[test]
+    fn a_terminated_init_container_is_not_running_and_its_exit_is_reported() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 1,
+                        "startedAt": null,
+                        "finishedAt": null,
+                        "reason": "CreateContainerConfigError",
+                        "message": "bad image digest"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            Some((1, Some("CreateContainerConfigError".to_string())))
+        );
+    }
+
+    /// A still-waiting init container (the common case this wait polls
+    /// through, e.g. an image pull in progress) must not be mistaken for
+    /// either Running or Terminated.
+    #[test]
+    fn a_waiting_init_container_is_neither_running_nor_terminated() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"waiting": {"reason": "ImagePullBackOff"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            None
+        );
+    }
+
+    /// Looked up by NAME, not position: a pod's `initContainerStatuses`
+    /// entry for a different container must never be mistaken for this
+    /// one's state.
+    #[test]
+    fn init_container_status_is_looked_up_by_name_not_position() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "some-other-init-container",
+                    "image": "other:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": true,
+                    "state": {"running": {"startedAt": "2026-09-30T10:00:00Z"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            None
+        );
+    }
+
+    /// Fix round 1 (task-3-spec-review.md finding 3): a Terminated state
+    /// with `exitCode: 0` must still be reported as Terminated (and not
+    /// mistaken for Running) -- the spec review notes this specific race
+    /// (the init container reaching EOF/exit 0 before the coordinator
+    /// ever observes it Running) is believed unreachable in practice
+    /// (`unpack-workspace` blocks on a stdin read only the coordinator's
+    /// own attach can satisfy), but the discriminator itself must not
+    /// special-case exit code -- `init_container_terminated` reports
+    /// whatever exit code the state carries, zero included.
+    #[test]
+    fn a_terminated_init_container_with_exit_code_zero_is_still_terminated() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 0,
+                        "startedAt": null,
+                        "finishedAt": "2026-09-30T10:00:01Z",
+                        "reason": "Completed"
+                    }}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            Some((0, Some("Completed".to_string())))
+        );
+    }
+
+    /// Fix round 1 (task-3-spec-review.md finding 3): the "not yet
+    /// present" case -- a freshly-created Pod whose status hasn't been
+    /// populated with `initContainerStatuses` at all yet (as opposed to
+    /// an entry existing in a `waiting` state). `wait_for_init_container`
+    /// must keep polling here, not panic or misclassify.
+    #[test]
+    fn a_pod_with_no_init_container_statuses_yet_is_neither_running_nor_terminated() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "status": {
+                "phase": "Pending"
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(!init_container_running(&pod, "kubeclaw-workspace-init"));
+        assert_eq!(
+            init_container_terminated(&pod, "kubeclaw-workspace-init"),
+            None
+        );
+    }
+
+    /// Final-review finding 1: the actual regression guard. The init
+    /// container was fed successfully and later exits non-zero (e.g. an
+    /// OS/fs-level fault inside `unpack-workspace`) WHILE the main "tool"
+    /// container is still `Waiting: PodInitializing` -- before this fix,
+    /// `classify_pod_wait`'s predecessor logic only recognized the main
+    /// container's own state, so this fixture would have fallen through
+    /// to "keep polling" forever (until the outer per-attempt timeout).
+    /// `classify_pod_wait` must instead classify this as
+    /// `InitFailedAfterFeed`, carrying the init container's real exit
+    /// code/reason.
+    #[test]
+    fn classify_pod_wait_fast_fails_on_a_post_feed_non_zero_init_exit() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "kubeclaw-tool-abc-1" },
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 1,
+                        "startedAt": "2026-09-30T10:00:00Z",
+                        "finishedAt": "2026-09-30T10:00:01Z",
+                        "reason": "Error",
+                        "message": "failed to write attachment: no space left on device"
+                    }}
+                }],
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"waiting": {"reason": "PodInitializing"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        let outcome = classify_pod_wait(&pod, "kubeclaw-workspace-init")
+            .expect("classification must not error")
+            .expect(
+                "a post-feed non-zero init exit must be a terminal outcome, not 'keep polling'",
+            );
+        match outcome {
+            PodWait::InitFailedAfterFeed {
+                pod_name,
+                exit_code,
+                reason,
+            } => {
+                assert_eq!(pod_name, "kubeclaw-tool-abc-1");
+                assert_eq!(exit_code, 1);
+                assert_eq!(reason, Some("Error".to_string()));
+            }
+            PodWait::Running(_) => panic!("must not be classified as Running"),
+        }
+    }
+
+    /// Positive control for the test above: a Terminated init container
+    /// with exit code `0` (the expected success case for a feed that
+    /// completed before the main container started) must NOT be a
+    /// terminal outcome -- the loop must keep polling for the main
+    /// container, exactly as before this fix.
+    #[test]
+    fn classify_pod_wait_keeps_polling_on_a_post_feed_zero_init_exit() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "kubeclaw-tool-abc-1" },
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{
+                    "name": "kubeclaw-workspace-init",
+                    "image": "kubeclaw-coordinator:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"terminated": {
+                        "exitCode": 0,
+                        "startedAt": "2026-09-30T10:00:00Z",
+                        "finishedAt": "2026-09-30T10:00:01Z",
+                        "reason": "Completed"
+                    }}
+                }],
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "started": false,
+                    "state": {"waiting": {"reason": "PodInitializing"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        assert!(classify_pod_wait(&pod, "kubeclaw-workspace-init")
+            .expect("classification must not error")
+            .is_none());
+    }
+
+    /// Positive control: the ordinary success path (main container
+    /// Running, no attachments/init container involved at all) must
+    /// still classify as `Running`, unaffected by this fix.
+    #[test]
+    fn classify_pod_wait_recognizes_the_main_container_running_with_no_init_container_at_all() {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "kubeclaw-tool-abc-1" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "tool",
+                    "image": "tool-http-get:e2e",
+                    "imageID": "docker://sha256:abc",
+                    "ready": true,
+                    "restartCount": 0,
+                    "started": true,
+                    "state": {"running": {"startedAt": "2026-09-30T10:00:00Z"}}
+                }]
+            }
+        }))
+        .expect("captured Pod JSON should deserialize");
+        match classify_pod_wait(&pod, "kubeclaw-workspace-init")
+            .expect("classification must not error")
+            .expect("a running main container must be a terminal outcome")
+        {
+            PodWait::Running(name) => assert_eq!(name, "kubeclaw-tool-abc-1"),
+            PodWait::InitFailedAfterFeed { .. } => {
+                panic!("expected Running, got InitFailedAfterFeed")
+            }
+        }
+    }
+
     #[test]
     fn active_deadline_matches_the_tools_declared_timeout() {
         let job = build_job_spec(
@@ -1186,6 +2185,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1208,6 +2209,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -1218,6 +2221,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         assert_ne!(
@@ -1247,6 +2252,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -1257,6 +2264,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
 
@@ -1389,5 +2398,63 @@ mod completion_tests {
                 stderr_tail: "signal: killed".to_string()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_failed_tests {
+    use super::*;
+    use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
+
+    fn tool() -> ToolManifestRow {
+        ToolManifestRow {
+            name: "workspace_tool".to_string(),
+            image: "example.com/tool@sha256:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+            description: "needs a workspace".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: true,
+        }
+    }
+
+    fn invocation() -> ToolInvocation {
+        ToolInvocation {
+            tool: "workspace_tool".to_string(),
+            arguments: serde_json::json!({}),
+            turn_id: "turn-00000001".to_string(),
+            workspace: "/workspace/turn-00000001".to_string(),
+        }
+    }
+
+    /// R-TA4 (fix round 1): ANY workspace-prep failure (not a real
+    /// container exit) must produce the fixed, opaque shape -- never the
+    /// real cause's text, which is Debug-escaped to the server log only.
+    #[test]
+    fn workspace_failed_produces_the_fixed_opaque_job_result() {
+        let result = workspace_failed(
+            "job-1",
+            &tool(),
+            &invocation(),
+            anyhow::anyhow!("apiserver connection refused: a secret internal detail"),
+        );
+        assert_eq!(
+            result,
+            JobResult::Error {
+                exit_code: 1,
+                stderr_tail: "the tool's workspace could not be prepared".to_string(),
+            }
+        );
+    }
+
+    /// Positive control: two different causes must still map to the
+    /// IDENTICAL opaque result -- proving the message is fixed, not a
+    /// passthrough of `cause`'s own text under a different name.
+    #[test]
+    fn workspace_failed_is_identical_regardless_of_the_specific_cause() {
+        let a = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause A"));
+        let b = workspace_failed("job-1", &tool(), &invocation(), anyhow::anyhow!("cause B"));
+        assert_eq!(a, b);
     }
 }

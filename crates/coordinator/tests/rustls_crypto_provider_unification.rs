@@ -79,17 +79,24 @@ fn cargo_bin() -> PathBuf {
 /// with non-empty stdout but no match) is a real failure -- a typo'd
 /// package/provider name or cargo itself erroring -- and must not be
 /// silently read as "absent".
-fn provider_present(pkg: &str, provider: &str) -> bool {
+fn provider_present(pkg: Option<&str>, provider: &str) -> bool {
+    let scope_args: Vec<&str> = match pkg {
+        Some(p) => vec!["-p", p],
+        // `--workspace` resolves every member's normal/build feature
+        // requests together, the same unification `cargo build
+        // --workspace` / `cargo test --workspace` (this project's own
+        // documented full gate, per docs/PROJECT-STATE.md) applies --
+        // catches a provider re-entering through a workspace member that
+        // no shipped `-p`-scoped binary depends on at all (e.g.
+        // reference/channel-irc), which the per-package checks above
+        // cannot see.
+        None => vec!["--workspace"],
+    };
+    let scope_label = pkg.unwrap_or("--workspace");
     let out = Command::new(cargo_bin())
-        .args([
-            "tree",
-            "-p",
-            pkg,
-            "-e",
-            "normal,build,features",
-            "-i",
-            provider,
-        ])
+        .args(["tree"])
+        .args(&scope_args)
+        .args(["-e", "normal,build,features", "-i", provider, "--offline"])
         .current_dir(repo_root())
         .output()
         .expect("failed to spawn `cargo tree` -- is $CARGO set or cargo on PATH?");
@@ -101,14 +108,14 @@ fn provider_present(pkg: &str, provider: &str) -> bool {
         }
         assert!(
             stderr.contains("nothing to print"),
-            "`cargo tree -p {pkg} -i {provider}` exited 0 with empty stdout but no \
-             \"nothing to print\" warning -- unexpected output, stderr: {stderr}"
+            "`cargo tree {scope_label} -i {provider}` exited 0 with empty stdout but \
+             no \"nothing to print\" warning -- unexpected output, stderr: {stderr}"
         );
         return false;
     }
     assert!(
         stderr.contains("did not match any packages"),
-        "`cargo tree -p {pkg} -i {provider}` failed unexpectedly: {stderr}"
+        "`cargo tree {scope_label} -i {provider}` failed unexpectedly: {stderr}"
     );
     false
 }
@@ -120,13 +127,18 @@ fn provider_present(pkg: &str, provider: &str) -> bool {
 /// (both providers absent would otherwise also satisfy a plain "not
 /// both" assertion) and the result below would be vacuous.
 fn assert_exactly_one_provider(pkg: &str) {
-    let ring = provider_present(pkg, "ring");
-    let aws_lc_rs = provider_present(pkg, "aws-lc-rs");
+    let ring = provider_present(Some(pkg), "ring");
+    let aws_lc_rs = provider_present(Some(pkg), "aws-lc-rs");
     assert!(
         ring,
         "expected {pkg}'s release build to link rustls's `ring` provider \
          (sqlx's runtime-tokio-rustls feature always requests it) -- it links \
-         neither provider, so this check is no longer exercising a real build"
+         {ring_desc}, so this check is no longer exercising a real build",
+        ring_desc = if aws_lc_rs {
+            "aws-lc-rs instead"
+        } else {
+            "neither provider"
+        }
     );
     assert!(
         !aws_lc_rs,
@@ -138,6 +150,47 @@ fn assert_exactly_one_provider(pkg: &str) {
          dependencies for `default-features = false` (with only the `ring` \
          provider feature) creeping back out."
     );
+}
+
+/// Companion to `assert_exactly_one_provider`, scoped to the whole
+/// workspace rather than one shipped binary's `-p` closure. Catches the
+/// case `assert_exactly_one_provider` structurally cannot: a workspace
+/// member with its own unpinned default-`aws_lc_rs` `rustls`/
+/// `tokio-rustls` dependency that no shipped `-p`-scoped binary depends
+/// on at all (e.g. `reference/channel-irc`, pre-D3) still re-enters
+/// `aws-lc-rs` on the single shared `rustls` package instance under
+/// `cargo build --workspace` / `cargo test --workspace` -- this
+/// project's own documented full gate (docs/PROJECT-STATE.md) -- even
+/// though every individual `-p` build stays clean.
+fn assert_workspace_has_no_aws_lc_rs() {
+    let ring = provider_present(None, "ring");
+    let aws_lc_rs = provider_present(None, "aws-lc-rs");
+    assert!(
+        ring,
+        "expected the workspace's normal/build dependency graph to link rustls's \
+         `ring` provider (sqlx's runtime-tokio-rustls feature always requests it) \
+         -- it links {ring_desc}, so this check is no longer exercising a real \
+         build",
+        ring_desc = if aws_lc_rs {
+            "aws-lc-rs instead"
+        } else {
+            "neither provider"
+        }
+    );
+    assert!(
+        !aws_lc_rs,
+        "the workspace's normal/build dependency graph links BOTH rustls crypto \
+         providers (ring and aws-lc-rs) under `cargo build/test --workspace` -- \
+         some workspace member has an unpinned `rustls`/`tokio-rustls` dependency \
+         still defaulting to `aws_lc_rs` (check reference/*/Cargo.toml and every \
+         other member for `default-features = false` with only the `ring` \
+         provider feature creeping back out)."
+    );
+}
+
+#[test]
+fn workspace_build_graph_has_exactly_one_rustls_crypto_provider() {
+    assert_workspace_has_no_aws_lc_rs();
 }
 
 #[test]

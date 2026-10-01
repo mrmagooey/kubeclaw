@@ -7,6 +7,7 @@ pub mod context;
 pub mod hooks;
 pub mod read_message;
 pub mod tools;
+pub(crate) mod workspace;
 
 use crate::auth::matrix::MatrixVerifier;
 use crate::capability::CapabilityClient;
@@ -293,6 +294,11 @@ async fn persist_synthetic_error_results(
     }
 }
 
+// ponytail: 8 positional args is the honest shape of "every distinct
+// per-call input this needs" -- mirrors `build_job_spec`'s own
+// `#[allow(clippy::too_many_arguments)]` for the same reason; revisit if
+// a ninth shows up.
+#[allow(clippy::too_many_arguments)]
 async fn run_one_tool_call(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -300,6 +306,8 @@ async fn run_one_tool_call(
     name: &str,
     arguments: serde_json::Value,
     meta: tools::CallMeta,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
 ) -> anyhow::Result<serde_json::Value> {
     match quota::check_and_consume(
         &deps.pool,
@@ -364,6 +372,25 @@ async fn run_one_tool_call(
             })),
         },
         ToolSource::Registry(manifest) => {
+            // A7: caps enforced BEFORE any Job is created -- a breach
+            // fails only this tool call with an opaque, model-visible
+            // message, never a raw `?`-propagated turn error. A
+            // `needs_workspace: false` tool never even attempts to build
+            // an attachment list, so it can never be affected by a cap
+            // breach on this turn's attachments.
+            let attachments = if manifest.needs_workspace {
+                match workspace::build_workspace_attachments(owned_blobs, resolved) {
+                    Ok(atts) => atts,
+                    Err(msg) => {
+                        return Ok(serde_json::json!({
+                            "content": [{"type": "text", "text": msg}],
+                            "isError": true,
+                        }));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             let invocation = ToolInvocation {
                 tool: name.to_string(),
                 arguments,
@@ -384,7 +411,7 @@ async fn run_one_tool_call(
             // here (Task 10) take multiple rebuild cycles to diagnose.
             let result = deps
                 .jobs
-                .run(manifest, &invocation, &ctx.principal)
+                .run(manifest, &invocation, &ctx.principal, &attachments)
                 .await
                 .inspect_err(|e| {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
@@ -1024,8 +1051,17 @@ async fn run_turn_body(
             group_size: tool_calls.len(),
         };
         for (idx, (id, name, arguments)) in tool_calls.iter().enumerate() {
-            let result = match run_one_tool_call(deps, ctx, &visible, name, arguments.clone(), meta)
-                .await
+            let result = match run_one_tool_call(
+                deps,
+                ctx,
+                &visible,
+                name,
+                arguments.clone(),
+                meta,
+                &owned_blobs,
+                &resolved,
+            )
+            .await
             {
                 Ok(result) => result,
                 Err(e) => {

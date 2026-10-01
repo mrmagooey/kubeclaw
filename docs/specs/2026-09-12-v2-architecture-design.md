@@ -399,8 +399,28 @@ exit 0  success
                           leaks to `ps`, crash dumps and child processes
 env                       base-url overrides from the credential catalog
 /workspace                attachments materialised as files (see §6.5 --
-                          NOT BUILT as of the attachments milestone, R3)
+                          built, docs/specs/2026-09-30-v2-tool-attachments.md)
 ```
+
+**The `/workspace` attachments contract (built,
+`docs/specs/2026-09-30-v2-tool-attachments.md`):** opt-in only, via the
+existing `needs_workspace: true` manifest flag (no new schema field, no
+change to the `ToolInvocation` JSON above) — a tool without it gets an
+unchanged Job spec and no files under `/workspace` at all. When opted in
+and the current message carries at least one attachment the calling
+principal owns, the coordinator materialises every one of that message's
+owned attachments (never an earlier turn's, never a model-chosen subset)
+under `<workspace>/attachments/` before the tool container starts, plus a
+`<workspace>/attachments/manifest.json` — a JSON array, one object per
+attachment in the same order, each `{"path","mime","size","sha256"}`
+(`path` the absolute path as the tool itself sees it). Every file,
+`manifest.json` included, is written mode `0444` (read-only — a tool is
+handed an attachment, never expected to modify it). The call is capped at
+8 files / 20 MiB total decoded size; breaching either cap fails only that
+tool call with a fixed message naming the breached limit's own value, and
+no partial materialisation is attempted. A tool that finds no
+`manifest.json` should treat that identically to an empty array, rather
+than distinguishing "no attachments" from "the flag isn't set."
 
 The payload shapes deliberately mirror MCP's `CallToolResult` even though the
 transport is not MCP, so a tool can later be lifted into an MCP server without
@@ -506,6 +526,19 @@ with their conversation.
 > materialisation for tool Jobs needs a new injection mechanism and is out of
 > scope here (accepted risk R3, `docs/specs/2026-09-27-v2-attachments.md` §7;
 > PROJECT-STATE risk 83).
+
+> **Amended 2026-09-30** (`docs/specs/2026-09-30-v2-tool-attachments.md`,
+> gap/tool-attachments milestone): `/workspace` materialisation for tool
+> Jobs is now built, closing PROJECT-STATE risk 83. Opt-in via the
+> existing `needs_workspace` manifest flag (no new schema field) — the
+> coordinator pushes the current turn's owned attachments into a new,
+> coordinator-owned init container (`kubeclaw-workspace-init`) over the
+> same `Api::attach` primitive that feeds the main container's stdin,
+> never a network pull from inside the pod (no NetworkPolicy change: T3
+> egress stays broker+DNS only). Capped at 8 files / 20 MiB per call
+> (new, enforced in the coordinator before any Job is created); a tool
+> finds files under `<workspace>/attachments/` plus a `manifest.json`
+> describing them.
 
 ## 7. A turn, end to end
 

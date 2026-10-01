@@ -41,3 +41,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # (channel-http's MessageRequest.attachments[].data_base64), same version
 # crates/coordinator already pins.
 base64 = "0.22"
+# attachments.rs only (R-TA5/tool-workspace-read tests): computes the
+# expected sha256 of a fixture attachment's raw bytes locally, to assert
+# against the hex digest the reference tool reports back having read from
+# its own materialised workspace -- same crate/version crates/coordinator
+# and crates/store already pin for the identical hash.
+sha2 = "0.10"

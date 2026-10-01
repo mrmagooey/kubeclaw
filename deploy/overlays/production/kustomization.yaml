@@ -43,3 +43,13 @@ replacements:
         options:
           delimiter: "."
           index: 1
+  - source:
+      kind: Deployment
+      name: coordinator
+      fieldPath: spec.template.spec.containers.[name=coordinator].image
+    targets:
+      - select:
+          kind: Deployment
+          name: coordinator
+        fieldPaths:
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_WORKSPACE_INIT_IMAGE].value

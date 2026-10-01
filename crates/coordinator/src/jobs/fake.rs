@@ -4,18 +4,45 @@
 //! of `JobResult`'s three shapes — including `Timeout`, which is otherwise
 //! only reachable by actually waiting out a real deadline.
 
-use super::{JobResult, JobRunner, ToolInvocation, ToolManifestRow};
+use super::{JobResult, JobRunner, ToolInvocation, ToolManifestRow, WorkspaceAttachment};
 use async_trait::async_trait;
 use kubeclaw_store::PrincipalId;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 pub struct FakeJobRunner {
     canned: HashMap<String, JobResult>,
+    /// (tool name, attachments) recorded on EVERY call, whether or not
+    /// a canned result exists for it -- integration tests (Task 3)
+    /// assert against this to prove the turn loop passed the right
+    /// bytes through, with no live cluster.
+    received: Mutex<Vec<(String, Vec<WorkspaceAttachment>)>>,
 }
 
 impl FakeJobRunner {
     pub fn new(canned: HashMap<String, JobResult>) -> Self {
-        FakeJobRunner { canned }
+        FakeJobRunner {
+            canned,
+            received: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `(tool_name, attachments)` this runner has observed via
+    /// `run()`, in call order.
+    pub fn received(&self) -> Vec<(String, Vec<WorkspaceAttachment>)> {
+        self.received.lock().unwrap().clone()
+    }
+
+    /// Convenience filter: just the attachment lists this runner saw
+    /// for calls to `tool_name`, in call order.
+    pub fn received_for(&self, tool_name: &str) -> Vec<Vec<WorkspaceAttachment>> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, atts)| atts.clone())
+            .collect()
     }
 }
 
@@ -26,7 +53,12 @@ impl JobRunner for FakeJobRunner {
         tool: &ToolManifestRow,
         _inv: &ToolInvocation,
         _principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult> {
+        self.received
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), attachments.to_vec()));
         self.canned.get(&tool.name).cloned().ok_or_else(|| {
             anyhow::anyhow!("FakeJobRunner: no canned result for tool '{}'", tool.name)
         })
@@ -72,7 +104,12 @@ mod tests {
         let runner = FakeJobRunner::new(canned);
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let result = runner
-            .run(&tool("web_search"), &invocation("web_search"), &principal)
+            .run(
+                &tool("web_search"),
+                &invocation("web_search"),
+                &principal,
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -86,7 +123,7 @@ mod tests {
         let runner = FakeJobRunner::new(HashMap::new());
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let err = runner
-            .run(&tool("unmapped"), &invocation("unmapped"), &principal)
+            .run(&tool("unmapped"), &invocation("unmapped"), &principal, &[])
             .await
             .expect_err("no canned result should be a hard error, not a silent Ok");
         assert!(err.to_string().contains("unmapped"));
@@ -111,11 +148,11 @@ mod tests {
         let runner = FakeJobRunner::new(canned);
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let slow = runner
-            .run(&tool("slow"), &invocation("slow"), &principal)
+            .run(&tool("slow"), &invocation("slow"), &principal, &[])
             .await
             .unwrap();
         let broken = runner
-            .run(&tool("broken"), &invocation("broken"), &principal)
+            .run(&tool("broken"), &invocation("broken"), &principal, &[])
             .await
             .unwrap();
         assert_ne!(slow, broken);
@@ -133,5 +170,48 @@ mod tests {
         // nothing to run at runtime.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<std::sync::Arc<dyn JobRunner>>();
+    }
+
+    #[tokio::test]
+    async fn records_the_attachments_it_was_given_even_when_empty() {
+        let runner = FakeJobRunner::new(HashMap::from([(
+            "web_search".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        )]));
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        runner
+            .run(
+                &tool("web_search"),
+                &invocation("web_search"),
+                &principal,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(runner.received_for("web_search"), vec![Vec::new()]);
+    }
+
+    #[tokio::test]
+    async fn records_non_empty_attachments_exactly() {
+        let runner = FakeJobRunner::new(HashMap::from([(
+            "workspace_tool".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        )]));
+        let principal = PrincipalId(uuid::Uuid::new_v4());
+        let atts = vec![WorkspaceAttachment {
+            sha256: "abc".to_string(),
+            mime: "image/png".to_string(),
+            bytes: vec![1, 2, 3],
+        }];
+        runner
+            .run(
+                &tool("workspace_tool"),
+                &invocation("workspace_tool"),
+                &principal,
+                &atts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runner.received_for("workspace_tool"), vec![atts]);
     }
 }
