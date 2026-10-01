@@ -94,6 +94,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (unverified ceiling, D4)** | Architecture spec §4.5's "restricted ceiling" for `verification: 'none'` channels, enforced at `authorize()` via a new per-install `unverified-ceiling` role (`docs/specs/2026-09-29-v2-unverified-ceiling.md`) | **Merged to `v2`** (2026-09-29) |
 | **Gap closure (broker WebSocket, D3)** | Architecture spec §5.1's WebSocket upgrade stamping: an opt-in `websocket: true` Host catalog entry gets its credential stamped on the handshake, then becomes an idle-timed, per-entry-capped byte pipe (`docs/specs/2026-09-30-v2-broker-websocket.md`); the plain proxy path now strips hop-by-hop headers and refuses a leaked `101` | **Merged to `v2`** (2026-09-30) |
 | **Gap closure (tool attachments)** | `/workspace` materialisation for tool Jobs, closing PROJECT-STATE risk 83: a coordinator-owned `kubeclaw-workspace-init` container pushes the current turn's owned attachments over the same `Api::attach` primitive that feeds the main container's stdin, gated on the existing `needs_workspace` manifest flag, capped at 8 files / 20 MiB (`docs/specs/2026-09-30-v2-tool-attachments.md`) | **Merged to `v2`** (2026-09-30) |
+| **Gap closure (group 1 follow-ups)** | Broker: capability-token verification + header-strip deduped into shared helpers (behaviour-preserving), plus a closed Host-entry token-denial audit gap. Coordinator: main-container Kubernetes failures (`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin`, `wait_for_exit_code`, `resolve_base_url_envs`, `secrets.create`) now fail only that tool call, matching the workspace-prep path (no spec file — `.superpowers/sdd/g1/progress.md`) | **Merged to `v2`** (2026-10-01) |
 
 ### Current numbers
 
@@ -1349,6 +1350,31 @@ against a real Conduit homeserver:
    `KUBECLAW_BROKER_MATRIX_VERIFY_URL` pointed at the broker's
    `matrix-verify` catalog path (`e2e/manifests/coordinator.yaml`).
 
+### From the group 1 follow-ups gap closure, `.superpowers/sdd/g1/progress.md`
+
+101. **A `Tunnel` entry that also sets `credential_ref` is not audited
+    on a token-verification denial reaching `proxy_handler` (R101).**
+    R-G1-1 (§5k) closed the audit gap for `Host`-entry denials; a
+    `Tunnel` entry only reaches that same denial path at all if it
+    unusually also sets `credential_ref`
+    (`crates/broker/src/proxy.rs`'s `verify_capability_token` call
+    site) — an ordinary `Tunnel` refusal goes through `connect::
+    handle`'s own `verify_tunnel`/`audit_tunnel` instead, already
+    audited there. Narrow: no shipped catalog entry uses this shape.
+    Fix: give that denial branch a `dest` (e.g. the entry's static
+    `Tunnel` target) instead of `None`, same as the `Host` and `Range`
+    cases right above it.
+102. **`K8sJobRunner::attach_and_feed_stdin`'s success path and
+    `wait_for_exit_code` are not covered by the `mock_apiserver_tests`
+    module (R102).** Fix round 1 (R-G1-2) added real-`K8sJobRunner`-
+    over-fake-apiserver tests for `resolve_base_url_envs`,
+    `secrets.create`, `jobs.create`, and `wait_for_pod`'s failure points
+    (`crates/coordinator/src/jobs/k8s.rs`), but `attach_and_feed_stdin`'s
+    success path is a real WebSocket upgrade (`Api::attach`), not
+    cheaply mockable over a plain `tower::Service`; it and
+    `wait_for_exit_code` remain covered only by e2e, not by a
+    mutation-checked workspace test.
+
 ---
 
 ## 5. What to do next
@@ -1842,11 +1868,45 @@ Deviations from the design, and why — see the spec's own
 container has an explicit, fixed `resources` stanza, `requests == limits`
 (R-TA3); a workspace-prep failure is a per-call opaque error, not a
 turn-ending one, and `wait_for_pod`'s own pre-existing turn-ending
-posture is unchanged (R-TA4); the e2e forced-failure test exercises the
+posture is unchanged (R-TA4 — **superseded 2026-10-01 by
+`gap/followups-g1b`**: main-container infrastructure failures now fail
+only that tool call — see the "`wait_for_pod`'s own error posture,
+UPDATED (fix round 1)" note earlier in this §5j); the e2e forced-failure test exercises the
 real-exit-code `"tool exited ..."` path rather than the literal opaque
 sentence, which is unit-covered instead (R-TA5/R-TA6); and `fake-llm`'s
 `CALL_TOOL:` directive now scans ahead of its image-echo shortcut
 (R-TA7).
+
+### 5k. Shared auth helpers + main-container failure isolation — gap closure, group 1
+
+No spec file — scoped directly from the whole-branch review of the tool
+attachments milestone; see the ledger, `.superpowers/sdd/g1/progress.md`.
+Two independent, disjoint-file halves (`gap/followups-g1` for the broker,
+`gap/followups-g1b` for the coordinator) integrated as `gap/final-g1`,
+2026-10-01.
+
+**Broker half.** `crates/broker/src/proxy.rs`'s capability-token
+verification and its request header-strip block — previously duplicated
+inline in `proxy_handler` and `websocket::handle` — are now two shared
+`pub(crate)` helpers, `verify_capability_token` and
+`strip_inbound_auth_headers`; behaviour is byte-for-byte unchanged
+(`connect::handle`'s `verify_tunnel` path is a structurally different
+token `typ` and was left alone). A follow-up to that refactor (R-G1-1)
+closed a pre-existing audit gap it surfaced: `proxy_handler` now writes
+a `decision=denied` audit line for a `Host` entry's token-verification
+denial, matching the line it already wrote for a `Range` entry's —
+previously only `Range` entries got one, the same as `websocket::handle`
+and the tunnel path already did. See §4's new risk 101 for the one case
+(`Tunnel` + `credential_ref`) this still doesn't audit.
+
+**Coordinator half.** `crates/coordinator/src/jobs/k8s.rs`'s
+main-container path now matches the workspace-prep path's error
+posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
+(fix round 1)" note above in §5j for the full account, including the new
+`mock_apiserver_tests` module and risk 102's residual gap.
+
+Files touched: `crates/broker/src/{proxy.rs,websocket.rs}`,
+`crates/coordinator/src/jobs/k8s.rs`, plus this file.
 
 ---
 
