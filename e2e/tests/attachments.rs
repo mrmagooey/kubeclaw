@@ -440,6 +440,36 @@ fn t1_can_reach_coordinator_blob_port_t3_cannot() -> Result<()> {
 
 const WORKSPACE_TOOL_IMAGE: &str = "tool-workspace-read:e2e";
 
+/// Registered `needs_workspace: true` in every test that uses it (tests
+/// 5, 7, 8 below).
+const WORKSPACE_TOOL_NAME: &str = "tool_workspace_read";
+
+/// A DISTINCT tool name from `WORKSPACE_TOOL_NAME`, same image, registered
+/// `needs_workspace: false` -- fix round 1, finding 3: `broker_and_
+/// coordinator()`'s `OnceLock` shares one Postgres/coordinator across
+/// every test in this binary (`--test-threads=1`), so two tests that need
+/// the SAME tool name to carry two DIFFERENT `needs_workspace` values
+/// would otherwise race libtest's own (alphabetical) run order against
+/// whichever seed call happened to run first. A distinct name sidesteps
+/// that entirely; `run_seed_e2e_fixture`'s own `needs_workspace` upsert
+/// (kubeclaw-coordinator.rs fix round 1) is the second, independent half
+/// of this fix, for defense in depth.
+const PLAIN_TOOL_NAME: &str = "tool_workspace_read_plain";
+
+/// A `CALL_TOOL:<tool>:{}` directive for `tool`, taking no arguments --
+/// fix round 1, findings 1-2: fake-llm's `decide_reply`
+/// (reference/fake-llm/src/lib.rs) only emits a real `tool_use` for an
+/// explicit directive matching this exact shape; plain English text (what
+/// every one of these four tests originally sent) never reaches the
+/// CALL_TOOL scan at all. R-TA7 (same fix round) additionally reordered
+/// `decide_reply` so this directive wins over the image-echo branch even
+/// when the SAME message also carries an image attachment (every one of
+/// these tests except test 7 does) -- see that reorder's own doc comment
+/// in reference/fake-llm/src/lib.rs for why.
+fn call_tool_directive(tool: &str) -> String {
+    format!("CALL_TOOL:{tool}:{{}}")
+}
+
 /// Posts a message with `text` and, if `attachment` is `Some`, one
 /// attachment of that mime/bytes -- the same POST/SSE-read shape test 1
 /// above uses, shared here since tests 5-8 all need exactly this and
@@ -488,9 +518,9 @@ fn channel_http_posts_a_png_and_the_workspace_tool_reports_its_sha256() -> Resul
     let credential = seed_e2e_fixture_with_workspace_tool(
         "attach-ws",
         "ws-user",
-        &["tool_workspace_read"],
-        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
-        &["tool_workspace_read"],
+        &[WORKSPACE_TOOL_NAME],
+        &[(WORKSPACE_TOOL_NAME, WORKSPACE_TOOL_IMAGE, "")],
+        &[WORKSPACE_TOOL_NAME],
     )?;
     let credential_file = write_credential_file("ws", &credential);
 
@@ -505,29 +535,41 @@ fn channel_http_posts_a_png_and_the_workspace_tool_reports_its_sha256() -> Resul
         &adapter.http_addr,
         "conv-ws",
         "attach-ws-1",
-        "read my attached file",
+        &call_tool_directive(WORKSPACE_TOOL_NAME),
         Some(("image/png", ONE_PIXEL_PNG)),
     )?;
-    assert!(
-        text.contains(&expected_sha),
-        "expected tool-workspace-read's reply to name the attachment's real sha256 ({expected_sha}), got: {text}"
+    // Exact trace: fake-llm emits `tool_use`, the coordinator runs
+    // tool-workspace-read for real, its stdout is `{"content":
+    // [{"type":"text","text":"saw image/png <sha>"}],"isError":false}`
+    // (one manifest entry -> one content block), `tool_result_block`
+    // (turn/mod.rs) extracts that single text verbatim into the
+    // `tool_result`'s `content` field, and fake-llm's `last_message_has_
+    // tool_result` rule then replies `"tool result received: <that text>"`.
+    let expected = format!("tool result received: saw image/png {expected_sha}");
+    assert_eq!(
+        text, expected,
+        "expected tool-workspace-read's reply to name the attachment's real sha256"
     );
     Ok(())
 }
 
-/// Negative control (spec §7's e2e list): the SAME fixture, but the tool
-/// is registered WITHOUT the workspace-tool flag -- it must report zero
-/// files even though the turn carries an attachment, proving the manifest
-/// flag (not merely "this turn had an attachment") gates delivery.
+/// Negative control (spec §7's e2e list): a DISTINCT tool name
+/// (`PLAIN_TOOL_NAME`, same image as `WORKSPACE_TOOL_NAME`), registered
+/// WITHOUT the workspace-tool flag -- it must report zero files even
+/// though the turn carries an attachment, proving the manifest flag (not
+/// merely "this turn had an attachment") gates delivery. A distinct name
+/// from test 5/7/8's `WORKSPACE_TOOL_NAME`, not a re-registration of the
+/// same one, per fix round 1 finding 3 -- see `PLAIN_TOOL_NAME`'s own doc
+/// comment above for why.
 #[test]
 fn the_same_tool_without_needs_workspace_sees_no_attachments() -> Result<()> {
     let _ring = broker_and_coordinator();
     let credential = seed_e2e_fixture(
         "attach-ws-neg",
         "ws-neg-user",
-        &["tool_workspace_read"],
-        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
-    )?; // no --workspace-tool this time
+        &[PLAIN_TOOL_NAME],
+        &[(PLAIN_TOOL_NAME, WORKSPACE_TOOL_IMAGE, "")],
+    )?; // no --workspace-tool this time -> needs_workspace = false
 
     let credential_file = write_credential_file("ws-neg", &credential);
     let binary = channel_http_binary()?;
@@ -544,13 +586,17 @@ fn the_same_tool_without_needs_workspace_sees_no_attachments() -> Result<()> {
         &adapter.http_addr,
         "conv-ws-neg",
         "attach-ws-neg-1",
-        "read my attached file",
+        &call_tool_directive(PLAIN_TOOL_NAME),
         Some(("image/png", ONE_PIXEL_PNG)),
     )?;
-    assert!(
-        text.contains("saw 0 files"),
+    // Exact trace: needs_workspace: false -> build_job_spec adds no init
+    // container regardless of the attachment -> tool-workspace-read finds
+    // no manifest.json at all -> "saw 0 files", isError: false ->
+    // "tool result received: saw 0 files".
+    assert_eq!(
+        text, "tool result received: saw 0 files",
         "a tool with needs_workspace: false must see no attachments even though this turn \
-         carries one, got: {text}"
+         carries one"
     );
     Ok(())
 }
@@ -569,9 +615,9 @@ fn the_same_workspace_tool_with_no_attachment_this_turn_reports_zero_files() -> 
     let credential = seed_e2e_fixture_with_workspace_tool(
         "attach-ws-empty",
         "ws-empty-user",
-        &["tool_workspace_read"],
-        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
-        &["tool_workspace_read"],
+        &[WORKSPACE_TOOL_NAME],
+        &[(WORKSPACE_TOOL_NAME, WORKSPACE_TOOL_IMAGE, "")],
+        &[WORKSPACE_TOOL_NAME],
     )?;
     let credential_file = write_credential_file("ws-empty", &credential);
 
@@ -589,13 +635,22 @@ fn the_same_workspace_tool_with_no_attachment_this_turn_reports_zero_files() -> 
         &adapter.http_addr,
         "conv-ws-empty",
         "attach-ws-empty-1",
-        "read my attached file (there isn't one)",
+        &call_tool_directive(WORKSPACE_TOOL_NAME),
         None,
     )?;
-    assert!(
-        text.contains("saw 0 files"),
+    // Exact trace: needs_workspace: true but attachments empty ->
+    // build_job_spec adds no init container either (A7: `None` when there
+    // is nothing to deliver) -> tool-workspace-read finds no manifest.json
+    // -> "saw 0 files" -> "tool result received: saw 0 files". Identical
+    // wire text to test 6's negative control, by construction -- the two
+    // tests are proving two DIFFERENT things produce the same observable
+    // "zero files" outcome (no attachment vs. needs_workspace: false),
+    // which is exactly the point of pairing them as controls for each
+    // other.
+    assert_eq!(
+        text, "tool result received: saw 0 files",
         "a needs_workspace: true tool called on a turn with NO attachment must still see zero \
-         files (an absent manifest, never an init container run with nothing to feed), got: {text}"
+         files (an absent manifest, never an init container run with nothing to feed)"
     );
     Ok(())
 }
@@ -700,15 +755,25 @@ fn a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_comp
     let credential = seed_e2e_fixture_with_workspace_tool(
         "attach-ws-broken",
         "ws-broken-user",
-        &["tool_workspace_read"],
-        &[("tool_workspace_read", WORKSPACE_TOOL_IMAGE, "")],
-        &["tool_workspace_read"],
+        &[WORKSPACE_TOOL_NAME],
+        &[(WORKSPACE_TOOL_NAME, WORKSPACE_TOOL_IMAGE, "")],
+        &[WORKSPACE_TOOL_NAME],
     )?;
     let credential_file = write_credential_file("ws-broken", &credential);
 
+    // Fix round 1: the guard is constructed BEFORE the fallible swap
+    // below, not after. `set_workspace_init_image` does two things that
+    // can each fail independently (`kubectl set env`, then `restart_
+    // deployment_and_wait_stable`) -- if the restart half failed/timed
+    // out after the env var had ALREADY been patched, returning early via
+    // `?` with the guard constructed only afterward would leave the
+    // shared cluster's coordinator pointed at the broken image with
+    // nothing left to restore it. Constructing the guard first means its
+    // `Drop` runs (and re-asserts the real image) no matter which half of
+    // the swap failed, or whether anything below it panics.
+    let _restore = WorkspaceInitImageGuard;
     set_workspace_init_image(BROKEN_WORKSPACE_INIT_IMAGE)
         .context("failed to swap KUBECLAW_WORKSPACE_INIT_IMAGE to the broken stand-in image")?;
-    let _restore = WorkspaceInitImageGuard;
 
     let binary = channel_http_binary()?;
     let coord_pf = PortForward::start("coordinator", 9000)?;
@@ -724,17 +789,26 @@ fn a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_comp
         &adapter.http_addr,
         "conv-ws-broken",
         "attach-ws-broken-1",
-        "read my attached file",
+        &call_tool_directive(WORKSPACE_TOOL_NAME),
         Some(("image/png", ONE_PIXEL_PNG)),
     )?;
-    // The turn itself completed (a `done` SSE event was found at all --
+    // Exact trace: the broken init container makes `run_one_tool_call`
+    // return a `JobResult::Error{exit_code, stderr_tail}` (either
+    // `workspace_failed`'s fixed placeholder or `interpret_completion`'s
+    // real exit code/log -- see this test's own doc comment above for
+    // which one actually fires and why that's not pinned exactly);
+    // `turn/mod.rs` turns ANY `JobResult::Error` into a `tool_result`
+    // content block reading `"tool exited {exit_code}: {stderr_tail}"`,
+    // `isError: true`; fake-llm's `last_message_has_tool_result` rule then
+    // wraps it as `"tool result received: tool exited ...` -- so the turn
+    // itself completed (a `done` SSE event was found at all --
     // `post_message_and_read_reply` already asserts that), and the tool
     // call inside it failed with an opaque, per-call error rather than
     // either silently succeeding or aborting the whole turn.
     assert!(
-        text.contains("tool exited"),
+        text.starts_with("tool result received: tool exited"),
         "expected the broken workspace init container to surface as an opaque per-call tool \
-         failure (\"tool exited <code>: ...\"), got: {text}"
+         failure (\"tool result received: tool exited <code>: ...\"), got: {text}"
     );
     assert!(
         !text.contains("saw "),

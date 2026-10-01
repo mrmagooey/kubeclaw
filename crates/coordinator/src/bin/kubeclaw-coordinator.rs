@@ -893,32 +893,34 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             .find(|r| r.name == tool.name)
             .map(|r| r.resources_json.as_str())
             .unwrap_or("{}");
+        // `--workspace-tool` (docs/specs/2026-09-30-v2-tool-attachments.md,
+        // task-5 fix round 1, finding 3): `needs_workspace` is bound
+        // explicitly on every seed, in BOTH directions, via `ON CONFLICT
+        // ... DO UPDATE` rather than a one-directional follow-up `UPDATE`
+        // after an `ON CONFLICT DO NOTHING` insert. The original shape
+        // could only ever flip a row to `true` and never back to `false`,
+        // so two e2e tests sharing one Postgres (`broker_and_coordinator`'s
+        // `OnceLock`) and reusing the SAME tool name with different
+        // `--workspace-tool` membership would leak whichever value ran
+        // first, regardless of libtest's run order. This upsert makes
+        // every seed call's own `needs_workspace` the ground truth for
+        // that name, independent of what any earlier seed call left
+        // behind.
+        let needs_workspace = args.workspace_tool.iter().any(|n| n == &tool.name);
         sqlx::query(
             "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, false) \
-             ON CONFLICT (name) DO NOTHING",
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6) \
+             ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace",
         )
         .bind(&tool.name)
         .bind(&tool.image)
         .bind(format!("e2e fixture tool {}", tool.name))
         .bind(vec![tool.credential_id.clone()])
         .bind(resources_json)
+        .bind(needs_workspace)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
-    }
-
-    // `--workspace-tool` (docs/specs/2026-09-30-v2-tool-attachments.md):
-    // flips `needs_workspace` on an already-inserted fixture tool. Applied
-    // after the insert loop above, never folded into it, since the column
-    // default stays `false` for every other fixture tool untouched by this
-    // flag.
-    for name in &args.workspace_tool {
-        sqlx::query("UPDATE tool_manifest SET needs_workspace = true WHERE name = $1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("marking '{name}' needs_workspace = true"))?;
     }
 
     for tool_name in &args.grant_tool {

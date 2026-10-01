@@ -374,7 +374,20 @@ const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
 /// async machinery in the way.
 ///
 /// `system` is checked FIRST (the summarize rule), then the last user
-/// text against `RECALL`, then the three original rules, unchanged.
+/// text against `RECALL`, then an explicit `CALL_TOOL:` directive (R-TA7,
+/// docs/specs/2026-09-30-v2-tool-attachments.md task-5 fix round 1), THEN
+/// the image/tool-result checks. R-TA7 moved the `CALL_TOOL:` scan ahead
+/// of the image check specifically: `crates/coordinator/src/turn/context.rs`'s
+/// `resolve_attachment_blocks` rewrites a current-turn `image/*`
+/// attachment into an `"image"` content block in the SAME message as the
+/// user's own text, so an e2e test that wants fake-llm to call a real
+/// tool over a turn that ALSO carries an image attachment (the
+/// tool-attachments milestone's own `tool-workspace-read` tests) needs an
+/// explicit directive to win over the image echo -- this fake is a test
+/// vehicle standing in for "the model reads an explicit instruction even
+/// when an image is also present," not for "an image always wins."
+/// Plain text with no directive (no image) still falls through to the
+/// image check, then the tool-result check, unchanged.
 pub fn decide_reply(
     system: Option<&str>,
     messages: &[WireMessage],
@@ -407,23 +420,6 @@ pub fn decide_reply(
                 .unwrap_or_default(),
         ));
     }
-    if let Some(img) = last_message_image_block(messages) {
-        let media_type = img["source"]["media_type"].as_str().unwrap_or("unknown");
-        let data_b64 = img["source"]["data"].as_str().unwrap_or("");
-        let decoded_len = base64::engine::general_purpose::STANDARD
-            .decode(data_b64)
-            .map(|b| b.len())
-            .unwrap_or(0);
-        return Ok(ScriptedReply::Text(format!(
-            "saw image {media_type} {decoded_len}"
-        )));
-    }
-    if last_message_has_tool_result(messages) {
-        return Ok(ScriptedReply::Text(format!(
-            "tool result received: {}",
-            first_tool_result_text(messages)
-        )));
-    }
     // Scan backward over the trailing run of consecutive "user"-role
     // messages for one carrying a CALL_TOOL directive, rather than looking
     // only at the literal last message. The coordinator's `on_turn_pre`
@@ -439,6 +435,14 @@ pub fn decide_reply(
     // looks at the final message". Falls back to the literal last message
     // when nothing in the trailing run matches, so every pre-existing
     // single-user-message scenario is unaffected.
+    //
+    // R-TA7: this scan (and the `ToolUse` it can return below) now runs
+    // BEFORE the image check that used to sit here -- an explicit
+    // directive takes precedence over the image echo. A trailing run
+    // whose text never carries the directive (the common case) falls
+    // through to the image/tool-result checks exactly as before; `last_text`
+    // stays in scope for both the image-check's irrelevance here and the
+    // final echo fallback.
     let trailing_user_texts: Vec<String> = messages
         .iter()
         .rev()
@@ -466,6 +470,23 @@ pub fn decide_reply(
             name: name.to_string(),
             input,
         });
+    }
+    if let Some(img) = last_message_image_block(messages) {
+        let media_type = img["source"]["media_type"].as_str().unwrap_or("unknown");
+        let data_b64 = img["source"]["data"].as_str().unwrap_or("");
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        return Ok(ScriptedReply::Text(format!(
+            "saw image {media_type} {decoded_len}"
+        )));
+    }
+    if last_message_has_tool_result(messages) {
+        return Ok(ScriptedReply::Text(format!(
+            "tool result received: {}",
+            first_tool_result_text(messages)
+        )));
     }
     Ok(ScriptedReply::Text(format!("echo: {last_text}")))
 }
@@ -1054,10 +1075,45 @@ mod tests {
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
             ]),
         }];
+        // R-TA7 regression check: "look at this" is deliberately NOT a
+        // CALL_TOOL: directive, so this still exercises the image-echo
+        // branch after the reorder below (R-TA7 only lets an explicit
+        // directive win over the image echo -- plain text must still fall
+        // through to it, unchanged).
         let reply = decide_reply(None, &messages).unwrap();
         assert_eq!(
             reply,
             ScriptedReply::Text(format!("saw image image/png {}", raw_bytes.len()))
+        );
+    }
+
+    /// R-TA7 (docs/specs/2026-09-30-v2-tool-attachments.md task-5 fix
+    /// round 1): an explicit `CALL_TOOL:` directive in the same message as
+    /// an image attachment must win over the image echo -- otherwise no
+    /// e2e test can ever drive fake-llm into calling a real tool on a turn
+    /// that also carries an image/* attachment (every current-turn
+    /// image/* attachment becomes exactly such an "image" content block,
+    /// crates/coordinator/src/turn/context.rs's `resolve_attachment_blocks`).
+    #[test]
+    fn an_explicit_call_tool_directive_wins_over_an_image_attachment_in_the_same_message() {
+        let b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(b"fake png bytes")
+        };
+        let messages = vec![WireMessage {
+            role: "user".to_string(),
+            content: json!([
+                {"type": "text", "text": "CALL_TOOL:tool_workspace_read:{}"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+            ]),
+        }];
+        assert_eq!(
+            decide_reply(None, &messages).unwrap(),
+            ScriptedReply::ToolUse {
+                id: "toolu_fake_01".to_string(),
+                name: "tool_workspace_read".to_string(),
+                input: json!({}),
+            }
         );
     }
 
