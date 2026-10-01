@@ -697,6 +697,33 @@ fn parse_register_tool(spec: &str) -> anyhow::Result<ParsedTool> {
     })
 }
 
+/// GATE8 debug: `--register-tool name:image:` (a trailing empty
+/// `credential_id`) is this fixture's sentinel for "this tool needs no
+/// credential" -- the first e2e tool (`tool-workspace-read`, docs/specs/
+/// 2026-09-30-v2-tool-attachments.md) that never calls the broker at all.
+/// Before this fix, that empty string was stored verbatim as the tool's
+/// ONE credential (`vec![""]`), not as "zero credentials" (`vec![]`) --
+/// indistinguishable, to every downstream reader of `tool_manifest.
+/// credentials`, from a tool that genuinely declares a credential whose id
+/// happens to be empty. `resolve_base_url_envs` (jobs/k8s.rs) then looks
+/// up `""` in the broker catalog on every dispatch, finds no entry (no
+/// catalog id is ever empty), and bails -- turning every call to such a
+/// tool into an opaque turn_error. The real admin `PUT /tool` route can
+/// never produce this: `admin::validation::unknown_credential_ids` already
+/// rejects any credential id absent from the catalog, including `""`,
+/// before the row is ever written -- this seed command is the only writer
+/// that bypasses that check (it talks to the database directly, gated
+/// behind `KUBECLAW_ALLOW_SEED_FIXTURE`). So the fix belongs here, not in
+/// production code: an empty `credential_id` means zero credentials, full
+/// stop.
+fn tool_manifest_credentials(credential_id: &str) -> Vec<String> {
+    if credential_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![credential_id.to_string()]
+    }
+}
+
 struct ParsedToolResources {
     name: String,
     resources_json: String,
@@ -915,7 +942,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .bind(&tool.name)
         .bind(&tool.image)
         .bind(format!("e2e fixture tool {}", tool.name))
-        .bind(vec![tool.credential_id.clone()])
+        .bind(tool_manifest_credentials(&tool.credential_id))
         .bind(resources_json)
         .bind(needs_workspace)
         .execute(&mut *tx)
@@ -935,9 +962,21 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // One hop: `invoke` on `credential:<id>` for every credential a
     // GRANTED tool's matching --register-tool declares (M2a spec §5.4's
     // stated equivalence between "who can use the tool" and "who can
-    // spend the credential it needs").
+    // spend the credential it needs"). GATE8 debug: skipped when
+    // `credential_id` is empty (`tool_manifest_credentials`'s own "no
+    // credential" sentinel, same reasoning) -- granting `credential:`
+    // (an empty resource name) is not merely useless, it is actively
+    // harmful: `grant_resource` also widens the GLOBAL `unverified-
+    // ceiling` role with whatever resource it is given, and
+    // `credential:` fails `kubeclaw_store::rbac::valid_resource_string`
+    // (empty name), so this seed command would otherwise permanently
+    // poison that one shared row for every later test in the same
+    // database that fetches and re-submits `unverified-ceiling`'s
+    // permission set (its own GET-then-PUT admin round trip then fails
+    // with "not a valid resource string" for a reason that has nothing
+    // to do with what that test is checking).
     for tool in &register_tools {
-        if args.grant_tool.iter().any(|t| t == &tool.name) {
+        if args.grant_tool.iter().any(|t| t == &tool.name) && !tool.credential_id.is_empty() {
             grant_resource(
                 &mut tx,
                 &args.channel_instance_id,
@@ -1087,6 +1126,29 @@ mod tests {
     fn parse_register_tool_rejects_a_spec_with_too_few_colons() {
         assert!(parse_register_tool("only-one-part").is_err());
         assert!(parse_register_tool("name:image-no-credential").is_err());
+    }
+
+    // GATE8 debug regression: an empty credential_id (`--register-tool
+    // name:image:`, the "no credential" sentinel) must store zero
+    // credentials, never `vec![""]` -- `resolve_base_url_envs`
+    // (jobs/k8s.rs) looks up every entry in `tool_manifest.credentials`
+    // against the broker catalog and bails if any id is absent, and no
+    // catalog id is ever empty. Mutation that must make this fail:
+    // `vec![credential_id.to_string()]` unconditionally (the pre-fix
+    // shape).
+    #[test]
+    fn tool_manifest_credentials_treats_an_empty_credential_id_as_zero_credentials() {
+        assert_eq!(tool_manifest_credentials(""), Vec::<String>::new());
+    }
+
+    // Positive control for the above: a real credential id is still
+    // carried through as the tool's one credential, unchanged.
+    #[test]
+    fn tool_manifest_credentials_keeps_a_real_credential_id() {
+        assert_eq!(
+            tool_manifest_credentials("echo-passthrough"),
+            vec!["echo-passthrough".to_string()]
+        );
     }
 
     #[test]
