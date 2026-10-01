@@ -57,13 +57,26 @@ webpki-roots = "1"
 # tokio_rustls is already used as a dev-dependency for this crate's own
 # test TLS server (tests/proxy.rs). Promoted to a real dependency because
 # production now needs a TLS *client* connector, not just a test server.
-tokio-rustls = "0.26"
+# Gate-6 fix: both crates default to the `aws_lc_rs` provider feature.
+# Left at defaults, that unions `aws_lc_rs` onto the single workspace-wide
+# `rustls` instance alongside the `ring` feature sqlx's
+# `runtime-tokio-rustls` already requests (coordinator depends on this
+# crate) -- two crypto backends compiled into one process, which makes
+# `rustls::ClientConfig::builder()`'s process-default lookup ambiguous and
+# panic (hit by sqlx's own TLS connector setup, right after migrations
+# run). Pinned to `ring` only -- the same provider `websocket.rs`'s
+# `client_config_from_roots` falls back to and sqlx already selects -- so
+# the graph resolves to exactly one provider again, as it did before this
+# crate had any non-dev rustls dependency. `logging`/`tls12` kept to match
+# both crates' previous default behavior (sqlx also requests `tls12` on
+# `rustls`); `std` is required for `RootCertStore`/`ClientConfig`.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 # D3: hyper::client::conn::http1::SendRequest needs an http::Request<B>
 # where B: hyper::body::Body; the WS handshake has no body, so Empty is
 # all that's needed. Already resolved transitively via hyper-util;
 # promoted to a direct dependency for the same reason as the three above.
 http-body-util = "0.1"
-rustls = "0.23"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [features]
 # D3 W16: gates the ONE constructor
