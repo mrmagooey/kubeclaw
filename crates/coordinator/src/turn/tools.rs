@@ -26,6 +26,14 @@ use std::time::Duration;
 // not own it.
 use crate::jobs::ToolManifestRow;
 
+/// A12: appended verbatim to a `needs_workspace: true` registry tool's
+/// model-visible description -- fixed and manifest-derived (never
+/// turn-dependent), so whether the model knows to call a
+/// workspace-enabled tool doesn't depend on each tool author's own free
+/// text.
+const WORKSPACE_TOOL_NOTE: &str =
+    "This tool can read files attached to the user's current message.";
+
 /// Extra, per-call context `BuiltinTool::call` needs beyond `ctx` and its
 /// own `arguments` -- currently just the dispatched batch's size (F3,
 /// docs/specs/2026-09-24-v2-m2d-findings.md), so `read_message`'s page size
@@ -183,6 +191,15 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
         .collect()
 }
 
+/// Build a description for a registry tool, appending the workspace note if needed.
+fn registry_tool_description(row: &ToolManifestRow) -> String {
+    if row.needs_workspace {
+        format!("{} {WORKSPACE_TOOL_NOTE}", row.description)
+    } else {
+        row.description.clone()
+    }
+}
+
 /// Architecture spec §7 step 6: `(registry ∪ coordinator built-ins ∪
 /// capability tools) ∩ principal grants ∩ channel ceiling`. Unauthorized
 /// tools are simply absent from the returned list -- invisible to the
@@ -209,7 +226,7 @@ pub async fn visible_tool_list(
         if authorize_tool(policy, ctx, &row.name).await? {
             visible.push(VisibleTool {
                 name: row.name.clone(),
-                description: row.description.clone(),
+                description: registry_tool_description(&row),
                 input_schema: row.args_json_schema.clone(),
                 source: ToolSource::Registry(row),
             });
@@ -395,4 +412,39 @@ async fn visible_capability_tools(
 struct McpToolInfo {
     description: String,
     input_schema: serde_json::Value,
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+    use crate::jobs::ToolManifestRow;
+
+    fn tool(needs_workspace: bool) -> ToolManifestRow {
+        ToolManifestRow {
+            name: "t".to_string(),
+            image: "example.com/t@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            description: "does a thing".to_string(),
+            args_json_schema: serde_json::json!({}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace,
+        }
+    }
+
+    #[test]
+    fn a_workspace_tool_gets_the_fixed_sentence_appended() {
+        let desc = registry_tool_description(&tool(true));
+        assert_eq!(
+            desc,
+            "does a thing This tool can read files attached to the user's current message."
+        );
+    }
+
+    /// Positive control: an ordinary tool's description is returned
+    /// unchanged -- the sentence is conditional, not always appended.
+    #[test]
+    fn a_non_workspace_tool_keeps_its_plain_description() {
+        assert_eq!(registry_tool_description(&tool(false)), "does a thing");
+    }
 }
