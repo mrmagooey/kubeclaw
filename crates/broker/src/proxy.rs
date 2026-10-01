@@ -358,13 +358,14 @@ fn raw_range_target(upstream_path: &str) -> &str {
 /// "anonymous" fallback both call sites already used); `Some(claims.sub)`
 /// for "verified but doesn't name this entry's credential".
 ///
-/// Deliberately does NOT audit itself: whether an audit line fires at all
-/// (every call in `websocket::handle`; only for a `Range` entry in
-/// `proxy_handler`), which audit function it goes through
-/// (`audit_line` vs. `connect`'s `audit_tunnel`), and what destination
-/// string it names (the raw requested range target vs. the catalog's
-/// configured dial host) all differ between call sites in ways this
-/// helper has no business deciding -- see each call site's own comment.
+/// Deliberately does NOT audit itself: which audit function the denial
+/// goes through (`audit_line` vs. `connect`'s `audit_tunnel`) and what
+/// destination string it names (`proxy_handler`'s raw requested range
+/// target or static Host host:port vs. `websocket::handle`'s already-
+/// resolved dial host) differ between call sites in ways this helper has
+/// no business deciding -- see each call site's own comment. Both
+/// `proxy_handler` and `websocket::handle` now audit every denial this
+/// helper produces, for every entry shape they can reach it for.
 pub(crate) struct TokenRefusal {
     pub(crate) response: Response,
     pub(crate) principal: Option<String>,
@@ -698,23 +699,53 @@ async fn proxy_handler(
     // an unauthenticated caller never learns anything about an approved
     // range (which addresses/ports it covers) from the shape of the error.
     //
-    // `is_range_entry` also scopes the denial audit lines below (spec E11,
-    // coordinator ruling on Tasks 2+3 fix round 1): a containment feature's
-    // denials are the security-relevant events an operator needs ("did
-    // anything try to reach the database"), so every Range-entry request
-    // gets an audit line regardless of outcome. The pre-existing Host path
-    // is unchanged -- its denials still go through `opaque_error` only.
+    // `is_range_entry` also scopes the denial audit lines below it (spec
+    // E11, coordinator ruling on Tasks 2+3 fix round 1) that run *after*
+    // destination resolution (resolve_range_destination's own failure,
+    // stamp_credential's failure): a containment feature's denials there
+    // are the security-relevant events an operator needs ("did anything
+    // try to reach the database"), so every Range-entry request gets an
+    // audit line regardless of outcome, while the Host path there is
+    // covered by its own denial audit lines elsewhere (the literal-IP
+    // deny-list check, the leaked-101 check).
+    //
+    // The token-verification denial immediately below is NOT scoped by
+    // `is_range_entry` (R-G1-1 follow-up, fixing a gap the refactor in
+    // d21aff74 surfaced): a Host entry's missing/invalid/expired/wrong-
+    // entry token is just as much a security-relevant denial as a Range
+    // entry's, and every *other* Host-path denial already gets an audit
+    // line (the literal-IP check, the leaked-101 check) -- a silent
+    // exception specifically for a bad token was an asymmetry, not a
+    // deliberate design choice.
     let is_range_entry = matches!(entry.destination, Destination::Range { .. });
     let mut principal: Option<String> = None;
     if entry.auth_required() {
         match verify_capability_token(&headers, &state.keyring, &entry.id) {
             Ok(claims) => principal = Some(claims.sub),
             Err(refusal) => {
-                if is_range_entry {
+                // `dial_host`/`dial_port` aren't resolved yet (destination
+                // resolution runs after auth, below) -- a Host entry's
+                // audit `dest` is read straight off its static
+                // `entry.destination`, in the same "host:port" vocabulary
+                // every other Host audit line in this function already
+                // uses (`destination_denied_response`, the leaked-101
+                // line, the "allowed" line). A `Tunnel`-shaped entry can
+                // only reach this far if it also sets `credential_ref`
+                // (unusual -- Tunnel's own refusal, with no audit line
+                // either, happens in the destination-resolution match
+                // below); left un-audited here, matching its pre-existing
+                // behavior, since fixing that is a separate, broader gap
+                // this ruling didn't ask for.
+                let dest = match &entry.destination {
+                    Destination::Range { .. } => Some(raw_range_target(&upstream_path).to_string()),
+                    Destination::Host { host, port } => Some(format!("{host}:{port}")),
+                    Destination::Tunnel { .. } => None,
+                };
+                if let Some(dest) = dest {
                     audit_line(
                         refusal.principal.as_deref().unwrap_or("anonymous"),
                         &entry.id,
-                        raw_range_target(&upstream_path),
+                        &dest,
                         "denied",
                     );
                 }
@@ -943,6 +974,7 @@ async fn proxy_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::CredentialId;
 
     #[test]
     fn escape_for_audit_line_escapes_every_line_breaking_character() {
@@ -1117,7 +1149,7 @@ mod tests {
             .mint(
                 "tool-abc",
                 "user:alice",
-                &[crate::catalog::CredentialId("anthropic".into())],
+                &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(60),
             )
             .unwrap();
@@ -1153,7 +1185,7 @@ mod tests {
             .mint(
                 "tool-abc",
                 "user:alice",
-                &[crate::catalog::CredentialId("anthropic".into())],
+                &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(0),
             )
             .unwrap();
@@ -1174,7 +1206,7 @@ mod tests {
             .mint(
                 "tool-abc",
                 "user:alice",
-                &[crate::catalog::CredentialId("other-entry".into())],
+                &[CredentialId("other-entry".into())],
                 std::time::Duration::from_secs(60),
             )
             .unwrap();
@@ -1198,7 +1230,7 @@ mod tests {
             .mint_tunnel(
                 "tool-abc",
                 "user:alice",
-                &[crate::catalog::CredentialId("anthropic".into())],
+                &[CredentialId("anthropic".into())],
                 std::time::Duration::from_secs(60),
             )
             .unwrap();
