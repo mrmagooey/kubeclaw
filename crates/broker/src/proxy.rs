@@ -364,8 +364,10 @@ fn raw_range_target(upstream_path: &str) -> &str {
 /// target or static Host host:port vs. `websocket::handle`'s already-
 /// resolved dial host) differ between call sites in ways this helper has
 /// no business deciding -- see each call site's own comment. Both
-/// `proxy_handler` and `websocket::handle` now audit every denial this
-/// helper produces, for every entry shape they can reach it for.
+/// `proxy_handler` and `websocket::handle` audit every denial this helper
+/// produces for Host and Range entries; a Tunnel entry reaching
+/// `proxy_handler` with a credential_ref is not audited here (a known,
+/// narrow gap -- see the comment at that call site).
 pub(crate) struct TokenRefusal {
     pub(crate) response: Response,
     pub(crate) principal: Option<String>,
