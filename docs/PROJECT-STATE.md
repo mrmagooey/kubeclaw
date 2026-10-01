@@ -188,6 +188,22 @@ Plus a follow-up that shaped the whole security design:
   channel (fixed with the U9 exemption, risk 91). The fourth was a D5 test
   fixture that registered its capability under a name the shared
   capability-echo's token audience rejects.
+- **Gate: D3 broker WebSocket (2026-09-30, `gap/d3-ws` @ `de72f3dc`):**
+  **1347 workspace tests** pass across 96 binaries, 0 failing and 2
+  ignored. **74 e2e tests** across 22 suites (plus the 3 `#[ignore]`d
+  install mutation checks), all passing on a fresh cluster. Newly added:
+  `websocket` (2: a real upgrade through the live broker with a stamped
+  credential, and a mis-scoped token refused before any dial) and 3
+  `install_render` guards (no `--features` in any Dockerfile; the e2e
+  `ws-echo` catalog entry is schema-valid and opted in; positive control).
+  The first gate failed: the coordinator crash-looped at startup on a
+  rustls "could not determine the process-level CryptoProvider" panic.
+  D3 had made rustls and tokio-rustls normal broker dependencies with
+  their default features, which pulled aws-lc-rs into the coordinator
+  next to sqlx's ring. The fix (`de72f3dc`) pins both to
+  `default-features = false` + ring and adds a coordinator test asserting
+  that exactly one provider reaches each release binary. Workspace tests
+  could not catch this, because every test installs a provider first.
 
 ---
 
