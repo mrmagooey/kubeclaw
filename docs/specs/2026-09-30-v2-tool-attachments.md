@@ -1,6 +1,6 @@
 # KubeClaw v2 — Tool attachments (gap D-tattach, PROJECT-STATE risk 83)
 
-STATUS: PROPOSED (2026-09-30)
+STATUS: IMPLEMENTED (2026-09-30)
 
 Base: `v2` @ `d5450fd4`. Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`
 (§6.2, §6.5) and `docs/specs/2026-09-27-v2-attachments.md` (A1–A12, which this
@@ -280,3 +280,91 @@ between yet).
   spec; add accepted risks 98–100 (§8) under a new "From the tool
   attachments gap-closure milestone" heading; update the status row and
   current test counts once run.
+
+## 11. Implementation deltas
+
+Rulings and fix-round changes, made during Tasks 0–5, that deviate from
+or add detail to the design text above (§3's decision table). Recorded
+here rather than silently left as an unexplained diff between spec and
+code.
+
+- **R-TA2 — the two caps are defined once, in `workspace_frame`, not
+  redefined in `turn/workspace.rs`.** §3's A7 names
+  `WORKSPACE_MAX_ATTACHMENTS`/`WORKSPACE_MAX_BYTES` without saying which
+  module owns them; the plan assumed `turn/workspace.rs` would. They are
+  instead `pub const`s in `crates/coordinator/src/workspace_frame.rs`
+  (the encoder/decoder's own shared module, §4), imported from there by
+  both `turn::workspace::build_workspace_attachments` (the authoritative,
+  pre-Job enforcement point) and the decoder itself. The decoder enforces
+  the same two numbers again on the wire, independently, as defense in
+  depth — a `decode_frames` caller that is only memory-safe because its
+  only caller today is the coordinator's own well-behaved encoder is one
+  assumption away from not being memory-safe at all. One definition, two
+  enforcement points, so the pipeline's two sides cannot drift to
+  different numbers.
+- **R-TA3 — the init container has an explicit, fixed `resources`
+  stanza:** `requests == limits`, `cpu: "200m"`, `memory: "128Mi"`, not
+  present in §3's original A5 text. Found at T2's quality review:
+  Kubernetes computes `Guaranteed` QoS over every container in a pod,
+  init containers included, so adding this container with no `resources`
+  stanza would have silently downgraded any `needs_workspace: true` tool
+  that itself declares `Guaranteed`-shaped `resources` down to
+  `Burstable`. Fixed constants, independent of `tool.resources` — this
+  container's own workload (decode a stream already capped at
+  `WORKSPACE_MAX_BYTES`, plus a fixed coordinator-binary footprint) has
+  nothing to do with whatever the tool itself declares.
+- **R-TA4 — workspace-prep failures are a per-call opaque error, not a
+  turn-ending one.** §3's A6 describes "fails that tool call with an
+  opaque tool error" but didn't pin the mechanism. `wait_for_init_
+  container` erroring, `WORKSPACE_FEED_TIMEOUT` elapsing, or
+  `attach_and_feed_stdin` failing outright are all caught in
+  `jobs/k8s.rs` and turned into an ordinary `JobResult::Error` (fixed
+  `exit_code: 1`, `stderr_tail: "the tool's workspace could not be
+  prepared"`, real cause Debug-escaped to the server log only) — the
+  same per-call shape as any other tool failure, never `?`-propagated
+  out of the attempt. The init container's own `Terminated` state (a
+  real exit code and log tail) takes a separate path, through the
+  existing `interpret_completion`, which produces the ordinary `"tool
+  exited N: <stderr tail>"` shape. `wait_for_pod`'s own pre-existing
+  error posture — turn-ending, via `?` — is unchanged; only the new
+  workspace path is per-call.
+- **R-TA5/R-TA6 — the e2e forced-failure test exercises the Terminated
+  path, not the literal opaque sentence.** The plan expected an e2e test
+  forcing a workspace-prep failure to see the fixed `"the tool's
+  workspace could not be prepared"` text. The only available forcing
+  mechanism — swapping the coordinator-wide
+  `KUBECLAW_WORKSPACE_INIT_IMAGE` to a non-coordinator image
+  (`curlimages/curl`) and restarting the Deployment — makes the init
+  container exec `curl unpack-workspace <path>`, which curl rejects
+  near-instantly; `wait_for_init_container`'s poll loop observes it
+  already `Terminated` essentially every time, so the test deterministically
+  takes the real-exit-code `"tool exited ..."` branch instead. It asserts
+  that common wrapper and that the turn completes with the call's success
+  text absent — a real, deterministic failure mode that satisfies A6's
+  actual contract. The narrower fixed-sentence branch (an outright attach
+  failure or the 30s feed timeout) is covered without a cluster by
+  `jobs/k8s.rs`'s own unit tests around `workspace_failed`.
+- **R-TA7 — `fake-llm`'s explicit `CALL_TOOL:` directive now scans ahead
+  of image-echo.** Found at T5's first spec review: the e2e tests never
+  actually triggered a tool call, because `fake-llm`'s existing
+  image-attachment echo short-circuited before any `CALL_TOOL:` scan.
+  `reference/fake-llm` now checks an explicit `CALL_TOOL:<tool>:{...}`
+  directive first, ahead of the image/tool-result checks, so a test
+  message can carry both an attachment (for the image-echo positive
+  control) and a directive that reliably calls the workspace tool.
+- **The decoder's own count/total caps, and partial-write cleanup on
+  failure, beyond what §4/§7 state.** `decode_frames` enforces
+  `WORKSPACE_MAX_ATTACHMENTS`/`WORKSPACE_MAX_BYTES` a second time (T1
+  spec review's suggestion, folded into T1 directly rather than deferred
+  to T3) as defense in depth on top of the authoritative pre-Job check.
+  `unpack_workspace` additionally removes any file it already wrote
+  before a later attachment in the same stream fails decode — a failed
+  run leaves the target directory exactly as it started, never a
+  partially-populated `/workspace/attachments`, and never removes a path
+  it did not itself create.
+- **The cap-breach message includes the limits, matching §3's A7 text
+  exactly:** `"attachments exceed the tool workspace limit (8 files)"` /
+  `"attachments exceed the tool workspace limit (20971520 bytes)"` —
+  confirmed as-shipped in `turn/workspace.rs`, not simplified to a
+  bare refusal.
+
