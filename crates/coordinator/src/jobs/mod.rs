@@ -43,6 +43,31 @@ pub struct ToolInvocation {
     pub workspace: String,
 }
 
+/// One owned attachment, decoded and ready to push into the tool Job's
+/// workspace (spec A3/A4) -- `sha256`/`mime` are the stored blob's own
+/// values (never a channel's claim), `bytes` are the raw, already
+/// base64-decoded file content. Never serialized to the tool's OWN
+/// stdin (`ToolInvocation` stays byte-for-byte unchanged, A4) -- this
+/// only ever reaches `workspace_frame::encode_frames` inside
+/// `K8sJobRunner`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceAttachment {
+    pub sha256: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The main tool container's own name -- previously an inline literal
+/// in `build_job_spec`'s JSON and nowhere else; named now because
+/// Task 3's explicit `attach_and_feed_stdin` call needs to pass it
+/// alongside the new init-container name below, and two independent
+/// literals for "tool" would be a silent-drift risk the init
+/// container's name doesn't have (A11).
+pub(crate) const TOOL_CONTAINER_NAME: &str = "tool";
+
+/// A5's exact init-container name.
+pub(crate) const WORKSPACE_INIT_CONTAINER_NAME: &str = "kubeclaw-workspace-init";
+
 /// `Timeout` and `Error` are deliberately separate variants, not
 /// `Error { exit_code: Option<i32>, .. }` with `None` meaning "never
 /// started". M1 shipped that collapse once already — a Job that ran, failed,
@@ -72,6 +97,7 @@ pub trait JobRunner: Send + Sync {
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult>;
 }
 

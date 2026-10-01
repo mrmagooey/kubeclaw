@@ -56,6 +56,17 @@ pub struct CoordinatorConfig {
     /// all (Task 10 review fix -- see `build_job_spec`'s `dns_ip` doc
     /// comment).
     pub restricted_dns_ip: String,
+    /// A14 (docs/specs/2026-09-30-v2-tool-attachments.md): the
+    /// coordinator's own image reference, threaded like
+    /// `restricted_dns_ip` -- there is no apiserver self-lookup or
+    /// downward-API env var for "what image am I running as", so the
+    /// operator's manifest states it explicitly, pinned equal to the
+    /// coordinator container's own `image:` field by an
+    /// `e2e/tests/install_render.rs` guard. Required: a deployment
+    /// with no value here cannot run any `needs_workspace: true` tool
+    /// against an attachment-bearing turn, so it must fail at startup,
+    /// not at first use.
+    pub workspace_init_image: String,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -99,6 +110,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("keyring_path", &self.keyring_path)
             .field("broker_anthropic_base_url", &self.broker_anthropic_base_url)
             .field("restricted_dns_ip", &self.restricted_dns_ip)
+            .field("workspace_init_image", &self.workspace_init_image)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
@@ -135,6 +147,8 @@ impl CoordinatorConfig {
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
         let restricted_dns_ip = std::env::var("KUBECLAW_RESTRICTED_DNS_IP")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_RESTRICTED_DNS_IP must be set"))?;
+        let workspace_init_image = std::env::var("KUBECLAW_WORKSPACE_INIT_IMAGE")
+            .map_err(|_| anyhow::anyhow!("KUBECLAW_WORKSPACE_INIT_IMAGE must be set"))?;
         // Optional as a group, matching `Credentials::Oidc` being an
         // optional credential type: a deployment with no OIDC IdP simply
         // never wires an `OidcVerifier`, and must still start.
@@ -155,6 +169,7 @@ impl CoordinatorConfig {
             keyring_path,
             broker_anthropic_base_url,
             restricted_dns_ip,
+            workspace_init_image,
             oidc_issuer,
             oidc_audience,
             broker_oidc_jwks_url,
@@ -182,6 +197,7 @@ mod tests {
         "KUBECLAW_KEYRING_PATH",
         "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
         "KUBECLAW_RESTRICTED_DNS_IP",
+        "KUBECLAW_WORKSPACE_INIT_IMAGE",
         "KUBECLAW_OIDC_ISSUER",
         "KUBECLAW_OIDC_AUDIENCE",
         "KUBECLAW_BROKER_OIDC_JWKS_URL",
@@ -232,6 +248,7 @@ mod tests {
             "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
         );
         std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "kubeclaw-coordinator:e2e");
 
         let config = CoordinatorConfig::from_env().expect("every required var is set");
         assert_eq!(config.namespace, "kubeclaw-e2e");
@@ -250,6 +267,29 @@ mod tests {
         assert_eq!(config.blob_bind, "0.0.0.0:9001".parse().unwrap());
         assert_eq!(config.admin_bind, "0.0.0.0:9002".parse().unwrap());
         assert_eq!(config.restricted_dns_ip, "10.96.0.53");
+        assert_eq!(config.workspace_init_image, "kubeclaw-coordinator:e2e");
+        clear_all();
+    }
+
+    #[test]
+    fn from_env_requires_workspace_init_image() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var(
+            "KUBECLAW_DATABASE_URL",
+            "postgres://u:p@postgres:5432/kubeclaw",
+        );
+        std::env::set_var("KUBECLAW_NAMESPACE", "kubeclaw-e2e");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/etc/kubeclaw/catalog.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/etc/kubeclaw/keyring.json");
+        std::env::set_var(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
+        );
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+        let err = CoordinatorConfig::from_env()
+            .expect_err("must fail without KUBECLAW_WORKSPACE_INIT_IMAGE");
+        assert!(err.to_string().contains("KUBECLAW_WORKSPACE_INIT_IMAGE"));
         clear_all();
     }
 
@@ -265,6 +305,7 @@ mod tests {
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),
             broker_anthropic_base_url: "http://broker/anthropic".to_string(),
             restricted_dns_ip: "10.96.0.53".to_string(),
+            workspace_init_image: "kubeclaw-coordinator:e2e".to_string(),
             oidc_issuer: None,
             oidc_audience: None,
             broker_oidc_jwks_url: None,
@@ -320,6 +361,7 @@ mod tests {
             "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
         );
         std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "kubeclaw-coordinator:e2e");
 
         let without_oidc = CoordinatorConfig::from_env().expect("OIDC vars are not required");
         assert_eq!(without_oidc.oidc_issuer, None);
@@ -372,6 +414,7 @@ mod tests {
             "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
         );
         std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "kubeclaw-coordinator:e2e");
 
         let without_matrix =
             CoordinatorConfig::from_env().expect("the matrix verify url is not required");

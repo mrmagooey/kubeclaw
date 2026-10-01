@@ -382,9 +382,12 @@ async fn run_one_tool_call(
             // that cause is still available, so it goes to the server log
             // before it's lost -- exactly what made a real cluster failure
             // here (Task 10) take multiple rebuild cycles to diagnose.
+            // Task 3 threads the turn's real `WorkspaceAttachment`s through
+            // here; this task only wires the signature so the crate
+            // compiles end to end.
             let result = deps
                 .jobs
-                .run(manifest, &invocation, &ctx.principal)
+                .run(manifest, &invocation, &ctx.principal, &[])
                 .await
                 .inspect_err(|e| {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");

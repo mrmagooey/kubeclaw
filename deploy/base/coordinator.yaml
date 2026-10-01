@@ -7,8 +7,10 @@
 # Env var surface (KUBECLAW_GRPC_BIND, KUBECLAW_DATABASE_URL,
 # KUBECLAW_BLOB_BIND, KUBECLAW_NAMESPACE, KUBECLAW_CATALOG_PATH,
 # KUBECLAW_KEYRING_PATH, KUBECLAW_BROKER_ANTHROPIC_BASE_URL,
-# KUBECLAW_RESTRICTED_DNS_IP) matches `CoordinatorConfig::from_env`
-# (crates/coordinator/src/config.rs), fully wired by Task 10.
+# KUBECLAW_RESTRICTED_DNS_IP, KUBECLAW_WORKSPACE_INIT_IMAGE) matches
+# `CoordinatorConfig::from_env` (crates/coordinator/src/config.rs), fully
+# wired by Task 10 (KUBECLAW_WORKSPACE_INIT_IMAGE added by the
+# tool-attachments spec's Task 2, A14).
 #
 # M2c Task 8: KUBECLAW_OIDC_ISSUER/KUBECLAW_OIDC_AUDIENCE/
 # KUBECLAW_BROKER_OIDC_JWKS_URL wire the coordinator's `OidcVerifier`
@@ -95,6 +97,17 @@ spec:
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic"
             - name: KUBECLAW_RESTRICTED_DNS_IP
               value: "10.96.0.53"
+            # A14 (docs/specs/2026-09-30-v2-tool-attachments.md): literally
+            # the same image reference as this container's own `image:`
+            # field above -- kept equal by construction in production via
+            # the `replacements` entry in
+            # deploy/overlays/production/kustomization.yaml (kustomize's
+            # `images:` transformer never rewrites an env var's value, only
+            # a container's `image:` field, so without that replacement
+            # the two would silently diverge the moment an operator sets a
+            # real registry/tag).
+            - name: KUBECLAW_WORKSPACE_INIT_IMAGE
+              value: kubeclaw-coordinator:e2e
             - name: KUBECLAW_OIDC_ISSUER
               value: "http://dex.kubeclaw-e2e.svc.cluster.local:5556"
             - name: KUBECLAW_OIDC_AUDIENCE

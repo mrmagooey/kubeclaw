@@ -383,6 +383,7 @@ async fn run_server() -> anyhow::Result<()> {
         keyring.clone(),
         catalog.clone(),
         config.restricted_dns_ip.clone(),
+        config.workspace_init_image.clone(),
     ));
 
     // `AnthropicProvider` hardcodes the `/anthropic/v1/messages` suffix

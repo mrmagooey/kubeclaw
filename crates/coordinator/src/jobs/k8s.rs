@@ -9,7 +9,7 @@
 
 use super::{
     credential_ids, tail, JobResult, JobRunner, ToolInvocation, ToolManifestRow,
-    TOOL_TOKEN_MOUNT_PATH,
+    WorkspaceAttachment, TOOL_TOKEN_MOUNT_PATH,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -170,6 +170,11 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
+// ponytail: 9 positional args is the honest shape of "every distinct
+// per-call input this JSON needs" -- a params struct would just move the
+// same 9 fields one level out with no behavior change; revisit if a tenth
+// shows up.
+#[allow(clippy::too_many_arguments)]
 pub fn build_job_spec(
     namespace: &str,
     job_id: &str,
@@ -195,6 +200,19 @@ pub fn build_job_spec(
     // cannot resolve names via kube-dns cannot discover this address any
     // other way.
     dns_ip: &str,
+    // A14: threaded like dns_ip -- the coordinator's own image
+    // reference for the new init container (A5). Unused when
+    // `workspace_attachments_total_bytes` is None, so a tool with no
+    // attachments this call never references it.
+    workspace_init_image: &str,
+    // A7: None when this call has nothing to deliver (no attachments,
+    // or needs_workspace: false) -- the Job spec is then
+    // byte-identical to today, no initContainers key, no sizeLimit.
+    // Some(total) is the SUMMED DECODED byte size of every attachment
+    // this call will feed (already capped by
+    // turn::workspace::build_workspace_attachments before this is
+    // ever called).
+    workspace_attachments_total_bytes: Option<u64>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = job_name(&tool.name, &inv.turn_id, job_id);
 
@@ -215,8 +233,36 @@ pub fn build_job_spec(
         "subPath": "token",
         "readOnly": true
     })];
+    let mut init_containers: Vec<serde_json::Value> = Vec::new();
     if tool.needs_workspace {
-        volumes.push(serde_json::json!({ "name": "workspace", "emptyDir": {} }));
+        let mut workspace_volume = serde_json::json!({ "name": "workspace", "emptyDir": {} });
+        if let Some(total_bytes) = workspace_attachments_total_bytes {
+            // A7: a backstop, not the authoritative bound -- the
+            // coordinator's own pre-Job cap (WORKSPACE_MAX_BYTES) is
+            // what's actually enforced before any byte is sent; this
+            // is kubelet's own periodic eviction check, insurance on
+            // top.
+            const SIZE_LIMIT_HEADROOM_BYTES: u64 = 1024 * 1024;
+            workspace_volume["emptyDir"]["sizeLimit"] =
+                serde_json::json!((total_bytes + SIZE_LIMIT_HEADROOM_BYTES).to_string());
+            init_containers.push(serde_json::json!({
+                "name": super::WORKSPACE_INIT_CONTAINER_NAME,
+                "image": workspace_init_image,
+                "args": ["unpack-workspace", format!("{}/attachments", inv.workspace)],
+                "stdin": true,
+                "stdinOnce": true,
+                "tty": false,
+                "securityContext": {
+                    "readOnlyRootFilesystem": true,
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": { "drop": ["ALL"] }
+                },
+                "volumeMounts": [
+                    { "name": "workspace", "mountPath": inv.workspace }
+                ]
+            }));
+        }
+        volumes.push(workspace_volume);
         volume_mounts.push(serde_json::json!({ "name": "workspace", "mountPath": inv.workspace }));
     }
 
@@ -224,6 +270,46 @@ pub fn build_job_spec(
         .iter()
         .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
         .collect();
+
+    let mut pod_spec = serde_json::json!({
+        "automountServiceAccountToken": false,
+        "restartPolicy": "Never",
+        "dnsPolicy": "None",
+        "dnsConfig": { "nameservers": [dns_ip] },
+        "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": 65532,
+            "runAsGroup": 65532,
+            // Must equal runAsUser/runAsGroup: this is what
+            // lets the non-root container actually read the
+            // root:root-owned Secret volume mounted below (see
+            // the token volume's comment).
+            "fsGroup": 65532,
+            "seccompProfile": { "type": "RuntimeDefault" }
+        },
+        "containers": [{
+            "name": super::TOOL_CONTAINER_NAME,
+            "image": tool.image,
+            "stdin": true,
+            "stdinOnce": true,
+            "tty": false,
+            "env": env,
+            "resources": tool.resources,
+            "securityContext": {
+                "readOnlyRootFilesystem": true,
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] }
+            },
+            "volumeMounts": volume_mounts
+        }],
+        "volumes": volumes
+    });
+    // Omit the key entirely when there's nothing to add: an explicit
+    // empty Vec would still serialize as "initContainers": [], which is
+    // NOT byte-identical to today's spec (A7's explicit requirement).
+    if !init_containers.is_empty() {
+        pod_spec["initContainers"] = serde_json::json!(init_containers);
+    }
 
     let job_json = serde_json::json!({
         "apiVersion": "batch/v1",
@@ -249,39 +335,7 @@ pub fn build_job_spec(
                         "kubeclaw.io/tool": tool.name
                     }
                 },
-                "spec": {
-                    "automountServiceAccountToken": false,
-                    "restartPolicy": "Never",
-                    "dnsPolicy": "None",
-                    "dnsConfig": { "nameservers": [dns_ip] },
-                    "securityContext": {
-                        "runAsNonRoot": true,
-                        "runAsUser": 65532,
-                        "runAsGroup": 65532,
-                        // Must equal runAsUser/runAsGroup: this is what
-                        // lets the non-root container actually read the
-                        // root:root-owned Secret volume mounted below (see
-                        // the token volume's comment).
-                        "fsGroup": 65532,
-                        "seccompProfile": { "type": "RuntimeDefault" }
-                    },
-                    "containers": [{
-                        "name": "tool",
-                        "image": tool.image,
-                        "stdin": true,
-                        "stdinOnce": true,
-                        "tty": false,
-                        "env": env,
-                        "resources": tool.resources,
-                        "securityContext": {
-                            "readOnlyRootFilesystem": true,
-                            "allowPrivilegeEscalation": false,
-                            "capabilities": { "drop": ["ALL"] }
-                        },
-                        "volumeMounts": volume_mounts
-                    }],
-                    "volumes": volumes
-                }
+                "spec": pod_spec
             }
         }
     });
@@ -382,6 +436,10 @@ pub struct K8sJobRunner {
     /// `dns_ip` parameter doc comment for why every tool Job needs this
     /// pinned rather than discovered.
     dns_ip: String,
+    /// A14: the coordinator's own image reference for the init
+    /// container `build_job_spec` adds (A5) -- see
+    /// `CoordinatorConfig::workspace_init_image`'s doc comment.
+    workspace_init_image: String,
 }
 
 impl K8sJobRunner {
@@ -391,6 +449,7 @@ impl K8sJobRunner {
         keyring: KeyRing,
         catalog: Catalog,
         dns_ip: String,
+        workspace_init_image: String,
     ) -> Self {
         K8sJobRunner {
             client,
@@ -398,6 +457,7 @@ impl K8sJobRunner {
             keyring,
             catalog,
             dns_ip,
+            workspace_init_image,
         }
     }
 
@@ -406,7 +466,12 @@ impl K8sJobRunner {
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult> {
+        // Task 2 only wires the spec-builder plumbing; Task 3 wires the
+        // real attach/feed and will replace this with the real computed
+        // total from `attachments`.
+        let _ = attachments;
         let job_id = uuid::Uuid::new_v4().to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
 
@@ -459,6 +524,8 @@ impl K8sJobRunner {
             &secret_name,
             &base_url_envs,
             &self.dns_ip,
+            &self.workspace_init_image,
+            None, // Task 3 computes the real value from `attachments`
         )?;
         let job_name = job_spec
             .metadata
@@ -631,10 +698,11 @@ impl JobRunner for K8sJobRunner {
         tool: &ToolManifestRow,
         inv: &ToolInvocation,
         principal: &PrincipalId,
+        attachments: &[WorkspaceAttachment],
     ) -> anyhow::Result<JobResult> {
         let overall = timeout(
             Duration::from_secs(tool.timeout_seconds as u64) + TIMEOUT_SLACK,
-            self.attempt(tool, inv, principal),
+            self.attempt(tool, inv, principal, attachments),
         )
         .await;
         match overall {
@@ -691,6 +759,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -716,6 +786,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -752,6 +824,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -781,6 +855,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -847,6 +923,8 @@ mod spec_tests {
             "job-1-token",
             &envs,
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -873,6 +951,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -893,6 +973,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -901,6 +983,177 @@ mod spec_tests {
         assert!(!mounts
             .iter()
             .any(|m| m["mountPath"] == serde_json::json!("/workspace")));
+    }
+
+    #[test]
+    fn needs_workspace_true_with_attachments_adds_the_hardened_init_container() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        // Mirrors real production shape (`turn/mod.rs`'s
+        // `workspace: format!("/workspace/{}", ctx.turn_id.0)`), not the
+        // bare "/workspace" the shared `invocation()` fixture uses for
+        // every other test in this module -- this is the one test that
+        // asserts the exact turn-scoped init-container path (A5), so it
+        // needs a turn-scoped `workspace` to assert against.
+        let mut inv = invocation();
+        inv.workspace = format!("/workspace/{}", inv.turn_id);
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &inv,
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            Some(1024),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let init_containers = v["spec"]["template"]["spec"]["initContainers"]
+            .as_array()
+            .expect("initContainers must be present when attachments exist");
+        assert_eq!(init_containers.len(), 1);
+        let init = &init_containers[0];
+        assert_eq!(init["name"], serde_json::json!("kubeclaw-workspace-init"));
+        assert_eq!(init["image"], serde_json::json!("kubeclaw-coordinator:e2e"));
+        assert_eq!(
+            init["args"],
+            serde_json::json!(["unpack-workspace", "/workspace/turn-00000001/attachments"])
+        );
+        assert_eq!(
+            init["securityContext"]["readOnlyRootFilesystem"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            init["securityContext"]["allowPrivilegeEscalation"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            init["securityContext"]["capabilities"]["drop"],
+            serde_json::json!(["ALL"])
+        );
+        let mounts = init["volumeMounts"].as_array().unwrap();
+        assert_eq!(
+            mounts.len(),
+            1,
+            "no token mount, no base_url_envs mount on the init container"
+        );
+        assert_eq!(
+            mounts[0]["mountPath"],
+            serde_json::json!("/workspace/turn-00000001")
+        );
+
+        let volumes = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let workspace_vol = volumes
+            .iter()
+            .find(|vo| vo["name"] == serde_json::json!("workspace"))
+            .unwrap();
+        assert_eq!(
+            workspace_vol["emptyDir"]["sizeLimit"],
+            serde_json::json!((1024 + 1024 * 1024).to_string())
+        );
+    }
+
+    /// A6/A7: the actual regression guard -- today's two existing tests
+    /// (`needs_workspace_true_mounts_an_emptydir_at_workspace`,
+    /// `needs_workspace_false_mounts_no_workspace_volume`) never
+    /// exercised "needs_workspace: true AND no attachments this call"
+    /// at all. This is the common case for any workspace tool called
+    /// on a turn with no attachments, and it must be byte-identical to
+    /// today: no initContainers key, no sizeLimit.
+    #[test]
+    fn needs_workspace_true_with_no_attachments_adds_no_init_container_and_no_size_limit() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert!(
+            v["spec"]["template"]["spec"]["initContainers"].is_null(),
+            "no attachments this call must mean no initContainers at all"
+        );
+        let volumes = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let workspace_vol = volumes
+            .iter()
+            .find(|vo| vo["name"] == serde_json::json!("workspace"))
+            .unwrap();
+        assert!(
+            workspace_vol["emptyDir"].get("sizeLimit").is_none(),
+            "no sizeLimit without attachments -- byte-identical to today's plain emptyDir: {{}}"
+        );
+    }
+
+    /// NetworkPolicy regression guard (A1): adding the init container
+    /// must never change the pod's own selector-relevant labels,
+    /// serviceAccount posture, or DNS pinning -- re-run the EXISTING
+    /// assertions these other tests already make, now against a spec
+    /// that also carries the init container.
+    #[test]
+    fn the_init_container_changes_nothing_about_the_pods_networkpolicy_selectors() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            Some(1024),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let pod_spec = &v["spec"]["template"]["spec"];
+        let labels = v["spec"]["template"]["metadata"]["labels"].clone();
+        assert_eq!(labels["kubeclaw.io/workload"], serde_json::json!("true"));
+        assert_eq!(labels["kubeclaw.io/tier"], serde_json::json!("t3"));
+        assert_eq!(
+            pod_spec["automountServiceAccountToken"],
+            serde_json::json!(false)
+        );
+        assert_eq!(pod_spec["dnsPolicy"], serde_json::json!("None"));
+        assert_eq!(
+            pod_spec["dnsConfig"]["nameservers"],
+            serde_json::json!(["10.96.0.53"])
+        );
+    }
+
+    /// R99 guard: pin the exact args so a future refactor can't
+    /// accidentally drop the subcommand and start the full coordinator
+    /// server inside this pod.
+    #[test]
+    fn the_init_container_always_runs_the_unpack_workspace_subcommand_not_the_bare_binary() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec(
+            "kubeclaw",
+            "job-1",
+            &t,
+            &invocation(),
+            "job-1-token",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            Some(1),
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let init = &v["spec"]["template"]["spec"]["initContainers"][0];
+        let args = init["args"].as_array().unwrap();
+        assert_eq!(args[0], serde_json::json!("unpack-workspace"));
     }
 
     #[test]
@@ -922,6 +1175,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -952,6 +1207,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -973,6 +1230,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -994,6 +1253,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1186,6 +1447,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1208,6 +1471,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -1218,6 +1483,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         assert_ne!(
@@ -1247,6 +1514,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -1257,6 +1526,8 @@ mod spec_tests {
             "job-1-token",
             &BTreeMap::new(),
             "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
         )
         .expect("valid spec");
 
