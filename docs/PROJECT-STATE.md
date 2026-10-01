@@ -1212,14 +1212,71 @@ a workspace that links both `ring` and `aws-lc-rs` transitively.
     same as the main container's own wait today — no worse than existing
     behavior, not independently tunable.
 
-**Note — `wait_for_pod`'s own error posture is unchanged.** The new
-per-call opaque-error handling (R-TA4, `docs/specs/
-2026-09-30-v2-tool-attachments.md` §11) applies only to the new
-workspace-prep path (`wait_for_init_container`, `WORKSPACE_FEED_TIMEOUT`,
-the init-container feed). The main container's own `wait_for_pod` keeps
-its pre-existing posture: an error there is still `?`-propagated out of
-the attempt as a turn-ending failure, exactly as before this milestone —
-nothing about this feature widened or narrowed that boundary.
+**Note — `wait_for_pod`'s own error posture, UPDATED (fix round 1).** At
+the time this milestone shipped, the new per-call opaque-error handling
+(R-TA4, `docs/specs/2026-09-30-v2-tool-attachments.md` §11) applied only
+to the workspace-prep path (`wait_for_init_container`,
+`WORKSPACE_FEED_TIMEOUT`, the init-container feed); the main container's
+own `wait_for_pod`, `attach_and_feed_stdin`, and `wait_for_exit_code`
+still `?`-propagated an error out of the attempt as a turn-ending
+failure. Gap-closure follow-up `gap/followups-g1b` closed that
+inconsistency in two rounds:
+
+- Round 0: every main-container-path Kubernetes/apiserver failure from
+  the Job's own `create` onward (`jobs.create`, `wait_for_pod`,
+  `attach_and_feed_stdin` to the MAIN container, `wait_for_exit_code`) now
+  maps to the same fixed, opaque `JobResult::Error` shape via
+  `tool_job_failed` (`jobs::k8s`'s main-container analog of
+  `workspace_failed`) — fails only that tool call, never the whole turn,
+  consistently with the workspace path.
+- Round 1 (R-G1-2, a spec-review follow-up): converted two more of
+  `attempt`'s sites the same way. `resolve_base_url_envs` erroring (a
+  tool declaring a credential with no matching catalog entry) is a
+  per-tool catalog-consistency bug, not an authorization refusal —
+  unlike `credential_ids`'s tunnel-destination check right above it in
+  the same function, nothing is being *refused* here, just a dangling
+  reference resolved; this is the exact incident recorded earlier in
+  this document (the tool-attachments gate's empty-`credential_id` e2e
+  fixture, `b5771b86` above) that used to kill the whole turn. The
+  capability token Secret's own `create` is the same apiserver
+  Create class as `jobs.create` — ordinary cluster-mutation failure
+  modes (quota, rate-limit, apiserver blip), not identity-scoped just
+  because it happens to run first. `JobCleanupGuard` is now constructed
+  *before* that `create` call (previously just after a confirmed
+  success) so a cleanup attempt still fires even on the ambiguous
+  outcome where the client sees the call fail but the apiserver actually
+  processed it.
+
+`attempt`'s remaining pre-Job steps (`credential_ids`'s T13(i)
+tunnel-credential gate, `KeyRing::mint`, `build_job_spec`) are
+deliberately still unchanged — `credential_ids` is a genuine
+authorization refusal (explicitly out of scope both rounds);
+`KeyRing::mint` and `build_job_spec` are pure/local with no apiserver
+call and no real failure mode under validated input. No new e2e coverage
+was added for the apiserver-level sites (`jobs.create`, `wait_for_pod`,
+`attach_and_feed_stdin`, `wait_for_exit_code`, `secrets.create`): unlike
+the workspace path's forced-image-swap failure (deterministically
+triggerable, see the e2e note below), these are the Kubernetes API
+itself erroring (a `list`/`get`/`create` call), with no fault-injection
+harness in this repo to trigger them against a real cluster. Round 0
+covered the turn-loop-level contract via a `FakeJobRunner` integration
+test and unit tests on `tool_job_failed`'s pure mapping, but left the
+`K8sJobRunner` call sites themselves mutation-untested (confirmed
+empirically: reverting any one of the four to a bare `?` passed every
+test that existed at the time). Round 1 closed that specific gap instead
+of just documenting it: `jobs/k8s.rs`'s own `#[cfg(test)]` module now
+builds a real `K8sJobRunner` over a fake, non-cluster `kube::Client`
+(`kube::Client::new(service, ns)`, kube 0.95, accepts any
+`tower::Service` — `tower`/`http`/`http-body-util` added as coordinator
+dev-dependencies, no new versions resolved, all three already in the
+dependency graph via `kube`/`kube-client`) and calls the private
+`attempt` method directly with a scripted sequence of apiserver
+responses, asserting the opaque `JobResult::Error` at `resolve_base_url_
+envs`, `secrets.create`, `jobs.create`, and `wait_for_pod`'s failure
+points. Mutation-checked: reverting `jobs.create`'s conversion back to a
+bare `?` makes its new test fail. `attach_and_feed_stdin`'s success path
+(a WebSocket upgrade) remains unmocked — not attempted, per the same
+cost/benefit judgment the review itself made.
 
 **Note — the e2e forced-failure test adds wall-clock to the gate, not
 just a test count.** `e2e/tests/attachments.rs`'s
