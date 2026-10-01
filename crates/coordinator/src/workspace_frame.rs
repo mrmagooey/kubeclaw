@@ -43,6 +43,21 @@ struct FrameHeader {
 const MAX_FRAME_HEADER_LEN: u32 = 64 * 1024; // 64 KiB -- a {mime,size,sha256} JSON object is well under 1 KiB.
 const MAX_FRAME_BODY_LEN: u64 = 64 * 1024 * 1024; // 64 MiB -- generously above the spec's 20 MiB total cap.
 
+/// Spec A7's own content caps (docs/specs/2026-09-30-v2-tool-attachments.md),
+/// defined here -- the one module both this crate's decoder and Task 2/3's
+/// `build_workspace_attachments`/encoder import from -- so the two sides of
+/// the pipeline can never drift to two different numbers. The authoritative
+/// enforcement point is upstream of this module, in
+/// `build_workspace_attachments`, which rejects an oversized call *before*
+/// a Job is even created (so the model sees a clean tool error, not a
+/// decode failure deep inside a pod). `decode_frames` enforces the same two
+/// numbers again, independently, as defense in depth: every caller today is
+/// the coordinator's own `encode_frames` output, but a decoder that only
+/// stays memory-safe because its only caller is well-behaved is one
+/// assumption away from not being memory-safe at all.
+pub const WORKSPACE_MAX_ATTACHMENTS: usize = 8;
+pub const WORKSPACE_MAX_BYTES: usize = 20 * 1024 * 1024; // 20 MiB, summed decoded size.
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedAttachment {
     pub sha256: String,
@@ -106,13 +121,23 @@ fn read_exact_len(input: &mut impl Read, len: usize) -> anyhow::Result<Vec<u8>> 
 /// goes. Returns everything decoded, or the first validation error --
 /// never a partial result (the init container writes nothing until this
 /// returns `Ok`, per spec §4's "files and manifest.json are only
-/// written once the entire stream has decoded cleanly").
+/// written once the entire stream has decoded cleanly"). Also enforces
+/// `WORKSPACE_MAX_ATTACHMENTS`/`WORKSPACE_MAX_BYTES` (A7) directly, as
+/// defense in depth alongside the per-frame length caps above -- see
+/// those constants' own doc comment for why this is a second check, not
+/// the authoritative one.
 pub fn decode_frames(input: &mut impl Read) -> anyhow::Result<Vec<DecodedAttachment>> {
     let mut out = Vec::new();
+    let mut total_bytes: usize = 0;
     loop {
         let Some(header_len) = read_u32(input)? else {
             return Ok(out); // clean EOF: no more frames
         };
+        if out.len() >= WORKSPACE_MAX_ATTACHMENTS {
+            bail!(
+                "attachment count exceeds the {WORKSPACE_MAX_ATTACHMENTS}-attachment workspace limit"
+            );
+        }
         if header_len > MAX_FRAME_HEADER_LEN {
             bail!("frame header_len ({header_len}) exceeds the {MAX_FRAME_HEADER_LEN}-byte cap");
         }
@@ -144,6 +169,13 @@ pub fn decode_frames(input: &mut impl Read) -> anyhow::Result<Vec<DecodedAttachm
                 header.sha256
             );
         }
+        total_bytes += bytes.len();
+        if total_bytes > WORKSPACE_MAX_BYTES {
+            bail!(
+                "cumulative attachment size ({total_bytes}) exceeds the {WORKSPACE_MAX_BYTES}-byte \
+                 workspace limit"
+            );
+        }
         out.push(DecodedAttachment {
             // The decoder's own computed digest, not `header.sha256` --
             // both are verified equal (case-insensitively) above, but a
@@ -162,14 +194,17 @@ pub fn decode_frames(input: &mut impl Read) -> anyhow::Result<Vec<DecodedAttachm
 /// A4/§4's extension mapping -- cosmetic only (the manifest's own
 /// `path` field is what a tool actually opens), so an unrecognized mime
 /// falls back to `"bin"` rather than erroring. Sanitizes an audio
-/// subtype to `[a-z0-9]` so this can never itself introduce a `/` or
-/// `..` into a filename, even though the mime value here is already
-/// coordinator-trusted (it came from `blob.rs`'s own allow-listed
-/// `BlobRow.mime`, never from a channel/model-controlled string at this
-/// point) -- belt, not the only thing keeping paths safe (A4's real
-/// guarantee is that NO untrusted string ever becomes a path component
-/// at all).
+/// subtype to `[a-z0-9]`, capped at 16 characters, so this can never
+/// itself introduce a `/` or `..` -- or a pathologically long component,
+/// from a `mime` value well within `MAX_FRAME_HEADER_LEN` but
+/// nonetheless not a real registered subtype -- into a filename, even
+/// though the mime value here is already coordinator-trusted (it came
+/// from `blob.rs`'s own allow-listed `BlobRow.mime`, never from a
+/// channel/model-controlled string at this point) -- belt, not the only
+/// thing keeping paths safe (A4's real guarantee is that NO untrusted
+/// string ever becomes a path component at all).
 pub fn extension_for_mime(mime: &str) -> String {
+    const MAX_SANITIZED_SUBTYPE_LEN: usize = 16;
     match mime {
         "image/png" => "png".to_string(),
         "image/jpeg" => "jpg".to_string(),
@@ -181,6 +216,7 @@ pub fn extension_for_mime(mime: &str) -> String {
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric())
                 .map(|c| c.to_ascii_lowercase())
+                .take(MAX_SANITIZED_SUBTYPE_LEN)
                 .collect();
             if sanitized.is_empty() {
                 "bin".to_string()
@@ -334,6 +370,62 @@ mod tests {
         assert!(err.to_string().contains("exceeding"));
     }
 
+    fn one_byte_frames(n: usize) -> Vec<(String, String, Vec<u8>)> {
+        (0..n)
+            .map(|i| {
+                let bytes = vec![i as u8];
+                (sha256_hex(&bytes), "image/png".to_string(), bytes)
+            })
+            .collect()
+    }
+
+    /// Positive control for the attachment-count cap: exactly
+    /// `WORKSPACE_MAX_ATTACHMENTS` frames must still succeed.
+    #[test]
+    fn exactly_the_max_attachment_count_succeeds() {
+        let encoded = encode_frames(&one_byte_frames(WORKSPACE_MAX_ATTACHMENTS));
+        let decoded = decode_frames(&mut &encoded[..]).expect("exactly at the cap must succeed");
+        assert_eq!(decoded.len(), WORKSPACE_MAX_ATTACHMENTS);
+    }
+
+    /// A 9th frame (one more than `WORKSPACE_MAX_ATTACHMENTS`) must be
+    /// rejected -- this is what the Step 3 (follow-up) mutation check
+    /// targets.
+    #[test]
+    fn a_frame_count_exceeding_the_max_attachments_cap_is_rejected() {
+        let encoded = encode_frames(&one_byte_frames(WORKSPACE_MAX_ATTACHMENTS + 1));
+        let err = decode_frames(&mut &encoded[..]).unwrap_err();
+        assert!(err.to_string().contains("attachment count"));
+    }
+
+    /// Positive control for the cumulative-byte-total cap: a single
+    /// attachment at exactly `WORKSPACE_MAX_BYTES` must still succeed.
+    #[test]
+    fn a_cumulative_body_total_exactly_at_the_cap_succeeds() {
+        let bytes = vec![0u8; WORKSPACE_MAX_BYTES];
+        let sha = sha256_hex(&bytes);
+        let encoded = encode_frames(&[(sha, "image/png".to_string(), bytes)]);
+        let decoded = decode_frames(&mut &encoded[..]).expect("exactly at the cap must succeed");
+        assert_eq!(decoded.len(), 1);
+    }
+
+    /// A second, tiny attachment that pushes the *running total* one byte
+    /// over `WORKSPACE_MAX_BYTES` must be rejected, even though neither
+    /// individual frame is anywhere near `MAX_FRAME_BODY_LEN` on its own.
+    #[test]
+    fn a_cumulative_body_total_exceeding_the_cap_is_rejected() {
+        let a = vec![0u8; WORKSPACE_MAX_BYTES];
+        let b = vec![1u8];
+        let sha_a = sha256_hex(&a);
+        let sha_b = sha256_hex(&b);
+        let encoded = encode_frames(&[
+            (sha_a, "image/png".to_string(), a),
+            (sha_b, "image/png".to_string(), b),
+        ]);
+        let err = decode_frames(&mut &encoded[..]).unwrap_err();
+        assert!(err.to_string().contains("cumulative attachment size"));
+    }
+
     #[test]
     fn extension_for_mime_maps_the_allow_listed_image_types() {
         assert_eq!(extension_for_mime("image/png"), "png");
@@ -346,6 +438,18 @@ mod tests {
     fn extension_for_mime_sanitizes_an_audio_subtype() {
         assert_eq!(extension_for_mime("audio/wav"), "wav");
         assert_eq!(extension_for_mime("audio/mpeg"), "mpeg");
+    }
+
+    /// A pathologically long mime subtype (well within `MAX_FRAME_HEADER_LEN`,
+    /// so `decode_frames` would otherwise happily hand it to this function)
+    /// must not survive sanitization into an equally long filename
+    /// component.
+    #[test]
+    fn extension_for_mime_caps_the_sanitized_subtype_length() {
+        let long_mime = format!("audio/{}", "a".repeat(10_000));
+        let ext = extension_for_mime(&long_mime);
+        assert_eq!(ext.len(), 16);
+        assert!(ext.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 
     /// Defense in depth (not the only thing keeping paths safe -- see

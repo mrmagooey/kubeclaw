@@ -102,3 +102,25 @@ fn unpack_workspace_subcommand_exits_non_zero_and_writes_nothing_on_a_corrupted_
         "a failed run must leave the directory empty, not a partial write"
     );
 }
+
+/// Follow-up fix (nit): extra argv tokens after `<dir>` must be rejected,
+/// not silently ignored -- `mint-workload-token`/`seed-e2e-fixture` both
+/// already reject unexpected args via `clap::Parser`; `unpack-workspace`
+/// parses its one argument by hand and must match that posture.
+#[test]
+fn unpack_workspace_subcommand_rejects_extra_argv_tokens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
+        .args([
+            "unpack-workspace",
+            dir.path().to_str().expect("utf8 temp path"),
+            "unexpected-extra-arg",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run kubeclaw-coordinator unpack-workspace with an extra argv token");
+    assert!(
+        !output.status.success(),
+        "extra argv tokens must be rejected, not silently ignored"
+    );
+}

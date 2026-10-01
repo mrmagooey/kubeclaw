@@ -138,6 +138,12 @@ async fn main() -> anyhow::Result<()> {
             let dir = argv
                 .next()
                 .context("unpack-workspace requires a directory argument")?;
+            if argv.next().is_some() {
+                anyhow::bail!(
+                    "unpack-workspace takes exactly one argument (the directory), got extra \
+                     arguments"
+                );
+            }
             let mut stdin = std::io::stdin();
             return unpack_workspace(std::path::Path::new(&dir), &mut stdin);
         }
@@ -212,10 +218,17 @@ fn run_mint_workload_token(args: MintWorkloadTokenArgs) -> anyhow::Result<()> {
 /// `<dir>/<index>-<sha256[..16]>.<ext>` with mode 0444, then
 /// `<dir>/manifest.json` (also 0444) -- written LAST and atomically (via
 /// a temp file + rename), so a reader can never observe a manifest naming
-/// a file that isn't there yet, and a crash mid-write never leaves a
-/// manifest.json that looks complete but isn't. Pure over its two inputs
-/// (a directory and anything implementing `Read`), so the temp-dir tests
-/// below never touch real stdin.
+/// a file that isn't there yet. On ANY failure after `decode_frames`
+/// returns `Ok` -- a write/fchmod failure on attachment N, a path
+/// collision, a full `emptyDir` -- every path this call already created
+/// (including the manifest's own temp file) is best-effort removed before
+/// the error propagates, so a failed run normally leaves the directory
+/// exactly as it started, not a partial write. "Best-effort": a removal
+/// failure here is swallowed, not escalated -- the original error is
+/// already what gets reported, and this process is about to exit
+/// non-zero regardless. Pure over its two inputs (a directory and
+/// anything implementing `Read`), so the temp-dir tests below never
+/// touch real stdin.
 ///
 /// Every attachment file is created with `create_new` (`O_CREAT|O_EXCL`),
 /// never `create`/`truncate` -- this refuses to follow an existing
@@ -232,64 +245,90 @@ fn unpack_workspace(dir: &std::path::Path, input: &mut impl std::io::Read) -> an
         .context("decoding attachment frame stream")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 
-    let mut manifest = Vec::new();
-    for (index, att) in decoded.iter().enumerate() {
-        let ext = kubeclaw_coordinator::workspace_frame::extension_for_mime(&att.mime);
-        let short_sha = &att.sha256[..att.sha256.len().min(16)];
-        let filename = format!("{index}-{short_sha}.{ext}");
-        let path = dir.join(&filename);
-        let mut file = fs::OpenOptions::new()
+    // Every path created from here on is recorded in `written` as soon as
+    // `create_new` succeeds -- before `write_all`/`set_permissions` on
+    // that same file, so a failure on either of those still cleans up the
+    // half-written file it was about to fail on, not just the ones
+    // before it. The whole body runs as one `FnMut` closure purely so
+    // `written` can be populated incrementally and then swept on any
+    // `Err` without a second, parallel function signature to keep in
+    // sync.
+    let mut written: Vec<std::path::PathBuf> = Vec::new();
+    let result = (|| -> anyhow::Result<()> {
+        let mut manifest = Vec::new();
+        for (index, att) in decoded.iter().enumerate() {
+            let ext = kubeclaw_coordinator::workspace_frame::extension_for_mime(&att.mime);
+            let short_sha = &att.sha256[..att.sha256.len().min(16)];
+            let filename = format!("{index}-{short_sha}.{ext}");
+            let path = dir.join(&filename);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            written.push(path.clone());
+            file.write_all(&att.bytes)
+                .with_context(|| format!("writing {}", path.display()))?;
+            // fchmod on the open handle, not a path-based chmod -- no
+            // TOCTOU window, and tightens the file to read-only now that
+            // the tool container never needs to modify an attachment it
+            // was handed.
+            file.set_permissions(fs::Permissions::from_mode(0o444))
+                .with_context(|| format!("setting 0444 on {}", path.display()))?;
+            drop(file);
+            manifest.push(serde_json::json!({
+                "path": path.to_string_lossy(),
+                "mime": att.mime,
+                "size": att.bytes.len(),
+                "sha256": att.sha256,
+            }));
+        }
+
+        // Written last, and atomically: build the full manifest in a temp
+        // file first, chmod it (fchmod, same TOCTOU-free handle-based
+        // tightening as above), then rename it into place. `rename(2)`
+        // within the same directory/filesystem is atomic, so no reader of
+        // `manifest.json` can ever observe a partially-written file, and
+        // a process killed mid-write leaves only the (unreferenced) temp
+        // file behind, never a manifest.json claiming success.
+        let manifest_path = dir.join("manifest.json");
+        let tmp_path = dir.join(".manifest.json.tmp");
+        let mut tmp_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o644)
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
-        file.write_all(&att.bytes)
-            .with_context(|| format!("writing {}", path.display()))?;
-        // fchmod on the open handle, not a path-based chmod -- no TOCTOU
-        // window, and tightens the file to read-only now that the tool
-        // container never needs to modify an attachment it was handed.
-        file.set_permissions(fs::Permissions::from_mode(0o444))
-            .with_context(|| format!("setting 0444 on {}", path.display()))?;
-        drop(file);
-        manifest.push(serde_json::json!({
-            "path": path.to_string_lossy(),
-            "mime": att.mime,
-            "size": att.bytes.len(),
-            "sha256": att.sha256,
-        }));
-    }
+            .open(&tmp_path)
+            .with_context(|| format!("creating {}", tmp_path.display()))?;
+        written.push(tmp_path.clone());
+        tmp_file
+            .write_all(&serde_json::to_vec(&manifest)?)
+            .with_context(|| format!("writing {}", tmp_path.display()))?;
+        tmp_file
+            .set_permissions(fs::Permissions::from_mode(0o444))
+            .with_context(|| format!("setting 0444 on {}", tmp_path.display()))?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, &manifest_path).with_context(|| {
+            format!(
+                "renaming {} to {}",
+                tmp_path.display(),
+                manifest_path.display()
+            )
+        })?;
+        // The rename succeeded: `tmp_path` no longer exists under that
+        // name (it's now the live `manifest.json`, which must NEVER be
+        // swept by the cleanup below). Drop it from the list, even though
+        // nothing after this point in the closure can fail.
+        written.pop();
+        Ok(())
+    })();
 
-    // Written last, and atomically: build the full manifest in a temp
-    // file first, chmod it (fchmod, same TOCTOU-free handle-based
-    // tightening as above), then rename it into place. `rename(2)` within
-    // the same directory/filesystem is atomic, so no reader of
-    // `manifest.json` can ever observe a partially-written file, and a
-    // process killed mid-write leaves only the (unreferenced) temp file
-    // behind, never a manifest.json claiming success.
-    let manifest_path = dir.join("manifest.json");
-    let tmp_path = dir.join(".manifest.json.tmp");
-    let mut tmp_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&tmp_path)
-        .with_context(|| format!("creating {}", tmp_path.display()))?;
-    tmp_file
-        .write_all(&serde_json::to_vec(&manifest)?)
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    tmp_file
-        .set_permissions(fs::Permissions::from_mode(0o444))
-        .with_context(|| format!("setting 0444 on {}", tmp_path.display()))?;
-    drop(tmp_file);
-    fs::rename(&tmp_path, &manifest_path).with_context(|| {
-        format!(
-            "renaming {} to {}",
-            tmp_path.display(),
-            manifest_path.display()
-        )
-    })?;
-    Ok(())
+    if result.is_err() {
+        for path in &written {
+            let _ = fs::remove_file(path);
+        }
+    }
+    result
 }
 
 async fn run_server() -> anyhow::Result<()> {
@@ -1257,5 +1296,42 @@ mod tests {
             .file_type()
             .is_symlink());
         let _ = err;
+    }
+
+    /// Follow-up fix: a failure on the SECOND attachment (after the first
+    /// has already been written successfully) must clean up the first
+    /// attachment's file too, not just avoid writing a manifest -- a
+    /// failed run leaves the directory as it started, not a partial
+    /// write. Triggers the failure by pre-creating a file at the second
+    /// attachment's own generated path, so its `create_new` fails exactly
+    /// like a real collision would.
+    #[test]
+    fn unpack_workspace_cleans_up_an_already_written_file_when_a_later_attachment_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = (sha256_hex(b"aaa"), "image/png".to_string(), b"aaa".to_vec());
+        let b = (
+            sha256_hex(b"bbbbb"),
+            "audio/wav".to_string(),
+            b"bbbbb".to_vec(),
+        );
+        let second_path = dir.path().join(format!("1-{}.wav", &b.0[..16]));
+        std::fs::write(&second_path, b"pre-existing").unwrap();
+
+        let encoded = encode_frames(&[a.clone(), b.clone()]);
+        let err = unpack_workspace(dir.path(), &mut &encoded[..]).unwrap_err();
+        assert!(format!("{err:#}").contains("creating"));
+
+        let first_path = dir.path().join(format!("0-{}.png", &a.0[..16]));
+        assert!(
+            !first_path.exists(),
+            "the first attachment, already written before the second one failed, must be \
+             cleaned up"
+        );
+        assert!(!dir.path().join("manifest.json").exists());
+        assert!(!dir.path().join(".manifest.json.tmp").exists());
+        // The pre-existing file at the second path is untouched -- it was
+        // never in `written` (its own `create_new` is what failed), so
+        // cleanup must never remove a path this call didn't itself create.
+        assert_eq!(std::fs::read(&second_path).unwrap(), b"pre-existing");
     }
 }
