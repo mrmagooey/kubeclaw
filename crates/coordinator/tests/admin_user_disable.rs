@@ -715,6 +715,7 @@ fn turn_deps(pool: PgPool, llm: FakeLlm, sink: Arc<RecordingSink>) -> TurnDeps {
         context_window_tokens: 200_000,
         oidc: None,
         matrix: None,
+        signed_webhook: None,
     }
 }
 

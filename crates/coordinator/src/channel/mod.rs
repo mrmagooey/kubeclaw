@@ -432,6 +432,7 @@ async fn handle_inbound_body(
         }
     };
 
+    let mut signed_webhook_ctx: Option<crate::auth::signed_webhook::VerifiedSignedWebhook> = None;
     let principal = match verification {
         kubeclaw_store::Verification::None => {
             if !inbound.signed_payload.is_empty() {
@@ -604,6 +605,43 @@ async fn handle_inbound_body(
                 }
             }
         }
+        // Risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-webhook.md):
+        // the coordinator verifies the HMAC-SHA256 signature over the raw
+        // request ITSELF, through the broker (`auth::signed_webhook::
+        // verify_signed_webhook`), never trusting the adapter's own
+        // `Inbound.text`/`native_identity`/`conversation_ref` claims
+        // directly -- exactly the same "verify against ground truth"
+        // discipline `MatrixEvent`'s arm above follows. Every failure
+        // variant (`SignedWebhookReject`) maps to the SAME generic wire
+        // message every other scheme's verification failure uses here --
+        // only the fixed `reason()` string is logged server-side, never
+        // put on the wire, so a captured/forged delivery (or a
+        // misconfigured instance, R-SW7) cannot learn why it was refused.
+        kubeclaw_store::Verification::SignedWebhook => {
+            match crate::auth::signed_webhook::verify_signed_webhook(&deps, &instance_id, &inbound)
+                .await
+            {
+                Ok(v) => {
+                    let p = v.principal;
+                    signed_webhook_ctx = Some(v);
+                    p
+                }
+                Err(reject_reason) => {
+                    tracing::error!(
+                        reason = reject_reason.reason(),
+                        instance_id = %instance_id,
+                        "rejecting turn: signed_webhook verification failed"
+                    );
+                    reject(
+                        &registry,
+                        &instance_id,
+                        &turn_id,
+                        "this channel requires verified identity, which is not available",
+                    );
+                    return;
+                }
+            }
+        }
     };
 
     // M2d spec §3-§4 (M7): dedupe only after verification has succeeded --
@@ -641,7 +679,11 @@ async fn handle_inbound_body(
     //       (nothing ran), only the chance to retry automatically: an
     //       operator/adapter-level resend with a new idempotency_key still
     //       recovers it.
-    let dedupe_key_for_release = match dedupe_key(verification, &inbound) {
+    let dedupe_key_for_release = match dedupe_key(
+        verification,
+        &inbound,
+        signed_webhook_ctx.as_ref(),
+    ) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, instance_id = %instance_id, "computing the inbound dedupe key failed");
@@ -749,7 +791,16 @@ async fn handle_inbound_body(
         conversation_ref: inbound.conversation_ref,
         turn_id: TurnId(turn_id),
     };
-    if let Err(e) = run_turn(&deps, ctx, Some(inbound.text), inbound.attachments).await {
+    // V7: for signed_webhook, the message text is always the VERIFIED
+    // body's `text_pointer` value -- the adapter's own `Inbound.text` is
+    // ignored, so a compromised adapter cannot pair genuinely-signed
+    // identity with forged text. Every other scheme keeps using the
+    // adapter's claim, unchanged.
+    let text = signed_webhook_ctx
+        .as_ref()
+        .map(|c| c.text.clone())
+        .unwrap_or(inbound.text);
+    if let Err(e) = run_turn(&deps, ctx, Some(text), inbound.attachments).await {
         // `run_turn` itself only ever returns Err if `send_end` (its own
         // terminal step) failed to send -- the turn's own outcome, success
         // or failure, was already delivered before this point.
@@ -852,6 +903,7 @@ async fn verify_and_resolve_oidc_principal(
 fn dedupe_key(
     verification: kubeclaw_store::Verification,
     inbound: &Inbound,
+    signed_webhook: Option<&crate::auth::signed_webhook::VerifiedSignedWebhook>,
 ) -> anyhow::Result<Option<String>> {
     match verification {
         kubeclaw_store::Verification::MatrixEvent => std::str::from_utf8(&inbound.signed_payload)
@@ -863,6 +915,27 @@ fn dedupe_key(
             } else {
                 Ok(Some(inbound.idempotency_key.clone()))
             }
+        }
+        // V16 (replaces V5): `sha256_hex(verification_credential ‖
+        // signature)` -- never the adapter's own `idempotency_key`, so a
+        // forged idempotency_key on the wire can never collide with (or
+        // stand in for) the verified replay key. `signed_webhook` is
+        // `None` only if the caller forgot to pass the verified context
+        // through (a programming error, not a real delivery -- every real
+        // `SignedWebhook`-scheme turn already has one by the time this
+        // runs, since `handle_inbound_body`'s own arm fails closed before
+        // dedupe otherwise) -- that must be a loud `Err`, never a silent
+        // `Ok(None)` that would let an unverified delivery through ungated.
+        kubeclaw_store::Verification::SignedWebhook => {
+            let ctx = signed_webhook.ok_or_else(|| {
+                anyhow::anyhow!("dedupe_key called for SignedWebhook with no verified context")
+            })?;
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(ctx.verification_credential.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(ctx.signature.as_bytes());
+            Ok(Some(format!("{:x}", hasher.finalize())))
         }
     }
 }
@@ -1001,13 +1074,14 @@ mod dedupe_key_tests {
             idempotency_key: idempotency_key.to_string(),
             ts: 0,
             signed_payload: signed_payload.to_vec(),
+            signed_request: None,
         }
     }
 
     #[test]
     fn none_scheme_uses_the_idempotency_key_when_present() {
         assert_eq!(
-            dedupe_key(Verification::None, &inbound("k1", &[])).unwrap(),
+            dedupe_key(Verification::None, &inbound("k1", &[]), None).unwrap(),
             Some("k1".to_string())
         );
     }
@@ -1015,7 +1089,7 @@ mod dedupe_key_tests {
     #[test]
     fn none_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
         assert_eq!(
-            dedupe_key(Verification::None, &inbound("", &[])).unwrap(),
+            dedupe_key(Verification::None, &inbound("", &[]), None).unwrap(),
             None
         );
     }
@@ -1023,7 +1097,7 @@ mod dedupe_key_tests {
     #[test]
     fn oidc_jwt_scheme_uses_the_idempotency_key_when_present() {
         assert_eq!(
-            dedupe_key(Verification::OidcJwt, &inbound("k2", &[])).unwrap(),
+            dedupe_key(Verification::OidcJwt, &inbound("k2", &[]), None).unwrap(),
             Some("k2".to_string())
         );
     }
@@ -1031,7 +1105,7 @@ mod dedupe_key_tests {
     #[test]
     fn oidc_jwt_scheme_with_an_empty_idempotency_key_is_no_dedupe() {
         assert_eq!(
-            dedupe_key(Verification::OidcJwt, &inbound("", &[])).unwrap(),
+            dedupe_key(Verification::OidcJwt, &inbound("", &[]), None).unwrap(),
             None
         );
     }
@@ -1041,7 +1115,8 @@ mod dedupe_key_tests {
         assert_eq!(
             dedupe_key(
                 Verification::MatrixEvent,
-                &inbound("adapter-sent-this-ignored", b"$event-id-123")
+                &inbound("adapter-sent-this-ignored", b"$event-id-123"),
+                None
             )
             .unwrap(),
             Some("$event-id-123".to_string())
@@ -1053,6 +1128,46 @@ mod dedupe_key_tests {
     /// (no dedupe, let it through ungated).
     #[test]
     fn matrix_event_scheme_with_invalid_utf8_signed_payload_fails_closed() {
-        assert!(dedupe_key(Verification::MatrixEvent, &inbound("k3", &[0xff, 0xfe])).is_err());
+        assert!(dedupe_key(
+            Verification::MatrixEvent,
+            &inbound("k3", &[0xff, 0xfe]),
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn signed_webhook_scheme_dedupes_on_credential_and_signature_ignoring_idempotency_key() {
+        let ctx = crate::auth::signed_webhook::VerifiedSignedWebhook {
+            principal: kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL),
+            text: "hi".to_string(),
+            verification_credential: "cred-1".to_string(),
+            signature: "deadbeef".to_string(),
+        };
+        let key1 = dedupe_key(
+            Verification::SignedWebhook,
+            &inbound("adapter-claim-ignored", &[]),
+            Some(&ctx),
+        )
+        .unwrap();
+        let key2 = dedupe_key(
+            Verification::SignedWebhook,
+            &inbound("different-claim", &[]),
+            Some(&ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            key1, key2,
+            "the dedupe key must depend only on credential+signature, not idempotency_key"
+        );
+        assert!(key1.is_some());
+    }
+
+    #[test]
+    fn signed_webhook_scheme_with_no_context_is_an_error_not_a_silent_none() {
+        // Fail-closed positive control: dedupe_key must never silently skip
+        // dedupe for signed_webhook just because the caller forgot to pass
+        // the verified context.
+        assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), None).is_err());
     }
 }

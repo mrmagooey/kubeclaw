@@ -755,6 +755,38 @@ pub async fn spawn_test_broker_with(
 mod tests {
     use super::*;
 
+    /// Risk 97 gap-closure (signed_webhook, T3): a `Verify` entry has no
+    /// `tunnel_host`/`tunnel_port` fields to match against at all -- this
+    /// pins that `find_tunnel_entry`'s match falls through to its `_ =>
+    /// false` arm for it, exactly like any other non-`Tunnel` destination,
+    /// rather than relying only on "no test exercises this" as evidence a
+    /// future refactor can't accidentally make it matchable.
+    #[test]
+    fn find_tunnel_entry_never_matches_a_verify_entry() {
+        let catalog = crate::catalog::Catalog {
+            entries: vec![CatalogEntry {
+                websocket: false,
+                id: "slack-verify".to_string(),
+                destination: Destination::Verify {
+                    algorithm: "hmac_sha256".into(),
+                },
+                scheme: Default::default(),
+                position: crate::catalog::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(crate::catalog::SecretRef {
+                    kind: "Secret".into(),
+                    name: "broker-credentials".into(),
+                    key: "slack-signing-secret".into(),
+                }),
+            }],
+        }
+        .into_servable(&[], None)
+        .unwrap();
+        assert!(find_tunnel_entry(&catalog, "slack-verify", 0).is_none());
+        // No host/port could ever match a Verify entry, whatever is asked.
+        assert!(find_tunnel_entry(&catalog, "anything", 9000).is_none());
+    }
+
     /// D3 fix round 2 (Task 5's own spec review, finding #1): `exempt`
     /// bypasses `ipv4_is_denied` entirely, mirroring
     /// `dns_filter::filter_addrs`'s own `exempt || !ipv4_is_denied(..)`

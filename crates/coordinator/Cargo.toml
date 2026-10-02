@@ -85,9 +85,25 @@ sha2 = "0.10"
 # from Task 3 on, the `on_attachment` hook payload and the resolved image
 # block -- non-test code, so it lives here rather than [dev-dependencies].
 base64 = "0.22"
+# `auth::signed_webhook::SignedWebhookVerifier::verify` percent-encodes the
+# admin-authored `verification_credential` path segment before building the
+# broker `/verify/{entry_id}` URL (risk 97 gap-closure) -- same reasoning,
+# and same already-resolved Cargo.lock entry (pulled in transitively via
+# kubeclaw-broker's own direct use), as `auth::matrix`'s identical encoding
+# of a homeserver-controlled room_id.
+percent-encoding = "2"
 
 [dev-dependencies]
 wiremock = "0.6"
+# Test-only: `tests/signed_webhook.rs`'s wiremock stand-in for the broker's
+# own `/verify/{entry_id}` route computes a REAL HMAC-SHA256 (not a canned
+# response) so a tampered-body test genuinely exercises a different code
+# path than the positive-control test. Both already resolved in Cargo.lock
+# (via kubeclaw-broker's own direct `hmac`/`sha2` use) -- this adds no new
+# package, same "promoted to direct" reasoning as that crate's own doc
+# comment for the same two crates.
+hmac = "0.12"
+hex = "0.4"
 testcontainers = "0.23"
 # Temp-dir fixtures for workspace_frame.rs's/kubeclaw-coordinator.rs's
 # unpack_workspace tests (Task 1, A1/A4/A5) -- already pinned workspace-wide

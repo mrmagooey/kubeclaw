@@ -1001,6 +1001,158 @@ async fn user_role_binding_channel_instance_mini_flow_as_a_superuser_and_one_esc
     let _ = std::fs::remove_file(&escalation_role_path);
 }
 
+/// Same as `seed_channel_manifest`, but registers `type_` as a
+/// `signed_webhook`-verified channel type (risk 97 gap-closure) -- the
+/// CLI plumbing test below needs a type whose admin PUT requires the two
+/// new fields.
+async fn seed_signed_webhook_channel_manifest(pool: &PgPool, type_: &str) {
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
+         VALUES ($1, $2, 'brokered', 'signed_webhook', '{}'::jsonb, '{}'::jsonb)",
+    )
+    .bind(type_)
+    .bind(format!("ghcr.io/x/{type_}@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// CLI argument plumbing (risk 97 gap-closure, Task 4): `kubeclaw-admin
+/// channel-instance put`'s existing `--file`-based CLI needed no code
+/// change for the two new fields -- the JSON file an operator writes
+/// simply gains the two new top-level keys, and `kubeclaw-admin.rs`'s
+/// existing `client.put(...).json(&body)` call already forwards the whole
+/// parsed `body` verbatim. This test proves that forwarding end to end,
+/// through the real compiled binary: a `--file` naming both new keys is
+/// accepted and a subsequent `get` echoes them back; a `--file` omitting
+/// `verification_namespace` on a signed_webhook-typed instance is refused
+/// (non-zero exit, a non-empty, informative stderr) -- same V15 business
+/// rule as `admin_channel_instances.rs`'s
+/// `put_channel_instance_requires_both_fields_for_a_signed_webhook_type`,
+/// exercised here through the CLI's own request-building path instead of
+/// a raw HTTP client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_instance_put_forwards_the_verification_fields_through_the_cli() {
+    let (pool, _c) = test_pool().await;
+    let root = seed_local_user(&pool, "root-sw", "root password 456").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    seed_signed_webhook_channel_manifest(&pool, "slack").await;
+
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "root-sw",
+            "--password",
+            "root password 456",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    // The property under test: a --file naming both new keys is forwarded
+    // and accepted.
+    let instance_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-sw-instance-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &instance_path,
+        serde_json::json!({
+            "id": "slack-cli", "type": "slack", "config": {},
+            "verification_credential": "slack-cli-secret",
+            "verification_namespace": "T-CLI"
+        })
+        .to_string(),
+    )
+    .expect("write channel-instance file");
+
+    let put = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-instance",
+            "put",
+            "--file",
+            instance_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        put.status_ok,
+        "channel-instance put with both verification fields must exit 0: {}",
+        put.stderr
+    );
+
+    let get = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-instance",
+            "get",
+            "slack-cli",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(get.status_ok, "{}", get.stderr);
+    assert!(
+        get.stdout.contains("slack-cli-secret") && get.stdout.contains("T-CLI"),
+        "GET must echo back both verification fields the CLI put: {}",
+        get.stdout
+    );
+
+    // Positive control's negative: omitting verification_namespace on a
+    // signed_webhook-typed instance is refused through the CLI too.
+    let bad_instance_path = std::env::temp_dir().join(format!(
+        "kubeclaw-admin-cli-sw-bad-instance-{}.json",
+        Uuid::new_v4()
+    ));
+    std::fs::write(
+        &bad_instance_path,
+        serde_json::json!({
+            "id": "slack-cli-2", "type": "slack", "config": {},
+            "verification_credential": "slack-cli-secret-2"
+        })
+        .to_string(),
+    )
+    .expect("write bad channel-instance file");
+
+    let bad_put = run_cli(
+        &[
+            "--url",
+            &url,
+            "channel-instance",
+            "put",
+            "--file",
+            bad_instance_path.to_str().unwrap(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(
+        !bad_put.status_ok,
+        "channel-instance put missing verification_namespace on a signed_webhook type must fail"
+    );
+    assert!(
+        !bad_put.stderr.is_empty(),
+        "the CLI must report a non-empty error for the rejected put"
+    );
+
+    let _ = std::fs::remove_file(&instance_path);
+    let _ = std::fs::remove_file(&bad_instance_path);
+}
+
 /// `channel-token mint` (B5/B8), driven end to end through the real compiled
 /// binary. Catalog carries two Tunnel entries (`tunnel-echo`,
 /// `tunnel-echo-2`) and a Host entry (`anthropic`), matching "signal"'s

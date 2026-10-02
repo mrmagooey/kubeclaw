@@ -213,6 +213,18 @@ operator deliberately widens it (`docs/INSTALL.md`). **Added 2026-09-30**
 pre-named in `unverified-ceiling`, and schedule creation plus every
 in-turn tool/capability call remain fully capped regardless.
 
+**Amended 2026-10-01** (`docs/specs/2026-10-01-v2-signed-webhook.md`):
+a fourth scheme, `signed_webhook`, covers shared-secret, per-request-
+signed webhook vendors (Slack, GitHub, Stripe-style). Unlike `oidc_jwt`
+(public-key) or `matrix_event` (re-fetch from source of truth), the
+coordinator verifies a keyed HMAC — computed by the broker, never the
+coordinator — over the raw request the adapter relayed. Parameterised
+per channel *type* (`verification_config`) and per channel *instance*
+(`verification_credential`, `verification_namespace`), it still adds no
+coordinator code per vendor: a new vendor is a manifest, not a `match`
+arm. Risk 97 is RESOLVED for this scheme family; the closed-set
+rationale is kept for any future proof type that doesn't fit this shape.
+
 ## 5. Credential broker
 
 **Invariant: the broker is the only component in the system holding a plaintext

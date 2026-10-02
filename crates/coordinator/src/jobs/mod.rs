@@ -114,14 +114,19 @@ pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
 /// smuggle in an extra credential.
 ///
 /// T13(i), second gate: independent of the registration-time check
-/// (`admin::validation::tunnel_credential_ids`, Task 5). Every
+/// (`admin::validation::tunnel_or_verify_credential_ids`, Task 5). Every
 /// `tool.credentials` id must resolve to a catalog entry that is NOT a
 /// `Destination::Tunnel` -- a tool must never be minted a token naming one,
 /// however its row reached the database (a row that predates Task 5's
-/// check, or one that reached `tool_manifest` some other way).
+/// check, or one that reached `tool_manifest` some other way). Risk 97
+/// gap-closure (signed_webhook, T3): the same refusal now also covers
+/// `Destination::Verify` -- a verify-only entry has no upstream either, and
+/// exists solely for the coordinator's own `/verify/{entry_id}` call
+/// (`claims.workload == "coordinator"`-gated there); a tool Job token must
+/// never be minted naming one.
 ///
 /// Deliberately a small, self-contained check here rather than a call out
-/// to `admin::validation::tunnel_credential_ids` (which classifies the same
+/// to `admin::validation::tunnel_or_verify_credential_ids` (which classifies the same
 /// property): that module is private to `admin`, so reusing it would mean
 /// widening admin's own internals into a public surface for a dispatch
 /// concern that has nothing to do with the HTTP admin layer. More
@@ -138,10 +143,13 @@ pub(crate) fn credential_ids(
 ) -> anyhow::Result<Vec<CredentialId>> {
     for id in &tool.credentials {
         if let Some(entry) = catalog.entries.iter().find(|e| &e.id == id) {
-            if matches!(entry.destination, Destination::Tunnel { .. }) {
+            if matches!(
+                entry.destination,
+                Destination::Tunnel { .. } | Destination::Verify { .. }
+            ) {
                 anyhow::bail!(
-                    "tool '{}' declares credential '{id}', which names a tunnel catalog entry -- \
-                     a tool may never be minted a token naming one",
+                    "tool '{}' declares credential '{id}', which names a tunnel or verify-only \
+                     catalog entry -- a tool may never be minted a token naming one",
                     tool.name
                 );
             }
@@ -271,6 +279,38 @@ mod tests {
         // Follow-up fix (fu-batch item 5): the offending tool's own name
         // must be nameable from the error too, not just the credential id
         // -- an operator debugging a refusal across many tools needs both.
+        assert!(err.to_string().contains("web_search"));
+    }
+
+    fn verify_catalog() -> kubeclaw_broker::Catalog {
+        kubeclaw_broker::Catalog {
+            entries: vec![kubeclaw_broker::CatalogEntry {
+                websocket: false,
+                id: "slack-verify".to_string(),
+                destination: kubeclaw_broker::Destination::Verify {
+                    algorithm: "hmac_sha256".into(),
+                },
+                scheme: Default::default(),
+                position: kubeclaw_broker::CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: Some(kubeclaw_broker::SecretRef {
+                    kind: "Secret".into(),
+                    name: "broker-credentials".into(),
+                    key: "slack-signing-secret".into(),
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn credential_ids_refuses_a_tool_naming_a_verify_entry() {
+        // Risk 97 gap-closure (signed_webhook, T3): same shape as the
+        // tunnel refusal above -- a verify-only catalog entry has no
+        // upstream either, and a tool Job token must never name one.
+        let tool = manifest("web_search", vec!["slack-verify"]);
+        let err = credential_ids(&tool, &verify_catalog())
+            .expect_err("must refuse a verify-only catalog entry");
+        assert!(err.to_string().contains("slack-verify"));
         assert!(err.to_string().contains("web_search"));
     }
 

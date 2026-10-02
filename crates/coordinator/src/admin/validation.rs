@@ -33,24 +33,32 @@ pub fn unknown_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<
 }
 
 /// T13(i), first gate: every credential id a tool/capability manifest
-/// declares that resolves to a `Destination::Tunnel` catalog entry --
-/// checked at registration by both `validate_tool_manifest` and
-/// `validate_capability_manifest` (registry_routes.rs). A tool or
-/// capability may never hold a tunnel entry: T13(ii)'s TYP_TUNNEL
-/// requirement already makes this structurally unreachable at connect
-/// time, but registration is refused here too, so the mismatch is caught
-/// at the operator-facing surface rather than only ever surfacing as a
-/// silent 403 the first time something tries to use it. An id absent from
-/// the catalog entirely is `unknown_credential_ids`'s concern, not this
-/// one's -- this function only speaks to ids that DO resolve.
-pub fn tunnel_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<String> {
+/// declares that resolves to a `Destination::Tunnel` OR `Destination::Verify`
+/// catalog entry -- checked at registration by both `validate_tool_manifest`
+/// and `validate_capability_manifest` (registry_routes.rs). A tool or
+/// capability may never hold a tunnel entry or a verify-only entry:
+/// T13(ii)'s TYP_TUNNEL requirement and `jobs::credential_ids`'s own
+/// second-gate refusal (risk 97 gap-closure) already make both structurally
+/// unreachable at connect/dispatch time, but registration is refused here
+/// too, so the mismatch is caught at the operator-facing surface rather than
+/// only ever surfacing as a silent refusal the first time something tries
+/// to use it. Generalised from the original tunnel-only check (same
+/// function, widened match arm) rather than duplicated, so this one site
+/// stays the single place that classifies "a tool/capability may never hold
+/// this destination kind". An id absent from the catalog entirely is
+/// `unknown_credential_ids`'s concern, not this one's -- this function only
+/// speaks to ids that DO resolve.
+pub fn tunnel_or_verify_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<String> {
     credentials
         .iter()
         .filter(|id| {
-            catalog
-                .entries
-                .iter()
-                .any(|e| &e.id == *id && matches!(e.destination, Destination::Tunnel { .. }))
+            catalog.entries.iter().any(|e| {
+                &e.id == *id
+                    && matches!(
+                        e.destination,
+                        Destination::Tunnel { .. } | Destination::Verify { .. }
+                    )
+            })
         })
         .cloned()
         .collect()
@@ -104,7 +112,8 @@ pub fn unknown_allowed_entries(allowed_entries: &[String], catalog: &Catalog) ->
 /// naming a non-Tunnel (credentialled) entry, or a `brokered` channel
 /// naming a Tunnel entry. An id absent from the catalog entirely is
 /// `unknown_allowed_entries`'s concern, not this one's (mirrors
-/// `tunnel_credential_ids`/`unknown_credential_ids`'s division of labour).
+/// `tunnel_or_verify_credential_ids`/`unknown_credential_ids`'s division of
+/// labour).
 /// An unknown `credential_mode` value fails closed -- every resolving id is
 /// reported as mismatched rather than treated as permissive, even though
 /// the JSON Schema's own `enum` already prevents `credential_mode` from
@@ -382,32 +391,62 @@ mod tests {
         }
     }
 
+    /// Same catalog shape as `catalog_with_a_tunnel_and_a_host_entry`, plus
+    /// one `Destination::Verify` entry -- for the generalised
+    /// `tunnel_or_verify_credential_ids`'s own tests below.
+    fn catalog_with_a_tunnel_a_verify_and_a_host_entry() -> Catalog {
+        use kubeclaw_broker::{CatalogEntry, CredentialPosition};
+
+        let mut catalog = catalog_with_a_tunnel_and_a_host_entry();
+        catalog.entries.push(CatalogEntry {
+            websocket: false,
+            id: "slack-verify".to_string(),
+            destination: Destination::Verify {
+                algorithm: "hmac_sha256".to_string(),
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: None,
+        });
+        catalog
+    }
+
     #[test]
-    fn tunnel_credential_ids_reports_a_tunnel_destination_id() {
+    fn tunnel_or_verify_credential_ids_reports_a_tunnel_destination_id() {
         let catalog = catalog_with_a_tunnel_and_a_host_entry();
         assert_eq!(
-            tunnel_credential_ids(&["tunnel-echo".to_string()], &catalog),
+            tunnel_or_verify_credential_ids(&["tunnel-echo".to_string()], &catalog),
             vec!["tunnel-echo".to_string()]
         );
     }
 
     #[test]
-    fn tunnel_credential_ids_is_empty_for_an_ordinary_host_credential() {
-        // Positive control for the test above.
-        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+    fn tunnel_or_verify_credential_ids_reports_a_verify_destination_id() {
+        let catalog = catalog_with_a_tunnel_a_verify_and_a_host_entry();
         assert_eq!(
-            tunnel_credential_ids(&["anthropic".to_string()], &catalog),
+            tunnel_or_verify_credential_ids(&["slack-verify".to_string()], &catalog),
+            vec!["slack-verify".to_string()]
+        );
+    }
+
+    #[test]
+    fn tunnel_or_verify_credential_ids_is_empty_for_an_ordinary_host_credential() {
+        // Positive control for the two tests above.
+        let catalog = catalog_with_a_tunnel_a_verify_and_a_host_entry();
+        assert_eq!(
+            tunnel_or_verify_credential_ids(&["anthropic".to_string()], &catalog),
             Vec::<String>::new()
         );
     }
 
     #[test]
-    fn tunnel_credential_ids_ignores_an_id_with_no_catalog_entry() {
+    fn tunnel_or_verify_credential_ids_ignores_an_id_with_no_catalog_entry() {
         // unknown_credential_ids is the check that catches this case --
-        // tunnel_credential_ids only speaks to ids that DO resolve.
-        let catalog = catalog_with_a_tunnel_and_a_host_entry();
+        // tunnel_or_verify_credential_ids only speaks to ids that DO resolve.
+        let catalog = catalog_with_a_tunnel_a_verify_and_a_host_entry();
         assert_eq!(
-            tunnel_credential_ids(&["not-in-catalog".to_string()], &catalog),
+            tunnel_or_verify_credential_ids(&["not-in-catalog".to_string()], &catalog),
             Vec::<String>::new()
         );
     }
@@ -527,7 +566,7 @@ mod tests {
     fn mode_mismatched_allowed_entries_ignores_an_id_with_no_catalog_entry() {
         // unknown_allowed_entries is the check that catches this case --
         // mode_mismatched_allowed_entries only speaks to ids that DO resolve
-        // (same division of labour as tunnel_credential_ids/
+        // (same division of labour as tunnel_or_verify_credential_ids/
         // unknown_credential_ids, Spec deltas #1).
         let catalog = catalog_with_a_tunnel_and_a_host_entry();
         assert_eq!(

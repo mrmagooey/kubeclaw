@@ -232,6 +232,23 @@ Plus a follow-up that shaped the whole security design:
   - coordinator: the `tool_job_failed` unit tests (+3), the
     `mock_apiserver_tests` (+4) and the `attachments_turn`
     main-container-failure test (+1).
+- **Gate: signed_webhook verification (2026-10-02, `feat/signed-webhook` @
+  `ba67c1a9`):** **1556 workspace tests** pass across 100 binaries, 0
+  failing and 2 ignored; **81 e2e tests** across 23 suites (plus the 3
+  `#[ignore]`d install mutation checks), all passing on a fresh cluster on
+  the first run. The +123 workspace tests are all this milestone's:
+  - store: the migration and registry tests for 0024;
+  - policy: the `is_unverified` ceiling tests;
+  - broker: the `Verify` kind and `/verify` tests, plus refusals on the
+    proxy, WS, CONNECT and token paths;
+  - coordinator: the admin channel-instance, catalog-drift and
+    admin-registry `Verify` refusal tests, the `auth::signed_webhook`
+    unit tests and the `signed_webhook` integration suite.
+
+  The +1 e2e test is `signed_webhook_scheme_e2e`. It runs a real broker
+  HMAC through the host-process `reference/channel-webhook` vehicle, with a
+  positive round trip and the tamper, stale, foreign-team, bot and replay
+  refusals.
 
 ---
 
@@ -1141,7 +1158,12 @@ Limits added, and where:
     the trust-none case only. Accepted: the closed enum is what makes
     each scheme's verification code auditable in one place rather than
     adapter-supplied; widen it if and when a second real scheme is
-    needed.
+    needed. **RESOLVED 2026-10-01** for the shared-secret webhook family
+    (`docs/specs/2026-10-01-v2-signed-webhook.md`, `signed_webhook`
+    verification) — Slack/GitHub/Stripe-style vendors need a manifest, not
+    a coordinator code change. The residual half of this risk (a genuinely
+    new, non-HMAC-shaped cryptographic scheme still needs a coordinator
+    code change) stays open by design.
 
 ### From the broker WebSocket milestone, docs/specs/2026-09-30-v2-broker-websocket.md §4
 
@@ -1384,6 +1406,56 @@ against a real Conduit homeserver:
     cheaply mockable over a plain `tower::Service`; it and
     `wait_for_exit_code` remain covered only by e2e, not by a
     mutation-checked workspace test.
+
+### From the `signed_webhook` scheme spec, `docs/specs/2026-10-01-v2-signed-webhook.md` §7
+
+103. **Shared-secret ceiling.** `signed_webhook`'s trust is only as strong
+     as the broker-held signing secret: anyone who can get the broker to
+     compute an HMAC against a given `Verify` credential on their behalf
+     can mint identities within that instance's namespace. This is
+     inherent to shared-secret webhook signing (Slack/GitHub/Stripe all
+     work this way) — there is no public-key alternative for this vendor
+     family. Scoped by the existing capability-token discipline: only the
+     coordinator itself (`workload == "coordinator"`) can ever call
+     `/verify/{entry_id}` at all.
+104. **JSON-only bodies.** A non-JSON signed webhook body (e.g. a Slack
+     slash-command's form-encoded body) is refused outright; no
+     form-encoded support in this milestone.
+105. **No attachments.** Any `signed_webhook` message carrying attachments
+     is refused outright with an explicit error; attachment support for
+     this scheme is deferred.
+106. **Flood cost before authentication.** Cheap pre-checks run before the
+     one broker round trip, but an already-authenticated adapter session
+     can still make the coordinator spend one HMAC round trip per
+     syntactically-plausible garbage POST. No new rate limiting is added
+     in this milestone beyond the existing per-channel-instance quota
+     (which runs inside the turn loop, after verification).
+107. **Socket Mode / no-per-request-proof transports stay unverified.**
+     A Slack Socket Mode (or any similar) adapter has no per-request
+     artifact to independently check, so it ships under `verification:
+     none`, fully D4-capped — this milestone adds no "weaker verified"
+     tier for it, and none is possible without a genuine per-request
+     proof.
+
+### From the `signed_webhook` e2e harness and implementation findings
+
+108. **Coordinator tracing output contains ANSI colour codes on non-TTY
+     output.** `tracing_subscriber::fmt::init()` emits ANSI escape sequences
+     even when stdout is not a TTY, so `kubectl logs` output contains escape
+     sequences between field names and values (found 2026-10-01 while writing
+     signed_webhook e2e; the e2e `wait_for_log_line` helper strips them).
+     Fix: `.with_ansi(std::io::stdout().is_terminal())` or an env toggle.
+109. **e2e `wait_for_log_line` swallows kubectl errors and reports only
+     recent logs on timeout.** `wait_for_log_line` (e2e/tests/support/mod.rs)
+     swallows a `kubectl logs` failure on each poll and on timeout reports
+     only the last observed logs, not the kubectl error — failure still
+     surfaces as a timeout (no false pass) but the diagnosis is misleading.
+110. **Signed webhook replay dedupe refusal is logged at debug level.**
+     The signed_webhook replay (dedupe) refusal is logged at `debug!`, which
+     the coordinator's default INFO level hides; the e2e replay case can
+     therefore only assert "no second reply", not the dedupe-specific reason
+     (deliberate — vendor retries are routine; integration tests assert the
+     inbound_seen row).
 
 ---
 

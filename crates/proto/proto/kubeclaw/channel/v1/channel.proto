@@ -29,6 +29,24 @@ message Register {
   Features features = 4;
 }
 
+message SignedRequest {
+  bytes body = 1;
+  // Header names already lower-cased by the adapter. `map<string, string>`
+  // means a duplicate name collapses to one entry, last-write-wins, with no
+  // record of the earlier value(s) ever having existed -- the adapter, not
+  // this wire type, decides what "duplicate" even means (e.g. whether to
+  // join repeated HTTP header lines with a comma before populating this
+  // map). Task 5 (the coordinator's verification pipeline, the only
+  // consumer of this field): do not trust "already lower-cased" blindly --
+  // a third-party adapter is not this codebase's code (see
+  // reference-adapters-are-vehicles), so look up
+  // `signature_header`/`timestamp_header` here defensively
+  // (`.to_ascii_lowercase()` on the configured header name before indexing,
+  // or an explicit case-insensitive lookup), not by trusting the sender's
+  // claim.
+  map<string, string> headers = 2;
+}
+
 message Inbound {
   string conversation_ref = 1;
   string native_identity = 2;
@@ -38,6 +56,7 @@ message Inbound {
   string idempotency_key = 6;
   int64 ts = 7;
   bytes signed_payload = 8;
+  SignedRequest signed_request = 9;   // new, additive (proto3 field addition is wire-compatible)
 }
 
 message Ack {

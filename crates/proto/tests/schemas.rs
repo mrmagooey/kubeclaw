@@ -357,3 +357,178 @@ fn rejects_a_tunnel_entry_carrying_a_credential_ref() {
                                "credential_ref":{"kind":"Secret","name":"n","key":"k"}}]});
     assert!(validate(SchemaKind::Catalog, &v).is_err());
 }
+
+// --- signed_webhook: manifest-channel.schema.json -------------------------
+
+fn base_channel_manifest(verification: &str) -> serde_json::Value {
+    json!({"type":"slack","image":"ghcr.io/x@sha256:".to_string() + &"0".repeat(64),
+           "credential_mode":"local","verification":verification,"allowed_entries":[],
+           "features":{"streaming":false,"attachments":false,"threads":true,
+                       "reactions":false,"max_message_bytes":65536}})
+}
+
+fn slack_shaped_verification_config() -> serde_json::Value {
+    json!({
+        "signature_header": "x-slack-signature",
+        "signature_prefix": "v0=",
+        "timestamp_header": "x-slack-request-timestamp",
+        "basestring_template": "v0:{timestamp}:{body}",
+        "max_skew_secs": 300,
+        "identity": { "subject_pointer": "/event/user", "namespace_pointer": "/team_id" },
+        "text_pointer": "/event/text",
+        "conversation_pointer": "/event/channel",
+        "thread_pointer": "/event/thread_ts",
+        "guards": {
+            "require_equals": [{ "pointer": "/type", "value": "event_callback" }],
+            "require_present": ["/event/user", "/event/text"],
+            "require_absent": ["/event/bot_id"]
+        }
+    })
+}
+
+#[test]
+fn signed_webhook_manifest_requires_verification_config() {
+    let bad = base_channel_manifest("signed_webhook");
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+#[test]
+fn a_complete_signed_webhook_verification_config_validates() {
+    // Positive control for the test above: a full, Slack-shaped
+    // verification_config is accepted.
+    let mut good = base_channel_manifest("signed_webhook");
+    good["verification_config"] = slack_shaped_verification_config();
+    assert!(validate(SchemaKind::ManifestChannel, &good).is_ok());
+}
+
+#[test]
+fn a_non_signed_webhook_manifest_rejects_verification_config() {
+    // The else-branch of the top-level if/then/else: verification_config is
+    // forbidden (not merely optional) whenever verification != signed_webhook.
+    let mut bad = base_channel_manifest("none");
+    bad["verification_config"] = json!({ "signature_header": "x" });
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+#[test]
+fn a_verification_config_with_an_unknown_key_is_rejected() {
+    let mut bad = base_channel_manifest("signed_webhook");
+    let mut cfg = slack_shaped_verification_config();
+    cfg["unexpected_extra_field"] = json!("nope");
+    bad["verification_config"] = cfg;
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+#[test]
+fn a_verification_config_with_max_skew_secs_over_900_is_rejected() {
+    let mut bad = base_channel_manifest("signed_webhook");
+    let mut cfg = slack_shaped_verification_config();
+    cfg["max_skew_secs"] = json!(901);
+    bad["verification_config"] = cfg;
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+#[test]
+fn a_verification_config_with_max_skew_secs_at_900_is_accepted() {
+    // Positive control for the boundary rejection above: 900 is the max,
+    // inclusive.
+    let mut good = base_channel_manifest("signed_webhook");
+    let mut cfg = slack_shaped_verification_config();
+    cfg["max_skew_secs"] = json!(900);
+    good["verification_config"] = cfg;
+    assert!(validate(SchemaKind::ManifestChannel, &good).is_ok());
+}
+
+#[test]
+fn a_verification_config_with_max_skew_secs_at_zero_is_rejected() {
+    let mut bad = base_channel_manifest("signed_webhook");
+    let mut cfg = slack_shaped_verification_config();
+    cfg["max_skew_secs"] = json!(0);
+    bad["verification_config"] = cfg;
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+#[test]
+fn a_verification_config_missing_the_required_identity_pointer_is_rejected() {
+    let mut bad = base_channel_manifest("signed_webhook");
+    let mut cfg = slack_shaped_verification_config();
+    cfg.as_object_mut().unwrap().remove("identity");
+    bad["verification_config"] = cfg;
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+#[test]
+fn a_verification_config_with_a_pointer_not_starting_with_a_slash_is_rejected() {
+    let mut bad = base_channel_manifest("signed_webhook");
+    let mut cfg = slack_shaped_verification_config();
+    cfg["text_pointer"] = json!("event/text"); // missing leading '/'
+    bad["verification_config"] = cfg;
+    assert!(validate(SchemaKind::ManifestChannel, &bad).is_err());
+}
+
+// --- signed_webhook: manifest-channel-instance.schema.json -----------------
+
+#[test]
+fn a_channel_instance_with_both_verification_credential_and_namespace_validates() {
+    let v = json!({"id":"slack-prod","type":"slack","config":{},
+                   "verification_credential":"slack-prod-signing-secret",
+                   "verification_namespace":"T0123456"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
+}
+
+#[test]
+fn a_channel_instance_with_only_verification_credential_still_validates_at_the_schema_level() {
+    // The cross-table "both required iff signed_webhook" rule is the admin
+    // route's job (Task 4), not this schema's -- at the schema level both
+    // new properties are independently optional.
+    let v = json!({"id":"slack-prod","type":"slack","config":{},
+                   "verification_credential":"slack-prod-signing-secret"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
+}
+
+#[test]
+fn a_channel_instance_with_only_verification_namespace_still_validates_at_the_schema_level() {
+    let v = json!({"id":"slack-prod","type":"slack","config":{},
+                   "verification_namespace":"T0123456"});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok());
+}
+
+#[test]
+fn a_channel_instance_with_an_empty_verification_credential_is_rejected() {
+    let v = json!({"id":"slack-prod","type":"slack","config":{},
+                   "verification_credential":""});
+    assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err());
+}
+
+// --- signed_webhook: catalog.schema.json's 4th (Verify) oneOf arm ----------
+
+#[test]
+fn accepts_a_valid_verify_catalog_entry() {
+    let v = json!({"entries":[{"id":"slack-prod-signing-secret","algorithm":"hmac_sha256",
+                               "credential_ref":{"kind":"Secret","name":"slack-prod","key":"signing-secret"}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_ok());
+}
+
+#[test]
+fn rejects_a_verify_entry_with_an_unsupported_algorithm() {
+    let v = json!({"entries":[{"id":"slack-prod-signing-secret","algorithm":"md5",
+                               "credential_ref":{"kind":"Secret","name":"slack-prod","key":"signing-secret"}}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn rejects_a_verify_entry_missing_credential_ref() {
+    let v = json!({"entries":[{"id":"slack-prod-signing-secret","algorithm":"hmac_sha256"}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}
+
+#[test]
+fn rejects_a_verify_entry_carrying_a_destination_field() {
+    // A Verify entry has no upstream to dial -- it must match no other
+    // oneOf branch, so a stray `host`/`port` (or any other destination
+    // field) must be rejected, not silently accepted and ignored.
+    let v = json!({"entries":[{"id":"slack-prod-signing-secret","algorithm":"hmac_sha256",
+                               "credential_ref":{"kind":"Secret","name":"slack-prod","key":"signing-secret"},
+                               "host":"example.com","port":443}]});
+    assert!(validate(SchemaKind::Catalog, &v).is_err());
+}

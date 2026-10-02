@@ -479,6 +479,19 @@ async fn run_server() -> anyhow::Result<()> {
         .as_ref()
         .map(|url| Arc::new(MatrixVerifier::new(url.clone(), Some(keyring.clone()))));
 
+    // `KUBECLAW_BROKER_VERIFY_BASE_URL` is optional on its own (risk 97
+    // gap-closure): a deployment with no `signed_webhook` channel
+    // configured never wires a `SignedWebhookVerifier`, and a channel
+    // manifest declaring that scheme is refused in that case
+    // (`channel/mod.rs`'s `deps.signed_webhook` check), never assumed
+    // satisfied -- same fail-closed rule `matrix` above follows.
+    let signed_webhook = config.broker_verify_base_url.as_ref().map(|url| {
+        Arc::new(kubeclaw_coordinator::SignedWebhookVerifier::new(
+            url.clone(),
+            Some(keyring.clone()),
+        ))
+    });
+
     // Both credential types reach the admin surface, per spec §1: local
     // accounts AND OIDC. The M2c whole-branch review found this wired to
     // `LocalAuthenticator` alone, which made §1's "gives OIDC a consumer
@@ -509,6 +522,7 @@ async fn run_server() -> anyhow::Result<()> {
         context_window_tokens,
         oidc,
         matrix,
+        signed_webhook,
     });
 
     // (W2, review follow-up) Cloned before the move into `service` below --

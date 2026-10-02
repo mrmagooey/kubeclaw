@@ -246,6 +246,7 @@ fn test_deps_with_window(
         context_window_tokens,
         oidc: None,
         matrix: None,
+        signed_webhook: None,
     }
 }
 
@@ -830,6 +831,7 @@ fn workspace_test_deps(
         context_window_tokens: 200_000,
         oidc: None,
         matrix: None,
+        signed_webhook: None,
     }
 }
 

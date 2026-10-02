@@ -47,3 +47,14 @@ base64 = "0.22"
 # its own materialised workspace -- same crate/version crates/coordinator
 # and crates/store already pin for the identical hash.
 sha2 = "0.10"
+# signed_webhook.rs only: the fake Slack signer (support::sign_slack_event)
+# computes a real HMAC-SHA256 over a Slack-shaped basestring, the exact
+# same crate crates/coordinator/src/auth/signed_webhook.rs's own
+# `SignedWebhookVerifier` test coverage and the broker's `catalog.rs` tests
+# already pin for the identical primitive -- not reimplemented by hand.
+hmac = "0.12"
+# signed_webhook.rs only: hex-encodes the HMAC digest into Slack's own
+# `v0=<hex>` signature header shape. Already resolved transitively
+# (`grep '^name = "hex"$' Cargo.lock` confirms, via sqlx/jsonwebtoken), so
+# this adds no new lock entry.
+hex = "0.4"

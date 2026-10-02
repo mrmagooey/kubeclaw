@@ -379,6 +379,28 @@ async fn spawn_broker(
         },
     );
     entries.push(
+        // Risk 97 gap-closure (signed_webhook T3): a destination-less
+        // `Verify` entry, reachable only via `POST /verify/{entry_id}`
+        // (proxy.rs), never via the ordinary `/<id>/<path>` route -- see
+        // `a_verify_entry_on_the_http_path_is_forbidden_and_never_dials`
+        // and `a_verify_entry_accepts_a_correct_signature_over_real_http`.
+        CatalogEntry {
+            websocket: false,
+            id: "slack-verify".to_string(),
+            destination: Destination::Verify {
+                algorithm: "hmac_sha256".to_string(),
+            },
+            scheme: UpstreamScheme::Https,
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "broker-credentials".to_string(),
+                key: "slack-signing-secret".to_string(),
+            }),
+        },
+    );
+    entries.push(
         // I10: a Host entry whose configured host is a literal IPv4
         // address inside the declared internal-range deny-list.
         // hyper-util's `HttpConnector` skips the DNS resolver hook
@@ -488,6 +510,12 @@ fn write_upstream_secret(dir: &std::path::Path) {
     .unwrap();
     std::fs::create_dir_all(dir.join("oauth-client")).unwrap();
     std::fs::write(dir.join("oauth-client").join("secret"), "the-real-secret").unwrap();
+    std::fs::create_dir_all(dir.join("broker-credentials")).unwrap();
+    std::fs::write(
+        dir.join("broker-credentials").join("slack-signing-secret"),
+        "v0-slack-signing-secret",
+    )
+    .unwrap();
 }
 
 /// Mints a token authorizing `credential_id` and POSTs `form_body` (a raw
@@ -1285,6 +1313,102 @@ async fn a_tunnel_entry_on_the_http_path_is_forbidden_and_never_dials() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Risk 97 gap-closure (signed_webhook T3): same property as the Tunnel
+/// test above, for a `Verify` entry -- never reachable via the ordinary
+/// `/<id>/<path>` route, over a real network round trip.
+#[tokio::test]
+async fn a_verify_entry_on_the_http_path_is_forbidden_and_never_dials() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+
+    let token = keyring
+        .mint(
+            "coordinator",
+            "coordinator",
+            &[CredentialId("slack-verify".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .get(format!("http://{broker}/slack-verify/anything"))
+        .header("x-kubeclaw-token", token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Risk 97 gap-closure (signed_webhook T3): `POST /verify/{entry_id}` over a
+/// real network round trip -- a correctly-signed message is accepted
+/// (positive control for the wrong-signature test below), the upstream is
+/// never dialed (a `Verify` entry has none to dial), and the secret itself
+/// never appears in the response.
+#[tokio::test]
+async fn a_verify_entry_accepts_a_correct_signature_over_real_http() {
+    let (upstream, hits) = spawn_echo_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_upstream_secret(dir.path());
+    let keyring = KeyRing::generate("k1");
+    let broker = spawn_broker(upstream, dir.path(), keyring.clone(), false).await;
+
+    let token = keyring
+        .mint(
+            "coordinator",
+            "coordinator",
+            &[CredentialId("slack-verify".to_string())],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let message = b"v0:1700000000:{\"ok\":true}";
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"v0-slack-signing-secret").unwrap();
+    use hmac::Mac;
+    mac.update(message);
+    let sig: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/verify/slack-verify"))
+        .header("x-kubeclaw-token", &token)
+        .json(&serde_json::json!({
+            "message": base64::engine::general_purpose::STANDARD.encode(message),
+            "signature": sig,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["valid"], true);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a Verify entry has no upstream -- it must never be dialed"
+    );
+
+    // Wrong signature, same everything else: still 200, but valid: false.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{broker}/verify/slack-verify"))
+        .header("x-kubeclaw-token", &token)
+        .json(&serde_json::json!({
+            "message": base64::engine::general_purpose::STANDARD.encode(message),
+            "signature": "00".repeat(32),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["valid"], false);
 }
 
 /// Spec E11: one audit line per allowed request, naming the principal,

@@ -18,6 +18,7 @@ members = [
     "reference/tcp-echo",
     "reference/channel-local",
     "reference/channel-irc",
+    "reference/channel-webhook",
 ]
 
 [workspace.package]

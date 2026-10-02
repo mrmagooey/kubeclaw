@@ -158,6 +158,7 @@ async fn spawn_server(
         context_window_tokens: 200_000,
         oidc: None,
         matrix,
+        signed_webhook: None,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -252,6 +253,7 @@ fn matrix_inbound(event_id: &str, idempotency_key: &str) -> Inbound {
         idempotency_key: idempotency_key.to_string(),
         ts: 0,
         signed_payload: event_id.as_bytes().to_vec(),
+        signed_request: None,
     }
 }
 

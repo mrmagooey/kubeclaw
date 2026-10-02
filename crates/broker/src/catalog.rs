@@ -191,6 +191,16 @@ pub enum Destination {
         tunnel_host: String,
         tunnel_port: u16,
     },
+    /// Risk 97 gap-closure: a destination-less entry -- a verify secret
+    /// has no upstream to dial, it is pure local HMAC computation. The
+    /// shared `CatalogEntry.credential_ref` field (schema: required on
+    /// this arm) is where the signing secret itself lives; `algorithm`
+    /// is schema-pinned to `"hmac_sha256"` (the schema's `const` is the
+    /// gate, same as every other `const` in this file -- no Rust-level
+    /// enum for a closed set of one).
+    Verify {
+        algorithm: String,
+    },
 }
 
 /// Why `CatalogEntry::resolve_range_destination` refused a request's
@@ -256,7 +266,11 @@ impl CatalogEntry {
     /// E4): a `Range` always requires one (an untokened range would grant
     /// it to every workload that can reach the broker), and a `Host`
     /// requires one exactly when it has a `credential_ref` -- unchanged
-    /// from before this feature existed.
+    /// from before this feature existed. A `Verify` entry's
+    /// `credential_ref` is always `Some` per schema (`required:
+    /// ["credential_ref"]` on its `oneOf` arm), so this is already `true`
+    /// for it with zero code change here -- `/verify/{entry_id}`
+    /// (proxy.rs) is the handler that actually enforces it.
     pub fn auth_required(&self) -> bool {
         self.credential_ref.is_some() || matches!(self.destination, Destination::Range { .. })
     }
@@ -349,6 +363,7 @@ const CATALOG_ENTRY_ALLOWED_KEYS: &[&str] = &[
     "ports",
     "tunnel_host",
     "tunnel_port",
+    "algorithm",
     "scheme",
     "position",
     "base_url_envs",
@@ -879,8 +894,8 @@ mod tests {
             .expect("schema must have entries.items.oneOf as an array");
         assert_eq!(
             branches.len(),
-            3,
-            "expected exactly three oneOf branches (Host, Range, Tunnel); update this test if that changes"
+            4,
+            "expected exactly four oneOf branches (Host, Range, Tunnel, Verify); update this test if that changes"
         );
 
         let branch_keys = |branch: &serde_json::Value| -> BTreeSet<String> {
@@ -956,11 +971,20 @@ mod tests {
             "TUNNEL_ONLY_KEYS has drifted from catalog.schema.json's Tunnel-only branch properties"
         );
 
+        let verify_branch = branches
+            .iter()
+            .find(|b| branch_is_required(b, "algorithm"))
+            .expect("one oneOf branch must require 'algorithm'");
+        let verify_keys = branch_keys(verify_branch);
+
         let union: BTreeSet<String> = host_keys
             .union(&range_keys)
             .cloned()
             .collect::<BTreeSet<_>>()
             .union(&tunnel_keys)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .union(&verify_keys)
             .cloned()
             .collect();
         let expected_union: BTreeSet<String> = CATALOG_ENTRY_ALLOWED_KEYS
@@ -1263,6 +1287,50 @@ mod tests {
     fn a_mixed_tunnel_and_range_shaped_entry_is_rejected_by_from_json() {
         let bad = json!({"entries":[{"id":"mixed","tunnel_host":"x","tunnel_port":9000,
                                      "cidr":"10.0.0.0/8","ports":[9000]}]});
+        assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    fn verify_catalog_json(algorithm: &str) -> serde_json::Value {
+        json!({
+            "entries": [{
+                "id": "slack-prod-signing-secret",
+                "algorithm": algorithm,
+                "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "slack-signing-secret" }
+            }]
+        })
+    }
+
+    #[test]
+    fn a_verify_entry_parses_as_verify_never_as_host_range_or_tunnel() {
+        let catalog = Catalog::from_json(&verify_catalog_json("hmac_sha256")).unwrap();
+        match &catalog.entries[0].destination {
+            Destination::Verify { algorithm } => assert_eq!(algorithm, "hmac_sha256"),
+            other => panic!("expected Destination::Verify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_verify_entry_with_an_unrecognised_algorithm_fails_schema_validation() {
+        assert!(Catalog::from_json(&verify_catalog_json("hmac_sha512")).is_err());
+    }
+
+    #[test]
+    fn a_verify_entry_always_requires_auth_even_though_it_has_no_destination() {
+        let catalog = Catalog::from_json(&verify_catalog_json("hmac_sha256")).unwrap();
+        assert!(catalog.entries[0].auth_required());
+    }
+
+    #[test]
+    fn a_verify_entry_missing_credential_ref_fails_schema_validation() {
+        let bad = json!({"entries":[{"id":"x","algorithm":"hmac_sha256"}]});
+        assert!(Catalog::from_json(&bad).is_err());
+    }
+
+    #[test]
+    fn a_mixed_verify_and_host_shaped_entry_is_rejected_by_from_json() {
+        let bad = json!({"entries":[{"id":"mixed","algorithm":"hmac_sha256",
+                                      "host":"example.com","port":443,
+                                      "credential_ref": {"kind":"Secret","name":"n","key":"k"}}]});
         assert!(Catalog::from_json(&bad).is_err());
     }
 

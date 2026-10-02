@@ -1215,6 +1215,41 @@ async fn a_range_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_
     );
 }
 
+/// Same defense-in-depth property, for a `Verify`-shaped entry (risk 97
+/// gap-closure, signed_webhook T3): a destination-less entry has no
+/// upstream at all, so the WS branch must refuse it exactly like a
+/// `Tunnel`/`Range`-shaped entry above, even though the real catalog
+/// schema can never actually produce this combination (`websocket` isn't
+/// even a property on the Verify `oneOf` arm) -- this constructs the
+/// `CatalogEntry` directly in Rust, bypassing the schema entirely, the
+/// same way the two tests above do.
+#[tokio::test]
+async fn a_verify_shaped_entry_carrying_websocket_true_is_refused_by_the_runtime_recheck() {
+    let entry = CatalogEntry {
+        id: "ws-verify".to_string(),
+        destination: Destination::Verify {
+            algorithm: "hmac_sha256".to_string(),
+        },
+        scheme: UpstreamScheme::Https,
+        position: CredentialPosition::Header,
+        base_url_envs: Default::default(),
+        credential_ref: Some(SecretRef {
+            kind: "Secret".to_string(),
+            name: "broker-credentials".to_string(),
+            key: "slack-signing-secret".to_string(),
+        }),
+        websocket: true,
+    };
+    let broker = spawn_recheck_test_broker(vec![entry], vec![]).await;
+
+    let (status, _) = ws_roundtrip(broker, "/ws-verify/ws", None).await.unwrap();
+
+    assert_eq!(
+        status, 403,
+        "a Verify-shaped entry must never take the WS branch, even with websocket: true"
+    );
+}
+
 // ---------------------------------------------------------------------
 // D3 fix round 2 (Task 5's own spec review, finding #1): the WS resolve
 // step's `.svc.cluster.local` exemption.

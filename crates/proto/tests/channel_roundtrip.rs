@@ -1,5 +1,6 @@
-use kubeclaw_proto::channel::{channel_msg, ChannelMsg, Inbound};
+use kubeclaw_proto::channel::{channel_msg, ChannelMsg, Inbound, SignedRequest};
 use prost::Message;
+use std::collections::HashMap;
 
 #[test]
 fn inbound_survives_a_roundtrip() {
@@ -13,10 +14,70 @@ fn inbound_survives_a_roundtrip() {
             idempotency_key: "idem-1".into(),
             ts: 1_757_000_000,
             signed_payload: vec![],
+            signed_request: None,
         })),
     };
     let bytes = msg.encode_to_vec();
     let back = ChannelMsg::decode(&bytes[..]).expect("decode");
+    assert_eq!(msg, back);
+}
+
+/// V3: `Inbound.signed_request` (field 9, additive) must survive the same
+/// encode/decode round trip as every other field, including its `body`
+/// bytes and lower-cased header map -- a `signed_webhook` adapter relays
+/// the raw request, so a lossy round trip here would break the HMAC the
+/// coordinator later recomputes over this exact `body`.
+#[test]
+fn inbound_with_a_signed_request_survives_a_roundtrip() {
+    let mut headers = HashMap::new();
+    headers.insert("x-slack-signature".to_string(), "v0=deadbeef".to_string());
+    headers.insert(
+        "x-slack-request-timestamp".to_string(),
+        "1757000000".to_string(),
+    );
+
+    let msg = ChannelMsg {
+        payload: Some(channel_msg::Payload::Inbound(Inbound {
+            conversation_ref: "C123".into(),
+            native_identity: "U456".into(),
+            text: String::new(),
+            attachments: vec![],
+            reply_to: String::new(),
+            idempotency_key: "idem-2".into(),
+            ts: 1_757_000_000,
+            signed_payload: vec![],
+            signed_request: Some(SignedRequest {
+                body: br#"{"team_id":"T1","event":{"user":"U456","text":"hi"}}"#.to_vec(),
+                headers,
+            }),
+        })),
+    };
+    let bytes = msg.encode_to_vec();
+    let back = ChannelMsg::decode(&bytes[..]).expect("decode");
+    assert_eq!(msg, back);
+}
+
+/// Positive control / backward-compatibility check for the field addition:
+/// an `Inbound` with `signed_request: None` (every existing adapter, which
+/// never sets it) must still decode to exactly the value that was encoded
+/// -- proto3 field addition must not perturb messages that don't use the
+/// new field.
+#[test]
+fn inbound_without_a_signed_request_still_roundtrips_to_none() {
+    let msg = Inbound {
+        conversation_ref: "C1".into(),
+        native_identity: "U1".into(),
+        text: "hi".into(),
+        attachments: vec![],
+        reply_to: String::new(),
+        idempotency_key: "idem-3".into(),
+        ts: 1,
+        signed_payload: vec![],
+        signed_request: None,
+    };
+    let bytes = msg.encode_to_vec();
+    let back = Inbound::decode(&bytes[..]).expect("decode");
+    assert_eq!(back.signed_request, None);
     assert_eq!(msg, back);
 }
 

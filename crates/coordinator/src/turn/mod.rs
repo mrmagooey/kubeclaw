@@ -122,6 +122,11 @@ pub struct TurnDeps {
     /// case, the same fail-closed rule `oidc: None` already enforces for
     /// `oidc_jwt` channels.
     pub matrix: Option<Arc<MatrixVerifier>>,
+    /// The verifier for `signed_webhook` channels (risk 97 gap-closure).
+    /// `None` when `KUBECLAW_BROKER_VERIFY_BASE_URL` is unset -- a channel
+    /// whose manifest declares `signed_webhook` is refused in that case,
+    /// the same fail-closed rule `oidc`/`matrix: None` already enforce.
+    pub signed_webhook: Option<Arc<crate::auth::SignedWebhookVerifier>>,
 }
 
 /// A9: one MCP content block per attachment, wrapped under an

@@ -184,6 +184,7 @@ fn build_inbound(
         idempotency_key: idempotency_key.to_string(),
         ts: now_millis(),
         signed_payload,
+        signed_request: None,
     }
 }
 

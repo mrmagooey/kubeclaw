@@ -27,12 +27,21 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 }
 
 /// Validates the PUT body against the rewritten schema (Task 11, A2) and
-/// checks the URL id matches the body's own `id`. Returns `(type_,
-/// config)` -- the two fields `put_channel_instance` actually needs.
+/// checks the URL id matches the body's own `id`. Returns the five fields
+/// `put_channel_instance` needs -- as of risk 97 gap-closure that includes
+/// the two new, optional `verification_credential`/`verification_namespace`
+/// strings (schema: both `minLength: 1` when present, so an empty string
+/// never slips through as "present"). A whitespace-only value (e.g. `" "`)
+/// DOES satisfy `minLength: 1` -- the schema has no way to express "not
+/// just whitespace" -- so this also trims and treats a blank-after-trim
+/// value the same as absent (quality review finding #2): a copy-paste
+/// mistake that leaves a stray space in the field must be caught here, at
+/// PUT time, rather than sailing through as "present" only to fail three
+/// layers later (a catalog-drift warning or a verify-time refusal).
 fn validate_put_body(
     url_id: &str,
     body: &serde_json::Value,
-) -> Result<(String, serde_json::Value), String> {
+) -> Result<(String, serde_json::Value, Option<String>, Option<String>), String> {
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
     let body_id = body["id"]
         .as_str()
@@ -47,7 +56,24 @@ fn validate_put_body(
         .ok_or_else(|| "missing type".to_string())?
         .to_string();
     let config = body["config"].clone();
-    Ok((type_, config))
+    let verification_credential = non_blank(body["verification_credential"].as_str());
+    let verification_namespace = non_blank(body["verification_namespace"].as_str());
+    Ok((
+        type_,
+        config,
+        verification_credential,
+        verification_namespace,
+    ))
+}
+
+/// `Some(s)` iff `s` is non-empty once leading/trailing whitespace is
+/// stripped; a present-but-whitespace-only value counts as absent. A
+/// non-blank value is returned verbatim, untrimmed -- only the
+/// all-whitespace case is special-cased, so a real value's own leading/
+/// trailing characters are never silently altered. See
+/// `validate_put_body`'s doc comment for why.
+fn non_blank(s: Option<&str>) -> Option<String> {
+    s.filter(|s| !s.trim().is_empty()).map(str::to_string)
 }
 
 /// `true` iff `e`'s root cause is `channel_instance.type`'s foreign-key
@@ -65,6 +91,33 @@ fn is_unknown_type(e: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
+/// `true` iff `e`'s root cause is specifically the new partial unique
+/// index on `channel_instance.verification_credential` (migration 0024,
+/// `channel_instance_verification_credential_idx`, V20) -- i.e. this PUT
+/// named a signing secret another channel_instance already uses. SQLSTATE
+/// `23505` alone is NOT a sufficient signal here (quality review finding
+/// #1): the one `INSERT INTO channel_instance (...)` this guards can also
+/// raise `23505` from the table's own primary key (`id`) -- unreachable
+/// through this route today, since `put_channel_instance`'s advisory lock
+/// serializes a concurrent PUT of the same id into an UPDATE rather than a
+/// second INSERT, but a bare SQLSTATE match would still misreport a future
+/// PK collision (a bug, a second writer, a new unique constraint added
+/// later) as "the credential is already bound" -- a confidently wrong
+/// diagnosis of a different problem. `db.constraint()` (populated by the
+/// Postgres driver for a unique-index violation) is the only signal that
+/// disambiguates the two, so it is checked alongside the SQLSTATE, unlike
+/// `is_unknown_type`'s bare-code check above (that FK has only one
+/// constraint capable of raising `23503`, so no ambiguity to resolve).
+fn is_duplicate_verification_credential(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .map(|db| {
+            db.code().as_deref() == Some("23505")
+                && db.constraint() == Some("channel_instance_verification_credential_idx")
+        })
+        .unwrap_or(false)
+}
+
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -78,10 +131,53 @@ pub async fn put_channel_instance_route(
         .await
         .map_err(no_body)?;
 
-    let (type_, config) =
+    let (type_, config, verification_credential, verification_namespace) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
-    match registry::put_channel_instance(&state.pool, &id, &type_, &config).await {
+    // V15: whenever this instance's TYPE declares signed_webhook
+    // verification, both new fields are mandatory -- the schema cannot
+    // express this cross-table rule (it would need a join against
+    // channel_manifest), so it is checked here, against whichever manifest
+    // is actually live right now. An unknown type falls through this check
+    // (manifest is None) and is instead caught below by `is_unknown_type`.
+    let manifest = registry::get_channel(&state.pool, &type_)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if let Some(manifest) = &manifest {
+        if manifest.verification == "signed_webhook"
+            && (verification_credential.is_none() || verification_namespace.is_none())
+        {
+            // `verification_credential` is a catalog entry id, not the
+            // signing secret itself (the secret never reaches the
+            // coordinator at all -- the broker is its only holder), so
+            // logging it is safe; Debug-escaped to match this crate's
+            // refusal-logging convention (`channel_token_routes.rs`).
+            tracing::info!(
+                admin = %principal.0, kind = "channel_instance", name = %id, channel_type = %type_,
+                verification_credential = ?verification_credential,
+                verification_namespace = ?verification_namespace,
+                "admin registry put refused: channel type uses signed_webhook verification; \
+                 both verification_credential and verification_namespace are required"
+            );
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "channel type uses signed_webhook verification; both verification_credential \
+                 and verification_namespace are required"
+                    .to_string(),
+            ));
+        }
+    }
+
+    match registry::put_channel_instance(
+        &state.pool,
+        &id,
+        &type_,
+        &config,
+        verification_credential.as_deref(),
+        verification_namespace.as_deref(),
+    )
+    .await
+    {
         Ok(ChannelInstancePutOutcome::Created { credential }) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
@@ -110,6 +206,19 @@ pub async fn put_channel_instance_route(
             StatusCode::BAD_REQUEST,
             format!("unknown channel type {type_:?}: no channel_manifest row"),
         )),
+        Err(e) if is_duplicate_verification_credential(&e) => {
+            tracing::info!(
+                admin = %principal.0, kind = "channel_instance", name = %id, channel_type = %type_,
+                verification_credential = ?verification_credential,
+                "admin registry put refused: verification_credential is already bound to a \
+                 different channel instance"
+            );
+            Err((
+                StatusCode::CONFLICT,
+                "verification_credential is already bound to a different channel instance"
+                    .to_string(),
+            ))
+        }
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
@@ -229,5 +338,111 @@ pub async fn rotate_channel_instance_credential_route(
             Ok(Json(serde_json::json!({ "credential": credential })))
         }
         None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+    use std::fmt;
+
+    /// A minimal `sqlx::error::DatabaseError` test double reporting a
+    /// chosen SQLSTATE `code`/`constraint` pair. There is no public way to
+    /// construct a real `sqlx_postgres::PgDatabaseError` outside an actual
+    /// wire response from Postgres, so this is how
+    /// `is_duplicate_verification_credential` gets unit coverage for the
+    /// "23505 but a DIFFERENT constraint" case (quality review finding #1)
+    /// without forcing a real primary-key collision through the route --
+    /// which `put_channel_instance`'s advisory lock makes unreachable in
+    /// normal operation (see that function's own doc comment).
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+        constraint: Option<&'static str>,
+    }
+
+    impl fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "fake db error {}", self.code)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "fake db error"
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+        fn constraint(&self) -> Option<&str> {
+            self.constraint
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    fn fake_sqlx_error(code: &'static str, constraint: Option<&'static str>) -> anyhow::Error {
+        anyhow::Error::new(sqlx::Error::Database(Box::new(FakeDbError {
+            code,
+            constraint,
+        })))
+    }
+
+    #[test]
+    fn is_duplicate_verification_credential_accepts_the_real_constraint_name() {
+        assert!(is_duplicate_verification_credential(&fake_sqlx_error(
+            "23505",
+            Some("channel_instance_verification_credential_idx"),
+        )));
+    }
+
+    /// The property under test: a bare `23505` from a DIFFERENT constraint
+    /// (e.g. the table's own primary key) must NOT be misreported as a
+    /// duplicate `verification_credential` -- this is exactly the gap
+    /// quality review finding #1 flagged against the old `code() ==
+    /// Some("23505")`-only check.
+    #[test]
+    fn is_duplicate_verification_credential_rejects_23505_from_a_different_constraint() {
+        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
+            "23505",
+            Some("channel_instance_pkey"),
+        )));
+    }
+
+    #[test]
+    fn is_duplicate_verification_credential_rejects_23505_with_no_constraint_name_at_all() {
+        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
+            "23505", None,
+        )));
+    }
+
+    #[test]
+    fn is_duplicate_verification_credential_rejects_a_different_sqlstate_even_with_the_right_constraint_name(
+    ) {
+        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
+            "23503",
+            Some("channel_instance_verification_credential_idx"),
+        )));
+    }
+
+    #[test]
+    fn non_blank_treats_whitespace_only_as_absent_but_keeps_a_real_value_verbatim() {
+        assert_eq!(non_blank(Some("  ")), None);
+        assert_eq!(non_blank(Some("\t\n")), None);
+        assert_eq!(non_blank(None), None);
+        assert_eq!(non_blank(Some(" real-id ")), Some(" real-id ".to_string()));
     }
 }
