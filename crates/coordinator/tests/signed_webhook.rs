@@ -131,6 +131,96 @@ async fn insert_channel_requiring_signed_webhook(
     .expect("insert channel_instance");
 }
 
+/// Fix round 1 (quality/spec review, Important #1): a fully-configured
+/// instance (both `verification_credential`/`verification_namespace`
+/// set) whose TYPE's `verification_config` is valid JSON but does not
+/// deserialize into `VerificationConfig` -- missing every required field
+/// (`signature_header`, `identity`, etc.). `'{}'::jsonb` satisfies
+/// migration 0024's `channel_manifest_verification_config_check` (`NOT
+/// NULL` iff `verification = 'signed_webhook'`), so this is reachable
+/// through an ordinary write (e.g. a direct store write that bypasses
+/// `admin::registry_routes`' own schema validation, same R-SW7-style gap)
+/// -- unlike `verification_config` being SQL `NULL`, which that CHECK
+/// forbids outright for a `signed_webhook`-typed row (see this file's
+/// doc comment on `an_instance_with_a_null_verification_config...` for
+/// why that case has no integration test).
+async fn insert_channel_with_malformed_verification_config(
+    pool: &PgPool,
+    id: &str,
+    credential: &str,
+    namespace: &str,
+) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
+         VALUES ($1, $2, 'brokered', 'signed_webhook', '{}'::jsonb, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest with a malformed verification_config");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref, verification_credential, verification_namespace) \
+         VALUES ($1, $2, '{}'::jsonb, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .bind(kubeclaw_store::registry::hash_credential("cred"))
+    .bind(credential)
+    .bind(namespace)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+/// Fix round 1 (quality/spec review, Important #1): confirms the state
+/// the two tests above's doc comments both rely on -- `verification_config
+/// IS NULL` together with `verification = 'signed_webhook'` on the SAME
+/// committed row is unreachable, not merely untested. Tried two ways:
+/// (a) both in one `UPDATE` (the obvious attempt), and (b) `verification`
+/// already `signed_webhook` from a prior statement, then a SEPARATE
+/// `UPDATE` nulling only `verification_config` -- Postgres evaluates a
+/// `CHECK` against the row's final state regardless of which statement(s)
+/// produced it, so (b) is blocked exactly like (a). No integration test
+/// exists for "an ingest against a NULL verification_config", because
+/// there is no way to write that row in the first place via SQL with the
+/// migration's own constraint active (never mind through the admin API,
+/// which is even more restrictive) -- `load_signed_webhook_config`'s
+/// `ConfigInvalid` arm for a `None` config is still correct, real
+/// production code (defends e.g. a future migration that loosens the
+/// CHECK, or a superuser bypassing it directly), just not reachable
+/// through any write path this test suite can exercise today.
+#[tokio::test]
+async fn a_null_verification_config_on_a_signed_webhook_row_is_rejected_by_the_check_constraint() {
+    let (pool, _container) = test_pool().await;
+    let ty = "sw-null-config-check-type";
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, verification_config) \
+         VALUES ($1, $2, 'brokered', 'signed_webhook', '{}'::jsonb, '{}'::jsonb)",
+    )
+    .bind(ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(&pool)
+    .await
+    .expect("insert a valid signed_webhook manifest first");
+
+    // (b): verification is ALREADY 'signed_webhook' on this row; a
+    // separate UPDATE nulling only verification_config must still be
+    // rejected by the CHECK, proving the constraint applies to the row's
+    // committed state, not merely to a single statement that sets both
+    // columns at once.
+    let result =
+        sqlx::query("UPDATE channel_manifest SET verification_config = NULL WHERE type = $1")
+            .bind(ty)
+            .execute(&pool)
+            .await;
+    assert!(
+        result.is_err(),
+        "the migration's own CHECK must forbid a NULL verification_config on a signed_webhook row"
+    );
+}
+
 /// R-SW7 fixture: a `none`-typed instance (no verification fields at
 /// all), then the TYPE's manifest is flipped to `signed_webhook` in
 /// place -- exactly the admin-write-path gap the spec describes: the
@@ -1123,6 +1213,46 @@ async fn a_fully_configured_instance_is_accepted_as_the_positive_control_for_the
     assert_eq!(
         seen, 1,
         "an accepted delivery must burn exactly one dedupe row"
+    );
+    let _ = registry;
+}
+
+/// Fix round 1 (quality/spec review, Important #1): the type's own
+/// `verification_config` is valid JSON but fails to deserialize into
+/// `VerificationConfig` (missing every required field) -- ingest must
+/// fail closed exactly like the missing-instance-fields case above: the
+/// turn is refused through the same `reject()` path, no broker call is
+/// ever reachable (no wiremock server mounted, `signed_webhook: None`),
+/// and nothing is recorded in `inbound_seen`.
+#[tokio::test]
+async fn a_malformed_verification_config_is_refused_fail_closed_with_no_broker_call() {
+    let (pool, _container) = test_pool().await;
+    let chan = "sw-malformed-config";
+    insert_channel_with_malformed_verification_config(&pool, chan, ENTRY_ID, NAMESPACE).await;
+
+    let (registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(scripted_reply("should never run")),
+        None,
+    )
+    .await;
+
+    let fixture = signed_slack_event(
+        "U1",
+        NAMESPACE,
+        "C1",
+        "hello",
+        SECRET,
+        now_secs(),
+        None,
+        None,
+    );
+    assert_turn_refused(addr, chan, fixture.inbound).await;
+
+    let seen = inbound_seen_total(&pool, chan).await;
+    assert_eq!(
+        seen, 0,
+        "a fail-closed refusal must never record anything in inbound_seen"
     );
     let _ = registry;
 }

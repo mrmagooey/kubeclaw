@@ -115,9 +115,16 @@ impl SignedWebhookReject {
     }
 }
 
+/// Fix round 1 (quality review, Minor #4): prints ONLY the fixed `reason()`
+/// string -- never the wrapped detail (e.g. `ConfigInvalid`'s serde error
+/// text, `BrokerVerifyFailed`'s reqwest error text), even though neither
+/// currently carries secret material. No call site today logs this via
+/// `{}`/`Display` (every `tracing::error!` uses `.reason()` directly), but
+/// a future `%reject_reason` log line must not be able to leak more than
+/// the fixed reason by construction, not by convention.
 impl std::fmt::Display for SignedWebhookReject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({:?})", self.reason(), self)
+        write!(f, "{}", self.reason())
     }
 }
 
@@ -128,6 +135,25 @@ impl std::fmt::Display for SignedWebhookReject {
 /// other caller folds both into one failure).
 pub fn extract_pointer_string<'a>(body: &'a serde_json::Value, pointer: &str) -> Option<&'a str> {
     body.pointer(pointer)?.as_str()
+}
+
+/// Fix round 1 (quality review, Minor #3; spec §4.8/§5 step 11): the
+/// identity (`subject_pointer`/`namespace_pointer`) and `text_pointer`
+/// extractions must distinguish "absent" (`MissingPointer`) from
+/// "present but not a string" (`PointerNotString`) -- unlike
+/// `extract_pointer_string`, which every OTHER caller (guards,
+/// `derive_conversation_ref`) deliberately keeps folding into one `None`,
+/// since presence/absence is all those callers care about.
+fn extract_required_pointer_string<'a>(
+    body: &'a serde_json::Value,
+    pointer: &str,
+) -> Result<&'a str, SignedWebhookReject> {
+    match body.pointer(pointer) {
+        None => Err(SignedWebhookReject::MissingPointer(pointer.to_string())),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| SignedWebhookReject::PointerNotString(pointer.to_string())),
+    }
 }
 
 /// `true` iff `pointer` resolves to ANY JSON value (string or not) --
@@ -334,14 +360,25 @@ pub struct VerifiedSignedWebhook {
 /// authored, and HTTP header names are case-insensitive by spec) is
 /// looked up defensively here rather than via a direct `HashMap::get`
 /// keyed on an assumed-lowercase match.
+/// Fix round 1 (quality review, Important #2): the proto's `HashMap<String,
+/// String>` lets `sr.headers` carry two entries whose keys differ only in
+/// case (e.g. both `X-Signature` and `x-signature`) -- `HashMap`'s
+/// randomized per-process iteration order would otherwise make "which one
+/// wins" nondeterministic, silently trusting one of two adapter-supplied
+/// values with no record a collision even happened. For a security-
+/// critical header (the signature, the timestamp) that is a fail-open
+/// smell: on >1 case-insensitive match this returns `None` so the caller's
+/// existing `MissingHeader` path fires -- refuse deterministically rather
+/// than arbitrarily pick one of two conflicting inputs.
 fn get_header_ci<'a>(
     headers: &'a std::collections::HashMap<String, String>,
     name: &str,
 ) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
+    let mut matches = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+    match (matches.next(), matches.next()) {
+        (Some((_, v)), None) => Some(v.as_str()),
+        _ => None,
+    }
 }
 
 fn now_secs() -> i64 {
@@ -435,10 +472,8 @@ pub async fn verify_signed_webhook(
     let body_json: serde_json::Value =
         serde_json::from_slice(&sr.body).map_err(|_| SignedWebhookReject::NotJson)?;
 
-    let namespace_value = extract_pointer_string(&body_json, &config.identity.namespace_pointer)
-        .ok_or_else(|| {
-            SignedWebhookReject::MissingPointer(config.identity.namespace_pointer.clone())
-        })?;
+    let namespace_value =
+        extract_required_pointer_string(&body_json, &config.identity.namespace_pointer)?;
     if namespace_value != namespace {
         return Err(SignedWebhookReject::NamespaceMismatch);
     }
@@ -464,12 +499,8 @@ pub async fn verify_signed_webhook(
         return Err(SignedWebhookReject::SignatureInvalid);
     }
 
-    let subject =
-        extract_pointer_string(&body_json, &config.identity.subject_pointer).ok_or_else(|| {
-            SignedWebhookReject::MissingPointer(config.identity.subject_pointer.clone())
-        })?;
-    let text = extract_pointer_string(&body_json, &config.text_pointer)
-        .ok_or_else(|| SignedWebhookReject::MissingPointer(config.text_pointer.clone()))?;
+    let subject = extract_required_pointer_string(&body_json, &config.identity.subject_pointer)?;
+    let text = extract_required_pointer_string(&body_json, &config.text_pointer)?;
 
     let provider = format!("channel:{instance_id}");
     let wire_subject = format!("{namespace}:{subject}");
@@ -613,6 +644,60 @@ mod pure_logic_tests {
     fn derive_conversation_ref_fails_when_conversation_pointer_is_missing() {
         let body = json!({"event": {}});
         assert!(derive_conversation_ref(&body, &cfg_with_thread()).is_err());
+    }
+
+    // ---- fix round 1 (quality review Important #2): get_header_ci ----
+
+    #[test]
+    fn get_header_ci_resolves_a_single_case_insensitive_match() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Signature".to_string(), "v0=abc".to_string());
+        assert_eq!(get_header_ci(&headers, "x-signature"), Some("v0=abc"));
+    }
+
+    #[test]
+    fn get_header_ci_fails_closed_on_two_case_insensitive_matches() {
+        // Two entries differing only in case -- the proto's
+        // `HashMap<String, String>` permits this as two distinct keys.
+        // Must return `None` (so the caller's `MissingHeader` path fires)
+        // rather than arbitrarily pick one of the two conflicting values.
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Signature".to_string(), "v0=one".to_string());
+        headers.insert("x-signature".to_string(), "v0=two".to_string());
+        assert_eq!(get_header_ci(&headers, "x-signature"), None);
+    }
+
+    #[test]
+    fn get_header_ci_returns_none_when_no_header_matches() {
+        // Positive control: a genuinely absent header is still `None`,
+        // not confused with the ambiguous-match case above.
+        let headers = std::collections::HashMap::new();
+        assert_eq!(get_header_ci(&headers, "x-signature"), None);
+    }
+
+    // ---- fix round 1 (quality review Minor #3): PointerNotString ----
+
+    #[test]
+    fn extract_required_pointer_string_distinguishes_missing_from_present_but_not_a_string() {
+        let body = json!({"user": 42});
+        assert!(matches!(
+            extract_required_pointer_string(&body, "/user"),
+            Err(SignedWebhookReject::PointerNotString(_))
+        ));
+        assert!(matches!(
+            extract_required_pointer_string(&body, "/missing"),
+            Err(SignedWebhookReject::MissingPointer(_))
+        ));
+    }
+
+    #[test]
+    fn extract_required_pointer_string_returns_the_value_when_present_and_a_string() {
+        // Positive control for both error arms above.
+        let body = json!({"user": "U1"});
+        assert_eq!(
+            extract_required_pointer_string(&body, "/user").unwrap(),
+            "U1"
+        );
     }
 }
 
