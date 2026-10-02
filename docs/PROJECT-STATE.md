@@ -232,6 +232,23 @@ Plus a follow-up that shaped the whole security design:
   - coordinator: the `tool_job_failed` unit tests (+3), the
     `mock_apiserver_tests` (+4) and the `attachments_turn`
     main-container-failure test (+1).
+- **Gate: signed_webhook verification (2026-10-02, `feat/signed-webhook` @
+  `ba67c1a9`):** **1556 workspace tests** pass across 100 binaries, 0
+  failing and 2 ignored; **81 e2e tests** across 23 suites (plus the 3
+  `#[ignore]`d install mutation checks), all passing on a fresh cluster on
+  the first run. The +123 workspace tests are all this milestone's:
+  - store: the migration and registry tests for 0024;
+  - policy: the `is_unverified` ceiling tests;
+  - broker: the `Verify` kind and `/verify` tests, plus refusals on the
+    proxy, WS, CONNECT and token paths;
+  - coordinator: the admin channel-instance, catalog-drift and
+    admin-registry `Verify` refusal tests, the `auth::signed_webhook`
+    unit tests and the `signed_webhook` integration suite.
+
+  The +1 e2e test is `signed_webhook_scheme_e2e`. It runs a real broker
+  HMAC through the host-process `reference/channel-webhook` vehicle, with a
+  positive round trip and the tamper, stale, foreign-team, bot and replay
+  refusals.
 
 ---
 
