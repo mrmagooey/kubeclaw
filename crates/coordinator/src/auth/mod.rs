@@ -6,10 +6,12 @@
 pub mod local;
 pub mod matrix;
 pub mod oidc;
+pub mod signed_webhook;
 
 pub use local::LocalAuthenticator;
 pub use matrix::MatrixVerifier;
 pub use oidc::{OidcClaims, OidcVerifier};
+pub use signed_webhook::SignedWebhookVerifier;
 
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;

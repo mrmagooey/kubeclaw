@@ -327,6 +327,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         context_window_tokens: 200_000,
         oidc,
         matrix: None,
+        signed_webhook: None,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

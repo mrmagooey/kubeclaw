@@ -240,6 +240,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
         context_window_tokens: 64_000,
         oidc: None,
         matrix: None,
+        signed_webhook: None,
     }
 }
 

@@ -376,6 +376,7 @@ fn test_deps(pool: PgPool) -> TurnDeps {
         context_window_tokens: 200_000,
         oidc: None,
         matrix: None,
+        signed_webhook: None,
         pool,
     }
 }

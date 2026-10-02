@@ -92,6 +92,16 @@ pub struct CoordinatorConfig {
     /// this is a single value, not a three-var group, since nothing else
     /// depends on it.
     pub broker_matrix_verify_url: Option<String>,
+    /// The broker's bare base URL (e.g. `http://broker.<ns>.svc:8443`),
+    /// NOT scoped to any one catalog entry -- unlike
+    /// `broker_matrix_verify_url`, `SignedWebhookVerifier::verify` appends
+    /// a per-channel-INSTANCE entry id (`/verify/{entry_id}`) that varies
+    /// per call, so this cannot be pre-scoped the way Matrix's single,
+    /// hardcoded catalog id can be. `None` when this deployment has no
+    /// `signed_webhook` channel configured -- a channel manifest declaring
+    /// that scheme is refused in that case, the same fail-closed rule
+    /// `broker_matrix_verify_url: None` already enforces for `matrix_event`.
+    pub broker_verify_base_url: Option<String>,
 }
 
 /// Manual `Debug`, not derived: `database_url` is a Postgres DSN that
@@ -115,6 +125,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("oidc_audience", &self.oidc_audience)
             .field("broker_oidc_jwks_url", &self.broker_oidc_jwks_url)
             .field("broker_matrix_verify_url", &self.broker_matrix_verify_url)
+            .field("broker_verify_base_url", &self.broker_verify_base_url)
             .finish()
     }
 }
@@ -159,6 +170,10 @@ impl CoordinatorConfig {
         // no Matrix channel configured simply never wires a
         // `MatrixVerifier`, and must still start.
         let broker_matrix_verify_url = std::env::var("KUBECLAW_BROKER_MATRIX_VERIFY_URL").ok();
+        // Optional on its own, matching `broker_matrix_verify_url`: a
+        // deployment with no `signed_webhook` channel configured simply
+        // never wires a `SignedWebhookVerifier`, and must still start.
+        let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
         Ok(CoordinatorConfig {
             grpc_bind,
             database_url,
@@ -174,6 +189,7 @@ impl CoordinatorConfig {
             oidc_audience,
             broker_oidc_jwks_url,
             broker_matrix_verify_url,
+            broker_verify_base_url,
         })
     }
 }
@@ -202,6 +218,7 @@ mod tests {
         "KUBECLAW_OIDC_AUDIENCE",
         "KUBECLAW_BROKER_OIDC_JWKS_URL",
         "KUBECLAW_BROKER_MATRIX_VERIFY_URL",
+        "KUBECLAW_BROKER_VERIFY_BASE_URL",
     ];
 
     fn clear_all() {
@@ -310,6 +327,7 @@ mod tests {
             oidc_audience: None,
             broker_oidc_jwks_url: None,
             broker_matrix_verify_url: None,
+            broker_verify_base_url: None,
         };
         let debug = format!("{config:?}");
         assert!(
@@ -428,6 +446,47 @@ mod tests {
         assert_eq!(
             with_matrix.broker_matrix_verify_url,
             Some("http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-verify".to_string())
+        );
+
+        clear_all();
+    }
+
+    /// `KUBECLAW_BROKER_VERIFY_BASE_URL` is optional on its own, mirroring
+    /// `broker_matrix_verify_url_is_optional_but_read_when_present` exactly:
+    /// a deployment with no `signed_webhook` channel configured must still
+    /// start with `broker_verify_base_url: None`, and the positive control
+    /// proves `from_env` does read it into the matching field when it IS
+    /// set, not merely that it's absent.
+    #[test]
+    fn broker_verify_base_url_is_optional_but_read_when_present() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var(
+            "KUBECLAW_DATABASE_URL",
+            "postgres://u:p@postgres:5432/kubeclaw",
+        );
+        std::env::set_var("KUBECLAW_NAMESPACE", "kubeclaw-e2e");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/etc/kubeclaw/catalog.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/etc/kubeclaw/keyring.json");
+        std::env::set_var(
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443/anthropic",
+        );
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.96.0.53");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "kubeclaw-coordinator:e2e");
+
+        let without_verify =
+            CoordinatorConfig::from_env().expect("the verify base url is not required");
+        assert_eq!(without_verify.broker_verify_base_url, None);
+
+        std::env::set_var(
+            "KUBECLAW_BROKER_VERIFY_BASE_URL",
+            "http://broker.kubeclaw-e2e.svc.cluster.local:8443",
+        );
+        let with_verify = CoordinatorConfig::from_env().expect("every required var is still set");
+        assert_eq!(
+            with_verify.broker_verify_base_url,
+            Some("http://broker.kubeclaw-e2e.svc.cluster.local:8443".to_string())
         );
 
         clear_all();

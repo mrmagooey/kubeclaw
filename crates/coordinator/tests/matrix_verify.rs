@@ -158,6 +158,7 @@ async fn spawn_server(
         context_window_tokens: 200_000,
         oidc: None,
         matrix,
+        signed_webhook: None,
     });
     let service = ChannelServiceImpl::new(registry.clone(), deps, sink);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
