@@ -32,12 +32,14 @@ use base64::Engine;
 
 use axum::{
     body::{Body, Bytes},
-    extract::State,
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
 use crate::token::{Claims, KeyRing, VerifyingKeyRing};
@@ -181,6 +183,7 @@ pub struct AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/keys", get(keys_handler))
+        .route("/verify/:entry_id", post(verify_handler))
         .fallback(proxy_handler)
         .with_state(state)
 }
@@ -193,6 +196,157 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// the one thing that trust tier is specifically meant to be able to fetch.
 async fn keys_handler(State(state): State<Arc<AppState>>) -> Json<VerifyingKeyRing> {
     Json(state.keyring.verifying_only())
+}
+
+/// Spec §4.4's 1 MiB raw-body bound, plus slack for `basestring_template`'s
+/// own literal text (the timestamp, separators) that the coordinator folds
+/// in alongside the body before base64-encoding it into `message` -- not a
+/// precise bound, just enough to refuse a wildly oversized request before
+/// ever decoding it (base64 or HMAC), rather than relying solely on axum's
+/// own 2 MiB default request-body limit.
+const MAX_VERIFY_MESSAGE_BYTES: usize = 1_048_576 + 4_096;
+
+#[derive(serde::Deserialize)]
+struct VerifyRequest {
+    message: String,   // base64, standard alphabet
+    signature: String, // lowercase hex
+}
+
+#[derive(serde::Serialize)]
+struct VerifyResponse {
+    valid: bool,
+}
+
+/// `POST /verify/{entry_id}` (risk 97 gap-closure, V2/V14): the ONE new
+/// thing this broker does other than relay-with-stamping. Computes
+/// HMAC-SHA256 over `message` with the entry's own secret and compares
+/// `signature` against it in constant time (via `hmac::Mac::verify_slice`,
+/// backed by the `subtle` crate) -- returns a bare bool, NEVER the computed
+/// digest and NEVER the secret.
+///
+/// Reachable only by the coordinator: reuses `verify_capability_token`
+/// (same fail-closed discipline every other auth-required route gets --
+/// unknown/expired/wrong-entry token all `Err` before this handler's own
+/// body runs), THEN adds a second, code-level gate `verify_capability_token`
+/// alone does not give: `claims.workload` must be exactly `"coordinator"`.
+/// Matrix's equivalent precedent (`matrix-verify`) relies purely on
+/// operational discipline (never grant that credential to a workload's
+/// manifest); this route is strictly stronger, mirroring
+/// `jobs::credential_ids`'s own independent-of-registration gate.
+async fn verify_handler(
+    State(state): State<Arc<AppState>>,
+    Path(entry_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VerifyRequest>,
+) -> Response {
+    let Some(entry) = state.catalog.entries().iter().find(|e| e.id == entry_id) else {
+        return (StatusCode::NOT_FOUND, "no catalog entry for this id").into_response();
+    };
+    let Destination::Verify { .. } = &entry.destination else {
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!("entry '{entry_id}' is not a Verify-kind catalog entry"),
+            "not a verify entry",
+        );
+    };
+
+    let claims = match verify_capability_token(&headers, &state.keyring, &entry_id) {
+        Ok(c) => c,
+        Err(refusal) => {
+            audit_line(
+                refusal.principal.as_deref().unwrap_or("anonymous"),
+                &entry_id,
+                "verify",
+                "denied",
+            );
+            return refusal.response;
+        }
+    };
+    if claims.workload != "coordinator" {
+        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "workload '{}' is not the coordinator; /verify is coordinator-only",
+                claims.workload
+            ),
+            "not authorized",
+        );
+    }
+
+    if body.message.len() > MAX_VERIFY_MESSAGE_BYTES {
+        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        return opaque_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "entry '{entry_id}': verify message of {} bytes exceeds the maximum",
+                body.message.len()
+            ),
+            "request too large",
+        );
+    }
+
+    let secret_ref = entry
+        .credential_ref
+        .as_ref()
+        .expect("schema requires credential_ref on every Verify entry");
+    let secret = match state.secrets.get(secret_ref) {
+        Ok(s) => s,
+        Err(e) => {
+            audit_line(&claims.sub, &entry_id, "verify", "denied");
+            return opaque_error(
+                StatusCode::BAD_GATEWAY,
+                format!("secret store lookup failed for entry '{entry_id}': {e}"),
+                "secret unavailable",
+            );
+        }
+    };
+    let message = match base64::engine::general_purpose::STANDARD.decode(&body.message) {
+        Ok(m) => m,
+        Err(_) => {
+            audit_line(&claims.sub, &entry_id, "verify", "denied");
+            return (StatusCode::BAD_REQUEST, "message is not valid base64").into_response();
+        }
+    };
+    let signature = match hex_decode(&body.signature) {
+        Ok(s) => s,
+        Err(_) => {
+            audit_line(&claims.sub, &entry_id, "verify", "denied");
+            return (StatusCode::BAD_REQUEST, "signature is not valid hex").into_response();
+        }
+    };
+
+    // Constant-time: `Hmac::verify_slice` (the `hmac`/`subtle` crates)
+    // compares the computed tag against `signature` without a data-
+    // dependent early return, so a mismatch's *position* never leaks via
+    // timing -- never compare the two byte strings with `==`/a manual loop
+    // here. The outcome is folded into a bare bool before this function
+    // returns anything; the computed digest itself is never retained,
+    // logged, or placed in the response.
+    let valid = Hmac::<Sha256>::new_from_slice(secret.0.as_bytes())
+        .expect("HMAC accepts a key of any length")
+        .chain_update(&message)
+        .verify_slice(&signature)
+        .is_ok();
+
+    audit_line(&claims.sub, &entry_id, "verify", "allowed");
+    Json(VerifyResponse { valid }).into_response()
+}
+
+/// No new dependency for hex decoding: `base64` is already a dependency for
+/// the request's `message` field, and this is a 6-line decoder -- adding a
+/// `hex` crate for one call site would fail the ladder's "can it be a few
+/// lines" rung even though `hex` happens to already be resolved
+/// transitively in `Cargo.lock` (promoting it would still add a new direct
+/// dependency edge for something this short).
+fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
+        .collect()
 }
 
 /// True if any segment of `path`, after fully percent-decoding the path
@@ -742,6 +896,8 @@ async fn proxy_handler(
                     Destination::Range { .. } => Some(raw_range_target(&upstream_path).to_string()),
                     Destination::Host { host, port } => Some(format!("{host}:{port}")),
                     Destination::Tunnel { .. } => None,
+                    // Never reaches a dial step; see the match below.
+                    Destination::Verify { .. } => None,
                 };
                 if let Some(dest) = dest {
                     audit_line(
@@ -787,6 +943,21 @@ async fn proxy_handler(
                 StatusCode::FORBIDDEN,
                 format!(
                     "entry '{}': is a Tunnel destination, not reachable via ordinary HTTP",
+                    entry.id
+                ),
+                "destination not allowed",
+            );
+        }
+        // A `Verify` entry has no upstream at all -- its whole point is
+        // local HMAC computation inside `verify_handler`, which intercepts
+        // it (by route, not by catalog id) before `proxy_handler` is ever
+        // reached for the ordinary `/<id>/<path>` path. Refuse rather than
+        // fall through to a dial attempt against nothing.
+        Destination::Verify { .. } => {
+            return opaque_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "entry '{}': is a Verify destination, not reachable via ordinary HTTP",
                     entry.id
                 ),
                 "destination not allowed",
@@ -1265,5 +1436,424 @@ mod tests {
         // Positive control: an ordinary header untouched by this helper
         // survives.
         assert!(out.contains_key(header::CONTENT_TYPE));
+    }
+}
+
+/// `POST /verify/{entry_id}` tests, built in-process against the real
+/// `Router` (`build_router`) via `tower::ServiceExt::oneshot` -- no real
+/// TCP socket needed (unlike `crates/broker/tests/proxy.rs`'s spawned-
+/// server integration suite), since the handler itself has no upstream to
+/// dial. Exercises the real `AppState`/`KeyRing`/`FileSecretStore`,
+/// nothing mocked.
+#[cfg(test)]
+mod verify_handler_tests {
+    use super::*;
+    use crate::catalog::{Catalog, CredentialId};
+    use crate::token::KeyRing;
+    use axum::body::Body as ReqBody;
+    use axum::http::Request;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn verify_catalog_json(
+        entry_id: &str,
+        secret_name: &str,
+        secret_key: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "entries": [{
+                "id": entry_id,
+                "algorithm": "hmac_sha256",
+                "credential_ref": { "kind": "Secret", "name": secret_name, "key": secret_key }
+            }]
+        })
+    }
+
+    /// Builds a real `Router` over an `AppState` whose only catalog entry
+    /// is a `Verify` entry named "slack-verify", backed by a
+    /// `FileSecretStore` that actually holds `secret` on disk -- the same
+    /// fixture shape `crates/broker/tests/proxy.rs`'s `spawn_broker`/
+    /// `write_upstream_secret` use, just without the TCP listener.
+    async fn test_app_with_verify_entry(secret: &str) -> (Router, KeyRing, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("broker-credentials")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("broker-credentials")
+                .join("slack-signing-secret"),
+            secret,
+        )
+        .unwrap();
+
+        let catalog_json =
+            verify_catalog_json("slack-verify", "broker-credentials", "slack-signing-secret");
+        let catalog = Catalog::from_json(&catalog_json)
+            .unwrap()
+            .into_servable(&[], None)
+            .unwrap();
+        let keyring = KeyRing::generate("k1");
+        let state = Arc::new(AppState {
+            catalog,
+            keyring: keyring.clone(),
+            secrets: Arc::new(FileSecretStore {
+                base_dir: dir.path().to_path_buf(),
+            }),
+            http: hardened_client_builder(&[], None).build().unwrap(),
+            internal_ranges: vec![],
+            api_server: None,
+            resolver: Arc::new(crate::connect::TokioResolver),
+            tunnel_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
+            tunnel_idle_timeout: crate::connect::DEFAULT_IDLE_TIMEOUT,
+            ws_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
+            ws_tls_config: crate::websocket::client_config_with_roots(
+                rustls::RootCertStore::empty(),
+            ),
+        });
+        (build_router(state), keyring, dir)
+    }
+
+    fn hmac_sha256_hex(secret: &str, message: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(message);
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    async fn response_json(resp: Response) -> serde_json::Value {
+        let status = resp.status();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!("response (status {status}) was not JSON: {e}; body: {bytes:?}")
+        })
+    }
+
+    async fn post_verify_response(
+        app: &Router,
+        entry_id: &str,
+        token: &str,
+        message: &[u8],
+        signature_hex: &str,
+    ) -> Response {
+        let body = serde_json::json!({
+            "message": base64::engine::general_purpose::STANDARD.encode(message),
+            "signature": signature_hex,
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/verify/{entry_id}"))
+            .header(HeaderName::from_static(TOKEN_HEADER), token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(ReqBody::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn post_verify(
+        app: &Router,
+        entry_id: &str,
+        token: &str,
+        message: &[u8],
+        signature_hex: &str,
+    ) -> serde_json::Value {
+        response_json(post_verify_response(app, entry_id, token, message, signature_hex).await)
+            .await
+    }
+
+    async fn post_verify_status(
+        app: &Router,
+        entry_id: &str,
+        token: &str,
+        message: &[u8],
+        signature_hex: &str,
+    ) -> StatusCode {
+        post_verify_response(app, entry_id, token, message, signature_hex)
+            .await
+            .status()
+    }
+
+    async fn get_via_ordinary_path(app: &Router, path: &str, token: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(HeaderName::from_static(TOKEN_HEADER), token)
+            .body(ReqBody::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn verify_handler_accepts_a_correct_signature() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let message = b"v0:1700000000:{\"ok\":true}";
+        let sig = hmac_sha256_hex("v0secret", message);
+        let resp = post_verify(&app, "slack-verify", &token, message, &sig).await;
+        assert_eq!(resp["valid"], true);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_a_wrong_signature() {
+        // Positive control is the test above.
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let message = b"v0:1700000000:{\"ok\":true}";
+        let wrong_sig = hmac_sha256_hex("different-secret", message);
+        let resp = post_verify(&app, "slack-verify", &token, message, &wrong_sig).await;
+        assert_eq!(resp["valid"], false);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_a_non_coordinator_workload_token() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "job-123",
+                "user:alice",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let status = post_verify_status(&app, "slack-verify", &token, b"x", "00").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_accepts_a_coordinator_workload_token_as_the_positive_control() {
+        // Positive control for the test above: identical setup, only the
+        // workload claim differs.
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let message = b"x";
+        let sig = hmac_sha256_hex("v0secret", message);
+        let status = post_verify_status(&app, "slack-verify", &token, message, &sig).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_a_token_not_naming_the_entry() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("some-other-entry".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let status = post_verify_status(&app, "slack-verify", &token, b"x", "00").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_a_missing_token() {
+        let (app, _keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(ReqBody::from(
+                serde_json::to_vec(&serde_json::json!({"message": "eA==", "signature": "00"}))
+                    .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_a_non_verify_catalog_entry() {
+        // "anything" has no catalog entry at all here, but a 404 would be
+        // indistinguishable from this -- build a catalog with a Host entry
+        // sharing the id a token might otherwise be minted for, to prove
+        // the *kind* check (not just existence) gates the route.
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::from_json(&serde_json::json!({
+            "entries": [{
+                "id": "not-a-verify-entry",
+                "host": "example.com",
+                "port": 443,
+                "position": "header",
+                "base_url_envs": {}
+            }]
+        }))
+        .unwrap()
+        .into_servable(&[], None)
+        .unwrap();
+        let keyring = KeyRing::generate("k1");
+        let state = Arc::new(AppState {
+            catalog,
+            keyring: keyring.clone(),
+            secrets: Arc::new(FileSecretStore {
+                base_dir: dir.path().to_path_buf(),
+            }),
+            http: hardened_client_builder(&[], None).build().unwrap(),
+            internal_ranges: vec![],
+            api_server: None,
+            resolver: Arc::new(crate::connect::TokioResolver),
+            tunnel_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
+            tunnel_idle_timeout: crate::connect::DEFAULT_IDLE_TIMEOUT,
+            ws_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
+            ws_tls_config: crate::websocket::client_config_with_roots(
+                rustls::RootCertStore::empty(),
+            ),
+        });
+        let app = build_router(state);
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("not-a-verify-entry".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let status = post_verify_status(&app, "not-a-verify-entry", &token, b"x", "00").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_malformed_base64_or_hex() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let bad_base64 = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(HeaderName::from_static(TOKEN_HEADER), &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(ReqBody::from(
+                serde_json::to_vec(
+                    &serde_json::json!({"message": "not-valid-base64!!", "signature": "00"}),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_base64).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let status = post_verify_status(&app, "slack-verify", &token, b"x", "not-hex").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_an_oversized_message() {
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        // The `message` field itself (already base64 text) over the cap --
+        // no need to decode it at all to refuse.
+        let oversized_message_b64 = "a".repeat(MAX_VERIFY_MESSAGE_BYTES + 1);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/verify/slack-verify")
+            .header(HeaderName::from_static(TOKEN_HEADER), &token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(ReqBody::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "message": oversized_message_b64,
+                    "signature": "00",
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_verify_entry_cannot_be_reached_via_the_ordinary_proxy_path() {
+        // Mirrors the existing Tunnel-refusal test's shape: a Verify
+        // entry's id still matches Catalog::route by string, but
+        // proxy_handler's own Destination match refuses to dial it.
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let status = get_via_ordinary_path(&app, "/slack-verify/anything", &token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_secret_never_appears_in_a_verify_response_or_log_line() {
+        // Fail-closed on leakage, not just on the verdict: a correct AND
+        // an incorrect call both get probed, since either path has its own
+        // route through `opaque_error`/`audit_line`.
+        LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        LOG_LINES.get().unwrap().lock().unwrap().clear();
+        let (app, keyring, _dir) = test_app_with_verify_entry("v0-top-secret").await;
+        let token = keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId("slack-verify".into())],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let message = b"v0:1700000000:{}";
+        let sig = hmac_sha256_hex("v0-top-secret", message);
+        let resp = post_verify(&app, "slack-verify", &token, message, &sig).await;
+        assert_eq!(resp["valid"], true);
+        // Also probe the wrong-signature path, which runs the same
+        // HMAC computation.
+        let wrong_sig = hmac_sha256_hex("wrong", message);
+        post_verify(&app, "slack-verify", &token, message, &wrong_sig).await;
+
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
+        assert!(
+            !logged.contains("v0-top-secret"),
+            "secret leaked into a log line"
+        );
+        assert!(
+            !logged.contains(&sig),
+            "the computed digest leaked into a log line"
+        );
     }
 }

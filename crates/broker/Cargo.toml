@@ -10,6 +10,14 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 jsonwebtoken = "9"
 ed25519-dalek = { version = "2", features = ["alloc", "pkcs8", "rand_core"] }
+# Risk 97 gap-closure (docs/specs/2026-10-01-v2-signed-webhook.md):
+# HMAC-SHA256 for the new /verify/{entry_id} route. Both already resolved
+# transitively in Cargo.lock (sha2 0.10.9, hmac 0.12.1, via
+# jsonwebtoken/ed25519-dalek's own graph) -- promoted to direct
+# dependencies the same way webpki-roots/tokio-rustls/http-body-util
+# were promoted for D3; this adds no new Cargo.lock package.
+sha2 = "0.10"
+hmac = "0.12"
 rand = "0.8"
 base64 = "0.22"
 axum = "0.7"
