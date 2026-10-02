@@ -124,6 +124,20 @@ pub async fn authorize_capability(
     authorize_resource(policy, ctx, format!("capability:{capability_name}")).await
 }
 
+/// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
+/// the invoking principal must hold `credential:<id>` (and the channel
+/// ceiling must permit it) for EVERY credential a tool manifest declares,
+/// checked before any Job -- and therefore any broker token -- exists.
+/// Same `authorize()` chokepoint as tool/capability checks, so every
+/// decision, allow or deny, is audited.
+pub async fn authorize_credential(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    credential_id: &str,
+) -> anyhow::Result<bool> {
+    authorize_resource(policy, ctx, format!("credential:{credential_id}")).await
+}
+
 async fn authorize_resource(
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
@@ -517,5 +531,66 @@ mod description_tests {
             registry_tool_description(&tool_with_description("does a thing   ", true)),
             "does a thing. This tool can read files attached to the user's current message."
         );
+    }
+}
+
+#[cfg(test)]
+mod d0_tests {
+    use super::*;
+    use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet};
+    use std::sync::Mutex;
+
+    struct Recording(Mutex<Vec<(String, Option<String>)>>, bool);
+    #[async_trait::async_trait]
+    impl PolicyEngine for Recording {
+        async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+            self.0.lock().unwrap().push((
+                req.resource.0.clone(),
+                req.channel.as_ref().map(|c| c.0.clone()),
+            ));
+            Ok(if self.1 {
+                Decision::Allow
+            } else {
+                Decision::Deny {
+                    reason: "no".into(),
+                }
+            })
+        }
+        async fn effective_grants(
+            &self,
+            _p: kubeclaw_store::PrincipalId,
+        ) -> anyhow::Result<PermissionSet> {
+            Ok(PermissionSet(vec![]))
+        }
+    }
+
+    fn ctx() -> TurnContext {
+        TurnContext {
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan-1".into(),
+            conversation_ref: "conv-1".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_for_the_credential_resource_with_the_channel_and_returns_the_decision() {
+        let allow = Recording(Mutex::new(vec![]), true);
+        assert!(authorize_credential(&allow, &ctx(), "anthropic")
+            .await
+            .unwrap());
+        assert_eq!(
+            allow.0.lock().unwrap()[0],
+            (
+                "credential:anthropic".to_string(),
+                Some("chan-1".to_string())
+            )
+        );
+        // Positive control: the same call is refused when the engine denies.
+        let deny = Recording(Mutex::new(vec![]), false);
+        assert!(!authorize_credential(&deny, &ctx(), "anthropic")
+            .await
+            .unwrap());
     }
 }

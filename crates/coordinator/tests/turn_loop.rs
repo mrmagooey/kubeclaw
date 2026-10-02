@@ -1292,3 +1292,176 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
         "the tool_result the model saw must name the memory kill, got {text:?}"
     );
 }
+
+async fn insert_tool_with_credentials(pool: &PgPool, name: &str, credentials: &[&str]) {
+    let creds: Vec<String> = credentials.iter().map(|s| s.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
+         VALUES ($1, $2, $3, '{}'::jsonb, $4, '{}'::jsonb, 30, false)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("test tool {name}"))
+    .bind(&creds)
+    .execute(pool)
+    .await
+    .expect("insert tool_manifest with credentials");
+}
+
+struct CredScenario {
+    jobs_run: usize,
+    tool_result_is_error: bool,
+    tool_result_text: String,
+    credential_denies: i64,
+    credential_allows: i64,
+}
+
+/// Principal holds `tool:needs_cred`; the tool declares credential
+/// `echo-credentialed`. `grant_credential` additionally grants
+/// `credential:echo-credentialed` (to the user AND the channel ceiling, the
+/// shape `seed-e2e-fixture`'s `grant_resource` writes).
+async fn run_credential_scenario(grant_credential: bool) -> CredScenario {
+    let (pool, _container) = test_pool().await;
+    let user = insert_user(&pool, "dora").await;
+    insert_channel(&pool, "chan-d0").await;
+    insert_tool_with_credentials(&pool, "needs_cred", &["echo-credentialed"]).await;
+    let mut resources = vec!["tool:needs_cred"];
+    if grant_credential {
+        resources.push("credential:echo-credentialed");
+    }
+    for r in &resources {
+        grant_role(&pool, "user", &user.0.to_string(), "invoke", r).await;
+        grant_role(&pool, "channel_instance", "chan-d0", "invoke", r).await;
+    }
+    let conv = load_or_create_conversation(&pool, "chan-d0", "thread-d0")
+        .await
+        .expect("load_or_create");
+
+    let mut canned = HashMap::new();
+    canned.insert(
+        "needs_cred".to_string(),
+        JobResult::Ok(
+            serde_json::json!({"content": [{"type": "text", "text": "ran"}], "isError": false}),
+        ),
+    );
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            StreamEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "needs_cred".to_string(),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".to_string(),
+            },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ],
+    ]);
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(llm),
+        jobs: jobs.clone(),
+        outbound: Arc::new(RecordingSink::default()),
+        builtins: vec![],
+        capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        oidc: None,
+        matrix: None,
+        signed_webhook: None,
+    };
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: user,
+        channel_instance: "chan-d0".to_string(),
+        conversation_ref: "thread-d0".to_string(),
+        turn_id: TurnId("t-d0".to_string()),
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("go".to_string()), Vec::new()),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+
+    let history = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .unwrap()
+        .messages;
+    let tool_result = history
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .expect("a tool-result message was persisted");
+    let block = tool_result.content.get(0).cloned().unwrap_or_default();
+    let count = |verdict: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM authz_audit WHERE principal = $1 \
+                 AND resource = 'credential:echo-credentialed' AND verdict = $2",
+            )
+            .bind(user.0)
+            .bind(verdict)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    CredScenario {
+        jobs_run: jobs.received().len(),
+        tool_result_is_error: block
+            .get("is_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        tool_result_text: block.to_string(),
+        credential_denies: count("deny").await,
+        credential_allows: count("allow").await,
+    }
+}
+
+/// D0 (spec §5). Arch §5.4: "the coordinator refuses to mint a token for a
+/// credential the invoking principal does not hold". Mutation that must
+/// make this fail: make `tools::authorize_credential` return `Ok(true)`.
+#[tokio::test]
+async fn a_tool_job_is_not_run_for_a_credential_the_principal_lacks_control_granted_runs() {
+    // Negative: tool granted, credential NOT granted.
+    let denied = run_credential_scenario(false).await;
+    assert_eq!(
+        denied.jobs_run, 0,
+        "no Job may be created (so no broker token minted) for a credential the principal lacks"
+    );
+    assert!(
+        denied.tool_result_is_error,
+        "the call must fail closed with an isError result"
+    );
+    assert!(
+        denied.tool_result_text.contains("echo-credentialed"),
+        "the error must name the credential id: {}",
+        denied.tool_result_text
+    );
+    assert_eq!(
+        denied.credential_denies, 1,
+        "the denied decision must be audited by authorize()"
+    );
+
+    // Positive control: identical scenario, credential ALSO granted.
+    let granted = run_credential_scenario(true).await;
+    assert_eq!(
+        granted.jobs_run, 1,
+        "with credential:echo-credentialed granted the Job must run"
+    );
+    assert!(!granted.tool_result_is_error);
+    assert_eq!(granted.credential_allows, 1);
+    assert_eq!(granted.credential_denies, 0);
+}

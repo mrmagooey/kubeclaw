@@ -29,7 +29,8 @@ use kubeclaw_store::PrincipalId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tools::{
-    authorize_capability, authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool,
+    authorize_capability, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
+    ToolSource, VisibleTool,
 };
 
 /// An already-resolved turn: `conversation`, `principal`, `channel_instance`
@@ -377,6 +378,24 @@ async fn run_one_tool_call(
             })),
         },
         ToolSource::Registry(manifest) => {
+            // D0 (spec §5): refuse BEFORE any Job is created. Every declared
+            // credential is checked (so every decision is audited); any deny
+            // fails only this tool call with an isError naming the ids.
+            let mut denied_credentials: Vec<&str> = Vec::new();
+            for credential_id in &manifest.credentials {
+                if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
+                    denied_credentials.push(credential_id.as_str());
+                }
+            }
+            if !denied_credentials.is_empty() {
+                return Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": format!(
+                        "tool {name} is not permitted to use credential(s) {} for this principal",
+                        denied_credentials.join(", ")
+                    )}],
+                    "isError": true,
+                }));
+            }
             // A7: caps enforced BEFORE any Job is created -- a breach
             // fails only this tool call with an opaque, model-visible
             // message, never a raw `?`-propagated turn error. A
