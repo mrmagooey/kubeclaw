@@ -120,6 +120,12 @@ fn nonempty(v: &Option<String>) -> bool {
 
 /// Shape rules (spec §4.1), enforced at BOTH mint and verify.
 fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
+    if c.sub.is_empty() {
+        anyhow::bail!("delegation sub must not be empty");
+    }
+    if c.via.is_empty() {
+        anyhow::bail!("delegation via must not be empty");
+    }
     if c.depth < 1 {
         anyhow::bail!("delegation depth must be >= 1");
     }
@@ -512,11 +518,14 @@ impl KeyRing {
         Ok(jsonwebtoken::encode(&header, claims, &encoding_key)?)
     }
 
-    /// Verifies signature, key freshness, expiry and `typ`, fully
-    /// fail-closed: an unknown `kid`, a bad signature, an expired token, or
-    /// `typ != TYP_BROKER` (e.g. an identity token presented here) are all
-    /// `Err`, never a `Claims` with an empty or partial `creds`.
-    pub fn verify(&self, token: &str) -> anyhow::Result<Claims> {
+    /// Shared by every `KeyRing` verifier: resolves the token's `kid` header
+    /// to a verifying key. An unknown `kid`, a missing `kid` or an unusable
+    /// key is `Err` before any signature is checked.
+    ///
+    /// `DecodingKey::from_ed_components` wants the raw 32-byte public key,
+    /// base64url-encoded with no padding (the JWK `"x"` convention for OKP
+    /// keys, RFC 8037), built fresh because `DecodingKey` isn't stored.
+    fn decoding_key(&self, token: &str) -> anyhow::Result<DecodingKey> {
         let header = jsonwebtoken::decode_header(token)?;
         let kid = header
             .kid
@@ -525,14 +534,17 @@ impl KeyRing {
             .verifying_keys
             .get(&kid)
             .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
-
-        // `DecodingKey::from_ed_components` wants the raw 32-byte public key,
-        // base64url-encoded with no padding — the JWK `"x"` convention for
-        // OKP keys (RFC 8037) — built fresh here for the same reason as in
-        // `mint`: `DecodingKey` isn't something a `KeyRing` stores directly.
         let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
-        let decoding_key = DecodingKey::from_ed_components(&x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+        DecodingKey::from_ed_components(&x)
+            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))
+    }
+
+    /// Verifies signature, key freshness, expiry and `typ`, fully
+    /// fail-closed: an unknown `kid`, a bad signature, an expired token, or
+    /// `typ != TYP_BROKER` (e.g. an identity token presented here) are all
+    /// `Err`, never a `Claims` with an empty or partial `creds`.
+    pub fn verify(&self, token: &str) -> anyhow::Result<Claims> {
+        let decoding_key = self.decoding_key(token)?;
 
         // The broker mints and verifies on its own clock — there is no
         // second host's clock skew to tolerate. Leeway would only widen the
@@ -553,17 +565,7 @@ impl KeyRing {
     /// bad signature, expiry, wrong typ are all `Err`, never a `Claims`
     /// built from a token that failed any one of those checks).
     pub fn verify_tunnel(&self, token: &str) -> anyhow::Result<Claims> {
-        let header = jsonwebtoken::decode_header(token)?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
-        let verifying_key_bytes = self
-            .verifying_keys
-            .get(&kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
-        let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
-        let decoding_key = DecodingKey::from_ed_components(&x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+        let decoding_key = self.decoding_key(token)?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.leeway = 0;
         let data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
@@ -596,24 +598,16 @@ impl KeyRing {
     /// Fail-closed on unknown `kid`, signature, expiry, `typ != "delegation"`,
     /// absent/other `aud`, and shape-rule violations.
     pub fn verify_delegation(&self, token: &str) -> anyhow::Result<DelegationClaims> {
-        let header = jsonwebtoken::decode_header(token)?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
-        let verifying_key_bytes = self
-            .verifying_keys
-            .get(&kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
-        let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
-        let decoding_key = DecodingKey::from_ed_components(&x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+        let decoding_key = self.decoding_key(token)?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.leeway = 0;
-        // Two layers. jsonwebtoken validates `aud` only when the claim is
+        // Three layers. jsonwebtoken validates `aud` only when the claim is
         // PRESENT, so `set_audience` is what refuses a present-but-wrong
-        // `aud`; a token with NO `aud` is refused by the required `aud` field
-        // of `DelegationTokenClaims` (a deserialize error), not by this call.
+        // `aud`. A token with NO `aud` is refused by `set_required_spec_claims`
+        // below AND by the required `aud` field of `DelegationTokenClaims`
+        // (a deserialize error), so it stays refused if either ever changes.
         validation.set_audience(&[GATEWAY_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
         let data =
             jsonwebtoken::decode::<DelegationTokenClaims>(token, &decoding_key, &validation)?;
         let w = data.claims;
@@ -1452,30 +1446,41 @@ mod tests {
         );
     }
 
+    /// Isolates `kid`: the token's signature is valid under key material the
+    /// verifier holds, but under a kid it does not know.
     #[test]
-    fn a_delegation_signed_by_an_unknown_kid_is_refused() {
+    fn a_delegation_under_an_unknown_kid_is_refused_even_with_the_right_key_material() {
         let a = KeyRing::generate("k1");
-        let b = KeyRing::generate("k2");
-        let t = b
+        // The very same keypair, filed under a different kid.
+        let renamed =
+            KeyRing::from_json(&a.to_json().unwrap().replace("\"k1\"", "\"k2\"")).unwrap();
+        let t = a
             .mint_delegation(&turn_claims("tool:t"), Duration::from_secs(60))
             .unwrap();
-        assert!(a.verify_delegation(&t).is_err());
-        assert!(b.verify_delegation(&t).is_ok(), "positive control");
+        assert!(
+            a.verify_delegation(&t).is_ok(),
+            "positive control: known kid"
+        );
+        let err = renamed.verify_delegation(&t).unwrap_err().to_string();
+        assert!(err.contains("unknown signing key id"), "got: {err}");
+        // and the reverse: renamed ring's token (kid k2) is unknown to `a`
+        let t2 = renamed
+            .mint_delegation(&turn_claims("tool:t"), Duration::from_secs(60))
+            .unwrap();
+        assert!(renamed.verify_delegation(&t2).is_ok(), "positive control");
+        assert!(a.verify_delegation(&t2).is_err());
     }
 
     /// §4.1 confusion matrix, direction 1: other token types presented to
     /// `verify_delegation`. Each token is correctly signed, has the delegation
     /// wire shape and `aud`, and differs ONLY in `typ`.
-    #[test]
-    fn identity_broker_and_tunnel_typ_are_refused_by_verify_delegation() {
+    fn assert_typ_refused_by_verify_delegation(typ: &str) {
         let ring = KeyRing::generate("k1");
-        for typ in [TYP_IDENTITY, TYP_BROKER, TYP_TUNNEL] {
-            assert!(
-                ring.verify_delegation(&forged(&ring, typ, Some(GATEWAY_AUDIENCE), far_future()))
-                    .is_err(),
-                "typ={typ} must be refused by verify_delegation"
-            );
-        }
+        assert!(
+            ring.verify_delegation(&forged(&ring, typ, Some(GATEWAY_AUDIENCE), far_future()))
+                .is_err(),
+            "typ={typ} must be refused by verify_delegation"
+        );
         assert!(
             ring.verify_delegation(&forged(
                 &ring,
@@ -1488,57 +1493,46 @@ mod tests {
         );
     }
 
-    /// Direction 2: a delegation presented to the broker's `verify`, to
-    /// `verify_tunnel` and to `VerifyingKeyRing::verify_identity`. The `Claims`
-    /// and `IdentityTokenClaims` shapes are forged with `typ="delegation"` so only
-    /// the `typ` check can reject; a REAL delegation token is refused too.
     #[test]
-    fn a_delegation_typ_is_refused_by_broker_verify_tunnel_and_identity_verify() {
+    fn identity_typ_is_refused_by_verify_delegation() {
+        assert_typ_refused_by_verify_delegation(TYP_IDENTITY);
+    }
+
+    #[test]
+    fn broker_typ_is_refused_by_verify_delegation() {
+        assert_typ_refused_by_verify_delegation(TYP_BROKER);
+    }
+
+    #[test]
+    fn tunnel_typ_is_refused_by_verify_delegation() {
+        assert_typ_refused_by_verify_delegation(TYP_TUNNEL);
+    }
+
+    fn real_delegation(ring: &KeyRing) -> String {
+        ring.mint_delegation(&turn_claims("capability:rag"), Duration::from_secs(60))
+            .unwrap()
+    }
+
+    fn forged_as_claims(ring: &KeyRing) -> String {
+        ring.sign(&Claims {
+            sub: "p".into(),
+            workload: "w".into(),
+            creds: vec!["anthropic".into()],
+            exp: far_future(),
+            typ: TYP_DELEGATION.to_string(),
+        })
+        .unwrap()
+    }
+
+    /// Direction 2: a delegation presented to each other verifier. The
+    /// `Claims` / `IdentityTokenClaims` shapes are forged with
+    /// `typ="delegation"` so only the `typ` check can reject; a REAL
+    /// delegation token is refused too. Each keeps a positive control.
+    #[test]
+    fn a_delegation_typ_is_refused_by_broker_verify() {
         let ring = KeyRing::generate("k1");
-        let exp = far_future();
-        let as_claims = ring
-            .sign(&Claims {
-                sub: "p".into(),
-                workload: "w".into(),
-                creds: vec!["anthropic".into()],
-                exp,
-                typ: TYP_DELEGATION.to_string(),
-            })
-            .unwrap();
-        assert!(
-            ring.verify(&as_claims).is_err(),
-            "broker verify must refuse typ=delegation"
-        );
-        assert!(
-            ring.verify_tunnel(&as_claims).is_err(),
-            "verify_tunnel must refuse typ=delegation"
-        );
-        let as_identity = ring
-            .sign(&IdentityTokenClaims {
-                typ: TYP_DELEGATION.to_string(),
-                aud: "rag".into(),
-                sub: "p".into(),
-                channel_instance: "c".into(),
-                conversation_ref: "r".into(),
-                exp,
-            })
-            .unwrap();
-        assert!(ring
-            .verifying_only()
-            .verify_identity(&as_identity, "rag")
-            .is_err());
-        // a real delegation token, every direction
-        let real = ring
-            .mint_delegation(&turn_claims("capability:rag"), Duration::from_secs(60))
-            .unwrap();
-        assert!(ring.verify(&real).is_err());
-        assert!(ring.verify_tunnel(&real).is_err());
-        assert!(ring.verifying_only().verify_identity(&real, "rag").is_err());
-        assert!(ring
-            .verifying_only()
-            .verify_identity(&real, GATEWAY_AUDIENCE)
-            .is_err());
-        // positive controls: each verifier still accepts its own type
+        assert!(ring.verify(&forged_as_claims(&ring)).is_err());
+        assert!(ring.verify(&real_delegation(&ring)).is_err());
         let broker = ring
             .mint(
                 "w",
@@ -1547,7 +1541,14 @@ mod tests {
                 Duration::from_secs(60),
             )
             .unwrap();
-        assert!(ring.verify(&broker).is_ok());
+        assert!(ring.verify(&broker).is_ok(), "positive control");
+    }
+
+    #[test]
+    fn a_delegation_typ_is_refused_by_verify_tunnel() {
+        let ring = KeyRing::generate("k1");
+        assert!(ring.verify_tunnel(&forged_as_claims(&ring)).is_err());
+        assert!(ring.verify_tunnel(&real_delegation(&ring)).is_err());
         let tunnel = ring
             .mint_tunnel(
                 "w",
@@ -1556,10 +1557,187 @@ mod tests {
                 Duration::from_secs(60),
             )
             .unwrap();
-        assert!(ring.verify_tunnel(&tunnel).is_ok());
+        assert!(ring.verify_tunnel(&tunnel).is_ok(), "positive control");
+    }
+
+    #[test]
+    fn a_delegation_typ_is_refused_by_identity_verify() {
+        let ring = KeyRing::generate("k1");
+        let as_identity = ring
+            .sign(&IdentityTokenClaims {
+                typ: TYP_DELEGATION.to_string(),
+                aud: "rag".into(),
+                sub: "p".into(),
+                channel_instance: "c".into(),
+                conversation_ref: "r".into(),
+                exp: far_future(),
+            })
+            .unwrap();
+        let v = ring.verifying_only();
+        assert!(v.verify_identity(&as_identity, "rag").is_err());
+        let real = real_delegation(&ring);
+        assert!(v.verify_identity(&real, "rag").is_err());
+        assert!(v.verify_identity(&real, GATEWAY_AUDIENCE).is_err());
         let ident = ring
             .mint_identity("p", "c", "r", "rag", Duration::from_secs(60))
             .unwrap();
-        assert!(ring.verifying_only().verify_identity(&ident, "rag").is_ok());
+        assert!(v.verify_identity(&ident, "rag").is_ok(), "positive control");
+    }
+
+    #[test]
+    fn mint_refuses_an_empty_sub_or_via() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        assert!(ring.mint_delegation(&turn_claims("tool:t"), ttl).is_ok());
+        let mut c = turn_claims("tool:t");
+        c.sub = String::new();
+        assert!(ring.mint_delegation(&c, ttl).is_err());
+        assert!(ring.mint_delegation(&turn_claims(""), ttl).is_err());
+    }
+
+    /// Wire twin with every shape field free, so a correctly signed token can
+    /// violate exactly one shape rule.
+    #[derive(Serialize, Clone)]
+    struct ShapeWire {
+        typ: &'static str,
+        aud: &'static str,
+        sub: &'static str,
+        via: &'static str,
+        mode: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        channel_instance: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_ref: Option<&'static str>,
+        depth: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        epoch: Option<i32>,
+        exp: i64,
+    }
+
+    fn valid_turn_wire() -> ShapeWire {
+        ShapeWire {
+            typ: TYP_DELEGATION,
+            aud: GATEWAY_AUDIENCE,
+            sub: "s",
+            via: "capability:x",
+            mode: "turn",
+            turn_id: Some("t"),
+            channel_instance: Some("c"),
+            conversation_ref: Some("r"),
+            depth: 1,
+            epoch: None,
+            exp: far_future(),
+        }
+    }
+
+    fn valid_service_wire() -> ShapeWire {
+        ShapeWire {
+            mode: "service",
+            turn_id: None,
+            channel_instance: None,
+            conversation_ref: None,
+            epoch: Some(0),
+            ..valid_turn_wire()
+        }
+    }
+
+    #[test]
+    fn verify_refuses_every_shape_violation_in_a_correctly_signed_token() {
+        let ring = KeyRing::generate("k1");
+        // positive controls: the unmodified wires verify
+        assert!(ring
+            .verify_delegation(&ring.sign(&valid_turn_wire()).unwrap())
+            .is_ok());
+        assert!(ring
+            .verify_delegation(&ring.sign(&valid_service_wire()).unwrap())
+            .is_ok());
+        let cases: Vec<(&str, ShapeWire)> = vec![
+            (
+                "depth 0",
+                ShapeWire {
+                    depth: 0,
+                    ..valid_turn_wire()
+                },
+            ),
+            (
+                "turn without turn_id",
+                ShapeWire {
+                    turn_id: None,
+                    ..valid_turn_wire()
+                },
+            ),
+            (
+                "turn without channel_instance",
+                ShapeWire {
+                    channel_instance: None,
+                    ..valid_turn_wire()
+                },
+            ),
+            (
+                "turn without conversation_ref",
+                ShapeWire {
+                    conversation_ref: None,
+                    ..valid_turn_wire()
+                },
+            ),
+            (
+                "turn with epoch",
+                ShapeWire {
+                    epoch: Some(1),
+                    ..valid_turn_wire()
+                },
+            ),
+            (
+                "service without epoch",
+                ShapeWire {
+                    epoch: None,
+                    ..valid_service_wire()
+                },
+            ),
+            (
+                "service with turn_id",
+                ShapeWire {
+                    turn_id: Some("t"),
+                    ..valid_service_wire()
+                },
+            ),
+            (
+                "service with channel_instance",
+                ShapeWire {
+                    channel_instance: Some("c"),
+                    ..valid_service_wire()
+                },
+            ),
+            (
+                "service with conversation_ref",
+                ShapeWire {
+                    conversation_ref: Some("r"),
+                    ..valid_service_wire()
+                },
+            ),
+            (
+                "empty sub",
+                ShapeWire {
+                    sub: "",
+                    ..valid_turn_wire()
+                },
+            ),
+            (
+                "empty via",
+                ShapeWire {
+                    via: "",
+                    ..valid_turn_wire()
+                },
+            ),
+        ];
+        for (name, wire) in cases {
+            let t = ring.sign(&wire).unwrap();
+            assert!(
+                ring.verify_delegation(&t).is_err(),
+                "{name} must be refused at verify"
+            );
+        }
     }
 }
