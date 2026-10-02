@@ -1737,3 +1737,200 @@ pub fn mint_channel_token_via_cli(
         _pg_pf: pg_pf,
     })
 }
+
+// ---------- Task 6 (signed_webhook, docs/specs/2026-10-01-v2-signed-
+// webhook.md): the fake Slack signer, the local `reference/channel-webhook`
+// process, and reply-polling helpers shared by `signed_webhook.rs`. The
+// vehicle itself is run the same way `channel_http_binary`/
+// `ChannelHttpProcess` already run `reference/channel-http` -- a plain
+// local host process dialing the coordinator through a port-forward, NOT
+// a k8s Deployment -- matching this repo's own established convention for
+// every OTHER adapter that only ever receives a push (an HTTP POST) and
+// has no live external counterpart to dial outbound (channel-irc/
+// channel-matrix are deployed in-cluster only because they must reach a
+// real external Ergo/Conduit server through the broker's tunnel; this
+// adapter has no such requirement). ----------
+
+/// A fixed, e2e-only HMAC secret -- never a real Slack signing secret,
+/// matching every other e2e credential this harness seeds (fake-llm's
+/// token, the Matrix bot's test password).
+pub const E2E_SLACK_SIGNING_SECRET: &str = "e2e-fixture-signing-secret";
+
+pub struct SignedSlackEvent {
+    pub body: Vec<u8>,
+    pub headers: std::collections::HashMap<String, String>,
+}
+
+/// Builds a Slack-Events-API-shaped, genuinely HMAC-signed POST, exactly as
+/// a real Slack app would send one -- the e2e test's whole point is
+/// exercising the REAL coordinator/broker round trip, not a canned
+/// response. Matches the worked example's own `verification_config`
+/// exactly (spec §10): `basestring_template: "v0:{timestamp}:{body}"`,
+/// `signature_header: x-slack-signature`, `signature_prefix: "v0="`,
+/// `timestamp_header: x-slack-request-timestamp`.
+pub fn sign_slack_event(
+    team_id: &str,
+    user: &str,
+    channel: &str,
+    text: &str,
+    event_type: &str,
+    bot_id: Option<&str>,
+    timestamp_offset_secs: i64,
+) -> SignedSlackEvent {
+    let ts = (now_secs() + timestamp_offset_secs).to_string();
+    let mut event = serde_json::json!({
+        "type": event_type, "team_id": team_id,
+        "event": { "type": "message", "user": user, "channel": channel, "text": text }
+    });
+    if let Some(bot_id) = bot_id {
+        event["event"]["bot_id"] = serde_json::json!(bot_id);
+    }
+    let body = serde_json::to_vec(&event).expect("serialising a fixed-shape fixture to JSON");
+    let basestring = format!("v0:{ts}:{}", String::from_utf8_lossy(&body));
+    use hmac::{Hmac, Mac};
+    let sig = Hmac::<sha2::Sha256>::new_from_slice(E2E_SLACK_SIGNING_SECRET.as_bytes())
+        .expect("HMAC accepts a key of any length")
+        .chain_update(basestring.as_bytes())
+        .finalize()
+        .into_bytes();
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("x-slack-request-timestamp".to_string(), ts);
+    headers.insert(
+        "x-slack-signature".to_string(),
+        format!("v0={}", hex::encode(sig)),
+    );
+    SignedSlackEvent { body, headers }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Builds `reference/channel-webhook` for local (non-cluster) execution --
+/// same pattern as `channel_http_binary` above.
+pub fn channel_webhook_binary() -> Result<std::path::PathBuf> {
+    let mut repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    repo_root.pop(); // e2e/ -> repo root
+    let manifest_path = repo_root.join("Cargo.toml");
+    let status = Command::new(env!("CARGO"))
+        .env("CC", "/usr/bin/x86_64-linux-gnu-gcc-14")
+        .args(["build", "-p", "kubeclaw-channel-webhook", "--manifest-path"])
+        .arg(&manifest_path)
+        .status()
+        .context("failed to invoke `cargo build -p kubeclaw-channel-webhook`")?;
+    if !status.success() {
+        bail!("building reference/channel-webhook failed");
+    }
+    let bin = repo_root.join("target/debug/kubeclaw-channel-webhook");
+    if !bin.exists() {
+        bail!("expected reference adapter binary at {bin:?} - did the package name change?");
+    }
+    Ok(bin)
+}
+
+/// A locally-run `reference/channel-webhook` process, killed on drop. Unlike
+/// `ChannelHttpProcess`, this vehicle exposes no `/healthz` route (it has
+/// exactly one route, `POST /webhook` -- Task 6's own minimality
+/// instruction), so readiness is a bare TCP connect retry against its own
+/// listener instead.
+pub struct WebhookProcess {
+    child: std::process::Child,
+    pub http_addr: String,
+}
+
+impl WebhookProcess {
+    pub fn start(
+        binary: &std::path::Path,
+        coordinator_addr: &str,
+        instance_id: &str,
+        credential_file: &std::path::Path,
+    ) -> Result<WebhookProcess> {
+        let http_port = free_port();
+        let http_addr = format!("127.0.0.1:{http_port}");
+        let child = Command::new(binary)
+            .env("KUBECLAW_COORDINATOR_ADDR", coordinator_addr)
+            .env("KUBECLAW_CHANNEL_INSTANCE_ID", instance_id)
+            .env("KUBECLAW_CHANNEL_CREDENTIAL_FILE", credential_file)
+            .env("KUBECLAW_HTTP_BIND", &http_addr)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn reference channel-webhook adapter")?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::net::TcpStream::connect(&http_addr).is_ok() {
+                return Ok(WebhookProcess { child, http_addr });
+            }
+            if Instant::now() >= deadline {
+                bail!("HARNESS_BROKEN: reference channel-webhook adapter never bound {http_addr}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for WebhookProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Polls `message`/`conversation` for the latest assistant reply in
+/// `conversation_ref` -- the same signal `turn.rs`'s own inline query
+/// trusts (go-httpbin/tool-result proofs aside, a non-empty assistant
+/// message in the right conversation is this schema's one durable record
+/// of "a turn actually completed"). Used as the positive control every
+/// refusal test in `signed_webhook.rs` sits alongside.
+pub fn await_reply_in_conversation(conversation_ref: &str, budget: Duration) -> Result<String> {
+    let sql = format!(
+        "SELECT coalesce(m.content->0->>'text', '') FROM message m \
+         JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = '{conversation_ref}' AND m.role = 'assistant' \
+         ORDER BY m.created_at DESC LIMIT 1"
+    );
+    let deadline = Instant::now() + budget;
+    loop {
+        let seen = psql_scalar(&sql)?;
+        if !seen.is_empty() {
+            return Ok(seen);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "no assistant reply ever appeared in conversation {conversation_ref:?} within {budget:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Count of assistant replies ever recorded in `conversation_ref` --
+/// `0` if the conversation was never even created (every refused
+/// `signed_webhook` delivery stops before `load_or_create_conversation`
+/// runs, so this is also the right "no reply" signal for a refusal that
+/// never got as far as creating a conversation row at all).
+pub fn count_replies_in_conversation(conversation_ref: &str) -> Result<usize> {
+    let sql = format!(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = '{conversation_ref}' AND m.role = 'assistant'"
+    );
+    psql_scalar(&sql)?
+        .parse::<usize>()
+        .context("parsing a reply count back from psql")
+}
+
+/// Settles for `settle`, then asserts no assistant reply ever appeared in
+/// `conversation_ref` -- the negative counterpart to
+/// `await_reply_in_conversation`, used by every `signed_webhook.rs`
+/// refusal case.
+pub fn assert_no_reply_in_conversation(conversation_ref: &str, settle: Duration) -> Result<()> {
+    std::thread::sleep(settle);
+    let n = count_replies_in_conversation(conversation_ref)?;
+    if n != 0 {
+        bail!("expected no assistant reply in conversation {conversation_ref:?}, found {n}");
+    }
+    Ok(())
+}

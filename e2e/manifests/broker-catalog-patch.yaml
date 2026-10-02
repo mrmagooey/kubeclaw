@@ -120,6 +120,19 @@
 # value, matching this file's own existing `matrix-client`/`matrix-verify`
 # pattern (two ids, one shared secret, split by authorization scope rather
 # than by value).
+#
+# Task 6 (signed_webhook, docs/specs/2026-10-01-v2-signed-webhook.md): `e2e-slack-verify`
+# is a `Destination::Verify` entry (V14's fourth, destination-less catalog
+# shape) -- no `host`/`port`/`scheme`, just an `algorithm` and a
+# `credential_ref`, naming a NEW key (`slack-signing-secret`) on the SAME
+# shared `broker-credentials` Secret rather than reusing `matrix-bot-token`,
+# matching this feature's own threat model of "one secret per real
+# install" (unlike `matrix-client`/`matrix-verify`'s deliberate one-secret-
+# two-scopes split above). The key's value is a fixed, e2e-only test
+# string (`support::E2E_SLACK_SIGNING_SECRET`), seeded by the e2e test
+# itself via the same `kubectl patch secret broker-credentials --type=merge`
+# pattern `matrix.rs`/docs/PROJECT-STATE.md's Matrix runbook already use
+# for `matrix-bot-token` -- never baked into this static manifest.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -137,6 +150,7 @@ data:
         { "id": "oidc-token", "host": "dex.kubeclaw-e2e.svc.cluster.local", "port": 5556, "scheme": "http", "position": { "type": "body", "field": "client_secret" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "oidc-client-secret" } },
         { "id": "matrix-client", "host": "conduit.kubeclaw-e2e.svc.cluster.local", "port": 6167, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "matrix-bot-token" } },
         { "id": "matrix-verify", "host": "conduit.kubeclaw-e2e.svc.cluster.local", "port": 6167, "scheme": "http", "position": "header", "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "matrix-bot-token" } },
+        { "id": "e2e-slack-verify", "algorithm": "hmac_sha256", "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "slack-signing-secret" } },
         { "id": "tunnel-echo", "tunnel_host": "192.168.58.11", "tunnel_port": 9000 },
         { "id": "tunnel-postgres-ip", "tunnel_host": "10.100.200.10", "tunnel_port": 5432 },
         { "id": "tunnel-postgres-host", "tunnel_host": "postgres.kubeclaw-e2e.svc.cluster.local", "tunnel_port": 5432 },

@@ -125,6 +125,20 @@ spec:
             # simply never wires a verifier and must still start.
             - name: KUBECLAW_BROKER_MATRIX_VERIFY_URL
               value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443/matrix-verify"
+            # Task 6 (signed_webhook, docs/specs/2026-10-01-v2-signed-
+            # webhook.md): wires `SignedWebhookVerifier` (crates/
+            # coordinator/src/auth/signed_webhook.rs) against the broker's
+            # bare base URL, NOT a catalog-id-suffixed path like
+            # `KUBECLAW_BROKER_MATRIX_VERIFY_URL` above -- `entry_id`
+            # (`channel_instance.verification_credential`) varies per
+            # channel INSTANCE, unlike Matrix's one fixed `matrix-verify`
+            # id, so it cannot be baked into this URL and is appended by
+            # the verifier itself at call time (`POST /verify/{entry_id}`).
+            # Optional in `CoordinatorConfig::from_env` (config.rs): a
+            # deployment with no `signed_webhook` channel configured simply
+            # never wires a verifier and must still start.
+            - name: KUBECLAW_BROKER_VERIFY_BASE_URL
+              value: "http://broker.kubeclaw-e2e.svc.cluster.local:8443"
             - name: KUBECLAW_DATABASE_URL
               valueFrom:
                 secretKeyRef:
