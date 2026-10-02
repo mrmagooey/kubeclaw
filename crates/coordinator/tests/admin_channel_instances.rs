@@ -883,6 +883,145 @@ async fn put_without_verification_fields_on_a_signed_webhook_instance_is_rejecte
     );
 }
 
+/// Quality review finding #2: a whitespace-only value satisfies the
+/// schema's `minLength: 1` (the schema can't express "not just
+/// whitespace"), so without the route-level fix it would count as
+/// "present" and sail past the V15 required-fields check -- failing much
+/// later (a catalog-drift warning, or a verify-time refusal) instead of
+/// here, at PUT time. Covers both fields independently (either one being
+/// whitespace-only must trip the same 400), with the brief's own
+/// `put_channel_instance_with_both_fields_succeeds_for_a_signed_webhook_type`
+/// test standing as this test's positive control (a real, non-blank pair
+/// succeeds).
+#[tokio::test]
+async fn a_whitespace_only_verification_field_counts_as_missing_on_a_signed_webhook_type() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-sw-blank", "correct-horse-battery-21").await;
+    seed_signed_webhook_channel_manifest(&pool, "slack").await;
+
+    let blank_credential = client
+        .put(format!(
+            "http://{addr}/admin/channel-instances/slack-blank-cred"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "slack-blank-cred", "type": "slack", "config": {},
+            "verification_credential": "   ", "verification_namespace": "T1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blank_credential.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "a whitespace-only verification_credential must count as missing"
+    );
+
+    let blank_namespace = client
+        .put(format!(
+            "http://{addr}/admin/channel-instances/slack-blank-ns"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "slack-blank-ns", "type": "slack", "config": {},
+            "verification_credential": "real-secret-id", "verification_namespace": "\t\n"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blank_namespace.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "a whitespace-only verification_namespace must count as missing"
+    );
+}
+
+/// Quality review finding #3: both new refusal arms (the V15 "both
+/// required" 400, and the V20 duplicate-credential 409) must log, matching
+/// this crate's "log every refusal" convention
+/// (`channel_token_routes.rs::mint_channel_token_route`) -- Debug-escaped
+/// fields, admin principal, never a secret (the credential logged here is
+/// a catalog entry id, not the signing secret itself, which never reaches
+/// the coordinator at all).
+#[tokio::test]
+async fn both_new_refusal_arms_log_the_admin_and_the_relevant_fields() {
+    let (pool, addr, client, token, _c) =
+        setup("ci-admin-sw-reflog", "correct-horse-battery-22").await;
+    seed_signed_webhook_channel_manifest(&pool, "slack").await;
+
+    let log_buf = shared_log_buf();
+    let start = log_buf.lock().unwrap().len();
+
+    let missing_fields = client
+        .put(format!(
+            "http://{addr}/admin/channel-instances/slack-reflog-1"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "slack-reflog-1", "type": "slack", "config": {},
+            "verification_credential": "reflog-secret"
+            // verification_namespace deliberately omitted
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_fields.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let log_text_1 = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start..].to_vec()).unwrap()
+    };
+    assert!(
+        log_text_1.contains("admin=")
+            && log_text_1.contains("slack-reflog-1")
+            && log_text_1.contains("reflog-secret")
+            && log_text_1.contains("refused"),
+        "the V15 400 refusal must log the admin, the instance id, and the \
+         credential (a catalog entry id, not a secret): {log_text_1}"
+    );
+
+    client
+        .put(format!(
+            "http://{addr}/admin/channel-instances/slack-reflog-2"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "slack-reflog-2", "type": "slack", "config": {},
+            "verification_credential": "shared-reflog-secret", "verification_namespace": "T1"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let start2 = log_buf.lock().unwrap().len();
+    let duplicate = client
+        .put(format!(
+            "http://{addr}/admin/channel-instances/slack-reflog-3"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "id": "slack-reflog-3", "type": "slack", "config": {},
+            "verification_credential": "shared-reflog-secret", "verification_namespace": "T2"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
+
+    let log_text_2 = {
+        let buf = log_buf.lock().unwrap();
+        String::from_utf8(buf[start2..].to_vec()).unwrap()
+    };
+    assert!(
+        log_text_2.contains("admin=")
+            && log_text_2.contains("slack-reflog-3")
+            && log_text_2.contains("shared-reflog-secret")
+            && log_text_2.contains("refused"),
+        "the V20 409 refusal must log the admin, the instance id, and the \
+         credential: {log_text_2}"
+    );
+}
+
 /// GET and LIST must never carry a credential or hash field. Explicit key
 /// assertion (not just "credential absent"): guards against a differently
 /// named leak too. Mutation that must make this fail (m2): add
