@@ -64,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
         idempotency_key: "stub-1".to_string(),
         ts: 0,
         signed_payload: Vec::new(),
+        signed_request: None,
     };
 
     let (tx, rx) = mpsc::channel::<ChannelMsg>(4);

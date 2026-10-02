@@ -29,6 +29,11 @@ message Register {
   Features features = 4;
 }
 
+message SignedRequest {
+  bytes body = 1;
+  map<string, string> headers = 2;  // header names already lower-cased by the adapter
+}
+
 message Inbound {
   string conversation_ref = 1;
   string native_identity = 2;
@@ -38,6 +43,7 @@ message Inbound {
   string idempotency_key = 6;
   int64 ts = 7;
   bytes signed_payload = 8;
+  SignedRequest signed_request = 9;   // new, additive (proto3 field addition is wire-compatible)
 }
 
 message Ack {

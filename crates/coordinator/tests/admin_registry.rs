@@ -1197,3 +1197,72 @@ async fn putting_a_brokered_channel_naming_a_tunnel_entry_is_400_control_a_host_
         "control: the same channel type naming a Host entry instead must succeed"
     );
 }
+
+/// Risk 97 gap-closure, Task 2 step 5: `basestring_template`'s placeholder
+/// restriction is semantic, not expressible in `manifest-channel.schema.json`
+/// (the schema only checks `minLength: 1`) -- so it must be enforced in
+/// `validate_channel_manifest` itself. A template naming an unrecognised
+/// placeholder is refused with 400 naming the bad placeholder; the same
+/// manifest with only `{timestamp}`/`{body}` succeeds (positive control).
+/// Mutation that must make this fail: delete the
+/// `validate_basestring_template` call from `validate_channel_manifest`.
+#[tokio::test]
+async fn putting_a_signed_webhook_channel_with_an_unknown_placeholder_is_400_control_recognised_placeholders_are_201(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:channels").await;
+    let addr = spawn_admin_server(pool.clone(), tunnel_catalog()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let verification_config = |basestring_template: &str| {
+        serde_json::json!({
+            "signature_header": "x-slack-signature",
+            "signature_prefix": "v0=",
+            "timestamp_header": "x-slack-request-timestamp",
+            "basestring_template": basestring_template,
+            "max_skew_secs": 300,
+            "identity": { "subject_pointer": "/event/user", "namespace_pointer": "/team_id" },
+            "text_pointer": "/event/text",
+            "conversation_pointer": "/event/channel"
+        })
+    };
+
+    let bad = client
+        .put(format!("http://{addr}/admin/registry/channels/slack"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "slack", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-slack@sha256:{REAL_DIGEST}"),
+            "credential_mode": "local", "verification": "signed_webhook", "allowed_entries": [],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024},
+            "verification_config": verification_config("v0:{secret}:{body}")
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        bad.status(),
+        400,
+        "an unrecognised basestring_template placeholder must be refused"
+    );
+    let body = bad.text().await.unwrap();
+    assert!(
+        body.contains("secret"),
+        "the 400 body must name the offending placeholder, got: {body}"
+    );
+
+    let good = client
+        .put(format!("http://{addr}/admin/registry/channels/slack"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "type": "slack", "image": format!("ghcr.io/kubeclaw/kubeclaw-channel-slack@sha256:{REAL_DIGEST}"),
+            "credential_mode": "local", "verification": "signed_webhook", "allowed_entries": [],
+            "features": {"streaming": false, "attachments": false, "threads": false, "reactions": false, "max_message_bytes": 1024},
+            "verification_config": verification_config("v0:{timestamp}:{body}")
+        }))
+        .send().await.unwrap();
+    assert_eq!(
+        good.status(),
+        201,
+        "control: only recognised placeholders ({{timestamp}}/{{body}}) must succeed"
+    );
+}

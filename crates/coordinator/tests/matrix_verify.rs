@@ -252,6 +252,7 @@ fn matrix_inbound(event_id: &str, idempotency_key: &str) -> Inbound {
         idempotency_key: idempotency_key.to_string(),
         ts: 0,
         signed_payload: event_id.as_bytes().to_vec(),
+        signed_request: None,
     }
 }
 

@@ -8,7 +8,7 @@
     "type": { "type": "string", "pattern": "^[a-z0-9-]+$" },
     "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
     "credential_mode": { "enum": ["brokered", "local"] },
-    "verification": { "enum": ["none", "oidc_jwt", "matrix_event"] },
+    "verification": { "enum": ["none", "oidc_jwt", "matrix_event", "signed_webhook"] },
     "allowed_entries": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
@@ -26,6 +26,63 @@
         "reactions": { "type": "boolean" },
         "max_message_bytes": { "type": "integer", "minimum": 1 }
       }
+    },
+    "verification_config": {
+      "type": "object",
+      "required": ["signature_header", "timestamp_header", "basestring_template",
+                   "identity", "text_pointer", "conversation_pointer"],
+      "additionalProperties": false,
+      "properties": {
+        "signature_header": { "type": "string", "minLength": 1 },
+        "signature_prefix": { "type": "string", "default": "" },
+        "timestamp_header": { "type": "string", "minLength": 1 },
+        "basestring_template": { "type": "string", "minLength": 1 },
+        "max_skew_secs": { "type": "integer", "minimum": 1, "maximum": 900, "default": 300 },
+        "identity": {
+          "type": "object",
+          "required": ["subject_pointer", "namespace_pointer"],
+          "additionalProperties": false,
+          "properties": {
+            "subject_pointer": { "type": "string", "pattern": "^/" },
+            "namespace_pointer": { "type": "string", "pattern": "^/" }
+          }
+        },
+        "text_pointer": { "type": "string", "pattern": "^/" },
+        "conversation_pointer": { "type": "string", "pattern": "^/" },
+        "thread_pointer": { "type": "string", "pattern": "^/" },
+        "guards": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "require_equals": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "object",
+                "required": ["pointer", "value"],
+                "additionalProperties": false,
+                "properties": {
+                  "pointer": { "type": "string", "pattern": "^/" },
+                  "value": { "type": "string" }
+                }
+              }
+            },
+            "require_present": {
+              "type": "array",
+              "default": [],
+              "items": { "type": "string", "pattern": "^/" }
+            },
+            "require_absent": {
+              "type": "array",
+              "default": [],
+              "items": { "type": "string", "pattern": "^/" }
+            }
+          }
+        }
+      }
     }
-  }
+  },
+  "if": { "properties": { "verification": { "const": "signed_webhook" } } },
+  "then": { "required": ["verification_config"] },
+  "else": { "not": { "required": ["verification_config"] } }
 }

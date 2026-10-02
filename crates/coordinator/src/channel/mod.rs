@@ -1031,6 +1031,7 @@ mod dedupe_key_tests {
             idempotency_key: idempotency_key.to_string(),
             ts: 0,
             signed_payload: signed_payload.to_vec(),
+            signed_request: None,
         }
     }
 

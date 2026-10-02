@@ -666,6 +666,7 @@ async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back()
             idempotency_key: "k1".to_string(),
             ts: 0,
             signed_payload: vec![],
+            signed_request: None,
         })),
     })
     .await
@@ -757,6 +758,7 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
             idempotency_key: "k1".to_string(),
             ts: 0,
             signed_payload: vec![],
+            signed_request: None,
         })),
     })
     .await
@@ -857,6 +859,7 @@ async fn a_panicking_turn_still_delivers_a_terminal_message_instead_of_hanging()
             idempotency_key: "k1".to_string(),
             ts: 0,
             signed_payload: vec![],
+            signed_request: None,
         })),
     })
     .await
@@ -922,6 +925,7 @@ fn test_inbound(native_identity: &str, signed_payload: Vec<u8>) -> Inbound {
         idempotency_key: "k1".to_string(),
         ts: 0,
         signed_payload,
+        signed_request: None,
     }
 }
 
@@ -1245,6 +1249,7 @@ async fn a_none_channel_with_empty_signed_payload_completes_a_turn() {
             idempotency_key: "k1".to_string(),
             ts: 0,
             signed_payload: vec![],
+            signed_request: None,
         })),
     })
     .await
@@ -1370,6 +1375,7 @@ async fn a_non_streaming_channel_receives_no_chunks_only_a_final_end() {
             idempotency_key: "k1".to_string(),
             ts: 0,
             signed_payload: vec![],
+            signed_request: None,
         })),
     })
     .await
@@ -1446,6 +1452,7 @@ async fn a_streaming_channel_still_receives_its_chunks() {
             idempotency_key: "k1".to_string(),
             ts: 0,
             signed_payload: vec![],
+            signed_request: None,
         })),
     })
     .await
@@ -1495,6 +1502,7 @@ fn dedupe_test_inbound(
         idempotency_key: idempotency_key.to_string(),
         ts: 0,
         signed_payload,
+        signed_request: None,
     }
 }
 

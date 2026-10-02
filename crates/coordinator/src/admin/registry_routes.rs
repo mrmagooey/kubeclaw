@@ -315,6 +315,31 @@ pub async fn delete_capability_route(
 
 // ---------- channels ----------
 
+/// The ONLY two placeholders `basestring_template` may contain -- any
+/// other `{...}` substring is an operator typo the schema cannot catch
+/// (it validates shape, not template semantics) and must be rejected at
+/// write time, not discovered the first time a real webhook arrives and
+/// every signature mismatches.
+fn validate_basestring_template(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            return Err(format!(
+                "basestring_template {template:?} has an unterminated '{{' with no matching '}}'"
+            ));
+        };
+        let placeholder = &rest[open + 1..open + close];
+        if placeholder != "timestamp" && placeholder != "body" {
+            return Err(format!(
+                "basestring_template {template:?} names unknown placeholder {{{placeholder}}}; \
+                 only {{timestamp}} and {{body}} are recognised"
+            ));
+        }
+        rest = &rest[open + close + 1..];
+    }
+    Ok(())
+}
+
 fn validate_channel_manifest(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
@@ -327,6 +352,19 @@ fn validate_channel_manifest(
             "{:?} uses the reserved 'kubeclaw' namespace",
             manifest.type_
         ));
+    }
+    if manifest.verification == "signed_webhook" {
+        // The schema already guarantees verification_config/basestring_template
+        // are present and non-empty by this point (manifest-channel.schema.json's
+        // if/then/else + verification_config.required) -- this checks the one
+        // thing shape validation cannot: template placeholder semantics.
+        let template = manifest
+            .verification_config
+            .as_ref()
+            .and_then(|c| c.get("basestring_template"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default();
+        validate_basestring_template(template)?;
     }
     // channel_manifest carries no `credentials` column (0003_registry.sql) --
     // there is nothing for unknown_credential_ids to check here. B4:
@@ -466,5 +504,33 @@ pub async fn delete_channel_route(
         Ok(false) => Err(StatusCode::NOT_FOUND),
         Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(StatusCode::CONFLICT),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod validate_basestring_template_tests {
+    use super::validate_basestring_template;
+
+    #[test]
+    fn a_template_with_only_recognised_placeholders_is_accepted() {
+        assert!(validate_basestring_template("v0:{timestamp}:{body}").is_ok());
+    }
+
+    #[test]
+    fn a_template_naming_an_unrecognised_placeholder_is_rejected() {
+        let err = validate_basestring_template("{secret}:{body}").unwrap_err();
+        assert!(err.contains("secret"));
+    }
+
+    #[test]
+    fn a_template_with_an_unterminated_brace_is_rejected() {
+        assert!(validate_basestring_template("v0:{timestamp:{body}").is_err());
+    }
+
+    #[test]
+    fn a_template_with_no_placeholders_at_all_is_accepted() {
+        // Positive control: this function only rejects UNRECOGNISED
+        // placeholders, not the absence of any.
+        assert!(validate_basestring_template("constant-string").is_ok());
     }
 }

@@ -7,6 +7,8 @@
   "properties": {
     "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
     "type": { "type": "string", "pattern": "^[a-z0-9-]+$" },
-    "config": { "type": "object" }
+    "config": { "type": "object" },
+    "verification_credential": { "type": "string", "minLength": 1 },
+    "verification_namespace": { "type": "string", "minLength": 1 }
   }
 }

@@ -204,6 +204,7 @@ pub fn to_inbound(m: &MatrixMessage) -> Inbound {
         idempotency_key: m.event_id.clone(),
         ts: m.ts_ms,
         signed_payload: m.event_id.clone().into_bytes(),
+        signed_request: None,
     }
 }
 

@@ -2360,6 +2360,7 @@ pub fn inbound_from_privmsg(
         idempotency_key: idempotency_key_for(&line.tags, instance_id, fallback_seq),
         ts: 0,
         signed_payload: vec![],
+        signed_request: None,
     })
 }
 
