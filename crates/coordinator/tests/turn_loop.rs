@@ -1320,15 +1320,13 @@ struct CredScenario {
 /// `echo-credentialed`. `grant_credential` additionally grants
 /// `credential:echo-credentialed` (to the user AND the channel ceiling, the
 /// shape `seed-e2e-fixture`'s `grant_resource` writes).
-async fn run_credential_scenario(grant_credential: bool) -> CredScenario {
+async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
     let (pool, _container) = test_pool().await;
     let user = insert_user(&pool, "dora").await;
     insert_channel(&pool, "chan-d0").await;
-    insert_tool_with_credentials(&pool, "needs_cred", &["echo-credentialed"]).await;
-    let mut resources = vec!["tool:needs_cred"];
-    if grant_credential {
-        resources.push("credential:echo-credentialed");
-    }
+    insert_tool_with_credentials(&pool, "needs_cred", declared).await;
+    let mut resources = vec!["tool:needs_cred".to_string()];
+    resources.extend(granted.iter().map(|c| format!("credential:{c}")));
     for r in &resources {
         grant_role(&pool, "user", &user.0.to_string(), "invoke", r).await;
         grant_role(&pool, "channel_instance", "chan-d0", "invoke", r).await;
@@ -1404,29 +1402,47 @@ async fn run_credential_scenario(grant_credential: bool) -> CredScenario {
         .find(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
         .expect("a tool-result message was persisted");
     let block = tool_result.content.get(0).cloned().unwrap_or_default();
-    let count = |verdict: &'static str| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM authz_audit WHERE principal = $1 \
-                 AND resource = 'credential:echo-credentialed' AND verdict = $2",
-            )
-            .bind(user.0)
-            .bind(verdict)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
-    };
-    CredScenario {
+    let audit = sqlx::query_as::<_, (String, String)>(
+        "SELECT resource, verdict FROM authz_audit WHERE principal = $1 \
+         AND resource LIKE 'credential:%' ORDER BY resource, verdict",
+    )
+    .bind(user.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    MultiScenario {
         jobs_run: jobs.received().len(),
         tool_result_is_error: block
             .get("is_error")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         tool_result_text: block.to_string(),
-        credential_denies: count("deny").await,
-        credential_allows: count("allow").await,
+        audit,
+    }
+}
+
+struct MultiScenario {
+    jobs_run: usize,
+    tool_result_is_error: bool,
+    tool_result_text: String,
+    /// (resource, verdict) for every `credential:*` authz_audit row.
+    audit: Vec<(String, String)>,
+}
+
+async fn run_credential_scenario(grant_credential: bool) -> CredScenario {
+    let granted: &[&str] = if grant_credential {
+        &["echo-credentialed"]
+    } else {
+        &[]
+    };
+    let m = run_credentials(&["echo-credentialed"], granted).await;
+    let n = |v: &str| m.audit.iter().filter(|(_, x)| x == v).count() as i64;
+    CredScenario {
+        jobs_run: m.jobs_run,
+        tool_result_is_error: m.tool_result_is_error,
+        credential_denies: n("deny"),
+        credential_allows: n("allow"),
+        tool_result_text: m.tool_result_text,
     }
 }
 
@@ -1464,4 +1480,83 @@ async fn a_tool_job_is_not_run_for_a_credential_the_principal_lacks_control_gran
     assert!(!granted.tool_result_is_error);
     assert_eq!(granted.credential_allows, 1);
     assert_eq!(granted.credential_denies, 0);
+}
+
+/// D0 fix round: every declared credential is checked and audited, and the
+/// error names exactly the denied ids. Mutations that must fail this test:
+/// break after the first deny; check only `credentials[0]`.
+#[tokio::test]
+async fn every_declared_credential_is_checked_audited_and_the_denied_ones_named() {
+    // Held: cred-a, cred-c. Missing: cred-b (middle one).
+    let one_missing = run_credentials(&["cred-a", "cred-b", "cred-c"], &["cred-a", "cred-c"]).await;
+    assert_eq!(one_missing.jobs_run, 0);
+    assert!(one_missing.tool_result_is_error);
+    assert!(
+        one_missing.tool_result_text.contains("cred-b"),
+        "{}",
+        one_missing.tool_result_text
+    );
+    assert!(
+        !one_missing.tool_result_text.contains("cred-a"),
+        "{}",
+        one_missing.tool_result_text
+    );
+    assert!(
+        !one_missing.tool_result_text.contains("cred-c"),
+        "{}",
+        one_missing.tool_result_text
+    );
+    let row = |r: &str, v: &str| (format!("credential:{r}"), v.to_string());
+    assert_eq!(
+        one_missing.audit,
+        vec![
+            row("cred-a", "allow"),
+            row("cred-b", "deny"),
+            row("cred-c", "allow")
+        ]
+    );
+
+    // Two missing (first and last), middle held: both named, held one not.
+    let two_missing = run_credentials(&["cred-a", "cred-b", "cred-c"], &["cred-b"]).await;
+    assert_eq!(two_missing.jobs_run, 0);
+    assert!(two_missing.tool_result_is_error);
+    assert!(
+        two_missing.tool_result_text.contains("cred-a"),
+        "{}",
+        two_missing.tool_result_text
+    );
+    assert!(
+        two_missing.tool_result_text.contains("cred-c"),
+        "{}",
+        two_missing.tool_result_text
+    );
+    assert!(
+        !two_missing.tool_result_text.contains("cred-b"),
+        "{}",
+        two_missing.tool_result_text
+    );
+    assert_eq!(
+        two_missing.audit,
+        vec![
+            row("cred-a", "deny"),
+            row("cred-b", "allow"),
+            row("cred-c", "deny")
+        ]
+    );
+
+    // Positive control: all held -> Job runs, three allows.
+    let all = run_credentials(
+        &["cred-a", "cred-b", "cred-c"],
+        &["cred-a", "cred-b", "cred-c"],
+    )
+    .await;
+    assert_eq!(all.jobs_run, 1);
+    assert!(!all.tool_result_is_error);
+    assert_eq!(all.audit.len(), 3);
+    assert!(all.audit.iter().all(|(_, v)| v == "allow"));
+
+    // Minor: a duplicated declared id is audited once.
+    let dup = run_credentials(&["cred-a", "cred-a"], &["cred-a"]).await;
+    assert_eq!(dup.jobs_run, 1);
+    assert_eq!(dup.audit, vec![row("cred-a", "allow")]);
 }

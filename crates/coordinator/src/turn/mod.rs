@@ -382,7 +382,10 @@ async fn run_one_tool_call(
             // credential is checked (so every decision is audited); any deny
             // fails only this tool call with an isError naming the ids.
             let mut denied_credentials: Vec<&str> = Vec::new();
-            for credential_id in &manifest.credentials {
+            let mut declared: Vec<&String> = manifest.credentials.iter().collect();
+            declared.sort();
+            declared.dedup(); // a duplicated id must not double-audit
+            for credential_id in declared {
                 if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
                     denied_credentials.push(credential_id.as_str());
                 }
