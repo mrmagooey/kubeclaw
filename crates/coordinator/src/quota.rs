@@ -12,6 +12,7 @@ pub enum QuotaKind {
     ToolInvocation,
     ScheduleCreate,
     ScheduleFire,
+    LlmCall,
 }
 
 impl QuotaKind {
@@ -21,13 +22,15 @@ impl QuotaKind {
             QuotaKind::ToolInvocation => "tool_invocation",
             QuotaKind::ScheduleCreate => "schedule_create",
             QuotaKind::ScheduleFire => "schedule_fire",
+            QuotaKind::LlmCall => "llm_call",
         }
     }
 
     /// The admin surface's own reverse of `as_str` (S3-T1, quota
     /// administration): every string `quota_bucket.kind`'s CHECK constraint
-    /// accepts (`0007_quota_kind_schedule.sql`), so an operator can
-    /// provision a bucket for any of the four kinds this process actually
+    /// accepts (`0007_quota_kind_schedule.sql`, widened by
+    /// `0025_workload_gateway.sql`), so an operator can
+    /// provision a bucket for any of the five kinds this process actually
     /// consumes (`turn/mod.rs`, `schedule/mod.rs`), not just the two named
     /// in the original M2a spec text. `None` for anything else -- the admin
     /// route maps that to 400, never silently falling back to a default
@@ -38,6 +41,7 @@ impl QuotaKind {
             "tool_invocation" => Some(QuotaKind::ToolInvocation),
             "schedule_create" => Some(QuotaKind::ScheduleCreate),
             "schedule_fire" => Some(QuotaKind::ScheduleFire),
+            "llm_call" => Some(QuotaKind::LlmCall),
             _ => None,
         }
     }
@@ -464,6 +468,15 @@ pub async fn list_buckets(pool: &PgPool) -> anyhow::Result<Vec<QuotaBucketRow>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_call_round_trips_through_as_str_and_parse() {
+        assert_eq!(QuotaKind::LlmCall.as_str(), "llm_call");
+        assert_eq!(QuotaKind::parse("llm_call"), Some(QuotaKind::LlmCall));
+        // positive control: the pre-existing kinds still round-trip
+        assert_eq!(QuotaKind::parse("llm_turn"), Some(QuotaKind::LlmTurn));
+        assert_eq!(QuotaKind::parse("nope"), None);
+    }
 
     #[test]
     fn quota_kind_parse_round_trips_every_variant_and_rejects_unknown_strings() {

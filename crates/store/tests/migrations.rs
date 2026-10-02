@@ -1511,3 +1511,272 @@ async fn channel_instance_verification_credential_idx_rejects_duplicates_and_all
         "a second instance naming an already-claimed verification_credential must violate the partial unique index"
     );
 }
+
+/// Migration 0025 (D9): every role that already grants ANY `tool:`/
+/// `capability:` invoke gets `invoke llm:messages`, one NOTICE per seeded
+/// role; a role with only `admin:users` (or only a `read`, or only a
+/// `credential:` invoke) is NOT seeded. Mutation that must make this fail:
+/// drop the `p.verb = 'invoke'` or the `LIKE` filter in the migration's DO block.
+#[tokio::test]
+async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capability_invoke() {
+    let (url, _container) = test_database_url().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .unwrap();
+
+    // Bring the schema to 0024 first so the roles below are "pre-existing".
+    let mut up_to_0024 = sqlx::migrate!("./migrations");
+    up_to_0024.migrations = up_to_0024
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 24)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    up_to_0024
+        .run(&pool)
+        .await
+        .expect("migrations through 0024");
+
+    async fn role_with(pool: &PgPool, name: &str, verb: &str, resource: &str) -> uuid::Uuid {
+        let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO role (name) VALUES ($1) RETURNING id")
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(verb)
+            .bind(resource)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+    let r_tool = role_with(&pool, "r-tool", "invoke", "tool:echo").await;
+    let r_cap = role_with(&pool, "r-cap", "invoke", "capability:rag").await;
+    let r_wild = role_with(&pool, "r-wild", "invoke", "tool:*").await;
+    let r_admin = role_with(&pool, "r-admin", "admin", "admin:users").await;
+    let r_read = role_with(&pool, "r-read", "read", "tool:echo").await;
+    let r_cred = role_with(&pool, "r-cred", "invoke", "credential:anthropic").await;
+
+    let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(CapturingWriter(log_buf.clone()))
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    run_migrations(&pool)
+        .await
+        .expect("migration 0025 applies on a populated database");
+    drop(guard);
+    let log = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+
+    let has_llm = |role: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM role_permission WHERE role_id = $1 \
+                 AND verb = 'invoke' AND resource = 'llm:messages')",
+            )
+            .bind(role)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    for seeded in [r_tool, r_cap, r_wild] {
+        assert!(
+            has_llm(seeded).await,
+            "a role with a tool:/capability: invoke must be seeded"
+        );
+    }
+    for not_seeded in [r_admin, r_read, r_cred] {
+        assert!(
+            !has_llm(not_seeded).await,
+            "a role without a tool:/capability: invoke must NOT be seeded"
+        );
+    }
+    // One NOTICE per seeded role (positive control: capture is live).
+    for name in ["r-tool", "r-cap", "r-wild"] {
+        assert!(
+            log.contains(&format!("D9: granted invoke llm:messages to role {name}")),
+            "missing NOTICE for {name}: {log}"
+        );
+    }
+    for name in ["r-admin", "r-read", "r-cred"] {
+        assert!(
+            !log.contains(&format!("to role {name}")),
+            "unexpected NOTICE for {name}: {log}"
+        );
+    }
+    // The empty `unverified-ceiling` role (0023) stays empty.
+    let ceiling_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM role_permission rp JOIN role r ON r.id = rp.role_id WHERE r.name = 'unverified-ceiling'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ceiling_rows, 0);
+}
+
+/// Migration 0025: DB-level defence in depth for service principals.
+#[tokio::test]
+async fn migration_0025_service_principal_checks_and_triggers_refuse_human_auth_rows() {
+    let (pool, _container) = test_pool().await;
+
+    // Positive control: a well-formed service principal is accepted.
+    let svc: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:rag', 'service') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("a well-formed service principal must insert");
+    let epoch: i32 = sqlx::query_scalar(r#"SELECT token_epoch FROM "user" WHERE id = $1"#)
+        .bind(svc)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(epoch, 0, "token_epoch defaults to 0");
+
+    // A service principal with a password hash violates user_service_no_password.
+    let with_pw = sqlx::query(
+        r#"INSERT INTO "user" (username, kind, password_hash) VALUES ('svc:pw', 'service', 'x')"#,
+    )
+    .execute(&pool)
+    .await;
+    assert!(with_pw.is_err());
+    // Malformed names violate user_service_name.
+    for bad in ["svc:Bad-Name", "svc:", "nosvc"] {
+        let r = sqlx::query(r#"INSERT INTO "user" (username, kind) VALUES ($1, 'service')"#)
+            .bind(bad)
+            .execute(&pool)
+            .await;
+        assert!(r.is_err(), "{bad:?} must be refused for kind=service");
+    }
+    // kind outside the enum is refused.
+    assert!(
+        sqlx::query(r#"INSERT INTO "user" (username, kind) VALUES ('x1', 'robot')"#)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // identity / group_member triggers: refused for the service principal ...
+    let human: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('hank') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let ident_svc = sqlx::query(
+        "INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c', 's1', $1)",
+    )
+    .bind(svc)
+    .execute(&pool)
+    .await;
+    let err = ident_svc.expect_err("identity row for a service principal must be refused");
+    assert!(
+        err.to_string()
+            .contains("service principals cannot have identity rows"),
+        "{err}"
+    );
+    // ... and accepted for a human (positive control).
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c', 's2', $1)")
+        .bind(human)
+        .execute(&pool)
+        .await
+        .expect("identity row for a human must still insert");
+
+    let group: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('g1') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let gm_svc = sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)")
+        .bind(group)
+        .bind(svc)
+        .execute(&pool)
+        .await;
+    let err = gm_svc.expect_err("group_member row for a service principal must be refused");
+    assert!(
+        err.to_string()
+            .contains("service principals cannot have group_member rows"),
+        "{err}"
+    );
+    sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)")
+        .bind(group)
+        .bind(human)
+        .execute(&pool)
+        .await
+        .expect("group_member row for a human must still insert");
+}
+
+/// Migration 0025: `uses` defaults, `authz_audit.via` is nullable, and the
+/// quota CHECK was widened to `llm_call` without losing the old kinds.
+#[tokio::test]
+async fn migration_0025_adds_uses_via_and_the_llm_call_quota_kind() {
+    let (pool, _container) = test_pool().await;
+    let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
+         VALUES ('t1', $1, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false)",
+    )
+    .bind(format!("ghcr.io/x/t1@sha256:{digest}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let uses: serde_json::Value =
+        sqlx::query_scalar("SELECT uses FROM tool_manifest WHERE name = 't1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(uses, serde_json::json!({"llm": false, "capabilities": []}));
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
+         VALUES ('c1', $1, 'http://c1:8080/mcp', '{}', '{}')",
+    )
+    .bind(format!("ghcr.io/x/c1@sha256:{digest}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cuses: serde_json::Value =
+        sqlx::query_scalar("SELECT uses FROM capability_manifest WHERE name = 'c1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(cuses, serde_json::json!({"llm": false, "capabilities": []}));
+
+    // via is nullable: an old-style audit insert (no `via`) still works.
+    sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) VALUES (NULL, 'invoke', 'tool:x', 'deny', 'r')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let via: Option<String> = sqlx::query_scalar("SELECT via FROM authz_audit LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(via, None);
+
+    // quota kinds: llm_call accepted (positive), an unknown kind still refused,
+    // and a pre-existing kind (llm_turn) still accepted.
+    let user: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('q') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for kind in ["llm_call", "llm_turn"] {
+        sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, $2, 1, 1, 0)")
+            .bind(user)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("kind {kind} must be accepted: {e}"));
+    }
+    assert!(sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'bogus', 1, 1, 0)")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .is_err());
+}

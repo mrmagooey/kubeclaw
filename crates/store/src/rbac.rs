@@ -1251,6 +1251,16 @@ mod tests {
     use argon2::PasswordVerifier;
 
     #[test]
+    fn llm_resource_strings_are_valid_only_with_a_name() {
+        assert!(valid_resource_string("llm:messages"));
+        assert!(valid_resource_string("llm:*"));
+        assert!(
+            !valid_resource_string("llm"),
+            "a bare `llm` (the decision log's spelling) is not a valid grant"
+        );
+    }
+
+    #[test]
     fn valid_username_accepts_lowercase_alnum_dash_dot_underscore_and_rejects_everything_else() {
         assert!(valid_username("alice"));
         assert!(valid_username("alice_2"));
