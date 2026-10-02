@@ -378,6 +378,8 @@ error in §4.12 and **no later step runs**:
 2. Extract the token from `x-api-key` and/or `x-kubeclaw-delegation`; both
    present and different → 400; neither → 401.
 3. `verify_delegation` (§4.1) → 401 on any failure.
+3a. Request-shape validation for the endpoint (§4.8 for `/v1/messages`, §4.9
+   for `/mcp`) → 400. Cheap, in-memory, before any DB work.
 4. `depth ≤ max_depth` → else 403 `depth_exceeded`. For `/mcp tools/call` the
    callee's token will be `depth+1`, so additionally require `depth <
    max_depth` (§4.9).
@@ -426,9 +428,8 @@ dropped with it.
 
 ### 4.8 `POST /v1/messages`
 
-Request validation is cheap and runs right after §4.7 step 3, **before** any
-DB work (step 10 performs it for `/v1/messages`; a failure is the 400 below):
-body must parse as a JSON object; `model` a string in
+Request validation is §4.7 step 3a — after token verification, **before** any
+DB work; a failure is the 400 below. The body must parse as a JSON object; `model` a string in
 `gateway.allowed_models` else 400 `model_not_allowed`; `max_tokens` an
 integer ≤ `gateway.max_tokens_cap` (absent or larger → 400
 `invalid_request_error`); `messages` an array. No other inspection: the body
