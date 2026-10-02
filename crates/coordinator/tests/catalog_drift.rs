@@ -2,12 +2,13 @@
 //! (crates/coordinator/src/admin/catalog_drift.rs): a real (testcontainers)
 //! Postgres with registered manifests, and an in-process `Catalog`.
 
-use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination};
+use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, SecretRef};
 use kubeclaw_coordinator::admin::catalog_drift::{
     find_catalog_drift, log_catalog_drift, DriftedCredential,
 };
 use kubeclaw_store::registry::{
-    put_capability, put_channel, put_tool, CapabilityManifest, ChannelManifest, ToolManifest,
+    put_capability, put_channel, put_channel_instance, put_tool, CapabilityManifest,
+    ChannelManifest, ToolManifest,
 };
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -98,6 +99,70 @@ fn catalog_with(ids: &[&str]) -> Catalog {
 }
 
 const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// A catalog holding exactly one `Destination::Verify` entry named `id` --
+/// the "real Verify entry" shape the drift check's new reference-site scan
+/// must treat as clean. `credential_ref: Some(..)` because the Verify
+/// `oneOf` arm's schema requires it (§4.5); content is irrelevant here,
+/// only `Destination::Verify`'s variant tag is checked.
+fn verify_only_catalog_with_id(id: &str) -> Catalog {
+    Catalog {
+        entries: vec![CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Verify {
+                algorithm: "hmac_sha256".to_string(),
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: Default::default(),
+            credential_ref: Some(SecretRef {
+                kind: "Secret".to_string(),
+                name: "slack-signing-secret".to_string(),
+                key: "secret".to_string(),
+            }),
+        }],
+    }
+}
+
+/// Registers a `signed_webhook`-typed channel manifest named `type_` (the
+/// FK `channel_instance.type` needs a row to exist) and one channel
+/// instance naming `credential_id` as its `verification_credential`. Bypasses
+/// the admin HTTP route entirely (direct `put_channel`/`put_channel_instance`
+/// calls) -- the store layer itself places no constraint on what
+/// `verification_credential` names, by design (that's the admin route's and
+/// this drift check's job), so this helper can seed any triple a test needs,
+/// including a dangling or wrong-kind one.
+async fn seed_channel_instance_with_verification_credential(
+    pool: &PgPool,
+    instance_id: &str,
+    credential_id: &str,
+) {
+    put_channel(
+        pool,
+        &ChannelManifest {
+            type_: "slack".to_string(),
+            image: format!("ghcr.io/kubeclaw/slack@sha256:{REAL_DIGEST}"),
+            credential_mode: "brokered".to_string(),
+            verification: "signed_webhook".to_string(),
+            features: serde_json::json!({}),
+            allowed_entries: vec![],
+            verification_config: Some(serde_json::json!({})),
+        },
+    )
+    .await
+    .unwrap();
+    put_channel_instance(
+        pool,
+        instance_id,
+        "slack",
+        &serde_json::json!({}),
+        Some(credential_id),
+        Some("T1"),
+    )
+    .await
+    .unwrap();
+}
 
 /// Positive control (no drift) and the property under test (drift on both
 /// a tool and a capability) in one test, so the empty-result case cannot
@@ -225,6 +290,66 @@ async fn find_catalog_drift_reports_a_channel_allowed_entries_id_absent_from_the
             name: "signal".to_string(),
             credential_id: "stale-entry".to_string(),
         }]
+    );
+}
+
+/// Risk 97 gap-closure, 4th reference-site scan: a channel_instance's
+/// `verification_credential` naming no catalog entry at all is flagged.
+#[tokio::test]
+async fn find_catalog_drift_flags_a_verification_credential_with_no_catalog_entry() {
+    let (pool, _c) = test_pool().await;
+
+    seed_channel_instance_with_verification_credential(&pool, "slack-1", "ghost-secret").await;
+
+    let drifted = find_catalog_drift(&pool, &Catalog { entries: vec![] })
+        .await
+        .unwrap();
+    assert!(
+        drifted
+            .iter()
+            .any(|d| d.kind == "channel_instance_verification"
+                && d.name == "slack-1"
+                && d.credential_id == "ghost-secret"),
+        "a verification_credential with no catalog entry must be flagged: {drifted:?}"
+    );
+}
+
+/// A `verification_credential` that DOES resolve in the catalog, but to a
+/// non-`Verify` entry (e.g. a real `Host` entry whose id happens to
+/// collide), is flagged just the same -- the entry existing is not enough;
+/// it must be the right kind, or `/verify/{entry_id}` would 403 it later.
+#[tokio::test]
+async fn find_catalog_drift_flags_a_verification_credential_naming_a_non_verify_entry() {
+    let (pool, _c) = test_pool().await;
+
+    seed_channel_instance_with_verification_credential(&pool, "slack-1", "anthropic").await;
+
+    let drifted = find_catalog_drift(&pool, &catalog_with(&["anthropic"]))
+        .await
+        .unwrap();
+    assert!(
+        drifted
+            .iter()
+            .any(|d| d.kind == "channel_instance_verification" && d.name == "slack-1"),
+        "a verification_credential naming a real but non-Verify entry must be flagged: {drifted:?}"
+    );
+}
+
+/// Positive control for both tests above: a `verification_credential`
+/// naming a real `Verify`-kind entry is clean.
+#[tokio::test]
+async fn find_catalog_drift_is_clean_for_a_verification_credential_naming_a_real_verify_entry() {
+    let (pool, _c) = test_pool().await;
+
+    seed_channel_instance_with_verification_credential(&pool, "slack-1", "slack-verify").await;
+
+    let catalog = verify_only_catalog_with_id("slack-verify");
+    let drifted = find_catalog_drift(&pool, &catalog).await.unwrap();
+    assert!(
+        !drifted
+            .iter()
+            .any(|d| d.kind == "channel_instance_verification"),
+        "a verification_credential naming a real Verify entry must not be flagged: {drifted:?}"
     );
 }
 

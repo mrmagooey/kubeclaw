@@ -8,7 +8,7 @@
 //! capability stays visible and its broker call is refused (no secret is
 //! ever exposed either way).
 
-use kubeclaw_broker::Catalog;
+use kubeclaw_broker::{Catalog, Destination};
 use sqlx::PgPool;
 
 /// One registered manifest's reference to a credential id the currently
@@ -20,23 +20,30 @@ pub struct DriftedCredential {
     pub credential_id: String,
 }
 
-/// Queries every `tool_manifest`/`capability_manifest` row and every
-/// `channel_manifest` row's `allowed_entries` (B10) and returns every
-/// `(kind, name, credential_id)` triple whose `credential_id` is not
-/// present in `catalog`. Pure query + compare, no logging -- kept separate
-/// from `log_catalog_drift` so a test can assert on the data without
-/// capturing `tracing` output.
+/// Queries every `tool_manifest`/`capability_manifest` row, every
+/// `channel_manifest` row's `allowed_entries` (B10), AND (risk 97
+/// gap-closure) every `channel_instance` row's `verification_credential` --
+/// returning every `(kind, name, credential_id)` triple whose
+/// `credential_id` either has no entry in `catalog` at all, OR (
+/// `verification_credential` only) names an entry that exists but is NOT
+/// `Verify`-kind. The latter case is new: an operator could otherwise
+/// point `verification_credential` at a real `Host`/`Range`/`Tunnel`
+/// entry id that happens to collide, which would make `/verify/{entry_id}`
+/// 403 (not a Verify entry) at the worst possible time -- the first real
+/// signed webhook delivery, instead of at startup. Pure query + compare,
+/// no logging -- kept separate from `log_catalog_drift` so a test can
+/// assert on the data without capturing `tracing` output.
 pub async fn find_catalog_drift(
     pool: &PgPool,
     catalog: &Catalog,
 ) -> anyhow::Result<Vec<DriftedCredential>> {
-    let known: std::collections::HashSet<&str> =
-        catalog.entries.iter().map(|e| e.id.as_str()).collect();
+    let known: std::collections::HashMap<&str, &kubeclaw_broker::CatalogEntry> =
+        catalog.entries.iter().map(|e| (e.id.as_str(), e)).collect();
 
     let mut drifted = Vec::new();
     for tool in kubeclaw_store::registry::list_tools(pool).await? {
         for credential_id in &tool.credentials {
-            if !known.contains(credential_id.as_str()) {
+            if !known.contains_key(credential_id.as_str()) {
                 drifted.push(DriftedCredential {
                     kind: "tool",
                     name: tool.name.clone(),
@@ -47,7 +54,7 @@ pub async fn find_catalog_drift(
     }
     for capability in kubeclaw_store::registry::list_capabilities(pool).await? {
         for credential_id in &capability.credentials {
-            if !known.contains(credential_id.as_str()) {
+            if !known.contains_key(credential_id.as_str()) {
                 drifted.push(DriftedCredential {
                     kind: "capability",
                     name: capability.name.clone(),
@@ -58,10 +65,24 @@ pub async fn find_catalog_drift(
     }
     for channel in kubeclaw_store::registry::list_channels(pool).await? {
         for credential_id in &channel.allowed_entries {
-            if !known.contains(credential_id.as_str()) {
+            if !known.contains_key(credential_id.as_str()) {
                 drifted.push(DriftedCredential {
                     kind: "channel",
                     name: channel.type_.clone(),
+                    credential_id: credential_id.clone(),
+                });
+            }
+        }
+    }
+    for instance in kubeclaw_store::registry::list_channel_instances(pool).await? {
+        if let Some(credential_id) = &instance.verification_credential {
+            let is_verify_entry = known
+                .get(credential_id.as_str())
+                .is_some_and(|e| matches!(e.destination, Destination::Verify { .. }));
+            if !is_verify_entry {
+                drifted.push(DriftedCredential {
+                    kind: "channel_instance_verification",
+                    name: instance.id.clone(),
                     credential_id: credential_id.clone(),
                 });
             }

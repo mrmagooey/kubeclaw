@@ -527,6 +527,20 @@ impl std::error::Error for ScheduleInUse {}
 /// exists -- two concurrent PUTs of a brand-new id must not both decide
 /// "Created" and mint two different credentials while only one row
 /// survives.
+///
+/// R-SW4: `verification_credential`/`verification_namespace` are
+/// overwritten UNCONDITIONALLY on every call, create or update -- exactly
+/// like `config`, a PUT here is a full replace, never a partial patch.
+/// Passing `None` for either on an UPDATE always clears whatever secret
+/// was stored, even if the previous row had one. This is safe only
+/// because the one caller, `channel_instance_routes::put_channel_instance_route`,
+/// refuses the request with 400 before ever reaching this function
+/// whenever the instance's channel type has `verification ==
+/// "signed_webhook"` and either field is absent from the request body --
+/// so a PUT that would silently clear a working signing secret on a
+/// signed_webhook instance can never reach here. Any future caller that
+/// bypasses that route must preserve the same invariant itself, or
+/// re-fetch and re-pass the existing values rather than passing `None`.
 pub async fn put_channel_instance(
     pool: &PgPool,
     id: &str,

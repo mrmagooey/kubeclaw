@@ -27,12 +27,15 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 }
 
 /// Validates the PUT body against the rewritten schema (Task 11, A2) and
-/// checks the URL id matches the body's own `id`. Returns `(type_,
-/// config)` -- the two fields `put_channel_instance` actually needs.
+/// checks the URL id matches the body's own `id`. Returns the five fields
+/// `put_channel_instance` needs -- as of risk 97 gap-closure that includes
+/// the two new, optional `verification_credential`/`verification_namespace`
+/// strings (schema: both `minLength: 1` when present, so an empty string
+/// never slips through as "present").
 fn validate_put_body(
     url_id: &str,
     body: &serde_json::Value,
-) -> Result<(String, serde_json::Value), String> {
+) -> Result<(String, serde_json::Value, Option<String>, Option<String>), String> {
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
     let body_id = body["id"]
         .as_str()
@@ -47,7 +50,14 @@ fn validate_put_body(
         .ok_or_else(|| "missing type".to_string())?
         .to_string();
     let config = body["config"].clone();
-    Ok((type_, config))
+    let verification_credential = body["verification_credential"].as_str().map(str::to_string);
+    let verification_namespace = body["verification_namespace"].as_str().map(str::to_string);
+    Ok((
+        type_,
+        config,
+        verification_credential,
+        verification_namespace,
+    ))
 }
 
 /// `true` iff `e`'s root cause is `channel_instance.type`'s foreign-key
@@ -65,6 +75,18 @@ fn is_unknown_type(e: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
+/// `true` iff `e`'s root cause is the new partial unique index on
+/// `channel_instance.verification_credential` (migration 0024, V20) -- i.e.
+/// this PUT named a signing secret another channel_instance already uses.
+/// Same shape as `is_unknown_type`'s FK-violation check above, one SQLSTATE
+/// different (23505, not 23503).
+fn is_duplicate_verification_credential(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .map(|db| db.code().as_deref() == Some("23505"))
+        .unwrap_or(false)
+}
+
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -78,14 +100,41 @@ pub async fn put_channel_instance_route(
         .await
         .map_err(no_body)?;
 
-    let (type_, config) =
+    let (type_, config, verification_credential, verification_namespace) =
         validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
-    // ponytail: verification_credential/verification_namespace are always
-    // None here -- Task 1 (store/policy foundation) only; the admin write
-    // path threading them from the request body (and requiring them when
-    // the type's manifest is signed_webhook) is Task 2/4.
-    match registry::put_channel_instance(&state.pool, &id, &type_, &config, None, None).await {
+    // V15: whenever this instance's TYPE declares signed_webhook
+    // verification, both new fields are mandatory -- the schema cannot
+    // express this cross-table rule (it would need a join against
+    // channel_manifest), so it is checked here, against whichever manifest
+    // is actually live right now. An unknown type falls through this check
+    // (manifest is None) and is instead caught below by `is_unknown_type`.
+    let manifest = registry::get_channel(&state.pool, &type_)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if let Some(manifest) = &manifest {
+        if manifest.verification == "signed_webhook"
+            && (verification_credential.is_none() || verification_namespace.is_none())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "channel type uses signed_webhook verification; both verification_credential \
+                 and verification_namespace are required"
+                    .to_string(),
+            ));
+        }
+    }
+
+    match registry::put_channel_instance(
+        &state.pool,
+        &id,
+        &type_,
+        &config,
+        verification_credential.as_deref(),
+        verification_namespace.as_deref(),
+    )
+    .await
+    {
         Ok(ChannelInstancePutOutcome::Created { credential }) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
@@ -113,6 +162,10 @@ pub async fn put_channel_instance_route(
         Err(e) if is_unknown_type(&e) => Err((
             StatusCode::BAD_REQUEST,
             format!("unknown channel type {type_:?}: no channel_manifest row"),
+        )),
+        Err(e) if is_duplicate_verification_credential(&e) => Err((
+            StatusCode::CONFLICT,
+            "verification_credential is already bound to a different channel instance".to_string(),
         )),
         Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
     }
