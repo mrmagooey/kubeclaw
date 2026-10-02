@@ -114,7 +114,7 @@ pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
 /// smuggle in an extra credential.
 ///
 /// T13(i), second gate: independent of the registration-time check
-/// (`admin::validation::tunnel_credential_ids`, Task 5). Every
+/// (`admin::validation::tunnel_or_verify_credential_ids`, Task 5). Every
 /// `tool.credentials` id must resolve to a catalog entry that is NOT a
 /// `Destination::Tunnel` -- a tool must never be minted a token naming one,
 /// however its row reached the database (a row that predates Task 5's
@@ -126,7 +126,7 @@ pub(crate) const TOOL_TOKEN_MOUNT_PATH: &str = "/var/run/kubeclaw/token";
 /// never be minted naming one.
 ///
 /// Deliberately a small, self-contained check here rather than a call out
-/// to `admin::validation::tunnel_credential_ids` (which classifies the same
+/// to `admin::validation::tunnel_or_verify_credential_ids` (which classifies the same
 /// property): that module is private to `admin`, so reusing it would mean
 /// widening admin's own internals into a public surface for a dispatch
 /// concern that has nothing to do with the HTTP admin layer. More

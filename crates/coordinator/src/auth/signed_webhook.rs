@@ -81,6 +81,12 @@ pub enum SignedWebhookReject {
     HeadersTooLarge,
     MissingHeader(String),
     NotJson,
+    /// The timestamp header's value could not even be parsed as an integer
+    /// -- distinct from `Skew` (a value that parsed fine but landed outside
+    /// `max_skew_secs`). A malformed value is a different failure mode (a
+    /// broken/misconfigured adapter, not a replay or a slow delivery) and
+    /// deserves its own audit reason rather than being folded into `skew`.
+    BadTimestamp,
     Skew,
     ConfigInvalid(String),
     NamespaceMismatch,
@@ -101,6 +107,7 @@ impl SignedWebhookReject {
             Self::HeadersTooLarge => "headers_too_large",
             Self::MissingHeader(_) => "missing_header",
             Self::NotJson => "not_json",
+            Self::BadTimestamp => "bad_timestamp",
             Self::Skew => "skew",
             Self::ConfigInvalid(_) => "config_invalid",
             Self::NamespaceMismatch => "namespace_mismatch",
@@ -381,6 +388,15 @@ fn get_header_ci<'a>(
     }
 }
 
+/// Parses the raw timestamp header value as a decimal integer, mapping a
+/// parse failure to `BadTimestamp` -- kept as its own small function (not
+/// inlined at the call site) so the "malformed" and "parsed but
+/// out-of-window" (`Skew`, checked separately by the caller) failure modes
+/// are each exercised by their own direct unit test below.
+fn parse_timestamp(raw: &str) -> Result<i64, SignedWebhookReject> {
+    raw.parse().map_err(|_| SignedWebhookReject::BadTimestamp)
+}
+
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -464,7 +480,7 @@ pub async fn verify_signed_webhook(
         .strip_prefix(config.signature_prefix.as_str())
         .ok_or(SignedWebhookReject::SignatureInvalid)?;
 
-    let ts: i64 = timestamp.parse().map_err(|_| SignedWebhookReject::Skew)?;
+    let ts: i64 = parse_timestamp(timestamp)?;
     if now_secs().abs_diff(ts) > config.max_skew_secs as u64 {
         return Err(SignedWebhookReject::Skew);
     }
@@ -699,6 +715,28 @@ mod pure_logic_tests {
             "U1"
         );
     }
+
+    // ---- final review fix (minor finding): BadTimestamp vs Skew ----
+
+    #[test]
+    fn parse_timestamp_rejects_a_non_numeric_value_as_bad_timestamp_not_skew() {
+        // Mutation that must make this fail: map the parse error to `Skew`
+        // instead of `BadTimestamp`.
+        assert!(matches!(
+            parse_timestamp("not-a-number"),
+            Err(SignedWebhookReject::BadTimestamp)
+        ));
+        assert!(matches!(
+            parse_timestamp(""),
+            Err(SignedWebhookReject::BadTimestamp)
+        ));
+    }
+
+    #[test]
+    fn parse_timestamp_accepts_a_valid_decimal_integer() {
+        // Positive control for the test above.
+        assert_eq!(parse_timestamp("1700000000").unwrap(), 1_700_000_000);
+    }
 }
 
 #[cfg(test)]
@@ -713,6 +751,7 @@ mod reject_reason_tests {
             SignedWebhookReject::HeadersTooLarge.reason(),
             SignedWebhookReject::MissingHeader("x".into()).reason(),
             SignedWebhookReject::NotJson.reason(),
+            SignedWebhookReject::BadTimestamp.reason(),
             SignedWebhookReject::Skew.reason(),
             SignedWebhookReject::ConfigInvalid("x".into()).reason(),
             SignedWebhookReject::NamespaceMismatch.reason(),

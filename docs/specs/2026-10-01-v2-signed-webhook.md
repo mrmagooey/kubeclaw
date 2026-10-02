@@ -314,9 +314,14 @@ closed (refusal), never silently misattributes.
 ### 4.8 Audit reasons (structured `tracing::error!` field, matching every existing scheme — no new DB table)
 
 `body_too_large`, `too_many_headers`, `headers_too_large`, `missing_header`,
-`not_json`, `skew`, `config_invalid`, `namespace_mismatch`, `guard`,
-`attachments_not_supported`, `missing_pointer`, `pointer_not_string`,
+`not_json`, `bad_timestamp`, `skew`, `config_invalid`, `namespace_mismatch`,
+`guard`, `attachments_not_supported`, `missing_pointer`, `pointer_not_string`,
 `conversation_mismatch`, `broker_verify_failed`, `signature_invalid`.
+
+Final-review fix: `bad_timestamp` is distinct from `skew` -- the timestamp
+header's value failing to parse as an integer at all (`bad_timestamp`) is a
+different failure mode than a value that parsed fine but landed outside
+`max_skew_secs` (`skew`, a genuine stale/replayed delivery or clock drift).
 
 ## 5. The verification pipeline (coordinator)
 
@@ -336,7 +341,9 @@ order (V22):
 4. **Required headers present:** `signature_header`/`timestamp_header`
    missing from `signed_request.headers` ⇒ `MissingHeader`; signature value
    not prefixed by `signature_prefix` ⇒ `SignatureInvalid`.
-5. **Timestamp skew:** `|now_secs() - timestamp| > max_skew_secs` ⇒ `Skew`.
+5. **Timestamp skew:** the timestamp header value failing to parse as an
+   integer ⇒ `BadTimestamp`; once parsed, `|now_secs() - timestamp| >
+   max_skew_secs` ⇒ `Skew`.
 6. **JSON parse:** body isn't valid JSON ⇒ `NotJson`.
 7. **Namespace pin:** extracted `namespace_pointer` value ≠ the instance's
    `verification_namespace` ⇒ `NamespaceMismatch`.

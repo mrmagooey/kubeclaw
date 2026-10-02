@@ -140,6 +140,43 @@ fn catalog_with_a_tunnel_entry() -> Catalog {
     }
 }
 
+/// Risk 97 gap-closure, same shape as `catalog_with_a_tunnel_entry` above:
+/// an ordinary `Host` entry (`echo-passthrough`) and one
+/// `Destination::Verify` entry (`slack-verify`) -- a verify secret is
+/// destination-less (pure local HMAC computation, no upstream to dial) and
+/// exists solely for the broker's own `POST /verify/:entry_id`; a
+/// tool/capability manifest naming it must be refused at registration,
+/// exactly like a tunnel entry.
+fn catalog_with_a_verify_entry() -> Catalog {
+    Catalog {
+        entries: vec![
+            CatalogEntry {
+                websocket: false,
+                id: "slack-verify".to_string(),
+                destination: Destination::Verify {
+                    algorithm: "hmac_sha256".to_string(),
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+            CatalogEntry {
+                websocket: false,
+                id: "echo-passthrough".to_string(),
+                destination: Destination::Host {
+                    host: "example.com".to_string(),
+                    port: 443,
+                },
+                scheme: Default::default(),
+                position: CredentialPosition::Header,
+                base_url_envs: Default::default(),
+                credential_ref: None,
+            },
+        ],
+    }
+}
+
 async fn spawn_admin_server(pool: PgPool, catalog: Catalog) -> std::net::SocketAddr {
     let state = Arc::new(AdminState::new(
         Arc::new(LocalAuthenticator::new(pool.clone())),
@@ -493,8 +530,9 @@ async fn putting_a_tool_with_an_unknown_credential_id_is_400_control_a_known_id_
 /// TYP_TUNNEL requirement (Task 3) already makes a tool holding one
 /// structurally unreachable at connect time, but this catches the
 /// mismatch at the operator-facing registration surface instead. Mutation
-/// that must make this fail: delete the `validation::tunnel_credential_ids`
-/// check in `validate_tool_manifest`.
+/// that must make this fail: delete the
+/// `validation::tunnel_or_verify_credential_ids` check in
+/// `validate_tool_manifest`.
 #[tokio::test]
 async fn putting_a_tool_with_a_tunnel_credential_id_is_400_control_an_ordinary_host_id_is_201() {
     let (pool, _c) = test_pool().await;
@@ -560,6 +598,45 @@ async fn put_tool_update_also_refuses_a_tunnel_credential_id() {
         .await
         .unwrap();
     assert_eq!(update.status(), 400);
+}
+
+/// Risk 97 gap-closure, admin-time parity: a tool manifest naming a
+/// `Destination::Verify` catalog entry is refused at registration, same as
+/// a Tunnel entry above -- a verify-only entry has no upstream to dial
+/// either, exists solely for the broker's own `POST /verify/:entry_id`, and
+/// `jobs::credential_ids` already refuses it at dispatch time. Without this
+/// check a manifest naming it would get 201 and only fail the first time
+/// something tried to invoke it. Mutation that must make this fail: delete
+/// the `Destination::Verify` arm from
+/// `validation::tunnel_or_verify_credential_ids`'s match.
+#[tokio::test]
+async fn putting_a_tool_with_a_verify_credential_id_is_400_control_an_ordinary_host_id_is_201() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with_a_verify_entry()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let verify = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["slack-verify"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify.status(), 400);
+
+    // Positive control: an ordinary Host-destination credential still
+    // registers fine against the very same catalog.
+    let host = client
+        .put(format!("http://{addr}/admin/registry/tools/http_get"))
+        .bearer_auth(&token)
+        .json(&tool_json("http_get", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host.status(), 201);
 }
 
 /// R3/R-l: `args_json_schema` is a schema itself, not just any JSON object
@@ -728,12 +805,12 @@ async fn putting_a_capability_with_an_unknown_credential_id_is_400_control_a_kno
 }
 
 /// T13(i), first gate, applied to a capability manifest -- the same
-/// `validation::tunnel_credential_ids` call site as the tool test above,
-/// but `validate_capability_manifest`'s own call to it. A T2 capability
-/// has no more business holding a tunnel entry than a T3 tool does; the
-/// architecture's trust tiers give neither one broker-tunnel access.
-/// Mutation that must make this fail: delete the
-/// `validation::tunnel_credential_ids` check in
+/// `validation::tunnel_or_verify_credential_ids` call site as the tool test
+/// above, but `validate_capability_manifest`'s own call to it. A T2
+/// capability has no more business holding a tunnel entry than a T3 tool
+/// does; the architecture's trust tiers give neither one broker-tunnel
+/// access. Mutation that must make this fail: delete the
+/// `validation::tunnel_or_verify_credential_ids` check in
 /// `validate_capability_manifest`.
 #[tokio::test]
 async fn putting_a_capability_with_a_tunnel_credential_id_is_400_control_an_ordinary_host_id_is_201(
@@ -753,6 +830,43 @@ async fn putting_a_capability_with_a_tunnel_credential_id_is_400_control_an_ordi
         .await
         .unwrap();
     assert_eq!(tunnel.status(), 400);
+
+    let host = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["echo-passthrough"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host.status(), 201);
+}
+
+/// Risk 97 gap-closure, admin-time parity, applied to a capability
+/// manifest -- the same `validation::tunnel_or_verify_credential_ids` call
+/// site as the tool test above. A T2 capability has no more business
+/// holding a verify-only entry than a T3 tool does: `jobs::credential_ids`
+/// already refuses it at dispatch time, this closes the same gap at
+/// registration. Mutation that must make this fail: delete the
+/// `Destination::Verify` arm from
+/// `validation::tunnel_or_verify_credential_ids`'s match.
+#[tokio::test]
+async fn putting_a_capability_with_a_verify_credential_id_is_400_control_an_ordinary_host_id_is_201(
+) {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with_a_verify_entry()).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let verify = client
+        .put(format!("http://{addr}/admin/registry/capabilities/echo"))
+        .bearer_auth(&token)
+        .json(&capability_json("echo", &["slack-verify"]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify.status(), 400);
 
     let host = client
         .put(format!("http://{addr}/admin/registry/capabilities/echo"))

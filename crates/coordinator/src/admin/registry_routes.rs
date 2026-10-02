@@ -49,10 +49,11 @@ fn validate_tool_manifest(
             "credentials not present in the broker catalog: {unknown:?}"
         ));
     }
-    let tunnel_ids = validation::tunnel_credential_ids(&manifest.credentials, catalog);
-    if !tunnel_ids.is_empty() {
+    let tunnel_or_verify_ids =
+        validation::tunnel_or_verify_credential_ids(&manifest.credentials, catalog);
+    if !tunnel_or_verify_ids.is_empty() {
         return Err(format!(
-            "credentials naming a tunnel catalog entry, which a tool manifest may never hold: {tunnel_ids:?}"
+            "credentials naming a tunnel or verify-only catalog entry, which a tool manifest may never hold: {tunnel_or_verify_ids:?}"
         ));
     }
     // `manifest-tool.schema.json`'s own `args_json_schema` check only
@@ -196,10 +197,11 @@ fn validate_capability_manifest(
             "credentials not present in the broker catalog: {unknown_creds:?}"
         ));
     }
-    let tunnel_ids = validation::tunnel_credential_ids(&manifest.credentials, catalog);
-    if !tunnel_ids.is_empty() {
+    let tunnel_or_verify_ids =
+        validation::tunnel_or_verify_credential_ids(&manifest.credentials, catalog);
+    if !tunnel_or_verify_ids.is_empty() {
         return Err(format!(
-            "credentials naming a tunnel catalog entry, which a capability manifest may never hold: {tunnel_ids:?}"
+            "credentials naming a tunnel or verify-only catalog entry, which a capability manifest may never hold: {tunnel_or_verify_ids:?}"
         ));
     }
     let unknown_hooks = validation::unknown_hooks(&manifest.hooks);
