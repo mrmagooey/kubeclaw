@@ -53,35 +53,6 @@ fn wait_for_ready(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Polls `deployment/<deployment>`'s current logs until they contain
-/// `needle`, or bails with the last-observed log tail on timeout. Fix
-/// round 1 (quality review, Important #2): a fixed sleep before reading
-/// `inbound_seen` is vacuous on a slow cluster -- it can read the table
-/// before the replay this test is trying to prove even happened. This
-/// polls for POSITIVE evidence the event was actually re-forwarded (the
-/// adapter's own `event_id=...` log line, added for exactly this --
-/// reference/channel-matrix/src/main.rs's `handle_sync_response`) before
-/// any assertion about dedupe runs at all.
-fn wait_for_log_line(deployment: &str, needle: &str, budget: Duration) -> Result<()> {
-    let deadline = Instant::now() + budget;
-    let mut last_logs = String::new();
-    loop {
-        if let Ok(logs) = deployment_logs(deployment) {
-            if logs.contains(needle) {
-                return Ok(());
-            }
-            last_logs = logs;
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "timed out after {budget:?} waiting for deployment/{deployment}'s logs to \
-                 contain {needle:?} -- last observed logs:\n{last_logs}"
-            );
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
 // ---------- misc process helpers ----------
 
 /// Shells out to the system `base64 -d` rather than adding a dependency

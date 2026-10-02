@@ -73,6 +73,25 @@ const LOCAL_USERNAME: &str = "e2e-signed-webhook-alice";
 /// or runs (the vehicle is built and run locally, never scheduled).
 const FAKE_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// The exact substring `wait_for_log_line` should find (after ANSI
+/// stripping) in `deployment/coordinator`'s own logs for a given
+/// `SignedWebhookReject` `reason()` string (`crates/coordinator/src/auth/
+/// signed_webhook.rs`), proving THAT specific mechanism fired -- not just
+/// that some reply never arrived, which a `ConfigInvalid`, a crash, or an
+/// unrelated routing bug would also satisfy (fix round 1, spec-review
+/// finding 1). Combines the fixed message text
+/// (`crates/coordinator/src/channel/mod.rs`, the `SignedWebhook` dispatch
+/// arm's `tracing::error!` call) with the reason AND this suite's one
+/// `CHANNEL_INSTANCE`, so a reason logged by an earlier case in this same
+/// file (a different reason string, but the same instance id) can never
+/// satisfy a later one, and a same-named reason logged by some other
+/// suite's own, differently-named instance can't either.
+fn signed_webhook_reason_needle(reason: &str) -> String {
+    format!(
+        "rejecting turn: signed_webhook verification failed reason=\"{reason}\" instance_id={CHANNEL_INSTANCE}"
+    )
+}
+
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: std::sync::OnceLock<KeyRing> = std::sync::OnceLock::new();
     KEYRING.get_or_init(|| {
@@ -512,6 +531,12 @@ fn signed_webhook_scheme_e2e() -> Result<()> {
         .expect("the signed body must contain its own plaintext text value");
     tampered.body[pos] ^= 0x01;
     post_webhook(&adapter, &tampered)?;
+    wait_for_log_line(
+        "coordinator",
+        &signed_webhook_reason_needle("signature_invalid"),
+        Duration::from_secs(30),
+    )
+    .context("the coordinator must log signature_invalid for the tampered body")?;
     assert_no_reply_in_conversation("C-TAMPER", Duration::from_secs(10))
         .context("a tampered (badly signed) body must never produce a reply")?;
 
@@ -526,10 +551,22 @@ fn signed_webhook_scheme_e2e() -> Result<()> {
         600,
     );
     post_webhook(&adapter, &stale)?;
+    wait_for_log_line(
+        "coordinator",
+        &signed_webhook_reason_needle("skew"),
+        Duration::from_secs(30),
+    )
+    .context("the coordinator must log skew for the stale timestamp")?;
     assert_no_reply_in_conversation("C-STALE", Duration::from_secs(10))
         .context("a stale (out-of-skew) timestamp must never produce a reply")?;
 
     // ---------- 4. negative: a foreign namespace, genuinely signed ----------
+    // R-SW11 (spec-review minor finding, accepted): this reuses the
+    // single `e2e-slack-verify` instance/secret and only varies the
+    // signed body's `team_id`, narrower than spec §6's "a second
+    // instance/secret pair" wording for this scenario. The stronger
+    // two-instance/two-secret variant is already covered at integration
+    // level by `crates/coordinator/tests/signed_webhook.rs::a_request_whose_namespace_does_not_match_the_instance_is_refused_even_with_a_valid_signature`.
     let foreign = sign_slack_event(
         "T-NOT-E2E",
         SLACK_USER,
@@ -540,6 +577,12 @@ fn signed_webhook_scheme_e2e() -> Result<()> {
         0,
     );
     post_webhook(&adapter, &foreign)?;
+    wait_for_log_line(
+        "coordinator",
+        &signed_webhook_reason_needle("namespace_mismatch"),
+        Duration::from_secs(30),
+    )
+    .context("the coordinator must log namespace_mismatch for the foreign team_id")?;
     assert_no_reply_in_conversation("C-FOREIGN", Duration::from_secs(10)).context(
         "a genuinely signed event for the wrong verification_namespace must never produce a reply",
     )?;
@@ -555,10 +598,36 @@ fn signed_webhook_scheme_e2e() -> Result<()> {
         0,
     );
     post_webhook(&adapter, &bot)?;
+    wait_for_log_line(
+        "coordinator",
+        &signed_webhook_reason_needle("guard"),
+        Duration::from_secs(30),
+    )
+    .context("the coordinator must log guard for the bot-authored event")?;
     assert_no_reply_in_conversation("C-BOT", Duration::from_secs(10))
         .context("a bot-authored event must never produce a reply")?;
 
     // ---------- 6. negative: replay (the identical signed request twice) ----------
+    // Fix round 1 (spec-review finding 1): unlike the other four
+    // negatives, this one's rejection reason is NOT currently
+    // distinguishable in the coordinator's logs, so this case is left
+    // with only the no-second-reply check below -- documented here
+    // rather than silently left looking equivalent to the other four.
+    // The duplicate-delivery path (`crates/coordinator/src/channel/
+    // mod.rs`, the `mark_inbound_seen` `Ok(false)` arm) logs via
+    // `tracing::debug!("dropping duplicate inbound delivery", ...)`, not
+    // `tracing::error!` -- and this coordinator's `main()`
+    // (`crates/coordinator/src/bin/kubeclaw-coordinator.rs`) calls the
+    // plain `tracing_subscriber::fmt::init()` with no `EnvFilter`/
+    // `RUST_LOG`, which defaults to the `INFO` level. Confirmed
+    // empirically (a throwaway probe against this repo's own pinned
+    // `tracing`/`tracing-subscriber` versions): a `tracing::debug!` call
+    // produces no output at all under that default, while an `error!`
+    // call on the same line shape does. No `RUST_LOG` override is set
+    // anywhere in `deploy/base/coordinator.yaml` or its overlays, so this
+    // line is not currently visible in `kubectl logs` in this
+    // deployment. Not fixed here per the controller's instruction not to
+    // change coordinator code in this round.
     let once = sign_slack_event(
         TEAM_ID,
         SLACK_USER,

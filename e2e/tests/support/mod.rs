@@ -1934,3 +1934,64 @@ pub fn assert_no_reply_in_conversation(conversation_ref: &str, settle: Duration)
     }
     Ok(())
 }
+
+/// Strips ANSI SGR escape sequences (`ESC [ ... <letter>`) from `s`.
+/// `tracing_subscriber::fmt::init()` (the plain shorthand every binary in
+/// this repo's `main()` uses, with no `.with_ansi(false)`) colorizes its
+/// output UNCONDITIONALLY -- confirmed empirically (a throwaway probe
+/// using this repo's own pinned `tracing`/`tracing-subscriber` versions
+/// still emitted color codes with stdout redirected to a plain file, i.e.
+/// no TTY-ness auto-detection kicks in for this shorthand) -- so a raw
+/// `kubectl logs` capture has escape codes interleaved between a field's
+/// name and its `=`/value (e.g. `reason` and `="signature_invalid"` are
+/// separated by a reset+dim sequence). A naive substring match on
+/// `reason="signature_invalid"` against the raw bytes never matches.
+/// `wait_for_log_line` strips this before comparing so every caller's
+/// needle can be written as the human-readable line it actually reads.
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next(); // consume '['
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break; // final byte of the CSI sequence (commonly 'm')
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Polls `deployment/<deployment>`'s current logs (ANSI-stripped, see
+/// `strip_ansi_codes`) until they contain `needle`, or bails with the
+/// last-observed log tail on timeout. Moved here from `matrix.rs` (Task 6
+/// fix round 1) so `signed_webhook.rs` can reuse it instead of a second
+/// copy -- `matrix.rs`'s own original doc comment explained its purpose:
+/// polling for POSITIVE evidence an event actually happened (there, the
+/// adapter's own `event_id=...` re-forward line; here, the coordinator's
+/// own `reason="..."` rejection line) before any assertion that depends on
+/// it runs, rather than a fixed sleep that can race a slow cluster.
+pub fn wait_for_log_line(deployment: &str, needle: &str, budget: Duration) -> Result<()> {
+    let deadline = Instant::now() + budget;
+    let mut last_logs = String::new();
+    loop {
+        if let Ok(logs) = deployment_logs(deployment) {
+            let clean = strip_ansi_codes(&logs);
+            if clean.contains(needle) {
+                return Ok(());
+            }
+            last_logs = clean;
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {budget:?} waiting for deployment/{deployment}'s logs to \
+                 contain {needle:?} -- last observed logs:\n{last_logs}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
