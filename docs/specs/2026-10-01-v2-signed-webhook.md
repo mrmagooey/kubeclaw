@@ -142,13 +142,22 @@ Top-level `if`/`then`/`else`:
 Pointers are RFC 6901 JSON Pointers (shape-checked only — `^/` — by the
 schema; semantic validity, and a missing/non-string value, are checked at
 request time and fail closed). `basestring_template`'s placeholder
-restriction (only literal `{timestamp}`/`{body}`) is **not** schema-level
-(regex-validating a template language in JSON Schema is the wrong tool for
-it, matching this codebase's existing "schema for shape, Rust for semantic
-validation" split — e.g. `validate_ranges`, `validate_websocket_position`):
-it is checked in Rust at channel-manifest registration time
-(`admin::registry_routes`), rejecting any `{...}` substring that isn't
-exactly one of the two recognised placeholders.
+restriction (only literal `{timestamp}`/`{body}`, and **both required**,
+each at least once) is **not** schema-level (regex-validating a template
+language in JSON Schema is the wrong tool for it, matching this codebase's
+existing "schema for shape, Rust for semantic validation" split — e.g.
+`validate_ranges`, `validate_websocket_position`): it is checked in Rust at
+channel-manifest registration time (`admin::registry_routes`), rejecting
+any `{...}` substring that isn't exactly one of the two recognised
+placeholders, *and* rejecting a template that omits either one. Why both
+are mandatory, not merely permitted (R-SW5): without `{body}` in the
+basestring, the HMAC the broker computes (§4.6, consumed by Task 5) proves
+nothing about the request's content — a captured, validly-signed envelope
+could be replayed with an arbitrary body substituted in; without
+`{timestamp}`, the `timestamp_header` value is never covered by the
+signature itself, so a forged timestamp header could be paired with a
+genuine signature to bypass the skew/replay-window check (§4.1's
+`max_skew_secs`, §5 step 5) entirely.
 
 ### 4.2 `channel_instance` new columns
 

@@ -320,8 +320,22 @@ pub async fn delete_capability_route(
 /// (it validates shape, not template semantics) and must be rejected at
 /// write time, not discovered the first time a real webhook arrives and
 /// every signature mismatches.
+///
+/// R-SW5 (controller ruling, security): both `{body}` and `{timestamp}`
+/// are REQUIRED, each at least once -- not merely permitted. Without
+/// `{body}` in the basestring, the HMAC the broker computes (Task 5)
+/// proves nothing about the request's content: a captured, validly-signed
+/// envelope could be replayed with an arbitrary body substituted in.
+/// Without `{timestamp}`, the `timestamp_header` value itself is never
+/// covered by the signature, so a forged timestamp header could be paired
+/// with a genuine signature to bypass the replay/skew-window check
+/// entirely. A template naming only one of the two (e.g. Slack's own
+/// `v0:{timestamp}:{body}` minus either half) is rejected outright, with
+/// an actionable message naming which is missing.
 fn validate_basestring_template(template: &str) -> Result<(), String> {
     let mut rest = template;
+    let mut has_timestamp = false;
+    let mut has_body = false;
     while let Some(open) = rest.find('{') {
         let Some(close) = rest[open..].find('}') else {
             return Err(format!(
@@ -329,13 +343,25 @@ fn validate_basestring_template(template: &str) -> Result<(), String> {
             ));
         };
         let placeholder = &rest[open + 1..open + close];
-        if placeholder != "timestamp" && placeholder != "body" {
-            return Err(format!(
-                "basestring_template {template:?} names unknown placeholder {{{placeholder}}}; \
-                 only {{timestamp}} and {{body}} are recognised"
-            ));
+        match placeholder {
+            "timestamp" => has_timestamp = true,
+            "body" => has_body = true,
+            other => {
+                return Err(format!(
+                    "basestring_template {template:?} names unknown placeholder {{{other}}}; \
+                     only {{timestamp}} and {{body}} are recognised"
+                ));
+            }
         }
         rest = &rest[open + close + 1..];
+    }
+    if !has_timestamp || !has_body {
+        return Err(format!(
+            "basestring_template {template:?} must contain both {{timestamp}} and {{body}} \
+             at least once -- without {{body}} the signature proves nothing about the request \
+             content, and without {{timestamp}} the timestamp header is unauthenticated, letting \
+             a forged header bypass the replay-window check"
+        ));
     }
     Ok(())
 }
@@ -357,13 +383,22 @@ fn validate_channel_manifest(
         // The schema already guarantees verification_config/basestring_template
         // are present and non-empty by this point (manifest-channel.schema.json's
         // if/then/else + verification_config.required) -- this checks the one
-        // thing shape validation cannot: template placeholder semantics.
+        // thing shape validation cannot: template placeholder semantics. A
+        // missing/non-string basestring_template here would mean that
+        // invariant was violated (future schema edit, call-order bug); fail
+        // loudly with an internal-error message rather than silently
+        // defaulting to "" (a failed/impossible case must never manufacture
+        // a legitimate value).
         let template = manifest
             .verification_config
             .as_ref()
             .and_then(|c| c.get("basestring_template"))
             .and_then(|t| t.as_str())
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                "internal error: a signed_webhook manifest passed schema validation without a \
+                 string basestring_template"
+                    .to_string()
+            })?;
         validate_basestring_template(template)?;
     }
     // channel_manifest carries no `credentials` column (0003_registry.sql) --
@@ -511,8 +546,12 @@ pub async fn delete_channel_route(
 mod validate_basestring_template_tests {
     use super::validate_basestring_template;
 
+    /// Positive control for the two R-SW5 rejections below, and for the
+    /// unknown-placeholder/unterminated-brace rejections: Slack's own
+    /// real-world template, naming both required placeholders exactly
+    /// once each, must be accepted.
     #[test]
-    fn a_template_with_only_recognised_placeholders_is_accepted() {
+    fn slacks_real_template_naming_both_required_placeholders_is_accepted() {
         assert!(validate_basestring_template("v0:{timestamp}:{body}").is_ok());
     }
 
@@ -522,15 +561,45 @@ mod validate_basestring_template_tests {
         assert!(err.contains("secret"));
     }
 
+    /// R-SW5: `{body}` is required, not merely permitted -- omitting it
+    /// means the HMAC never covers the request content.
     #[test]
-    fn a_template_with_an_unterminated_brace_is_rejected() {
-        assert!(validate_basestring_template("v0:{timestamp:{body}").is_err());
+    fn a_template_missing_the_required_body_placeholder_is_rejected() {
+        let err = validate_basestring_template("v0:{timestamp}").unwrap_err();
+        assert!(err.contains("body"), "got: {err}");
     }
 
+    /// R-SW5: `{timestamp}` is required, not merely permitted -- omitting
+    /// it means the timestamp header is never covered by the signature,
+    /// so a forged header could bypass the replay-window check.
     #[test]
-    fn a_template_with_no_placeholders_at_all_is_accepted() {
-        // Positive control: this function only rejects UNRECOGNISED
-        // placeholders, not the absence of any.
-        assert!(validate_basestring_template("constant-string").is_ok());
+    fn a_template_missing_the_required_timestamp_placeholder_is_rejected() {
+        let err = validate_basestring_template("v0:{body}").unwrap_err();
+        assert!(err.contains("timestamp"), "got: {err}");
+    }
+
+    /// A genuinely unterminated template: one `{` with NO `}` anywhere
+    /// after it in the remaining string. (Code-review finding: an earlier
+    /// version of this test used `"v0:{timestamp:{body}"`, which actually
+    /// exercises the unknown-placeholder branch -- scanning from the first
+    /// `{`, the string's one `}` closes it, yielding the "placeholder"
+    /// `timestamp:{body`, not `timestamp` -- so the unterminated-brace
+    /// error arm itself was never reached by any test.)
+    #[test]
+    fn a_template_with_a_genuinely_unterminated_brace_is_rejected() {
+        let err = validate_basestring_template("v0:{timestamp").unwrap_err();
+        assert!(err.contains("unterminated"), "got: {err}");
+    }
+
+    /// The input the original (misnamed) test used, kept and renamed: two
+    /// `{` but only one `}` total -- the scan still finds a `}` for the
+    /// first `{` (the string's only one), so this is caught as an unknown
+    /// placeholder (`timestamp:{body`), not as unterminated. Documents
+    /// that this shape is rejected, just via a different error arm than
+    /// its name once implied.
+    #[test]
+    fn a_template_with_an_unbalanced_brace_count_is_caught_as_an_unknown_placeholder() {
+        let err = validate_basestring_template("v0:{timestamp:{body}").unwrap_err();
+        assert!(err.contains("unknown placeholder"), "got: {err}");
     }
 }
