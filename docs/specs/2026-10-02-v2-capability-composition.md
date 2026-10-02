@@ -879,3 +879,51 @@ is granting spend authority), and the `gateway.*` settings.
     (`token.rs:53-62`); service-mode identity tokens carry empty strings.
 11. **`via` format.** Kind-prefixed (`capability:`/`tool:`) because tool and
     capability names share one charset and can collide.
+
+## 13. Plan-time corrections (2026-10-02, binding; supersede the sections cited)
+
+Found while writing `docs/plans/2026-10-02-v2-capability-composition.md`
+and verified against the code by the controller.
+
+- **C1 (§4.5) — catalog entry needs `position`.** `catalog.schema.json`
+  lists `position` as required on the Host arm; the `kubeclaw-gateway`
+  entry carries `"position": "header"` (inert: no `credential_ref`).
+- **C2 (§4.5) — broker egress.** `broker-egress` in
+  `deploy/base/networkpolicy.yaml` admits DNS only; every upstream needs its
+  own `to:` clause. Add one for `app: coordinator` on TCP 9003, in the base
+  and in `e2e/manifests/broker-egress-patch.yaml` (which replaces the whole
+  list). Without it the passthrough route cannot connect.
+- **C3 (§4.5) — base catalog.** The base catalog is deliberately empty
+  (`deploy/base/broker.yaml`, INSTALL §8). The `kubeclaw-gateway` entry ships
+  in the base with the `kubeclaw` namespace in its host; INSTALL tells
+  operators on another namespace to edit it, as for every other entry.
+- **C4 (§4.8) — usage scanning.** `decode_sse_event` yields only the
+  cache-summed `input_tokens` and never reads `message_delta.usage.output_tokens`.
+  The gateway uses its own small scanner for raw `input_tokens` and
+  `output_tokens`; absent fields are omitted from the log line, never `0`.
+- **C5 (§4.12) — `target_unknown`.** Added to the error table: 403
+  `target_unknown` when a `uses.capabilities` entry names a capability that is
+  no longer registered. Internal DB failure → 500 `api_error`.
+- **C6 (§5) — D0 is behaviour-changing.** An install whose users hold
+  `tool:X` but not `credential:<C>` for X's credentials fails closed after
+  upgrade. PROJECT-STATE and INSTALL upgrade notes say so, beside the D9 note.
+- **C7 (§4.3, D9) — seeding vs `unverified-ceiling`.** The D9 rule seeds any
+  role with a `tool:`/`capability:` invoke, so an operator-widened
+  `unverified-ceiling` is seeded too; the default empty role is not, so
+  nested LLM from `verification: none` channels is denied by default.
+- **C8 (§4.10) — retirement deletes grants.** `capability` delete's
+  `retire_service_principal` bumps the epoch, disables, **and deletes the
+  principal's direct `role_binding` rows** in one transaction, so a
+  re-registered capability of the same name inherits neither tokens nor
+  grants even if its principal is re-enabled.
+- **C9 (§8.3) — e2e fixtures.** `seed-e2e-fixture` gains test-only
+  `--capability-uses`/`--tool-uses`, and fake-llm gains a test-only call
+  counter, so e2e can set `uses` and assert "no upstream call happened".
+- **C10 (§6) — SDK snippets.** No MCP SDK version is pinned in this repo, so
+  only the Rust vehicle's header read is documented as verified; the
+  TypeScript/Python lines are omitted rather than shipped unverified.
+- **C11 (§4.9) — target-less `/mcp` methods.** `initialize`, `ping` and
+  `notifications/*` run §4.7 steps 1–5 only (no target to declare or
+  authorize). A `tools/call` name matching no `<Y>__` prefix in the live
+  `uses` → 400 `invalid_request_error`. Child-delegation TTL = the parent's
+  remaining `exp`, read from the already-verified token.
