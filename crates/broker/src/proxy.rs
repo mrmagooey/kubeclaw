@@ -239,17 +239,17 @@ async fn verify_handler(
     headers: HeaderMap,
     Json(body): Json<VerifyRequest>,
 ) -> Response {
-    let Some(entry) = state.catalog.entries().iter().find(|e| e.id == entry_id) else {
-        return (StatusCode::NOT_FOUND, "no catalog entry for this id").into_response();
-    };
-    let Destination::Verify { .. } = &entry.destination else {
-        return opaque_error(
-            StatusCode::FORBIDDEN,
-            format!("entry '{entry_id}' is not a Verify-kind catalog entry"),
-            "not a verify entry",
-        );
-    };
-
+    // R-SW6: authenticate FIRST, using only the `entry_id` path string --
+    // `verify_capability_token` never needs a resolved `CatalogEntry` to do
+    // its job. Mirrors `proxy_handler`'s own convention (auth runs before
+    // any `Destination`-kind-specific response is possible, see that
+    // function's "Resolved before destination resolution below" comment):
+    // without this ordering, an unauthenticated caller could distinguish
+    // "id exists but isn't Verify-kind" (403, pre-auth) from "id is
+    // Verify-kind" (401, since auth would run next) with zero credentials
+    // -- reconnaissance about catalog topology available to anyone who can
+    // reach the broker at all, not just a token holder. Only once BOTH the
+    // token and the workload gate pass do we look up the entry at all.
     let claims = match verify_capability_token(&headers, &state.keyring, &entry_id) {
         Ok(c) => c,
         Err(refusal) => {
@@ -273,6 +273,23 @@ async fn verify_handler(
             "not authorized",
         );
     }
+
+    let Some(entry) = state.catalog.entries().iter().find(|e| e.id == entry_id) else {
+        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        return opaque_error(
+            StatusCode::NOT_FOUND,
+            format!("no catalog entry for id '{entry_id}'"),
+            "not found",
+        );
+    };
+    let Destination::Verify { .. } = &entry.destination else {
+        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        return opaque_error(
+            StatusCode::FORBIDDEN,
+            format!("entry '{entry_id}' is not a Verify-kind catalog entry"),
+            "not a verify entry",
+        );
+    };
 
     if body.message.len() > MAX_VERIFY_MESSAGE_BYTES {
         audit_line(&claims.sub, &entry_id, "verify", "denied");
@@ -305,14 +322,22 @@ async fn verify_handler(
         Ok(m) => m,
         Err(_) => {
             audit_line(&claims.sub, &entry_id, "verify", "denied");
-            return (StatusCode::BAD_REQUEST, "message is not valid base64").into_response();
+            return opaque_error(
+                StatusCode::BAD_REQUEST,
+                "message is not valid base64",
+                "message is not valid base64",
+            );
         }
     };
     let signature = match hex_decode(&body.signature) {
         Ok(s) => s,
         Err(_) => {
             audit_line(&claims.sub, &entry_id, "verify", "denied");
-            return (StatusCode::BAD_REQUEST, "signature is not valid hex").into_response();
+            return opaque_error(
+                StatusCode::BAD_REQUEST,
+                "signature is not valid hex",
+                "signature is not valid hex",
+            );
         }
     };
 
@@ -1471,28 +1496,14 @@ mod verify_handler_tests {
         })
     }
 
-    /// Builds a real `Router` over an `AppState` whose only catalog entry
-    /// is a `Verify` entry named "slack-verify", backed by a
-    /// `FileSecretStore` that actually holds `secret` on disk -- the same
-    /// fixture shape `crates/broker/tests/proxy.rs`'s `spawn_broker`/
-    /// `write_upstream_secret` use, just without the TCP listener.
-    async fn test_app_with_verify_entry(secret: &str) -> (Router, KeyRing, tempfile::TempDir) {
+    /// Builds a real `Router` over an `AppState` carrying exactly `catalog`,
+    /// backed by a `FileSecretStore` rooted at a fresh tempdir -- the shared
+    /// `AppState` boilerplate every `verify_handler_tests` fixture needs,
+    /// so a test that only cares about the catalog shape (Verify vs. Host,
+    /// present vs. absent) doesn't repeat it.
+    async fn test_app_with_catalog(catalog: Catalog) -> (Router, KeyRing, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("broker-credentials")).unwrap();
-        std::fs::write(
-            dir.path()
-                .join("broker-credentials")
-                .join("slack-signing-secret"),
-            secret,
-        )
-        .unwrap();
-
-        let catalog_json =
-            verify_catalog_json("slack-verify", "broker-credentials", "slack-signing-secret");
-        let catalog = Catalog::from_json(&catalog_json)
-            .unwrap()
-            .into_servable(&[], None)
-            .unwrap();
+        let catalog = catalog.into_servable(&[], None).unwrap();
         let keyring = KeyRing::generate("k1");
         let state = Arc::new(AppState {
             catalog,
@@ -1512,6 +1523,27 @@ mod verify_handler_tests {
             ),
         });
         (build_router(state), keyring, dir)
+    }
+
+    /// Builds a real `Router` over an `AppState` whose only catalog entry
+    /// is a `Verify` entry named "slack-verify", backed by a
+    /// `FileSecretStore` that actually holds `secret` on disk -- the same
+    /// fixture shape `crates/broker/tests/proxy.rs`'s `spawn_broker`/
+    /// `write_upstream_secret` use, just without the TCP listener.
+    async fn test_app_with_verify_entry(secret: &str) -> (Router, KeyRing, tempfile::TempDir) {
+        let catalog_json =
+            verify_catalog_json("slack-verify", "broker-credentials", "slack-signing-secret");
+        let catalog = Catalog::from_json(&catalog_json).unwrap();
+        let (app, keyring, dir) = test_app_with_catalog(catalog).await;
+        std::fs::create_dir_all(dir.path().join("broker-credentials")).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("broker-credentials")
+                .join("slack-signing-secret"),
+            secret,
+        )
+        .unwrap();
+        (app, keyring, dir)
     }
 
     fn hmac_sha256_hex(secret: &str, message: &[u8]) -> String {
@@ -1689,16 +1721,12 @@ mod verify_handler_tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    #[tokio::test]
-    async fn verify_handler_refuses_a_non_verify_catalog_entry() {
-        // "anything" has no catalog entry at all here, but a 404 would be
-        // indistinguishable from this -- build a catalog with a Host entry
-        // sharing the id a token might otherwise be minted for, to prove
-        // the *kind* check (not just existence) gates the route.
-        let dir = tempfile::tempdir().unwrap();
-        let catalog = Catalog::from_json(&serde_json::json!({
+    /// A single-entry, non-Verify (Host) catalog, for tests that need to
+    /// prove something about the *kind* check rather than mere existence.
+    fn host_only_catalog(id: &str) -> Catalog {
+        Catalog::from_json(&serde_json::json!({
             "entries": [{
-                "id": "not-a-verify-entry",
+                "id": id,
                 "host": "example.com",
                 "port": 443,
                 "position": "header",
@@ -1706,27 +1734,18 @@ mod verify_handler_tests {
             }]
         }))
         .unwrap()
-        .into_servable(&[], None)
-        .unwrap();
-        let keyring = KeyRing::generate("k1");
-        let state = Arc::new(AppState {
-            catalog,
-            keyring: keyring.clone(),
-            secrets: Arc::new(FileSecretStore {
-                base_dir: dir.path().to_path_buf(),
-            }),
-            http: hardened_client_builder(&[], None).build().unwrap(),
-            internal_ranges: vec![],
-            api_server: None,
-            resolver: Arc::new(crate::connect::TokioResolver),
-            tunnel_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
-            tunnel_idle_timeout: crate::connect::DEFAULT_IDLE_TIMEOUT,
-            ws_concurrency: Arc::new(crate::connect::TunnelConcurrency::default()),
-            ws_tls_config: crate::websocket::client_config_with_roots(
-                rustls::RootCertStore::empty(),
-            ),
-        });
-        let app = build_router(state);
+    }
+
+    #[tokio::test]
+    async fn verify_handler_refuses_a_non_verify_catalog_entry() {
+        // "anything" has no catalog entry at all here, but a 404 would be
+        // indistinguishable from this -- build a catalog with a Host entry
+        // sharing the id a token might otherwise be minted for, to prove
+        // the *kind* check (not just existence) gates the route. A
+        // correctly-scoped coordinator token is used here (post-auth 403),
+        // unlike the R-SW6 regression test below (pre-auth, no token).
+        let (app, keyring, _dir) =
+            test_app_with_catalog(host_only_catalog("not-a-verify-entry")).await;
         let token = keyring
             .mint(
                 "coordinator",
@@ -1737,6 +1756,54 @@ mod verify_handler_tests {
             .unwrap();
         let status = post_verify_status(&app, "not-a-verify-entry", &token, b"x", "00").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// R-SW6 regression: an unauthenticated (no-token) caller must get the
+    /// *exact same* refusal for every catalog shape -- a nonexistent id, an
+    /// id that exists but is a Host (not Verify) entry, and (per the
+    /// existing `verify_handler_refuses_a_missing_token` test) an id that
+    /// genuinely is Verify-kind. Before this fix, the first two leaked
+    /// catalog topology pre-auth: an existing non-Verify id got 403 (the
+    /// kind check ran before token verification), while an unknown id or a
+    /// genuine Verify id got 401 -- distinguishable with zero credentials.
+    /// Now `verify_capability_token` runs first for all three, using only
+    /// the `entry_id` path string, so the catalog lookup never happens
+    /// before auth fails.
+    #[tokio::test]
+    async fn an_unauthenticated_caller_gets_the_same_refusal_whatever_the_entry_id_names() {
+        let no_token_status = |app: Router| async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/verify/whatever-id")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(ReqBody::from(
+                    serde_json::to_vec(&serde_json::json!({"message": "eA==", "signature": "00"}))
+                        .unwrap(),
+                ))
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        };
+
+        // Case 1: the id doesn't exist in the catalog at all.
+        let (app_unknown, _keyring, _dir) = test_app_with_verify_entry("v0secret").await;
+        let status_unknown_id = no_token_status(app_unknown).await;
+
+        // Case 2: the id exists, but names a Host (non-Verify) entry.
+        let (app_non_verify, _keyring, _dir) =
+            test_app_with_catalog(host_only_catalog("whatever-id")).await;
+        let status_non_verify_id = no_token_status(app_non_verify).await;
+
+        // Case 3 (positive control): the id exists and genuinely is
+        // Verify-kind -- the existing `verify_handler_refuses_a_missing_token`
+        // test already pins this at UNAUTHORIZED; assert the same status
+        // constant here so all three paths are compared side by side.
+        assert_eq!(status_unknown_id, StatusCode::UNAUTHORIZED);
+        assert_eq!(status_non_verify_id, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status_unknown_id, status_non_verify_id,
+            "an unauthenticated caller must not be able to distinguish an unknown id from an \
+             existing non-Verify id -- both must fail identically, before any catalog lookup"
+        );
     }
 
     #[tokio::test]
