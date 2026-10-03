@@ -1555,6 +1555,19 @@ against a real Conduit homeserver:
      proves a tool Job receives its delegation env/file and reaches the
      gateway (unit, mock-apiserver and integration tests only). Needs a
      gateway-calling reference tool image.
+126. **Pre-auth gateway starvation.** The `kubeclaw-gateway` broker
+     passthrough needs no broker token, so any pod that can reach the broker
+     can hold all 64 gateway permits with slow or stalled requests (up to 30 s
+     each before authentication; authenticated SSE up to 300 s, see risk 121
+     for that half). Only nested calls are affected: the coordinator's own
+     LLM path bypasses the gateway. Follow-up: a per-peer or per-`sub`
+     in-flight limit, or a keyed pre-auth limiter.
+127. **Service-mode child delegations can be retained and replayed.** A callee
+     B receives a child token whose `exp` equals the parent's (spec §13 C11);
+     in service mode that can be days, so B may keep and replay it, bounded by
+     B's declared `uses` intersected with svc:A's grants, until svc:A's epoch
+     is bumped (`capability service-token rotate`). Follow-up: cap the child
+     TTL in service mode.
 
 #### D0 outcome and upgrade notes
 
