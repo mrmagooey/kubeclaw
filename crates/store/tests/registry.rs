@@ -46,6 +46,7 @@ const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 
 fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
     ToolManifest {
+        uses: Default::default(),
         name: name.to_string(),
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
         description: "a test tool".to_string(),
@@ -122,6 +123,7 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
 
 fn a_capability(name: &str) -> CapabilityManifest {
     CapabilityManifest {
+        uses: Default::default(),
         name: name.to_string(),
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
         endpoint: "http://capability-echo:8080/mcp".to_string(),
@@ -343,6 +345,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
     for creds in &credential_sets {
         let pool = pool.clone();
         let m = ToolManifest {
+            uses: Default::default(),
             name: name.to_string(),
             image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
             description: "a concurrently-written test tool".to_string(),

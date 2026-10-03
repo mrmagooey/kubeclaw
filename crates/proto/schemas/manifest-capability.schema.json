@@ -13,6 +13,14 @@
       "type": "array",
       "items": { "enum": ["kubeclaw/on_turn_pre", "kubeclaw/on_attachment",
                           "kubeclaw/on_turn_post"] }
+    },
+    "uses": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "llm": { "type": "boolean" },
+        "capabilities": { "type": "array", "uniqueItems": true,
+                          "items": { "type": "string", "pattern": "^[a-z0-9_]+$" } }
+      }
     }
   }
 }

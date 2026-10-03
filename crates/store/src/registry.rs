@@ -24,6 +24,21 @@ fn default_json_object() -> serde_json::Value {
     serde_json::json!({})
 }
 
+/// What a manifest may call through the workload gateway (spec §4.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uses {
+    #[serde(default)]
+    pub llm: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl Uses {
+    pub fn is_empty(&self) -> bool {
+        !self.llm && self.capabilities.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolManifest {
     pub name: String,
@@ -36,6 +51,8 @@ pub struct ToolManifest {
     pub resources: serde_json::Value,
     pub timeout_seconds: i32,
     pub needs_workspace: bool,
+    #[serde(default)]
+    pub uses: Uses,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -47,6 +64,8 @@ pub struct CapabilityManifest {
     pub credentials: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
+    #[serde(default)]
+    pub uses: Uses,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -131,13 +150,13 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
             resources = EXCLUDED.resources, timeout_seconds = EXCLUDED.timeout_seconds,
-            needs_workspace = EXCLUDED.needs_workspace",
+            needs_workspace = EXCLUDED.needs_workspace, uses = EXCLUDED.uses",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -147,6 +166,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(&m.resources)
     .bind(m.timeout_seconds)
     .bind(m.needs_workspace)
+    .bind(serde_json::to_value(&m.uses)?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -165,6 +185,7 @@ type ToolRow = (
     serde_json::Value,
     i32,
     bool,
+    serde_json::Value,
 );
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -177,6 +198,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         resources,
         timeout_seconds,
         needs_workspace,
+        uses,
     ) = row;
     ToolManifest {
         name,
@@ -187,11 +209,13 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         resources,
         timeout_seconds,
         needs_workspace,
+        // a malformed JSONB can only mean "declares nothing" (fail closed)
+        uses: serde_json::from_value(uses).unwrap_or_default(),
     }
 }
 
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace";
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(
@@ -240,17 +264,19 @@ pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Re
             .fetch_optional(&mut *tx)
             .await?;
     sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
-            credentials = EXCLUDED.credentials, hooks = EXCLUDED.hooks",
+            credentials = EXCLUDED.credentials, hooks = EXCLUDED.hooks,
+            uses = EXCLUDED.uses",
     )
     .bind(&m.name)
     .bind(&m.image)
     .bind(&m.endpoint)
     .bind(&m.credentials)
     .bind(&m.hooks)
+    .bind(serde_json::to_value(&m.uses)?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -260,20 +286,29 @@ pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Re
     })
 }
 
-type CapabilityRow = (String, String, String, Vec<String>, Vec<String>);
+type CapabilityRow = (
+    String,
+    String,
+    String,
+    Vec<String>,
+    Vec<String>,
+    serde_json::Value,
+);
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
-    let (name, image, endpoint, credentials, hooks) = row;
+    let (name, image, endpoint, credentials, hooks, uses) = row;
     CapabilityManifest {
         name,
         image,
         endpoint,
         credentials,
         hooks,
+        // a malformed JSONB can only mean "declares nothing" (fail closed)
+        uses: serde_json::from_value(uses).unwrap_or_default(),
     }
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks, uses";
 
 pub async fn get_capability(
     pool: &PgPool,

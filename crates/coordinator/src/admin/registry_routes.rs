@@ -30,6 +30,29 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 
 // ---------- tools ----------
 
+/// Spec §4.2: every capability a manifest's `uses` names must be registered.
+async fn refuse_unregistered_uses(
+    pool: &sqlx::PgPool,
+    uses: &kubeclaw_store::registry::Uses,
+) -> Result<(), (StatusCode, String)> {
+    let mut missing = Vec::new();
+    for name in &uses.capabilities {
+        match registry::get_capability(pool, name).await {
+            Ok(Some(_)) => {}
+            Ok(None) => missing.push(name.clone()),
+            Err(_) => return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            format!("uses.capabilities names unregistered capabilities: {missing:?}"),
+        ))
+    }
+}
+
 fn validate_tool_manifest(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
@@ -54,6 +77,18 @@ fn validate_tool_manifest(
     if !tunnel_or_verify_ids.is_empty() {
         return Err(format!(
             "credentials naming a tunnel or verify-only catalog entry, which a tool manifest may never hold: {tunnel_or_verify_ids:?}"
+        ));
+    }
+    let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
+    if !name_errs.is_empty() {
+        return Err(name_errs.join("; "));
+    }
+    let collisions =
+        validation::gateway_env_collisions(&manifest.credentials, &manifest.uses, catalog);
+    if !collisions.is_empty() {
+        return Err(format!(
+            "uses.llm is true but a declared credential's base_url_envs sets {collisions:?}, \
+             which the kubeclaw-gateway catalog entry also sets"
         ));
     }
     // `manifest-tool.schema.json`'s own `args_json_schema` check only
@@ -112,6 +147,8 @@ pub async fn put_tool_route(
             ),
         ));
     }
+
+    refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
     let outcome = registry::put_tool(&state.pool, &manifest)
         .await
@@ -208,6 +245,10 @@ fn validate_capability_manifest(
     if !unknown_hooks.is_empty() {
         return Err(format!("unknown hook name(s): {unknown_hooks:?}"));
     }
+    let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
+    if !name_errs.is_empty() {
+        return Err(name_errs.join("; "));
+    }
     Ok(manifest)
 }
 
@@ -258,6 +299,8 @@ pub async fn put_capability_route(
             ),
         ));
     }
+
+    refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
     let outcome = registry::put_capability(&state.pool, &manifest)
         .await

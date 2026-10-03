@@ -176,6 +176,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
     put_tool(
         &pool,
         &ToolManifest {
+            uses: Default::default(),
             name: "http_get".to_string(),
             image: format!("ghcr.io/kubeclaw/http-get@sha256:{REAL_DIGEST}"),
             description: "x".to_string(),
@@ -198,6 +199,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
     put_capability(
         &pool,
         &CapabilityManifest {
+            uses: Default::default(),
             name: "echo".to_string(),
             image: format!("ghcr.io/kubeclaw/echo@sha256:{REAL_DIGEST}"),
             endpoint: "http://capability-echo:8080/mcp".to_string(),

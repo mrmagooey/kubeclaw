@@ -30,6 +30,8 @@ pub struct ToolManifestRow {
     pub resources: serde_json::Value,
     pub timeout_seconds: i32,
     pub needs_workspace: bool,
+    #[serde(default)]
+    pub uses: kubeclaw_store::registry::Uses,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -195,6 +197,7 @@ mod tests {
 
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: name.to_string(),
             image: "example.com/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             description: "test tool".to_string(),

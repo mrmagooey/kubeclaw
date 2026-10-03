@@ -13,6 +13,14 @@
     "credentials": { "type": "array", "items": { "type": "string" } },
     "resources": { "type": "object" },
     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
-    "needs_workspace": { "type": "boolean" }
+    "needs_workspace": { "type": "boolean" },
+    "uses": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "llm": { "type": "boolean" },
+        "capabilities": { "type": "array", "uniqueItems": true,
+                          "items": { "type": "string", "pattern": "^[a-z0-9_]+$" } }
+      }
+    }
   }
 }

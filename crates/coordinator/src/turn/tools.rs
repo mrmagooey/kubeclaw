@@ -164,6 +164,7 @@ type ToolManifestSqlRow = (
     String,
     i32,
     bool,
+    String,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -172,7 +173,7 @@ type ToolManifestSqlRow = (
 async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ToolManifestRow>> {
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
-                  resources::text, timeout_seconds, needs_workspace
+                  resources::text, timeout_seconds, needs_workspace, uses::text
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -189,6 +190,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 resources_text,
                 timeout_seconds,
                 needs_workspace,
+                uses_text,
             )| {
                 Ok(ToolManifestRow {
                     name,
@@ -199,6 +201,8 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     resources: serde_json::from_str(&resources_text)?,
                     timeout_seconds,
                     needs_workspace,
+                    // a malformed JSONB can only mean "declares nothing" (fail closed)
+                    uses: serde_json::from_str(&uses_text).unwrap_or_default(),
                 })
             },
         )
@@ -457,6 +461,7 @@ mod description_tests {
 
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: "t".to_string(),
             image: "example.com/t@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             description: description.to_string(),

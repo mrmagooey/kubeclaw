@@ -1250,6 +1250,7 @@ mod spec_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: "http_get".to_string(),
             image: "example.com/tool-http-get@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             description: "fetches a URL".to_string(),
@@ -2535,6 +2536,7 @@ mod workspace_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: "workspace_tool".to_string(),
             image: "example.com/tool@sha256:3333333333333333333333333333333333333333333333333333333333333333".to_string(),
             description: "needs a workspace".to_string(),
@@ -2593,6 +2595,7 @@ mod tool_job_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: "http_get".to_string(),
             image: "example.com/tool@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_string(),
             description: "fetches a URL".to_string(),
@@ -2676,6 +2679,7 @@ mod mock_apiserver_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: "http_get".to_string(),
             image: "example.com/tool@sha256:5555555555555555555555555555555555555555555555555555555555555555".to_string(),
             description: "fetches a URL".to_string(),

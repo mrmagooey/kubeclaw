@@ -74,6 +74,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: name.to_string(),
             image: "example.com/x@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
             description: "test".to_string(),
