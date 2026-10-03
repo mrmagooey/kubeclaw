@@ -165,8 +165,7 @@ only (`GET` is 405), one JSON-RPC object per request, no session ids.
   (in service mode its `channel_instance` and `conversation_ref` are empty),
   and `x-kubeclaw-delegation` only if the callee itself declares `uses`; that
   child token's lifetime ends exactly when yours does. A callee must verify
-  the identity token it is sent (`Authorization: Bearer`, audience = its own
-  capability name; see the capability contract, architecture spec section 6.3).
+  the identity token it is sent; see "Verifying the identity token" below.
   A chain only continues if each intermediate capability itself declares
   `uses.capabilities`: no `uses`, no delegation token to forward.
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
@@ -203,7 +202,7 @@ x-kubeclaw-delegation: <inbound token>
  "params":{"name":"echo__echo","arguments":{"text":"hello"}}}
 ```
 ```
-{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}],"isError":false}}
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello (verified principal: <uuid>)"}],"isError":false}}
 ```
 
 **How to read a reply**, in this order: (1) the HTTP status; a gateway refusal
@@ -214,6 +213,30 @@ is fixed and the callee's own error is not relayed.
 
 A verified example is `reference/capability-summarise` (tool
 `summarise_via_echo`), which calls `capability-echo` through `/mcp`.
+
+## 5b. Verifying the identity token
+
+Every request the coordinator or gateway sends your capability carries
+`Authorization: Bearer <identity token>`. Verify it before doing any work and
+before calling the gateway; reject the request if it fails. The verified
+pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
+`fetch_keys`, `verify_with_refresh`).
+
+- **Keys.** `GET {broker_url}/keys` (unauthenticated; the keys are public)
+  returns JSON `{"verifying_keys": {"<kid>": "<base64url Ed25519 public key,
+  no padding>"}}`. Fetch it at startup and cache it.
+- **Token.** A JWT signed with EdDSA whose header names the `kid`. Verify
+  the signature against that key, that it has not expired (no clock-skew
+  leeway), that its type claim marks it an identity token, and that `aud`
+  equals your own registered capability name
+  (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
+- **Claims you get:** `principal` (the id of the charged principal: the
+  user, or the `svc:<capability>` service principal), `channel_instance` and `conversation_ref`. The
+  last two are empty strings in service mode, including calls that arrive
+  through `/mcp` from a service-mode caller.
+- **Rotation.** On any verification failure (typically an unknown `kid`
+  after the broker rotated keys), refresh the key set once and retry once
+  before rejecting. A token that still fails against fresh keys is rejected.
 
 ## 6. What to expect
 
