@@ -506,17 +506,16 @@ async fn run_one_tool_call(
             // model-supplied `arguments` -- a model-controlled principal or
             // conversation_ref here would reopen the impersonation hole
             // M2a closed.
-            let token = keyring
-                .mint_identity(
-                    &ctx.principal.0.to_string(),
-                    &ctx.channel_instance,
-                    &ctx.conversation_ref,
-                    &capability.name,
-                    deps.capability_token_ttl,
-                )
-                .inspect_err(|e| {
-                    tracing::error!(error = ?e, capability = %capability.name, "minting capability identity token failed");
-                })?;
+            let token = match capability_call_identity(
+                keyring,
+                ctx,
+                &capability.name,
+                name,
+                deps.capability_token_ttl,
+            ) {
+                Ok(t) => t,
+                Err(failed) => return Ok(failed),
+            };
 
             // A mint failure fails only this call, model-visibly, with a
             // fixed message (no internals) -- like the credential-deny path.
@@ -568,6 +567,35 @@ async fn run_one_tool_call(
             }
         }
     }
+}
+
+/// The identity token for one capability tool call, minted from the pinned
+/// `TurnContext`. A mint failure fails only this call, model-visibly, with a fixed
+/// message (no internals), like the delegation-mint failure beside it.
+fn capability_call_identity(
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &str,
+    tool: &str,
+    ttl: std::time::Duration,
+) -> Result<String, serde_json::Value> {
+    keyring
+        .mint_identity(
+            &ctx.principal.0.to_string(),
+            &ctx.channel_instance,
+            &ctx.conversation_ref,
+            capability,
+            ttl,
+        )
+        .map_err(|e| {
+            tracing::error!(error = ?e, capability, "minting capability identity token failed");
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!(
+                    "capability tool {tool} could not be called: identity unavailable for this turn"
+                )}],
+                "isError": true,
+            })
+        })
 }
 
 /// Bounds how many LLM-call/tool-call round trips a single turn may make
@@ -1321,7 +1349,10 @@ pub async fn run_turn(
 ) -> anyhow::Result<RouteOutcome> {
     // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
     // (the guard drops at function end -- every exit path, incl. panic).
-    let _live = deps.live_turns.register(&ctx.turn_id.0);
+    // A duplicate id (a bug upstream) is logged by `register`; the turn still runs
+    // so the channel gets its terminal message, but UNREGISTERED: its nested
+    // gateway calls fail closed (turn_ended) rather than hijacking the other turn.
+    let _live = deps.live_turns.register(&ctx.turn_id.0).ok();
 
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
@@ -1502,6 +1533,35 @@ pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processin
 #[cfg(test)]
 mod wire_error_tests {
     use super::*;
+
+    #[test]
+    fn capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token() {
+        let ring = KeyRing::generate("k1");
+        let ctx = TurnContext {
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        };
+        // Positive control: a sane TTL mints.
+        assert!(capability_call_identity(
+            &ring,
+            &ctx,
+            "rag",
+            "rag__echo",
+            std::time::Duration::from_secs(60)
+        )
+        .is_ok());
+        let err =
+            capability_call_identity(&ring, &ctx, "rag", "rag__echo", std::time::Duration::MAX)
+                .expect_err("an overflowing ttl cannot be minted");
+        assert_eq!(err["isError"], true);
+        assert_eq!(
+            err["content"][0]["text"],
+            "capability tool rag__echo could not be called: identity unavailable for this turn"
+        );
+    }
 
     /// A sha256 that must never appear in any wire-facing string this
     /// module produces -- every attachment-related arm below is checked

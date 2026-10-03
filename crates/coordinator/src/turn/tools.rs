@@ -344,13 +344,21 @@ async fn visible_capability_tools(
         if !authorize_capability(policy, ctx, &row.name).await? {
             continue;
         }
-        let token = keyring.mint_identity(
+        // Listing is additive: a capability whose identity cannot be minted is
+        // skipped (never dialled) rather than aborting the whole turn.
+        let token = match keyring.mint_identity(
             &ctx.principal.0.to_string(),
             &ctx.channel_instance,
             &ctx.conversation_ref,
             &row.name,
             capability_token_ttl,
-        )?;
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = ?e, capability = %row.name, "minting identity for tool listing failed; capability skipped");
+                continue;
+            }
+        };
         to_list.push((row, token));
     }
 

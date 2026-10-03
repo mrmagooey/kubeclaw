@@ -98,17 +98,31 @@ pub async fn run_hooks(
         if !authorize_capability(deps.policy.as_ref(), ctx, &row.name).await? {
             continue;
         }
-        let token = keyring.mint_identity(
+        // A mint failure (identity OR delegation) follows the hook kind's own
+        // posture: fail-closed hooks abort (as any other hook failure does),
+        // fail-open hooks skip THIS row only -- one capability's bad token must
+        // not abort the turn or starve healthy hooks.
+        let token = match keyring.mint_identity(
             &ctx.principal.0.to_string(),
             &ctx.channel_instance,
             &ctx.conversation_ref,
             &row.name,
             deps.capability_token_ttl,
-        )?;
-        // A mint failure follows the hook kind's own posture: fail-closed
-        // hooks abort (as any other hook failure does), fail-open hooks skip
-        // THIS row only -- one capability's bad delegation must not abort
-        // the turn or starve healthy hooks.
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                let err = anyhow::anyhow!(
+                    "hook {} on capability '{}': minting identity failed: {e}",
+                    kind.reserved_name(),
+                    row.name
+                );
+                if kind.fails_closed() {
+                    return Err(err);
+                }
+                tracing::warn!(error = %err, "fail-open hook skipped: identity mint failed");
+                continue;
+            }
+        };
         let delegation = match super::delegation::turn_delegation(
             keyring,
             ctx,

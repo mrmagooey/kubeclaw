@@ -698,3 +698,89 @@ async fn a_tool_job_whose_delegation_cannot_be_minted_is_a_model_visible_error()
         );
     }
 }
+
+/// An identity token that cannot be minted (`Duration::MAX` overflows the expiry)
+/// must not abort the turn: each path keeps its own posture. The delegation TTL is
+/// a separate constant, so only the identity mint is broken here.
+#[tokio::test]
+async fn an_identity_mint_failure_follows_each_paths_failure_posture() {
+    let pre: &[&str] = &["kubeclaw/on_turn_pre"];
+    // Positive control: the same rig with a sane TTL calls the hook.
+    let r = rig(&[("goodh", pre, serde_json::json!({}))]).await;
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    assert!(
+        delegation_calls(&r.fake)
+            .iter()
+            .any(|(ep, t, _)| ep.contains("goodh") && t == "kubeclaw/on_turn_pre"),
+        "control: the hook runs when identity can be minted"
+    );
+
+    // (a) on_turn_pre is fail-open: the turn completes, the hook is skipped.
+    let mut r = rig(&[("badh", pre, serde_json::json!({}))]).await;
+    r.deps.capability_token_ttl = std::time::Duration::MAX;
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    assert!(
+        !delegation_calls(&r.fake)
+            .iter()
+            .any(|(ep, _, _)| ep.contains("badh")),
+        "no capability is dialled without an identity token"
+    );
+    let ended = r.sink.ended.lock().unwrap().clone().expect("turn ended");
+    assert_eq!(ended.1, None, "the turn completed without an error");
+
+    // (b) on_attachment is fail-closed.
+    let att: &[&str] = &["kubeclaw/on_attachment"];
+    let mut r = rig(&[("bada", att, serde_json::json!({}))]).await;
+    run_hooks(
+        &r.deps,
+        &r.ctx,
+        HookKind::OnAttachment,
+        serde_json::json!({}),
+    )
+    .await
+    .expect("control: valid ttl -> ok");
+    r.deps.capability_token_ttl = std::time::Duration::MAX;
+    let err = run_hooks(
+        &r.deps,
+        &r.ctx,
+        HookKind::OnAttachment,
+        serde_json::json!({}),
+    )
+    .await
+    .expect_err("fail-closed hook must fail when its identity cannot be minted");
+    assert!(err.to_string().contains("identity"), "{err}");
+}
+
+/// A duplicate turn id is refused registration in every build: the turn still
+/// runs (the channel gets its terminal message) but the pre-existing live entry is
+/// left alone, so the other turn's token is neither revoked nor revived.
+#[tokio::test]
+async fn a_duplicate_turn_id_does_not_disturb_the_live_entry() {
+    let r = rig(&[]).await;
+    let again = TurnContext {
+        conversation: r.ctx.conversation,
+        principal: r.ctx.principal,
+        channel_instance: r.ctx.channel_instance.clone(),
+        conversation_ref: r.ctx.conversation_ref.clone(),
+        turn_id: TurnId("turn-dd".into()),
+    };
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    assert!(
+        !r.deps.live_turns.is_live("turn-dd"),
+        "control: a normal turn removes its own entry"
+    );
+    let _first = r.deps.live_turns.register("turn-dd").unwrap();
+    run_turn(&r.deps, again, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    assert!(
+        r.deps.live_turns.is_live("turn-dd"),
+        "the duplicate run's exit must not remove the first registration"
+    );
+}
