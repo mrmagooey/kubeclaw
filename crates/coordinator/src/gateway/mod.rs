@@ -549,3 +549,84 @@ mod tests {
         assert!(bad("KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN", "0").is_err());
     }
 }
+
+#[cfg(test)]
+mod pipeline_unit_tests {
+    //! `Target::Capability` has no HTTP route until Task 15, so `target_unknown`
+    //! (spec §13 C5) is pinned here against a real database.
+    use super::*;
+    use kubeclaw_policy::SqlPolicyEngine;
+    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+
+    #[tokio::test]
+    async fn a_declared_but_deleted_capability_target_is_refused_target_unknown_and_audited() {
+        let c = Postgres::default().start().await.expect("postgres");
+        let port = c.get_host_port_ipv4(5432).await.unwrap();
+        let pool = PgPool::connect(&format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+        ))
+        .await
+        .unwrap();
+        kubeclaw_store::run_migrations(&pool).await.unwrap();
+        let state = GatewayState::try_new(
+            pool.clone(),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            Some(KeyRing::generate("k1")),
+            Arc::new(LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap(),
+            "http://b",
+        )
+        .unwrap();
+        let user: uuid::Uuid = sqlx::query_scalar(
+            r#"INSERT INTO "user" (username, kind) VALUES ('svc:a', 'service') RETURNING id"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let img = format!("registry.example/x@sha256:{}", "0".repeat(64));
+        for (name, uses) in [("a", r#"{"llm":false,"capabilities":["b"]}"#), ("b", "{}")] {
+            sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ($1, $2, $3, '{}', '{}', $4::jsonb)")
+                .bind(name).bind(&img).bind(format!("http://{name}:8080/mcp")).bind(uses).execute(&pool).await.unwrap();
+        }
+        let role = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'r')")
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'capability:b')").bind(role).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+        )
+        .bind(role)
+        .bind(user.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claims = DelegationClaims {
+            sub: user.to_string(),
+            via: "capability:a".into(),
+            mode: DelegationMode::Service,
+            turn_id: None,
+            channel_instance: None,
+            conversation_ref: None,
+            depth: 1,
+            epoch: Some(0),
+        };
+        let target = Target::Capability("b".into());
+        let principal = PrincipalId(user);
+        // Positive control: registered + declared + granted passes steps 6-7.
+        admit_target(&state, &claims, principal, &None, &target, None)
+            .await
+            .expect("registered target passes");
+        sqlx::query("DELETE FROM capability_manifest WHERE name = 'b'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = admit_target(&state, &claims, principal, &None, &target, None).await;
+        assert_eq!(r, Err(Reason::TargetUnknown));
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'target_unknown%' AND via = 'capability:a'")
+            .bind(user).fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 1);
+    }
+}

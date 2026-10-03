@@ -1,0 +1,1072 @@
+//! Integration tests for the workload gateway pipeline (spec §4.7), real
+//! Postgres and the real policy engine. `/v1/messages` stops at 501 in Task 9.
+use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+use kubeclaw_coordinator::turn::live::LiveTurns;
+use kubeclaw_policy::SqlPolicyEngine;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+const MODEL: &str = "test-model";
+
+/// Captures every tracing event of this test binary (global subscriber,
+/// installed once) so refusals' log lines can be asserted on.
+static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(Clone, Copy)]
+struct LogWriter;
+impl std::io::Write for LogWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        LOGS.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = LogWriter;
+    fn make_writer(&'a self) -> LogWriter {
+        LogWriter
+    }
+}
+fn install_log_capture() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let sub = tracing_subscriber::fmt()
+            .with_writer(LogWriter)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(sub);
+    });
+}
+fn captured_logs() -> String {
+    String::from_utf8_lossy(&LOGS.lock().unwrap()).to_string()
+}
+
+struct Gw {
+    addr: std::net::SocketAddr,
+    pool: PgPool,
+    ring: KeyRing,
+    live: Arc<LiveTurns>,
+    _c: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+}
+
+fn cfg() -> GatewayConfig {
+    GatewayConfig {
+        allowed_models: vec![MODEL.into()],
+        max_tokens_cap: 100,
+        max_nested_calls_per_turn: 32,
+        max_depth: 3,
+    }
+}
+
+async fn start(config: GatewayConfig, max_in_flight: Option<usize>) -> Gw {
+    install_log_capture();
+    let (pool, c) = test_pool().await;
+    let ring = KeyRing::generate("k1");
+    let live = Arc::new(LiveTurns::default());
+    let mut state = GatewayState::try_new(
+        pool.clone(),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        Some(ring.clone()),
+        live.clone(),
+        config,
+        "http://127.0.0.1:1", // Task 9's placeholder never dials upstream
+    )
+    .expect("gateway state");
+    if let Some(n) = max_in_flight {
+        state = state.with_max_in_flight(n);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::new(state));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Gw {
+        addr,
+        pool,
+        ring,
+        live,
+        _c: c,
+    }
+}
+
+async fn insert_user(pool: &PgPool, name: &str, kind: &str) -> Uuid {
+    sqlx::query_scalar(r#"INSERT INTO "user" (username, kind) VALUES ($1, $2) RETURNING id"#)
+        .bind(name)
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn grant(pool: &PgPool, subject_kind: &str, subject_id: &str, resource: &str) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("r-{role_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2)")
+        .bind(role_id)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A channel instance whose manifest has the given verification
+/// ('oidc_jwt' = verified, 'none' = unverified, capped by `unverified-ceiling`).
+async fn insert_channel(pool: &PgPool, id: &str, verification: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query("INSERT INTO channel_manifest (type, image, credential_mode, verification, features) VALUES ($1, $2, 'brokered', $3, '{}'::jsonb)")
+        .bind(&ty).bind(format!("registry.example/c@sha256:{}", "0".repeat(64))).bind(verification).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, NULL)")
+        .bind(id).bind(&ty).execute(pool).await.unwrap();
+}
+
+async fn insert_tool(pool: &PgPool, name: &str, uses: Value) {
+    sqlx::query("INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses) VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 30, false, $3)")
+        .bind(name).bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64))).bind(&uses).execute(pool).await.unwrap();
+}
+
+async fn insert_capability(pool: &PgPool, name: &str, uses: Value) {
+    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) VALUES ($1, $2, $3, '{}', '{}', $4)")
+        .bind(name).bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64))).bind(format!("http://{name}:8080/mcp")).bind(&uses).execute(pool).await.unwrap();
+}
+
+fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationClaims {
+    DelegationClaims {
+        sub: sub.to_string(),
+        via: via.into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some(turn.into()),
+        channel_instance: Some(channel.into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+    }
+}
+fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
+    DelegationClaims {
+        sub: sub.to_string(),
+        via: via.into(),
+        mode: DelegationMode::Service,
+        turn_id: None,
+        channel_instance: None,
+        conversation_ref: None,
+        depth: 1,
+        epoch: Some(epoch),
+    }
+}
+fn mint(ring: &KeyRing, c: &DelegationClaims) -> String {
+    ring.mint_delegation(c, Duration::from_secs(120)).unwrap()
+}
+
+fn body() -> Value {
+    json!({"model": MODEL, "max_tokens": 10, "messages": []})
+}
+
+async fn post(
+    gw: &Gw,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> (u16, Value, reqwest::header::HeaderMap) {
+    let mut req = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .json(body);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let v = resp.json::<Value>().await.unwrap_or(Value::Null);
+    (status, v, headers)
+}
+async fn post_tok(gw: &Gw, token: &str, body: &Value) -> (u16, Value) {
+    let (s, v, _) = post(gw, &[("x-api-key", token)], body).await;
+    (s, v)
+}
+fn msg(v: &Value) -> String {
+    v["error"]["message"].as_str().unwrap_or("").to_string()
+}
+/// Sends raw HTTP/1.1 text (optionally followed by a chunked body of `chunked_len`
+/// bytes in one chunk) and returns whatever the server answered. Write errors
+/// are ignored: the server may answer and close before reading everything.
+async fn raw_http(addr: std::net::SocketAddr, head: &str, chunked_len: Option<usize>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = sock.write_all(head.as_bytes()).await;
+    if let Some(n) = chunked_len {
+        let _ = sock.write_all(format!("{n:x}\r\n").as_bytes()).await;
+        let _ = sock.write_all(&vec![b'x'; n]).await;
+        let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+    }
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), sock.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 501 is Task 9's "passed every check" sentinel; Task 10 replaces it with 200.
+const PASSED: u16 = 501;
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+/// Spec §8.1: intersection matrix (declared ∈ {yes,no}) × (authorize ∈ {allow,deny}) × (mode ∈ {turn,service}).
+/// Only declared+allowed passes. Declared is checked BEFORE authorize, so no/no is `not_declared`.
+/// Mutations 5 (skip declared) and 6 (skip authorize) must each make this fail.
+#[tokio::test]
+async fn intersection_matrix_only_declared_and_allowed_passes() {
+    let gw = start(cfg(), None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    for mode in ["turn", "service"] {
+        for declared in [true, false] {
+            for allowed in [true, false] {
+                let tag = format!("{mode}_{declared}_{allowed}");
+                let cap = format!("cap_{tag}");
+                let user = if mode == "service" {
+                    insert_user(&gw.pool, &format!("svc:u_{tag}"), "service").await
+                } else {
+                    insert_user(&gw.pool, &format!("u-{tag}"), "human").await
+                };
+                insert_capability(&gw.pool, &cap, json!({"llm": declared})).await;
+                if allowed {
+                    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+                    grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
+                }
+                let via = format!("capability:{cap}");
+                let token = if mode == "turn" {
+                    let turn = format!("t-{tag}");
+                    std::mem::forget(gw.live.register(&turn)); // live for the whole test
+                    mint(&gw.ring, &turn_claims(user, &via, &turn, "chan"))
+                } else {
+                    mint(&gw.ring, &service_claims(user, &via, 0))
+                };
+                let (status, v) = post_tok(&gw, &token, &body()).await;
+                let expected = match (declared, allowed) {
+                    (true, true) => PASSED,
+                    (false, _) => 403,
+                    (true, false) => 403,
+                };
+                assert_eq!(status, expected, "{tag}: {v}");
+                if expected == 403 {
+                    let want = if declared {
+                        "not_permitted"
+                    } else {
+                        "not_declared"
+                    };
+                    assert!(msg(&v).starts_with(want), "{tag}: {v}");
+                }
+            }
+        }
+    }
+}
+/// Mutation 7 (ignore `channel` in authorize) must make this fail.
+#[tokio::test]
+async fn channel_ceiling_is_honoured_in_turn_mode() {
+    let gw = start(cfg(), None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await; // user holds it; ceiling does NOT
+    let _g = gw.live.register("t1");
+    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_permitted"));
+    grant(&gw.pool, "channel_instance", "chan", "llm:messages").await; // positive control
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+}
+
+/// REVIEW FOCUS 1: a `verification: none` channel is capped by the empty
+/// `unverified-ceiling` role, so nested LLM is denied even for a user holding
+/// it, with an audit row naming the unverified cap and `via`; widening the
+/// role (the operator's documented fix) makes the same token pass.
+#[tokio::test]
+async fn unverified_channel_denies_nested_llm_until_the_ceiling_is_widened() {
+    let gw = start(cfg(), None).await;
+    insert_channel(&gw.pool, "chan-u", "none").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+    grant(&gw.pool, "channel_instance", "chan-u", "llm:messages").await;
+    let _g = gw.live.register("t1");
+    let tok = mint(
+        &gw.ring,
+        &turn_claims(user, "capability:rag", "t1", "chan-u"),
+    );
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    let (reason, via): (String, Option<String>) = sqlx::query_as(
+        "SELECT reason, via FROM authz_audit WHERE principal = $1 AND resource = 'llm:messages' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert!(
+        reason.contains("unverified"),
+        "the operator must be able to see WHY: {reason}"
+    );
+    assert_eq!(via.as_deref(), Some("capability:rag"));
+    // The documented fix: widen the global `unverified-ceiling` role.
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM role WHERE name = 'unverified-ceiling'")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'llm:messages')").bind(role).execute(&gw.pool).await.unwrap();
+    assert_eq!(
+        post_tok(&gw, &tok, &body()).await.0,
+        PASSED,
+        "positive control: widened ceiling lets the same token through"
+    );
+}
+
+/// Mutation 8 (skip the depth check) must make this fail.
+#[tokio::test]
+async fn depth_boundary_max_ok_plus_one_refused_and_audited() {
+    let gw = start(cfg(), None).await; // max_depth = 3
+    let user = insert_user(&gw.pool, "svc:u", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+    for (depth, expected) in [(3u8, PASSED), (4u8, 403u16)] {
+        let mut c = service_claims(user, "capability:rag", 0);
+        c.depth = depth;
+        let (s, v) = post_tok(&gw, &mint(&gw.ring, &c), &body()).await;
+        assert_eq!(s, expected, "depth {depth}: {v}");
+        if depth == 4 {
+            assert!(msg(&v).starts_with("depth_exceeded"));
+        }
+    }
+    let refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason LIKE 'depth_exceeded%' AND via = 'capability:rag'")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(
+        refusals, 1,
+        "a step 4-6 refusal after a verified sub writes a deny row"
+    );
+}
+
+/// Mutation 9 (skip the budget increment) must make this fail.
+#[tokio::test]
+async fn turn_budget_boundary_nth_ok_then_429() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 3;
+    let gw = start(c, None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+    grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
+    let _g = gw.live.register("t1");
+    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    for n in 1..=3 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
+    }
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("nested_budget_exceeded"));
+    // another turn has its own budget (positive control)
+    let _g2 = gw.live.register("t2");
+    let tok2 = mint(&gw.ring, &turn_claims(user, "capability:rag", "t2", "chan"));
+    assert_eq!(post_tok(&gw, &tok2, &body()).await.0, PASSED);
+}
+
+/// REVIEW FOCUS 2: a parallel batch never overshoots the budget.
+#[tokio::test]
+async fn concurrent_calls_never_overshoot_the_turn_budget() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 5;
+    let gw = start(c, None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+    grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
+    let _g = gw.live.register("t1");
+    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let addr = gw.addr;
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let tok = tok.clone();
+            tokio::spawn(async move {
+                reqwest::Client::new()
+                    .post(format!("http://{addr}/v1/messages"))
+                    .header("x-api-key", tok)
+                    .json(&body())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            })
+        })
+        .collect();
+    let mut passed = 0;
+    let mut limited = 0;
+    for h in handles {
+        match h.await.unwrap() {
+            501 => passed += 1,
+            429 => limited += 1,
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!((passed, limited), (5, 11));
+}
+
+/// REVIEW FOCUS 4 + mutation 3 (skip the live-turn check): a turn token dies with
+/// its turn even before `exp`; a service token ignores the live set entirely.
+#[tokio::test]
+async fn service_tokens_ignore_the_live_turn_set_turn_tokens_do_not() {
+    let gw = start(cfg(), None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let human = insert_user(&gw.pool, "h", "human").await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    for u in [human, svc] {
+        grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
+    }
+    grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
+    let turn_tok = mint(
+        &gw.ring,
+        &turn_claims(human, "capability:rag", "t1", "chan"),
+    );
+    let svc_tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    // never registered -> turn_ended (the "coordinator restarted" case)
+    let (s, v) = post_tok(&gw, &turn_tok, &body()).await;
+    assert_eq!(s, 401, "{v}");
+    assert!(msg(&v).starts_with("turn_ended"));
+    // F1: the step-5 refusal ITSELF is audited (only step 5 writes this row; step 8's
+    // NotLive -> turn_ended is a race fallback that is not audited).
+    let denies: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'turn_ended%' AND via = 'capability:rag'")
+        .bind(human).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denies, 1, "step 5 wrote a deny row naming via");
+    // live -> passes (positive control)
+    let guard = gw.live.register("t1");
+    assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, PASSED);
+    // ended again within `exp` -> refused (replay)
+    drop(guard);
+    assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, 401);
+    // the service token never needed the live set
+    assert_eq!(post_tok(&gw, &svc_tok, &body()).await.0, PASSED);
+}
+
+/// Mutation 4 (skip the epoch comparison) must make this fail.
+#[tokio::test]
+async fn service_epoch_equal_ok_older_refused_and_rotation_revokes_immediately() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    let tok0 = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    assert_eq!(
+        post_tok(&gw, &tok0, &body()).await.0,
+        PASSED,
+        "epoch == current"
+    );
+    sqlx::query(r#"UPDATE "user" SET token_epoch = 1 WHERE id = $1"#)
+        .bind(svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = post_tok(&gw, &tok0, &body()).await;
+    assert_eq!(s, 401, "{v}");
+    assert!(msg(&v).starts_with("token_revoked"));
+    assert_eq!(
+        post_tok(
+            &gw,
+            &mint(&gw.ring, &service_claims(svc, "capability:rag", 1)),
+            &body()
+        )
+        .await
+        .0,
+        PASSED,
+        "new epoch accepted"
+    );
+}
+
+#[tokio::test]
+async fn disabled_service_principal_and_wrong_kind_are_refused() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    let human = insert_user(&gw.pool, "h", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    for u in [svc, human] {
+        grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
+    }
+    let svc_tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = post_tok(&gw, &svc_tok, &body()).await;
+    assert_eq!(s, 403);
+    assert!(msg(&v).starts_with("principal_disabled"));
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_tok(&gw, &svc_tok, &body()).await.0,
+        PASSED,
+        "re-enabled -> passes (flips on the next request)"
+    );
+    // service-mode token whose sub is a HUMAN row -> wrong kind
+    let (s, v) = post_tok(
+        &gw,
+        &mint(&gw.ring, &service_claims(human, "capability:rag", 0)),
+        &body(),
+    )
+    .await;
+    assert_eq!(s, 403);
+    assert!(msg(&v).starts_with("wrong_kind"));
+}
+
+/// REVIEW FOCUS 5: `via` is kind-prefixed; a same-named tool never borrows a capability's `uses`.
+#[tokio::test]
+async fn via_kind_prefix_selects_the_right_manifest_table() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:twin", "service").await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    insert_tool(&gw.pool, "twin", json!({"llm": false})).await;
+    insert_capability(&gw.pool, "twin", json!({"llm": true})).await;
+    let tool_tok = mint(&gw.ring, &service_claims(svc, "tool:twin", 0));
+    let cap_tok = mint(&gw.ring, &service_claims(svc, "capability:twin", 0));
+    let (s, v) = post_tok(&gw, &tool_tok, &body()).await;
+    assert_eq!(s, 403);
+    assert!(
+        msg(&v).starts_with("not_declared"),
+        "the TOOL twin declares nothing"
+    );
+    assert_eq!(
+        post_tok(&gw, &cap_tok, &body()).await.0,
+        PASSED,
+        "the CAPABILITY twin declares llm"
+    );
+    // and the reverse
+    sqlx::query(
+        "UPDATE tool_manifest SET uses = '{\"llm\":true,\"capabilities\":[]}' WHERE name = 'twin'",
+    )
+    .execute(&gw.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE capability_manifest SET uses = '{\"llm\":false,\"capabilities\":[]}' WHERE name = 'twin'").execute(&gw.pool).await.unwrap();
+    assert_eq!(post_tok(&gw, &tool_tok, &body()).await.0, PASSED);
+    assert_eq!(post_tok(&gw, &cap_tok, &body()).await.0, 403);
+    // unknown `via` manifests / malformed `via`
+    for via in ["tool:ghost", "capability:ghost", "nonsense", "robot:twin"] {
+        let (s, v) = post_tok(&gw, &mint(&gw.ring, &service_claims(svc, via, 0)), &body()).await;
+        assert_eq!(s, 403, "{via}");
+        assert!(msg(&v).starts_with("via_unknown"), "{via}: {v}");
+    }
+}
+
+/// D8: the manifest is re-read LIVE on every request -- removing `uses.llm`
+/// refuses the very next call with the SAME token.
+#[tokio::test]
+async fn live_manifest_reread_a_removed_declaration_refuses_the_same_token() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    sqlx::query("UPDATE capability_manifest SET uses = '{\"llm\":false,\"capabilities\":[]}' WHERE name = 'rag'").execute(&gw.pool).await.unwrap();
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 403);
+}
+
+/// Mutation 10 (skip `llm_call` consumption) must make this fail; the
+/// channel bucket is exhausted independently; a quota refusal is NOT audited.
+#[tokio::test]
+async fn llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent() {
+    let gw = start(cfg(), None).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    insert_channel(&gw.pool, "chan2", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
+    for ch in ["chan", "chan2"] {
+        grant(&gw.pool, "channel_instance", ch, "llm:messages").await;
+    }
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'llm_call', 2, 2, 0)").bind(user).execute(&gw.pool).await.unwrap();
+    let _g = gw.live.register("t1");
+    let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    let audit_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1")
+            .bind(user)
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap();
+    let (s, v, h) = post(&gw, &[("x-api-key", &tok)], &body()).await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("quota_exceeded"));
+    assert!(
+        h.get("retry-after").is_some(),
+        "quota refusals carry retry-after"
+    );
+    // Quota refusals are not audited (authorize() ran for this request, so exactly +1 allow row, no deny row).
+    let denies: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny'",
+    )
+    .bind(user)
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(denies, 0);
+    let audit_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1")
+            .bind(user)
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_after, audit_before + 1);
+    // Channel bucket: exhaust chan2's bucket independently of the principal's (a fresh user, no principal bucket).
+    let user2 = insert_user(&gw.pool, "u2", "human").await;
+    grant(&gw.pool, "user", &user2.to_string(), "llm:messages").await;
+    sqlx::query("INSERT INTO quota_bucket (channel_instance_id, kind, tokens, capacity, refill_per_second) VALUES ('chan2', 'llm_call', 1, 1, 0)").execute(&gw.pool).await.unwrap();
+    let _g2 = gw.live.register("t2");
+    let tok2 = mint(
+        &gw.ring,
+        &turn_claims(user2, "capability:rag", "t2", "chan2"),
+    );
+    assert_eq!(post_tok(&gw, &tok2, &body()).await.0, PASSED);
+    assert_eq!(
+        post_tok(&gw, &tok2, &body()).await.0,
+        429,
+        "chan2's own bucket ran dry"
+    );
+}
+
+#[tokio::test]
+async fn credential_headers_conflict_equal_and_absent() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    let t = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let mut other = service_claims(svc, "capability:rag", 0);
+    other.depth = 2; // a second, equally valid token whose bytes certainly differ
+    let t2 = mint(&gw.ring, &other);
+    assert_eq!(post(&gw, &[("x-api-key", &t)], &body()).await.0, PASSED);
+    assert_eq!(
+        post(&gw, &[("x-kubeclaw-delegation", &t)], &body()).await.0,
+        PASSED
+    );
+    assert_eq!(
+        post(
+            &gw,
+            &[("x-api-key", &t), ("x-kubeclaw-delegation", &t)],
+            &body()
+        )
+        .await
+        .0,
+        PASSED,
+        "equal is accepted"
+    );
+    let (s, v, _) = post(
+        &gw,
+        &[("x-api-key", &t), ("x-kubeclaw-delegation", &t2)],
+        &body(),
+    )
+    .await;
+    assert_eq!(s, 400, "{v}");
+    assert!(msg(&v).starts_with("conflicting_credentials"));
+    let (s, v, _) = post(&gw, &[("x-api-key", "garbage")], &body()).await;
+    assert_eq!(s, 401, "{v}");
+    assert_eq!(post(&gw, &[], &body()).await.0, 401);
+}
+
+/// §4.7 step 3a runs BEFORE any DB work: an invalid body with a token whose
+/// `via` has no manifest is 400, not 403 `via_unknown` (positive control: the
+/// valid body then reaches step 6).
+#[tokio::test]
+async fn request_validation_runs_before_the_database_steps_and_has_exact_boundaries() {
+    let gw = start(cfg(), None).await; // allowed_models=[MODEL], max_tokens_cap=100
+    let svc = insert_user(&gw.pool, "svc:ghost", "service").await;
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:ghost", 0));
+    let (s, v) = post_tok(
+        &gw,
+        &tok,
+        &json!({"model": "evil", "max_tokens": 10, "messages": []}),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(msg(&v).starts_with("model_not_allowed"), "{v}");
+    assert_eq!(
+        post_tok(
+            &gw,
+            &tok,
+            &json!({"model": MODEL, "max_tokens": 101, "messages": []})
+        )
+        .await
+        .0,
+        400,
+        "cap+1"
+    );
+    assert_eq!(
+        post_tok(&gw, &tok, &json!({"model": MODEL, "messages": []}))
+            .await
+            .0,
+        400,
+        "max_tokens absent"
+    );
+    assert_eq!(
+        post_tok(&gw, &tok, &json!({"model": MODEL, "max_tokens": 10}))
+            .await
+            .0,
+        400,
+        "messages absent"
+    );
+    assert_eq!(
+        post_tok(&gw, &tok, &json!([1, 2])).await.0,
+        400,
+        "non-object"
+    );
+    let raw = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status().as_u16(), 400);
+    // positive control: a valid body gets past 3a and fails only at step 6 (`via_unknown`)
+    let (s, v) = post_tok(
+        &gw,
+        &tok,
+        &json!({"model": MODEL, "max_tokens": 100, "messages": []}),
+    )
+    .await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("via_unknown"));
+}
+
+/// §4.7 step 1 runs before authentication; routing and error shapes.
+#[tokio::test]
+async fn body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped() {
+    let gw = start(cfg(), None).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/v1/messages", gw.addr);
+    // over the cap with NO token -> 413 (not 401): the cap precedes auth.
+    // Deterministic: the over-cap Content-Length is declared in the headers
+    // and no body byte is ever sent.
+    let raw = raw_http(
+        gw.addr,
+        &format!(
+            "POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1
+        ),
+        None,
+    )
+    .await;
+    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
+    assert!(raw.contains("request_too_large"), "{raw}");
+    assert!(
+        captured_logs().contains("request_too_large"),
+        "step-1 refusal must warn! (spec 4.11)"
+    );
+    // A chunked body with no Content-Length that overruns the cap is also 413.
+    let raw = raw_http(
+        gw.addr,
+        "POST /v1/messages HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+        Some(kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1),
+    )
+    .await;
+    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
+    let body413: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}").trim())
+        .or_else(|_| {
+            // chunked response framing: take the JSON object between the braces
+            let t = raw
+                .find('{')
+                .zip(raw.rfind('}'))
+                .map(|(i, j)| &raw[i..=j])
+                .unwrap_or("{}");
+            serde_json::from_str::<Value>(t)
+        })
+        .unwrap();
+    assert_eq!(
+        (body413["type"].as_str(), body413["error"]["type"].as_str()),
+        (Some("error"), Some("request_too_large"))
+    );
+    // exactly at the cap with no token -> reaches auth -> 401 (positive control)
+    let at_cap = vec![b'x'; kubeclaw_coordinator::gateway::BODY_CAP_BYTES];
+    assert_eq!(
+        client
+            .post(&url)
+            .body(at_cap)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    // routing
+    assert_eq!(
+        client
+            .get(format!("http://{}/healthz", gw.addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let nf = client
+        .post(format!("http://{}/nope", gw.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nf.status().as_u16(), 404);
+    assert_eq!(
+        nf.json::<Value>().await.unwrap()["error"]["type"],
+        "not_found_error"
+    );
+    let mna = client.get(&url).send().await.unwrap();
+    assert_eq!(mna.status().as_u16(), 405);
+    assert_eq!(
+        mna.json::<Value>().await.unwrap()["error"]["type"],
+        "not_found_error"
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{}/mcp", gw.addr))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404,
+        "/mcp is 404 until cycle 2"
+    );
+    // fixed messages: a 403 never echoes the principal id
+    let user = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": false})).await;
+    let tok = mint(&gw.ring, &service_claims(user, "capability:rag", 0));
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403);
+    assert!(
+        !v.to_string().contains(&user.to_string()),
+        "no claim values in error messages: {v}"
+    );
+}
+
+/// Spec 4.11/F16: refusals before a verified sub emit a `warn!` with the reason
+/// and NO token material or claim values. Positive control: the same capture
+/// does contain the warn event's own (non-secret) text.
+#[tokio::test]
+async fn pre_auth_refusals_warn_without_token_material_or_claim_values() {
+    let gw = start(cfg(), None).await;
+    let user = insert_user(&gw.pool, "svc:rag", "service").await;
+    // A well-formed token signed by a DIFFERENT ring (same kid): fails verification.
+    let foreign = KeyRing::generate("k1");
+    let forged = mint(&foreign, &service_claims(user, "capability:rag", 0));
+    let (s, _) = post_tok(&gw, &forged, &body()).await;
+    assert_eq!(s, 401);
+    let (s, _) = post_tok(&gw, "SECRETGARBAGE123", &body()).await;
+    assert_eq!(s, 401);
+    let (s, _, _) = post(&gw, &[], &body()).await;
+    assert_eq!(s, 401);
+    let logs = captured_logs();
+    assert!(
+        logs.contains("gateway refused a delegation token"),
+        "positive control: the warn is captured"
+    );
+    assert!(
+        logs.contains("no_token"),
+        "the no-token refusal carries its reason"
+    );
+    assert!(
+        !logs.contains("SECRETGARBAGE123"),
+        "no token material in logs"
+    );
+    assert!(!logs.contains(&forged), "no token material in logs");
+    assert!(!logs.contains(&user.to_string()), "no claim values in logs");
+}
+
+/// §4.7 step 1: the global concurrency cap is a 429 BEFORE authentication.
+#[tokio::test]
+async fn the_concurrency_cap_is_a_pre_auth_429_and_frees_when_the_request_ends() {
+    let gw = start(cfg(), Some(1)).await;
+    let url = format!("http://{}/v1/messages", gw.addr);
+    // Occupy the single permit with a request whose body never completes.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let slow = tokio::spawn({
+        let url = url.clone();
+        async move {
+            reqwest::Client::new()
+                .post(url)
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+        }
+    });
+    tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (s, v, _) = post(&gw, &[], &body()).await; // no token: the cap must answer before auth would
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("concurrency_cap"));
+    assert!(
+        captured_logs().contains("concurrency_cap"),
+        "step-1 refusal must warn! (spec 4.11)"
+    );
+    drop(tx); // finish the slow request's body -> permit released
+    let _ = slow.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        post(&gw, &[], &body()).await.0,
+        401,
+        "positive control: permit freed, request reaches auth"
+    );
+}
+
+#[tokio::test]
+async fn the_gateway_refuses_to_start_without_a_keyring_or_a_broker_url() {
+    let pool = PgPool::connect_lazy("postgres://x@127.0.0.1:1/x").unwrap();
+    let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
+        Arc::new(SqlPolicyEngine::new(pool.clone()));
+    let ring = KeyRing::generate("k1");
+    let mk = |ring: Option<KeyRing>, url: &str| {
+        GatewayState::try_new(
+            pool.clone(),
+            policy.clone(),
+            ring,
+            Arc::new(LiveTurns::default()),
+            cfg(),
+            url,
+        )
+    };
+    assert!(mk(None, "http://b").is_err(), "no KeyRing");
+    assert!(mk(Some(ring.clone()), "").is_err(), "no broker base URL");
+    assert!(mk(Some(ring), "http://b").is_ok(), "positive control");
+}
+
+/// Carried from Task 5(a): if the refusal audit write itself fails the request
+/// still fails closed (non-2xx), as a 500 `api_error`. Positive control: with the
+/// audit table intact the same request is an ordinary audited 403.
+#[tokio::test]
+async fn a_failing_refusal_audit_write_still_fails_closed_with_500() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    let mut deep = service_claims(svc, "capability:rag", 0);
+    deep.depth = 4; // > max_depth 3: a step-4 refusal, which writes via write_gateway_refusal
+    let tok = mint(&gw.ring, &deep);
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(
+        (s, msg(&v).starts_with("depth_exceeded")),
+        (403, true),
+        "positive control: {v}"
+    );
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    sqlx::query("ALTER TABLE authz_audit_gone RENAME TO authz_audit")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(s, 500, "{v}");
+    assert_eq!(v["error"]["type"], "api_error");
+    // And a request that WOULD pass every check also fails closed when authorize()'s audit cannot be written.
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let ok_tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let (s, v) = post_tok(&gw, &ok_tok, &body()).await;
+    sqlx::query("ALTER TABLE authz_audit_gone RENAME TO authz_audit")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        s, 500,
+        "authorize failure is fail-closed, never a pass: {v}"
+    );
+    assert_eq!(
+        post_tok(&gw, &ok_tok, &body()).await.0,
+        PASSED,
+        "positive control: restored table passes"
+    );
+}
+
+/// Carried from Task 5(b): the `via` on the audit row is the verified token's,
+/// never anything the request supplies (headers or body).
+#[tokio::test]
+async fn audit_via_comes_only_from_the_verified_token_never_request_input() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": false})).await;
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    let evil = json!({"model": MODEL, "max_tokens": 10, "messages": [], "via": "capability:evil"});
+    let (s, v, _) = post(
+        &gw,
+        &[
+            ("x-api-key", &tok),
+            ("x-kubeclaw-via", "capability:evil"),
+            ("via", "capability:evil"),
+        ],
+        &evil,
+    )
+    .await;
+    assert_eq!(s, 403, "{v}");
+    // Same for the authorize() path: grant llm so it is declared, deny at authorize (no grant).
+    sqlx::query("UPDATE capability_manifest SET uses = '{\"llm\":true,\"capabilities\":[]}' WHERE name = 'rag'").execute(&gw.pool).await.unwrap();
+    let (s, _, _) = post(
+        &gw,
+        &[("x-api-key", &tok), ("x-kubeclaw-via", "capability:evil")],
+        &evil,
+    )
+    .await;
+    assert_eq!(s, 403);
+    let vias: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT via FROM authz_audit WHERE principal = $1 ORDER BY id")
+            .bind(svc)
+            .fetch_all(&gw.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        vias.len(),
+        2,
+        "one deny row per refusal (positive control that rows exist)"
+    );
+    assert!(
+        vias.iter().all(|v| v.as_deref() == Some("capability:rag")),
+        "{vias:?}"
+    );
+}
