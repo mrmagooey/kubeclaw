@@ -1637,3 +1637,125 @@ async fn a_tool_using_llm_whose_credential_shares_an_env_key_with_the_gateway_en
         200
     );
 }
+
+#[tokio::test]
+async fn tool_uses_refusals_each_with_a_positive_control() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let tool_url = |n: &str| format!("http://{addr}/admin/registry/tools/{n}");
+    let cap_url = |n: &str| format!("http://{addr}/admin/registry/capabilities/{n}");
+
+    // Unregistered capability -> 400 naming it; registering it flips the same PUT to 201.
+    let body = with_uses(
+        tool_json("t_uses", &[]),
+        serde_json::json!({"capabilities": ["ghost"]}),
+    );
+    let (s, text) = put_json(&client, tool_url("t_uses"), &token, &body).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("ghost"), "must name the capability: {text}");
+    assert_eq!(
+        put_json(
+            &client,
+            cap_url("ghost"),
+            &token,
+            &capability_json("ghost", &[])
+        )
+        .await
+        .0,
+        201
+    );
+    assert_eq!(
+        put_json(&client, tool_url("t_uses"), &token, &body).await.0,
+        201,
+        "positive control"
+    );
+
+    // Self-use -> 400 with the specific message.
+    let selfie = with_uses(
+        tool_json("t_self", &[]),
+        serde_json::json!({"capabilities": ["t_self"]}),
+    );
+    let (s, text) = put_json(&client, tool_url("t_self"), &token, &selfie).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("own name"), "{text}");
+
+    // Reserved name -> 400 "reserved" (pure check runs before the DB check).
+    let reserved = with_uses(
+        tool_json("t_res", &[]),
+        serde_json::json!({"capabilities": ["kubeclaw_evil"]}),
+    );
+    let (s, text) = put_json(&client, tool_url("t_res"), &token, &reserved).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("reserved"), "{text}");
+
+    // Clean control.
+    assert_eq!(
+        put_json(&client, tool_url("t_res"), &token, &tool_json("t_res", &[]))
+            .await
+            .0,
+        201
+    );
+
+    // Schema-level refusals for a tool's `uses`.
+    for bad in [
+        serde_json::json!({"capabilities": ["ghost", "ghost"]}),
+        serde_json::json!({"llm": "yes"}),
+        serde_json::json!({"llm": true, "extra": 1}),
+    ] {
+        let (s, _) = put_json(
+            &client,
+            tool_url("t_uses"),
+            &token,
+            &with_uses(tool_json("t_uses", &[]), bad.clone()),
+        )
+        .await;
+        assert_eq!(s, 400, "{bad} must be refused by the tool schema");
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_capability_named_by_another_manifests_uses_succeeds() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let cap_url = |n: &str| format!("http://{addr}/admin/registry/capabilities/{n}");
+    assert_eq!(
+        put_json(
+            &client,
+            cap_url("echo"),
+            &token,
+            &capability_json("echo", &[])
+        )
+        .await
+        .0,
+        201
+    );
+    let dependent = with_uses(
+        capability_json("summarise", &[]),
+        serde_json::json!({"capabilities": ["echo"]}),
+    );
+    assert_eq!(
+        put_json(&client, cap_url("summarise"), &token, &dependent)
+            .await
+            .0,
+        201
+    );
+    let del = client
+        .delete(cap_url("echo"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status().as_u16(), 204);
+    // Dependent manifest still present; the target is really gone.
+    let get = |n: &str| client.get(cap_url(n)).bearer_auth(&token).send();
+    assert_eq!(get("summarise").await.unwrap().status().as_u16(), 200);
+    assert_eq!(get("echo").await.unwrap().status().as_u16(), 404);
+}
