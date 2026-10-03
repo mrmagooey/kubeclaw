@@ -295,6 +295,9 @@ fn fold_gateway_base_url_envs(
     Ok(())
 }
 
+/// The env var carrying the delegation token (by `secretKeyRef`) for a `uses.llm` tool.
+const RESERVED_DELEGATION_ENV: &str = "ANTHROPIC_API_KEY";
+
 /// Sanitizes a tool name, a turn id fragment, and the per-attempt `job_id`
 /// into a valid Kubernetes object name (`[a-z0-9-]`, max 63 chars, DNS-1123
 /// label rules) — `tool.name` is already constrained to `^[a-z0-9_]+$` by
@@ -365,10 +368,12 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
 /// function reading like the manifest YAML an operator would otherwise
 /// write by hand, which is exactly what this function exists to make sure
 /// no one has to.
-// ponytail: 9 positional args is the honest shape of "every distinct
-// per-call input this JSON needs" -- a params struct would just move the
-// same 9 fields one level out with no behavior change; revisit if a tenth
-// shows up.
+// ponytail: 10 positional args (namespace, job_id, tool, inv, token secret,
+// base_url_envs, dns_ip, init image, attachment bytes, delegation flag) is the
+// honest shape of "every distinct per-call input this JSON needs" -- a params
+// struct would just move the same 10 fields one level out with no behavior
+// change, and the single production caller is `attempt`; revisit if an
+// eleventh shows up.
 #[allow(clippy::too_many_arguments)]
 pub fn build_job_spec(
     namespace: &str,
@@ -501,7 +506,7 @@ pub fn build_job_spec(
             // By reference, never a literal: the token must not appear in
             // the Job spec.
             env.push(serde_json::json!({
-                "name": "ANTHROPIC_API_KEY",
+                "name": RESERVED_DELEGATION_ENV,
                 "valueFrom": { "secretKeyRef": { "name": token_secret_name, "key": "delegation" } }
             }));
         }
@@ -795,6 +800,44 @@ impl K8sJobRunner {
         // the apiserver.
         let job_name_for_log = job_name(&tool.name, &inv.turn_id, &job_id);
 
+        // Every config-only failure (catalog resolution, env collisions) is decided
+        // BEFORE anything is created: a refusal here never leaves a token Secret.
+        // Fix round 1 (R-G1-2 #1): a credential naming no matching catalog
+        // entry is a per-tool catalog-consistency bug (an operator error --
+        // see this function's own doc comment above) -- NOT an
+        // authorization decision like `credential_ids`'s tunnel-destination
+        // gate above it, which refuses minting a token at all. Nothing is
+        // being refused here, just a dangling reference resolved. This is
+        // the exact failure mode `docs/PROJECT-STATE.md` records (an e2e
+        // fixture with an empty `credential_id` making dispatch fail with
+        // "no catalog entry") -- before this fix, that killed the whole
+        // turn instead of just this one tool call.
+        let mut base_url_envs = match resolve_base_url_envs(&self.catalog, tool) {
+            Ok(envs) => envs,
+            Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
+        };
+        // Spec §4.6: a `uses.llm` tool also gets the gateway's base URL
+        // env. A missing gateway entry or a key collision fails only this
+        // call, like a dangling credential.
+        if tool.uses.llm {
+            if let Err(e) = fold_gateway_base_url_envs(&self.catalog, &mut base_url_envs) {
+                return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+            }
+        }
+        // The delegation reaches the tool as `ANTHROPIC_API_KEY` by secretKeyRef
+        // (`build_job_spec`); a catalog `base_url_envs` entry naming the same env
+        // var would emit a duplicate, ambiguous env entry. Refused outright.
+        if base_url_envs.contains_key(RESERVED_DELEGATION_ENV) {
+            return Ok(tool_job_failed(
+                &job_name_for_log,
+                tool,
+                inv,
+                anyhow::anyhow!(
+                    "env var '{RESERVED_DELEGATION_ENV}' is reserved for the delegation token but a catalog entry's base_url_envs sets it"
+                ),
+            ));
+        }
+
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
         // `build_job_spec` mounts read-only at the fixed token path.
@@ -855,28 +898,6 @@ impl K8sJobRunner {
             return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
         }
 
-        // Fix round 1 (R-G1-2 #1): a credential naming no matching catalog
-        // entry is a per-tool catalog-consistency bug (an operator error --
-        // see this function's own doc comment above) -- NOT an
-        // authorization decision like `credential_ids`'s tunnel-destination
-        // gate above it, which refuses minting a token at all. Nothing is
-        // being refused here, just a dangling reference resolved. This is
-        // the exact failure mode `docs/PROJECT-STATE.md` records (an e2e
-        // fixture with an empty `credential_id` making dispatch fail with
-        // "no catalog entry") -- before this fix, that killed the whole
-        // turn instead of just this one tool call.
-        let mut base_url_envs = match resolve_base_url_envs(&self.catalog, tool) {
-            Ok(envs) => envs,
-            Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
-        };
-        // Spec §4.6: a `uses.llm` tool also gets the gateway's base URL
-        // env. A missing gateway entry or a key collision fails only this
-        // call, like a dangling credential.
-        if tool.uses.llm {
-            if let Err(e) = fold_gateway_base_url_envs(&self.catalog, &mut base_url_envs) {
-                return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
-            }
-        }
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
         let job_spec = build_job_spec(
             &self.namespace,
@@ -3019,9 +3040,8 @@ mod mock_apiserver_tests {
 
     /// Covers conversion #1 (fix round 1, R-G1-2): `resolve_base_url_envs`
     /// erroring (a tool declaring a credential with no matching catalog
-    /// entry) fails only this tool call. The Secret create (call #0) must
-    /// succeed and nothing past it is ever attempted -- `resolve_base_url_
-    /// envs` runs before `build_job_spec`/`jobs.create`.
+    /// entry) fails only this tool call. A config failure creates NOTHING:
+    /// the env resolution runs before the token Secret is created.
     #[tokio::test]
     async fn resolve_base_url_envs_error_fails_only_this_tool_call() {
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest]);
@@ -3035,8 +3055,8 @@ mod mock_apiserver_tests {
         assert_opaque_tool_failure(result);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
-            "must fail right after the Secret create, before any Job call"
+            0,
+            "a catalog config failure must not create the token Secret"
         );
     }
 
@@ -3188,9 +3208,9 @@ mod mock_apiserver_tests {
         assert_eq!(envs["ANTHROPIC_BASE_URL"], "http://b/kubeclaw-gateway");
     }
 
-    /// A `uses.llm` tool with no gateway entry fails only this call, right
-    /// after the Secret create (positive control: with the entry it goes on
-    /// to the Job create).
+    /// A `uses.llm` tool with no gateway entry fails only this call, before
+    /// any Secret is created (positive control: with the entry it goes on to
+    /// the Secret and Job creates).
     #[tokio::test]
     async fn missing_gateway_entry_fails_only_this_tool_call() {
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest]);
@@ -3198,7 +3218,7 @@ mod mock_apiserver_tests {
             .attempt(&llm_tool(), &invocation(), &principal(), &[], Some("d"))
             .await;
         assert_opaque_tool_failure(result);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no Secret create");
 
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let result = runner_with_catalog(client, gateway_catalog())
@@ -3235,8 +3255,8 @@ mod mock_apiserver_tests {
         assert_opaque_tool_failure(result);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
-            "fails before the Job create"
+            0,
+            "fails before the Secret create"
         );
 
         // Positive control: a different key does not collide.
@@ -3259,5 +3279,42 @@ mod mock_apiserver_tests {
             2,
             "control reaches Job create"
         );
+    }
+
+    /// A9: the Job env wires `ANTHROPIC_API_KEY` to the delegation Secret by
+    /// `secretKeyRef`; a catalog entry whose `base_url_envs` also sets that name
+    /// would produce a duplicate env entry, so the tool is refused before any
+    /// Secret exists.
+    #[tokio::test]
+    async fn a_base_url_env_named_anthropic_api_key_is_refused_before_any_create() {
+        let catalog = |key: &str| Catalog {
+            entries: vec![
+                catalog_entry(
+                    "kubeclaw-gateway",
+                    &[("ANTHROPIC_BASE_URL", "http://b/kubeclaw-gateway")],
+                ),
+                catalog_entry("anthropic", &[(key, "http://b/anthropic")]),
+            ],
+        };
+        let mut t = llm_tool();
+        t.credentials = vec!["anthropic".to_string()];
+        // Positive control: an ordinary key reaches the Secret and Job creates.
+        let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+        let result = runner_with_catalog(client, catalog("OTHER_BASE_URL"))
+            .attempt(&t, &invocation(), &principal(), &[], Some("d"))
+            .await;
+        assert_opaque_tool_failure(result);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "control reaches Job create"
+        );
+
+        let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+        let result = runner_with_catalog(client, catalog("ANTHROPIC_API_KEY"))
+            .attempt(&t, &invocation(), &principal(), &[], Some("d"))
+            .await;
+        assert_opaque_tool_failure(result);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "refused before any create");
     }
 }
