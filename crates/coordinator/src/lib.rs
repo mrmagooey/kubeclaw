@@ -9,6 +9,7 @@ pub mod blob;
 pub mod capability;
 pub mod channel;
 pub mod config;
+pub mod gateway;
 pub mod ids;
 pub mod jobs;
 pub mod llm;

@@ -394,8 +394,9 @@ async fn run_server() -> anyhow::Result<()> {
         .strip_suffix("/anthropic")
         .unwrap_or(&config.broker_anthropic_base_url)
         .to_string();
-    let llm: Arc<dyn LlmProvider> =
-        Arc::new(AnthropicProvider::new(broker_bare_base_url).with_keyring(keyring.clone()));
+    let llm: Arc<dyn LlmProvider> = Arc::new(
+        AnthropicProvider::new(broker_bare_base_url.clone()).with_keyring(keyring.clone()),
+    );
 
     let registry = Arc::new(ConnectionRegistry::new());
 
@@ -525,6 +526,23 @@ async fn run_server() -> anyhow::Result<()> {
         signed_webhook,
     });
 
+    // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
+    // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
+    let gateway_state = Arc::new(kubeclaw_coordinator::gateway::GatewayState::try_new(
+        pool.clone(),
+        policy.clone(),
+        deps.keyring.clone(),
+        live_turns.clone(),
+        config.gateway.clone().with_default_model(&deps.model),
+        &broker_bare_base_url,
+    )?);
+    let gateway_bind = config.gateway_bind;
+    tokio::spawn(async move {
+        if let Err(e) = serve_gateway(gateway_bind, gateway_state).await {
+            tracing::error!(error = %e, "workload gateway exited");
+        }
+    });
+
     // (W2, review follow-up) Cloned before the move into `service` below --
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
@@ -622,6 +640,23 @@ async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow
     kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
         .await
         .context("serving attachment blob upload server")?;
+    Ok(())
+}
+
+/// Serves the workload gateway (spec §4.4) on its own bind address, same
+/// shape as `serve_blob`.
+async fn serve_gateway(
+    bind: std::net::SocketAddr,
+    state: Arc<kubeclaw_coordinator::gateway::GatewayState>,
+) -> anyhow::Result<()> {
+    let app = kubeclaw_coordinator::gateway::router(state);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding workload gateway listener on {bind}"))?;
+    tracing::info!(%bind, "workload gateway listening");
+    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
+        .await
+        .context("serving workload gateway")?;
     Ok(())
 }
 
