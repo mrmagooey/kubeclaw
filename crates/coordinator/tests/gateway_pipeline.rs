@@ -1566,3 +1566,67 @@ async fn dropping_a_streaming_response_releases_the_permit_and_still_logs() {
         "output usage never arrived -> omitted, not 0: {line}"
     );
 }
+
+/// Parser differential: a repeated top-level key could pass the allow-list/cap
+/// here (last wins) while the upstream honours the first. Refused with 400.
+/// Mutation: bypass the duplicate check.
+#[tokio::test]
+async fn duplicate_top_level_keys_are_refused_and_never_reach_the_upstream() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let send = |raw: &'static str| {
+        let c = reqwest::Client::new()
+            .post(format!("http://{}/v1/messages", gw.addr))
+            .header("x-api-key", tok.clone())
+            .header("content-type", "application/json")
+            .body(raw);
+        async move { c.send().await.unwrap().status().as_u16() }
+    };
+    let dup_model = r#"{"model":"expensive","max_tokens":1,"messages":[],"model":"test-model"}"#;
+    let dup_max = r#"{"model":"test-model","max_tokens":999999,"messages":[],"max_tokens":1}"#;
+    assert_eq!(send(dup_model).await, 400);
+    assert_eq!(send(dup_max).await, 400);
+    assert!(
+        gw.upstream.received_requests().await.unwrap().is_empty(),
+        "refused before any upstream call"
+    );
+    // positive control: single keys pass and reach the upstream exactly once
+    let single = r#"{"model":"test-model","max_tokens":1,"messages":[]}"#;
+    assert_eq!(send(single).await, 200);
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+/// An upstream 3xx is returned as-is and never followed.
+#[tokio::test]
+async fn an_upstream_redirect_is_returned_unchanged_and_not_followed() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let target = MockServer::start().await;
+    Mock::given(matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&target)
+        .await;
+    Mock::given(matchers::method("POST"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/elsewhere", target.uri())),
+        )
+        .mount(&gw.upstream)
+        .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = client
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 307, "returned as-is");
+    assert!(
+        target.received_requests().await.unwrap().is_empty(),
+        "the redirect target must never be hit"
+    );
+}

@@ -121,6 +121,9 @@ impl AnthropicProvider {
             broker_base_url,
             http: reqwest::Client::builder()
                 .timeout(REQUEST_TIMEOUT)
+                // The broker is the only upstream; a redirect is never followed
+                // (the gateway passes responses through as-is).
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client with only a timeout set cannot fail to build"),
             keyring: OnceLock::new(),

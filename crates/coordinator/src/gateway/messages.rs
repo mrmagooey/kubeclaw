@@ -17,6 +17,45 @@ pub(crate) struct ParsedRequest {
     pub stream: bool,
 }
 
+/// Parser-differential guard. `serde_json::Value` keeps the LAST of a repeated
+/// key, but the original bytes are forwarded verbatim and the upstream may honour
+/// the FIRST, so a duplicate `model`/`max_tokens` could pass the allow-list and
+/// cap here yet run differently there. Any repeated TOP-LEVEL key is refused.
+/// Only the top level is checked: nested objects (e.g. inside `messages` or
+/// `tools`) are never inspected by the gateway, so repeats there cannot change
+/// an authorization decision. The body is not re-serialized.
+struct UniqueTopLevelKeys;
+
+impl<'de> serde::Deserialize<'de> for UniqueTopLevelKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = UniqueTopLevelKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(k) = m.next_key::<String>()? {
+                    if !seen.insert(k) {
+                        return Err(serde::de::Error::custom("duplicate key"));
+                    }
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(UniqueTopLevelKeys)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+pub(crate) fn has_duplicate_top_level_key(body: &[u8]) -> bool {
+    serde_json::from_slice::<UniqueTopLevelKeys>(body).is_err()
+}
+
 /// §4.7 step 3a / §4.8: the body must parse as a JSON object; `model` a
 /// string in the allow-list; `max_tokens` an integer <= the cap (absent or
 /// larger -> 400); `messages` an array. No other inspection -- the body is
@@ -27,6 +66,11 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequ
     let obj = v.as_object().ok_or(Reason::InvalidRequest(
         "invalid_request_error: body must be a JSON object",
     ))?;
+    if has_duplicate_top_level_key(body) {
+        return Err(Reason::InvalidRequest(
+            "invalid_request_error: duplicate keys in the request body",
+        ));
+    }
     let model = obj
         .get("model")
         .and_then(|m| m.as_str())
@@ -340,6 +384,26 @@ async fn perform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_detector_checks_only_the_top_level() {
+        assert!(has_duplicate_top_level_key(br#"{"a":1,"a":2}"#));
+        assert!(has_duplicate_top_level_key(
+            br#"{"model":"x","b":{"c":1},"model":"y"}"#
+        ));
+        assert!(!has_duplicate_top_level_key(br#"{"a":1,"b":2}"#));
+        // nested repeats are allowed (top-level only)
+        assert!(!has_duplicate_top_level_key(
+            br#"{"m":[{"k":1,"k":2}],"o":{"x":1,"x":2}}"#
+        ));
+        assert!(matches!(
+            validate(
+                &cfg(),
+                br#"{"model":"m","max_tokens":1,"messages":[],"model":"m"}"#
+            ),
+            Err(Reason::InvalidRequest(_))
+        ));
+    }
 
     #[test]
     fn scan_sse_block_reads_input_from_message_start_and_output_from_message_delta() {
