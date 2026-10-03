@@ -94,7 +94,11 @@ impl HttpMcpClient {
             req = req.header(MCP_SESSION_HEADER, sid);
         }
         if let Some(d) = delegation {
-            req = req.header("x-kubeclaw-delegation", d);
+            // Sensitive: a bearer-equivalent token must not appear in debug output.
+            let mut v = reqwest::header::HeaderValue::from_str(d)
+                .map_err(|e| anyhow::anyhow!("invalid delegation header value: {e}"))?;
+            v.set_sensitive(true);
+            req = req.header("x-kubeclaw-delegation", v);
         }
 
         let resp = req

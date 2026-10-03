@@ -26,7 +26,8 @@ impl LiveTurns {
     }
 
     pub fn register(self: &Arc<Self>, turn_id: &str) -> LiveTurnGuard {
-        self.lock().insert(turn_id.to_string(), 0);
+        let prev = self.lock().insert(turn_id.to_string(), 0);
+        debug_assert!(prev.is_none(), "turn id {turn_id} registered twice");
         LiveTurnGuard {
             turns: self.clone(),
             turn_id: turn_id.to_string(),

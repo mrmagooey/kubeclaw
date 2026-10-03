@@ -486,16 +486,26 @@ async fn run_one_tool_call(
                     tracing::error!(error = ?e, capability = %capability.name, "minting capability identity token failed");
                 })?;
 
-            let delegation = delegation::turn_delegation(
+            // A mint failure fails only this call, model-visibly, with a
+            // fixed message (no internals) -- like the credential-deny path.
+            let delegation = match delegation::turn_delegation(
                 keyring,
                 ctx,
                 format!("capability:{}", capability.name),
                 &capability.uses,
                 crate::capability::delegation_ttl(),
-            )
-            .inspect_err(|e| {
-                tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
-            })?;
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+                    return Ok(serde_json::json!({
+                        "content": [{"type": "text", "text": format!(
+                            "capability tool {name} could not be called: delegation unavailable for this turn"
+                        )}],
+                        "isError": true,
+                    }));
+                }
+            };
 
             // A transport error becomes an `isError` result to the model,
             // not a turn error -- the model can recover from a failed tool

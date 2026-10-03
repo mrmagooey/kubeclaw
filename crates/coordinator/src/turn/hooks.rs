@@ -105,13 +105,31 @@ pub async fn run_hooks(
             &row.name,
             deps.capability_token_ttl,
         )?;
-        let delegation = super::delegation::turn_delegation(
+        // A mint failure follows the hook kind's own posture: fail-closed
+        // hooks abort (as any other hook failure does), fail-open hooks skip
+        // THIS row only -- one capability's bad delegation must not abort
+        // the turn or starve healthy hooks.
+        let delegation = match super::delegation::turn_delegation(
             keyring,
             ctx,
             format!("capability:{}", row.name),
             &row.uses,
             crate::capability::delegation_ttl(),
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let err = anyhow::anyhow!(
+                    "hook {} on capability '{}': minting delegation failed: {e}",
+                    kind.reserved_name(),
+                    row.name
+                );
+                if kind.fails_closed() {
+                    return Err(err);
+                }
+                tracing::warn!(error = %err, "fail-open hook skipped: delegation mint failed");
+                continue;
+            }
+        };
         to_call.push((row, token, delegation));
     }
 

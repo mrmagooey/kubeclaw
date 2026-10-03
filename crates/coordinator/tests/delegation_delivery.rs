@@ -3,6 +3,7 @@ use kubeclaw_coordinator::capability::{CallResult, CapabilityClient, McpTool};
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::hooks::{run_hooks, HookKind};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 use kubeclaw_coordinator::FakeCapability;
@@ -227,7 +228,12 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         },
     ]);
     let mut results = HashMap::new();
-    for tool in ["echo", "kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"] {
+    for tool in [
+        "echo",
+        "kubeclaw/on_turn_pre",
+        "kubeclaw/on_turn_post",
+        "kubeclaw/on_attachment",
+    ] {
         results.insert(tool.to_string(), text_result("r"));
     }
     let fake = Arc::new(FakeCapability::new(
@@ -418,4 +424,138 @@ async fn the_turn_is_live_during_on_turn_post_and_gone_after_every_exit_path() {
     r2.deps.llm = Arc::new(FakeLlm::scripted(vec![])); // no scripted reply -> the LLM call errors
     let _ = run_turn(&r2.deps, r2.ctx, Some("go".into()), vec![]).await;
     assert!(!r2.deps.live_turns.is_live("turn-dd"));
+}
+
+#[tokio::test]
+async fn on_attachment_gets_a_delegation_under_the_same_rule() {
+    let hooks: &[&str] = &["kubeclaw/on_attachment"];
+    let r = rig(&[
+        ("plainh", hooks, serde_json::json!({})),
+        ("rag", hooks, serde_json::json!({"llm": true})),
+    ])
+    .await;
+    run_hooks(
+        &r.deps,
+        &r.ctx,
+        HookKind::OnAttachment,
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let calls = delegation_calls(&r.fake);
+    let plain = calls
+        .iter()
+        .find(|(ep, t, _)| ep.contains("plainh") && t == "kubeclaw/on_attachment")
+        .expect("plainh ran");
+    let rag = calls
+        .iter()
+        .find(|(ep, t, _)| ep.contains("rag") && t == "kubeclaw/on_attachment")
+        .expect("rag ran");
+    assert_eq!(plain.2, None);
+    assert!(rag.2.is_some(), "non-empty uses -> header present");
+}
+
+/// An empty conversation_ref makes the delegation shape check fail at mint.
+/// Each path keeps its existing failure posture instead of aborting the turn.
+#[tokio::test]
+async fn a_delegation_mint_failure_follows_each_paths_failure_posture() {
+    // (a) on_turn_pre is fail-open: the bad row is skipped, the healthy hook
+    // still runs, the turn completes.
+    let pre: &[&str] = &["kubeclaw/on_turn_pre"];
+    let mut r = rig(&[
+        ("badh", pre, serde_json::json!({"llm": true})),
+        ("goodh", pre, serde_json::json!({})),
+    ])
+    .await;
+    r.ctx.conversation_ref = String::new();
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    let calls = delegation_calls(&r.fake);
+    assert!(
+        calls
+            .iter()
+            .any(|(ep, t, _)| ep.contains("goodh") && t == "kubeclaw/on_turn_pre"),
+        "healthy hook still runs (positive control)"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(ep, t, _)| ep.contains("badh") && t == "kubeclaw/on_turn_pre"),
+        "the row whose delegation could not be minted is skipped"
+    );
+    let ended = r.sink.ended.lock().unwrap().clone().expect("turn ended");
+    assert_eq!(ended.1, None, "the turn completed without an error");
+
+    // (b) on_attachment is fail-closed: same capability, same bad ctx -> Err;
+    // with a valid ctx it succeeds (positive control).
+    let att: &[&str] = &["kubeclaw/on_attachment"];
+    let r = rig(&[("bada", att, serde_json::json!({"llm": true}))]).await;
+    run_hooks(
+        &r.deps,
+        &r.ctx,
+        HookKind::OnAttachment,
+        serde_json::json!({}),
+    )
+    .await
+    .expect("valid ctx -> ok");
+    let bad_ctx = TurnContext {
+        conversation: r.ctx.conversation,
+        principal: r.ctx.principal,
+        channel_instance: r.ctx.channel_instance.clone(),
+        conversation_ref: String::new(),
+        turn_id: TurnId("turn-bad".into()),
+    };
+    let err = run_hooks(
+        &r.deps,
+        &bad_ctx,
+        HookKind::OnAttachment,
+        serde_json::json!({}),
+    )
+    .await
+    .expect_err("fail-closed hook must fail when its delegation cannot be minted");
+    assert!(err.to_string().contains("delegation"), "{err}");
+}
+
+#[tokio::test]
+async fn a_tool_call_whose_delegation_cannot_be_minted_is_a_model_visible_error() {
+    for (conv_ref, expect_call) in [("thread-dd", true), ("", false)] {
+        let mut r = rig(&[("rag", &[], serde_json::json!({"llm": true}))]).await;
+        r.ctx.conversation_ref = conv_ref.into();
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "rag__echo".into(),
+                    arguments: serde_json::json!({}),
+                },
+                StreamEvent::End {
+                    stop_reason: "tool_use".into(),
+                },
+            ],
+            vec![
+                StreamEvent::TextDelta("ok".into()),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
+        ]));
+        r.deps.llm = llm.clone();
+        run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+            .await
+            .unwrap();
+        let called = delegation_calls(&r.fake)
+            .iter()
+            .any(|(_, t, _)| t == "echo");
+        assert_eq!(called, expect_call, "conv_ref={conv_ref:?}");
+        let ended = r.sink.ended.lock().unwrap().clone().expect("turn ended");
+        assert_eq!(ended.1, None, "the turn completes");
+        assert_eq!(ended.0, "ok", "the model got a reply");
+        let second = format!("{:?}", llm.requests()[1]);
+        assert_eq!(
+            second.contains("delegation unavailable"),
+            !expect_call,
+            "the model sees the isError only when minting failed: {second}"
+        );
+    }
 }
