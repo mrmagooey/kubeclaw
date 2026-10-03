@@ -27,6 +27,7 @@
 mod support;
 
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -121,7 +122,14 @@ fn write_file(name: &str, contents: &str) -> TempFile {
         "kubeclaw-e2e-composition-{name}-{}",
         std::process::id()
     ));
-    std::fs::File::create(&path)
+    // The name is pid-scoped, so a leftover is ours (a killed run): remove it, then `create_new`
+    // (refuses symlinks and existing files) with an owner-only mode (the channel credential).
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
         .and_then(|mut f| f.write_all(contents.as_bytes()))
         .expect("write temp file");
     TempFile(path)
@@ -926,7 +934,8 @@ fn the_broker_refuses_a_delegation_token_on_a_credentialled_route() -> Result<()
 
 // ---------- network: a T3 pod cannot reach 9003 directly; only the broker can ----------
 
-/// Deletes the probe Job and its token Secret when the probe ends (any exit path).
+/// Deletes the probe Job and its token Secret when the probe ends (any exit path). A SIGKILLed
+/// run can leave the probe Secret until the next run overwrites it.
 struct ProbeCleanup<'a>(&'a str);
 
 impl Drop for ProbeCleanup<'_> {
@@ -983,7 +992,8 @@ fn run_probe(name: &str, labelled: bool, script: &str, token: Option<&str>) -> R
     let _cleanup = ProbeCleanup(name);
     if let Some(t) = token {
         kubectl_apply(&format!(
-            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {name}\n  namespace: {NAMESPACE}\ntype: Opaque\nstringData:\n  token: \"{t}\"\n"
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {name}\n  namespace: {NAMESPACE}\ntype: Opaque\nstringData:\n  token: {}\n",
+            serde_json::to_string(t)?
         ))?;
     }
     kubectl_apply(&probe_manifest(name, labelled, script, token.is_some()))?;

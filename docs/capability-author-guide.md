@@ -29,9 +29,10 @@ means nothing is declared):
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
 - A tool with `uses.llm` must not declare a credential whose catalog entry
   sets a `base_url_envs` key that the gateway entry also sets (for example
-  `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key. At run time a
-  tool whose resolved `base_url_envs` would set `ANTHROPIC_API_KEY` is refused
-  (`tool_job_failed`), since that name is reserved for the token.
+  `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key.
+- At run time ANY tool (not only `uses.llm` ones) whose resolved
+  `base_url_envs` would set `ANTHROPIC_API_KEY` is refused (`tool_job_failed`),
+  since that name is reserved for the token.
 
 `uses` changes only through a re-`put`. Operators review it at registration:
 declaring `uses` asks for spend authority.

@@ -1571,22 +1571,19 @@ against a real Conduit homeserver:
 
 #### Follow-up wave before merge (groups A, B, C)
 
-Fixed before the merge decision, with tests: shared capped body read for
-`/mcp` (400 for non-cap read errors, 413 only over cap, early `Content-Length`
-refusal on both routes); upstream `request-id` passthrough and logging; the
-coordinator exits non-zero if the gateway listener dies after startup;
-a tool whose resolved `base_url_envs` would set `ANTHROPIC_API_KEY` is refused
-(`tool_job_failed`) and gateway env config resolves before the token Secret is
-created; a duplicate live turn id is refused (`error!`; no LLM, tool or hook
-work, no tokens minted, a fixed generic terminal error to the channel; the
-first turn's live entry and budget are untouched); identity-token mint failures follow the
-per-path posture of delegation mints (fail-open hooks skip, `on_attachment`
-fails closed, tool calls get a per-call `isError`, tool listing skips the
-capability with a `warn!`); migration 0025 NOTICE only on real insert;
-`Uses` is `deny_unknown_fields` (adding a field needs a coordinated rollout:
-an older binary reads a newer key as "declares nothing", fail-closed);
-`valid_principal_name` removed as unused; e2e suite cleanup (temp files removed,
-probe token passed via a Secret).
+Groups A and B were fixed with tests; Group C was docs and e2e changes only
+(e2e compile-checked, not run). The behaviour changes are documented in the
+spec (§4.6-§4.8, §4.12), the author guide and `docs/INSTALL.md`: shared capped
+body read for `/mcp` (400 vs 413, early `Content-Length` refusal);
+upstream `request-id` passthrough; coordinator exit when the gateway listener
+dies after startup; `ANTHROPIC_API_KEY` `base_url_envs` refusal and Secret
+created only after env config resolves; a duplicate live turn id is refused
+(no work, no tokens, generic terminal error, first turn untouched);
+identity-mint failures follow the per-path posture (see the author guide);
+migration 0025 NOTICE only on a real insert; `Uses` is `deny_unknown_fields`
+(see its doc comment for the rollout caveat); `valid_principal_name` removed.
+
+**Live e2e re-run pending at the merge gate.**
 
 **Deferred as significant (recorded, not fixed):**
 
