@@ -50,13 +50,48 @@ fn ring() -> &'static KeyRing {
     })
 }
 
+/// Brings the broker + coordinator up FIRST (`ring()` seeds `broker-signing-key`; until then the
+/// broker sits in ContainerCreating, capability-summarise cannot fetch `/keys` and fails its
+/// startup probe), then waits for capability-summarise. If it is already in CrashLoopBackOff from
+/// those failed probes, one `rollout restart` resets the backoff.
 fn summarise_ready() -> Result<()> {
+    let _ = ring();
     if wait_for_deployment("capability-summarise", Duration::from_secs(120))
-        != RolloutOutcome::Ready
+        == RolloutOutcome::Ready
     {
-        bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready -- is e2e/manifests/capability-summarise.yaml applied and capability-summarise:e2e built (cluster-up.sh)?");
+        return Ok(());
     }
-    Ok(())
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/capability-summarise",
+    ])
+    .context("restarting deployment/capability-summarise")?;
+    if wait_for_deployment("capability-summarise", Duration::from_secs(120))
+        == RolloutOutcome::Ready
+    {
+        return Ok(());
+    }
+    let describe = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "describe",
+        "pod",
+        "-l",
+        "app=capability-summarise",
+    ])
+    .unwrap_or_else(|e| format!("(describe failed: {e})"));
+    let logs = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "logs",
+        "deploy/capability-summarise",
+        "--tail=40",
+    ])
+    .unwrap_or_else(|e| format!("(logs failed: {e})"));
+    bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready, even after a restart -- is e2e/manifests/capability-summarise.yaml applied and capability-summarise:e2e built (cluster-up.sh)?\n--- describe ---\n{describe}\n--- logs ---\n{logs}")
 }
 
 fn write_file(name: &str, contents: &str) -> std::path::PathBuf {
