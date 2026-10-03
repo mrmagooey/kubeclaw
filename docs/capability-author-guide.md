@@ -137,8 +137,12 @@ token (`x-api-key` or `x-kubeclaw-delegation`).
 ## 5a. Calling other capabilities through `/mcp`
 
 List the capabilities you call in `uses.capabilities`. Then speak MCP
-streamable-HTTP to `{BROKER}/kubeclaw-gateway/mcp` (the same base as
-`ANTHROPIC_BASE_URL` without the model path), presenting the token in
+streamable-HTTP by POSTing to `<gateway route>/mcp`, where `<gateway route>`
+is the operator-supplied broker route to the workload gateway (for example
+`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway`, giving
+`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway/mcp`). A capability
+reads the route from its own configuration; see "Where the gateway URL comes
+from" in section 2. Present the token in
 `x-kubeclaw-delegation` (or `x-api-key`). The endpoint is stateless: `POST`
 only (`GET` is 405), one JSON-RPC object per request, no session ids.
 

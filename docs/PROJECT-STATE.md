@@ -102,7 +102,7 @@ Plus a follow-up that shaped the whole security design:
 - **Last merged gate (signed_webhook, `feat/signed-webhook` @ `ba67c1a9`):
   1556 workspace tests** (2 ignored), 0 failures across 100 binaries, and
   **81 e2e tests** across 23 suites. This milestone's own gate numbers are
-  pending: see the "Gate: capability composition cycle 1" bullet below. The
+  pending: see the "Gate: capability composition cycles 1+2" bullet below. The
   older bullets that follow are historical, from earlier gates.
 - *Historical (M2e piece B era):* **1118 workspace tests** (2 ignored), 0 failures across 81 test binaries
   (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
@@ -256,7 +256,7 @@ Plus a follow-up that shaped the whole security design:
   positive round trip and the tamper, stale, foreign-team, bot and replay
   refusals.
 
-- **Gate: capability composition cycle 1 (`feat/capability-composition`):**
+- **Gate: capability composition cycles 1+2 (`feat/capability-composition`):**
   Gate numbers: pending (to be recorded at the merge gate). Facts known now:
   the e2e crate compiles and lists 98 tests: 95 runnable plus the 3
   `#[ignore]`d install mutation checks. The previously recorded 81 was the
