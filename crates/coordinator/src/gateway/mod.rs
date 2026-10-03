@@ -5,8 +5,10 @@
 //! Anthropic-shape error and NO later step runs.
 
 pub mod error;
+pub mod mcp;
 pub mod messages;
 
+use crate::capability::{CapabilityClient, HttpMcpClient};
 use crate::llm::AnthropicProvider;
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::live::{BudgetOutcome, LiveTurns};
@@ -115,6 +117,8 @@ pub struct GatewayState {
     pub live_turns: Arc<LiveTurns>,
     pub config: GatewayConfig,
     pub upstream: Arc<AnthropicProvider>,
+    /// The client `/mcp tools/list` and `tools/call` dial capabilities with.
+    pub capabilities: Arc<dyn CapabilityClient>,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) body_read_timeout: std::time::Duration,
 }
@@ -145,9 +149,18 @@ impl GatewayState {
             live_turns,
             config,
             upstream,
+            capabilities: Arc::new(HttpMcpClient::new(
+                crate::capability::CAPABILITY_CALL_TIMEOUT,
+            )),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             body_read_timeout: BODY_READ_TIMEOUT,
         })
+    }
+
+    /// Replaces the capability client (default: `HttpMcpClient`).
+    pub fn with_capabilities(mut self, c: Arc<dyn CapabilityClient>) -> Self {
+        self.capabilities = c;
+        self
     }
 
     /// Test hook (the production value is `BODY_READ_TIMEOUT`).
@@ -197,8 +210,6 @@ pub(crate) fn authenticate(
 
 pub(crate) enum Target {
     Llm,
-    // Constructed by the `/mcp` handlers (Task 15); the allow keeps Task 9's clippy gate green.
-    #[allow(dead_code)]
     Capability(String),
 }
 
@@ -463,6 +474,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/v1/messages",
             post(messages::handler).fallback(method_not_allowed),
         )
+        .route("/mcp", post(mcp::handler).fallback(method_not_allowed))
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
         .with_state(state)

@@ -18,7 +18,7 @@ use std::time::Duration;
 /// MCP protocol version this client speaks in `initialize`. Not
 /// negotiated — the brief pins one version, and negotiating a range is
 /// exactly the kind of scope this task's minimal subset skips.
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 
