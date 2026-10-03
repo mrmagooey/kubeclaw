@@ -559,3 +559,142 @@ async fn a_tool_call_whose_delegation_cannot_be_minted_is_a_model_visible_error(
         );
     }
 }
+
+/// A user granted `tool:<name>` for every `tools` entry (name, `uses` JSON),
+/// on a verified channel; the LLM calls each tool in one batch, then ends.
+/// Returns the rig plus the typed `FakeJobRunner` handle.
+async fn tool_rig(tools: &[(&str, serde_json::Value)]) -> (Rig, Arc<FakeJobRunner>) {
+    let mut r = rig(&[]).await;
+    let mut canned = HashMap::new();
+    let mut calls = Vec::new();
+    for (name, uses) in tools {
+        sqlx::query(
+            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses) \
+             VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, 40, false, $3)",
+        )
+        .bind(name)
+        .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+        .bind(uses)
+        .execute(&r.pool)
+        .await
+        .unwrap();
+        for s in [
+            ("user", r.ctx.principal.0.to_string()),
+            ("channel_instance", "chan-dd".to_string()),
+        ] {
+            grant_role(&r.pool, s.0, &s.1, "invoke", &format!("tool:{name}")).await;
+        }
+        canned.insert(
+            name.to_string(),
+            kubeclaw_coordinator::jobs::JobResult::Ok(
+                serde_json::json!({"content": [], "isError": false}),
+            ),
+        );
+        calls.push(StreamEvent::ToolCall {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+        });
+    }
+    calls.push(StreamEvent::End {
+        stop_reason: "tool_use".into(),
+    });
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    r.deps.jobs = jobs.clone();
+    r.deps.llm = Arc::new(FakeLlm::scripted(vec![
+        calls,
+        vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ]));
+    (r, jobs)
+}
+
+#[tokio::test]
+async fn a_tool_job_is_handed_a_delegation_only_when_its_uses_is_non_empty() {
+    let (r, jobs) = tool_rig(&[
+        ("plain_tool", serde_json::json!({})),
+        ("llm_tool", serde_json::json!({"llm": true})),
+    ])
+    .await;
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs.delegations_for("plain_tool"),
+        vec![None],
+        "empty uses -> no delegation"
+    );
+    let d = jobs.delegations_for("llm_tool");
+    let tok = d[0]
+        .as_deref()
+        .expect("uses.llm -> delegation (positive control)");
+    let c = r.ring.verify_delegation(tok).unwrap();
+    assert_eq!(c.via, "tool:llm_tool");
+    assert_eq!(c.turn_id.as_deref(), Some("turn-dd"));
+    assert_eq!(c.depth, 1);
+    // TTL = timeout_seconds (40) + TIMEOUT_SLACK (15): read `exp` from the payload.
+    use base64::Engine;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(tok.split('.').nth(1).unwrap())
+        .unwrap();
+    let exp = serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["exp"]
+        .as_i64()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ttl = exp - now;
+    assert!(
+        (50..=55).contains(&ttl),
+        "ttl covers the Job's full lifetime (40s + 15s slack), got {ttl}"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_job_whose_delegation_cannot_be_minted_is_a_model_visible_error() {
+    for (conv_ref, expect_run) in [("thread-dd", true), ("", false)] {
+        let (mut r, jobs) = tool_rig(&[("llm_tool", serde_json::json!({"llm": true}))]).await;
+        r.ctx.conversation_ref = conv_ref.into();
+        let llm = Arc::new(FakeLlm::scripted(vec![
+            vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "llm_tool".into(),
+                    arguments: serde_json::json!({}),
+                },
+                StreamEvent::End {
+                    stop_reason: "tool_use".into(),
+                },
+            ],
+            vec![
+                StreamEvent::TextDelta("ok".into()),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
+        ]));
+        r.deps.llm = llm.clone();
+        run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            !jobs.delegations_for("llm_tool").is_empty(),
+            expect_run,
+            "conv_ref={conv_ref:?}"
+        );
+        let ended = r.sink.ended.lock().unwrap().clone().expect("turn ended");
+        assert_eq!(ended.1, None, "the turn completes");
+        assert_eq!(ended.0, "ok");
+        let second = format!("{:?}", llm.requests()[1]);
+        assert_eq!(
+            second.contains("delegation unavailable"),
+            !expect_run,
+            "{second}"
+        );
+    }
+}

@@ -17,6 +17,8 @@ pub struct FakeJobRunner {
     /// assert against this to prove the turn loop passed the right
     /// bytes through, with no live cluster.
     received: Mutex<Vec<(String, Vec<WorkspaceAttachment>)>>,
+    /// (tool name, delegation) recorded on every call.
+    delegations: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl FakeJobRunner {
@@ -24,7 +26,20 @@ impl FakeJobRunner {
         FakeJobRunner {
             canned,
             received: Mutex::new(Vec::new()),
+            delegations: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The delegation tokens this runner was handed for `tool_name`, in
+    /// call order.
+    pub fn delegations_for(&self, tool_name: &str) -> Vec<Option<String>> {
+        self.delegations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, d)| d.clone())
+            .collect()
     }
 
     /// Every `(tool_name, attachments)` this runner has observed via
@@ -54,7 +69,12 @@ impl JobRunner for FakeJobRunner {
         _inv: &ToolInvocation,
         _principal: &PrincipalId,
         attachments: &[WorkspaceAttachment],
+        delegation: Option<&str>,
     ) -> anyhow::Result<JobResult> {
+        self.delegations
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), delegation.map(str::to_string)));
         self.received
             .lock()
             .unwrap()
@@ -110,6 +130,7 @@ mod tests {
                 &invocation("web_search"),
                 &principal,
                 &[],
+                None,
             )
             .await
             .unwrap();
@@ -124,7 +145,13 @@ mod tests {
         let runner = FakeJobRunner::new(HashMap::new());
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let err = runner
-            .run(&tool("unmapped"), &invocation("unmapped"), &principal, &[])
+            .run(
+                &tool("unmapped"),
+                &invocation("unmapped"),
+                &principal,
+                &[],
+                None,
+            )
             .await
             .expect_err("no canned result should be a hard error, not a silent Ok");
         assert!(err.to_string().contains("unmapped"));
@@ -149,11 +176,17 @@ mod tests {
         let runner = FakeJobRunner::new(canned);
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let slow = runner
-            .run(&tool("slow"), &invocation("slow"), &principal, &[])
+            .run(&tool("slow"), &invocation("slow"), &principal, &[], None)
             .await
             .unwrap();
         let broken = runner
-            .run(&tool("broken"), &invocation("broken"), &principal, &[])
+            .run(
+                &tool("broken"),
+                &invocation("broken"),
+                &principal,
+                &[],
+                None,
+            )
             .await
             .unwrap();
         assert_ne!(slow, broken);
@@ -186,6 +219,7 @@ mod tests {
                 &invocation("web_search"),
                 &principal,
                 &[],
+                None,
             )
             .await
             .unwrap();
@@ -210,9 +244,33 @@ mod tests {
                 &invocation("workspace_tool"),
                 &principal,
                 &atts,
+                None,
             )
             .await
             .unwrap();
         assert_eq!(runner.received_for("workspace_tool"), vec![atts]);
+    }
+
+    #[tokio::test]
+    async fn records_the_delegation_per_call() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "t".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], Some("dtok"))
+            .await
+            .unwrap();
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.delegations_for("t"),
+            vec![Some("dtok".to_string()), None]
+        );
     }
 }

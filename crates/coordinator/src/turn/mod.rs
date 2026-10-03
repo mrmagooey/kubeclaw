@@ -430,6 +430,32 @@ async fn run_one_tool_call(
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
             };
+            // Spec §4.6: a tool with a non-empty `uses` gets a delegation
+            // (TTL covers the Job's full lifetime). A mint failure fails only
+            // this call, model-visibly, with a fixed message.
+            let delegation = match deps.keyring.as_ref() {
+                Some(keyring) => match delegation::turn_delegation(
+                    keyring,
+                    ctx,
+                    format!("tool:{}", manifest.name),
+                    &manifest.uses,
+                    std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+                        + crate::jobs::k8s::TIMEOUT_SLACK,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
+                        return Ok(serde_json::json!({
+                            "content": [{"type": "text", "text": format!(
+                                "tool {name} could not be run: delegation unavailable for this turn"
+                            )}],
+                            "isError": true,
+                        }));
+                    }
+                },
+                // No keyring: this coordinator cannot sign one, so a tool simply gets none.
+                None => None,
+            };
             // Logged here, not just propagated: an unexpected JobRunner
             // error (as opposed to a JobResult::Error/Timeout, both handled
             // above) ends the whole turn via `?` -- after the tool loop in
@@ -444,7 +470,13 @@ async fn run_one_tool_call(
             // here (Task 10) take multiple rebuild cycles to diagnose.
             let result = deps
                 .jobs
-                .run(manifest, &invocation, &ctx.principal, &attachments)
+                .run(
+                    manifest,
+                    &invocation,
+                    &ctx.principal,
+                    &attachments,
+                    delegation.as_deref(),
+                )
                 .await
                 .inspect_err(|e| {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");

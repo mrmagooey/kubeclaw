@@ -100,8 +100,15 @@ pub trait JobRunner: Send + Sync {
         inv: &ToolInvocation,
         principal: &PrincipalId,
         attachments: &[WorkspaceAttachment],
+        // Spec §4.6: the gateway delegation token for a tool whose `uses`
+        // is non-empty; `None` otherwise.
+        delegation: Option<&str>,
     ) -> anyhow::Result<JobResult>;
 }
+
+/// Where a tool's gateway delegation token lives inside the container
+/// (spec §4.6) -- a file, same reasoning as `TOOL_TOKEN_MOUNT_PATH`.
+pub(crate) const TOOL_DELEGATION_MOUNT_PATH: &str = "/var/run/kubeclaw/delegation";
 
 /// Where the tool contract says the capability token lives inside the
 /// container (architecture spec §6.2) — a file, never an env var.
