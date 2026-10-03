@@ -15,6 +15,9 @@
 //     `summarise` is exactly [turn call 1, NESTED, turn call 2], strictly
 //     sequential), never as "the last request".
 //   * Every "X did not happen" assertion has a positive control in the same test.
+//   * A turn-mode delegation is minted ONLY if the callee's live `uses` is non-empty (spec D5).
+//     So `uses` EMPTY -> summarise gets no delegation and never calls the gateway ("no
+//     delegation token on this call"); `not_declared` needs a NON-EMPTY `uses` without `llm`.
 //   * Depth-exceeded is NOT reachable in cycle 1 (the gateway has no `/mcp`
 //     route until cycle 2, and a depth-1 token cannot nest further); its e2e is
 //     Task 16.
@@ -190,6 +193,17 @@ fn last_delegation() -> Result<Option<String>> {
     Ok(v["token"].as_str().map(str::to_string))
 }
 
+/// What the seed declares for `summarise`.
+#[derive(Clone, Copy)]
+enum SeedUses {
+    /// `{"llm":true}`: delegation minted, gateway call allowed.
+    Llm,
+    /// `{"capabilities":["echo"]}`: non-empty (so a delegation IS minted) but no `llm`.
+    EchoOnly,
+    /// No flag: `uses` reset to empty -> no delegation minted at all.
+    Empty,
+}
+
 struct Turn {
     text: String,
     /// HTTP status and full SSE body of the turn's `/message` response, for assert messages.
@@ -209,19 +223,22 @@ fn unique_suffix() -> u64 {
 
 /// Seeds a verified-by-fixture user + channel (the fixture widens the global
 /// `unverified-ceiling` with every granted resource, as every other suite relies on),
-/// registers `summarise` (`uses.llm` declared iff `declare_llm`; the seed's
+/// registers `summarise` (with the given `uses`; the seed's
 /// `ON CONFLICT ... uses = EXCLUDED.uses` makes every call reset it), drives ONE
 /// turn through a locally-run channel-http adapter that makes the model call
 /// `summarise`, and returns the terminal text.
-fn drive_turn(tag: &str, grants: &[&str], declare_llm: bool) -> Result<Turn> {
+fn drive_turn(tag: &str, grants: &[&str], uses: SeedUses) -> Result<Turn> {
     summarise_ready()?;
     let _ = ring();
     let channel = format!("http-e2e-comp-{tag}");
     let user = format!("comp-user-{tag}");
-    let extra: Vec<&str> = if declare_llm {
-        vec!["--capability-uses", r#"summarise:{"llm":true}"#]
-    } else {
-        vec![]
+    let extra: Vec<&str> = match uses {
+        SeedUses::Llm => vec!["--capability-uses", r#"summarise:{"llm":true}"#],
+        SeedUses::EchoOnly => vec![
+            "--capability-uses",
+            r#"summarise:{"capabilities":["echo"]}"#,
+        ],
+        SeedUses::Empty => vec![],
     };
     let credential = seed_e2e_fixture_with_capability_and(
         &channel,
@@ -491,7 +508,11 @@ fn a_turn_calls_the_llm_through_the_gateway_and_is_audited_user_via_capability()
     summarise_ready()?;
     let _ = ring();
     let before = llm_calls()?;
-    let turn = drive_turn("pos", &["capability:summarise", "llm:messages"], true)?;
+    let turn = drive_turn(
+        "pos",
+        &["capability:summarise", "llm:messages"],
+        SeedUses::Llm,
+    )?;
     assert!(
         turn.text.contains("the quick brown fox"),
         "the capability's LLM-backed result must come back through the turn: {:?} (HTTP {}, SSE body: {})",
@@ -582,17 +603,18 @@ fn a_minted_service_token_drives_the_same_call_without_any_turn() -> Result<()> 
 
 // ---------- 3. negatives (each with its positive control) ----------
 
-/// Manifest without `uses.llm` -> 403 `not_declared`; the mock LLM sees only the turn's own two
+/// Manifest with a NON-EMPTY `uses` lacking `llm` -> a delegation is minted, the gateway refuses
+/// 403 `not_declared`; the mock LLM sees only the turn's own two
 /// calls. Control: the same user/grants with `uses.llm` declared (test 1) gets 3 calls.
 #[test]
-fn undeclared_uses_is_refused_not_declared_and_the_mock_llm_sees_no_nested_call() -> Result<()> {
+fn uses_without_llm_is_refused_not_declared_and_the_mock_llm_sees_no_nested_call() -> Result<()> {
     summarise_ready()?;
     let _ = ring();
     let before = llm_calls()?;
     let turn = drive_turn(
         "undeclared",
         &["capability:summarise", "llm:messages"],
-        false,
+        SeedUses::EchoOnly,
     )?;
     assert!(
         turn.text.contains("403") && turn.text.contains("not_declared"),
@@ -615,16 +637,19 @@ fn undeclared_uses_is_refused_not_declared_and_the_mock_llm_sees_no_nested_call(
 }
 
 /// The seed's `--capability-uses` is what makes `uses.llm` true, and a re-seed WITHOUT the flag
-/// resets it (the reset is load-bearing: without it one test's declaration would leak into the
-/// next). declared -> ok, re-seeded undeclared -> `not_declared`, declared again -> ok (which
-/// also restores the declared state, so the suite stays re-runnable).
+/// resets it to empty (the reset is load-bearing: without it one test's declaration would leak
+/// into the next). With empty `uses` no delegation is minted (spec D5), so the capability answers
+/// "no delegation token" and never calls the gateway. declared -> ok, re-seeded empty -> "no
+/// delegation token" + zero nested calls, declared again -> ok (which also restores the declared
+/// state, so the suite stays re-runnable).
 #[test]
-fn reseeding_without_capability_uses_resets_the_declaration() -> Result<()> {
+fn reseeding_without_capability_uses_resets_uses_to_empty_so_no_delegation_is_minted() -> Result<()>
+{
     summarise_ready()?;
     let _ = ring();
     let grants = ["capability:summarise", "llm:messages"];
 
-    let first = drive_turn("reseed", &grants, true)?;
+    let first = drive_turn("reseed", &grants, SeedUses::Llm)?;
     assert!(
         first.text.contains("the quick brown fox"),
         "control: declared -> works: {:?} (HTTP {}, SSE body: {})",
@@ -633,16 +658,29 @@ fn reseeding_without_capability_uses_resets_the_declaration() -> Result<()> {
         first.body
     );
 
-    let reset = drive_turn("reseed", &grants, false)?;
+    let before_reset = llm_calls()?;
+    let reset = drive_turn("reseed", &grants, SeedUses::Empty)?;
     assert!(
-        reset.text.contains("403") && reset.text.contains("not_declared"),
-        "the seed without --capability-uses must reset uses to empty: {:?} (HTTP {}, SSE body: {})",
+        reset.text.contains("no delegation token"),
+        "the seed without --capability-uses must reset uses to empty (no delegation minted): {:?} (HTTP {}, SSE body: {})",
         reset.text,
         reset.status,
         reset.body
     );
 
-    let restored = drive_turn("reseed", &grants, true)?;
+    assert_eq!(
+        llm_delta(before_reset)?,
+        2,
+        "no nested call after the reset: only the turn's own two LLM calls"
+    );
+    assert_eq!(
+        audit_rows(&reset, "llm:messages", "allow", "capability:summarise")?
+            + audit_rows(&reset, "llm:messages", "deny", "capability:summarise")?,
+        0,
+        "the gateway was never reached, so no gateway decision was audited"
+    );
+
+    let restored = drive_turn("reseed", &grants, SeedUses::Llm)?;
     assert!(
         restored.text.contains("the quick brown fox"),
         "declared again -> works again: {:?} (HTTP {}, SSE body: {})",
@@ -662,7 +700,7 @@ fn a_user_lacking_llm_messages_is_refused_not_permitted_and_the_mock_llm_sees_ze
     summarise_ready()?;
     let _ = ring();
     let before = llm_calls()?;
-    let turn = drive_turn("noperm", &["capability:summarise"], true)?;
+    let turn = drive_turn("noperm", &["capability:summarise"], SeedUses::Llm)?;
     assert!(
         turn.text.contains("403") && turn.text.contains("not_permitted"),
         "{:?} (HTTP {}, SSE body: {})",
@@ -744,7 +782,11 @@ fn a_turn_token_replayed_after_the_turn_is_401_turn_ended_within_its_exp() -> Re
     summarise_ready()?;
     let _ = ring();
     let before_turn = llm_calls()?;
-    let turn = drive_turn("replay", &["capability:summarise", "llm:messages"], true)?;
+    let turn = drive_turn(
+        "replay",
+        &["capability:summarise", "llm:messages"],
+        SeedUses::Llm,
+    )?;
     assert_eq!(
         llm_delta(before_turn)?,
         3,
