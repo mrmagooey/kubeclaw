@@ -1815,8 +1815,9 @@ async fn migration_0025_kind_is_immutable_and_updates_onto_a_service_principal_a
     let e = sqlx::query(r#"UPDATE "user" SET kind = 'service' WHERE id = $1"#)
         .bind(human)
         .execute(&pool)
-        .await;
-    assert!(e.is_err(), "human -> service must be refused");
+        .await
+        .expect_err("human -> service must be refused");
+    assert!(e.to_string().contains("user.kind is immutable"), "{e}");
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
         .bind(human)
         .execute(&pool)

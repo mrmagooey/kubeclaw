@@ -494,3 +494,185 @@ async fn admin_routes_map_service_principal_refusals_to_400_and_quota_accepts_sv
         quota.status()
     );
 }
+
+async fn mint_status(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    tok: &str,
+    suffix: &str,
+) -> u16 {
+    client
+        .post(format!(
+            "http://{addr}/admin/registry/capabilities/rag/service-token{suffix}"
+        ))
+        .bearer_auth(tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Default buckets are insert-if-absent on EVERY mint and rotate: a lost row
+/// is repaired (no bucket = unmetered), operator-tuned values survive.
+#[tokio::test]
+async fn mint_and_rotate_repair_a_missing_default_bucket_and_never_overwrite_tuned_ones() {
+    let (pool, _c) = test_pool().await;
+    let (addr, _ring, token) = setup_admin_with_cap(&pool, "rag").await;
+    let client = reqwest::Client::new();
+    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let bucket = |kind: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (f64, f64)>(
+                "SELECT capacity::float8, refill_per_second::float8 FROM quota_bucket WHERE principal = $1 AND kind = $2")
+                .bind(svc).bind(kind).fetch_optional(&pool).await.unwrap()
+        }
+    };
+    // (a) delete one bucket, mint again (NOT the created path) -> recreated with defaults.
+    sqlx::query("DELETE FROM quota_bucket WHERE principal = $1 AND kind = 'llm_call'")
+        .bind(svc)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        bucket("llm_call").await.is_none(),
+        "precondition: bucket is gone"
+    );
+    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(bucket("llm_call").await.unwrap().0, 60.0);
+    // (b) operator tunes; mint and rotate both leave the tuned values alone.
+    sqlx::query("UPDATE quota_bucket SET capacity = 9, refill_per_second = 0.5 WHERE principal = $1 AND kind = 'llm_call'").bind(svc).execute(&pool).await.unwrap();
+    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(bucket("llm_call").await.unwrap(), (9.0, 0.5));
+    assert_eq!(mint_status(&client, addr, &token, "/rotate").await, 200);
+    assert_eq!(bucket("llm_call").await.unwrap(), (9.0, 0.5));
+    // rotate also repairs.
+    sqlx::query("DELETE FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+        .bind(svc)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mint_status(&client, addr, &token, "/rotate").await, 200);
+    assert_eq!(bucket("tool_invocation").await.unwrap().0, 60.0);
+}
+
+/// A disabled principal must be deliberately re-enabled: 409, no token, no epoch bump.
+#[tokio::test]
+async fn mint_and_rotate_refuse_a_disabled_principal_until_it_is_enabled() {
+    let (pool, _c) = test_pool().await;
+    let (addr, _ring, token) = setup_admin_with_cap(&pool, "rag").await;
+    let root = seed_local_user(&pool, "root", "root password 1234").await;
+    grant(&pool, &root, "admin", "admin:*").await;
+    let client = reqwest::Client::new();
+    let rtok = login(&client, addr, "root", "root password 1234").await;
+    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    let epoch = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i32>(
+                r#"SELECT token_epoch FROM "user" WHERE username = 'svc:rag'"#,
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let e0 = epoch().await;
+    let dis = client
+        .post(format!("http://{addr}/admin/users/svc:rag/disable"))
+        .bearer_auth(&rtok)
+        .send()
+        .await
+        .unwrap();
+    assert!(dis.status().is_success());
+    assert_eq!(mint_status(&client, addr, &token, "").await, 409);
+    assert_eq!(mint_status(&client, addr, &token, "/rotate").await, 409);
+    assert_eq!(epoch().await, e0, "refused rotate must not bump the epoch");
+    let en = client
+        .post(format!("http://{addr}/admin/users/svc:rag/enable"))
+        .bearer_auth(&rtok)
+        .send()
+        .await
+        .unwrap();
+    assert!(en.status().is_success());
+    assert_eq!(
+        mint_status(&client, addr, &token, "").await,
+        200,
+        "positive control"
+    );
+    assert_eq!(mint_status(&client, addr, &token, "/rotate").await, 200);
+    assert_eq!(epoch().await, e0 + 1);
+}
+
+/// Delete retires first: a capability with no principal still deletes; a
+/// retire failure leaves the manifest in place (500) and a retry succeeds.
+#[tokio::test]
+async fn capability_delete_retires_first_and_a_retire_failure_leaves_the_manifest() {
+    let (pool, _c) = test_pool().await;
+    let (addr, _ring, token) = setup_admin_with_cap(&pool, "rag").await;
+    let client = reqwest::Client::new();
+    let del = |cap: &str| {
+        client
+            .delete(format!("http://{addr}/admin/registry/capabilities/{cap}"))
+            .bearer_auth(&token)
+            .send()
+    };
+    // No principal for "rag": delete succeeds.
+    assert_eq!(del("rag").await.unwrap().status(), 204);
+
+    // Re-register, mint, bind a role to svc:rag, then make binding deletes fail.
+    let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let put = client.put(format!("http://{addr}/admin/registry/capabilities/rag")).bearer_auth(&token)
+        .json(&json!({"name": "rag", "image": format!("ghcr.io/x/rag@sha256:{digest}"),
+                      "endpoint": "http://x:8080/mcp", "credentials": [], "hooks": [], "uses": {"llm": true}}))
+        .send().await.unwrap();
+    assert_eq!(put.status(), 201);
+    // The earlier delete found no principal, so mint now creates one (active).
+    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let role: Uuid = sqlx::query_scalar("INSERT INTO role (name) VALUES ('svc-role') RETURNING id")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role)
+    .bind(svc.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE FUNCTION boom() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$ LANGUAGE plpgsql").execute(&pool).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER boom BEFORE DELETE ON role_binding FOR EACH ROW EXECUTE FUNCTION boom()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(del("rag").await.unwrap().status(), 500);
+    let still: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM capability_manifest WHERE name = 'rag'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(still, 1, "retire failed -> manifest must remain");
+    // Positive control: with the fault removed, the retry deletes and retires.
+    sqlx::query("DROP TRIGGER boom ON role_binding")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(del("rag").await.unwrap().status(), 204);
+    let (status, bindings): (String, i64) = sqlx::query_as(
+        r#"SELECT u.status, (SELECT count(*) FROM role_binding WHERE subject_id = u.id::text) FROM "user" u WHERE u.username = 'svc:rag'"#)
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!((status.as_str(), bindings), ("disabled", 0));
+}

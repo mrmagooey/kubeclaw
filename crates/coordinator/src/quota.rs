@@ -273,6 +273,31 @@ pub enum PutBucketOutcome {
     Updated,
 }
 
+/// Insert-if-absent for a principal's bucket: creates it full with the given
+/// values, and NEVER touches an existing row (operator-tuned values survive).
+/// Race-safe on its own (`ON CONFLICT DO NOTHING` against the partial unique
+/// index). Returns whether a row was inserted.
+pub async fn ensure_principal_bucket(
+    pool: &PgPool,
+    principal: uuid::Uuid,
+    kind: QuotaKind,
+    capacity: f64,
+    refill_per_second: f64,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) \
+         VALUES ($1, $2, $3::float8::numeric, $3::float8::numeric, $4::float8::numeric) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(principal)
+    .bind(kind.as_str())
+    .bind(capacity)
+    .bind(refill_per_second)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// Upserts a bucket (S3-T1, PROJECT-STATE risk 50): on insert, `tokens`
 /// starts at `capacity` (a freshly provisioned bucket is full, not empty);
 /// on update, existing `tokens` is clamped to `min(tokens, capacity)` so

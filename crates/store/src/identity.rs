@@ -1075,6 +1075,20 @@ pub async fn create_service_principal(
     })
 }
 
+/// The principal's `status`, or `None` if it does not exist.
+pub async fn service_principal_status(
+    pool: &PgPool,
+    capability: &str,
+) -> anyhow::Result<Option<String>> {
+    let username = service_username(capability)?;
+    Ok(
+        sqlx::query_scalar(r#"SELECT status FROM "user" WHERE username = $1 AND kind = 'service'"#)
+            .bind(&username)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 /// `token_epoch += 1` in one statement; `None` if the principal does not exist.
 pub async fn rotate_service_token_epoch(
     pool: &PgPool,

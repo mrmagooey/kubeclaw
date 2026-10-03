@@ -2020,13 +2020,6 @@ mod tests {
         );
     }
 
-    /// Spec delta #6 / requirement 1: omitting `--entry` entirely must
-    /// produce a request body with NO `"entries"` key at all, never
-    /// `"entries": []` -- those mean different things server-side (B8: an
-    /// explicit empty list is refused outright, an absent field defaults to
-    /// the whole allow-list). This is the direct, route-body-level
-    /// assertion of that property; the CLI-level version lives in
-    /// `admin_cli.rs`'s channel-token mint test.
     #[test]
     fn service_token_request_carries_ttl_only_when_given() {
         assert_eq!(
@@ -2036,6 +2029,13 @@ mod tests {
         assert_eq!(service_token_request(None), serde_json::json!({}));
     }
 
+    /// Spec delta #6 / requirement 1: omitting `--entry` entirely must
+    /// produce a request body with NO `"entries"` key at all, never
+    /// `"entries": []` -- those mean different things server-side (B8: an
+    /// explicit empty list is refused outright, an absent field defaults to
+    /// the whole allow-list). This is the direct, route-body-level
+    /// assertion of that property; the CLI-level version lives in
+    /// `admin_cli.rs`'s channel-token mint test.
     #[test]
     fn channel_token_request_omits_the_entries_key_entirely_when_entry_was_never_given() {
         let body = channel_token_request(

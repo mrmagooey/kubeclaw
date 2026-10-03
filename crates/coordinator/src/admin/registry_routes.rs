@@ -360,16 +360,26 @@ pub async fn delete_capability_route(
 ) -> Result<StatusCode, StatusCode> {
     let principal = authenticated_principal(&state, &headers).await?;
     require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities").await?;
+    // Retire FIRST (idempotent; over-retiring is safe). If it fails, the
+    // manifest stays in place and the operator can retry the delete -- a
+    // retry after a manifest-only delete would 404 and never retire.
+    // `false` (no principal) is fine: proceed.
+    match kubeclaw_store::identity::retire_service_principal(&state.pool, &name).await {
+        Ok(_) => {}
+        // A name that is not a valid service-principal name cannot have one.
+        Err(e)
+            if e.downcast_ref::<kubeclaw_store::rbac::InvalidUserInput>()
+                .is_some() => {}
+        Err(e) => {
+            tracing::error!(error = ?e, capability = ?name, "retiring the service principal before capability delete failed");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
     let deleted = registry::delete_capability(&state.pool, &name)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
-        // The manifest delete already happened; a failure here must not hide it behind a 500.
-        if let Err(e) = kubeclaw_store::identity::retire_service_principal(&state.pool, &name).await
-        {
-            tracing::error!(error = ?e, capability = ?name, "retiring the service principal after capability delete failed");
-        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::NOT_FOUND)
