@@ -457,8 +457,12 @@ behaviour-breaking change is D0: the credential check.**
 
 ### Before you upgrade
 
+Every `kubeclaw-admin` command below assumes step 12's environment
+(`KUBECLAW_ADMIN_URL` and `KUBECLAW_ADMIN_TOKEN` exported after `kubeclaw-admin
+login`); each command's `--token` flag is read from that variable.
+
 - [ ] **Find roles that would break under D0.** For every registered tool,
-  note its declared credentials (`kubeclaw-admin registry get tool <name>`, the
+  note its declared credentials (`kubeclaw-admin registry get tool --name <name>`, the
   manifest's credential ids). For every role with `invoke tool:<name>`, the
   role (or another role the same subjects hold) must also have `invoke
   credential:<id>`. To list candidates from the database:
@@ -571,7 +575,7 @@ none` channels is denied by default.
 1. **Service tokens (background, turn-less callers).**
    `kubeclaw-admin capability service-token mint|rotate <capability>
    [--ttl-secs N]` (default 30 d, max 90 d; larger is 400). The token is
-   printed once; store it as a Secret and mount it into the capability's
+   printed once to stdout (or written to a file with `--credential-out <path>`); store it as a Secret and mount it into the capability's
    Deployment yourself. `rotate` revokes every older token immediately;
    `kubeclaw-admin user disable svc:<cap>` revokes without rotating (mint or
    rotate on a disabled principal is refused with 409: enable it first).
