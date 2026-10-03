@@ -208,10 +208,62 @@ async fn summarise(state: &AppState, delegation: Option<String>, arguments: &Val
     }
 }
 
+/// Cycle 2: calls `capability-echo`'s `echo` tool THROUGH the gateway's aggregated `/mcp`
+/// (spec 4.9) -- plain MCP over `reqwest`, the delegation as `x-kubeclaw-delegation`; no
+/// kubeclaw crate involved.
+async fn summarise_via_echo(
+    state: &AppState,
+    delegation: Option<String>,
+    arguments: &Value,
+) -> Value {
+    let Some(token) = delegation else {
+        return error_result(
+            "no delegation token on this call (does the manifest declare uses.capabilities?)"
+                .into(),
+        );
+    };
+    *state.last_delegation.lock().unwrap() = Some(token.clone());
+    let text = arguments.get("text").and_then(Value::as_str).unwrap_or("");
+    let resp = match state
+        .http
+        .post(format!("{}/mcp", state.gateway_url))
+        .header("x-kubeclaw-delegation", &token)
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "echo__echo", "arguments": {"text": text}}}))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return error_result(format!("gateway unreachable: {e}")),
+    };
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body["error"]["message"]
+            .as_str()
+            .unwrap_or("(no error message)");
+        return error_result(format!("gateway {}: {msg}", status.as_u16()));
+    }
+    if let Some(err) = body.get("error") {
+        return error_result(format!(
+            "gateway rpc error: {}",
+            err["message"].as_str().unwrap_or("?")
+        ));
+    }
+    body.get("result")
+        .cloned()
+        .unwrap_or_else(|| error_result("gateway reply had no result".into()))
+}
+
 fn tools_list_result() -> Value {
     json!({"tools": [{
         "name": "summarise",
         "description": "Summarises the given text by calling the LLM through the KubeClaw workload gateway.",
+        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+    }, {
+        "name": "summarise_via_echo",
+        "description": "Calls capability-echo's echo tool through the KubeClaw workload gateway's /mcp.",
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
     }]})
 }
@@ -246,6 +298,10 @@ async fn mcp_handler(
                 "summarise" => Json(jsonrpc_result(
                     id,
                     summarise(&state, delegation_header(&headers), &arguments).await,
+                )),
+                "summarise_via_echo" => Json(jsonrpc_result(
+                    id,
+                    summarise_via_echo(&state, delegation_header(&headers), &arguments).await,
                 )),
                 other => Json(jsonrpc_error(id, &format!("unknown tool: {other}"))),
             }
@@ -352,9 +408,10 @@ mod tests {
         (addr, state, ring)
     }
 
-    async fn call_summarise(
+    async fn call_tool(
         addr: std::net::SocketAddr,
         ring: &KeyRing,
+        tool: &str,
         delegation: Option<&str>,
     ) -> serde_json::Value {
         let ident = ring
@@ -366,17 +423,34 @@ mod tests {
                 Duration::from_secs(60),
             )
             .unwrap();
+        call_tool_with_identity(addr, &ident, tool, delegation).await
+    }
+
+    async fn call_tool_with_identity(
+        addr: std::net::SocketAddr,
+        ident: &str,
+        tool: &str,
+        delegation: Option<&str>,
+    ) -> serde_json::Value {
         let mut req = reqwest::Client::new()
             .post(format!("http://{addr}/mcp"))
             .bearer_auth(ident)
             .json(
                 &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                  "params": {"name": "summarise", "arguments": {"text": "the quick brown fox"}}}),
+                  "params": {"name": tool, "arguments": {"text": "ping"}}}),
             );
         if let Some(d) = delegation {
             req = req.header("x-kubeclaw-delegation", d);
         }
         req.send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn call_summarise(
+        addr: std::net::SocketAddr,
+        ring: &KeyRing,
+        delegation: Option<&str>,
+    ) -> serde_json::Value {
+        call_tool(addr, ring, "summarise", delegation).await
     }
 
     #[tokio::test]
@@ -464,7 +538,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_offers_summarise_only_in_cycle_one() {
+    async fn tools_list_offers_both_tools() {
         let (addr, _s, ring) = serve("http://unused".into()).await;
         let ident = ring
             .mint_identity("u", "c", "r", "summarise", Duration::from_secs(60))
@@ -485,6 +559,102 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["summarise"]);
+        assert_eq!(names, vec!["summarise", "summarise_via_echo"]);
+    }
+
+    #[tokio::test]
+    async fn summarise_via_echo_speaks_mcp_to_the_gateway_with_the_delegation_header() {
+        let gw = MockServer::start().await;
+        Mock::given(matchers::method("POST")).and(matchers::path("/mcp"))
+            .and(matchers::header("x-kubeclaw-delegation", "the-delegation"))
+            .and(matchers::body_partial_json(serde_json::json!({"method": "tools/call", "params": {"name": "echo__echo", "arguments": {"text": "ping"}}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"content": [{"type": "text", "text": "ping (verified principal: p-1)"}], "isError": false}})))
+            .mount(&gw).await;
+        let (addr, _s, ring) = serve(gw.uri()).await;
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("the-delegation")).await;
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        assert_eq!(
+            v["result"]["content"][0]["text"], "ping (verified principal: p-1)",
+            "echo's result is returned unchanged"
+        );
+        let reqs = gw.received_requests().await.unwrap();
+        assert!(
+            reqs[0].headers.get("x-kubeclaw-token").is_none()
+                && reqs[0].headers.get("authorization").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn summarise_via_echo_reports_a_gateway_refusal_and_never_calls_without_a_delegation() {
+        let gw = MockServer::start().await;
+        Mock::given(matchers::method("POST")).respond_with(ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "invalid_request_error: unknown tool name"}}))).mount(&gw).await;
+        let (addr, _s, ring) = serve(gw.uri()).await;
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("tok")).await;
+        assert_eq!(v["result"]["isError"], true);
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("400") && text.contains("unknown tool name"),
+            "{text}"
+        );
+        let before = gw.received_requests().await.unwrap().len();
+        assert_eq!(before, 1, "positive control: the delegated call did dial");
+        let v = call_tool(addr, &ring, "summarise_via_echo", None).await;
+        assert_eq!(v["result"]["isError"], true);
+        assert_eq!(
+            gw.received_requests().await.unwrap().len(),
+            before,
+            "no delegation -> no gateway call"
+        );
+    }
+
+    /// Third-party-exemplar carry: a wrong-audience identity token (valid signature, wrong
+    /// capability) with a delegation header is rejected and the gateway is never called.
+    #[tokio::test]
+    async fn a_wrong_audience_identity_with_a_delegation_makes_zero_gateway_calls() {
+        let gw = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}})))
+            .mount(&gw)
+            .await;
+        let (addr, _s, ring) = serve(gw.uri()).await;
+        // positive control: the right audience does reach the gateway
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("tok")).await;
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        let before = gw.received_requests().await.unwrap().len();
+        assert_eq!(before, 1);
+        let wrong_aud = ring
+            .mint_identity(
+                "u",
+                "c",
+                "r",
+                "some-other-capability",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let v = call_tool_with_identity(addr, &wrong_aud, "summarise_via_echo", Some("tok")).await;
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("identity token rejected"),
+            "{v}"
+        );
+        // unknown kid: signed by a ring the vehicle has never seen
+        let stranger = KeyRing::generate("unknown-kid");
+        let bad_kid = stranger
+            .mint_identity("u", "c", "r", "summarise", Duration::from_secs(60))
+            .unwrap();
+        let v = call_tool_with_identity(addr, &bad_kid, "summarise_via_echo", Some("tok")).await;
+        assert!(v["error"]["message"].is_string(), "{v}");
+        assert_eq!(
+            gw.received_requests().await.unwrap().len(),
+            before,
+            "a rejected identity must make zero gateway calls"
+        );
     }
 }

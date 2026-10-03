@@ -18,9 +18,10 @@
 //   * A turn-mode delegation is minted ONLY if the callee's live `uses` is non-empty (spec D5).
 //     So `uses` EMPTY -> summarise gets no delegation and never calls the gateway ("no
 //     delegation token on this call"); `not_declared` needs a NON-EMPTY `uses` without `llm`.
-//   * Depth-exceeded is NOT reachable in cycle 1 (the gateway has no `/mcp`
-//     route until cycle 2, and a depth-1 token cannot nest further); its e2e is
-//     Task 16.
+//   * Depth-exceeded is cycle 2 (the gateway's `/mcp`): the depth test mints delegation tokens
+//     at chosen depths with the shared signing key.
+//   * capability-echo's logs carry ANSI colour codes: callee-dial counts strip them and match
+//     the bare principal UUID (`echo_dials`), always as before/after deltas.
 mod support;
 
 use std::io::Write;
@@ -228,10 +229,6 @@ fn unique_suffix() -> u64 {
 /// turn through a locally-run channel-http adapter that makes the model call
 /// `summarise`, and returns the terminal text.
 fn drive_turn(tag: &str, grants: &[&str], uses: SeedUses) -> Result<Turn> {
-    summarise_ready()?;
-    let _ = ring();
-    let channel = format!("http-e2e-comp-{tag}");
-    let user = format!("comp-user-{tag}");
     let extra: Vec<&str> = match uses {
         SeedUses::Llm => vec!["--capability-uses", r#"summarise:{"llm":true}"#],
         SeedUses::EchoOnly => vec![
@@ -240,13 +237,28 @@ fn drive_turn(tag: &str, grants: &[&str], uses: SeedUses) -> Result<Turn> {
         ],
         SeedUses::Empty => vec![],
     };
-    let credential = seed_e2e_fixture_with_capability_and(
-        &channel,
-        &user,
+    drive_turn_with(
+        tag,
         grants,
         &[("summarise", SUMMARISE_ENDPOINT, &[])],
         &extra,
-    )?;
+        r#"CALL_TOOL:summarise__summarise:{"text":"the quick brown fox"}"#,
+    )
+}
+
+fn drive_turn_with(
+    tag: &str,
+    grants: &[&str],
+    capabilities: &[(&str, &str, &[&str])],
+    extra_args: &[&str],
+    text: &str,
+) -> Result<Turn> {
+    summarise_ready()?;
+    let _ = ring();
+    let channel = format!("http-e2e-comp-{tag}");
+    let user = format!("comp-user-{tag}");
+    let credential =
+        seed_e2e_fixture_with_capability_and(&channel, &user, grants, capabilities, extra_args)?;
     let principal = principal_uuid(&user)?;
     let audit_after_id: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
         .parse()
@@ -267,7 +279,7 @@ fn drive_turn(tag: &str, grants: &[&str], uses: SeedUses) -> Result<Turn> {
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&json!({
             "user": "e2e-user", "conversation": format!("conv-{tag}-{n}-{}", std::process::id()),
-            "text": r#"CALL_TOOL:summarise__summarise:{"text":"the quick brown fox"}"#,
+            "text": text,
             "idempotency_key": format!("turn-{tag}-{n}-{}", std::process::id())
         }))
         .timeout(Duration::from_secs(90))
@@ -991,6 +1003,356 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
         kv(&logs, "NONBROKER_9002_CODE").as_deref(),
         Some("401"),
         "control: the admin port is reachable as before (401 = reached, unauthenticated): {logs}"
+    );
+    Ok(())
+}
+
+// ---------- cycle 2: capability -> /mcp -> capability ----------
+
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+
+fn echo_ready() -> Result<()> {
+    let _ = ring();
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
+    }
+    Ok(())
+}
+
+/// `s` with ANSI escape sequences (`ESC [ ... <letter>`) removed.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How many capability-echo request log lines name `principal` (bare UUID, ANSI stripped).
+/// Only ever used as a before/after delta; `--tail=-1` because `kubectl logs` may default to 10 lines.
+fn echo_dials(principal: &str) -> Result<usize> {
+    let logs = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "logs",
+        "deployment/capability-echo",
+        "--tail=-1",
+    ])?;
+    Ok(strip_ansi(&logs)
+        .lines()
+        .filter(|l| l.contains("handled request") && l.contains(principal))
+        .count())
+}
+
+const USES_ECHO: &str = r#"summarise:{"llm":true,"capabilities":["echo"]}"#;
+const USES_LLM_ONLY: &str = r#"summarise:{"llm":true}"#;
+
+/// A turn in which the model calls `summarise_via_echo`; `uses` is the `--capability-uses` value.
+fn echo_turn(tag: &str, grants: &[&str], uses: &str) -> Result<Turn> {
+    echo_ready()?;
+    let extra = ["--capability-uses", uses];
+    drive_turn_with(
+        tag,
+        grants,
+        &[
+            ("summarise", SUMMARISE_ENDPOINT, &[]),
+            ("echo", ECHO_ENDPOINT, &[]),
+        ],
+        &extra,
+        r#"CALL_TOOL:summarise__summarise_via_echo:{"text":"relay me"}"#,
+    )
+}
+
+const FULL_GRANTS: &[&str] = &["capability:summarise", "capability:echo", "llm:messages"];
+
+/// Positive: capability -> `/mcp` -> capability. `capability-echo` verified the CHARGED principal's
+/// identity (the human), not the calling capability's; the audit shows the user-via-capability row.
+#[test]
+fn a_capability_calls_another_capability_through_the_gateways_mcp() -> Result<()> {
+    echo_ready()?;
+    let turn = echo_turn("mcp-pos", FULL_GRANTS, USES_ECHO)?;
+    assert!(
+        turn.text.contains("relay me")
+            && turn
+                .text
+                .contains(&format!("verified principal: {}", turn.principal)),
+        "echo must have verified the charged principal's identity: {:?}",
+        turn.text
+    );
+    assert_eq!(
+        audit_rows(&turn, "capability:echo", "allow", "capability:summarise")?,
+        1
+    );
+    assert!(
+        echo_dials(&turn.principal)? >= 1,
+        "capability-echo really handled a call for this principal (the control for the dial counter)"
+    );
+    Ok(())
+}
+
+/// `uses` lacks `echo` although `echo` IS registered -> audited 403 `not_declared`;
+/// `capability-echo` is never dialled for this principal. Control: with `echo` declared the
+/// same shape of turn IS dialled (so the dial counter can see a dial).
+#[test]
+fn an_undeclared_capability_is_refused_through_mcp_and_the_callee_is_never_dialled() -> Result<()> {
+    let turn = echo_turn("mcp-undecl", FULL_GRANTS, USES_LLM_ONLY)?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_declared"),
+        "{:?}",
+        turn.text
+    );
+    assert!(
+        audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1,
+        "the not_declared refusal is audited"
+    );
+    assert_eq!(
+        echo_dials(&turn.principal)?,
+        0,
+        "the callee must not have been dialled for this principal"
+    );
+    let ctl = echo_turn("mcp-undecl-ctl", FULL_GRANTS, USES_ECHO)?;
+    assert!(
+        ctl.text.contains("relay me"),
+        "control turn must succeed: {:?}",
+        ctl.text
+    );
+    assert!(
+        echo_dials(&ctl.principal)? >= 1,
+        "control: the counter sees a dial when echo is declared"
+    );
+    Ok(())
+}
+
+/// The USER lacks `capability:echo` -> 403 `not_permitted` even though the manifest declares it.
+#[test]
+fn a_user_lacking_the_target_capability_is_refused_through_mcp() -> Result<()> {
+    let turn = echo_turn(
+        "mcp-noperm",
+        &["capability:summarise", "llm:messages"],
+        USES_ECHO,
+    )?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_permitted"),
+        "{:?}",
+        turn.text
+    );
+    assert_eq!(
+        echo_dials(&turn.principal)?,
+        0,
+        "the callee must not have been dialled"
+    );
+    assert!(audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1);
+    // control: granting the capability makes the same declaration work
+    let ctl = echo_turn("mcp-noperm-ctl", FULL_GRANTS, USES_ECHO)?;
+    assert!(ctl.text.contains("relay me"), "{:?}", ctl.text);
+    assert!(echo_dials(&ctl.principal)? >= 1);
+    Ok(())
+}
+
+impl Admin {
+    /// `summarise` declares `uses.capabilities: ["echo"]`; `echo` is registered; `svc:summarise` may use it.
+    fn prepare_echo_service(&self) -> Result<()> {
+        self.prepare_summarise_service()?;
+        let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let echo = write_file(
+            "echo-manifest",
+            &json!({
+                "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{dig}"),
+                "endpoint": ECHO_ENDPOINT, "credentials": [], "hooks": ["kubeclaw/on_turn_pre"]
+            })
+            .to_string(),
+        );
+        self.cli(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            echo.to_str().unwrap(),
+        ])?;
+        let summarise = write_file(
+            "summarise-manifest-2",
+            &json!({
+                "name": "summarise", "image": format!("ghcr.io/kubeclaw/summarise@sha256:{dig}"),
+                "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [],
+                "uses": {"llm": true, "capabilities": ["echo"]}
+            })
+            .to_string(),
+        );
+        self.cli(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            summarise.to_str().unwrap(),
+        ])?;
+        let role = write_file(
+            "svc-echo-role",
+            &json!({"permissions": [{"verb": "invoke", "resource": "capability:echo"}]})
+                .to_string(),
+        );
+        self.cli(&[
+            "role",
+            "put",
+            "comp-svc-echo",
+            "--file",
+            role.to_str().unwrap(),
+        ])?;
+        let _ = self.cli_raw(&[
+            "binding",
+            "create",
+            "--role",
+            "comp-svc-echo",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "svc:summarise",
+        ]);
+        Ok(())
+    }
+}
+
+/// Restores `summarise`'s manifest to the cycle-1 shape (`uses: {llm: true}`) on drop, so the
+/// echo `uses` a cycle-2 test registered never leaks into the next test or rerun.
+struct RestoreSummarise<'a>(&'a Admin);
+
+impl Drop for RestoreSummarise<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.prepare_summarise_service();
+    }
+}
+
+fn mcp_post(token: &str, method: &str, params: Value) -> Result<(u16, Value)> {
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/kubeclaw-gateway/mcp",
+            pf.local_port
+        ))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST through the broker's kubeclaw-gateway/mcp route")?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
+}
+
+/// `tools/list` through the real broker route shows `echo__echo` and NEVER echo's hooks (which
+/// `capability-echo` itself does list: `kubeclaw/on_turn_pre`, `kubeclaw/on_attachment`); calling a
+/// hook through `/mcp` is refused, while a normal echo tool is callable (control).
+#[test]
+fn mcp_tools_list_through_the_broker_hides_hooks() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-list")?;
+    let _restore = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let token = admin.service_token("mint", "mcp-list")?;
+    let (status, v) = mcp_post(&token, "tools/list", json!({}))?;
+    assert_eq!(status, 200, "{v}");
+    let names: Vec<String> = v["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(names.contains(&"echo__echo".to_string()), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.contains("kubeclaw/")),
+        "hooks must never be listed: {names:?}"
+    );
+    // control: the normal echo tool is callable through the same token
+    let (status, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "hook control"}}),
+    )?;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("hook control"),
+        "{v}"
+    );
+    // and calling a hook through /mcp is refused
+    let (status, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__kubeclaw/on_turn_pre", "arguments": {}}),
+    )?;
+    assert_eq!(status, 403, "{v}");
+    assert!(error_message(&v).starts_with("hook_not_callable"), "{v}");
+    Ok(())
+}
+
+/// Depth exceeded: the test holds the shared signing key, so it mints delegation tokens at chosen
+/// depths for `svc:summarise` (epoch read from the DB). depth 2 (child depth 3 = max) works; depth 3 is
+/// refused at the gateway BEFORE `capability-echo` is dialled.
+#[test]
+fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-depth")?;
+    let _restore = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let _ = admin.service_token("mint", "mcp-depth")?; // ensures the principal exists
+    let svc = principal_uuid("svc:summarise")?;
+    let epoch: i32 =
+        psql_scalar("SELECT token_epoch FROM \"user\" WHERE username = 'svc:summarise'")?
+            .parse()?;
+    let token_at = |depth: u8| -> Result<String> {
+        ring().mint_delegation(
+            &kubeclaw_broker::DelegationClaims {
+                sub: svc.clone(),
+                via: "capability:summarise".into(),
+                mode: kubeclaw_broker::DelegationMode::Service,
+                turn_id: None,
+                channel_instance: None,
+                conversation_ref: None,
+                depth,
+                epoch: Some(epoch),
+            },
+            Duration::from_secs(120),
+        )
+    };
+    let call = |t: &str| {
+        mcp_post(
+            t,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": "depth probe"}}),
+        )
+    };
+    let before_control = echo_dials(&svc)?;
+    let (s, v) = call(&token_at(2)?)?;
+    assert_eq!(
+        s, 200,
+        "control: depth 2 is allowed (the callee's token would be depth 3 = max): {v}"
+    );
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let after_control = echo_dials(&svc)?;
+    assert!(
+        after_control > before_control,
+        "the control call reached capability-echo ({before_control} -> {after_control})"
+    );
+    let (s, v) = call(&token_at(3)?)?;
+    assert_eq!(s, 403, "{v}");
+    assert!(error_message(&v).starts_with("depth_exceeded"), "{v}");
+    assert_eq!(
+        echo_dials(&svc)?,
+        after_control,
+        "capability-echo must NOT be dialled for the refused call"
     );
     Ok(())
 }
