@@ -358,7 +358,10 @@ mounts it at `/var/run/kubeclaw/delegation` (a file, same reasoning as the
 - `ANTHROPIC_BASE_URL` — from the `kubeclaw-gateway` catalog entry's
   `base_url_envs`, folded in by `resolve_base_url_envs` (k8s.rs:242). A
   missing `kubeclaw-gateway` entry fails only this tool call
-  (`tool_job_failed`), like a dangling credential.
+  (`tool_job_failed`), like a dangling credential. So does a resolved
+  `base_url_envs` that would set `ANTHROPIC_API_KEY` (it would duplicate the
+  `secretKeyRef` env). The env config is resolved BEFORE the token Secret is
+  created, so these refusals never leave a Secret behind.
 
 Env exposure of a short-lived, audience-pinned token is accepted for stock-SDK
 compatibility (risk 118's bearer-token family); the file remains the
@@ -424,7 +427,9 @@ error in §4.12 and **no later step runs**:
 after `on_turn_post` returns, on every exit path including panic/early
 return. A coordinator restart empties the set, so every outstanding turn
 token dies (fail closed). Budget counters live in the same map entry and are
-dropped with it.
+dropped with it. Registering a turn id that is already live is refused (an
+`error!` is logged, in release builds too); that turn's nested gateway calls
+then fail closed because its token's turn is not in the set.
 
 ### 4.8 `POST /v1/messages`
 
@@ -452,7 +457,9 @@ line only; scan buffer capped by the existing `MAX_SSE_BUFFER_BYTES`
 discipline). A non-streaming response is buffered up to 8 MiB (larger → 502)
 to read `usage`, then returned unchanged. **Upstream non-2xx responses
 (including 429/529 and their `retry-after`) pass through status, body and
-`retry-after` unchanged.** A transport failure to the broker → 502 with the
+`retry-after` unchanged.** The upstream `request-id` response header, when present,
+is also passed through to the caller and logged as `request_id` on the `gateway.llm`
+line (omitted when absent); no other upstream header is forwarded. A transport failure to the broker → 502 with the
 §4.12 shape. The gateway never retries.
 
 ### 4.9 `/mcp` (cycle 2)
@@ -508,7 +515,8 @@ and audit unchanged. `:` is excluded from human usernames by
 un-claimable by a human; a new `store::identity::create_service_principal`
 (validating `^svc:[a-z0-9_]+$`) is the only creator, and admin routes keyed by
 username (disable/enable, role bind, quota) accept the `svc:` form via a
-`valid_principal_name` (= `valid_username` ∨ the service pattern).
+`valid_service_principal_name`; no `valid_principal_name` helper exists (it was
+dropped as having no caller).
 
 Admin routes and verbs (all `require_admin_grant("admin:capabilities")`, so
 each is audited by `authorize()`):
@@ -560,7 +568,7 @@ values).
 | 403 | `permission_error` | `depth_exceeded`; `principal_disabled`; `via_unknown`; `not_declared`; `not_permitted`; `hook_not_callable`; `target_unknown` (§13 C5: a `uses.capabilities` entry no longer registered); wrong `kind`; `AnonymousDenied` |
 | 404/405 | `not_found_error` | unknown path/method |
 | 408 | `request_timeout` | the request body was not fully received within 30 s (pre-auth); other body-read errors are 400 `invalid_request_error` |
-| 413 | `request_too_large` | body over 4 MiB (the only 413 cause) |
+| 413 | `request_too_large` | body over 4 MiB (the only 413 cause); a `Content-Length` over the cap is refused 413 up front, before any body is read, on both `/v1/messages` and `/mcp` |
 | 429 | `rate_limit_error` | quota (`retry-after`); `nested_budget_exceeded`; concurrency cap |
 | 500 | `api_error` | internal failure (e.g. database) |
 | 502 | `api_error` | broker/capability transport failure |
@@ -871,8 +879,9 @@ is granting spend authority), and the `gateway.*` settings.
    `proxy_handler` takes `Bytes`), so axum's 2 MiB default bounds anything
    arriving via the route; the 4 MiB gateway cap is a listener ceiling.
 6. **Principal name.** `svc:<capability>` is outside `valid_username`
-   (`rbac.rs:32`) on purpose (no human can claim it); admin routes get a
-   `valid_principal_name`.
+   (`rbac.rs:32`) on purpose (no human can claim it); admin routes accept the
+   `svc:` form directly (a `valid_principal_name` helper was planned and
+   removed: no caller).
 7. **Flag name.** Existing mint verbs use `--ttl-secs`
    (`bin/kubeclaw-admin.rs`, channel-token mint); the new verbs match.
 8. **Coordinator ingress.** No ingress policy exists today

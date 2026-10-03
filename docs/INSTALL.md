@@ -558,6 +558,10 @@ free port 9003 (a sidecar or `hostNetwork` pod often holds it) or set
 `KUBECLAW_GATEWAY_BIND` to a free address, and point the Service
 `targetPort`, `containerPort` and the catalog entry's `port` at it.
 
+The same applies after startup: if the gateway listener later dies, the
+coordinator logs `workload gateway exited; terminating the coordinator` and
+exits non-zero, so Kubernetes restarts it.
+
 ### D9 details
 
 Migration 0025 grants `invoke llm:messages` to every role that has any

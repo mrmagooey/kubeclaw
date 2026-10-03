@@ -29,7 +29,9 @@ means nothing is declared):
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
 - A tool with `uses.llm` must not declare a credential whose catalog entry
   sets a `base_url_envs` key that the gateway entry also sets (for example
-  `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key.
+  `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key. At run time a
+  tool whose resolved `base_url_envs` would set `ANTHROPIC_API_KEY` is refused
+  (`tool_job_failed`), since that name is reserved for the token.
 
 `uses` changes only through a re-`put`. Operators review it at registration:
 declaring `uses` asks for spend authority.
@@ -230,8 +232,8 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   leeway), that its type claim marks it an identity token, and that `aud`
   equals your own registered capability name
   (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
-- **Claims you get:** `principal` (the id of the charged principal: the
-  user, or the `svc:<capability>` service principal), `channel_instance` and `conversation_ref`. The
+- **Claims you get:** `principal` (the charged principal's UUID; that principal's username is the
+  user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
   through `/mcp` from a service-mode caller.
 - **Rotation.** On any verification failure (typically an unknown `kid`
@@ -250,7 +252,7 @@ through verbatim.
 | 403 `permission_error` | anything undeclared in `uses`, not permitted for the **user** (a capability that declares `uses` still fails for a user who cannot use the target; the user needs `invoke llm:messages`), depth exceeded, disabled principal, unknown target, a `/mcp` hook name (`hook_not_callable`) |
 | 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
 | 408 `request_timeout` | the body was not fully received within 30 s |
-| 413 `request_too_large` | body over 4 MiB |
+| 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400) |
 | 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's nested-call budget used up, or the gateway's concurrency cap |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
 | 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline, which covers the whole request after the 30 s body-read window |
@@ -284,3 +286,4 @@ Common causes:
 If the coordinator cannot mint a delegation token for a call (for example an
 empty conversation reference), your capability hook or tool call is skipped or
 returns a per-call error and the turn continues (a failed `on_attachment` hook aborts the turn); code defensively for a missing header.
+The same per-path posture applies to the identity token sent to callees: a mint failure skips a fail-open hook, aborts the turn for `on_attachment`, gives a tool call a per-call `isError` result, and omits that capability from tool listing (with a warning in the coordinator log).

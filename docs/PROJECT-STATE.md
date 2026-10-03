@@ -1569,6 +1569,40 @@ against a real Conduit homeserver:
      is bumped (`capability service-token rotate`). Follow-up: cap the child
      TTL in service mode.
 
+#### Follow-up wave before merge (groups A, B, C)
+
+Fixed before the merge decision, with tests: shared capped body read for
+`/mcp` (400 for non-cap read errors, 413 only over cap, early `Content-Length`
+refusal on both routes); upstream `request-id` passthrough and logging; the
+coordinator exits non-zero if the gateway listener dies after startup;
+a tool whose resolved `base_url_envs` would set `ANTHROPIC_API_KEY` is refused
+(`tool_job_failed`) and gateway env config resolves before the token Secret is
+created; a duplicate live turn id is refused registration (`error!`, that
+turn's nested calls fail closed); identity-token mint failures follow the
+per-path posture of delegation mints (fail-open hooks skip, `on_attachment`
+fails closed, tool calls get a per-call `isError`, tool listing skips the
+capability with a `warn!`); migration 0025 NOTICE only on real insert;
+`Uses` is `deny_unknown_fields` (adding a field needs a coordinated rollout:
+an older binary reads a newer key as "declares nothing", fail-closed);
+`valid_principal_name` removed as unused; e2e suite cleanup (temp files removed,
+probe token passed via a Secret).
+
+**Deferred as significant (recorded, not fixed):**
+
+- No live e2e for a tool Job with `uses.llm` (needs a gateway-calling reference
+  tool image): risk 125.
+- Empty `conversation_ref` not validated at channel ingress (changes the
+  ingress contract for every adapter): risk 122.
+- The e2e harness's `run_admin_cli` and kubectl helpers have unbounded waits
+  (pre-existing, harness-wide change).
+- Per-peer/per-`sub` gateway in-flight limiter (risks 121, 126) and a child-TTL
+  cap for service mode (risk 127): new mechanisms needing their own design.
+- `uses.capabilities` has no `maxItems` (schema contract change; bounded by
+  the single ANY query).
+- `VerifyingKeyRing::verify_identity` has its own key lookup, separate from the
+  delegation path (different key storage; changing it would touch the
+  capability-facing verifier).
+
 #### D0 outcome and upgrade notes
 
 **D0 outcome (spec §5).** The survey was right — no runtime credential
