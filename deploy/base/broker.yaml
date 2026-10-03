@@ -1,3 +1,7 @@
+# The base ships exactly one first-party entry: a credential-less passthrough
+# to the coordinator's own workload gateway (spec §4.5). An install into a
+# namespace other than `kubeclaw` must edit its host and ANTHROPIC_BASE_URL
+# (INSTALL §8).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -5,7 +9,9 @@ metadata:
 data:
   catalog.json: |
     {
-      "entries": []
+      "entries": [
+        { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } }
+      ]
     }
 ---
 apiVersion: apps/v1

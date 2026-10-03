@@ -133,3 +133,12 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    # Spec §4.5: the broker proxies the passthrough `kubeclaw-gateway` catalog
+    # entry to the coordinator's workload-gateway port, and ONLY that port.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - protocol: TCP
+          port: 9003
