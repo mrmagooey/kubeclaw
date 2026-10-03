@@ -205,7 +205,19 @@ fn a_turn_dispatches_a_job_pinned_to_the_api_registered_image_and_the_api_refuse
 
     // ---------- the main claim: grant (never register -- the tool is
     // already registered via the API above) and drive a turn ----------
-    let credential = seed_e2e_fixture("http-e2e-registry", "registry-user", &[TOOL_NAME], &[])?;
+    // D0 (credential:<id> enforcement, spec 2026-10-02-v2-capability-composition
+    // §5): dispatch requires `invoke` on `credential:<id>` for EVERY credential
+    // the tool's manifest declares. This tool was registered via the admin API
+    // with `credentials: ["echo-passthrough"]`, and `--grant-tool` only grants
+    // `tool:<name>` (and credential grants only for `--register-tool`), so the
+    // credential grant must be given explicitly via raw `--grant`.
+    let tool_grant = format!("tool:{TOOL_NAME}");
+    let credential = seed_e2e_fixture_with_capability(
+        "http-e2e-registry",
+        "registry-user",
+        &[&tool_grant, "credential:echo-passthrough"],
+        &[],
+    )?;
     let credential_file = write_credential_file("registry", &credential);
     cleanup.files.push(credential_file.clone());
 
