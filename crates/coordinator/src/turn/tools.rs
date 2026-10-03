@@ -192,6 +192,11 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 needs_workspace,
                 uses_text,
             )| {
+                let uses = kubeclaw_store::registry::uses_from_db(
+                    "tool",
+                    &name,
+                    serde_json::from_str(&uses_text)?,
+                );
                 Ok(ToolManifestRow {
                     name,
                     image,
@@ -201,8 +206,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     resources: serde_json::from_str(&resources_text)?,
                     timeout_seconds,
                     needs_workspace,
-                    // a malformed JSONB can only mean "declares nothing" (fail closed)
-                    uses: serde_json::from_str(&uses_text).unwrap_or_default(),
+                    uses,
                 })
             },
         )
@@ -597,5 +601,65 @@ mod d0_tests {
         assert!(!authorize_credential(&deny, &ctx(), "anthropic")
             .await
             .unwrap());
+    }
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+    use kubeclaw_store::registry::{put_tool, ToolManifest, Uses};
+    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+
+    fn manifest(name: &str, uses: Uses) -> ToolManifest {
+        ToolManifest {
+            name: name.to_string(),
+            image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
+            description: "d".to_string(),
+            args_json_schema: serde_json::json!({"type": "object"}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            uses,
+        }
+    }
+
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_uses_and_defaults_and_survives_a_malformed_row() {
+        let c = Postgres::default().start().await.expect("start postgres");
+        let port = c.get_host_port_ipv4(5432).await.expect("port");
+        let pool = sqlx::PgPool::connect(&format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+        ))
+        .await
+        .unwrap();
+        kubeclaw_store::run_migrations(&pool).await.unwrap();
+        let declared = Uses {
+            llm: true,
+            capabilities: vec!["x".to_string()],
+        };
+        put_tool(&pool, &manifest("with_uses", declared.clone()))
+            .await
+            .unwrap();
+        put_tool(&pool, &manifest("plain", Uses::default()))
+            .await
+            .unwrap();
+        put_tool(&pool, &manifest("corrupt", declared.clone()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tool_manifest SET uses = '\"garbage\"'::jsonb WHERE name = 'corrupt'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let uses_of = |n: &str| rows.iter().find(|r| r.name == n).unwrap().uses.clone();
+        assert_eq!(uses_of("with_uses"), declared);
+        assert_eq!(uses_of("plain"), Uses::default(), "default control");
+        assert_eq!(
+            uses_of("corrupt"),
+            Uses::default(),
+            "malformed fails closed"
+        );
     }
 }

@@ -31,18 +31,31 @@ fn no_body(status: StatusCode) -> (StatusCode, String) {
 // ---------- tools ----------
 
 /// Spec §4.2: every capability a manifest's `uses` names must be registered.
+// ponytail: check-then-write TOCTOU -- a named capability could be deleted
+// between this check and the put. Acceptable: dangling refs are reachable via
+// delete anyway (spec §4.2 allows deleting a referenced capability), and the
+// gateway refuses unknown targets at call time.
 async fn refuse_unregistered_uses(
     pool: &sqlx::PgPool,
     uses: &kubeclaw_store::registry::Uses,
 ) -> Result<(), (StatusCode, String)> {
-    let mut missing = Vec::new();
-    for name in &uses.capabilities {
-        match registry::get_capability(pool, name).await {
-            Ok(Some(_)) => {}
-            Ok(None) => missing.push(name.clone()),
-            Err(_) => return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
-        }
+    if uses.capabilities.is_empty() {
+        return Ok(());
     }
+    let found: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM capability_manifest WHERE name = ANY($1)")
+            .bind(&uses.capabilities)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "uses.capabilities existence check failed");
+                no_body(StatusCode::INTERNAL_SERVER_ERROR)
+            })?;
+    let missing: Vec<&String> = uses
+        .capabilities
+        .iter()
+        .filter(|n| !found.contains(n))
+        .collect();
     if missing.is_empty() {
         Ok(())
     } else {

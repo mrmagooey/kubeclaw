@@ -39,6 +39,19 @@ impl Uses {
     }
 }
 
+/// Decode a `uses` JSONB read from the DB. A malformed value fails closed
+/// (declares nothing) but is logged, so a corrupt row is visible to an
+/// operator rather than silently stripping a manifest's authority.
+pub fn uses_from_db(kind: &str, name: &str, value: serde_json::Value) -> Uses {
+    serde_json::from_value(value).unwrap_or_else(|e| {
+        tracing::warn!(
+            manifest_kind = kind, manifest = ?name, error = %e,
+            "malformed uses JSONB; treating as declaring nothing"
+        );
+        Uses::default()
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolManifest {
     pub name: String,
@@ -200,6 +213,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         needs_workspace,
         uses,
     ) = row;
+    let uses = uses_from_db("tool", &name, uses);
     ToolManifest {
         name,
         image,
@@ -209,8 +223,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         resources,
         timeout_seconds,
         needs_workspace,
-        // a malformed JSONB can only mean "declares nothing" (fail closed)
-        uses: serde_json::from_value(uses).unwrap_or_default(),
+        uses,
     }
 }
 
@@ -297,14 +310,14 @@ type CapabilityRow = (
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
     let (name, image, endpoint, credentials, hooks, uses) = row;
+    let uses = uses_from_db("capability", &name, uses);
     CapabilityManifest {
         name,
         image,
         endpoint,
         credentials,
         hooks,
-        // a malformed JSONB can only mean "declares nothing" (fail closed)
-        uses: serde_json::from_value(uses).unwrap_or_default(),
+        uses,
     }
 }
 

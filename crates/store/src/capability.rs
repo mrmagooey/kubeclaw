@@ -27,12 +27,14 @@ pub async fn load_all_capability_manifests(
 
     Ok(rows
         .into_iter()
-        .map(|(name, endpoint, hooks, uses)| CapabilityRow {
-            name,
-            endpoint,
-            hooks,
-            // a malformed JSONB can only mean "declares nothing" (fail closed)
-            uses: serde_json::from_value(uses).unwrap_or_default(),
+        .map(|(name, endpoint, hooks, uses)| {
+            let uses = crate::registry::uses_from_db("capability", &name, uses);
+            CapabilityRow {
+                name,
+                endpoint,
+                hooks,
+                uses,
+            }
         })
         .collect())
 }
