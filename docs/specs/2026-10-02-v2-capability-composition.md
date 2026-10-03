@@ -358,10 +358,13 @@ mounts it at `/var/run/kubeclaw/delegation` (a file, same reasoning as the
 - `ANTHROPIC_BASE_URL` — from the `kubeclaw-gateway` catalog entry's
   `base_url_envs`, folded in by `resolve_base_url_envs` (k8s.rs:242). A
   missing `kubeclaw-gateway` entry fails only this tool call
-  (`tool_job_failed`), like a dangling credential. So does a resolved
-  `base_url_envs` that would set `ANTHROPIC_API_KEY` (it would duplicate the
-  `secretKeyRef` env). The env config is resolved BEFORE the token Secret is
-  created, so these refusals never leave a Secret behind.
+  (`tool_job_failed`), like a dangling credential. The env config is
+  resolved BEFORE the token Secret is created, so a config refusal never leaves
+  a Secret behind.
+
+Separately, for ANY tool (not only `uses.llm` ones), a resolved
+`base_url_envs` that would set `ANTHROPIC_API_KEY` is refused
+(`tool_job_failed`): the name is reserved for the delegation token.
 
 Env exposure of a short-lived, audience-pinned token is accepted for stock-SDK
 compatibility (risk 118's bearer-token family); the file remains the
@@ -427,9 +430,9 @@ error in §4.12 and **no later step runs**:
 after `on_turn_post` returns, on every exit path including panic/early
 return. A coordinator restart empties the set, so every outstanding turn
 token dies (fail closed). Budget counters live in the same map entry and are
-dropped with it. Registering a turn id that is already live is refused (an
-`error!` is logged, in release builds too); that turn's nested gateway calls
-then fail closed because its token's turn is not in the set.
+dropped with it. A turn whose id is already live is refused: an `error!` is logged, no
+LLM, tool or hook work runs, no tokens are minted, and the channel gets a fixed
+generic terminal error. The first turn's live entry and budget are untouched.
 
 ### 4.8 `POST /v1/messages`
 

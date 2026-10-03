@@ -22,8 +22,8 @@
 //     at chosen depths with the shared signing key.
 //   * capability-echo's logs carry ANSI colour codes: callee-dial counts strip them and match
 //     the bare principal UUID (`EchoWatch`): before/after deltas only. Each seed recreates the
-//     test users with a fresh `new_v4` UUID (only `svc:summarise` persists across reruns), so a
-//     seeded user has no earlier log lines; the delta still guards against any other noise.
+//     test users with a fresh UUID (DB default `gen_random_uuid()` on `INSERT ... RETURNING id`;
+//     only `svc:summarise` persists across reruns), so a seeded user has no earlier log lines; the delta still guards against any other noise.
 mod support;
 
 use std::io::Write;

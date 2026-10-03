@@ -1577,8 +1577,9 @@ refusal on both routes); upstream `request-id` passthrough and logging; the
 coordinator exits non-zero if the gateway listener dies after startup;
 a tool whose resolved `base_url_envs` would set `ANTHROPIC_API_KEY` is refused
 (`tool_job_failed`) and gateway env config resolves before the token Secret is
-created; a duplicate live turn id is refused registration (`error!`, that
-turn's nested calls fail closed); identity-token mint failures follow the
+created; a duplicate live turn id is refused (`error!`; no LLM, tool or hook
+work, no tokens minted, a fixed generic terminal error to the channel; the
+first turn's live entry and budget are untouched); identity-token mint failures follow the
 per-path posture of delegation mints (fail-open hooks skip, `on_attachment`
 fails closed, tool calls get a per-call `isError`, tool listing skips the
 capability with a `warn!`); migration 0025 NOTICE only on real insert;
