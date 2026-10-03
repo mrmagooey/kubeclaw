@@ -15,6 +15,14 @@ use std::sync::Arc;
 
 const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 
+/// Longest upstream `request-id` the gateway will echo or log (real ones are ~30 bytes).
+const MAX_REQUEST_ID_BYTES: usize = 128;
+
+/// The upstream `request-id`, dropped when it is longer than the bound.
+fn bounded_request_id(v: Option<&axum::http::HeaderValue>) -> Option<&axum::http::HeaderValue> {
+    v.filter(|v| v.len() <= MAX_REQUEST_ID_BYTES)
+}
+
 pub(crate) struct ParsedRequest {
     pub model: String,
     pub stream: bool,
@@ -400,7 +408,7 @@ async fn perform(
         builder = builder.header(RETRY_AFTER, ra);
     }
     // Plus the upstream's `request-id`, so a caller can quote it in a support request.
-    let request_id = upstream.headers().get(REQUEST_ID);
+    let request_id = bounded_request_id(upstream.headers().get(REQUEST_ID));
     if let Some(id) = request_id {
         builder = builder.header(REQUEST_ID, id);
     }
@@ -469,6 +477,15 @@ async fn perform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_id_is_dropped_when_over_128_bytes() {
+        let ok = axum::http::HeaderValue::from_str(&"a".repeat(128)).unwrap();
+        let long = axum::http::HeaderValue::from_str(&"a".repeat(129)).unwrap();
+        assert_eq!(bounded_request_id(Some(&ok)), Some(&ok), "128 is kept");
+        assert_eq!(bounded_request_id(Some(&long)), None, "129 is dropped");
+        assert_eq!(bounded_request_id(None), None);
+    }
 
     #[test]
     fn duplicate_detector_checks_only_the_top_level() {

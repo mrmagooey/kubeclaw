@@ -1349,10 +1349,20 @@ pub async fn run_turn(
 ) -> anyhow::Result<RouteOutcome> {
     // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
     // (the guard drops at function end -- every exit path, incl. panic).
-    // A duplicate id (a bug upstream) is logged by `register`; the turn still runs
-    // so the channel gets its terminal message, but UNREGISTERED: its nested
-    // gateway calls fail closed (turn_ended) rather than hijacking the other turn.
-    let _live = deps.live_turns.register(&ctx.turn_id.0).ok();
+    // A duplicate id (a bug upstream) is REFUSED: the gateway's liveness check is
+    // keyed by turn id alone, so a second run under the same id would pass it and
+    // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
+    // channel still gets its terminal message, with the fixed generic error.
+    let _live = match deps.live_turns.register(&ctx.turn_id.0) {
+        Ok(g) => g,
+        Err(_) => {
+            tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
+            return deps
+                .outbound
+                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
+                .await;
+        }
+    };
 
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs

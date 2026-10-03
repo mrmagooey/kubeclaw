@@ -755,12 +755,14 @@ async fn an_identity_mint_failure_follows_each_paths_failure_posture() {
     assert!(err.to_string().contains("identity"), "{err}");
 }
 
-/// A duplicate turn id is refused registration in every build: the turn still
-/// runs (the channel gets its terminal message) but the pre-existing live entry is
-/// left alone, so the other turn's token is neither revoked nor revived.
+/// A duplicate turn id is REFUSED: the turn ends with the fixed error, does no
+/// LLM/hook/capability work and mints nothing, and the first registration (and its
+/// budget counter) is untouched.
 #[tokio::test]
-async fn a_duplicate_turn_id_does_not_disturb_the_live_entry() {
-    let r = rig(&[]).await;
+async fn a_duplicate_turn_id_is_refused_without_doing_any_work() {
+    use kubeclaw_coordinator::turn::live::BudgetOutcome;
+    let pre: &[&str] = &["kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"];
+    let r = rig(&[("rag", pre, serde_json::json!({"llm": true}))]).await;
     let again = TurnContext {
         conversation: r.ctx.conversation,
         principal: r.ctx.principal,
@@ -768,19 +770,46 @@ async fn a_duplicate_turn_id_does_not_disturb_the_live_entry() {
         conversation_ref: r.ctx.conversation_ref.clone(),
         turn_id: TurnId("turn-dd".into()),
     };
+    // Positive control: a fresh id runs normally (LLM used, hooks dialled, ends ok).
     run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
         .await
         .unwrap();
+    assert!(!r.deps.live_turns.is_live("turn-dd"));
     assert!(
-        !r.deps.live_turns.is_live("turn-dd"),
-        "control: a normal turn removes its own entry"
+        !r.fake.calls_with_delegation().is_empty(),
+        "control: capability work happened"
     );
-    let _first = r.deps.live_turns.register("turn-dd").unwrap();
-    run_turn(&r.deps, again, Some("go".into()), vec![])
+    let ended = r.sink.ended.lock().unwrap().clone().expect("turn ended");
+    assert_eq!(ended.1, None, "control: ended without error");
+
+    let calls_before = r.fake.calls_with_delegation().len();
+    let llm = Arc::new(FakeLlm::scripted(vec![]));
+    let mut deps = r.deps;
+    deps.llm = llm.clone();
+    let _first = deps.live_turns.register("turn-dd").unwrap();
+    assert_eq!(
+        deps.live_turns.consume_budget("turn-dd", 5),
+        BudgetOutcome::Allowed { used: 1 }
+    );
+    run_turn(&deps, again, Some("go".into()), vec![])
         .await
         .unwrap();
-    assert!(
-        r.deps.live_turns.is_live("turn-dd"),
-        "the duplicate run's exit must not remove the first registration"
+    let ended = r.sink.ended.lock().unwrap().clone().expect("turn ended");
+    assert_eq!(
+        ended.1.as_deref(),
+        Some(kubeclaw_coordinator::turn::TURN_ERROR_MESSAGE),
+        "the channel gets the fixed terminal error"
+    );
+    assert!(llm.requests().is_empty(), "the LLM was never called");
+    assert_eq!(
+        r.fake.calls_with_delegation().len(),
+        calls_before,
+        "no hook or capability was dialled (so nothing was minted)"
+    );
+    assert!(deps.live_turns.is_live("turn-dd"), "first entry untouched");
+    assert_eq!(
+        deps.live_turns.consume_budget("turn-dd", 5),
+        BudgetOutcome::Allowed { used: 2 },
+        "the first turn's budget counter was not reset or spent"
     );
 }

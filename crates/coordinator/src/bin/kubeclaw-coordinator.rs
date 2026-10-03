@@ -650,6 +650,9 @@ async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow
 /// The gateway is a startup invariant (a bind failure aborts startup), so it must
 /// not die silently afterwards either: when `serve` returns for any reason, log and
 /// call `exit(1)` so Kubernetes restarts the pod. `exit` is injected for tests.
+/// An `Ok` return is currently unreachable (the accept loop never returns `Ok` and
+/// there is no graceful-shutdown handler); adding graceful shutdown must stop
+/// treating `Ok` as fatal here.
 async fn supervise_gateway(
     serve: impl std::future::Future<Output = anyhow::Result<()>>,
     exit: impl FnOnce(i32),
