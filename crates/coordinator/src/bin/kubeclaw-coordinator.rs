@@ -542,11 +542,10 @@ async fn run_server() -> anyhow::Result<()> {
     let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
         .await
         .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
-    tokio::spawn(async move {
-        if let Err(e) = serve_gateway(gateway_listener, gateway_state).await {
-            tracing::error!(error = %e, "workload gateway exited");
-        }
-    });
+    tokio::spawn(supervise_gateway(
+        serve_gateway(gateway_listener, gateway_state),
+        |code| std::process::exit(code),
+    ));
 
     // (W2, review follow-up) Cloned before the move into `service` below --
     // the admin surface needs the SAME registry the gRPC service uses, so
@@ -646,6 +645,22 @@ async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow
         .await
         .context("serving attachment blob upload server")?;
     Ok(())
+}
+
+/// The gateway is a startup invariant (a bind failure aborts startup), so it must
+/// not die silently afterwards either: when `serve` returns for any reason, log and
+/// call `exit(1)` so Kubernetes restarts the pod. `exit` is injected for tests.
+async fn supervise_gateway(
+    serve: impl std::future::Future<Output = anyhow::Result<()>>,
+    exit: impl FnOnce(i32),
+) {
+    match serve.await {
+        Err(e) => {
+            tracing::error!(error = %e, "workload gateway exited; terminating the coordinator")
+        }
+        Ok(()) => tracing::error!("workload gateway stopped serving; terminating the coordinator"),
+    }
+    exit(1);
 }
 
 /// Serves the workload gateway (spec §4.4) on its own bind address, same
@@ -1250,6 +1265,34 @@ async fn grant_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn supervise_gateway_exits_when_the_listener_stops_and_not_before() {
+        let exited = std::sync::atomic::AtomicI32::new(0);
+        // Positive control: a still-serving future never triggers the exit.
+        let pending = supervise_gateway(std::future::pending::<anyhow::Result<()>>(), |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A post-startup serve error exits non-zero.
+        supervise_gateway(async { Err(anyhow::anyhow!("accept loop died")) }, |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A clean return is just as fatal: the gateway is gone either way.
+        exited.store(0, std::sync::atomic::Ordering::SeqCst);
+        supervise_gateway(async { Ok(()) }, |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn parse_uses_override_splits_name_from_json_and_validates_it() {

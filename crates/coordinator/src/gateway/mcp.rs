@@ -5,10 +5,9 @@
 //! with a FRESH identity token and, iff the callee declares `uses`, a CHILD delegation
 //! at depth + 1 whose lifetime is exactly the parent's remaining lifetime.
 use super::error::Reason;
-use super::messages::has_duplicate_key_in_request_or_params;
+use super::messages::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
-    BODY_CAP_BYTES,
 };
 use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, McpTool};
 use crate::quota::QuotaKind;
@@ -169,13 +168,7 @@ async fn run(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Reason::ConcurrencyCap)?;
-    let bytes = tokio::time::timeout(
-        state.body_read_timeout,
-        axum::body::to_bytes(body, BODY_CAP_BYTES),
-    )
-    .await
-    .map_err(|_| Reason::BodyReadTimeout)?
-    .map_err(|_| Reason::BodyTooLarge)?;
+    let bytes = read_capped_body(state, &headers, body).await?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),
@@ -399,16 +392,13 @@ async fn tools_call(
     let Some(&(y, raw)) = matches.first() else {
         // A registered capability the caller did NOT declare is an audited not_declared;
         // a name matching no registered capability stays a plain 400.
-        let registered: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM capability_manifest WHERE name = ANY($1) ORDER BY length(name) DESC LIMIT 1",
-        )
-        .bind(undeclared_candidates(name))
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = ?e, "gateway manifest read failed");
-            Reason::Internal
-        })?;
+        let registered =
+            registry::longest_registered_capability(&state.pool, &undeclared_candidates(name))
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = ?e, "gateway manifest read failed");
+                    Reason::Internal
+                })?;
         return Err(match registered {
             Some(other) => {
                 refuse(

@@ -324,7 +324,7 @@ async fn intersection_matrix_only_declared_and_allowed_passes() {
                 let via = format!("capability:{cap}");
                 let token = if mode == "turn" {
                     let turn = format!("t-{tag}");
-                    std::mem::forget(gw.live.register(&turn)); // live for the whole test
+                    std::mem::forget(gw.live.register(&turn).unwrap()); // live for the whole test
                     mint(&gw.ring, &turn_claims(user, &via, &turn, "chan"))
                 } else {
                     mint(&gw.ring, &service_claims(user, &via, 0))
@@ -356,7 +356,7 @@ async fn channel_ceiling_is_honoured_in_turn_mode() {
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await; // user holds it; ceiling does NOT
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     assert_eq!(s, 403, "{v}");
@@ -377,7 +377,7 @@ async fn unverified_channel_denies_nested_llm_until_the_ceiling_is_widened() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan-u", "llm:messages").await;
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:rag", "t1", "chan-u"),
@@ -440,7 +440,7 @@ async fn turn_budget_boundary_nth_ok_then_429() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     for n in 1..=3 {
         assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "call {n}");
@@ -449,7 +449,7 @@ async fn turn_budget_boundary_nth_ok_then_429() {
     assert_eq!(s, 429, "{v}");
     assert!(msg(&v).starts_with("nested_budget_exceeded"));
     // another turn has its own budget (positive control)
-    let _g2 = gw.live.register("t2");
+    let _g2 = gw.live.register("t2").unwrap();
     let tok2 = mint(&gw.ring, &turn_claims(user, "capability:rag", "t2", "chan"));
     assert_eq!(post_tok(&gw, &tok2, &body()).await.0, PASSED);
 }
@@ -465,7 +465,7 @@ async fn concurrent_calls_never_overshoot_the_turn_budget() {
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "llm:messages").await;
     grant(&gw.pool, "channel_instance", "chan", "llm:messages").await;
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     let addr = gw.addr;
     let handles: Vec<_> = (0..16)
@@ -524,7 +524,7 @@ async fn service_tokens_ignore_the_live_turn_set_turn_tokens_do_not() {
         .bind(human).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(denies, 1, "step 5 wrote a deny row naming via");
     // live -> passes (positive control)
-    let guard = gw.live.register("t1");
+    let guard = gw.live.register("t1").unwrap();
     assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, PASSED);
     // ended again within `exp` -> refused (replay)
     drop(guard);
@@ -673,7 +673,7 @@ async fn llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent() 
         grant(&gw.pool, "channel_instance", ch, "llm:messages").await;
     }
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'llm_call', 2, 2, 0)").bind(user).execute(&gw.pool).await.unwrap();
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
     assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
@@ -710,7 +710,7 @@ async fn llm_call_bucket_n_allowed_then_429_and_channel_bucket_is_independent() 
     let user2 = insert_user(&gw.pool, "u2", "human").await;
     grant(&gw.pool, "user", &user2.to_string(), "llm:messages").await;
     sqlx::query("INSERT INTO quota_bucket (channel_instance_id, kind, tokens, capacity, refill_per_second) VALUES ('chan2', 'llm_call', 1, 1, 0)").execute(&gw.pool).await.unwrap();
-    let _g2 = gw.live.register("t2");
+    let _g2 = gw.live.register("t2").unwrap();
     let tok2 = mint(
         &gw.ring,
         &turn_claims(user2, "capability:rag", "t2", "chan2"),
@@ -1474,6 +1474,52 @@ async fn the_completion_log_line_has_usage_when_present_and_omits_it_when_absent
     );
 }
 
+/// A10: the upstream's `request-id` response header reaches the caller (so a
+/// support ticket can quote it) and the completion log line; absent -> omitted.
+#[tokio::test(flavor = "current_thread")]
+async fn the_upstream_request_id_is_passed_through_and_logged_and_omitted_when_absent() {
+    let (buf, _guard) = capture();
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    // Positive control first: the default mock sends no request-id.
+    let (s, _, headers) = post(&gw, &[("x-api-key", &tok)], &body()).await;
+    assert_eq!(s, 200);
+    assert!(
+        headers.get("request-id").is_none(),
+        "absent upstream -> absent"
+    );
+    let line = captured(&buf)
+        .lines()
+        .find(|l| l.contains("gateway.llm"))
+        .expect("a gateway.llm line")
+        .to_string();
+    assert!(!line.contains("request_id"), "omitted when absent: {line}");
+
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("request-id", "req_011CAbc")
+                .set_body_raw(
+                    r#"{"type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#,
+                    "application/json",
+                ),
+        )
+        .with_priority(1)
+        .mount(&gw.upstream)
+        .await;
+    buf.lock().unwrap().clear();
+    let (s, _, headers) = post(&gw, &[("x-api-key", &tok)], &body()).await;
+    assert_eq!(s, 200);
+    assert_eq!(headers.get("request-id").unwrap(), "req_011CAbc");
+    let line = captured(&buf)
+        .lines()
+        .find(|l| l.contains("gateway.llm"))
+        .expect("a gateway.llm line")
+        .to_string();
+    assert!(line.contains("request_id=req_011CAbc"), "{line}");
+}
+
 /// REVIEW FOCUS 3: dropping a streaming response mid-flight releases the
 /// concurrency permit, drops the upstream body, and STILL logs -- with the
 /// usage seen so far (input present, output omitted, never 0).
@@ -2144,7 +2190,7 @@ async fn in_turn_mode_the_callee_gets_the_turn_context_and_the_child_keeps_the_t
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
     grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
@@ -2314,7 +2360,7 @@ async fn mcp_charges_tool_invocation_against_sub_and_shares_the_turn_budget_with
         grant(&gw.pool, "user", &user.to_string(), r).await;
         grant(&gw.pool, "channel_instance", "chan", r).await;
     }
-    let _g = gw.live.register("t1");
+    let _g = gw.live.register("t1").unwrap();
     let tok = mint(
         &gw.ring,
         &turn_claims(user, "capability:summarise", "t1", "chan"),
@@ -2698,4 +2744,141 @@ async fn non_delegation_tokens_are_invalid_token_on_mcp() {
         "positive control: a delegation token passes"
     );
     assert_eq!(rec.calls().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up wave A: A3, A5, A11
+// ---------------------------------------------------------------------------
+
+/// A3: `/mcp` refuses a declared over-cap Content-Length (413) before reading a
+/// byte, exactly like `/v1/messages`: the request carries no body at all, so
+/// without the early refusal the server would wait for the body-read deadline.
+#[tokio::test]
+async fn mcp_refuses_an_over_cap_declared_content_length_before_reading_the_body() {
+    let (gw, _rec) = start_mcp(cfg(), Recorder::default()).await;
+    let too_large_logged = log_count("request_too_large");
+    let raw = raw_http(
+        gw.addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            kubeclaw_coordinator::gateway::BODY_CAP_BYTES + 1
+        ),
+        None,
+    )
+    .await;
+    assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
+    assert!(raw.contains("request_too_large"), "{raw}");
+    assert_eq!(
+        log_count("request_too_large"),
+        too_large_logged + 1,
+        "the refusal warns exactly once"
+    );
+    // Positive control: a body exactly at the cap is read and reaches auth (401).
+    let at_cap = vec![b'x'; kubeclaw_coordinator::gateway::BODY_CAP_BYTES];
+    assert_eq!(
+        reqwest::Client::new()
+            .post(format!("http://{}/mcp", gw.addr))
+            .body(at_cap)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+}
+
+/// A5: a signed service token whose `sub` has no `"user"` row is a clean audited
+/// 403 `wrong_kind`, never a 500. `authz_audit.principal` is deliberately not
+/// foreign-keyed (migration 0004), so the refusal row is written for the vanished
+/// principal; this pins that behaviour.
+#[tokio::test]
+async fn a_token_whose_sub_no_longer_exists_is_an_audited_403_not_a_500() {
+    let gw = start(cfg(), None).await;
+    let (svc, good) = rag_with_llm(&gw).await;
+    assert_eq!(post_tok(&gw, &good, &body()).await.0, PASSED, "control");
+    let ghost = Uuid::new_v4();
+    let tok = mint(&gw.ring, &service_claims(ghost, "capability:rag", 0));
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("wrong_kind"), "{v}");
+    assert_eq!(
+        audit_count(&gw.pool, ghost, "llm:messages", "deny", "capability:rag").await,
+        1,
+        "the refusal is audited against the vanished principal"
+    );
+    // The real scenario: a once-valid principal deleted after its token was minted.
+    sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
+        .bind(svc)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = post_tok(&gw, &good, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("wrong_kind"), "{v}");
+    assert_eq!(
+        audit_count(&gw.pool, svc, "llm:messages", "deny", "capability:rag").await,
+        1
+    );
+}
+
+/// A11: an A -> B -> C /mcp chain. A's call to B yields B's child delegation; B's
+/// own call to C (made with that delegation) is judged against the SAME charged
+/// principal and B's declared `uses`. A refusal there never dials C.
+#[tokio::test]
+async fn a_middle_hop_call_is_refused_without_dialling_the_leaf() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok_a) = mcp_world(
+        &gw,
+        &["mid"],
+        &[
+            ("mid", json!({"capabilities": ["leaf"]})),
+            ("leaf", json!({})),
+        ],
+        &["mid"],
+    )
+    .await;
+    // A -> B: fine; B declares `uses`, so a child delegation (via capability:mid) goes along.
+    assert_eq!(call(&gw, &tok_a, "mid__go").await.0, 200);
+    assert_eq!(rec.calls().len(), 1);
+    let child = rec.calls()[0]
+        .delegation
+        .clone()
+        .expect("mid declares uses -> a child delegation");
+
+    // B -> C: the charged principal lacks capability:leaf.
+    let (s, v) = call(&gw, &child, "leaf__do").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    assert_eq!(rec.calls().len(), 1, "leaf was never dialled");
+    assert_eq!(
+        audit_count(&gw.pool, svc, "capability:leaf", "deny", "capability:mid").await,
+        1,
+        "the denial names the middle hop as via"
+    );
+
+    // Positive control: the same chain with the grant succeeds and dials the leaf.
+    grant(&gw.pool, "user", &svc.to_string(), "capability:leaf").await;
+    let (s, v) = call(&gw, &child, "leaf__do").await;
+    assert_eq!(s, 200, "{v}");
+    let calls = rec.calls();
+    assert_eq!(calls.len(), 2, "now leaf is dialled");
+    assert_eq!(
+        (calls[1].endpoint.as_str(), calls[1].tool.as_str()),
+        (ep("leaf").as_str(), "do")
+    );
+    assert_eq!(
+        audit_count(&gw.pool, svc, "capability:leaf", "allow", "capability:mid").await,
+        1
+    );
+
+    // B not declaring C is refused too (before authorize), still without a dial.
+    sqlx::query("UPDATE capability_manifest SET uses = '{}'::jsonb WHERE name = 'mid'")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = call(&gw, &child, "leaf__do").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_declared"), "{v}");
+    assert_eq!(rec.calls().len(), 2, "no further dial");
 }

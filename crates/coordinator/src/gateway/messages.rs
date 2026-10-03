@@ -7,10 +7,13 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::HeaderMap;
+use axum::http::HeaderName;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use kubeclaw_broker::DelegationMode;
 use std::sync::Arc;
+
+const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 
 pub(crate) struct ParsedRequest {
     pub model: String,
@@ -21,9 +24,11 @@ pub(crate) struct ParsedRequest {
 /// key, but the original bytes are forwarded verbatim and the upstream may honour
 /// the FIRST, so a duplicate `model`/`max_tokens` could pass the allow-list and
 /// cap here yet run differently there. Any repeated TOP-LEVEL key is refused.
-/// Only the top level is checked: nested objects (e.g. inside `messages` or
-/// `tools`) are never inspected by the gateway, so repeats there cannot change
-/// an authorization decision. The body is not re-serialized.
+/// With `CHECK_PARAMS` (the `/mcp` variant) a repeated key inside the top-level
+/// `params` object is refused too, since it carries the authorization-relevant
+/// `name`. Every other nested object (e.g. inside `messages` or `tools`) is
+/// never inspected by the gateway, so repeats there cannot change an
+/// authorization decision. The body is not re-serialized.
 struct UniqueTopLevelKeys<const CHECK_PARAMS: bool>;
 
 /// A nested value checked for repeated keys when it is an object (anything else passes).
@@ -178,6 +183,49 @@ fn classify_read_error(e: &axum::Error) -> Reason {
     Reason::InvalidRequest("invalid_request_error: the request body could not be read")
 }
 
+/// Step 1's body read, shared with `/mcp`. A declared Content-Length over the cap is
+/// refused without reading a byte. The caller's in-flight permit is held across the
+/// read, so it has a deadline (slowloris). Over-cap -> 413; a stalled client -> 408;
+/// any other read error (client abort, malformed framing) -> 400. No whole-request
+/// timeout: SSE streams.
+pub(crate) async fn read_capped_body(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<bytes::Bytes, Reason> {
+    let declared_len = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared_len.is_some_and(|n| n > BODY_CAP_BYTES as u64) {
+        tracing::warn!(
+            reason = Reason::BodyTooLarge.code(),
+            "gateway request refused"
+        );
+        return Err(Reason::BodyTooLarge);
+    }
+    match tokio::time::timeout(
+        state.body_read_timeout,
+        axum::body::to_bytes(body, BODY_CAP_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(e)) => {
+            let reason = classify_read_error(&e);
+            tracing::warn!(reason = reason.code(), "gateway request refused");
+            Err(reason)
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                reason = Reason::BodyReadTimeout.code(),
+                "gateway request refused"
+            );
+            Err(Reason::BodyReadTimeout)
+        }
+    }
+}
+
 pub(crate) async fn handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -202,41 +250,7 @@ async fn run(
         );
         Reason::ConcurrencyCap
     })?;
-    // A declared Content-Length over the cap is refused without reading a byte.
-    let declared_len = headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if declared_len.is_some_and(|n| n > BODY_CAP_BYTES as u64) {
-        tracing::warn!(
-            reason = Reason::BodyTooLarge.code(),
-            "gateway request refused"
-        );
-        return Err(Reason::BodyTooLarge);
-    }
-    // The permit is held across this read, so it has a deadline (slowloris).
-    // Over-cap -> 413; a stalled client -> 408; any other read error (client
-    // abort, malformed framing) -> 400. No whole-request timeout: SSE streams.
-    let bytes = match tokio::time::timeout(
-        state.body_read_timeout,
-        axum::body::to_bytes(body, BODY_CAP_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        Ok(Err(e)) => {
-            let reason = classify_read_error(&e);
-            tracing::warn!(reason = reason.code(), "gateway request refused");
-            return Err(reason);
-        }
-        Err(_elapsed) => {
-            tracing::warn!(
-                reason = Reason::BodyReadTimeout.code(),
-                "gateway request refused"
-            );
-            return Err(Reason::BodyReadTimeout);
-        }
-    };
+    let bytes = read_capped_body(state, &headers, body).await?;
     // Steps 2-3.
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
@@ -305,6 +319,8 @@ struct LlmLog {
     mode: &'static str,
     model: String,
     status: u16,
+    /// The upstream's `request-id` response header, when it sent one.
+    request_id: Option<String>,
 }
 
 impl LlmLog {
@@ -314,7 +330,7 @@ impl LlmLog {
         tracing::info!(
             target: "gateway.llm",
             sub = %self.sub, via = %self.via, mode = %self.mode, model = %self.model,
-            status = self.status,
+            status = self.status, request_id = self.request_id.as_deref().map(tracing::field::display),
             input_tokens = usage.input_tokens, output_tokens = usage.output_tokens,
             "gateway llm request completed"
         );
@@ -376,12 +392,17 @@ async fn perform(
     })?;
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
-    // Pass through exactly content-type and retry-after; nothing else.
+    // Pass through exactly content-type, retry-after and request-id; nothing else.
     if let Some(ct) = upstream.headers().get(CONTENT_TYPE) {
         builder = builder.header(CONTENT_TYPE, ct);
     }
     if let Some(ra) = upstream.headers().get(RETRY_AFTER) {
         builder = builder.header(RETRY_AFTER, ra);
+    }
+    // Plus the upstream's `request-id`, so a caller can quote it in a support request.
+    let request_id = upstream.headers().get(REQUEST_ID);
+    if let Some(id) = request_id {
+        builder = builder.header(REQUEST_ID, id);
     }
     let log = LlmLog {
         sub: admitted.claims.sub.clone(),
@@ -392,6 +413,7 @@ async fn perform(
         },
         model: parsed.model,
         status: status.as_u16(),
+        request_id: request_id.and_then(|v| v.to_str().ok()).map(str::to_string),
     };
 
     if status.is_success() && parsed.stream {
