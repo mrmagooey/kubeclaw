@@ -458,7 +458,7 @@ behaviour-breaking change is D0: the credential check.**
 ### Before you upgrade
 
 - [ ] **Find roles that would break under D0.** For every registered tool,
-  note its declared credentials (`kubeclaw-admin tool get <name>`, the
+  note its declared credentials (`kubeclaw-admin registry get tool <name>`, the
   manifest's credential ids). For every role with `invoke tool:<name>`, the
   role (or another role the same subjects hold) must also have `invoke
   credential:<id>`. To list candidates from the database:
@@ -521,10 +521,13 @@ call cannot connect (the rest of the install is unaffected).
 ### After you upgrade
 
 - [ ] **Migration NOTICE lines.** Migrations run at coordinator startup
-  (`kubeclaw-coordinator.rs`, `run_migrations`); each role that received the
-  D9 grant logs `D9: granted invoke llm:messages to role <name>` (a
-  `sqlx::postgres::notice` line in `kubectl logs deploy/coordinator`, and in
-  the Postgres server log). Review with `kubeclaw-admin role get <name>`.
+  (`kubeclaw-coordinator.rs`, `run_migrations`). Each role that received the
+  D9 grant raises `D9: granted invoke llm:messages to role <name>`. The
+  **Postgres server log** is the certain place to see these lines. The
+  coordinator log may also show them as `sqlx::postgres::notice` entries, but
+  that depends on the log filter (the default filter with no `RUST_LOG` may
+  not surface them), so do not rely on it. Either way, review the result with
+  `kubeclaw-admin role get <name>`.
 - [ ] **Coordinator Ready**: `kubectl rollout status deployment/coordinator
   -n <ns>`. Its log contains `workload gateway listening`.
 - [ ] **Gateway reachable through the broker route.** From a pod that can

@@ -99,13 +99,18 @@ Plus a follow-up that shaped the whole security design:
 
 ### Current numbers
 
-- **1118 workspace tests** (2 ignored), 0 failures across 81 test binaries
+- **Last merged gate (signed_webhook, `feat/signed-webhook` @ `ba67c1a9`):
+  1556 workspace tests** (2 ignored), 0 failures across 100 binaries, and
+  **81 e2e tests** across 23 suites. This milestone's own gate numbers are
+  pending: see the "Gate: capability composition cycle 1" bullet below. The
+  older bullets that follow are historical, from earlier gates.
+- *Historical (M2e piece B era):* **1118 workspace tests** (2 ignored), 0 failures across 81 test binaries
   (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`, at
   `bdbf978` — the last commit touching the workspace crates; was 976 at M2e
   piece B). One of the ignored
   tests is `reference/channel-local`'s TEST-NET-2 connect-timeout smoke test
   (environment-dependent — see §5f).
-- **34 e2e tests** across 13 suites: `capability` (2), `context` (1), `egress` (4),
+- *Historical:* **34 e2e tests** across 13 suites: `capability` (2), `context` (1), `egress` (4),
   `findings` (1), `identity` (3), `irc` (1, tunnel_audit proof plus the I6
   anonymous-denied negative alongside the linked-user positive, in one
   `#[test]`), `matrix` (1), `range_egress` (8), `registry` (1),
