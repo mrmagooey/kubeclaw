@@ -34,14 +34,13 @@ pub struct GatewayConfig {
     pub max_depth: u8,
 }
 
-fn parse_num<T: std::str::FromStr>(
+fn parse_num<T: std::str::FromStr + PartialOrd>(
     name: &str,
     raw: Option<String>,
     default: T,
     min: T,
 ) -> anyhow::Result<T>
 where
-    T: PartialOrd,
     T::Err: std::fmt::Display,
 {
     match raw {
