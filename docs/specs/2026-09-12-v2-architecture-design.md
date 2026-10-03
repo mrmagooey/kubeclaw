@@ -44,6 +44,18 @@ The coordinator is the only mediator. No channel talks to a capability. No
 tool talks to a channel or to the coordinator. Capabilities are dialled by the
 coordinator and never dial out except through the broker.
 
+> **Amended 2026-10-02** (`docs/specs/2026-10-02-v2-capability-composition.md`,
+> R4): workloads (T2, T3) may reach exactly one coordinator surface in
+> addition to the broker's routes — the workload gateway listener
+> (`gateway_bind`, default `:9003`) — and only through the broker's
+> `kubeclaw-gateway` passthrough route, never directly. The listener serves
+> only `/v1/messages`, `/mcp` and `/healthz`, enforces a 4 MiB body cap and a
+> global concurrency cap of 64 before authentication, and authenticates every
+> request with a coordinator-signed `typ:"delegation"` token that no workload
+> can mint and the broker refuses. "No tool talks to the coordinator" is
+> restated as: no tool talks to the coordinator except this one authenticated,
+> broker-fronted surface.
+
 ### 3.1 The single NetworkPolicy
 
 Every workload pod (T1, T2, T3) gets one static, identical policy:
@@ -72,6 +84,14 @@ and there is still exactly one egress policy in the system.
 
 The coordinator is subject to its own egress policy. It is not exempt from the
 model it enforces.
+
+> **Amended 2026-10-02** (same spec, R4): the static workload policy is
+> unchanged — workload egress is still `broker:8443, restricted-dns:53` only.
+> The coordinator gains one ingress rule: `ingress ALLOW ← broker on
+> coordinator:9003`, and nothing else may reach 9003. The gateway is a
+> *passthrough catalog entry* (`kubeclaw-gateway`, no `credential_ref`), the
+> same mechanism §3.1 already prescribes for any destination a workload needs;
+> the allow-list stays in operator-managed broker config.
 
 ### 3.2 DNS
 
@@ -165,6 +185,8 @@ A token bucket per principal and per channel instance is checked alongside
 `authorize()`, covering LLM turns and tool invocations. One compromised or
 spammy channel instance must not be able to exhaust the provider budget for the
 whole install.
+
+> **Amended 2026-10-02** (`docs/specs/2026-10-02-v2-capability-composition.md`, §4.3): a new bucket kind `llm_call` is consumed once per workload-gateway LLM request, against the principal and, in turn mode, the channel instance. A service principal's default buckets are `llm_call` and `tool_invocation`, capacity 60 refilling 60 per hour, ensured (insert-if-absent, never overwriting tuned values) on every `service-token mint`/`rotate`.
 
 ### 4.5 Channel identity assertion — trust and verification
 
@@ -343,6 +365,8 @@ a credential the invoking principal does not hold. "Who can spend the Brave API
 quota" is the same question as "who can use the browser tool", answered by the
 same table.
 
+> **Amended 2026-10-02** (D0, same spec §5): this is now enforced at tool dispatch. Before any Job — and therefore any broker token — exists, the coordinator calls `authorize(principal, invoke, credential:<id>, channel)` for every credential the tool declares and fails the tool call (a per-call `isError` result naming the denied credential ids) on any deny; every decision is audited. Pinned by `a_tool_job_is_not_run_for_a_credential_the_principal_lacks_control_granted_runs` in `crates/coordinator/tests/turn_loop.rs`. Behaviour-changing for installs that granted `tool:X` without `credential:<C>` (see PROJECT-STATE upgrade notes).
+
 ### 5.5 Limits
 
 - Brokering requires an upstream whose client honours a base-URL override. A
@@ -441,6 +465,8 @@ reshaping anything.
 Non-JSON on stdout, a non-zero exit, a timeout, or an OOM kill all surface to
 the model as a tool error carrying the captured stderr tail.
 
+> **Amended 2026-10-02** (same spec §4.6): when the tool manifest's `uses` is non-empty the coordinator also places the gateway delegation token at `/var/run/kubeclaw/delegation` (a file, same reasoning as `token`); when `uses.llm` is true it additionally sets `ANTHROPIC_API_KEY` (from a Secret key reference, never a literal) and `ANTHROPIC_BASE_URL` (from the `kubeclaw-gateway` catalog entry).
+
 ### 6.3 Capability contract — MCP streamable-HTTP, hooks as reserved tool names
 
 A capability serves `/mcp`; the coordinator is its only client. The hook
@@ -464,6 +490,8 @@ itself a hook.
 Additive hooks fail open — a RAG outage degrades the answer rather than taking
 the system down. Content-*transforming* hooks fail closed — an agent silently
 receiving an empty audio message is worse than an error.
+
+> **Amended 2026-10-02** (same spec §4.2, §4.6): a capability whose manifest declares `uses: {llm: bool, capabilities: [names]}` receives the header `x-kubeclaw-delegation` on `tools/call` (hooks included) and presents it to the workload gateway as a stock SDK `api_key`. The aggregated `/mcp` surface is documented with cycle 2.
 
 ### 6.4 Registry
 

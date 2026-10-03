@@ -121,7 +121,7 @@ closed, exactly as for `typ`):
 | Claim | Type | Meaning |
 |---|---|---|
 | `typ` | string | `"delegation"`; checked by hand after decode (the token.rs:168 discipline) |
-| `aud` | string | `"kubeclaw-gateway"`; verified by `Validation::set_audience`, so a token with no `aud` is refused |
+| `aud` | string | `"kubeclaw-gateway"`; required twice: as a required claim field (a missing `aud` is a deserialize error) AND via `set_audience` + `set_required_spec_claims(["exp","aud"])`. jsonwebtoken validates `aud` only when present, so the field/required-claims layer is what refuses a missing `aud` and `set_audience` is what refuses a wrong one |
 | `sub` | string | the **charged principal's** user id (UUID string; the same form `mint_identity` uses). The human in turn mode, the `svc:<capability>` row in service mode |
 | `via` | string | the calling workload: `capability:<name>` or `tool:<name>` (kind-prefixed because tool and capability names share the charset `^[a-z0-9_]+$` and may collide) |
 | `mode` | `"turn"`\|`"service"` | |
@@ -557,13 +557,17 @@ values).
 |---|---|---|
 | 400 | `invalid_request_error` | bad JSON; `max_tokens` missing/over cap; both headers present and different (`conflicting_credentials`); `model_not_allowed` carries that message |
 | 401 | `authentication_error` | no token; any `verify_delegation` failure; `turn_ended`; `token_revoked` |
-| 403 | `permission_error` | `depth_exceeded`; `principal_disabled`; `via_unknown`; `not_declared`; `not_permitted`; `hook_not_callable`; wrong `kind`; `AnonymousDenied` |
+| 403 | `permission_error` | `depth_exceeded`; `principal_disabled`; `via_unknown`; `not_declared`; `not_permitted`; `hook_not_callable`; `target_unknown` (§13 C5: a `uses.capabilities` entry no longer registered); wrong `kind`; `AnonymousDenied` |
 | 404/405 | `not_found_error` | unknown path/method |
-| 413 | `request_too_large` | body over 4 MiB |
+| 408 | `request_timeout` | the request body was not fully received within 30 s (pre-auth); other body-read errors are 400 `invalid_request_error` |
+| 413 | `request_too_large` | body over 4 MiB (the only 413 cause) |
 | 429 | `rate_limit_error` | quota (`retry-after`); `nested_budget_exceeded`; concurrency cap |
+| 500 | `api_error` | internal failure (e.g. database) |
 | 502 | `api_error` | broker/capability transport failure |
 
 Upstream LLM errors pass through verbatim (§4.8).
+
+Also: a request whose top-level JSON object repeats a key is 400 `invalid_request_error` (so a duplicate `model`/`max_tokens` cannot slip past the allow-list), and the gateway never follows upstream redirects.
 
 ## 5. D0 — the §5.4 prerequisite (cycle 1, first task)
 

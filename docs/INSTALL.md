@@ -200,9 +200,15 @@ first startup failure directly if there is one.
 
 ## 8. Populate the catalog
 
-`deploy/base/broker.yaml`'s `broker-catalog` ConfigMap ships empty
-(`{"entries": []}`) — populating it is the single most important step an
-operator must not skip; nothing proxies through the broker until it does.
+`deploy/base/broker.yaml`'s `broker-catalog` ConfigMap ships with ONE
+first-party entry, `kubeclaw-gateway` (the coordinator's workload gateway, no
+credential), and nothing else — populating it with your real upstreams is
+still the step you must not skip; nothing else proxies through the broker
+until you do. An install into a namespace other than `kubeclaw` must edit
+that entry's `host` AND its `ANTHROPIC_BASE_URL` to its own namespace (no
+kustomize transformer rewrites the ConfigMap's JSON). The matching
+`broker-egress` clause for `coordinator:9003` ships in
+`deploy/base/networkpolicy.yaml` (`broker-egress` is no longer DNS-only).
 For each real upstream:
 
 1. Add the entry to the `broker-catalog` ConfigMap (`kubectl edit configmap
@@ -423,6 +429,73 @@ invocation, must succeed (its `kubernetes` plugin still answers
 cluster-internal names). If the external lookup instead succeeds, treat it
 as a hard failure: it means a workload pod has an exfiltration path this
 milestone's entire DNS-tier design exists to close.
+
+## Upgrading to capability composition (migration 0025)
+
+Capabilities and tool Jobs can now call the LLM (and, in cycle 2, other
+capabilities) through the coordinator's workload gateway. Read the upgrade
+notes before rolling this out.
+
+### Upgrade notes
+
+- **Migration 0025 grants `invoke llm:messages`** to every role that holds any
+  `tool:`/`capability:` invoke. Look for one `NOTICE: D9: granted invoke
+  llm:messages to role <name>` line per role in the migration log, and review
+  with `kubeclaw-admin role get <name>`. Operators can revoke it per role. The
+  default empty `unverified-ceiling` role is not seeded (an operator-widened
+  one is), so nested LLM from `verification: none` channels stays denied by
+  default.
+- `gateway_bind` defaults to `0.0.0.0:9003`. A gateway bind failure aborts
+  coordinator startup.
+- The `kubeclaw-gateway` catalog entry and the matching `broker-egress`
+  clause (`coordinator:9003`) must be present for any tool with `uses.llm`.
+  An install into a namespace other than `kubeclaw` must edit that entry's
+  `host` AND its `ANTHROPIC_BASE_URL` (no kustomize transformer rewrites the
+  ConfigMap's JSON).
+- **D0 is behaviour-changing.** A tool whose user holds `tool:X` but not
+  `credential:C` now fails closed. After upgrading, look for `authz_audit`
+  deny rows with `resource LIKE 'credential:%'` and grant the credential where
+  intended.
+
+### Operator reference
+
+1. **Service tokens (background, turn-less callers).**
+   `kubeclaw-admin capability service-token mint|rotate <capability>
+   [--ttl-secs N]` (default 30 d, max 90 d; larger is 400). The token is
+   printed once; store it as a Secret and mount it into the capability's
+   Deployment yourself. `rotate` revokes every older token immediately;
+   `kubeclaw-admin user disable svc:<cap>` revokes without rotating (mint or
+   rotate on a disabled principal is refused with 409: enable it first).
+   Deleting the capability retires `svc:<cap>` (epoch bump, disable, direct
+   role bindings deleted), so a re-registered capability of the same name
+   inherits neither tokens nor grants.
+2. **Grants for a service principal.** It has no grants by default. Give it
+   what it needs exactly as for a human, but bind it directly:
+   `kubeclaw-admin role put <role> --file ...` then `kubeclaw-admin binding
+   create --role <role> --subject-kind user --subject svc:<cap>`. It ships
+   with default 60/h `llm_call` and `tool_invocation` buckets (ensured on
+   every mint/rotate, never overwriting values you tuned).
+3. **Gateway settings** (coordinator environment):
+
+   | Env var | Default |
+   |---|---|
+   | `KUBECLAW_GATEWAY_BIND` | `0.0.0.0:9003` |
+   | `KUBECLAW_GATEWAY_ALLOWED_MODELS` (comma list) | the coordinator's configured model |
+   | `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | 8192 |
+   | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | 32 |
+   | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
+
+   Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
+4. **Review `uses` at registration — granting `uses` is granting spend
+   authority.** A capability or tool that declares `uses.llm` can spend LLM
+   calls on its users' behalf, bounded by the user's `llm:messages` grant,
+   the per-turn nested-call budget and the `llm_call` quota.
+5. **Unverified channels.** A `verification: none` channel's ceiling is
+   capped by `unverified-ceiling` (§11), so nested LLM from such a channel is
+   denied until you add `invoke llm:messages` to that role. This is the
+   expected, fail-closed default.
+
+Third-party authors: see `docs/capability-author-guide.md`.
 
 ## Open items carried from the design
 

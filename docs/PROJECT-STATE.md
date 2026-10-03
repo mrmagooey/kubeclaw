@@ -95,6 +95,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (broker WebSocket, D3)** | Architecture spec §5.1's WebSocket upgrade stamping: an opt-in `websocket: true` Host catalog entry gets its credential stamped on the handshake, then becomes an idle-timed, per-entry-capped byte pipe (`docs/specs/2026-09-30-v2-broker-websocket.md`); the plain proxy path now strips hop-by-hop headers and refuses a leaked `101` | **Merged to `v2`** (2026-09-30) |
 | **Gap closure (tool attachments)** | `/workspace` materialisation for tool Jobs, closing PROJECT-STATE risk 83: a coordinator-owned `kubeclaw-workspace-init` container pushes the current turn's owned attachments over the same `Api::attach` primitive that feeds the main container's stdin, gated on the existing `needs_workspace` manifest flag, capped at 8 files / 20 MiB (`docs/specs/2026-09-30-v2-tool-attachments.md`) | **Merged to `v2`** (2026-09-30) |
 | **Gap closure (group 1 follow-ups)** | Broker: capability-token verification + header-strip deduped into shared helpers (behaviour-preserving), plus a closed Host-entry token-denial audit gap. Coordinator: main-container Kubernetes failures (`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin`, `wait_for_exit_code`, `resolve_base_url_envs`, `secrets.create`) now fail only that tool call, matching the workspace-prep path (no spec file — `.superpowers/sdd/g1/progress.md`) | **Merged to `v2`** (2026-10-01) |
+| **Capability composition (cycle 1)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Cycle 1 on `feat/capability-composition`** (merge pending the gate) |
 
 ### Current numbers
 
@@ -249,6 +250,17 @@ Plus a follow-up that shaped the whole security design:
   HMAC through the host-process `reference/channel-webhook` vehicle, with a
   positive round trip and the tamper, stale, foreign-team, bot and replay
   refusals.
+
+- **Gate: capability composition cycle 1 (`feat/capability-composition`):**
+  workspace test totals are **not yet measured** — the Task 14 full-workspace
+  run was stopped at the host's background time limit after 43 binaries, all
+  passing; the controller's gate supplies the final figures. e2e: **compiles,
+  not run** until the controller's gate; `cargo test -- --list` in `e2e/` shows
+  98 tests (95 plus the 3 `#[ignore]`d install mutation checks), and
+  `install_render` passes 28/28. The coordinator binary was started against a
+  throwaway Postgres: gateway `/healthz` 200, unauthenticated `POST
+  /v1/messages` 401 `authentication_error`, admin API still serving on its own
+  port, no panic, and a taken gateway port aborts startup with exit 1.
 
 ---
 
@@ -1456,6 +1468,98 @@ against a real Conduit homeserver:
      therefore only assert "no second reply", not the dedupe-specific reason
      (deliberate — vendor retries are routine; integration tests assert the
      inbound_seen row).
+
+### From the capability composition spec, `docs/specs/2026-10-02-v2-capability-composition.md` §9
+
+111. **`replicas: 1` assumption.** The per-turn budget counter and the
+     live-turn set are in coordinator memory. With more than one replica a
+     turn token could be presented to a replica that does not know the turn
+     (refused — fail closed) but the budget could be split across replicas.
+     The quota buckets (Postgres) remain the hard bound; the counter is
+     best-effort. Revisit with any multi-replica coordinator work.
+112. **`via` attribution is best-effort under workload collusion.** `via` is
+     the manifest the coordinator minted the token for; a capability that
+     hands its delegation token to another workload lets that workload act
+     "as" it until the turn ends or the token expires. The *charged
+     principal* is never forgeable; only the `via` label and the `uses`
+     declaration it implies can be lent.
+113. **Offline `mint-workload-token` has no allow-list for capability
+     Deployments** (pre-existing): an operator with the keyring can mint any
+     broker token; unchanged by this spec, noted because delegation makes a
+     capability's network position more valuable.
+114. **Tool Jobs are not `/mcp` targets** (D16). A tool Job can *call* the
+     gateway but cannot be called by another workload; future work.
+115. **Quota counts calls, not tokens.** One `llm_call` is one request
+     regardless of size; `max_tokens_cap` and the body cap bound a single
+     call's cost, and a named human with no `llm_call` bucket is
+     unrestricted by the existing missing-bucket rule (bounded only by the
+     per-turn budget and `llm_turn`).
+116. **Service tokens are bearer credentials until rotated or expired.**
+     Anyone holding one can act as `svc:<cap>` within that principal's
+     grants and buckets for up to 90 days; mitigations are rotate-on-demand,
+     disable, short `--ttl-secs`, and the default 60/h buckets.
+117. **The D9 migration grants nested-LLM spend broadly.** Every role that
+     could use any tool or capability can, after upgrade, let a *declared*
+     capability spend LLM calls on its users' behalf. It is explicit, visible
+     in `role get`, and removable per role; the alternative (no seeding)
+     would silently break every installed capability that later declares
+     `uses.llm`.
+118. **Delegation tokens traverse the broker and (for tool Jobs) the process
+     environment.** They are short-lived, audience-pinned to the gateway,
+     refused by the broker for credential spending, and die with the turn;
+     but a capability or tool that logs its `ANTHROPIC_API_KEY`/inbound header
+     leaks a token valid until turn end.
+119. **Admin-only race: capability delete concurrent with a first mint.**
+     `capability delete` retires `svc:<cap>` first; if no principal exists yet
+     that retirement is a no-op, and a `service-token mint` racing it can
+     create an active service principal for a capability that is then
+     deleted. Admin-only (both calls require `admin:capabilities`). Repair:
+     `kubeclaw-admin user disable svc:<cap>`.
+120. **Input cost is bounded only by the body cap; server tools pass
+     through uninspected.** `max_tokens` bounds output only; a request's
+     input size is bounded by the 4 MiB body cap (effectively 2 MiB via the
+     broker). Server-side tools in the request (e.g. `web_search`) are
+     forwarded to the upstream uninspected.
+121. **One principal can hold every gateway permit.** The 64-permit global
+     concurrency cap has no per-principal in-flight cap and streams have no
+     idle-gap timeout, so one authenticated principal can hold all 64 permits
+     with streams of up to 300 s.
+122. **`conversation_ref` emptiness is not validated at channel ingress.**
+     An empty ref makes turn-mode delegation minting fail (the shape rules
+     require it non-empty). Handled per path: fail-open hooks skip that hook,
+     `on_attachment` fails closed, and tool calls (capability and Job) get a
+     per-call `isError` result; the turn continues.
+
+**D0 outcome (spec §5).** The survey was right — no runtime credential
+check existed (`turn/mod.rs` `run_one_tool_call` re-authorized `tool:<name>`
+only; `jobs/mod.rs` `credential_ids` checks tunnel/verify entries only). Test
+`a_tool_job_is_not_run_for_a_credential_the_principal_lacks_control_granted_runs`
+(`crates/coordinator/tests/turn_loop.rs`) failed before the fix (`jobs_run`
+was 1) and passes after; enforcement is `turn/tools.rs::authorize_credential`,
+called from the Registry arm once per declared credential. Every decision is
+audited; a denial is a per-call `isError` result naming the denied credential
+ids, and no Job (hence no broker token) is created.
+
+#### Upgrade notes: capability composition (migration 0025)
+
+- **Migration 0025 grants `invoke llm:messages`** to every role that holds any
+  `tool:`/`capability:` invoke. Look for one `NOTICE: D9: granted invoke
+  llm:messages to role <name>` line per role in the migration log, and review
+  with `kubeclaw-admin role get <name>`. Operators can revoke it per role. The
+  default empty `unverified-ceiling` role is not seeded (an operator-widened
+  one is), so nested LLM from `verification: none` channels stays denied by
+  default.
+- `gateway_bind` defaults to `0.0.0.0:9003`. A gateway bind failure aborts
+  coordinator startup.
+- The `kubeclaw-gateway` catalog entry and the matching `broker-egress`
+  clause (`coordinator:9003`) must be present for any tool with `uses.llm`.
+  An install into a namespace other than `kubeclaw` must edit that entry's
+  `host` AND its `ANTHROPIC_BASE_URL` (no kustomize transformer rewrites the
+  ConfigMap's JSON).
+- **D0 is behaviour-changing.** A tool whose user holds `tool:X` but not
+  `credential:C` now fails closed. After upgrading, look for `authz_audit`
+  deny rows with `resource LIKE 'credential:%'` and grant the credential where
+  intended.
 
 ---
 
