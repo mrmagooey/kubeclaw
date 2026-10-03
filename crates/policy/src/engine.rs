@@ -8,6 +8,9 @@ pub struct AuthzRequest {
     pub verb: Verb,
     pub resource: ResourceRef,
     pub channel: Option<ChannelInstanceId>,
+    /// The workload a nested call is made through (`capability:<n>` / `tool:<n>`);
+    /// recorded on every audit row. None for every pre-gateway caller.
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

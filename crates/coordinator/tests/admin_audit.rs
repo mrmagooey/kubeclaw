@@ -137,6 +137,7 @@ async fn authorize(pool: &PgPool, principal: PrincipalId, verb: Verb, resource: 
             verb,
             resource: ResourceRef(resource.to_string()),
             channel: None,
+            via: None,
         })
         .await
         .expect("authorize")
@@ -378,4 +379,42 @@ async fn audit_authz_requires_admin_audit_not_a_different_kind_and_admin_star_co
     let star_token = login(&client, addr, "audit-star-admin", "correct-horse-battery-8").await;
     let star_allowed = get_audit(&client, addr, &star_token, "").await;
     assert_eq!(star_allowed.status(), reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn audit_authz_exposes_via_through_the_route_null_for_plain_rows() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "audit-admin-via", "correct-horse-battery-1").await;
+    grant(&pool, &admin, "admin", "admin:audit").await;
+    let alice = seed_local_user(&pool, "audit-alice-via", "correct-horse-battery-2").await;
+    kubeclaw_store::audit::write_gateway_refusal(
+        &pool,
+        alice.0,
+        "tool:echo",
+        "llm:messages",
+        "not_declared",
+    )
+    .await
+    .unwrap();
+    authorize(&pool, alice, Verb::Invoke, "tool:web_search").await; // a plain row, no via
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "audit-admin-via", "correct-horse-battery-1").await;
+    let rows: Value = get_audit(&client, addr, &token, "?user=audit-alice-via")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let rows = rows.as_array().unwrap();
+    let via_of = |resource: &str| {
+        rows.iter()
+            .find(|r| r["resource"] == resource)
+            .map(|r| r["via"].clone())
+    };
+    assert_eq!(via_of("llm:messages"), Some(serde_json::json!("tool:echo")));
+    assert_eq!(
+        via_of("tool:web_search"),
+        Some(Value::Null),
+        "positive control: plain rows serialise via as null"
+    );
 }

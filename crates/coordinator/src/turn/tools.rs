@@ -149,6 +149,7 @@ async fn authorize_resource(
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
+            via: None,
         })
         .await?;
     Ok(matches!(decision, Decision::Allow))

@@ -31,6 +31,7 @@ pub struct AuditRow {
     pub verdict: String,
     pub reason: String,
     pub turn_id: Option<String>,
+    pub via: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -56,7 +57,7 @@ pub async fn list_authz_audit(
 ) -> anyhow::Result<Vec<AuditRow>> {
     let rows = sqlx::query_as(
         r#"SELECT a.id, u.username AS principal_username, a.resource, a.verb,
-                  a.verdict, a.reason, a.turn_id, a.created_at
+                  a.verdict, a.reason, a.turn_id, a.via, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal
            WHERE ($1::uuid IS NULL OR a.principal = $1)
@@ -76,4 +77,29 @@ pub async fn list_authz_audit(
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Spec §4.7 step 7: a gateway refusal at steps 4-6 (depth, mode/liveness,
+/// declared) after a verified `sub` is never invisible -- it writes the
+/// same deny row `authorize()` would, carrying `via`. Quota refusals are
+/// NOT audited (this module's header: only authz writes rows) and never
+/// reach here.
+pub async fn write_gateway_refusal(
+    pool: &PgPool,
+    principal: Uuid,
+    via: &str,
+    resource: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'invoke', $2, 'deny', $3, $4, now())",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(reason)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

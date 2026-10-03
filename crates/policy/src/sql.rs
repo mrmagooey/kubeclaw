@@ -267,11 +267,12 @@ impl SqlPolicyEngine {
         resource: &str,
         verdict: &str,
         reason: &str,
+        via: Option<&str>,
     ) -> anyhow::Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
-            VALUES ($1::uuid, $2, $3, $4, $5, now())
+            INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at)
+            VALUES ($1::uuid, $2, $3, $4, $5, $6, now())
             "#,
         )
         .bind(principal_id)
@@ -279,6 +280,7 @@ impl SqlPolicyEngine {
         .bind(resource)
         .bind(verdict)
         .bind(reason)
+        .bind(via)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -313,8 +315,15 @@ impl PolicyEngine for SqlPolicyEngine {
                 .await?;
         if active != Some(true) {
             let reason = "principal is disabled or does not exist".to_string();
-            self.write_audit(&principal_id, req.verb, resource, "deny", &reason)
-                .await?;
+            self.write_audit(
+                &principal_id,
+                req.verb,
+                resource,
+                "deny",
+                &reason,
+                req.via.as_deref(),
+            )
+            .await?;
             return Ok(Decision::Deny { reason });
         }
 
@@ -416,8 +425,15 @@ impl PolicyEngine for SqlPolicyEngine {
             ),
             Decision::Deny { reason } => ("deny", reason.clone()),
         };
-        self.write_audit(&principal_id, req.verb, resource, verdict, &reason)
-            .await?;
+        self.write_audit(
+            &principal_id,
+            req.verb,
+            resource,
+            verdict,
+            &reason,
+            req.via.as_deref(),
+        )
+        .await?;
 
         Ok(decision)
     }
