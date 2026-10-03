@@ -256,21 +256,26 @@ Plus a follow-up that shaped the whole security design:
   positive round trip and the tamper, stale, foreign-team, bot and replay
   refusals.
 
-- **Gate: capability composition cycles 1+2 (`feat/capability-composition`):**
-  Gate numbers: `TODO(gate)` pending (to be recorded at the merge gate). The
-  facts in this first paragraph are cycle-1 only. Facts known now:
-  the e2e crate compiles and lists 98 tests: 95 runnable plus the 3
-  `#[ignore]`d install mutation checks. The previously recorded 81 was the
-  count of tests actually run at the signed_webhook gate; the difference
-  (95 vs 81) is the tests added by this cycle's tasks plus any added since
-  that gate, and none of them has been run yet. `install_render` passes
-  28/28. The coordinator binary was started against a throwaway Postgres:
-  gateway `/healthz` 200, unauthenticated `POST /v1/messages` 401
-  `authentication_error`, admin API still serving on its own port, no panic,
-  and a taken gateway port aborts startup with exit 1.
-  Cycle 2 (`/mcp`) adds 5 e2e tests in `capability_composition.rs`; its
-  gate numbers (workspace suite, e2e count, `/mcp` 401/405 smoke) are
-  `TODO(gate)` pending: recorded at the merge gate.
+- **Gate: capability composition cycles 1+2 (`feat/capability-composition`),
+  final commit `aa424d20`:**
+  - Workspace (`scripts/test.sh --workspace --no-fail-fast -- --test-threads=4`):
+    **1733 passed, 0 failed, 2 ignored, 109 test binaries** (last merged gate
+    1556 / 2 ignored / 100). An earlier branch run had one failure, the
+    conformance `reference_tool::conforming_image_produces_valid_json_and_exits_zero`
+    Docker timeout under a host-load spike in code this branch does not touch;
+    it passed 7/7 when re-run alone and passed in the final run.
+  - Full e2e against a cluster freshly built from `aa424d20`
+    (`cargo test --no-fail-fast -- --test-threads=1`): **100 passed, 0 failed,
+    3 ignored (the `#[ignore]`d install mutation checks), 26 suites** (last
+    merged gate 81). `capability_composition.rs` contributes 15 (10 cycle 1,
+    5 cycle 2 `/mcp`). An earlier run's one failure, `registry.rs`, was the
+    intended D0 behaviour change: the test registered a tool declaring
+    `credentials: ["echo-passthrough"]` without granting
+    `credential:echo-passthrough`; the fixture now grants it.
+  - `cargo fmt --check` and `clippy --all-targets -D warnings` clean (root and
+    `e2e/`); no mutation leftovers; `install_render` 28/28; the coordinator
+    binary starts with the gateway on 9003 (`/healthz` 200, unauthenticated
+    `POST /v1/messages` 401), and a taken gateway port aborts startup with exit 1.
 
 ---
 
@@ -1583,7 +1588,7 @@ identity-mint failures follow the per-path posture (see the author guide);
 migration 0025 NOTICE only on a real insert; `Uses` is `deny_unknown_fields`
 (see its doc comment for the rollout caveat); `valid_principal_name` removed.
 
-**Live e2e re-run pending at the merge gate.**
+**Live e2e re-run at the merge gate: 100 passed, 0 failed, 3 ignored (see the gate bullet in §2).**
 
 **Deferred as significant (recorded, not fixed):**
 
