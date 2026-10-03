@@ -138,6 +138,34 @@ impl AnthropicProvider {
         self
     }
 
+    /// Gateway pass-through (docs/specs/2026-10-02-v2-capability-composition.md §4.8):
+    /// POSTs the caller's body VERBATIM to the broker's `anthropic` route with the
+    /// COORDINATOR's own token. `version` is the caller's `anthropic-version` (else
+    /// the provider default). Nothing else the caller sent -- `x-api-key`,
+    /// `x-kubeclaw-delegation`, `anthropic-beta`, anything -- is forwarded: this
+    /// signature cannot carry another header. One attempt, no retry (the 300 s
+    /// client timeout applies); the caller sees upstream 429/529 as-is.
+    pub async fn forward(
+        &self,
+        body: bytes::Bytes,
+        version: Option<&str>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}/anthropic/v1/messages", self.broker_base_url);
+        let token = self.mint_token()?;
+        self.http
+            .post(&url)
+            .header(kubeclaw_proto::TOKEN_HEADER, token)
+            .header(
+                "anthropic-version",
+                version.unwrap_or(ANTHROPIC_API_VERSION),
+            )
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("calling broker at {url}: {e}"))
+    }
+
     fn mint_token(&self) -> anyhow::Result<String> {
         let keyring = self.keyring.get().ok_or_else(|| {
             anyhow::anyhow!(
@@ -390,7 +418,7 @@ fn decode_sse_event(
 /// against a truncated or adversarial response that never sends the
 /// blank-line terminator at all: without a cap, `buf` grows without bound
 /// for as long as the connection stays open.
-const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 
 fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
     if buf.len() > MAX_SSE_BUFFER_BYTES {

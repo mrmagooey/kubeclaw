@@ -212,8 +212,6 @@ impl Target {
 }
 
 /// What an endpoint needs after steps 4-9 (the log line's `sub`/`mode`/`via`).
-// Read by Task 10's `perform`; Task 10 deletes this allow.
-#[allow(dead_code)]
 pub(crate) struct Admitted {
     pub claims: DelegationClaims,
     pub via: String,

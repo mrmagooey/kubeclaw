@@ -1,16 +1,17 @@
 //! `POST /v1/messages` (spec §4.8). Task 9: request validation (§4.7 step 3a)
-//! and the handler skeleton up to the placeholder; Task 10 adds the upstream.
+//! and the handler; the upstream call is a verbatim pass-through (§4.8).
 use super::error::Reason;
 use super::{admit, authenticate, GatewayConfig, GatewayState, Target, BODY_CAP_BYTES};
 use crate::quota::QuotaKind;
 use axum::body::Body;
 use axum::extract::State;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use kubeclaw_broker::DelegationMode;
 use std::sync::Arc;
 
-// Read by Task 10's `perform`; Task 10 deletes this allow.
-#[allow(dead_code)]
 pub(crate) struct ParsedRequest {
     pub model: String,
     pub stream: bool,
@@ -143,21 +144,256 @@ async fn run(
     perform(state, admitted, parsed, bytes, headers, permit).await
 }
 
-/// Task 9 placeholder (replaced by Task 10's upstream call).
-async fn perform(
-    _state: &Arc<GatewayState>,
-    _admitted: super::Admitted,
-    _parsed: ParsedRequest,
-    _body: bytes::Bytes,
-    _headers: HeaderMap,
+pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// Reads usage out of one SSE event block for the LOG LINE only.
+/// `llm::anthropic::decode_sse_event` is not reused: it yields only the
+/// cache-summed prompt size and never reads `message_delta`'s
+/// `output_tokens`; the gateway wants the raw pair.
+pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
+    let Some(data) = block
+        .lines()
+        .find_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:")))
+    else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+        return;
+    };
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("message_start") => {
+            if let Some(n) = v["message"]["usage"]["input_tokens"].as_u64() {
+                usage.input_tokens = Some(n);
+            }
+        }
+        Some("message_delta") => {
+            if let Some(n) = v["usage"]["output_tokens"].as_u64() {
+                usage.output_tokens = Some(n);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn usage_from_message_json(body: &[u8]) -> Usage {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Usage::default();
+    };
+    Usage {
+        input_tokens: v["usage"]["input_tokens"].as_u64(),
+        output_tokens: v["usage"]["output_tokens"].as_u64(),
+    }
+}
+
+/// One request's log context; `emit` writes the structured completion line.
+struct LlmLog {
+    sub: String,
+    via: String,
+    mode: &'static str,
+    model: String,
+    status: u16,
+}
+
+impl LlmLog {
+    fn emit(&self, usage: Usage) {
+        // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
+        // String fields use Display (`%`) so they print unquoted.
+        tracing::info!(
+            target: "gateway.llm",
+            sub = %self.sub, via = %self.via, mode = %self.mode, model = %self.model,
+            status = self.status,
+            input_tokens = usage.input_tokens, output_tokens = usage.output_tokens,
+            "gateway llm request completed"
+        );
+    }
+}
+
+/// Owns what must live exactly as long as a streamed response: the
+/// concurrency permit and the log context. Dropped on normal end AND on
+/// client disconnect -- so the permit is released and the line still logs.
+struct StreamGuard {
+    log: LlmLog,
+    usage: Usage,
+    buf: String,
+    scanning: bool,
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl StreamGuard {
+    fn scan(&mut self, chunk: &[u8]) {
+        if !self.scanning {
+            return;
+        }
+        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        // Bounded like the coordinator's own SSE reader: never abort the
+        // caller's stream over a scan problem, just stop scanning.
+        if self.buf.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES {
+            self.scanning = false;
+            self.buf.clear();
+            return;
+        }
+        while let Some(pos) = self.buf.find("\n\n") {
+            let block: String = self.buf.drain(..pos + 2).collect();
+            scan_sse_block(&block, &mut self.usage);
+        }
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.log.emit(self.usage);
+    }
+}
+
+async fn perform(
+    state: &Arc<GatewayState>,
+    admitted: super::Admitted,
+    parsed: ParsedRequest,
+    body: bytes::Bytes,
+    headers: HeaderMap,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, Reason> {
-    Err(Reason::NotImplemented)
+    // The ONLY caller header that travels upstream.
+    let version = headers
+        .get("anthropic-version")
+        .and_then(|v| v.to_str().ok());
+    let upstream = state.upstream.forward(body, version).await.map_err(|e| {
+        tracing::warn!(error = ?e, "gateway upstream call failed");
+        Reason::UpstreamTransport
+    })?;
+    let status = upstream.status();
+    let mut builder = Response::builder().status(status);
+    // Pass through exactly content-type and retry-after; nothing else.
+    if let Some(ct) = upstream.headers().get(CONTENT_TYPE) {
+        builder = builder.header(CONTENT_TYPE, ct);
+    }
+    if let Some(ra) = upstream.headers().get(RETRY_AFTER) {
+        builder = builder.header(RETRY_AFTER, ra);
+    }
+    let log = LlmLog {
+        sub: admitted.claims.sub.clone(),
+        via: admitted.via.clone(),
+        mode: match admitted.claims.mode {
+            DelegationMode::Turn => "turn",
+            DelegationMode::Service => "service",
+        },
+        model: parsed.model,
+        status: status.as_u16(),
+    };
+
+    if status.is_success() && parsed.stream {
+        let mut guard = StreamGuard {
+            log,
+            usage: Usage::default(),
+            buf: String::new(),
+            scanning: true,
+            _permit: permit,
+        };
+        let tee = async_stream::stream! {
+            let mut upstream = Box::pin(upstream.bytes_stream());
+            while let Some(chunk) = upstream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        guard.scan(&bytes);
+                        yield Ok::<bytes::Bytes, std::io::Error>(bytes);
+                    }
+                    Err(e) => {
+                        yield Err(std::io::Error::other(e));
+                        break;
+                    }
+                }
+            }
+        };
+        return builder
+            .body(Body::from_stream(tee))
+            .map_err(|_| Reason::Internal);
+    }
+
+    // Buffered (non-streaming, or any non-2xx): up to 8 MiB, larger -> 502.
+    let mut collected: Vec<u8> = Vec::new();
+    let mut stream = Box::pin(upstream.bytes_stream());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| Reason::UpstreamTransport)?;
+        if collected.len() + chunk.len() > MAX_BUFFERED_RESPONSE_BYTES {
+            return Err(Reason::UpstreamTransport);
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    let usage = if status.is_success() {
+        usage_from_message_json(&collected)
+    } else {
+        Usage::default()
+    };
+    log.emit(usage);
+    drop(permit);
+    builder
+        .body(Body::from(collected))
+        .map_err(|_| Reason::Internal)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_sse_block_reads_input_from_message_start_and_output_from_message_delta() {
+        let mut u = Usage::default();
+        scan_sse_block("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":5}}}\n\n", &mut u);
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: Some(12),
+                output_tokens: None
+            },
+            "raw input_tokens; cache fields are not summed here"
+        );
+        scan_sse_block("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n", &mut u);
+        scan_sse_block("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n", &mut u);
+        assert_eq!(u.output_tokens, Some(9), "the last message_delta wins");
+        // ignored / malformed blocks leave usage untouched
+        let before = u;
+        for junk in [
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "data: not json\n\n",
+            "no data line\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":-1}}}\n\n",
+        ] {
+            scan_sse_block(junk, &mut u);
+        }
+        assert_eq!(u, before);
+    }
+
+    #[test]
+    fn usage_from_message_json_reads_both_fields_and_ignores_anything_else() {
+        assert_eq!(
+            usage_from_message_json(br#"{"usage":{"input_tokens":7,"output_tokens":3}}"#),
+            Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(3)
+            }
+        );
+        assert_eq!(
+            usage_from_message_json(br#"{"usage":{"input_tokens":7}}"#),
+            Usage {
+                input_tokens: Some(7),
+                output_tokens: None
+            }
+        );
+        for none in [
+            &br#"{"type":"message"}"#[..],
+            b"not json",
+            br#"{"usage":"x"}"#,
+            br#"{"usage":{"input_tokens":1.5}}"#,
+        ] {
+            assert_eq!(usage_from_message_json(none), Usage::default());
+        }
+    }
 
     fn cfg() -> GatewayConfig {
         GatewayConfig {

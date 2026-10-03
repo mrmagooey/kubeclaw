@@ -35,8 +35,6 @@ pub enum Reason {
     Internal,
     NotFound,
     MethodNotAllowed,
-    /// Task 9 placeholder for "passed every check"; removed by Task 10.
-    NotImplemented,
 }
 
 impl Reason {
@@ -159,11 +157,6 @@ impl Reason {
                 S::INTERNAL_SERVER_ERROR,
                 "api_error",
                 "internal_error: the gateway failed closed",
-            ),
-            Reason::NotImplemented => (
-                S::NOT_IMPLEMENTED,
-                "api_error",
-                "not_implemented: placeholder",
             ),
         }
     }

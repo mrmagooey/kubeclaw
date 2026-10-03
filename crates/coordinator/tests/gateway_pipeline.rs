@@ -1,5 +1,5 @@
 //! Integration tests for the workload gateway pipeline (spec §4.7), real
-//! Postgres and the real policy engine. `/v1/messages` stops at 501 in Task 9.
+//! Postgres, the real policy engine and a wiremock stand-in for the broker.
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
+use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
 const MODEL: &str = "test-model";
 
@@ -59,6 +60,7 @@ struct Gw {
     pool: PgPool,
     ring: KeyRing,
     live: Arc<LiveTurns>,
+    upstream: MockServer,
     _c: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
     /// Held for the whole test: the log capture is process-global and several
     /// tests assert exact deltas of warn lines that other gateway tests emit.
@@ -86,7 +88,31 @@ async fn start_with(
     max_in_flight: Option<usize>,
     body_timeout: Option<Duration>,
 ) -> Gw {
+    start_full(config, max_in_flight, body_timeout, None).await
+}
+
+/// `upstream_url` overrides the broker base URL (the wiremock server stays
+/// available in `Gw.upstream` regardless).
+async fn start_full(
+    config: GatewayConfig,
+    max_in_flight: Option<usize>,
+    body_timeout: Option<Duration>,
+    upstream_url: Option<String>,
+) -> Gw {
     install_log_capture();
+    let upstream = MockServer::start().await;
+    // Default LOWER-priority 200 (wiremock tries lower numbers first, default 5),
+    // so per-test mocks win.
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#,
+            "application/json",
+        ))
+        .with_priority(10)
+        .mount(&upstream)
+        .await;
+    let broker_url = upstream_url.unwrap_or_else(|| upstream.uri());
     let (pool, c) = test_pool().await;
     // After the (slow, parallelisable) container start: serialise the gateway traffic.
     let log_guard = LOG_LOCK.clone().lock_owned().await;
@@ -98,7 +124,7 @@ async fn start_with(
         Some(ring.clone()),
         live.clone(),
         config,
-        "http://127.0.0.1:1", // Task 9's placeholder never dials upstream
+        &broker_url,
     )
     .expect("gateway state");
     if let Some(n) = max_in_flight {
@@ -116,6 +142,7 @@ async fn start_with(
         pool,
         ring,
         live,
+        upstream,
         _c: c,
         _log: log_guard,
     }
@@ -246,8 +273,8 @@ async fn raw_http(addr: std::net::SocketAddr, head: &str, chunked_len: Option<us
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// 501 is Task 9's "passed every check" sentinel; Task 10 replaces it with 200.
-const PASSED: u16 = 501;
+/// 200 is the "passed every check" status.
+const PASSED: u16 = 200;
 
 async fn test_pool() -> (
     PgPool,
@@ -460,7 +487,7 @@ async fn concurrent_calls_never_overshoot_the_turn_budget() {
     let mut limited = 0;
     for h in handles {
         match h.await.unwrap() {
-            501 => passed += 1,
+            200 => passed += 1,
             429 => limited += 1,
             other => panic!("unexpected {other}"),
         }
@@ -1147,4 +1174,395 @@ async fn a_stalled_body_gets_408_and_releases_its_permit() {
     assert_eq!(log_count("request_timeout"), timed_out + 1, "warn! emitted");
     // The permit is free again: the next request gets past step 1 (and fails at auth).
     assert_eq!(post(&gw, &[], &body()).await.0, 401);
+}
+
+// ---------------------------------------------------------------------------
+// Task 10: POST /v1/messages forwarding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> CapturingWriter {
+        self.clone()
+    }
+}
+
+fn capture() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sub = tracing_subscriber::fmt()
+        .with_writer(CapturingWriter(buf.clone()))
+        .with_ansi(false)
+        .finish();
+    (buf, tracing::subscriber::set_default(sub))
+}
+fn captured(buf: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+}
+
+async fn rag_with_llm(gw: &Gw) -> (Uuid, String) {
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    (
+        svc,
+        mint(&gw.ring, &service_claims(svc, "capability:rag", 0)),
+    )
+}
+
+/// Spec §4.8 + header hygiene (mutation 11: forward the caller's `x-api-key`
+/// upstream). The body is forwarded BYTE-FOR-BYTE, the upstream response is
+/// returned unchanged, and the upstream sees the COORDINATOR's broker token and
+/// none of the caller's headers.
+#[tokio::test]
+async fn happy_path_is_byte_identical_and_the_upstream_sees_only_the_coordinators_token() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let upstream_body = "{ \"id\":\"msg_9\",  \"type\":\"message\",\n \"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":7,\"output_tokens\":3} }";
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(upstream_body, "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw_req = "{\"model\":\"test-model\",   \"max_tokens\": 10,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"system\":\"s\",\"tools\":[{\"name\":\"t\"}],\"metadata\":{\"u\":1}}";
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .header("x-kubeclaw-delegation", &tok)
+        .header("anthropic-beta", "tools-2024-04-04")
+        .header("x-custom-leak", "secret-ish")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(raw_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        upstream_body,
+        "response must be returned unchanged"
+    );
+
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    let up = reqs
+        .iter()
+        .find(|r| r.url.path() == "/anthropic/v1/messages" && r.body == raw_req.as_bytes())
+        .expect("the upstream received the caller's body byte-for-byte");
+    // positive control: the headers the gateway DOES set are present
+    let broker_tok = up
+        .headers
+        .get(kubeclaw_proto::TOKEN_HEADER)
+        .expect("coordinator token header")
+        .to_str()
+        .unwrap();
+    let claims = gw.ring.verify(broker_tok).expect("a real broker token");
+    assert_eq!(
+        (claims.workload.as_str(), claims.creds),
+        ("coordinator", vec!["anthropic".to_string()])
+    );
+    for forbidden in [
+        "x-api-key",
+        "x-kubeclaw-delegation",
+        "anthropic-beta",
+        "authorization",
+        "x-custom-leak",
+    ] {
+        assert!(
+            up.headers.get(forbidden).is_none(),
+            "{forbidden} must not be forwarded"
+        );
+    }
+    for (name, value) in up.headers.iter() {
+        assert!(
+            !value.to_str().unwrap_or("").contains(&tok),
+            "header {name} leaks the delegation token"
+        );
+    }
+    assert_eq!(
+        up.headers.get("anthropic-version").unwrap(),
+        "2023-06-01",
+        "the caller's version is used"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_version_defaults_when_the_caller_sends_none() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(
+        reqs.last()
+            .unwrap()
+            .headers
+            .get("anthropic-version")
+            .unwrap(),
+        "2023-06-01"
+    );
+}
+
+/// Upstream non-2xx (incl. 429/529 and `retry-after`) passes through status, body and
+/// `retry-after` UNCHANGED, and the gateway never retries.
+#[tokio::test]
+async fn upstream_non_2xx_passes_through_unchanged_and_is_never_retried() {
+    for (code, retry) in [(429u16, Some("17")), (529, Some("3")), (400, None)] {
+        let gw = start(cfg(), None).await;
+        let (_svc, tok) = rag_with_llm(&gw).await;
+        let mut t = ResponseTemplate::new(code).set_body_raw(
+            "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"UPSTREAM-VERBATIM\"}}",
+            "application/json",
+        );
+        if let Some(r) = retry {
+            t = t.insert_header("retry-after", r);
+        }
+        Mock::given(matchers::method("POST"))
+            .respond_with(t)
+            .mount(&gw.upstream)
+            .await;
+        let (s, v, h) = post(&gw, &[("x-api-key", &tok)], &body()).await;
+        assert_eq!(s, code);
+        assert_eq!(
+            v["error"]["message"], "UPSTREAM-VERBATIM",
+            "body is the upstream's, not the gateway's"
+        );
+        assert_eq!(
+            h.get("retry-after")
+                .map(|v| v.to_str().unwrap().to_string()),
+            retry.map(str::to_string)
+        );
+        assert_eq!(
+            gw.upstream.received_requests().await.unwrap().len(),
+            1,
+            "no gateway retry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_passes_through_in_order_with_its_content_type() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n\
+               event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n\
+               event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"b\"}}\n\n\
+               event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n\
+               event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    Mock::given(matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&gw.upstream)
+        .await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    assert_eq!(
+        resp.text().await.unwrap(),
+        sse,
+        "events arrive complete and in order"
+    );
+}
+
+#[tokio::test]
+async fn a_non_streaming_response_over_8_mib_is_a_502_and_exactly_8_mib_is_fine() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let at = vec![b'x'; 8 * 1024 * 1024];
+    Mock::given(matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(at, "application/json"))
+        .up_to_n_times(1)
+        .mount(&gw.upstream)
+        .await;
+    assert_eq!(
+        post_tok(&gw, &tok, &body()).await.0,
+        200,
+        "positive control: exactly at the cap"
+    );
+    let over = vec![b'x'; 8 * 1024 * 1024 + 1];
+    Mock::given(matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(over, "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 502, "{v}");
+    assert_eq!(v["error"]["type"], "api_error");
+}
+
+#[tokio::test]
+async fn an_unreachable_broker_is_a_502_in_the_error_shape() {
+    let gw = start_full(cfg(), None, None, Some("http://127.0.0.1:1".into())).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 502);
+    assert_eq!(v["error"]["type"], "api_error");
+    assert!(
+        gw.upstream.received_requests().await.unwrap().is_empty(),
+        "positive control: the wiremock was never dialled"
+    );
+}
+
+/// §4.11: one `gateway.llm` info line per completed request with sub/via/mode/
+/// model/status and usage; absent usage is OMITTED, never `0`.
+#[tokio::test(flavor = "current_thread")]
+async fn the_completion_log_line_has_usage_when_present_and_omits_it_when_absent() {
+    let (buf, _guard) = capture();
+    let gw = start(cfg(), None).await;
+    let (svc, tok) = rag_with_llm(&gw).await;
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 200); // default mock: input 7, output 3
+    let log = captured(&buf);
+    let line = log
+        .lines()
+        .find(|l| l.contains("gateway.llm"))
+        .expect("a gateway.llm line");
+    for want in [
+        format!("sub={svc}"),
+        "via=capability:rag".into(),
+        "mode=service".into(),
+        format!("model={MODEL}"),
+        "status=200".into(),
+        "input_tokens=7".into(),
+        "output_tokens=3".into(),
+    ] {
+        assert!(line.contains(&want), "missing {want}: {line}");
+    }
+    assert!(
+        !line.contains("x-api-key") && !line.contains(&tok),
+        "no token material in the log"
+    );
+    // absent usage -> fields omitted, never 0
+    Mock::given(matchers::method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("{\"type\":\"message\"}", "application/json"),
+        )
+        .mount(&gw.upstream)
+        .await;
+    buf.lock().unwrap().clear();
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 200);
+    let line2 = captured(&buf)
+        .lines()
+        .find(|l| l.contains("gateway.llm"))
+        .expect("line")
+        .to_string();
+    assert!(
+        !line2.contains("input_tokens") && !line2.contains("output_tokens"),
+        "absent usage must be omitted: {line2}"
+    );
+}
+
+/// REVIEW FOCUS 3: dropping a streaming response mid-flight releases the
+/// concurrency permit, drops the upstream body, and STILL logs -- with the
+/// usage seen so far (input present, output omitted, never 0).
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_a_streaming_response_releases_the_permit_and_still_logs() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let (buf, _guard) = capture();
+    // A slow upstream: one message_start event, then silence.
+    let slow = Router::new().route(
+        "/anthropic/v1/messages",
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n"));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uaddr = ul.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+
+    let gw = start_full(cfg(), Some(1), None, Some(format!("http://{uaddr}"))).await;
+    let addr = gw.addr;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .post(format!("http://{addr}/v1/messages"))
+        .header("x-api-key", &tok)
+        .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = resp
+        .chunk()
+        .await
+        .unwrap()
+        .expect("the first event arrives");
+    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+    // While the stream is open the single permit is HELD (positive control).
+    let during = client
+        .post(format!("http://{addr}/v1/messages"))
+        .header("x-api-key", &tok)
+        .json(&body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        during.status().as_u16(),
+        429,
+        "permit held for the life of the stream"
+    );
+    assert!(
+        !captured(&buf).contains("gateway.llm"),
+        "positive control: nothing logged while the stream is open"
+    );
+    // Disconnect.
+    drop(resp);
+    let mut released = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = client
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-api-key", &tok)
+            .json(&json!({"model": "evil", "max_tokens": 1, "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        if r.status().as_u16() != 429 {
+            released = true; // 400 model_not_allowed = it got past the permit
+            break;
+        }
+    }
+    assert!(
+        released,
+        "the permit must be freed after the client disconnects"
+    );
+    let log = captured(&buf);
+    let line = log
+        .lines()
+        .find(|l| l.contains("gateway.llm"))
+        .expect("the dropped stream still logs");
+    assert!(line.contains("input_tokens=7"), "{line}");
+    assert!(
+        !line.contains("output_tokens"),
+        "output usage never arrived -> omitted, not 0: {line}"
+    );
 }
