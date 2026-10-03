@@ -1037,8 +1037,10 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// How many capability-echo request log lines name `principal` (bare UUID, ANSI stripped).
-/// Only ever used as a before/after delta; `--tail=-1` because `kubectl logs` may default to 10 lines.
+/// How many `tools/call` dials of echo's `echo` tool capability-echo logged for `principal`
+/// (bare UUID, ANSI stripped, quotes dropped so `method="tools/call"` and `method=tools/call`
+/// both match). `tools/list` dials (the turn loop makes one per usable capability per turn) and
+/// hook calls are excluded. Only ever used as a before/after delta or against zero.
 fn echo_dials(principal: &str) -> Result<usize> {
     let logs = kubectl(&[
         "-n",
@@ -1049,8 +1051,34 @@ fn echo_dials(principal: &str) -> Result<usize> {
     ])?;
     Ok(strip_ansi(&logs)
         .lines()
-        .filter(|l| l.contains("handled request") && l.contains(principal))
+        .map(|l| l.replace('"', ""))
+        .filter(|l| {
+            let toks: Vec<&str> = l.split_whitespace().collect();
+            toks.contains(&"method=tools/call")
+                && toks.contains(&"tool=echo")
+                && toks.contains(&format!("principal={principal}").as_str())
+        })
         .count())
+}
+
+/// The deployed coordinator's gateway max depth (`KUBECLAW_GATEWAY_MAX_DEPTH`, default 3).
+fn gateway_max_depth() -> Result<u8> {
+    let v = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deploy",
+        "coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_GATEWAY_MAX_DEPTH\")].value}",
+    ])?;
+    let v = v.trim();
+    if v.is_empty() {
+        Ok(3)
+    } else {
+        v.parse()
+            .with_context(|| format!("HARNESS_BROKEN: unparseable KUBECLAW_GATEWAY_MAX_DEPTH {v:?}"))
+    }
 }
 
 const USES_ECHO: &str = r#"summarise:{"llm":true,"capabilities":["echo"]}"#;
@@ -1220,8 +1248,10 @@ impl Admin {
     }
 }
 
-/// Restores `summarise`'s manifest to the cycle-1 shape (`uses: {llm: true}`) on drop, so the
-/// echo `uses` a cycle-2 test registered never leaks into the next test or rerun.
+/// On drop, re-registers `summarise` with `uses: {llm: true}` only (what
+/// `prepare_summarise_service` does), so the echo `uses` a cycle-2 test registered does not leak.
+/// NOT undone: `prepare_echo_service`'s overwrite of the `echo` manifest and the `comp-svc-echo`
+/// binding for `svc:summarise` persist (harmless; other suites re-register echo with ON CONFLICT).
 struct RestoreSummarise<'a>(&'a Admin);
 
 impl Drop for RestoreSummarise<'_> {
@@ -1334,11 +1364,15 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
             json!({"name": "echo__echo", "arguments": {"text": "depth probe"}}),
         )
     };
+    let max = gateway_max_depth()?;
+    if max < 2 {
+        bail!("HARNESS_BROKEN: KUBECLAW_GATEWAY_MAX_DEPTH={max} leaves no allowed depth to use as the control");
+    }
     let before_control = echo_dials(&svc)?;
-    let (s, v) = call(&token_at(2)?)?;
+    let (s, v) = call(&token_at(max - 1)?)?;
     assert_eq!(
         s, 200,
-        "control: depth 2 is allowed (the callee's token would be depth 3 = max): {v}"
+        "control: depth {} is allowed (the callee's token would be depth {max} = max): {v}", max - 1
     );
     assert_eq!(v["result"]["isError"], false, "{v}");
     let after_control = echo_dials(&svc)?;
@@ -1346,7 +1380,7 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
         after_control > before_control,
         "the control call reached capability-echo ({before_control} -> {after_control})"
     );
-    let (s, v) = call(&token_at(3)?)?;
+    let (s, v) = call(&token_at(max)?)?;
     assert_eq!(s, 403, "{v}");
     assert!(error_message(&v).starts_with("depth_exceeded"), "{v}");
     assert_eq!(
