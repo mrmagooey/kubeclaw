@@ -24,15 +24,41 @@ pub(crate) struct ParsedRequest {
 /// Only the top level is checked: nested objects (e.g. inside `messages` or
 /// `tools`) are never inspected by the gateway, so repeats there cannot change
 /// an authorization decision. The body is not re-serialized.
-struct UniqueTopLevelKeys;
+struct UniqueTopLevelKeys<const CHECK_PARAMS: bool>;
 
-impl<'de> serde::Deserialize<'de> for UniqueTopLevelKeys {
+/// A nested value checked for repeated keys when it is an object (anything else passes).
+struct UniqueKeysIfObject;
+
+macro_rules! accept_scalars {
+    ($($f:ident($t:ty)),*) => {$(
+        fn $f<E>(self, _: $t) -> Result<Self::Value, E> { Ok(UniqueKeysIfObject) }
+    )*};
+}
+
+impl<'de> serde::Deserialize<'de> for UniqueKeysIfObject {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
-            type Value = UniqueTopLevelKeys;
+            type Value = UniqueKeysIfObject;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON object")
+                f.write_str("any JSON value")
+            }
+            accept_scalars!(
+                visit_bool(bool),
+                visit_i64(i64),
+                visit_u64(u64),
+                visit_f64(f64),
+                visit_str(&str)
+            );
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeysIfObject)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut s: A,
+            ) -> Result<Self::Value, A::Error> {
+                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(UniqueKeysIfObject)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -45,15 +71,52 @@ impl<'de> serde::Deserialize<'de> for UniqueTopLevelKeys {
                     }
                     m.next_value::<serde::de::IgnoredAny>()?;
                 }
+                Ok(UniqueKeysIfObject)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de, const CHECK_PARAMS: bool> serde::Deserialize<'de> for UniqueTopLevelKeys<CHECK_PARAMS> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const P: bool>;
+        impl<'de, const P: bool> serde::de::Visitor<'de> for V<P> {
+            type Value = UniqueTopLevelKeys<P>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(k) = m.next_key::<String>()? {
+                    let is_params = P && k == "params";
+                    if !seen.insert(k) {
+                        return Err(serde::de::Error::custom("duplicate key"));
+                    }
+                    if is_params {
+                        m.next_value::<UniqueKeysIfObject>()?;
+                    } else {
+                        m.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
                 Ok(UniqueTopLevelKeys)
             }
         }
-        d.deserialize_map(V)
+        d.deserialize_map(V::<CHECK_PARAMS>)
     }
 }
 
 pub(crate) fn has_duplicate_top_level_key(body: &[u8]) -> bool {
-    serde_json::from_slice::<UniqueTopLevelKeys>(body).is_err()
+    serde_json::from_slice::<UniqueTopLevelKeys<false>>(body).is_err()
+}
+
+/// `/mcp` variant: also refuses a repeated key inside the `params` object, which
+/// carries the authorization-relevant `name` (same parser-differential reasoning).
+pub(crate) fn has_duplicate_key_in_request_or_params(body: &[u8]) -> bool {
+    serde_json::from_slice::<UniqueTopLevelKeys<true>>(body).is_err()
 }
 
 /// §4.7 step 3a / §4.8: the body must parse as a JSON object; `model` a
@@ -392,6 +455,21 @@ mod tests {
             br#"{"model":"x","b":{"c":1},"model":"y"}"#
         ));
         assert!(!has_duplicate_top_level_key(br#"{"a":1,"b":2}"#));
+        assert!(has_duplicate_key_in_request_or_params(
+            br#"{"params":{"name":1,"name":2}}"#
+        ));
+        assert!(has_duplicate_key_in_request_or_params(
+            br#"{"params":1,"params":2}"#
+        ));
+        assert!(!has_duplicate_key_in_request_or_params(
+            br#"{"params":{"name":1},"x":{"k":1,"k":2}}"#
+        ));
+        assert!(!has_duplicate_key_in_request_or_params(
+            br#"{"params":[1,{"a":1}],"id":null}"#
+        ));
+        assert!(!has_duplicate_top_level_key(
+            br#"{"params":{"name":1,"name":2}}"#
+        ));
         // nested repeats are allowed (top-level only)
         assert!(!has_duplicate_top_level_key(
             br#"{"m":[{"k":1,"k":2}],"o":{"x":1,"x":2}}"#

@@ -31,6 +31,10 @@ pub const MAX_IN_FLIGHT: usize = 64;
 /// a whole-request timeout, which would kill SSE streams.
 pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Overall deadline of one `/mcp` request after its body is read (a callee call
+/// timeout plus slack): a hung callee must not pin an in-flight permit.
+pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(35);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayConfig {
     /// Empty means "default to the turn model" -- see `with_default_model`.
@@ -121,6 +125,7 @@ pub struct GatewayState {
     pub capabilities: Arc<dyn CapabilityClient>,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) body_read_timeout: std::time::Duration,
+    pub(crate) mcp_deadline: std::time::Duration,
 }
 
 impl GatewayState {
@@ -154,6 +159,7 @@ impl GatewayState {
             )),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             body_read_timeout: BODY_READ_TIMEOUT,
+            mcp_deadline: MCP_REQUEST_DEADLINE,
         })
     }
 
@@ -166,6 +172,12 @@ impl GatewayState {
     /// Test hook (the production value is `BODY_READ_TIMEOUT`).
     pub fn with_body_read_timeout(mut self, d: std::time::Duration) -> Self {
         self.body_read_timeout = d;
+        self
+    }
+
+    /// Test hook (the production value is `MCP_REQUEST_DEADLINE`).
+    pub fn with_mcp_deadline(mut self, d: std::time::Duration) -> Self {
+        self.mcp_deadline = d;
         self
     }
 
@@ -576,8 +588,8 @@ mod tests {
 
 #[cfg(test)]
 mod pipeline_unit_tests {
-    //! `Target::Capability` has no HTTP route until Task 15, so `target_unknown`
-    //! (spec §13 C5) is pinned here against a real database.
+    //! `target_unknown` (spec §13 C5) is pinned here against a real database
+    //! at the pipeline level (the HTTP-level `/mcp` cases live in `tests/gateway_pipeline.rs`).
     use super::*;
     use kubeclaw_policy::SqlPolicyEngine;
     use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};

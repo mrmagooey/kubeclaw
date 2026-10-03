@@ -32,6 +32,8 @@ pub enum Reason {
     InvalidRequest(&'static str),
     ModelNotAllowed,
     UpstreamTransport,
+    /// The overall `/mcp` request deadline elapsed.
+    GatewayTimeout,
     Internal,
     NotFound,
     MethodNotAllowed,
@@ -153,6 +155,11 @@ impl Reason {
                 "api_error",
                 "upstream_unavailable: the upstream could not be reached",
             ),
+            Reason::GatewayTimeout => (
+                S::GATEWAY_TIMEOUT,
+                "timeout_error",
+                "gateway_timeout: the request did not complete in time",
+            ),
             Reason::Internal => (
                 S::INTERNAL_SERVER_ERROR,
                 "api_error",
@@ -266,6 +273,7 @@ mod tests {
                 "request_timeout",
             ),
             (Reason::UpstreamTransport, S::BAD_GATEWAY, "api_error"),
+            (Reason::GatewayTimeout, S::GATEWAY_TIMEOUT, "timeout_error"),
             (Reason::Internal, S::INTERNAL_SERVER_ERROR, "api_error"),
         ];
         for (reason, status, ty) in cases {

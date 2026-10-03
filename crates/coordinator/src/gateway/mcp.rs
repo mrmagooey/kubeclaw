@@ -5,6 +5,7 @@
 //! with a FRESH identity token and, iff the callee declares `uses`, a CHILD delegation
 //! at depth + 1 whose lifetime is exactly the parent's remaining lifetime.
 use super::error::Reason;
+use super::messages::has_duplicate_key_in_request_or_params;
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
     BODY_CAP_BYTES,
@@ -26,12 +27,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Longest-prefix resolution of a qualified `<Y>__<tool>` name over the live
-/// `uses.capabilities`; the remainder is passed to the callee VERBATIM.
-pub(crate) fn resolve_tool_name<'a>(
-    name: &'a str,
-    capabilities: &'a [String],
-) -> Option<(&'a str, &'a str)> {
+/// Every declared capability `Y` for which `name` is `<Y>__<raw>` (raw non-empty),
+/// with the remainder passed to the callee VERBATIM.
+fn prefix_matches<'a>(name: &'a str, capabilities: &'a [String]) -> Vec<(&'a str, &'a str)> {
     capabilities
         .iter()
         .filter_map(|y| {
@@ -40,7 +38,31 @@ pub(crate) fn resolve_tool_name<'a>(
                 .map(|raw| (y.as_str(), raw))
         })
         .filter(|(_, raw)| !raw.is_empty())
+        .collect()
+}
+
+/// Longest-prefix resolution of a qualified `<Y>__<tool>` name over the live
+/// `uses.capabilities` (used when the match is unique; see `tools_call`, which
+/// refuses an ambiguous name outright).
+#[cfg(test)]
+pub(crate) fn resolve_tool_name<'a>(
+    name: &'a str,
+    capabilities: &'a [String],
+) -> Option<(&'a str, &'a str)> {
+    prefix_matches(name, capabilities)
+        .into_iter()
         .max_by_key(|(y, _)| y.len())
+}
+
+/// Candidate capability names a qualified name could be addressed to: every prefix
+/// before a `__` separator (bounded, so a hostile name cannot fan out the query).
+fn undeclared_candidates(name: &str) -> Vec<String> {
+    name.match_indices("__")
+        .map(|(i, _)| i)
+        .filter(|&i| i > 0 && i + 2 < name.len())
+        .take(64)
+        .map(|i| name[..i].to_string())
+        .collect()
 }
 
 /// `exp` of an ALREADY-VERIFIED delegation token (§4.1's `DelegationClaims` carries none).
@@ -102,6 +124,12 @@ struct RpcRequest {
 
 /// §4.7 step 3a for `/mcp`: a single JSON-RPC object with a string `method`.
 fn parse_request(body: &[u8]) -> Result<RpcRequest, Reason> {
+    // Parser differential: a repeated `params`/`name` key must not decide differently here and there.
+    if has_duplicate_key_in_request_or_params(body) {
+        return Err(Reason::InvalidRequest(
+            "invalid_request_error: duplicate keys in the request body",
+        ));
+    }
     let v: Value = serde_json::from_slice(body)
         .map_err(|_| Reason::InvalidRequest("invalid_request_error: body is not valid JSON"))?;
     let obj = v.as_object().ok_or(Reason::InvalidRequest(
@@ -155,6 +183,21 @@ async fn run(
         );
     })?;
     let req = parse_request(&bytes)?;
+    match tokio::time::timeout(state.mcp_deadline, dispatch(state, claims, &headers, req)).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!("gateway /mcp request exceeded its overall deadline");
+            Err(Reason::GatewayTimeout)
+        }
+    }
+}
+
+async fn dispatch(
+    state: &Arc<GatewayState>,
+    claims: DelegationClaims,
+    headers: &HeaderMap,
+    req: RpcRequest,
+) -> Result<Response, Reason> {
     match req.method.as_str() {
         m if m.starts_with("notifications/") => {
             admit_session(state, &claims, "mcp:session", false).await?;
@@ -186,7 +229,7 @@ async fn run(
             Ok(jsonrpc_result(req.id, json!({})))
         }
         "tools/list" => tools_list(state, claims, req.id).await,
-        "tools/call" => tools_call(state, claims, &headers, req).await,
+        "tools/call" => tools_call(state, claims, headers, req).await,
         _ => Ok(jsonrpc_error(req.id, -32601, "method not found")),
     }
 }
@@ -248,6 +291,9 @@ async fn tools_list(
     let uses = live_uses(state, principal, &claims.via, "mcp:tools/list").await?;
     // qualified name -> every tool that produced it (collisions are detected over the full set).
     let mut producers: BTreeMap<String, Vec<McpTool>> = BTreeMap::new();
+    // Decisions (DB, audited) run in order; the callee dials then run concurrently,
+    // bounded by the declared set, so one slow callee costs one timeout, not N.
+    let mut dials = Vec::new();
     for y in &uses.capabilities {
         let Some(cap) = registry::get_capability(&state.pool, y)
             .await
@@ -259,7 +305,7 @@ async fn tools_list(
             continue; // an unregistered Y is skipped before any decision
         };
         // One audited decision per Y; a refusal skips Y (token-level failures were caught above).
-        if admit_target(
+        if let Err(reason) = admit_target(
             state,
             &claims,
             principal,
@@ -268,16 +314,22 @@ async fn tools_list(
             None,
         )
         .await
-        .is_err()
         {
+            if reason == Reason::Internal {
+                tracing::error!(capability = ?y, "gateway tools/list: the decision failed internally; capability skipped (fail closed)");
+            }
             continue;
         }
-        let identity = identity_for(state, &claims, y)?;
-        match state
-            .capabilities
-            .list_tools(&cap.endpoint, &identity)
-            .await
-        {
+        dials.push((y.clone(), cap.endpoint, identity_for(state, &claims, y)?));
+    }
+    let listed = futures::future::join_all(
+        dials
+            .iter()
+            .map(|(_, endpoint, identity)| state.capabilities.list_tools(endpoint, identity)),
+    )
+    .await;
+    for ((y, _, _), result) in dials.iter().zip(listed) {
+        match result {
             Ok(tools) => {
                 for t in tools {
                     if t.name.starts_with("kubeclaw/") {
@@ -337,10 +389,39 @@ async fn tools_call(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let Some((y, raw)) = resolve_tool_name(name, &uses.capabilities) else {
+    let matches = prefix_matches(name, &uses.capabilities);
+    if matches.len() > 1 {
+        // tools/list hides such collisions; a call must not guess between them either.
         return Err(Reason::InvalidRequest(
-            "invalid_request_error: unknown tool name",
+            "invalid_request_error: ambiguous tool name",
         ));
+    }
+    let Some(&(y, raw)) = matches.first() else {
+        // A registered capability the caller did NOT declare is an audited not_declared;
+        // a name matching no registered capability stays a plain 400.
+        let registered: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM capability_manifest WHERE name = ANY($1) ORDER BY length(name) DESC LIMIT 1",
+        )
+        .bind(undeclared_candidates(name))
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "gateway manifest read failed");
+            Reason::Internal
+        })?;
+        return Err(match registered {
+            Some(other) => {
+                refuse(
+                    state,
+                    principal,
+                    &claims.via,
+                    &format!("capability:{other}"),
+                    Reason::NotDeclared,
+                )
+                .await
+            }
+            None => Reason::InvalidRequest("invalid_request_error: unknown tool name"),
+        });
     };
     let resource = format!("capability:{y}");
     if raw.starts_with("kubeclaw/") {

@@ -1650,6 +1650,10 @@ struct Recorder {
     tools: std::collections::HashMap<String, Vec<McpTool>>,
     calls: std::sync::Mutex<Vec<Call>>,
     fail_calls: bool,
+    /// A callee that never answers (list and call).
+    hang: bool,
+    /// Delay of every list_tools answer.
+    list_delay: Duration,
 }
 impl Recorder {
     fn tool(name: &str) -> McpTool {
@@ -1673,6 +1677,10 @@ impl Recorder {
 #[async_trait::async_trait]
 impl CapabilityClient for Recorder {
     async fn list_tools(&self, endpoint: &str, _token: &str) -> anyhow::Result<Vec<McpTool>> {
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(self.list_delay).await;
         self.tools
             .get(endpoint)
             .cloned()
@@ -1686,6 +1694,9 @@ impl CapabilityClient for Recorder {
         args: Value,
         delegation: Option<&str>,
     ) -> anyhow::Result<CallResult> {
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
         self.calls.lock().unwrap().push(Call {
             endpoint: endpoint.into(),
             identity: token.into(),
@@ -1709,6 +1720,15 @@ fn ep(name: &str) -> String {
 
 /// Like `start`, with a `Recorder` as the capability client (holds `LOG_LOCK` via `Gw`).
 async fn start_mcp(config: GatewayConfig, rec: Recorder) -> (Gw, Arc<Recorder>) {
+    start_mcp_with(config, rec, None, None).await
+}
+
+async fn start_mcp_with(
+    config: GatewayConfig,
+    rec: Recorder,
+    deadline: Option<Duration>,
+    max_in_flight: Option<usize>,
+) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
     let (pool, c) = test_pool().await;
@@ -1725,6 +1745,14 @@ async fn start_mcp(config: GatewayConfig, rec: Recorder) -> (Gw, Arc<Recorder>) 
     )
     .unwrap()
     .with_capabilities(rec.clone());
+    let state = match deadline {
+        Some(d) => state.with_mcp_deadline(d),
+        None => state,
+    };
+    let state = match max_in_flight {
+        Some(n) => state.with_max_in_flight(n),
+        None => state,
+    };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -2344,4 +2372,257 @@ async fn a_callee_transport_error_is_a_fixed_iserror_and_a_dead_turn_is_401() {
     let (s, v) = call(&gw, &dead, "echo__x").await;
     assert_eq!(s, 401, "{v}");
     assert!(msg(&v).starts_with("turn_ended"));
+}
+
+async fn raw_rpc(gw: &Gw, token: &str, body: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", token)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let s = resp.status().as_u16();
+    (s, resp.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+/// Hardening 1: a repeated key in the request object or in `params` is a 400 (parser differential).
+#[tokio::test]
+async fn mcp_refuses_duplicate_keys_in_the_request_and_in_params() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_svc, tok) = mcp_world(
+        &gw,
+        &["echo", "other"],
+        &[("echo", json!({})), ("other", json!({}))],
+        &["echo"],
+    )
+    .await;
+    let dup_params = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"other__x"},"params":{"name":"echo__x"}}"#;
+    let dup_name = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"other__x","name":"echo__x"}}"#;
+    let dup_method = r#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call","params":{"name":"echo__x"}}"#;
+    for (label, body) in [
+        ("params", dup_params),
+        ("params.name", dup_name),
+        ("method", dup_method),
+    ] {
+        let (s, v) = raw_rpc(&gw, &tok, body).await;
+        assert_eq!(s, 400, "{label}: {v}");
+        assert!(msg(&v).starts_with("invalid_request_error"), "{label}: {v}");
+    }
+    assert_eq!(
+        rec.calls().len(),
+        0,
+        "no duplicate-key request dialled a callee"
+    );
+    let ok = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo__x","arguments":{"k":1}}}"#;
+    assert_eq!(
+        raw_rpc(&gw, &tok, ok).await.0,
+        200,
+        "positive control: the single-key form passes"
+    );
+    assert_eq!(rec.calls().len(), 1);
+}
+
+/// Hardening 2: a name matching more than one declared `<Y>__` prefix is refused.
+#[tokio::test]
+async fn an_ambiguous_tool_name_is_refused_and_unambiguous_names_still_work() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_svc, tok) = mcp_world(
+        &gw,
+        &["a", "a__b"],
+        &[("a", json!({})), ("a__b", json!({}))],
+        &["a", "a__b"],
+    )
+    .await;
+    let (s, v) = call(&gw, &tok, "a__b__c").await;
+    assert_eq!(s, 400, "{v}");
+    assert!(msg(&v).contains("ambiguous tool name"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    let (s, _) = call(&gw, &tok, "a__x").await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        (
+            rec.calls()[0].endpoint.as_str(),
+            rec.calls()[0].tool.as_str()
+        ),
+        (ep("a").as_str(), "x")
+    );
+    // `a__b` as a whole name is the tool `b` of `a` (the only prefix match)
+    let (s, _) = call(&gw, &tok, "a__b").await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        (
+            rec.calls()[1].endpoint.as_str(),
+            rec.calls()[1].tool.as_str()
+        ),
+        (ep("a").as_str(), "b")
+    );
+}
+
+/// Hardening 3: a REGISTERED but undeclared target is an audited 403 not_declared; an unregistered one stays 400.
+/// Mutation: returning the bare 400 for the undeclared branch must fail this.
+#[tokio::test]
+async fn a_registered_but_undeclared_target_is_not_declared_and_audited_while_unknown_stays_400() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok) = mcp_world(
+        &gw,
+        &["echo"],
+        &[
+            ("echo", json!({})),
+            ("secret", json!({})),
+            ("sec__ret", json!({})),
+        ],
+        &["echo", "secret", "sec__ret"],
+    )
+    .await;
+    let (s, v) = call(&gw, &tok, "secret__x").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_declared"), "{v}");
+    assert_eq!(
+        audit_count(
+            &gw.pool,
+            svc,
+            "capability:secret",
+            "deny",
+            "capability:summarise"
+        )
+        .await,
+        1
+    );
+    // a capability name containing the separator is found too
+    let (s, v) = call(&gw, &tok, "sec__ret__x").await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(
+        audit_count(
+            &gw.pool,
+            svc,
+            "capability:sec__ret",
+            "deny",
+            "capability:summarise"
+        )
+        .await,
+        1
+    );
+    let (s, _) = call(&gw, &tok, "nobody__x").await;
+    assert_eq!(s, 400, "unregistered prefix stays a plain 400");
+    let denies: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND resource LIKE 'capability:nobody%'").bind(svc).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(
+        denies, 0,
+        "nothing is audited against a name that is no capability"
+    );
+    assert_eq!(rec.calls().len(), 0, "no refusal dialled a callee");
+    assert_eq!(
+        call(&gw, &tok, "echo__x").await.0,
+        200,
+        "positive control: declared -> 200"
+    );
+}
+
+/// Hardening 4: a callee that never answers ends in a 504 at the overall deadline and frees the permit.
+#[tokio::test]
+async fn a_hung_callee_ends_in_504_at_the_deadline_and_releases_the_permit() {
+    let (gw, _rec) = start_mcp_with(
+        cfg(),
+        Recorder {
+            hang: true,
+            ..Default::default()
+        },
+        Some(Duration::from_millis(800)),
+        Some(1),
+    )
+    .await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    for method_call in [true, false] {
+        let started = std::time::Instant::now();
+        // Bounded here so a missing server-side deadline FAILS instead of hanging the test.
+        let (s, v) = tokio::time::timeout(Duration::from_secs(8), async {
+            if method_call {
+                call(&gw, &tok, "echo__x").await
+            } else {
+                rpc(&gw, &tok, "tools/list", json!({})).await
+            }
+        })
+        .await
+        .expect("the gateway must answer at its own deadline");
+        assert_eq!(s, 504, "{v}");
+        assert!(msg(&v).starts_with("gateway_timeout"), "{v}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    // with max_in_flight = 1 a leaked permit would make this a 429 concurrency_cap
+    assert_eq!(
+        rpc(&gw, &tok, "ping", json!({})).await.0,
+        200,
+        "the permit was released"
+    );
+}
+
+/// Hardening 4b: tools/list dials the callees concurrently.
+#[tokio::test]
+async fn tools_list_dials_callees_concurrently() {
+    let rec = Recorder {
+        list_delay: Duration::from_millis(1200),
+        ..Default::default()
+    }
+    .with_tools(&ep("c1"), &["t"])
+    .with_tools(&ep("c2"), &["t"])
+    .with_tools(&ep("c3"), &["t"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(
+        &gw,
+        &["c1", "c2", "c3"],
+        &[("c1", json!({})), ("c2", json!({})), ("c3", json!({}))],
+        &["c1", "c2", "c3"],
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    let took = started.elapsed();
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 3);
+    assert!(
+        took >= Duration::from_millis(1200),
+        "control: the delay is real ({took:?})"
+    );
+    assert!(
+        took < Duration::from_millis(3000),
+        "sequential dialling would take >= 3.6 s ({took:?})"
+    );
+}
+
+/// Hardening 5: an internal failure of a per-capability decision is logged at error! and the capability skipped.
+#[tokio::test]
+async fn tools_list_logs_an_internal_decision_failure_and_still_skips_fail_closed() {
+    let rec = Recorder::default().with_tools(&ep("echo"), &["echo"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let needle = "the decision failed internally";
+    let before = log_count(needle);
+    let (_, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(
+        v["result"]["tools"].as_array().unwrap().len(),
+        1,
+        "control: healthy -> listed"
+    );
+    assert_eq!(
+        log_count(needle),
+        before,
+        "control: no internal failure, no log"
+    );
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["result"]["tools"].as_array().unwrap().len(),
+        0,
+        "fail closed: skipped"
+    );
+    assert_eq!(
+        log_count(needle),
+        before + 1,
+        "the internal failure is logged once"
+    );
 }
