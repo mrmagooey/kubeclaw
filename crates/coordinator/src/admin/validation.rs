@@ -379,7 +379,7 @@ mod tests {
         let catalog = Catalog {
             entries: vec![
                 entry(
-                    "kubeclaw-gateway",
+                    GATEWAY_CATALOG_ID,
                     &[("ANTHROPIC_BASE_URL", "http://b/kubeclaw-gateway")],
                 ),
                 entry("anthropic", &[("ANTHROPIC_BASE_URL", "http://b/anthropic")]),

@@ -27,6 +27,10 @@ pub const TYP_TUNNEL: &str = "tunnel";
 /// §4.1): coordinator-signed, audience-pinned to the workload gateway. A
 /// workload cannot mint one and the broker refuses one (typ mismatch).
 pub const TYP_DELEGATION: &str = "delegation";
+/// The `aud` a gateway delegation token is pinned to. Deliberately a SEPARATE
+/// concept from `kubeclaw_proto::GATEWAY_CATALOG_ID` (the catalog entry id fronting
+/// the gateway route): the two merely share a string today, and neither may be
+/// derived from the other.
 pub const GATEWAY_AUDIENCE: &str = "kubeclaw-gateway";
 
 /// The claims embedded in a capability token. `creds` is a list of catalog
