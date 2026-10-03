@@ -877,19 +877,47 @@ fn the_coordinator_gateway_ingress_admits_only_the_broker_on_9003_and_restates_t
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
         let doc = policy_doc(&rendered, "coordinator-gateway-ingress");
-        assert!(doc.contains("- Ingress") && !doc.contains("- Egress"), "{path}: ingress-only policy");
-        assert!(doc.contains("app: coordinator"), "{path}: must select the coordinator");
+        assert!(
+            doc.contains("- Ingress") && !doc.contains("- Egress"),
+            "{path}: ingress-only policy"
+        );
+        assert!(
+            doc.contains("app: coordinator"),
+            "{path}: must select the coordinator"
+        );
         let r = rules(doc, "ingress");
         assert_eq!(r.len(), 2, "{path}: exactly two ingress rules, got {r:?}");
         // Rule 1 restates today's behaviour (any source) for 9000/9001/9002 -- unchanged, not widened.
         for p in ["port: 9000", "port: 9001", "port: 9002"] {
-            assert!(r[0].contains(p), "{path}: first rule must restate {p}: {}", r[0]);
+            assert!(
+                r[0].contains(p),
+                "{path}: first rule must restate {p}: {}",
+                r[0]
+            );
         }
-        assert!(!r[0].contains("from:") && !r[0].contains("9003"), "{path}: rule 1 is source-unrestricted ports only: {}", r[0]);
+        assert!(
+            !r[0].contains("from:") && !r[0].contains("9003"),
+            "{path}: rule 1 is source-unrestricted ports only: {}",
+            r[0]
+        );
         // Rule 2: the NEW port is source-restricted to the broker, nothing else.
-        assert!(r[1].contains("from:") && r[1].contains("app: broker") && r[1].contains("port: 9003"), "{path}: {}", r[1]);
-        assert!(!r[1].contains("ipBlock") && !r[1].contains("namespaceSelector") && !r[1].contains("port: 9000"), "{path}: {}", r[1]);
-        assert_eq!(doc.matches("9003").count(), 1, "{path}: 9003 appears exactly once");
+        assert!(
+            r[1].contains("from:") && r[1].contains("app: broker") && r[1].contains("port: 9003"),
+            "{path}: {}",
+            r[1]
+        );
+        assert!(
+            !r[1].contains("ipBlock")
+                && !r[1].contains("namespaceSelector")
+                && !r[1].contains("port: 9000"),
+            "{path}: {}",
+            r[1]
+        );
+        assert_eq!(
+            doc.matches("9003").count(),
+            1,
+            "{path}: 9003 appears exactly once"
+        );
     }
 }
 
@@ -898,41 +926,79 @@ fn the_broker_may_reach_the_coordinator_gateway_port_and_no_other_coordinator_po
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
         let egress = rules(policy_doc(&rendered, "broker-egress"), "egress");
-        let to_coord: Vec<&String> = egress.iter().filter(|r| r.contains("app: coordinator")).collect();
-        assert_eq!(to_coord.len(), 1, "{path}: exactly one broker->coordinator clause: {egress:?}");
-        assert!(to_coord[0].contains("port: 9003"), "{path}: {}", to_coord[0]);
+        let to_coord: Vec<&String> = egress
+            .iter()
+            .filter(|r| r.contains("app: coordinator"))
+            .collect();
+        assert_eq!(
+            to_coord.len(),
+            1,
+            "{path}: exactly one broker->coordinator clause: {egress:?}"
+        );
+        assert!(
+            to_coord[0].contains("port: 9003"),
+            "{path}: {}",
+            to_coord[0]
+        );
         for other in ["port: 9000", "port: 9001", "port: 9002"] {
-            assert!(!to_coord[0].contains(other), "{path}: broker must not reach the coordinator's {other}");
+            assert!(
+                !to_coord[0].contains(other),
+                "{path}: broker must not reach the coordinator's {other}"
+            );
         }
         // positive control: the DNS clause the base always had is still there
-        assert!(egress.iter().any(|r| r.contains("app: broker-dns")), "{path}");
+        assert!(
+            egress.iter().any(|r| r.contains("app: broker-dns")),
+            "{path}"
+        );
     }
 }
 
 #[test]
-fn the_kubeclaw_gateway_catalog_entry_ships_in_both_renders_and_is_a_credentialless_http_passthrough() {
-    for (path, ns) in [("deploy/overlays/production", "kubeclaw"), ("e2e/manifests", "kubeclaw-e2e")] {
+fn the_kubeclaw_gateway_catalog_entry_ships_in_both_renders_and_is_a_credentialless_http_passthrough(
+) {
+    for (path, ns) in [
+        ("deploy/overlays/production", "kubeclaw"),
+        ("e2e/manifests", "kubeclaw-e2e"),
+    ] {
         let json = extract_catalog_json(&kustomize(path));
-        let catalog = Catalog::from_json(&json).unwrap_or_else(|e| panic!("{path}: catalog must pass the real schema: {e}"));
-        let e = catalog.entries.iter().find(|e| e.id == "kubeclaw-gateway")
+        let catalog = Catalog::from_json(&json)
+            .unwrap_or_else(|e| panic!("{path}: catalog must pass the real schema: {e}"));
+        let e = catalog
+            .entries
+            .iter()
+            .find(|e| e.id == "kubeclaw-gateway")
             .unwrap_or_else(|| panic!("{path}: kubeclaw-gateway entry missing"));
         match &e.destination {
             kubeclaw_broker::Destination::Host { host, port } => {
-                assert_eq!(host, &format!("coordinator.{ns}.svc.cluster.local"), "{path}");
+                assert_eq!(
+                    host,
+                    &format!("coordinator.{ns}.svc.cluster.local"),
+                    "{path}"
+                );
                 assert_eq!(*port, 9003, "{path}");
             }
             other => panic!("{path}: must be a Host entry, got {other:?}"),
         }
         assert_eq!(e.scheme, kubeclaw_broker::UpstreamScheme::Http, "{path}");
-        assert!(e.credential_ref.is_none() && !e.auth_required(), "{path}: no credential_ref -> the broker proxies without a token");
+        assert!(
+            e.credential_ref.is_none() && !e.auth_required(),
+            "{path}: no credential_ref -> the broker proxies without a token"
+        );
         assert_eq!(
-            e.base_url_envs.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            e.base_url_envs
+                .get("ANTHROPIC_BASE_URL")
+                .map(String::as_str),
             Some(format!("http://broker.{ns}.svc.cluster.local:8443/kubeclaw-gateway").as_str()),
             "{path}"
         );
         // positive control: an ordinary pre-existing entry in the e2e catalog still has its credential
         if path == "e2e/manifests" {
-            let anthropic = catalog.entries.iter().find(|e| e.id == "anthropic").unwrap();
+            let anthropic = catalog
+                .entries
+                .iter()
+                .find(|e| e.id == "anthropic")
+                .unwrap();
             assert!(anthropic.auth_required());
         }
     }
@@ -942,9 +1008,33 @@ fn the_kubeclaw_gateway_catalog_entry_ships_in_both_renders_and_is_a_credentiall
 fn the_coordinator_declares_the_gateway_port_env_and_service_port() {
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
-        assert!(rendered.contains("name: KUBECLAW_GATEWAY_BIND") && rendered.contains("0.0.0.0:9003"), "{path}");
-        let svc = rendered.split("\n---").find(|d| doc_kind(d) == Some("Service") && top_level_name(d) == "coordinator").unwrap();
-        assert!(svc.contains("name: gateway") && svc.contains("port: 9003") && svc.contains("targetPort: 9003"), "{path}: {svc}");
-        assert!(svc.contains("port: 9002"), "{path}: the admin port is untouched (9003 did not displace it)");
+        let find = |kind: &str| {
+            rendered
+                .split("\n---")
+                .find(|d| doc_kind(d) == Some(kind) && top_level_name(d) == "coordinator")
+                .unwrap_or_else(|| panic!("{path}: coordinator {kind} not rendered"))
+        };
+        // Kustomize sorts keys: `containerPort` precedes `name`, `name` precedes `value`,
+        // `name` precedes `port` precedes `targetPort`. Adjacent exact lines, so
+        // `targetPort: 9003` cannot satisfy a `port: 9003` check.
+        let dep = find("Deployment");
+        assert!(
+            dep.contains("        - containerPort: 9003\n          name: gateway\n"),
+            "{path}: container port 9003 must be named gateway"
+        );
+        assert!(
+            dep.contains("        - name: KUBECLAW_GATEWAY_BIND\n          value: 0.0.0.0:9003\n"),
+            "{path}: KUBECLAW_GATEWAY_BIND must be 0.0.0.0:9003 in the coordinator Deployment"
+        );
+        let svc = find("Service");
+        assert!(
+            svc.contains("  - name: gateway\n    port: 9003\n    targetPort: 9003\n"),
+            "{path}: Service gateway port: {svc}"
+        );
+        // positive control: the admin port entry is intact (9003 did not displace it)
+        assert!(
+            svc.contains("  - name: admin\n    port: 9002\n    targetPort: 9002\n"),
+            "{path}: {svc}"
+        );
     }
 }
