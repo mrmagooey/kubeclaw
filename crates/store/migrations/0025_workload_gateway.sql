@@ -49,11 +49,16 @@ ALTER TABLE quota_bucket ADD CONSTRAINT quota_bucket_kind_check CHECK (kind IN
 -- invoke gets `invoke llm:messages`, so nothing that could use a tool silently
 -- loses nested-LLM access on upgrade -- and, equally, so the grant is a visible
 -- row an operator can remove (risk 117).
-DO $$ DECLARE r RECORD; BEGIN
+DO $$ DECLARE r RECORD; n BIGINT; BEGIN
   FOR r IN SELECT DISTINCT ro.id, ro.name FROM role ro JOIN role_permission p ON p.role_id = ro.id
            WHERE p.verb = 'invoke' AND (p.resource LIKE 'tool:%' OR p.resource LIKE 'capability:%')
   LOOP
     INSERT INTO role_permission (role_id, verb, resource) VALUES (r.id, 'invoke', 'llm:messages')
       ON CONFLICT DO NOTHING;
-    RAISE NOTICE 'D9: granted invoke llm:messages to role %', r.name;
+    -- Only claim the grant when this INSERT actually made it (a role that
+    -- already held `invoke llm:messages` conflicts and inserts nothing).
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n > 0 THEN
+      RAISE NOTICE 'D9: granted invoke llm:messages to role %', r.name;
+    END IF;
   END LOOP; END $$;

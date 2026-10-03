@@ -1,0 +1,82 @@
+//! `uses_from_db` fails closed on a malformed JSONB and says so (warn!), and
+//! `Uses` rejects unknown keys so a typo'd key cannot silently read as
+//! "declares nothing" without a log line.
+
+use std::sync::{Arc, Mutex};
+
+use kubeclaw_store::registry::{uses_from_db, Uses};
+
+#[derive(Clone, Default)]
+struct CapturingWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+    type Writer = CapturingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Run `uses_from_db` under a capturing subscriber; return (result, log).
+fn decode(value: serde_json::Value) -> (Uses, String) {
+    let buf = CapturingWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let uses =
+        tracing::subscriber::with_default(subscriber, || uses_from_db("tool", "victim", value));
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (uses, log)
+}
+
+#[test]
+fn a_valid_value_decodes_without_a_warning() {
+    // Positive control: capture is live only if a bad value (below) logs;
+    // here the good value must log nothing and round-trip.
+    let (uses, log) = decode(serde_json::json!({"llm": true, "capabilities": ["x"]}));
+    assert_eq!(
+        uses,
+        Uses {
+            llm: true,
+            capabilities: vec!["x".to_string()]
+        }
+    );
+    assert!(!log.contains("malformed uses JSONB"), "{log}");
+}
+
+#[test]
+fn a_malformed_value_fails_closed_and_warns() {
+    let (uses, log) = decode(serde_json::json!("garbage"));
+    assert_eq!(uses, Uses::default(), "must fail closed");
+    assert!(
+        log.contains("WARN") && log.contains("malformed uses JSONB"),
+        "expected a warn!, got: {log:?}"
+    );
+    assert!(
+        log.contains("victim") && log.contains("manifest_kind"),
+        "the warn must identify the manifest: {log:?}"
+    );
+}
+
+#[test]
+fn an_unknown_key_is_malformed_not_silently_dropped() {
+    // `llm: true` alongside a typo'd key: without deny_unknown_fields this
+    // decodes to llm=true and the typo is invisible; with it the whole value
+    // is refused (fail closed, declares nothing) and logged.
+    let (uses, log) = decode(serde_json::json!({"llm": true, "capabilites": ["x"]}));
+    assert_eq!(uses, Uses::default());
+    assert!(
+        log.contains("malformed uses JSONB") && log.contains("capabilites"),
+        "the warn must name the unknown key: {log:?}"
+    );
+}

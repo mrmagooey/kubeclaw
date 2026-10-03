@@ -262,7 +262,7 @@ impl SqlPolicyEngine {
     /// that a real constraint outranks a fixture/sample when they disagree.
     async fn write_audit(
         &self,
-        principal_id: &str,
+        principal_id: uuid::Uuid,
         verb: Verb,
         resource: &str,
         verdict: &str,
@@ -271,7 +271,7 @@ impl SqlPolicyEngine {
     ) -> anyhow::Result<()> {
         kubeclaw_store::audit::insert_audit(
             &self.pool,
-            uuid::Uuid::parse_str(principal_id)?,
+            principal_id,
             verb_to_str(verb),
             resource,
             verdict,
@@ -311,7 +311,7 @@ impl PolicyEngine for SqlPolicyEngine {
         if active != Some(true) {
             let reason = "principal is disabled or does not exist".to_string();
             self.write_audit(
-                &principal_id,
+                req.principal.0,
                 req.verb,
                 resource,
                 "deny",
@@ -421,7 +421,7 @@ impl PolicyEngine for SqlPolicyEngine {
             Decision::Deny { reason } => ("deny", reason.clone()),
         };
         self.write_audit(
-            &principal_id,
+            req.principal.0,
             req.verb,
             resource,
             verdict,

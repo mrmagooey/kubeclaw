@@ -1561,6 +1561,16 @@ async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capabi
     let r_admin = role_with(&pool, "r-admin", "admin", "admin:users").await;
     let r_read = role_with(&pool, "r-read", "read", "tool:echo").await;
     let r_cred = role_with(&pool, "r-cred", "invoke", "credential:anthropic").await;
+    // Already holds the grant: the seed's INSERT conflicts and inserts nothing,
+    // so it must NOT claim (via NOTICE) to have granted it.
+    let r_pre = role_with(&pool, "r-pre", "invoke", "tool:echo").await;
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'llm:messages')",
+    )
+    .bind(r_pre)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
@@ -1593,6 +1603,7 @@ async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capabi
             "a role with a tool:/capability: invoke must be seeded"
         );
     }
+    assert!(has_llm(r_pre).await, "pre-existing grant is untouched");
     for not_seeded in [r_admin, r_read, r_cred] {
         assert!(
             !has_llm(not_seeded).await,
@@ -1606,7 +1617,7 @@ async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capabi
             "missing NOTICE for {name}: {log}"
         );
     }
-    for name in ["r-admin", "r-read", "r-cred"] {
+    for name in ["r-admin", "r-read", "r-cred", "r-pre"] {
         assert!(
             !log.contains(&format!("to role {name}")),
             "unexpected NOTICE for {name}: {log}"
@@ -1654,14 +1665,22 @@ async fn migration_0025_service_principal_checks_and_triggers_refuse_human_auth_
     )
     .execute(&pool)
     .await;
-    assert!(with_pw.is_err());
+    let err = with_pw.expect_err("service principal with a password must be refused");
+    assert!(
+        err.to_string().contains("user_service_no_password"),
+        "{err}"
+    );
     // Malformed names violate user_service_name.
     for bad in ["svc:Bad-Name", "svc:", "nosvc"] {
         let r = sqlx::query(r#"INSERT INTO "user" (username, kind) VALUES ($1, 'service')"#)
             .bind(bad)
             .execute(&pool)
             .await;
-        assert!(r.is_err(), "{bad:?} must be refused for kind=service");
+        let err = r.expect_err(&format!("{bad:?} must be refused for kind=service"));
+        assert!(
+            err.to_string().contains("user_service_name"),
+            "{bad:?}: {err}"
+        );
     }
     // kind outside the enum is refused.
     assert!(

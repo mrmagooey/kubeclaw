@@ -26,6 +26,7 @@ fn default_json_object() -> serde_json::Value {
 
 /// What a manifest may call through the workload gateway (spec §4.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Uses {
     #[serde(default)]
     pub llm: bool,
@@ -343,6 +344,19 @@ pub async fn list_capabilities(pool: &PgPool) -> anyhow::Result<Vec<CapabilityMa
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(capability_from_row).collect())
+}
+
+/// The longest name in `candidates` that is a registered capability, if any.
+pub async fn longest_registered_capability(
+    pool: &PgPool,
+    candidates: &[String],
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT name FROM capability_manifest WHERE name = ANY($1) ORDER BY length(name) DESC LIMIT 1",
+    )
+    .bind(candidates)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Same R7 reasoning as `delete_tool`: capabilities are referenced only by

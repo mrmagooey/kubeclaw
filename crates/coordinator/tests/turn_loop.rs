@@ -1324,10 +1324,11 @@ struct CredScenario {
     credential_allows: i64,
 }
 
-/// Principal holds `tool:needs_cred`; the tool declares credential
-/// `echo-credentialed`. `grant_credential` additionally grants
-/// `credential:echo-credentialed` (to the user AND the channel ceiling, the
-/// shape `seed-e2e-fixture`'s `grant_resource` writes).
+/// Principal holds `tool:needs_cred`; the tool declares the credentials in
+/// `declared`. Each name in `granted` is additionally granted as
+/// `credential:<name>` (to the user AND the channel ceiling, the shape
+/// `seed-e2e-fixture`'s `grant_resource` writes). Runs one turn that calls the
+/// tool and reports what happened as a `MultiScenario`.
 async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
     let (pool, _container) = test_pool().await;
     let user = insert_user(&pool, "dora").await;

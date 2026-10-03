@@ -27,7 +27,6 @@ fn principal_names_svc_form_is_only_valid_as_a_principal_never_a_username() {
     for bad in ["svc:", "svc:Rag", "svc:a-b", "svc:a:b", "rag", "svc:rag/x"] {
         assert!(!rbac::valid_service_principal_name(bad), "{bad}");
     }
-    assert!(rbac::valid_principal_name("alice") && rbac::valid_principal_name("svc:rag"));
     assert!(
         !rbac::valid_username("svc:rag"),
         "':' stays out of human usernames -- that is what makes svc: un-claimable"

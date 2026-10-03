@@ -48,10 +48,6 @@ pub fn valid_service_principal_name(name: &str) -> bool {
     })
 }
 
-pub fn valid_principal_name(name: &str) -> bool {
-    valid_username(name) || valid_service_principal_name(name)
-}
-
 /// A human auth path (password, identity link, group membership, OIDC)
 /// was asked to act on a `kind='service'` principal.
 #[derive(Debug)]
