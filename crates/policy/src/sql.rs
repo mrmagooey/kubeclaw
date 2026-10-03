@@ -269,21 +269,16 @@ impl SqlPolicyEngine {
         reason: &str,
         via: Option<&str>,
     ) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at)
-            VALUES ($1::uuid, $2, $3, $4, $5, $6, now())
-            "#,
+        kubeclaw_store::audit::insert_audit(
+            &self.pool,
+            uuid::Uuid::parse_str(principal_id)?,
+            verb_to_str(verb),
+            resource,
+            verdict,
+            reason,
+            via,
         )
-        .bind(principal_id)
-        .bind(verb_to_str(verb))
-        .bind(resource)
-        .bind(verdict)
-        .bind(reason)
-        .bind(via)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 }
 

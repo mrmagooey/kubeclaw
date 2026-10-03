@@ -1,10 +1,11 @@
-//! Read-only queries over `authz_audit` (S3-T3, gap-closure audit finding
-//! N3: the coordinator writes one row per `authorize()` decision --
-//! `crates/policy/src/sql.rs`'s `SqlPolicyEngine::write_audit` -- but
-//! until this task nothing read them back. Architecture spec §4.3 frames
-//! the audit log as answering "why couldn't Bob use the browser tool?";
-//! this module is the read side the coordinator's `GET /admin/audit/authz`
-//! route (`crates/coordinator/src/admin/audit_routes.rs`) calls.
+//! `authz_audit` access: the single writer (`insert_audit`, used by
+//! `crates/policy/src/sql.rs`'s `SqlPolicyEngine::write_audit` for every
+//! `authorize()` decision and by `write_gateway_refusal`) and the read
+//! side the coordinator's `GET /admin/audit/authz` route
+//! (`crates/coordinator/src/admin/audit_routes.rs`) calls (S3-T3,
+//! gap-closure audit finding N3). Architecture spec §4.3 frames the audit
+//! log as answering "why couldn't Bob use the browser tool?". Only authz
+//! decisions (and gateway refusals) write rows; quota refusals do not.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -79,11 +80,37 @@ pub async fn list_authz_audit(
     Ok(rows)
 }
 
+/// The one `INSERT INTO authz_audit`. `via` must come only from a verified
+/// delegation token's `via` claim, never from request input.
+pub async fn insert_audit(
+    pool: &PgPool,
+    principal: Uuid,
+    verb: &str,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    via: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, now())",
+    )
+    .bind(principal)
+    .bind(verb)
+    .bind(resource)
+    .bind(verdict)
+    .bind(reason)
+    .bind(via)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Spec §4.7 step 7: a gateway refusal at steps 4-6 (depth, mode/liveness,
 /// declared) after a verified `sub` is never invisible -- it writes the
-/// same deny row `authorize()` would, carrying `via`. Quota refusals are
-/// NOT audited (this module's header: only authz writes rows) and never
-/// reach here.
+/// same deny row `authorize()` would, carrying `via`. `via` must come only
+/// from a verified delegation token's `via` claim, never from request
+/// input. Quota refusals are NOT audited and never reach here.
 pub async fn write_gateway_refusal(
     pool: &PgPool,
     principal: Uuid,
@@ -91,15 +118,14 @@ pub async fn write_gateway_refusal(
     resource: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
-         VALUES ($1, 'invoke', $2, 'deny', $3, $4, now())",
+    insert_audit(
+        pool,
+        principal,
+        "invoke",
+        resource,
+        "deny",
+        reason,
+        Some(via),
     )
-    .bind(principal)
-    .bind(resource)
-    .bind(reason)
-    .bind(via)
-    .execute(pool)
-    .await?;
-    Ok(())
+    .await
 }
