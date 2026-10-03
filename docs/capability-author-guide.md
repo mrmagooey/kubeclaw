@@ -154,7 +154,7 @@ through verbatim.
 
 403 `permission_error` messages are fixed strings that name the reason code but
 not the principal or resource; the audit row has the detail. The operator reads
-the authorization audit, which the operator can read with
+the authorization audit with
 `kubeclaw-admin audit authz --verdict deny [--user <username>] [--resource
 llm:messages] [--since <RFC3339>]` (needs `admin:audit`); each row carries the
 `reason` and, for gateway calls, `via` (`capability:<name>` or `tool:<name>`).
