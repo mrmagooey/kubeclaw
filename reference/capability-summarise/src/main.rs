@@ -224,11 +224,13 @@ async fn summarise_via_echo(
     };
     *state.last_delegation.lock().unwrap() = Some(token.clone());
     let text = arguments.get("text").and_then(Value::as_str).unwrap_or("");
+    // /mcp is plain MCP (the delegation rides `x-kubeclaw-delegation`); /v1/messages above uses
+    // `x-api-key` because that is the only credential header a stock Anthropic SDK can send.
     let resp = match state
         .http
         .post(format!("{}/mcp", state.gateway_url))
         .header("x-kubeclaw-delegation", &token)
-        .header("accept", "application/json, text/event-stream")
+        .header("accept", "application/json")
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                       "params": {"name": "echo__echo", "arguments": {"text": text}}}))
         .send()
@@ -238,7 +240,20 @@ async fn summarise_via_echo(
         Err(e) => return error_result(format!("gateway unreachable: {e}")),
     };
     let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let raw = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return error_result(format!("gateway reply unreadable: {e}")),
+    };
+    let body: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) if status.is_success() => {
+            return error_result(format!("gateway reply was not JSON: {e}"))
+        }
+        Err(_) => {
+            let snippet: String = raw.chars().take(200).collect();
+            return error_result(format!("gateway {}: {snippet}", status.as_u16()));
+        }
+    };
     if !status.is_success() {
         let msg = body["error"]["message"]
             .as_str()
@@ -580,10 +595,16 @@ mod tests {
             "echo's result is returned unchanged"
         );
         let reqs = gw.received_requests().await.unwrap();
-        assert!(
-            reqs[0].headers.get("x-kubeclaw-token").is_none()
-                && reqs[0].headers.get("authorization").is_none()
+        assert_eq!(
+            reqs[0].headers.get("x-kubeclaw-delegation").unwrap(),
+            "the-delegation",
+            "the inbound delegation is forwarded verbatim"
         );
+        assert!(
+            reqs[0].headers.get("authorization").is_none(),
+            "the identity bearer must not be forwarded to the gateway"
+        );
+        assert_eq!(reqs[0].headers.get("accept").unwrap(), "application/json");
     }
 
     #[tokio::test]
@@ -608,6 +629,54 @@ mod tests {
             before,
             "no delegation -> no gateway call"
         );
+    }
+
+    #[tokio::test]
+    async fn summarise_via_echo_reports_a_403_refusal_and_a_jsonrpc_error_and_non_json_bodies() {
+        let gw = MockServer::start().await;
+        Mock::given(matchers::method("POST")).and(matchers::header("x-kubeclaw-delegation", "t403"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({"type": "error", "error": {"type": "permission_error", "message": "not_permitted: x"}})))
+            .mount(&gw).await;
+        Mock::given(matchers::method("POST")).and(matchers::header("x-kubeclaw-delegation", "trpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "method not found"}})))
+            .mount(&gw).await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::header("x-kubeclaw-delegation", "t502"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("upstream <html> gone"))
+            .mount(&gw)
+            .await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::header("x-kubeclaw-delegation", "tbad"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&gw)
+            .await;
+        let (addr, _s, ring) = serve(gw.uri()).await;
+        let text = |v: &serde_json::Value| {
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("t403")).await;
+        assert_eq!(v["result"]["isError"], true);
+        assert!(
+            text(&v).contains("403") && text(&v).contains("not_permitted"),
+            "{v}"
+        );
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("trpc")).await;
+        assert_eq!(v["result"]["isError"], true);
+        assert!(
+            text(&v).contains("gateway rpc error") && text(&v).contains("method not found"),
+            "{v}"
+        );
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("t502")).await;
+        assert!(
+            text(&v).contains("502") && text(&v).contains("upstream <html> gone"),
+            "{v}"
+        );
+        let v = call_tool(addr, &ring, "summarise_via_echo", Some("tbad")).await;
+        assert_eq!(v["result"]["isError"], true);
+        assert!(text(&v).contains("not JSON"), "{v}");
     }
 
     /// Third-party-exemplar carry: a wrong-audience identity token (valid signature, wrong

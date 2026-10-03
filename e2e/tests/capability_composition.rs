@@ -21,7 +21,8 @@
 //   * Depth-exceeded is cycle 2 (the gateway's `/mcp`): the depth test mints delegation tokens
 //     at chosen depths with the shared signing key.
 //   * capability-echo's logs carry ANSI colour codes: callee-dial counts strip them and match
-//     the bare principal UUID (`echo_dials`), always as before/after deltas.
+//     the bare principal UUID (`EchoWatch`): before/after deltas only, because principal UUIDs
+//     repeat across reruns and earlier runs' log lines would satisfy an absolute count.
 mod support;
 
 use std::io::Write;
@@ -1019,28 +1020,25 @@ fn echo_ready() -> Result<()> {
     Ok(())
 }
 
-/// `s` with ANSI escape sequences (`ESC [ ... <letter>`) removed.
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+/// capability-echo pod identity (name/uid/restartCount): a restart wipes earlier log lines, which
+/// would make a delta vacuous.
+fn echo_pod_identity() -> Result<String> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        "app=capability-echo",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}/{.metadata.uid}/{.status.containerStatuses[0].restartCount};{end}",
+    ])
 }
 
 /// How many `tools/call` dials of echo's `echo` tool capability-echo logged for `principal`
 /// (bare UUID, ANSI stripped, quotes dropped so `method="tools/call"` and `method=tools/call`
 /// both match). `tools/list` dials (the turn loop makes one per usable capability per turn) and
-/// hook calls are excluded. Only ever used as a before/after delta or against zero.
+/// hook calls are excluded.
 fn echo_dials(principal: &str) -> Result<usize> {
     let logs = kubectl(&[
         "-n",
@@ -1049,7 +1047,7 @@ fn echo_dials(principal: &str) -> Result<usize> {
         "deployment/capability-echo",
         "--tail=-1",
     ])?;
-    Ok(strip_ansi(&logs)
+    Ok(strip_ansi_codes(&logs)
         .lines()
         .map(|l| l.replace('"', ""))
         .filter(|l| {
@@ -1059,6 +1057,45 @@ fn echo_dials(principal: &str) -> Result<usize> {
                 && toks.contains(&format!("principal={principal}").as_str())
         })
         .count())
+}
+
+/// A before-snapshot of echo's dial count for a principal plus the pod identity; `delta` bails
+/// HARNESS_BROKEN if the pod changed (restart / reschedule) since, never returning a vacuous delta.
+struct EchoWatch {
+    pod: String,
+    before: usize,
+}
+
+impl EchoWatch {
+    /// `principal` is `None` when the principal does not exist yet (so it has no log lines).
+    fn start(principal: Option<&str>) -> Result<EchoWatch> {
+        let pod = echo_pod_identity()?;
+        let before = match principal {
+            Some(p) => echo_dials(p)?,
+            None => 0,
+        };
+        Ok(EchoWatch { pod, before })
+    }
+
+    fn delta(&self, principal: &str) -> Result<usize> {
+        let after = echo_dials(principal)?;
+        let pod = echo_pod_identity()?;
+        if pod != self.pod || after < self.before {
+            bail!(
+                "HARNESS_BROKEN: capability-echo restarted/changed during the test ({} -> {pod}); log delta is meaningless",
+                self.pod
+            );
+        }
+        Ok(after - self.before)
+    }
+}
+
+/// The principal UUID for `username` if its row exists (reruns reuse it), else `None`.
+fn principal_if_exists(username: &str) -> Result<Option<String>> {
+    let id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{username}'"
+    ))?;
+    Ok((!id.is_empty()).then_some(id))
 }
 
 /// The deployed coordinator's gateway max depth (`KUBECLAW_GATEWAY_MAX_DEPTH`, default 3).
@@ -1085,10 +1122,13 @@ const USES_ECHO: &str = r#"summarise:{"llm":true,"capabilities":["echo"]}"#;
 const USES_LLM_ONLY: &str = r#"summarise:{"llm":true}"#;
 
 /// A turn in which the model calls `summarise_via_echo`; `uses` is the `--capability-uses` value.
-fn echo_turn(tag: &str, grants: &[&str], uses: &str) -> Result<Turn> {
+/// Returns the turn and an `EchoWatch` snapshotted BEFORE it.
+fn echo_turn(tag: &str, grants: &[&str], uses: &str) -> Result<(Turn, EchoWatch)> {
     echo_ready()?;
+    let existing = principal_if_exists(&format!("comp-user-{tag}"))?;
+    let watch = EchoWatch::start(existing.as_deref())?;
     let extra = ["--capability-uses", uses];
-    drive_turn_with(
+    let turn = drive_turn_with(
         tag,
         grants,
         &[
@@ -1097,7 +1137,8 @@ fn echo_turn(tag: &str, grants: &[&str], uses: &str) -> Result<Turn> {
         ],
         &extra,
         r#"CALL_TOOL:summarise__summarise_via_echo:{"text":"relay me"}"#,
-    )
+    )?;
+    Ok((turn, watch))
 }
 
 const FULL_GRANTS: &[&str] = &["capability:summarise", "capability:echo", "llm:messages"];
@@ -1107,7 +1148,7 @@ const FULL_GRANTS: &[&str] = &["capability:summarise", "capability:echo", "llm:m
 #[test]
 fn a_capability_calls_another_capability_through_the_gateways_mcp() -> Result<()> {
     echo_ready()?;
-    let turn = echo_turn("mcp-pos", FULL_GRANTS, USES_ECHO)?;
+    let (turn, watch) = echo_turn("mcp-pos", FULL_GRANTS, USES_ECHO)?;
     assert!(
         turn.text.contains("relay me")
             && turn
@@ -1121,8 +1162,8 @@ fn a_capability_calls_another_capability_through_the_gateways_mcp() -> Result<()
         1
     );
     assert!(
-        echo_dials(&turn.principal)? >= 1,
-        "capability-echo really handled a call for this principal (the control for the dial counter)"
+        watch.delta(&turn.principal)? >= 1,
+        "capability-echo really handled a tools/call for this principal during the turn"
     );
     Ok(())
 }
@@ -1132,7 +1173,7 @@ fn a_capability_calls_another_capability_through_the_gateways_mcp() -> Result<()
 /// same shape of turn IS dialled (so the dial counter can see a dial).
 #[test]
 fn an_undeclared_capability_is_refused_through_mcp_and_the_callee_is_never_dialled() -> Result<()> {
-    let turn = echo_turn("mcp-undecl", FULL_GRANTS, USES_LLM_ONLY)?;
+    let (turn, watch) = echo_turn("mcp-undecl", FULL_GRANTS, USES_LLM_ONLY)?;
     assert!(
         turn.text.contains("403") && turn.text.contains("not_declared"),
         "{:?}",
@@ -1143,18 +1184,18 @@ fn an_undeclared_capability_is_refused_through_mcp_and_the_callee_is_never_diall
         "the not_declared refusal is audited"
     );
     assert_eq!(
-        echo_dials(&turn.principal)?,
+        watch.delta(&turn.principal)?,
         0,
         "the callee must not have been dialled for this principal"
     );
-    let ctl = echo_turn("mcp-undecl-ctl", FULL_GRANTS, USES_ECHO)?;
+    let (ctl, ctl_watch) = echo_turn("mcp-undecl-ctl", FULL_GRANTS, USES_ECHO)?;
     assert!(
         ctl.text.contains("relay me"),
         "control turn must succeed: {:?}",
         ctl.text
     );
     assert!(
-        echo_dials(&ctl.principal)? >= 1,
+        ctl_watch.delta(&ctl.principal)? >= 1,
         "control: the counter sees a dial when echo is declared"
     );
     Ok(())
@@ -1163,7 +1204,7 @@ fn an_undeclared_capability_is_refused_through_mcp_and_the_callee_is_never_diall
 /// The USER lacks `capability:echo` -> 403 `not_permitted` even though the manifest declares it.
 #[test]
 fn a_user_lacking_the_target_capability_is_refused_through_mcp() -> Result<()> {
-    let turn = echo_turn(
+    let (turn, watch) = echo_turn(
         "mcp-noperm",
         &["capability:summarise", "llm:messages"],
         USES_ECHO,
@@ -1174,15 +1215,15 @@ fn a_user_lacking_the_target_capability_is_refused_through_mcp() -> Result<()> {
         turn.text
     );
     assert_eq!(
-        echo_dials(&turn.principal)?,
+        watch.delta(&turn.principal)?,
         0,
         "the callee must not have been dialled"
     );
     assert!(audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1);
     // control: granting the capability makes the same declaration work
-    let ctl = echo_turn("mcp-noperm-ctl", FULL_GRANTS, USES_ECHO)?;
+    let (ctl, ctl_watch) = echo_turn("mcp-noperm-ctl", FULL_GRANTS, USES_ECHO)?;
     assert!(ctl.text.contains("relay me"), "{:?}", ctl.text);
-    assert!(echo_dials(&ctl.principal)? >= 1);
+    assert!(ctl_watch.delta(&ctl.principal)? >= 1);
     Ok(())
 }
 
@@ -1256,7 +1297,9 @@ struct RestoreSummarise<'a>(&'a Admin);
 
 impl Drop for RestoreSummarise<'_> {
     fn drop(&mut self) {
-        let _ = self.0.prepare_summarise_service();
+        if let Err(e) = self.0.prepare_summarise_service() {
+            eprintln!("RestoreSummarise: restoring summarise's uses failed: {e:#}");
+        }
     }
 }
 
@@ -1368,23 +1411,23 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
     if max < 2 {
         bail!("HARNESS_BROKEN: KUBECLAW_GATEWAY_MAX_DEPTH={max} leaves no allowed depth to use as the control");
     }
-    let before_control = echo_dials(&svc)?;
+    let watch = EchoWatch::start(Some(&svc))?;
     let (s, v) = call(&token_at(max - 1)?)?;
     assert_eq!(
         s, 200,
         "control: depth {} is allowed (the callee's token would be depth {max} = max): {v}", max - 1
     );
     assert_eq!(v["result"]["isError"], false, "{v}");
-    let after_control = echo_dials(&svc)?;
+    let after_control = watch.delta(&svc)?;
     assert!(
-        after_control > before_control,
-        "the control call reached capability-echo ({before_control} -> {after_control})"
+        after_control >= 1,
+        "the control call reached capability-echo ({after_control} dials)"
     );
     let (s, v) = call(&token_at(max)?)?;
     assert_eq!(s, 403, "{v}");
     assert!(error_message(&v).starts_with("depth_exceeded"), "{v}");
     assert_eq!(
-        echo_dials(&svc)?,
+        watch.delta(&svc)?,
         after_control,
         "capability-echo must NOT be dialled for the refused call"
     );

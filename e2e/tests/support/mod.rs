@@ -1970,7 +1970,7 @@ pub fn assert_no_reply_in_conversation(conversation_ref: &str, settle: Duration)
 /// `reason="signature_invalid"` against the raw bytes never matches.
 /// `wait_for_log_line` strips this before comparing so every caller's
 /// needle can be written as the human-readable line it actually reads.
-fn strip_ansi_codes(s: &str) -> String {
+pub fn strip_ansi_codes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
