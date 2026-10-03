@@ -2,8 +2,8 @@
 
 Audience: authors of capabilities (MCP servers the coordinator dials) and tool
 images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
-(§6, §13 C10). Cycle 1 covers LLM calls (`POST /v1/messages`); calling other
-capabilities through `/mcp` arrives with cycle 2.
+(§6, §13 C10). It covers LLM calls (`POST /v1/messages`) and calling other
+capabilities through the aggregated `/mcp` endpoint (section 5a).
 
 ## How it works
 
@@ -134,6 +134,46 @@ token (`x-api-key` or `x-kubeclaw-delegation`).
 - In service mode the identity token sent to callee capabilities has empty
   `channel_instance` and `conversation_ref`.
 
+## 5a. Calling other capabilities through `/mcp`
+
+List the capabilities you call in `uses.capabilities`. Then speak MCP
+streamable-HTTP to `{BROKER}/kubeclaw-gateway/mcp` (the same base as
+`ANTHROPIC_BASE_URL` without the model path), presenting the token in
+`x-kubeclaw-delegation` (or `x-api-key`). The endpoint is stateless: `POST`
+only (`GET` is 405), one JSON-RPC object per request, no session ids.
+
+- Methods: `initialize`, `ping`, `notifications/*` (202), `tools/list`,
+  `tools/call`. Anything else is a JSON-RPC `-32601`.
+- Naming: a tool is `<Y>__<tool>` (double underscore; `/` is not used), where
+  `Y` is a capability in your `uses.capabilities`. `tools/list` returns only
+  capabilities that are both declared and permitted for the invoking user;
+  it is not charged against quota or the nested budget. `kubeclaw/` hook names
+  are never listed. A name that matches more than one declared prefix is
+  refused 400 `ambiguous tool name`.
+- Each `tools/call` is checked against your `uses`, the user's grants (and the
+  channel ceiling in turn mode), the turn's nested-call budget (shared with
+  `/v1/messages`) and the `tool_invocation` quota of the charged principal.
+- What the callee receives: a fresh identity token for the CHARGED principal
+  (in service mode its `channel_instance` and `conversation_ref` are empty),
+  and `x-kubeclaw-delegation` only if the callee itself declares `uses`; that
+  child token's lifetime ends exactly when yours does.
+- Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
+  (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
+  the callee is dialled).
+- Limits: each request has a 35 s deadline (504 `timeout_error`); callee
+  responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
+  back as a normal result with `isError: true` and a fixed message; the
+  callee's own error text is not relayed. Duplicate keys in the request object
+  or in `params` are 400.
+
+Refusals use the same HTTP error shape as section 6: 400 for an unknown tool
+name or an ambiguous one; 403 `not_declared` (a registered capability you did
+not declare), `not_permitted`, `hook_not_callable`, `target_unknown`,
+`depth_exceeded`; 429 for quota or the nested budget.
+
+A verified example is `reference/capability-summarise` (tool
+`summarise_via_echo`), which calls `capability-echo` through `/mcp`.
+
 ## 6. What to expect
 
 All refusals have the Anthropic error shape
@@ -143,12 +183,13 @@ through verbatim.
 | Status | Meaning |
 |---|---|
 | 401 `authentication_error` | no or invalid token; `turn_ended` after the turn ends (do not cache the token); `token_revoked` |
-| 403 `permission_error` | anything undeclared in `uses`, not permitted for the **user** (a capability that declares `uses` still fails for a user who cannot use the target; the user needs `invoke llm:messages`), depth exceeded, disabled principal, unknown target |
-| 400 `invalid_request_error` | bad JSON, duplicate top-level keys, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
+| 403 `permission_error` | anything undeclared in `uses`, not permitted for the **user** (a capability that declares `uses` still fails for a user who cannot use the target; the user needs `invoke llm:messages`), depth exceeded, disabled principal, unknown target, a `/mcp` hook name (`hook_not_callable`) |
+| 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
 | 408 `request_timeout` | the body was not fully received within 30 s |
 | 413 `request_too_large` | body over 4 MiB |
 | 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's nested-call budget used up, or the gateway's concurrency cap |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline |
 
 ## 7. Diagnosing a refusal
 

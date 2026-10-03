@@ -8,7 +8,7 @@ The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
 (CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
 the channel manifest, centralized channel-token minting) are both merged to
 `v2`** (§5f), followed by the IRC channel, a reference vehicle for the
-tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. **Capability composition cycle 1** (workload gateway, delegation tokens, `uses` manifests, service principals, D0 credential check; `docs/specs/2026-10-02-v2-capability-composition.md`) is complete on `feat/capability-composition`, merge pending the gate. Signal is still undesigned.
+tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. **Capability composition cycles 1+2** (workload gateway, aggregated `/mcp`, delegation tokens, `uses` manifests, service principals, D0 credential check; `docs/specs/2026-10-02-v2-capability-composition.md`) is complete on `feat/capability-composition`, merge pending the gate. Signal is still undesigned.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -95,7 +95,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (broker WebSocket, D3)** | Architecture spec §5.1's WebSocket upgrade stamping: an opt-in `websocket: true` Host catalog entry gets its credential stamped on the handshake, then becomes an idle-timed, per-entry-capped byte pipe (`docs/specs/2026-09-30-v2-broker-websocket.md`); the plain proxy path now strips hop-by-hop headers and refuses a leaked `101` | **Merged to `v2`** (2026-09-30) |
 | **Gap closure (tool attachments)** | `/workspace` materialisation for tool Jobs, closing PROJECT-STATE risk 83: a coordinator-owned `kubeclaw-workspace-init` container pushes the current turn's owned attachments over the same `Api::attach` primitive that feeds the main container's stdin, gated on the existing `needs_workspace` manifest flag, capped at 8 files / 20 MiB (`docs/specs/2026-09-30-v2-tool-attachments.md`) | **Merged to `v2`** (2026-09-30) |
 | **Gap closure (group 1 follow-ups)** | Broker: capability-token verification + header-strip deduped into shared helpers (behaviour-preserving), plus a closed Host-entry token-denial audit gap. Coordinator: main-container Kubernetes failures (`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin`, `wait_for_exit_code`, `resolve_base_url_envs`, `secrets.create`) now fail only that tool call, matching the workspace-prep path (no spec file — `.superpowers/sdd/g1/progress.md`) | **Merged to `v2`** (2026-10-01) |
-| **Capability composition (cycle 1)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Cycle 1 on `feat/capability-composition`** (merge pending the gate) |
+| **Capability composition (cycles 1+2)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, aggregated stateless `POST /mcp` (`<Y>__<tool>`, child delegations, depth bound), D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Cycles 1+2 on `feat/capability-composition`** (merge pending the gate) |
 
 ### Current numbers
 
@@ -267,6 +267,9 @@ Plus a follow-up that shaped the whole security design:
   gateway `/healthz` 200, unauthenticated `POST /v1/messages` 401
   `authentication_error`, admin API still serving on its own port, no panic,
   and a taken gateway port aborts startup with exit 1.
+  Cycle 2 (`/mcp`) adds 5 e2e tests in `capability_composition.rs`; its
+  gate numbers (workspace suite, e2e count, `/mcp` 401/405 smoke) are
+  pending: recorded at the merge gate.
 
 ---
 
@@ -1538,6 +1541,18 @@ against a real Conduit homeserver:
      require it non-empty). Handled per path: fail-open hooks skip that hook,
      tool calls (capability and Job) get a per-call `isError` result and the
      turn continues, but `on_attachment` fails closed and aborts the turn.
+123. **`/mcp tools/list` is unmetered and audits per declared capability.**
+     It is not charged to quota or the nested budget and writes one
+     `authz_audit` row per declared capability per call, so an authenticated
+     workload can grow the audit table by polling.
+124. **`/mcp` reveals capability-name existence.** A registered but
+     undeclared capability is an audited 403 `not_declared`; an unknown name
+     is a plain 400. Accepted: capability names are not secret, and auditing
+     unknown names would let callers write attacker-chosen audit rows.
+125. **Coverage gap: no live e2e for a tool Job with `uses.llm`.** Nothing
+     proves a tool Job receives its delegation env/file and reaches the
+     gateway (unit, mock-apiserver and integration tests only). Needs a
+     gateway-calling reference tool image.
 
 #### D0 outcome and upgrade notes
 

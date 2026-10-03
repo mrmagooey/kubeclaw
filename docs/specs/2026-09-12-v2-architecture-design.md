@@ -491,7 +491,7 @@ Additive hooks fail open — a RAG outage degrades the answer rather than taking
 the system down. Content-*transforming* hooks fail closed — an agent silently
 receiving an empty audio message is worse than an error.
 
-> **Amended 2026-10-02** (same spec §4.2, §4.6): a capability whose manifest declares `uses: {llm: bool, capabilities: [names]}` receives the header `x-kubeclaw-delegation` on `tools/call` (hooks included) and presents it to the workload gateway as a stock SDK `api_key`. The aggregated `/mcp` surface is documented with cycle 2.
+> **Amended 2026-10-02** (same spec §4.2, §4.6): a capability whose manifest declares `uses: {llm: bool, capabilities: [names]}` receives the header `x-kubeclaw-delegation` on `tools/call` (hooks included) and presents it to the workload gateway as a stock SDK `api_key`. The aggregated stateless `/mcp` (spec §4.9) lets a capability whose manifest declares `uses.capabilities` call those capabilities with the same token; tools are named `<capability>__<tool>` (`turn::tools::qualify`), `kubeclaw/` hook names are never listed and are refused `403 hook_not_callable`, and each hop mints the callee a fresh identity token plus (iff the callee declares `uses`) a child delegation at `depth + 1`, bounded by `gateway.max_depth` (default 3).
 
 ### 6.4 Registry
 

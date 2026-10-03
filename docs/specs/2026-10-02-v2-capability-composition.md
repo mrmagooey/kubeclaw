@@ -555,7 +555,7 @@ values).
 
 | Status | `error.type` | Cause |
 |---|---|---|
-| 400 | `invalid_request_error` | bad JSON; `max_tokens` missing/over cap; both headers present and different (`conflicting_credentials`); `model_not_allowed` carries that message |
+| 400 | `invalid_request_error` | bad JSON; `/mcp`: duplicate keys in the request or `params`, unknown tool name, `ambiguous tool name`; `max_tokens` missing/over cap; both headers present and different (`conflicting_credentials`); `model_not_allowed` carries that message |
 | 401 | `authentication_error` | no token; any `verify_delegation` failure; `turn_ended`; `token_revoked` |
 | 403 | `permission_error` | `depth_exceeded`; `principal_disabled`; `via_unknown`; `not_declared`; `not_permitted`; `hook_not_callable`; `target_unknown` (§13 C5: a `uses.capabilities` entry no longer registered); wrong `kind`; `AnonymousDenied` |
 | 404/405 | `not_found_error` | unknown path/method |
@@ -564,6 +564,7 @@ values).
 | 429 | `rate_limit_error` | quota (`retry-after`); `nested_budget_exceeded`; concurrency cap |
 | 500 | `api_error` | internal failure (e.g. database) |
 | 502 | `api_error` | broker/capability transport failure |
+| 504 | `timeout_error` | `/mcp` request exceeded its 35 s overall deadline (`gateway_timeout`) |
 
 Upstream LLM errors pass through verbatim (§4.8).
 
