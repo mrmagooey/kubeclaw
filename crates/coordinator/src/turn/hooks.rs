@@ -86,7 +86,11 @@ pub async fn run_hooks(
     // never be dialled at all. Hooks are hidden from the model but NOT
     // outside RBAC -- and because they are invisible, an authorization gap
     // here would leave no trace in anything the model or user ever sees.
-    let mut to_call: Vec<(kubeclaw_store::capability::CapabilityRow, String)> = Vec::new();
+    let mut to_call: Vec<(
+        kubeclaw_store::capability::CapabilityRow,
+        String,
+        Option<String>,
+    )> = Vec::new();
     for row in rows {
         if !row.hooks.iter().any(|h| h == kind.reserved_name()) {
             continue;
@@ -101,7 +105,14 @@ pub async fn run_hooks(
             &row.name,
             deps.capability_token_ttl,
         )?;
-        to_call.push((row, token));
+        let delegation = super::delegation::turn_delegation(
+            keyring,
+            ctx,
+            format!("capability:{}", row.name),
+            &row.uses,
+            crate::capability::delegation_ttl(),
+        )?;
+        to_call.push((row, token, delegation));
     }
 
     // Checked once, before any call: the payload is the same for every hook
@@ -128,9 +139,14 @@ pub async fn run_hooks(
     // unbounded-turn-cost class of 9d1acd0 multiplied by capability count,
     // and it was fixed on the tool-listing path one task earlier; leaving
     // the sibling path serial would reintroduce it by a different door.
-    let calls = futures::future::join_all(to_call.iter().map(|(row, token)| {
-        deps.capabilities
-            .call_tool(&row.endpoint, token, kind.reserved_name(), payload.clone())
+    let calls = futures::future::join_all(to_call.iter().map(|(row, token, delegation)| {
+        deps.capabilities.call_tool(
+            &row.endpoint,
+            token,
+            kind.reserved_name(),
+            payload.clone(),
+            delegation.as_deref(),
+        )
     }));
     let results = match tokio::time::timeout(HOOK_PHASE_BUDGET, calls).await {
         Ok(results) => results,
@@ -149,7 +165,7 @@ pub async fn run_hooks(
         }
     };
 
-    for ((row, _token), result) in to_call.into_iter().zip(results) {
+    for ((row, _token, _delegation), result) in to_call.into_iter().zip(results) {
         let outcome = result.and_then(|call| {
             if call.is_error {
                 anyhow::bail!("capability returned isError: true");

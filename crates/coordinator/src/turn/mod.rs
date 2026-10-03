@@ -4,7 +4,9 @@
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
 pub mod context;
+pub(crate) mod delegation;
 pub mod hooks;
+pub mod live;
 pub mod read_message;
 pub mod tools;
 pub(crate) mod workspace;
@@ -98,6 +100,10 @@ pub struct TurnDeps {
     pub keyring: Option<KeyRing>,
     /// TTL stamped on every identity token minted for a capability call.
     pub capability_token_ttl: std::time::Duration,
+    /// The live-turn set (spec §4.7): `run_turn` registers its turn here for
+    /// its whole duration, through `on_turn_post`; the workload gateway
+    /// (shares this same `Arc`) honours a turn delegation only while live.
+    pub live_turns: Arc<live::LiveTurns>,
     pub model: String,
     /// The context window (in tokens) this turn's prompts are sized
     /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
@@ -480,13 +486,30 @@ async fn run_one_tool_call(
                     tracing::error!(error = ?e, capability = %capability.name, "minting capability identity token failed");
                 })?;
 
+            let delegation = delegation::turn_delegation(
+                keyring,
+                ctx,
+                format!("capability:{}", capability.name),
+                &capability.uses,
+                crate::capability::delegation_ttl(),
+            )
+            .inspect_err(|e| {
+                tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+            })?;
+
             // A transport error becomes an `isError` result to the model,
             // not a turn error -- the model can recover from a failed tool
             // call, matching the Job path's behaviour above. Fail open per
             // architecture §7.2: a capability outage must not fail the turn.
             match deps
                 .capabilities
-                .call_tool(&capability.endpoint, &token, raw_tool_name, arguments)
+                .call_tool(
+                    &capability.endpoint,
+                    &token,
+                    raw_tool_name,
+                    arguments,
+                    delegation.as_deref(),
+                )
                 .await
             {
                 Ok(result) => Ok(serde_json::json!({
@@ -1254,6 +1277,10 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
+    // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
+    // (the guard drops at function end -- every exit path, incl. panic).
+    let _live = deps.live_turns.register(&ctx.turn_id.0);
+
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a

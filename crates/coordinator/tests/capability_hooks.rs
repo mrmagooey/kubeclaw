@@ -197,6 +197,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
         capability_token_ttl: TTL,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        live_turns: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook: None,
@@ -421,7 +422,7 @@ async fn a_hook_receives_an_identity_token_audience_bound_to_its_capability() {
         .await
         .unwrap();
 
-    let calls = fake.calls.lock().unwrap();
+    let calls = fake.calls();
     let (_endpoint, token, tool) = &calls[0];
     assert_eq!(
         tool, "kubeclaw/on_turn_pre",

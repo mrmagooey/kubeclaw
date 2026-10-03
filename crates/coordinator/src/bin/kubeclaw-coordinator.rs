@@ -16,11 +16,6 @@ use uuid::Uuid;
 
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
 
-/// Request timeout for every capability (MCP) call. Not a config knob --
-/// unlike everything `CoordinatorConfig` reads, this has never needed to
-/// vary between installs.
-const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// TTL on the identity token minted per capability call. Short-lived by
 /// design (spec §5.1): it only needs to outlive one `tools/call` round
 /// trip, not a whole turn.
@@ -447,7 +442,9 @@ async fn run_server() -> anyhow::Result<()> {
         )),
     ];
 
-    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(CAPABILITY_TIMEOUT));
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(
+        kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT,
+    ));
 
     // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
     // group (`CoordinatorConfig::from_env`'s doc comment) -- a deployment
@@ -508,6 +505,8 @@ async fn run_server() -> anyhow::Result<()> {
                 pool.clone(),
             )) as Arc<dyn kubeclaw_coordinator::auth::Authenticator>
         });
+    // Shared with the workload gateway (Task 9): one live-turn set.
+    let live_turns = Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default());
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: policy.clone(),
@@ -520,6 +519,7 @@ async fn run_server() -> anyhow::Result<()> {
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
+        live_turns: live_turns.clone(),
         oidc,
         matrix,
         signed_webhook,

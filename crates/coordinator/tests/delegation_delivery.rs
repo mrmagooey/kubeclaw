@@ -1,0 +1,421 @@
+use kubeclaw_broker::KeyRing;
+use kubeclaw_coordinator::capability::{CallResult, CapabilityClient, McpTool};
+use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::jobs::FakeJobRunner;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::live::LiveTurns;
+use kubeclaw_coordinator::turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::FakeCapability;
+use kubeclaw_coordinator::RouteOutcome;
+use kubeclaw_store::conversation::load_or_create_conversation;
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+use uuid::Uuid;
+
+async fn test_pool() -> (
+    PgPool,
+    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+) {
+    let container = Postgres::default()
+        .start()
+        .await
+        .expect("start postgres container");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("mapped port");
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = PgPool::connect(&url)
+        .await
+        .expect("connect to test postgres");
+    kubeclaw_store::run_migrations(&pool)
+        .await
+        .expect("run migrations");
+    (pool, container)
+}
+
+async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(id)
+    .bind(username)
+    .bind(format!("{username}@example.com"))
+    .execute(pool)
+    .await
+    .expect("insert user");
+    PrincipalId(id)
+}
+
+async fn grant_role(
+    pool: &PgPool,
+    subject_kind: &str,
+    subject_id: &str,
+    verb: &str,
+    resource: &str,
+) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .expect("insert role_binding");
+}
+
+async fn insert_channel(pool: &PgPool, id: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        // D4 (docs/specs/2026-09-29-v2-unverified-ceiling.md, spec delta
+        // 2): this file's test channels never tested verification/ceiling
+        // -- restriction behavior. Registered as 'oidc_jwt' (verified) so
+        // the new unverified-channel cap in `SqlPolicyEngine::authorize()`
+        // does not apply here, keeping every existing assertion in this
+        // file testing exactly what it always did.
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', 'oidc_jwt', '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) \
+         VALUES ($1, $2, '{}'::jsonb, NULL)",
+    )
+    .bind(id)
+    .bind(&ty)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    chunks: Mutex<Vec<String>>,
+    ended: Mutex<Option<(String, Option<String>)>>,
+    /// `(turn_id, conversation_ref)` recorded by `send_start`, or `None` if
+    /// it was never called -- added for the `send_start`-before-`send_end`
+    /// regression test below (95ea349); every pre-existing test in this
+    /// file ignores this field.
+    started: Mutex<Option<(String, String)>>,
+    /// Push-only record of which `send_*` method fired, in call order --
+    /// `"start"`/`"chunk"`/`"end"` -- so a test can assert not just THAT
+    /// `send_start` was called, but that it came strictly before
+    /// `send_end`.
+    call_order: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for RecordingSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
+    async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
+        *self.started.lock().unwrap() = Some((turn_id.to_string(), conversation_ref.to_string()));
+        self.call_order.lock().unwrap().push("start");
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
+        self.chunks.lock().unwrap().push(text_delta.to_string());
+        self.call_order.lock().unwrap().push("chunk");
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _turn_id: &str,
+        text: &str,
+        error: Option<String>,
+    ) -> anyhow::Result<RouteOutcome> {
+        *self.ended.lock().unwrap() = Some((text.to_string(), error));
+        self.call_order.lock().unwrap().push("end");
+        // Simulates a live, connected channel -- these tests assert on what
+        // was recorded, not on routing, so `Delivered` is the simplest
+        // outcome that keeps this a faithful stand-in.
+        Ok(RouteOutcome::Delivered)
+    }
+}
+
+async fn insert_capability(pool: &PgPool, name: &str, hooks: &[&str], uses: serde_json::Value) {
+    let hooks: Vec<String> = hooks.iter().map(|s| s.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) \
+         VALUES ($1, $2, $3, '{}', $4, $5)",
+    )
+    .bind(name)
+    .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+    .bind(format!("http://{name}:8080/mcp"))
+    .bind(&hooks)
+    .bind(&uses)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn text_result(t: &str) -> CallResult {
+    CallResult {
+        content: serde_json::json!([{"type": "text", "text": t}]),
+        is_error: false,
+    }
+}
+
+#[allow(dead_code)]
+struct Rig {
+    pool: PgPool,
+    deps: TurnDeps,
+    ctx: TurnContext,
+    fake: Arc<FakeCapability>,
+    ring: KeyRing,
+    sink: Arc<RecordingSink>,
+    _c: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+}
+
+/// A user holding `capability:<name>` for every `names`, on a verified channel;
+/// the LLM calls `<name>__echo` for each capability in order, then ends.
+async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
+    let (pool, c) = test_pool().await;
+    let user = insert_user(&pool, "ursula").await;
+    insert_channel(&pool, "chan-dd").await;
+    let mut script = Vec::new();
+    for (name, hooks, uses) in caps {
+        insert_capability(&pool, name, hooks, uses.clone()).await;
+        for subject in [
+            ("user", user.0.to_string()),
+            ("channel_instance", "chan-dd".to_string()),
+        ] {
+            grant_role(
+                &pool,
+                subject.0,
+                &subject.1,
+                "invoke",
+                &format!("capability:{name}"),
+            )
+            .await;
+        }
+        script.push(vec![
+            StreamEvent::ToolCall {
+                id: format!("c-{name}"),
+                name: format!("{name}__echo"),
+                arguments: serde_json::json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ]);
+    }
+    script.push(vec![
+        StreamEvent::TextDelta("ok".into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]);
+    let mut results = HashMap::new();
+    for tool in ["echo", "kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"] {
+        results.insert(tool.to_string(), text_result("r"));
+    }
+    let fake = Arc::new(FakeCapability::new(
+        vec![McpTool {
+            name: "echo".into(),
+            description: "d".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }],
+        results,
+    ));
+    let ring = KeyRing::generate("k1");
+    let sink = Arc::new(RecordingSink::default());
+    let deps = TurnDeps {
+        pool: pool.clone(),
+        policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(FakeLlm::scripted(script)),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: sink.clone(),
+        builtins: vec![],
+        capabilities: fake.clone(),
+        keyring: Some(ring.clone()),
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        model: "test-model".into(),
+        context_window_tokens: 200_000,
+        live_turns: Default::default(),
+        oidc: None,
+        matrix: None,
+        signed_webhook: None,
+    };
+    let conv = load_or_create_conversation(&pool, "chan-dd", "thread-dd")
+        .await
+        .unwrap();
+    let ctx = TurnContext {
+        conversation: conv,
+        principal: user,
+        channel_instance: "chan-dd".into(),
+        conversation_ref: "thread-dd".into(),
+        turn_id: TurnId("turn-dd".into()),
+    };
+    Rig {
+        pool,
+        deps,
+        ctx,
+        fake,
+        ring,
+        sink,
+        _c: c,
+    }
+}
+
+/// (endpoint, tool, delegation) per recorded call_tool.
+fn delegation_calls(fake: &FakeCapability) -> Vec<(String, String, Option<String>)> {
+    fake.calls_with_delegation()
+        .into_iter()
+        .filter(|((_, _, tool), _)| !tool.is_empty())
+        .map(|((ep, _, tool), d)| (ep, tool, d))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_tool_call_carries_a_delegation_only_when_the_capability_uses_something() {
+    let r = rig(&[
+        (
+            "plain",
+            &[],
+            serde_json::json!({"llm": false, "capabilities": []}),
+        ),
+        (
+            "rag",
+            &[],
+            serde_json::json!({"llm": true, "capabilities": []}),
+        ),
+    ])
+    .await;
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    let calls = delegation_calls(&r.fake);
+    let plain = calls
+        .iter()
+        .find(|(ep, _, _)| ep.contains("plain"))
+        .expect("plain was called");
+    let rag = calls
+        .iter()
+        .find(|(ep, _, _)| ep.contains("rag"))
+        .expect("rag was called");
+    assert_eq!(plain.2, None, "empty uses -> header absent");
+    let tok = rag
+        .2
+        .as_deref()
+        .expect("non-empty uses -> delegation present (positive control)");
+    let c = r.ring.verify_delegation(tok).unwrap();
+    assert_eq!(c.via, "capability:rag");
+    assert_eq!(c.turn_id.as_deref(), Some("turn-dd"));
+    assert_eq!(c.channel_instance.as_deref(), Some("chan-dd"));
+    assert_eq!(c.conversation_ref.as_deref(), Some("thread-dd"));
+    assert_eq!(c.depth, 1);
+}
+
+#[tokio::test]
+async fn hooks_get_a_delegation_under_the_same_rule_as_tools() {
+    let hooks: &[&str] = &["kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"];
+    let r = rig(&[
+        ("plainh", hooks, serde_json::json!({})),
+        ("rag", hooks, serde_json::json!({"llm": true})),
+    ])
+    .await;
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    let calls = delegation_calls(&r.fake);
+    for hook in ["kubeclaw/on_turn_pre", "kubeclaw/on_turn_post"] {
+        let plain = calls
+            .iter()
+            .find(|(ep, t, _)| ep.contains("plainh") && t == hook)
+            .unwrap_or_else(|| panic!("plainh {hook} ran"));
+        let rag = calls
+            .iter()
+            .find(|(ep, t, _)| ep.contains("rag") && t == hook)
+            .unwrap_or_else(|| panic!("rag {hook} ran"));
+        assert_eq!(plain.2, None, "{hook}: empty uses -> no delegation");
+        assert!(
+            rag.2.is_some(),
+            "{hook}: non-empty uses -> delegation (positive control)"
+        );
+    }
+}
+
+/// The turn stays live until `on_turn_post` returns, and is removed on every exit path.
+struct LiveProbe {
+    turns: Arc<LiveTurns>,
+    post_saw_live: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CapabilityClient for LiveProbe {
+    async fn list_tools(&self, _e: &str, _t: &str) -> anyhow::Result<Vec<McpTool>> {
+        Ok(vec![])
+    }
+    async fn call_tool(
+        &self,
+        _e: &str,
+        _t: &str,
+        tool: &str,
+        _a: serde_json::Value,
+        _d: Option<&str>,
+    ) -> anyhow::Result<CallResult> {
+        if tool == "kubeclaw/on_turn_post" {
+            self.post_saw_live.store(
+                self.turns.is_live("turn-dd"),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+        Ok(text_result("r"))
+    }
+}
+
+#[tokio::test]
+async fn the_turn_is_live_during_on_turn_post_and_gone_after_every_exit_path() {
+    let mut r = rig(&[(
+        "rag",
+        &["kubeclaw/on_turn_post"],
+        serde_json::json!({"llm": true}),
+    )])
+    .await;
+    let probe = Arc::new(LiveProbe {
+        turns: r.deps.live_turns.clone(),
+        post_saw_live: Default::default(),
+    });
+    r.deps.capabilities = probe.clone();
+    assert!(!r.deps.live_turns.is_live("turn-dd"));
+    run_turn(&r.deps, r.ctx, Some("go".into()), vec![])
+        .await
+        .unwrap();
+    assert!(
+        probe
+            .post_saw_live
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "turn must be live while on_turn_post runs"
+    );
+    assert!(
+        !r.deps.live_turns.is_live("turn-dd"),
+        "removed after run_turn returns"
+    );
+
+    // Early-exit path: an LLM that fails still removes the id (positive control above proved registration).
+    let mut r2 = rig(&[]).await;
+    r2.deps.llm = Arc::new(FakeLlm::scripted(vec![])); // no scripted reply -> the LLM call errors
+    let _ = run_turn(&r2.deps, r2.ctx, Some("go".into()), vec![]).await;
+    assert!(!r2.deps.live_turns.is_live("turn-dd"));
+}

@@ -383,6 +383,7 @@ async fn spawn_server(
         capability_token_ttl: Duration::from_secs(60),
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        live_turns: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook,

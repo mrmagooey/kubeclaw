@@ -85,6 +85,7 @@ async fn lists_tools_and_calls_one() {
             "tok",
             "search",
             serde_json::json!({"q": "x"}),
+            None,
         )
         .await
         .unwrap();
@@ -216,4 +217,76 @@ async fn an_oversized_capability_response_is_refused_rather_than_buffered() {
         .mount(&small)
         .await;
     assert!(client.list_tools(&small.uri(), "tok").await.is_ok());
+}
+
+/// Only `tools/call` carries `x-kubeclaw-delegation` (never `initialize` or
+/// `tools/list`, which never need nested authority); `None` sends no header.
+#[tokio::test]
+async fn only_tools_call_carries_the_delegation_header() {
+    let server = wiremock::MockServer::start().await;
+    for (method, id, result) in [
+        (
+            "initialize",
+            1,
+            serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "f", "version": "1"}}),
+        ),
+        ("tools/list", 2, serde_json::json!({"tools": []})),
+        (
+            "tools/call",
+            3,
+            serde_json::json!({"content": [], "isError": false}),
+        ),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::body_partial_json(
+            serde_json::json!({"method": method}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})),
+        )
+        .mount(&server)
+        .await;
+    }
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    client.list_tools(&server.uri(), "tok").await.unwrap();
+    client
+        .call_tool(
+            &server.uri(),
+            "tok",
+            "t",
+            serde_json::json!({}),
+            Some("dtok"),
+        )
+        .await
+        .unwrap();
+    client
+        .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None)
+        .await
+        .unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    let header_for = |req: &wiremock::Request| {
+        req.headers
+            .get("x-kubeclaw-delegation")
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    let method_of = |req: &wiremock::Request| {
+        serde_json::from_slice::<serde_json::Value>(&req.body).unwrap()["method"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let by_method: Vec<(String, Option<String>)> =
+        reqs.iter().map(|r| (method_of(r), header_for(r))).collect();
+    assert_eq!(
+        by_method,
+        vec![
+            ("initialize".into(), None),
+            ("tools/list".into(), None),
+            ("initialize".into(), None),
+            ("tools/call".into(), Some("dtok".into())),
+            ("initialize".into(), None),
+            ("tools/call".into(), None),
+        ]
+    );
 }

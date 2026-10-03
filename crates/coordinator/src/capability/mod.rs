@@ -21,6 +21,16 @@ pub mod mcp;
 pub use fake::FakeCapability;
 pub use mcp::HttpMcpClient;
 
+/// Request timeout for every capability (MCP) call. Moved here from the
+/// coordinator binary so `delegation_ttl` and the HTTP client share ONE value.
+pub const CAPABILITY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// TTL of a delegation token minted for one capability/hook call
+/// (spec §4.6): the call timeout + 5 s, so it outlives exactly the call.
+pub fn delegation_ttl() -> std::time::Duration {
+    CAPABILITY_CALL_TIMEOUT + std::time::Duration::from_secs(5)
+}
+
 /// One tool a capability exposes via `tools/list`, forwarded unchanged —
 /// same shape as `llm::ToolDef`, but kept as a separate type rather than
 /// reused: `ToolDef` is Anthropic's wire vocabulary, this is MCP's, and
@@ -58,5 +68,18 @@ pub trait CapabilityClient: Send + Sync {
         token: &str,
         tool: &str,
         arguments: serde_json::Value,
+        delegation: Option<&str>,
     ) -> anyhow::Result<CallResult>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn delegation_ttl_is_the_call_timeout_plus_five_seconds() {
+        assert_eq!(CAPABILITY_CALL_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(delegation_ttl(), Duration::from_secs(35));
+    }
 }
