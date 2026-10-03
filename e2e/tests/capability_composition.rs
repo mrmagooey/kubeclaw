@@ -1113,8 +1113,9 @@ fn gateway_max_depth() -> Result<u8> {
     if v.is_empty() {
         Ok(3)
     } else {
-        v.parse()
-            .with_context(|| format!("HARNESS_BROKEN: unparseable KUBECLAW_GATEWAY_MAX_DEPTH {v:?}"))
+        v.parse().with_context(|| {
+            format!("HARNESS_BROKEN: unparseable KUBECLAW_GATEWAY_MAX_DEPTH {v:?}")
+        })
     }
 }
 
@@ -1414,8 +1415,10 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
     let watch = EchoWatch::start(Some(&svc))?;
     let (s, v) = call(&token_at(max - 1)?)?;
     assert_eq!(
-        s, 200,
-        "control: depth {} is allowed (the callee's token would be depth {max} = max): {v}", max - 1
+        s,
+        200,
+        "control: depth {} is allowed (the callee's token would be depth {max} = max): {v}",
+        max - 1
     );
     assert_eq!(v["result"]["isError"], false, "{v}");
     let after_control = watch.delta(&svc)?;
