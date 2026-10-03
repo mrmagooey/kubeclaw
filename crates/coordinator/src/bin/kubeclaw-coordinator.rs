@@ -536,9 +536,14 @@ async fn run_server() -> anyhow::Result<()> {
         config.gateway.clone().with_default_model(&deps.model),
         &broker_bare_base_url,
     )?);
+    // Bound inline: a bind failure aborts startup rather than leaving a
+    // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;
+    let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
+        .await
+        .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
     tokio::spawn(async move {
-        if let Err(e) = serve_gateway(gateway_bind, gateway_state).await {
+        if let Err(e) = serve_gateway(gateway_listener, gateway_state).await {
             tracing::error!(error = %e, "workload gateway exited");
         }
     });
@@ -646,14 +651,11 @@ async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow
 /// Serves the workload gateway (spec §4.4) on its own bind address, same
 /// shape as `serve_blob`.
 async fn serve_gateway(
-    bind: std::net::SocketAddr,
+    listener: tokio::net::TcpListener,
     state: Arc<kubeclaw_coordinator::gateway::GatewayState>,
 ) -> anyhow::Result<()> {
     let app = kubeclaw_coordinator::gateway::router(state);
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
-        .with_context(|| format!("binding workload gateway listener on {bind}"))?;
-    tracing::info!(%bind, "workload gateway listening");
+    tracing::info!(bind = ?listener.local_addr().ok(), "workload gateway listening");
     kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
         .await
         .context("serving workload gateway")?;

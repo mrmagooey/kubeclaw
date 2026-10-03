@@ -57,6 +57,19 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequ
     })
 }
 
+/// `to_bytes` reports over-cap as a `LengthLimitError` somewhere in the source
+/// chain; everything else is the client's transport failing.
+fn classify_read_error(e: &axum::Error) -> Reason {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.to_string().contains("length limit exceeded") {
+            return Reason::BodyTooLarge;
+        }
+        cur = err.source();
+    }
+    Reason::InvalidRequest("invalid_request_error: the request body could not be read")
+}
+
 pub(crate) async fn handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -93,17 +106,29 @@ async fn run(
         );
         return Err(Reason::BodyTooLarge);
     }
-    // ponytail: every body-read error is reported as 413; an aborted client
-    // never sees the response, and a genuine over-cap read is the common case.
-    let bytes = axum::body::to_bytes(body, BODY_CAP_BYTES)
-        .await
-        .map_err(|_| {
+    // The permit is held across this read, so it has a deadline (slowloris).
+    // Over-cap -> 413; a stalled client -> 408; any other read error (client
+    // abort, malformed framing) -> 400. No whole-request timeout: SSE streams.
+    let bytes = match tokio::time::timeout(
+        state.body_read_timeout,
+        axum::body::to_bytes(body, BODY_CAP_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            let reason = classify_read_error(&e);
+            tracing::warn!(reason = reason.code(), "gateway request refused");
+            return Err(reason);
+        }
+        Err(_elapsed) => {
             tracing::warn!(
-                reason = Reason::BodyTooLarge.code(),
+                reason = Reason::BodyReadTimeout.code(),
                 "gateway request refused"
             );
-            Reason::BodyTooLarge
-        })?;
+            return Err(Reason::BodyReadTimeout);
+        }
+    };
     // Steps 2-3.
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
@@ -147,6 +172,24 @@ mod tests {
     }
     fn is_invalid(r: Result<ParsedRequest, Reason>) -> bool {
         matches!(r, Err(Reason::InvalidRequest(_)))
+    }
+
+    #[tokio::test]
+    async fn read_errors_are_413_only_for_over_cap_and_400_otherwise() {
+        let over = axum::body::to_bytes(Body::from(vec![0u8; 10]), 5)
+            .await
+            .unwrap_err();
+        assert_eq!(classify_read_error(&over), Reason::BodyTooLarge);
+        // Positive control: the other branch is reachable (a body stream that errors).
+        let broken = Body::from_stream(futures::stream::iter(vec![
+            Ok(bytes::Bytes::from_static(b"ab")),
+            Err(std::io::Error::other("client aborted")),
+        ]));
+        let err = axum::body::to_bytes(broken, 1000).await.unwrap_err();
+        assert!(matches!(
+            classify_read_error(&err),
+            Reason::InvalidRequest(_)
+        ));
     }
 
     #[test]

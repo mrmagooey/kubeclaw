@@ -24,6 +24,10 @@ use tokio::sync::Semaphore;
 
 pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
+/// Pre-auth body read deadline: the in-flight permit is held while the body
+/// is read, so a stalled client must not pin it (slowloris). Deliberately NOT
+/// a whole-request timeout, which would kill SSE streams.
+pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayConfig {
@@ -112,6 +116,7 @@ pub struct GatewayState {
     pub config: GatewayConfig,
     pub upstream: Arc<AnthropicProvider>,
     pub(crate) permits: Arc<Semaphore>,
+    pub(crate) body_read_timeout: std::time::Duration,
 }
 
 impl GatewayState {
@@ -141,7 +146,14 @@ impl GatewayState {
             config,
             upstream,
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            body_read_timeout: BODY_READ_TIMEOUT,
         })
+    }
+
+    /// Test hook (the fixed production value is `MAX_IN_FLIGHT`).
+    pub fn with_body_read_timeout(mut self, d: std::time::Duration) -> Self {
+        self.body_read_timeout = d;
+        self
     }
 
     /// Test hook (the fixed production value is `MAX_IN_FLIGHT`).
@@ -387,6 +399,9 @@ pub(crate) async fn admit_target(
     }
 
     // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
+    // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
+    // already consumed nested budget, and its `allow` audit row from step 7
+    // means "authorized", not "served".
     if claims.mode == DelegationMode::Turn && charge.is_some() {
         let turn_id = claims.turn_id.as_deref().unwrap_or_default();
         let max = state.config.max_nested_calls_per_turn;

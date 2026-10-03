@@ -27,6 +27,8 @@ pub enum Reason {
     },
     ConcurrencyCap,
     BodyTooLarge,
+    /// The client stalled mid-body (slowloris guard on the pre-auth permit).
+    BodyReadTimeout,
     InvalidRequest(&'static str),
     ModelNotAllowed,
     UpstreamTransport,
@@ -127,6 +129,11 @@ impl Reason {
                 S::PAYLOAD_TOO_LARGE,
                 "request_too_large",
                 "request_too_large: the request body exceeds the gateway limit",
+            ),
+            Reason::BodyReadTimeout => (
+                S::REQUEST_TIMEOUT,
+                "request_timeout",
+                "request_timeout: the request body was not received in time",
             ),
             Reason::BudgetExceeded => (
                 S::TOO_MANY_REQUESTS,
@@ -259,6 +266,11 @@ mod tests {
                 Reason::ConcurrencyCap,
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
+            ),
+            (
+                Reason::BodyReadTimeout,
+                S::REQUEST_TIMEOUT,
+                "request_timeout",
             ),
             (Reason::UpstreamTransport, S::BAD_GATEWAY, "api_error"),
             (Reason::Internal, S::INTERNAL_SERVER_ERROR, "api_error"),

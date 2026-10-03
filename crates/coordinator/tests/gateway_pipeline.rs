@@ -45,6 +45,11 @@ fn install_log_capture() {
         let _ = tracing::subscriber::set_global_default(sub);
     });
 }
+/// Occurrences of `needle` in the capture so far. Tests assert a DELTA around
+/// their own request so another test's output can never satisfy them.
+fn log_count(needle: &str) -> usize {
+    captured_logs().matches(needle).count()
+}
 fn captured_logs() -> String {
     String::from_utf8_lossy(&LOGS.lock().unwrap()).to_string()
 }
@@ -67,6 +72,14 @@ fn cfg() -> GatewayConfig {
 }
 
 async fn start(config: GatewayConfig, max_in_flight: Option<usize>) -> Gw {
+    start_with(config, max_in_flight, None).await
+}
+
+async fn start_with(
+    config: GatewayConfig,
+    max_in_flight: Option<usize>,
+    body_timeout: Option<Duration>,
+) -> Gw {
     install_log_capture();
     let (pool, c) = test_pool().await;
     let ring = KeyRing::generate("k1");
@@ -82,6 +95,9 @@ async fn start(config: GatewayConfig, max_in_flight: Option<usize>) -> Gw {
     .expect("gateway state");
     if let Some(n) = max_in_flight {
         state = state.with_max_in_flight(n);
+    }
+    if let Some(d) = body_timeout {
+        state = state.with_body_read_timeout(d);
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -783,6 +799,7 @@ async fn body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped() {
     // over the cap with NO token -> 413 (not 401): the cap precedes auth.
     // Deterministic: the over-cap Content-Length is declared in the headers
     // and no body byte is ever sent.
+    let too_large_logged = log_count("request_too_large");
     let raw = raw_http(
         gw.addr,
         &format!(
@@ -794,9 +811,10 @@ async fn body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped() {
     .await;
     assert!(raw.starts_with("HTTP/1.1 413"), "{raw}");
     assert!(raw.contains("request_too_large"), "{raw}");
-    assert!(
-        captured_logs().contains("request_too_large"),
-        "step-1 refusal must warn! (spec 4.11)"
+    assert_eq!(
+        log_count("request_too_large"),
+        too_large_logged + 1,
+        "step-1 refusal must warn! exactly once for this request (spec 4.11)"
     );
     // A chunked body with no Content-Length that overruns the cap is also 413.
     let raw = raw_http(
@@ -893,6 +911,10 @@ async fn pre_auth_refusals_warn_without_token_material_or_claim_values() {
     // A well-formed token signed by a DIFFERENT ring (same kid): fails verification.
     let foreign = KeyRing::generate("k1");
     let forged = mint(&foreign, &service_claims(user, "capability:rag", 0));
+    let (bad_before, none_before) = (
+        log_count("gateway refused a delegation token"),
+        log_count("no_token"),
+    );
     let (s, _) = post_tok(&gw, &forged, &body()).await;
     assert_eq!(s, 401);
     let (s, _) = post_tok(&gw, "SECRETGARBAGE123", &body()).await;
@@ -900,12 +922,14 @@ async fn pre_auth_refusals_warn_without_token_material_or_claim_values() {
     let (s, _, _) = post(&gw, &[], &body()).await;
     assert_eq!(s, 401);
     let logs = captured_logs();
-    assert!(
-        logs.contains("gateway refused a delegation token"),
-        "positive control: the warn is captured"
+    assert_eq!(
+        log_count("gateway refused a delegation token"),
+        bad_before + 2,
+        "positive control: this test's two bad tokens each logged the warn"
     );
-    assert!(
-        logs.contains("no_token"),
+    assert_eq!(
+        log_count("no_token"),
+        none_before + 1,
         "the no-token refusal carries its reason"
     );
     assert!(
@@ -936,12 +960,14 @@ async fn the_concurrency_cap_is_a_pre_auth_429_and_frees_when_the_request_ends()
     });
     tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let cap_logged = log_count("concurrency_cap");
     let (s, v, _) = post(&gw, &[], &body()).await; // no token: the cap must answer before auth would
     assert_eq!(s, 429, "{v}");
     assert!(msg(&v).starts_with("concurrency_cap"));
-    assert!(
-        captured_logs().contains("concurrency_cap"),
-        "step-1 refusal must warn! (spec 4.11)"
+    assert_eq!(
+        log_count("concurrency_cap"),
+        cap_logged + 1,
+        "step-1 refusal must warn! exactly once for this request (spec 4.11)"
     );
     drop(tx); // finish the slow request's body -> permit released
     let _ = slow.await;
@@ -1069,4 +1095,47 @@ async fn audit_via_comes_only_from_the_verified_token_never_request_input() {
         vias.iter().all(|v| v.as_deref() == Some("capability:rag")),
         "{vias:?}"
     );
+}
+
+/// Slowloris guard: the pre-auth permit is held across the body read, so a client
+/// that sends headers and a partial body then stalls gets 408 after the body
+/// deadline and its permit is released. Mutation: no timeout -> this fails.
+#[tokio::test]
+async fn a_stalled_body_gets_408_and_releases_its_permit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gw = start_with(cfg(), Some(1), Some(Duration::from_millis(800))).await;
+    let mut sock = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    sock.write_all(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n{\"mo")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // While the stalled request holds the only permit, others are refused (positive control
+    // that the permit really is pinned).
+    assert_eq!(post(&gw, &[], &body()).await.0, 429);
+    let timed_out = log_count("request_timeout");
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&out).contains("request_timeout") {
+                break;
+            }
+        }
+    })
+    .await;
+    let raw = String::from_utf8_lossy(&out).to_string();
+    assert!(
+        read.is_ok(),
+        "the server must answer the stalled client: {raw}"
+    );
+    assert!(raw.starts_with("HTTP/1.1 408"), "{raw}");
+    assert!(raw.contains("\"type\":\"request_timeout\""), "{raw}");
+    assert_eq!(log_count("request_timeout"), timed_out + 1, "warn! emitted");
+    // The permit is free again: the next request gets past step 1 (and fails at auth).
+    assert_eq!(post(&gw, &[], &body()).await.0, 401);
 }
