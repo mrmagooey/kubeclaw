@@ -150,7 +150,7 @@ impl GatewayState {
         })
     }
 
-    /// Test hook (the fixed production value is `MAX_IN_FLIGHT`).
+    /// Test hook (the production value is `BODY_READ_TIMEOUT`).
     pub fn with_body_read_timeout(mut self, d: std::time::Duration) -> Self {
         self.body_read_timeout = d;
         self

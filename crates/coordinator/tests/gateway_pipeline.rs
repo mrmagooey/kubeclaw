@@ -60,7 +60,13 @@ struct Gw {
     ring: KeyRing,
     live: Arc<LiveTurns>,
     _c: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+    /// Held for the whole test: the log capture is process-global and several
+    /// tests assert exact deltas of warn lines that other gateway tests emit.
+    _log: tokio::sync::OwnedMutexGuard<()>,
 }
+
+static LOG_LOCK: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
 fn cfg() -> GatewayConfig {
     GatewayConfig {
@@ -82,6 +88,8 @@ async fn start_with(
 ) -> Gw {
     install_log_capture();
     let (pool, c) = test_pool().await;
+    // After the (slow, parallelisable) container start: serialise the gateway traffic.
+    let log_guard = LOG_LOCK.clone().lock_owned().await;
     let ring = KeyRing::generate("k1");
     let live = Arc::new(LiveTurns::default());
     let mut state = GatewayState::try_new(
@@ -109,6 +117,7 @@ async fn start_with(
         ring,
         live,
         _c: c,
+        _log: log_guard,
     }
 }
 
