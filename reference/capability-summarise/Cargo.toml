@@ -1,0 +1,27 @@
+[package]
+name = "capability-summarise"
+edition.workspace = true
+version = "0.1.0"
+
+[[bin]]
+name = "capability-summarise"
+path = "src/main.rs"
+
+[dependencies]
+# Path-deps on kubeclaw-broker for the real VerifyingKeyRing/IdentityClaims
+# types (spec S5) -- unlike reference/tool-http-get's TOKEN_HEADER, an
+# EdDSA/JWT identity check is not something a reference example should
+# reimplement to "look third-party"; the whole point is that it genuinely
+# verifies, using the exact same code the broker itself signs with.
+kubeclaw-broker = { path = "../../crates/broker" }
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+anyhow = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+wiremock = "0.6"

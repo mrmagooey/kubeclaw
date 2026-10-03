@@ -13,6 +13,7 @@ members = [
     "conformance/channel",
     "reference/fake-llm",
     "reference/capability-echo",
+    "reference/capability-summarise",
     "reference/channel-web",
     "reference/channel-matrix",
     "reference/tcp-echo",

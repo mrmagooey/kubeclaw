@@ -463,6 +463,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "capability-summarise"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "kubeclaw-broker",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
 name = "cc"
 version = "1.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
