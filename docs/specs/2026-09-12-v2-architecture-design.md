@@ -49,7 +49,7 @@ coordinator and never dial out except through the broker.
 > addition to the broker's routes — the workload gateway listener
 > (`gateway_bind`, default `:9003`) — and only through the broker's
 > `kubeclaw-gateway` passthrough route, never directly. The listener serves
-> only `/v1/messages`, `/mcp` and `/healthz`, enforces a 4 MiB body cap and a
+> only `/v1/messages`, `/mcp` (from cycle 2) and `/healthz`, enforces a 4 MiB body cap and a
 > global concurrency cap of 64 before authentication, and authenticates every
 > request with a coordinator-signed `typ:"delegation"` token that no workload
 > can mint and the broker refuses. "No tool talks to the coordinator" is

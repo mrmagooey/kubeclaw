@@ -1,6 +1,6 @@
 # KubeClaw v2 — project state and handoff
 
-**Written:** 2026-09-15, updated 2026-09-29. **Branch state:** `v2` holds M1,
+**Written:** 2026-09-15, updated 2026-10-03. **Branch state:** `v2` holds M1,
 M2a, M2b, M2c, context-window management with its follow-up fixes, and all of
 M2d: part 1 (Matrix channel, merged at `9f90bfb`), part 2 (findings retention,
 merged at `7677b1b`) and part 3 (CIDR-scoped egress, merged at `ed63ee7`).
@@ -8,7 +8,7 @@ The registry milestone (both cycles) is merged to `v2` (§5g). **M2e piece A
 (CONNECT tunnel + `credential_mode: local`) and piece B (`allowed_entries` on
 the channel manifest, centralized channel-token minting) are both merged to
 `v2`** (§5f), followed by the IRC channel, a reference vehicle for the
-tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. Attachments are in progress on `gap/attachments`. Signal is still undesigned.
+tunnel path (§5h). The 2026-09-27 architecture gap audit's bounded fixes and the production install path (kustomize, broker-dns, I10) were merged 2026-09-28. **Capability composition cycle 1** (workload gateway, delegation tokens, `uses` manifests, service principals, D0 credential check; `docs/specs/2026-10-02-v2-capability-composition.md`) is complete on `feat/capability-composition`, merge pending the gate. Signal is still undesigned.
 
 This document exists so someone picking the work up cold can continue without
 re-deriving decisions. It records what is built, what is deliberately not
@@ -252,15 +252,16 @@ Plus a follow-up that shaped the whole security design:
   refusals.
 
 - **Gate: capability composition cycle 1 (`feat/capability-composition`):**
-  workspace test totals are **not yet measured** — the Task 14 full-workspace
-  run was stopped at the host's background time limit after 43 binaries, all
-  passing; the controller's gate supplies the final figures. e2e: **compiles,
-  not run** until the controller's gate; `cargo test -- --list` in `e2e/` shows
-  98 tests (95 plus the 3 `#[ignore]`d install mutation checks), and
-  `install_render` passes 28/28. The coordinator binary was started against a
-  throwaway Postgres: gateway `/healthz` 200, unauthenticated `POST
-  /v1/messages` 401 `authentication_error`, admin API still serving on its own
-  port, no panic, and a taken gateway port aborts startup with exit 1.
+  Gate numbers: pending (to be recorded at the merge gate). Facts known now:
+  the e2e crate compiles and lists 98 tests: 95 runnable plus the 3
+  `#[ignore]`d install mutation checks. The previously recorded 81 was the
+  count of tests actually run at the signed_webhook gate; the difference
+  (95 vs 81) is the tests added by this cycle's tasks plus any added since
+  that gate, and none of them has been run yet. `install_render` passes
+  28/28. The coordinator binary was started against a throwaway Postgres:
+  gateway `/healthz` 200, unauthenticated `POST /v1/messages` 401
+  `authentication_error`, admin API still serving on its own port, no panic,
+  and a taken gateway port aborts startup with exit 1.
 
 ---
 
@@ -1509,6 +1510,9 @@ against a real Conduit homeserver:
      refused by the broker for credential spending, and die with the turn;
      but a capability or tool that logs its `ANTHROPIC_API_KEY`/inbound header
      leaks a token valid until turn end.
+
+### From the capability composition implementation (cycle 1 findings)
+
 119. **Admin-only race: capability delete concurrent with a first mint.**
      `capability delete` retires `svc:<cap>` first; if no principal exists yet
      that retirement is a no-op, and a `service-token mint` racing it can
@@ -1527,8 +1531,10 @@ against a real Conduit homeserver:
 122. **`conversation_ref` emptiness is not validated at channel ingress.**
      An empty ref makes turn-mode delegation minting fail (the shape rules
      require it non-empty). Handled per path: fail-open hooks skip that hook,
-     `on_attachment` fails closed, and tool calls (capability and Job) get a
-     per-call `isError` result; the turn continues.
+     tool calls (capability and Job) get a per-call `isError` result and the
+     turn continues, but `on_attachment` fails closed and aborts the turn.
+
+#### D0 outcome and upgrade notes
 
 **D0 outcome (spec §5).** The survey was right — no runtime credential
 check existed (`turn/mod.rs` `run_one_tool_call` re-authorized `tool:<name>`
@@ -1540,26 +1546,7 @@ called from the Registry arm once per declared credential. Every decision is
 audited; a denial is a per-call `isError` result naming the denied credential
 ids, and no Job (hence no broker token) is created.
 
-#### Upgrade notes: capability composition (migration 0025)
-
-- **Migration 0025 grants `invoke llm:messages`** to every role that holds any
-  `tool:`/`capability:` invoke. Look for one `NOTICE: D9: granted invoke
-  llm:messages to role <name>` line per role in the migration log, and review
-  with `kubeclaw-admin role get <name>`. Operators can revoke it per role. The
-  default empty `unverified-ceiling` role is not seeded (an operator-widened
-  one is), so nested LLM from `verification: none` channels stays denied by
-  default.
-- `gateway_bind` defaults to `0.0.0.0:9003`. A gateway bind failure aborts
-  coordinator startup.
-- The `kubeclaw-gateway` catalog entry and the matching `broker-egress`
-  clause (`coordinator:9003`) must be present for any tool with `uses.llm`.
-  An install into a namespace other than `kubeclaw` must edit that entry's
-  `host` AND its `ANTHROPIC_BASE_URL` (no kustomize transformer rewrites the
-  ConfigMap's JSON).
-- **D0 is behaviour-changing.** A tool whose user holds `tool:X` but not
-  `credential:C` now fails closed. After upgrading, look for `authz_audit`
-  deny rows with `resource LIKE 'credential:%'` and grant the credential where
-  intended.
+**Upgrade notes** (D0 is behaviour-changing; D9 grants `invoke llm:messages`; gateway pieces for custom overlays; bind-failure remedy) live in one place: `docs/INSTALL.md`, section "Upgrading to capability composition (migration 0025)".
 
 ---
 

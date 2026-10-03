@@ -44,6 +44,27 @@ non-empty. It is not sent on `initialize` or `tools/list`.
 - Never log it and never persist it; it dies with the turn.
 - Do not cache it across calls.
 
+**Where the gateway URL comes from.** A capability Deployment is NOT given
+`ANTHROPIC_BASE_URL` (only tool Jobs are). The operator must supply the gateway
+route in the capability's own configuration:
+`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway`. The reference
+reads `KUBECLAW_BROKER_URL` and appends `/kubeclaw-gateway`
+(`reference/capability-summarise/src/main.rs`, `Config::from_env`, with an
+optional `KUBECLAW_GATEWAY_URL` override).
+
+**Minimal request** (what the reference sends,
+`reference/capability-summarise/src/main.rs`, `summarise`):
+
+```
+POST {gateway_url}/v1/messages
+x-api-key: <the inbound x-kubeclaw-delegation value>
+anthropic-version: 2023-06-01
+content-type: application/json
+
+{"model": "<an allowed model>", "max_tokens": 64,
+ "messages": [{"role": "user", "content": "..."}]}
+```
+
 **Verified example (Rust/axum).** `reference/capability-summarise` reads the
 header and calls the gateway with a plain HTTP client configured with only a
 base URL and an API key (its `delegation_header` function plus the wiremock
@@ -97,11 +118,21 @@ timeout plus a small slack.
 For calls outside any turn, ask the operator for a service token:
 `kubeclaw-admin capability service-token mint|rotate <capability>`. Store it as
 a Secret, mount it into your Deployment and present it exactly like a turn
-token. The principal is `svc:<capability>`; its grants and quota are whatever
-the operator bound to it. In service mode the identity token sent to callee
-capabilities has empty `channel_instance` and `conversation_ref`. Tokens last
-30 days by default (90 maximum) and stop working on rotate, disable or
-capability deletion.
+token (`x-api-key` or `x-kubeclaw-delegation`).
+
+- The principal is `svc:<capability>` and it starts with **no grants**. The
+  operator must bind `invoke llm:messages` and any `capability:<Y>` you call
+  (otherwise every call is 403 `not_permitted`). It has default 60/h
+  `llm_call` and `tool_invocation` buckets.
+- Your manifest's `uses` still applies: anything not declared is refused even
+  if the principal is granted it.
+- There is no turn, so there is no `turn_ended`. After `rotate`, older tokens
+  get 401 `token_revoked`; if the operator disables `svc:<cap>` you get 403
+  `principal_disabled`; deleting the capability retires the principal.
+- Tokens expire (default 30 days, 90 maximum) and then return 401; ask the
+  operator to re-mint or rotate and redeploy the Secret.
+- In service mode the identity token sent to callee capabilities has empty
+  `channel_instance` and `conversation_ref`.
 
 ## 6. What to expect
 
@@ -119,7 +150,26 @@ through verbatim.
 | 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's nested-call budget used up, or the gateway's concurrency cap |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
 
+## 7. Diagnosing a refusal
+
+403 `permission_error` messages are deliberately coarse to callers. The exact
+reason is in the authorization audit, which the operator can read with
+`kubeclaw-admin audit authz --verdict deny [--user <username>] [--resource
+llm:messages] [--since <RFC3339>]` (needs `admin:audit`); each row carries the
+`reason` and, for gateway calls, `via` (`capability:<name>` or `tool:<name>`).
+Common causes:
+
+| Symptom | Cause and fix |
+|---|---|
+| 403 `not_declared` | the manifest lacks `uses` (or the target): re-`put` the manifest with `uses` |
+| 403 `not_permitted` on `llm:messages` | the **user** (or `svc:<cap>`) lacks `invoke llm:messages`: grant it in a role they hold |
+| 403 for a user on a `verification: none` channel | the unverified-ceiling role lacks `invoke llm:messages`: add it deliberately, or use a verified channel |
+| 400 model not allowed | the model is not in `KUBECLAW_GATEWAY_ALLOWED_MODELS` |
+| 400 `max_tokens` | missing, or above `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` (default 8192) |
+| 429 `nested_budget_exceeded` | the turn used its `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` budget |
+| 429 quota | the principal's or channel instance's `llm_call` bucket is empty; honour `retry-after` |
+| 403 `depth_exceeded` | call chain deeper than `KUBECLAW_GATEWAY_MAX_DEPTH` |
+
 If the coordinator cannot mint a delegation token for a call (for example an
 empty conversation reference), your capability hook or tool call is skipped or
-returns a per-call error and the turn continues; code defensively for a
-missing header.
+returns a per-call error and the turn continues (a failed `on_attachment` hook aborts the turn); code defensively for a missing header.

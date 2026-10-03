@@ -7,6 +7,8 @@ admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
 bootstrap (`init-keyring`/`kubeclaw-store seed`/`channel-token mint`) as an
 operator CLI step, not a Job or a hook.
 
+**Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
+
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
@@ -209,6 +211,7 @@ that entry's `host` AND its `ANTHROPIC_BASE_URL` to its own namespace (no
 kustomize transformer rewrites the ConfigMap's JSON). The matching
 `broker-egress` clause for `coordinator:9003` ships in
 `deploy/base/networkpolicy.yaml` (`broker-egress` is no longer DNS-only).
+(Upgrading an existing install: see [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) for the entry's JSON and how to verify it.)
 For each real upstream:
 
 1. Add the entry to the `broker-catalog` ConfigMap (`kubectl edit configmap
@@ -433,29 +436,132 @@ milestone's entire DNS-tier design exists to close.
 ## Upgrading to capability composition (migration 0025)
 
 Capabilities and tool Jobs can now call the LLM (and, in cycle 2, other
-capabilities) through the coordinator's workload gateway. Read the upgrade
-notes before rolling this out.
+capabilities) through the coordinator's workload gateway. **The one
+behaviour-breaking change is D0: the credential check.**
 
-### Upgrade notes
+### What changes (read first)
 
-- **Migration 0025 grants `invoke llm:messages`** to every role that holds any
-  `tool:`/`capability:` invoke. Look for one `NOTICE: D9: granted invoke
-  llm:messages to role <name>` line per role in the migration log, and review
-  with `kubeclaw-admin role get <name>`. Operators can revoke it per role. The
-  default empty `unverified-ceiling` role is not seeded (an operator-widened
-  one is), so nested LLM from `verification: none` channels stays denied by
-  default.
-- `gateway_bind` defaults to `0.0.0.0:9003`. A gateway bind failure aborts
-  coordinator startup.
-- The `kubeclaw-gateway` catalog entry and the matching `broker-egress`
-  clause (`coordinator:9003`) must be present for any tool with `uses.llm`.
-  An install into a namespace other than `kubeclaw` must edit that entry's
-  `host` AND its `ANTHROPIC_BASE_URL` (no kustomize transformer rewrites the
-  ConfigMap's JSON).
-- **D0 is behaviour-changing.** A tool whose user holds `tool:X` but not
-  `credential:C` now fails closed. After upgrading, look for `authz_audit`
-  deny rows with `resource LIKE 'credential:%'` and grant the credential where
-  intended.
+1. **D0 — credential check at tool dispatch (BREAKING).** Before this release
+   the coordinator checked only `tool:<name>` when a tool ran. It now also
+   checks `invoke credential:<id>` for EVERY credential the tool's manifest
+   declares, before any Job or broker token exists. A user who holds `tool:X`
+   but not `credential:<C>` now fails closed: the call returns a per-call
+   `isError` result naming the denied credential ids, and every decision
+   (allow or deny) is written to `authz_audit`. Denial starts the moment the
+   new coordinator runs, so grant first (see the checklist).
+2. **D9 — migration 0025 grants `invoke llm:messages`** to every role that
+   holds any `tool:`/`capability:` invoke (details below).
+3. `gateway_bind` defaults to `0.0.0.0:9003`; a new listener, a new catalog
+   entry and new NetworkPolicy pieces are required (existing-install
+   checklist below).
+
+### Before you upgrade
+
+- [ ] **Find roles that would break under D0.** For every registered tool,
+  note its declared credentials (`kubeclaw-admin tool get <name>`, the
+  manifest's credential ids). For every role with `invoke tool:<name>`, the
+  role (or another role the same subjects hold) must also have `invoke
+  credential:<id>`. To list candidates from the database:
+
+  ```sql
+  SELECT r.name AS role,
+         array_agg(DISTINCT p.resource) FILTER (WHERE p.resource LIKE 'tool:%')       AS tools,
+         array_agg(DISTINCT p.resource) FILTER (WHERE p.resource LIKE 'credential:%') AS credentials
+  FROM role r JOIN role_permission p ON p.role_id = r.id AND p.verb = 'invoke'
+  GROUP BY r.name ORDER BY r.name;
+  ```
+
+  (`kubeclaw-admin role get <name>` shows the same per role.) Wildcards count:
+  `tool:*` is satisfied only by `credential:*` or the specific ids. A user's
+  authority is the union across all their roles and groups, so a role listed
+  here without credentials may be fine; treat the list as candidates.
+- [ ] **Grant the credentials first**: add `{"verb":"invoke","resource":
+  "credential:<id>"}` to the role (`kubeclaw-admin role put` is a
+  desired-state replace: `role get` first, keep every existing permission).
+- [ ] **Decide on the D9 `llm:messages` grant.** It is seeded for you (below);
+  if you do not want nested LLM spend for a role, plan to revoke it after the
+  migration, or accept it and review `uses` on every manifest.
+- [ ] **Prepare the new manifests/overlay pieces** (existing-install
+  checklist): catalog entry, `broker-egress` clause, coordinator Service and
+  container port, ingress NetworkPolicy, and any `uses` you intend to
+  declare.
+
+### Existing-install checklist (custom overlays)
+
+`deploy/base` ships all of these; an operator on a custom overlay that does
+not layer on `deploy/base` must add each. The gateway route is needed by
+capabilities AND by tool Jobs that declare `uses.llm`; without it the nested
+call cannot connect (the rest of the install is unaffected).
+
+1. **Catalog entry** `kubeclaw-gateway` in the `broker-catalog` ConfigMap
+   (copy from `deploy/base/broker.yaml`; shown for namespace `kubeclaw`):
+
+   ```json
+   { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003,
+     "scheme": "http", "position": "header",
+     "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } }
+   ```
+
+   In another namespace edit BOTH `host` and `ANTHROPIC_BASE_URL`. There is no
+   hot reload: `kubectl rollout restart deployment/broker -n <ns>`. Verify it
+   loaded (and the whole route works) with the check under "After you
+   upgrade".
+2. **`broker-egress` clause**: `to: podSelector app: coordinator` on TCP 9003
+   (`deploy/base/networkpolicy.yaml`). `broker-egress` previously admitted DNS
+   only, so without this clause the passthrough cannot connect.
+3. **Coordinator Service**: a `gateway` port 9003 -> targetPort 9003
+   (`deploy/base/coordinator.yaml`).
+4. **Coordinator container**: `containerPort: 9003` (name `gateway`) and env
+   `KUBECLAW_GATEWAY_BIND=0.0.0.0:9003`.
+5. **NetworkPolicy `coordinator-gateway-ingress`** (`deploy/base/coordinator.yaml`).
+   The coordinator previously had no ingress policy; adding any ingress policy
+   default-denies everything unlisted, so the policy restates 9000/9001/9002
+   (any source, unchanged) and admits 9003 only from `app: broker`.
+
+### After you upgrade
+
+- [ ] **Migration NOTICE lines.** Migrations run at coordinator startup
+  (`kubeclaw-coordinator.rs`, `run_migrations`); each role that received the
+  D9 grant logs `D9: granted invoke llm:messages to role <name>` (a
+  `sqlx::postgres::notice` line in `kubectl logs deploy/coordinator`, and in
+  the Postgres server log). Review with `kubeclaw-admin role get <name>`.
+- [ ] **Coordinator Ready**: `kubectl rollout status deployment/coordinator
+  -n <ns>`. Its log contains `workload gateway listening`.
+- [ ] **Gateway reachable through the broker route.** From a pod that can
+  reach the broker (a workload pod, or `kubectl run` with the right labels):
+  `curl -si -X POST http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway/v1/messages
+  -d '{}'` must return `401` with an `authentication_error` body
+  (`no_token: a delegation token is required ...`). A broker error or timeout
+  instead means the catalog entry, `broker-egress` clause or ingress policy is
+  missing or wrong.
+- [ ] **Look for D0 denials**: `kubeclaw-admin audit authz --verdict deny
+  --since <upgrade time>`; rows whose `resource` starts `credential:` are
+  users who lost a tool. Grant the credential where intended.
+
+### Gateway bind failure
+
+If `KUBECLAW_GATEWAY_BIND` cannot be bound the coordinator aborts startup
+(it does not run without its gateway). Symptom: coordinator
+`CrashLoopBackOff`; the log shows `Error: binding workload gateway listener
+on 0.0.0.0:9003` followed by `Address already in use (os error 98)`
+(`kubeclaw-coordinator.rs`, the `TcpListener::bind` at the gateway). Remedies:
+free port 9003 (a sidecar or `hostNetwork` pod often holds it) or set
+`KUBECLAW_GATEWAY_BIND` to a free address, and point the Service
+`targetPort`, `containerPort` and the catalog entry's `port` at it.
+
+### D9 details
+
+Migration 0025 grants `invoke llm:messages` to every role that has any
+`tool:`/`capability:` invoke, logging one NOTICE per role. Operators can revoke
+it per role (`role get`, then `role put` without it). The default, empty
+`unverified-ceiling` role is not seeded, so nested LLM from `verification:
+none` channels is denied by default.
+
+- If you had **widened** `unverified-ceiling` with any `tool:`/`capability:`
+  invoke, it is seeded too, and unverified channels can now spend nested LLM
+  calls. Revoke: `kubeclaw-admin role get unverified-ceiling`, remove the
+  `llm:messages` permission, `kubeclaw-admin role put unverified-ceiling
+  --file <edited.json>`.
 
 ### Operator reference
 
@@ -469,12 +575,13 @@ notes before rolling this out.
    Deleting the capability retires `svc:<cap>` (epoch bump, disable, direct
    role bindings deleted), so a re-registered capability of the same name
    inherits neither tokens nor grants.
-2. **Grants for a service principal.** It has no grants by default. Give it
-   what it needs exactly as for a human, but bind it directly:
-   `kubeclaw-admin role put <role> --file ...` then `kubeclaw-admin binding
-   create --role <role> --subject-kind user --subject svc:<cap>`. It ships
-   with default 60/h `llm_call` and `tool_invocation` buckets (ensured on
-   every mint/rotate, never overwriting values you tuned).
+2. **Grants for a service principal.** It has NO grants by default. Give it
+   what it needs as for a human, bound directly: `kubeclaw-admin role put
+   <role> --file ...` then `kubeclaw-admin binding create --role <role>
+   --subject-kind user --subject svc:<cap>`. It needs `invoke llm:messages`
+   and any `capability:<Y>` it calls. It ships with default 60/h `llm_call`
+   and `tool_invocation` buckets (ensured on every mint/rotate, never
+   overwriting values you tuned).
 3. **Gateway settings** (coordinator environment):
 
    | Env var | Default |
@@ -494,6 +601,8 @@ notes before rolling this out.
    capped by `unverified-ceiling` (§11), so nested LLM from such a channel is
    denied until you add `invoke llm:messages` to that role. This is the
    expected, fail-closed default.
+6. **Diagnosing denials**: see "Diagnosing a refusal" in
+   `docs/capability-author-guide.md`.
 
 Third-party authors: see `docs/capability-author-guide.md`.
 
