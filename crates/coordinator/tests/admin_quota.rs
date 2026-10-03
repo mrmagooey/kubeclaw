@@ -963,3 +963,37 @@ async fn concurrent_puts_of_a_brand_new_bucket_all_succeed_and_leave_exactly_one
         );
     }
 }
+
+#[tokio::test]
+async fn put_quota_accepts_llm_call_and_a_bogus_kind_is_400() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:quota").await;
+    seed_local_user(&pool, "alice", "alice password 123").await;
+    let addr = spawn_admin_server(pool.clone(), Catalog { entries: vec![] }).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let put = |kind: &'static str| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            client
+                .put(format!("http://{addr}/admin/quota"))
+                .bearer_auth(token)
+                .json(&json!({"subject": {"user": "alice"}, "kind": kind, "capacity": 5.0, "refill_per_second": 0.1}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert!(
+        put("llm_call").await.is_success(),
+        "llm_call must be an accepted kind"
+    );
+    assert_eq!(
+        put("bogus_kind").await,
+        400,
+        "an unknown kind stays 400 (positive control for the line above)"
+    );
+}

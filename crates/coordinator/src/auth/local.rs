@@ -55,11 +55,12 @@ impl Authenticator for LocalAuthenticator {
             anyhow::bail!("local authenticator does not accept this credential type");
         };
 
-        let row: Option<(uuid::Uuid, Option<String>, String)> =
-            sqlx::query_as(r#"SELECT id, password_hash, status FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row: Option<(uuid::Uuid, Option<String>, String, String)> = sqlx::query_as(
+            r#"SELECT id, password_hash, status, kind FROM "user" WHERE username = $1"#,
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
 
         // An unknown user -- or one with no password set -- still pays the
         // full argon2 verification, against a fixed dummy hash. See
@@ -68,7 +69,9 @@ impl Authenticator for LocalAuthenticator {
         // oracle. `user_id` stays `None` so the result cannot be a match no
         // matter what the comparison below returns.
         let (user_id, hash, status) = match row {
-            Some((id, Some(hash), status)) => (Some(id), hash, status),
+            // A service principal never password-logs-in, even if a hash were
+            // somehow planted: it takes the dummy-hash path like "no password".
+            Some((id, Some(hash), status, kind)) if kind == "human" => (Some(id), hash, status),
             _ => (None, dummy_hash().to_string(), String::new()),
         };
 

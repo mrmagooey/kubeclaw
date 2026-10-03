@@ -325,6 +325,7 @@ async fn spawn_server<L: kubeclaw_coordinator::LlmProvider + 'static>(
         capability_token_ttl: std::time::Duration::from_secs(60),
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        live_turns: Default::default(),
         oidc,
         matrix: None,
         signed_webhook: None,

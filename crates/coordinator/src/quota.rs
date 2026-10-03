@@ -12,6 +12,7 @@ pub enum QuotaKind {
     ToolInvocation,
     ScheduleCreate,
     ScheduleFire,
+    LlmCall,
 }
 
 impl QuotaKind {
@@ -21,13 +22,15 @@ impl QuotaKind {
             QuotaKind::ToolInvocation => "tool_invocation",
             QuotaKind::ScheduleCreate => "schedule_create",
             QuotaKind::ScheduleFire => "schedule_fire",
+            QuotaKind::LlmCall => "llm_call",
         }
     }
 
     /// The admin surface's own reverse of `as_str` (S3-T1, quota
     /// administration): every string `quota_bucket.kind`'s CHECK constraint
-    /// accepts (`0007_quota_kind_schedule.sql`), so an operator can
-    /// provision a bucket for any of the four kinds this process actually
+    /// accepts (`0007_quota_kind_schedule.sql`, widened by
+    /// `0025_workload_gateway.sql`), so an operator can
+    /// provision a bucket for any of the five kinds this process actually
     /// consumes (`turn/mod.rs`, `schedule/mod.rs`), not just the two named
     /// in the original M2a spec text. `None` for anything else -- the admin
     /// route maps that to 400, never silently falling back to a default
@@ -38,6 +41,7 @@ impl QuotaKind {
             "tool_invocation" => Some(QuotaKind::ToolInvocation),
             "schedule_create" => Some(QuotaKind::ScheduleCreate),
             "schedule_fire" => Some(QuotaKind::ScheduleFire),
+            "llm_call" => Some(QuotaKind::LlmCall),
             _ => None,
         }
     }
@@ -269,6 +273,31 @@ pub enum PutBucketOutcome {
     Updated,
 }
 
+/// Insert-if-absent for a principal's bucket: creates it full with the given
+/// values, and NEVER touches an existing row (operator-tuned values survive).
+/// Race-safe on its own (`ON CONFLICT DO NOTHING` against the partial unique
+/// index). Returns whether a row was inserted.
+pub async fn ensure_principal_bucket(
+    pool: &PgPool,
+    principal: uuid::Uuid,
+    kind: QuotaKind,
+    capacity: f64,
+    refill_per_second: f64,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) \
+         VALUES ($1, $2, $3::float8::numeric, $3::float8::numeric, $4::float8::numeric) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(principal)
+    .bind(kind.as_str())
+    .bind(capacity)
+    .bind(refill_per_second)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// Upserts a bucket (S3-T1, PROJECT-STATE risk 50): on insert, `tokens`
 /// starts at `capacity` (a freshly provisioned bucket is full, not empty);
 /// on update, existing `tokens` is clamped to `min(tokens, capacity)` so
@@ -464,6 +493,15 @@ pub async fn list_buckets(pool: &PgPool) -> anyhow::Result<Vec<QuotaBucketRow>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_call_round_trips_through_as_str_and_parse() {
+        assert_eq!(QuotaKind::LlmCall.as_str(), "llm_call");
+        assert_eq!(QuotaKind::parse("llm_call"), Some(QuotaKind::LlmCall));
+        // positive control: the pre-existing kinds still round-trip
+        assert_eq!(QuotaKind::parse("llm_turn"), Some(QuotaKind::LlmTurn));
+        assert_eq!(QuotaKind::parse("nope"), None);
+    }
 
     #[test]
     fn quota_kind_parse_round_trips_every_variant_and_rejects_unknown_strings() {

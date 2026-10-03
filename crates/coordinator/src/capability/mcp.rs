@@ -18,7 +18,7 @@ use std::time::Duration;
 /// MCP protocol version this client speaks in `initialize`. Not
 /// negotiated — the brief pins one version, and negotiating a range is
 /// exactly the kind of scope this task's minimal subset skips.
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 
@@ -72,6 +72,7 @@ impl HttpMcpClient {
         method: &str,
         params: serde_json::Value,
         session_id: Option<&str>,
+        delegation: Option<&str>,
     ) -> anyhow::Result<(serde_json::Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = serde_json::json!({
@@ -91,6 +92,13 @@ impl HttpMcpClient {
             .json(&body);
         if let Some(sid) = session_id {
             req = req.header(MCP_SESSION_HEADER, sid);
+        }
+        if let Some(d) = delegation {
+            // Sensitive: a bearer-equivalent token must not appear in debug output.
+            let mut v = reqwest::header::HeaderValue::from_str(d)
+                .map_err(|e| anyhow::anyhow!("invalid delegation header value: {e}"))?;
+            v.set_sensitive(true);
+            req = req.header("x-kubeclaw-delegation", v);
         }
 
         let resp = req
@@ -193,7 +201,7 @@ impl HttpMcpClient {
             },
         });
         let (_result, session_id) = self
-            .send(endpoint, token, "initialize", params, None)
+            .send(endpoint, token, "initialize", params, None, None)
             .await?;
         Ok(session_id)
     }
@@ -231,6 +239,7 @@ impl CapabilityClient for HttpMcpClient {
                 "tools/list",
                 serde_json::json!({}),
                 session_id.as_deref(),
+                None,
             )
             .await?;
 
@@ -275,11 +284,19 @@ impl CapabilityClient for HttpMcpClient {
         token: &str,
         tool: &str,
         arguments: serde_json::Value,
+        delegation: Option<&str>,
     ) -> anyhow::Result<CallResult> {
         let session_id = self.initialize(endpoint, token).await?;
         let params = serde_json::json!({ "name": tool, "arguments": arguments });
         let (result, _session_id) = self
-            .send(endpoint, token, "tools/call", params, session_id.as_deref())
+            .send(
+                endpoint,
+                token,
+                "tools/call",
+                params,
+                session_id.as_deref(),
+                delegation,
+            )
             .await?;
 
         let content = result

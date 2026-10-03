@@ -1,0 +1,290 @@
+# Using the LLM and other capabilities from a capability or tool
+
+Audience: authors of capabilities (MCP servers the coordinator dials) and tool
+images (OCI Jobs). Authority: `docs/specs/2026-10-02-v2-capability-composition.md`
+(§6, §13 C10). It covers LLM calls (`POST /v1/messages`) and calling other
+capabilities through the aggregated `/mcp` endpoint (section 5a).
+
+## How it works
+
+Your workload never holds an LLM credential. The coordinator mints a
+short-lived **delegation token** for the call and your workload presents it to
+the coordinator's *workload gateway* through the broker's `kubeclaw-gateway`
+route. The gateway acts with the **intersection** of the invoking user's grants
+and what your manifest declares in `uses`, charges the user's quota, and
+forwards to the model.
+
+## 1. Declare `uses`
+
+Add the optional `uses` property to your tool or capability manifest (absent
+means nothing is declared):
+
+```json
+"uses": { "llm": true, "capabilities": ["other_capability"] }
+```
+
+- `llm`: boolean, allows `POST /v1/messages`.
+- `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
+  at `put` time, must not be your own name and must not be a reserved name
+  (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). (Calling them is cycle 2.)
+- A tool with `uses.llm` must not declare a credential whose catalog entry
+  sets a `base_url_envs` key that the gateway entry also sets (for example
+  `ANTHROPIC_BASE_URL`); `put` refuses it with 400 naming the key.
+- At run time ANY tool (not only `uses.llm` ones) whose resolved
+  `base_url_envs` would set `ANTHROPIC_API_KEY` is refused (`tool_job_failed`),
+  since that name is reserved for the token.
+
+`uses` changes only through a re-`put`. Operators review it at registration:
+declaring `uses` asks for spend authority.
+
+## 2. In-turn, in a capability
+
+The coordinator adds the header `x-kubeclaw-delegation: <token>` to the
+`tools/call` request (and to hook calls) when your manifest's `uses` is
+non-empty. It is not sent on `initialize` or `tools/list`.
+
+- Read it from the inbound request and use it as the gateway credential.
+- Never log it and never persist it; it dies with the turn.
+- Do not cache it across calls.
+
+**Where the gateway URL comes from.** A capability Deployment is NOT given
+`ANTHROPIC_BASE_URL` (only tool Jobs are). The operator must supply the gateway
+route in the capability's own configuration:
+`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway`. The reference
+reads `KUBECLAW_BROKER_URL` and appends `/kubeclaw-gateway`
+(`reference/capability-summarise/src/main.rs`, `Config::from_env`, with an
+optional `KUBECLAW_GATEWAY_URL` override).
+
+**Minimal request** (what the reference sends,
+`reference/capability-summarise/src/main.rs`, `summarise`):
+
+```
+POST {gateway_url}/v1/messages
+x-api-key: <the inbound x-kubeclaw-delegation value>
+anthropic-version: 2023-06-01
+content-type: application/json
+
+{"model": "<an allowed model>", "max_tokens": 64,
+ "messages": [{"role": "user", "content": "..."}]}
+```
+
+**Verified example (Rust/axum).** `reference/capability-summarise` reads the
+header and calls the gateway with a plain HTTP client configured with only a
+base URL and an API key (its `delegation_header` function plus the wiremock
+tests are the conformance fixture):
+
+```rust
+fn delegation_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-kubeclaw-delegation")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+```
+
+See `reference/capability-summarise/src/main.rs`.
+
+**Other languages.** This repository pins no TypeScript, Python or `rmcp` MCP
+SDK version and has no conformance fixture for them, so no snippets are given.
+The wire contract is all you need: the header is `x-kubeclaw-delegation`,
+case-insensitive as for any HTTP header, and its value is the opaque token.
+Consult your MCP SDK's documentation for reading request headers inside a tool
+handler.
+
+## 3. Calling the gateway with a stock SDK
+
+A stock Anthropic SDK needs only two settings:
+
+- `base_url`: the value of `ANTHROPIC_BASE_URL`, i.e. the broker's
+  `kubeclaw-gateway` route (for example
+  `http://broker.<namespace>.svc.cluster.local:8443/kubeclaw-gateway`). The SDK
+  appends `/v1/messages`.
+- `api_key`: the delegation token. The SDK sends it as `x-api-key`; the gateway
+  also accepts `x-kubeclaw-delegation`. `Authorization: Bearer` is **not** read.
+
+No custom client code is required. Set `max_tokens` (the gateway refuses a
+missing value or one above its cap) and use a model from the install's
+allow-list.
+
+## 4. In a tool Job
+
+When the tool's `uses.llm` is true the Job gets `ANTHROPIC_API_KEY` (the
+token, injected from a Secret key reference, never a literal) and
+`ANTHROPIC_BASE_URL` automatically, so a stock SDK with its default constructor
+just works. The token is also available as a file at
+`/var/run/kubeclaw/delegation` (the canonical channel; a tool with a non-empty
+`uses` that is not `llm` gets only the file). The token is valid for the tool's
+timeout plus a small slack.
+
+## 5. Background work (service mode)
+
+For calls outside any turn, ask the operator for a service token:
+`kubeclaw-admin capability service-token mint|rotate <capability>`. Store it as
+a Secret, mount it into your Deployment and present it exactly like a turn
+token (`x-api-key` or `x-kubeclaw-delegation`).
+
+- The principal is `svc:<capability>` and it starts with **no grants**. The
+  operator must bind `invoke llm:messages` and any `capability:<Y>` you call
+  (otherwise every call is 403 `not_permitted`). It has default 60/h
+  `llm_call` and `tool_invocation` buckets.
+- Your manifest's `uses` still applies: anything not declared is refused even
+  if the principal is granted it.
+- There is no turn, so there is no `turn_ended`. After `rotate`, older tokens
+  get 401 `token_revoked`; if the operator disables `svc:<cap>` you get 403
+  `principal_disabled`; deleting the capability retires the principal.
+- Tokens expire (default 30 days, 90 maximum) and then return 401; ask the
+  operator to re-mint or rotate and redeploy the Secret.
+- In service mode the identity token sent to callee capabilities has empty
+  `channel_instance` and `conversation_ref`.
+
+## 5a. Calling other capabilities through `/mcp`
+
+List the capabilities you call in `uses.capabilities`. Then speak MCP
+streamable-HTTP by POSTing to `<gateway route>/mcp`, where `<gateway route>`
+is the operator-supplied broker route to the workload gateway (for example
+`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway`, giving
+`http://broker.<ns>.svc.cluster.local:8443/kubeclaw-gateway/mcp`). A capability
+reads the route from its own configuration; see "Where the gateway URL comes
+from" in section 2. Present the token in
+`x-kubeclaw-delegation` (or `x-api-key`). The endpoint is stateless: `POST`
+only (`GET` is 405), one JSON-RPC object per request, no session ids.
+
+- Methods: `initialize`, `ping`, `notifications/*` (202), `tools/list`,
+  `tools/call`. Anything else is a JSON-RPC `-32601`.
+- Naming: a tool is `<Y>__<tool>` (double underscore; `/` is not used), where
+  `Y` is a capability in your `uses.capabilities`. `tools/list` returns only
+  capabilities that are both declared and permitted for the invoking user;
+  it is not charged against quota or the nested budget. `kubeclaw/` hook names
+  are never listed. A name that matches more than one declared prefix is
+  refused 400 `ambiguous tool name`.
+- Each `tools/call` is checked against your `uses`, the user's grants (and the
+  channel ceiling in turn mode), the turn's nested-call budget (shared with
+  `/v1/messages`) and the `tool_invocation` quota of the charged principal.
+- `initialize` echoes the protocol version you ask for when it is one of
+  `2025-06-18`, `2025-03-26`, `2024-11-05` (otherwise `2025-06-18`) and
+  returns `capabilities: {"tools": {}}` and `serverInfo` `kubeclaw-gateway`.
+  Calling it is optional; the gateway keeps no session.
+- What the callee receives: a fresh identity token for the CHARGED principal
+  (in service mode its `channel_instance` and `conversation_ref` are empty),
+  and `x-kubeclaw-delegation` only if the callee itself declares `uses`; that
+  child token's lifetime ends exactly when yours does. A callee must verify
+  the identity token it is sent; see "Verifying the identity token" below.
+  A chain only continues if each intermediate capability itself declares
+  `uses.capabilities`: no `uses`, no delegation token to forward.
+- Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
+  (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
+  the callee is dialled).
+- Limits: each request has a 35 s deadline (504 `timeout_error`); callee
+  responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
+  back as a normal result with `isError: true` and a fixed message; the
+  callee's own error text is not relayed. Duplicate keys in the request object
+  or in `params` are 400.
+
+Refusals use the same HTTP error shape as section 6: 400 for an unknown tool
+name or an ambiguous one; 403 `not_declared` (a registered capability you did
+not declare), `not_permitted`, `hook_not_callable`, `target_unknown`,
+`depth_exceeded`; 429 for quota or the nested budget.
+
+**Worked example** (what `reference/capability-summarise` `summarise_via_echo`
+sends; `x-kubeclaw-delegation` is the inbound token):
+
+```
+POST <gateway route>/mcp
+content-type: application/json
+accept: application/json
+x-kubeclaw-delegation: <inbound token>
+
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+```
+```
+{"jsonrpc":"2.0","id":1,"result":{"tools":[
+  {"name":"echo__echo","description":"...","inputSchema":{"type":"object"}}]}}
+```
+```
+{"jsonrpc":"2.0","id":1,"method":"tools/call",
+ "params":{"name":"echo__echo","arguments":{"text":"hello"}}}
+```
+```
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello (verified principal: <uuid>)"}],"isError":false}}
+```
+
+**How to read a reply**, in this order: (1) the HTTP status; a gateway refusal
+is 4xx/5xx in the Anthropic error shape of section 6, and there is no JSON-RPC
+body to read. (2) A JSON-RPC `error` object (for example `-32601` for an
+unknown method). (3) `result.isError`: true means the callee failed; the text
+is fixed and the callee's own error is not relayed.
+
+A verified example is `reference/capability-summarise` (tool
+`summarise_via_echo`), which calls `capability-echo` through `/mcp`.
+
+## 5b. Verifying the identity token
+
+Every request the coordinator or gateway sends your capability carries
+`Authorization: Bearer <identity token>`. Verify it before doing any work and
+before calling the gateway; reject the request if it fails. The verified
+pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
+`fetch_keys`, `verify_with_refresh`).
+
+- **Keys.** `GET {broker_url}/keys` (unauthenticated; the keys are public)
+  returns JSON `{"verifying_keys": {"<kid>": "<base64url Ed25519 public key,
+  no padding>"}}`. Fetch it at startup and cache it.
+- **Token.** A JWT signed with EdDSA whose header names the `kid`. Verify
+  the signature against that key, that it has not expired (no clock-skew
+  leeway), that its type claim marks it an identity token, and that `aud`
+  equals your own registered capability name
+  (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
+- **Claims you get:** `principal` (the charged principal's UUID; that principal's username is the
+  user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
+  last two are empty strings in service mode, including calls that arrive
+  through `/mcp` from a service-mode caller.
+- **Rotation.** On any verification failure (typically an unknown `kid`
+  after the broker rotated keys), refresh the key set once and retry once
+  before rejecting. A token that still fails against fresh keys is rejected.
+
+## 6. What to expect
+
+All refusals have the Anthropic error shape
+`{"type":"error","error":{"type":T,"message":M}}`. Upstream model errors pass
+through verbatim.
+
+| Status | Meaning |
+|---|---|
+| 401 `authentication_error` | no or invalid token; `turn_ended` after the turn ends (do not cache the token); `token_revoked` |
+| 403 `permission_error` | anything undeclared in `uses`, not permitted for the **user** (a capability that declares `uses` still fails for a user who cannot use the target; the user needs `invoke llm:messages`), depth exceeded, disabled principal, unknown target, a `/mcp` hook name (`hook_not_callable`) |
+| 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
+| 408 `request_timeout` | the body was not fully received within 30 s |
+| 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400) |
+| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's nested-call budget used up, or the gateway's concurrency cap |
+| 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline, which covers the whole request after the 30 s body-read window |
+
+## 7. Diagnosing a refusal
+
+403 `permission_error` messages are fixed strings that name the reason code but
+not the principal or resource; the audit row has the detail. The operator reads
+the authorization audit with
+`kubeclaw-admin audit authz --verdict deny [--user <username>] [--resource
+llm:messages] [--since <RFC3339>]` (needs `admin:audit`); each row carries the
+`reason` and, for gateway calls, `via` (`capability:<name>` or `tool:<name>`).
+Common causes:
+
+| Symptom | Cause and fix |
+|---|---|
+| 403 `not_declared` | the manifest lacks `uses` (or the target): re-`put` the manifest with `uses` |
+| 403 `not_permitted` on `llm:messages` | the **user** (or `svc:<cap>`) lacks `invoke llm:messages`: grant it in a role they hold |
+| 403 for a user on a `verification: none` channel | the unverified-ceiling role lacks `invoke llm:messages`: add it deliberately, or use a verified channel |
+| 400 model not allowed | the model is not in `KUBECLAW_GATEWAY_ALLOWED_MODELS` |
+| 400 `max_tokens` | missing, or above `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` (default 8192) |
+| 429 `nested_budget_exceeded` | the turn used its `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` budget |
+| 429 quota | the principal's or channel instance's `llm_call` bucket is empty; honour `retry-after` |
+| 403 `depth_exceeded` | call chain deeper than `KUBECLAW_GATEWAY_MAX_DEPTH` |
+| 403 `not_declared` on `/mcp` | a registered capability that is not in the caller's `uses.capabilities`: add it (audit `--resource capability:<Y>`) |
+| 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
+| 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
+| 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
+| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
+
+If the coordinator cannot mint a delegation token for a call (for example an
+empty conversation reference), your capability hook or tool call is skipped or
+returns a per-call error and the turn continues (a failed `on_attachment` hook aborts the turn); code defensively for a missing header.
+The same per-path posture applies to the identity token sent to callees: a mint failure skips a fail-open hook, aborts the turn for `on_attachment`, gives a tool call a per-call `isError` result, and omits that capability from tool listing (with a warning in the coordinator log).

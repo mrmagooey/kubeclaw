@@ -51,6 +51,7 @@ pub(crate) struct AuditRowResponse {
     verdict: String,
     reason: String,
     turn_id: Option<String>,
+    via: Option<String>,
     created_at: String,
 }
 
@@ -64,6 +65,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
             verdict: row.verdict,
             reason: row.reason,
             turn_id: row.turn_id,
+            via: row.via,
             created_at: row.created_at.to_rfc3339(),
         }
     }

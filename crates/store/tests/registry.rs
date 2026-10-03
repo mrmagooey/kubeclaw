@@ -8,7 +8,7 @@ use kubeclaw_store::registry::{
     list_tools, put_capability, put_channel, put_channel_instance, put_tool,
     rotate_channel_instance_credential, CapabilityManifest, ChannelInstance,
     ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutOutcome,
-    ScheduleInUse, ToolManifest, TypeChanged,
+    ScheduleInUse, ToolManifest, TypeChanged, Uses,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -46,6 +46,7 @@ const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 
 fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
     ToolManifest {
+        uses: Default::default(),
         name: name.to_string(),
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
         description: "a test tool".to_string(),
@@ -122,6 +123,7 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
 
 fn a_capability(name: &str) -> CapabilityManifest {
     CapabilityManifest {
+        uses: Default::default(),
         name: name.to_string(),
         image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
         endpoint: "http://capability-echo:8080/mcp".to_string(),
@@ -343,6 +345,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
     for creds in &credential_sets {
         let pool = pool.clone();
         let m = ToolManifest {
+            uses: Default::default(),
             name: name.to_string(),
             image: format!("ghcr.io/kubeclaw/{name}@sha256:{REAL_DIGEST}"),
             description: "a concurrently-written test tool".to_string(),
@@ -787,4 +790,61 @@ async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
         let got = get_channel_instance(&pool, id).await.unwrap().unwrap();
         assert_eq!(got.verification_credential, None);
     }
+}
+
+#[tokio::test]
+async fn malformed_uses_jsonb_reads_as_empty_while_a_sibling_keeps_its_uses() {
+    let (pool, _c) = test_pool().await;
+    let declared = Uses {
+        llm: true,
+        capabilities: vec!["x".to_string()],
+    };
+    for (n, u) in [("good", declared.clone()), ("bad", declared.clone())] {
+        let mut t = a_tool(n, vec![]);
+        t.uses = u.clone();
+        put_tool(&pool, &t).await.unwrap();
+        let mut c = a_capability(n);
+        c.uses = u;
+        put_capability(&pool, &c).await.unwrap();
+    }
+    sqlx::query("UPDATE tool_manifest SET uses = '\"garbage\"'::jsonb WHERE name = 'bad'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE capability_manifest SET uses = '\"garbage\"'::jsonb WHERE name = 'bad'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_tool(&pool, "good").await.unwrap().unwrap().uses,
+        declared
+    );
+    assert_eq!(
+        get_tool(&pool, "bad").await.unwrap().unwrap().uses,
+        Uses::default()
+    );
+    assert_eq!(
+        get_capability(&pool, "good").await.unwrap().unwrap().uses,
+        declared
+    );
+    assert_eq!(
+        get_capability(&pool, "bad").await.unwrap().unwrap().uses,
+        Uses::default()
+    );
+    // Turn-loop loader: same behaviour, and the declared uses round-trip.
+    let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool)
+        .await
+        .unwrap();
+    let uses_of = |n: &str| rows.iter().find(|r| r.name == n).unwrap().uses.clone();
+    assert_eq!(uses_of("good"), declared);
+    assert_eq!(uses_of("bad"), Uses::default());
+    // Default control: a manifest stored with no uses loads as default.
+    put_capability(&pool, &a_capability("plain")).await.unwrap();
+    let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().find(|r| r.name == "plain").unwrap().uses,
+        Uses::default()
+    );
 }

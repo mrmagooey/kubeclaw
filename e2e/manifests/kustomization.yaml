@@ -6,6 +6,7 @@ resources:
   - dex.yaml
   - conduit.yaml
   - capability-echo.yaml
+  - capability-summarise.yaml
   - channel-web.yaml
   - fake-public-dns.yaml
 patches:

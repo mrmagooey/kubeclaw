@@ -5,6 +5,8 @@
 //! of whatever the JSON Schema also happens to catch.
 
 use kubeclaw_broker::{Catalog, Destination};
+use kubeclaw_proto::GATEWAY_CATALOG_ID;
+use kubeclaw_store::registry::Uses;
 
 /// Names/types reserved for the coordinator's own namespace. Ruling
 /// (docs/plans/2026-09-24-v2-registry-manifests.md): the manifest name
@@ -30,6 +32,56 @@ pub fn unknown_credential_ids(credentials: &[String], catalog: &Catalog) -> Vec<
         .filter(|id| !catalog.entries.iter().any(|e| &e.id == *id))
         .cloned()
         .collect()
+}
+
+/// Spec §4.2, the pure half of `uses` validation: the list must not name the
+/// manifest's own name (self-use) or any reserved name. Returns one message
+/// per offending entry; empty means valid. The DB half (referenced
+/// capability is registered) lives in `registry_routes.rs`.
+pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
+    let mut errs = Vec::new();
+    for name in &uses.capabilities {
+        if name == own_name {
+            errs.push(format!(
+                "uses.capabilities names the manifest's own name {name:?}"
+            ));
+        }
+        if is_reserved_name(name) {
+            errs.push(format!(
+                "uses.capabilities names {name:?}, which uses the reserved 'kubeclaw' namespace"
+            ));
+        }
+    }
+    errs
+}
+
+/// Spec §4.2 (tools only): when `uses.llm` is true, a declared credential's
+/// `base_url_envs` must not set an env var the `kubeclaw-gateway` entry also
+/// sets -- `resolve_base_url_envs` folds both into one map, so a collision
+/// would silently pick one. Returns the colliding keys (sorted, deduped).
+/// No `kubeclaw-gateway` entry at all returns empty: that is a call-time
+/// failure (`tool_job_failed`), not a registration error.
+pub fn gateway_env_collisions(
+    credentials: &[String],
+    uses: &Uses,
+    catalog: &Catalog,
+) -> Vec<String> {
+    if !uses.llm {
+        return Vec::new();
+    }
+    let Some(gateway) = catalog.entries.iter().find(|e| e.id == GATEWAY_CATALOG_ID) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = credentials
+        .iter()
+        .filter_map(|id| catalog.entries.iter().find(|e| &e.id == id))
+        .flat_map(|e| e.base_url_envs.keys())
+        .filter(|k| gateway.base_url_envs.contains_key(*k))
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// T13(i), first gate: every credential id a tool/capability manifest
@@ -276,6 +328,84 @@ pub fn audit_limit(limit: Option<i64>) -> Result<i64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uses(llm: bool, caps: &[&str]) -> Uses {
+        Uses {
+            llm,
+            capabilities: caps.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn uses_name_errors_flags_self_use_and_reserved_names_each_with_a_clean_control() {
+        assert!(
+            uses_name_errors("summarise", &uses(true, &["echo", "rag"])).is_empty(),
+            "positive control"
+        );
+        assert_eq!(
+            uses_name_errors("echo", &uses(false, &["echo"])).len(),
+            1,
+            "self-use"
+        );
+        let reserved = uses_name_errors(
+            "summarise",
+            &uses(false, &["kubeclaw_x", "kubeclaw-y", "kubeclaw"]),
+        );
+        assert_eq!(
+            reserved.len(),
+            3,
+            "kubeclaw / kubeclaw_* / kubeclaw-* are all reserved: {reserved:?}"
+        );
+    }
+
+    #[test]
+    fn gateway_env_collisions_name_the_shared_key_only_when_llm_is_used() {
+        use kubeclaw_broker::{CatalogEntry, CredentialPosition};
+        let entry = |id: &str, envs: &[(&str, &str)]| CatalogEntry {
+            websocket: false,
+            id: id.to_string(),
+            destination: Destination::Host {
+                host: "x.svc.cluster.local".into(),
+                port: 80,
+            },
+            scheme: Default::default(),
+            position: CredentialPosition::Header,
+            base_url_envs: envs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            credential_ref: None,
+        };
+        let catalog = Catalog {
+            entries: vec![
+                entry(
+                    GATEWAY_CATALOG_ID,
+                    &[("ANTHROPIC_BASE_URL", "http://b/kubeclaw-gateway")],
+                ),
+                entry("anthropic", &[("ANTHROPIC_BASE_URL", "http://b/anthropic")]),
+                entry("other", &[("OTHER_BASE_URL", "http://b/other")]),
+            ],
+        };
+        let creds = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            gateway_env_collisions(&creds(&["anthropic"]), &uses(true, &[]), &catalog),
+            vec!["ANTHROPIC_BASE_URL".to_string()]
+        );
+        assert!(
+            gateway_env_collisions(&creds(&["anthropic"]), &uses(false, &[]), &catalog).is_empty(),
+            "uses.llm=false: no collision"
+        );
+        assert!(
+            gateway_env_collisions(&creds(&["other"]), &uses(true, &[]), &catalog).is_empty(),
+            "different key: no collision"
+        );
+        let no_gw = Catalog {
+            entries: vec![entry("anthropic", &[("ANTHROPIC_BASE_URL", "x")])],
+        };
+        assert!(
+            gateway_env_collisions(&creds(&["anthropic"]), &uses(true, &[]), &no_gw).is_empty()
+        );
+    }
 
     #[test]
     fn is_reserved_name_rejects_the_kubeclaw_namespace_and_accepts_everything_else() {

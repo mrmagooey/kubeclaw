@@ -71,6 +71,12 @@ pub struct AppState {
     /// same "observe what really happened" style as e2e/tests/egress.rs's
     /// echo-upstream `/headers` check.
     last_headers: Arc<Mutex<Vec<(String, String)>>>,
+    /// TEST-ONLY (spec §13 C9, F7): every `POST /v1/messages` in arrival
+    /// order, `{path, headers}`, exposed via `GET /debug/calls`. A turn's own
+    /// LLM calls and a capability's nested gateway call are different
+    /// requests, so the e2e asserts before/after DELTAS of this list, never
+    /// absolute counts. Counts `/v1/messages` only.
+    calls: Arc<Mutex<Vec<Value>>>,
     /// Exact last-message texts that have already fired the
     /// `RETRY_ONCE_429` directive once -- see this module's doc comment.
     retry_once_fired: Arc<Mutex<HashSet<String>>>,
@@ -617,6 +623,12 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// TEST-ONLY: `{"count": n, "calls": [{"path", "headers": {name: value}}...]}`.
+async fn debug_calls(State(state): State<AppState>) -> Json<Value> {
+    let calls = state.calls.lock().unwrap().clone();
+    Json(json!({ "count": calls.len(), "calls": calls }))
+}
+
 async fn debug_headers(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "headers": state.last_headers.lock().unwrap().clone() }))
 }
@@ -658,6 +670,14 @@ async fn messages(
     headers: HeaderMap,
     Json(req): Json<MessagesRequest>,
 ) -> Response {
+    // TEST-ONLY call recorder (see `AppState::calls`).
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/messages",
+        "headers": headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_str().unwrap_or("<non-utf8>").to_string())))
+            .collect::<serde_json::Map<String, Value>>(),
+    }));
     *state.last_headers.lock().unwrap() = headers
         .iter()
         .map(|(k, v)| {
@@ -697,6 +717,7 @@ pub fn app() -> Router {
         .route("/v1/messages", post(messages))
         .route("/healthz", get(healthz))
         .route("/debug/headers", get(debug_headers))
+        .route("/debug/calls", get(debug_calls))
         .route("/ws-echo", get(ws_echo))
         .with_state(AppState::default())
 }
@@ -704,6 +725,54 @@ pub fn app() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn debug_calls_records_only_messages_requests_with_per_request_headers() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let get_calls = |app: Router| async move {
+            let resp = app
+                .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let post = |app: Router, key: &'static str| async move {
+            app.oneshot(
+                Request::post("/v1/messages")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", key)
+                    .body(Body::from(
+                        r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(get_calls(app.clone()).await["count"], 0);
+        assert_eq!(post(app.clone(), "first").await.status(), 200);
+        assert_eq!(get_calls(app.clone()).await["count"], 1);
+        // healthz and the debug routes never count (control for the line above)
+        app.clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(get_calls(app.clone()).await["count"], 1);
+        assert_eq!(post(app.clone(), "second").await.status(), 200);
+        let v = get_calls(app).await;
+        assert_eq!(v["count"], 2);
+        // per-request, ordered: the first call's headers are not overwritten
+        assert_eq!(v["calls"][0]["path"], "/v1/messages");
+        assert_eq!(v["calls"][0]["headers"]["x-api-key"], "first");
+        assert_eq!(v["calls"][1]["headers"]["x-api-key"], "second");
+    }
 
     fn msg(role: &str, content: Value) -> WireMessage {
         WireMessage {

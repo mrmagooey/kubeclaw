@@ -168,6 +168,7 @@ async fn authorize_does_not_honour_the_superuser_carve_out() {
             verb: Verb::Invoke,
             resource: ResourceRef("tool:x".to_string()),
             channel: None,
+            via: None,
         })
         .await
         .expect("authorize");

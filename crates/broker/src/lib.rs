@@ -26,7 +26,8 @@ pub use catalog::{
 pub use dns_filter::{is_resolver_denied, FilteringResolver, ResolverDenied};
 pub use proxy::{build_router, AppState, FileSecretStore, SecretStore, SecretValue};
 pub use token::{
-    Claims, IdentityClaims, KeyRing, VerifyingKeyRing, TYP_BROKER, TYP_IDENTITY, TYP_TUNNEL,
+    Claims, DelegationClaims, DelegationMode, IdentityClaims, KeyRing, VerifyingKeyRing,
+    GATEWAY_AUDIENCE, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY, TYP_TUNNEL,
 };
 pub use websocket::production_client_config;
 

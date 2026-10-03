@@ -359,6 +359,7 @@ async fn fire_one(
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(row.channel_instance.clone())),
+            via: None,
         })
         .await?;
     if let Decision::Deny { reason } = decision {

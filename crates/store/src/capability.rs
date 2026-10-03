@@ -14,22 +14,27 @@ pub struct CapabilityRow {
     pub name: String,
     pub endpoint: String,
     pub hooks: Vec<String>,
+    pub uses: crate::registry::Uses,
 }
 
 pub async fn load_all_capability_manifests(
     pool: &sqlx::PgPool,
 ) -> anyhow::Result<Vec<CapabilityRow>> {
-    let rows: Vec<(String, String, Vec<String>)> =
-        sqlx::query_as("SELECT name, endpoint, hooks FROM capability_manifest")
+    let rows: Vec<(String, String, Vec<String>, serde_json::Value)> =
+        sqlx::query_as("SELECT name, endpoint, hooks, uses FROM capability_manifest")
             .fetch_all(pool)
             .await?;
 
     Ok(rows
         .into_iter()
-        .map(|(name, endpoint, hooks)| CapabilityRow {
-            name,
-            endpoint,
-            hooks,
+        .map(|(name, endpoint, hooks, uses)| {
+            let uses = crate::registry::uses_from_db("capability", &name, uses);
+            CapabilityRow {
+                name,
+                endpoint,
+                hooks,
+                uses,
+            }
         })
         .collect())
 }

@@ -4,7 +4,9 @@
 //! takes an already-resolved `TurnContext` and never sees a wire message.
 
 pub mod context;
+pub(crate) mod delegation;
 pub mod hooks;
+pub mod live;
 pub mod read_message;
 pub mod tools;
 pub(crate) mod workspace;
@@ -29,7 +31,8 @@ use kubeclaw_store::PrincipalId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tools::{
-    authorize_capability, authorize_tool, visible_tool_list, BuiltinTool, ToolSource, VisibleTool,
+    authorize_capability, authorize_credential, authorize_tool, visible_tool_list, BuiltinTool,
+    ToolSource, VisibleTool,
 };
 
 /// An already-resolved turn: `conversation`, `principal`, `channel_instance`
@@ -97,6 +100,10 @@ pub struct TurnDeps {
     pub keyring: Option<KeyRing>,
     /// TTL stamped on every identity token minted for a capability call.
     pub capability_token_ttl: std::time::Duration,
+    /// The live-turn set (spec §4.7): `run_turn` registers its turn here for
+    /// its whole duration, through `on_turn_post`; the workload gateway
+    /// (shares this same `Arc`) honours a turn delegation only while live.
+    pub live_turns: Arc<live::LiveTurns>,
     pub model: String,
     /// The context window (in tokens) this turn's prompts are sized
     /// against (spec §7/§8). Replaces the old fixed `history_cap`: instead
@@ -377,6 +384,27 @@ async fn run_one_tool_call(
             })),
         },
         ToolSource::Registry(manifest) => {
+            // D0 (spec §5): refuse BEFORE any Job is created. Every declared
+            // credential is checked (so every decision is audited); any deny
+            // fails only this tool call with an isError naming the ids.
+            let mut denied_credentials: Vec<&str> = Vec::new();
+            let mut declared: Vec<&String> = manifest.credentials.iter().collect();
+            declared.sort();
+            declared.dedup(); // a duplicated id must not double-audit
+            for credential_id in declared {
+                if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
+                    denied_credentials.push(credential_id.as_str());
+                }
+            }
+            if !denied_credentials.is_empty() {
+                return Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": format!(
+                        "tool {name} is not permitted to use credential(s) {} for this principal",
+                        denied_credentials.join(", ")
+                    )}],
+                    "isError": true,
+                }));
+            }
             // A7: caps enforced BEFORE any Job is created -- a breach
             // fails only this tool call with an opaque, model-visible
             // message, never a raw `?`-propagated turn error. A
@@ -402,6 +430,32 @@ async fn run_one_tool_call(
                 turn_id: ctx.turn_id.0.clone(),
                 workspace: format!("/workspace/{}", ctx.turn_id.0),
             };
+            // Spec §4.6: a tool with a non-empty `uses` gets a delegation
+            // (TTL covers the Job's full lifetime). A mint failure fails only
+            // this call, model-visibly, with a fixed message.
+            let delegation = match deps.keyring.as_ref() {
+                Some(keyring) => match delegation::turn_delegation(
+                    keyring,
+                    ctx,
+                    format!("tool:{}", manifest.name),
+                    &manifest.uses,
+                    std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+                        + crate::jobs::k8s::TIMEOUT_SLACK,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!(error = ?e, tool = name, "minting tool delegation token failed");
+                        return Ok(serde_json::json!({
+                            "content": [{"type": "text", "text": format!(
+                                "tool {name} could not be run: delegation unavailable for this turn"
+                            )}],
+                            "isError": true,
+                        }));
+                    }
+                },
+                // No keyring: this coordinator cannot sign one, so a tool simply gets none.
+                None => None,
+            };
             // Logged here, not just propagated: an unexpected JobRunner
             // error (as opposed to a JobResult::Error/Timeout, both handled
             // above) ends the whole turn via `?` -- after the tool loop in
@@ -416,7 +470,13 @@ async fn run_one_tool_call(
             // here (Task 10) take multiple rebuild cycles to diagnose.
             let result = deps
                 .jobs
-                .run(manifest, &invocation, &ctx.principal, &attachments)
+                .run(
+                    manifest,
+                    &invocation,
+                    &ctx.principal,
+                    &attachments,
+                    delegation.as_deref(),
+                )
                 .await
                 .inspect_err(|e| {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
@@ -446,17 +506,37 @@ async fn run_one_tool_call(
             // model-supplied `arguments` -- a model-controlled principal or
             // conversation_ref here would reopen the impersonation hole
             // M2a closed.
-            let token = keyring
-                .mint_identity(
-                    &ctx.principal.0.to_string(),
-                    &ctx.channel_instance,
-                    &ctx.conversation_ref,
-                    &capability.name,
-                    deps.capability_token_ttl,
-                )
-                .inspect_err(|e| {
-                    tracing::error!(error = ?e, capability = %capability.name, "minting capability identity token failed");
-                })?;
+            let token = match capability_call_identity(
+                keyring,
+                ctx,
+                &capability.name,
+                name,
+                deps.capability_token_ttl,
+            ) {
+                Ok(t) => t,
+                Err(failed) => return Ok(failed),
+            };
+
+            // A mint failure fails only this call, model-visibly, with a
+            // fixed message (no internals) -- like the credential-deny path.
+            let delegation = match delegation::turn_delegation(
+                keyring,
+                ctx,
+                format!("capability:{}", capability.name),
+                &capability.uses,
+                crate::capability::delegation_ttl(),
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::error!(error = ?e, capability = %capability.name, "minting delegation token failed");
+                    return Ok(serde_json::json!({
+                        "content": [{"type": "text", "text": format!(
+                            "capability tool {name} could not be called: delegation unavailable for this turn"
+                        )}],
+                        "isError": true,
+                    }));
+                }
+            };
 
             // A transport error becomes an `isError` result to the model,
             // not a turn error -- the model can recover from a failed tool
@@ -464,7 +544,13 @@ async fn run_one_tool_call(
             // architecture §7.2: a capability outage must not fail the turn.
             match deps
                 .capabilities
-                .call_tool(&capability.endpoint, &token, raw_tool_name, arguments)
+                .call_tool(
+                    &capability.endpoint,
+                    &token,
+                    raw_tool_name,
+                    arguments,
+                    delegation.as_deref(),
+                )
                 .await
             {
                 Ok(result) => Ok(serde_json::json!({
@@ -481,6 +567,35 @@ async fn run_one_tool_call(
             }
         }
     }
+}
+
+/// The identity token for one capability tool call, minted from the pinned
+/// `TurnContext`. A mint failure fails only this call, model-visibly, with a fixed
+/// message (no internals), like the delegation-mint failure beside it.
+fn capability_call_identity(
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &str,
+    tool: &str,
+    ttl: std::time::Duration,
+) -> Result<String, serde_json::Value> {
+    keyring
+        .mint_identity(
+            &ctx.principal.0.to_string(),
+            &ctx.channel_instance,
+            &ctx.conversation_ref,
+            capability,
+            ttl,
+        )
+        .map_err(|e| {
+            tracing::error!(error = ?e, capability, "minting capability identity token failed");
+            serde_json::json!({
+                "content": [{"type": "text", "text": format!(
+                    "capability tool {tool} could not be called: identity unavailable for this turn"
+                )}],
+                "isError": true,
+            })
+        })
 }
 
 /// Bounds how many LLM-call/tool-call round trips a single turn may make
@@ -1232,6 +1347,23 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
+    // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
+    // (the guard drops at function end -- every exit path, incl. panic).
+    // A duplicate id (a bug upstream) is REFUSED: the gateway's liveness check is
+    // keyed by turn id alone, so a second run under the same id would pass it and
+    // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
+    // channel still gets its terminal message, with the fixed generic error.
+    let _live = match deps.live_turns.register(&ctx.turn_id.0) {
+        Ok(g) => g,
+        Err(_) => {
+            tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
+            return deps
+                .outbound
+                .send_end(&ctx.turn_id.0, "", Some(TURN_ERROR_MESSAGE.to_string()))
+                .await;
+        }
+    };
+
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a
@@ -1411,6 +1543,35 @@ pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processin
 #[cfg(test)]
 mod wire_error_tests {
     use super::*;
+
+    #[test]
+    fn capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token() {
+        let ring = KeyRing::generate("k1");
+        let ctx = TurnContext {
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        };
+        // Positive control: a sane TTL mints.
+        assert!(capability_call_identity(
+            &ring,
+            &ctx,
+            "rag",
+            "rag__echo",
+            std::time::Duration::from_secs(60)
+        )
+        .is_ok());
+        let err =
+            capability_call_identity(&ring, &ctx, "rag", "rag__echo", std::time::Duration::MAX)
+                .expect_err("an overflowing ttl cannot be minted");
+        assert_eq!(err["isError"], true);
+        assert_eq!(
+            err["content"][0]["text"],
+            "capability tool rag__echo could not be called: identity unavailable for this turn"
+        );
+    }
 
     /// A sha256 that must never appear in any wire-facing string this
     /// module produces -- every attachment-related arm below is checked

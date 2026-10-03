@@ -1,0 +1,1492 @@
+// e2e/tests/capability_composition.rs
+//
+// Capability composition (docs/specs/2026-10-02-v2-capability-composition.md §8.3):
+// a real capability (reference/capability-summarise, T2, dialled by the real
+// coordinator) calls the LLM through the workload gateway -- reached only through
+// the broker's `kubeclaw-gateway` passthrough route -- using a real delegation
+// token, against the mock LLM (reference/fake-llm). Requires a cluster from
+// `cd e2e && ./cluster-up.sh`; run with `--test-threads=1`.
+//
+// Conventions in this file:
+//   * Every count is a before/after DELTA (fake-llm's `/debug/calls`, the
+//     `authz_audit` id high-water mark): the suite is re-runnable and other
+//     suites share the fake.
+//   * The nested call is located by POSITION in the delta (a turn that calls
+//     `summarise` is exactly [turn call 1, NESTED, turn call 2], strictly
+//     sequential), never as "the last request".
+//   * Every "X did not happen" assertion has a positive control in the same test.
+//   * A turn-mode delegation is minted ONLY if the callee's live `uses` is non-empty (spec D5).
+//     So `uses` EMPTY -> summarise gets no delegation and never calls the gateway ("no
+//     delegation token on this call"); `not_declared` needs a NON-EMPTY `uses` without `llm`.
+//   * Depth-exceeded is cycle 2 (the gateway's `/mcp`): the depth test mints delegation tokens
+//     at chosen depths with the shared signing key.
+//   * capability-echo's logs carry ANSI colour codes: callee-dial counts strip them and match
+//     the bare principal UUID (`EchoWatch`): before/after deltas only. Each seed recreates the
+//     test users with a fresh UUID (DB default `gen_random_uuid()` on `INSERT ... RETURNING id`;
+//     only `svc:summarise` persists across reruns), so a seeded user has no earlier log lines; the delta still guards against any other noise.
+mod support;
+
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use base64::Engine;
+use kubeclaw_broker::KeyRing;
+use serde_json::{json, Value};
+
+use support::*;
+
+const SUMMARISE_ENDPOINT: &str =
+    "http://capability-summarise.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+/// The coordinator's `DEFAULT_MODEL` (`KUBECLAW_MODEL` is unset in the e2e manifest),
+/// which is also the gateway's default allow-list.
+const MODEL: &str = "claude-3-5-sonnet-fake";
+/// Value of `broker-credentials/anthropic-fake-key` (see e2e/tests/turn.rs).
+const FAKE_ANTHROPIC_KEY: &str = "fake-anthropic-key-e2e";
+/// Value of `broker-credentials/demo-secret-token`, stamped on `echo-credentialed` (egress.rs).
+const ECHO_REAL_SECRET: &str = "upstream-secret-abc123";
+
+fn ring() -> &'static KeyRing {
+    static RING: OnceLock<KeyRing> = OnceLock::new();
+    RING.get_or_init(|| {
+        bring_up_broker_and_coordinator()
+            .expect("failed to seed the shared signing key and bring up broker + coordinator")
+    })
+}
+
+/// Brings the broker + coordinator up FIRST (`ring()` seeds `broker-signing-key`; until then the
+/// broker sits in ContainerCreating, capability-summarise cannot fetch `/keys` and fails its
+/// startup probe), then waits for capability-summarise. If it is already in CrashLoopBackOff from
+/// those failed probes, one `rollout restart` resets the backoff.
+fn summarise_ready() -> Result<()> {
+    let _ = ring();
+    if wait_for_deployment("capability-summarise", Duration::from_secs(120))
+        == RolloutOutcome::Ready
+    {
+        return Ok(());
+    }
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/capability-summarise",
+    ])
+    .context("restarting deployment/capability-summarise")?;
+    if wait_for_deployment("capability-summarise", Duration::from_secs(120))
+        == RolloutOutcome::Ready
+    {
+        return Ok(());
+    }
+    let describe = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "describe",
+        "pod",
+        "-l",
+        "app=capability-summarise",
+    ])
+    .unwrap_or_else(|e| format!("(describe failed: {e})"));
+    let logs = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "logs",
+        "deploy/capability-summarise",
+        "--tail=40",
+    ])
+    .unwrap_or_else(|e| format!("(logs failed: {e})"));
+    bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready, even after a restart -- is e2e/manifests/capability-summarise.yaml applied and capability-summarise:e2e built (cluster-up.sh)?\n--- describe ---\n{describe}\n--- logs ---\n{logs}")
+}
+
+/// A temp file removed on drop (also on a panicking/early-returning test).
+struct TempFile(std::path::PathBuf);
+
+impl std::ops::Deref for TempFile {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_file(name: &str, contents: &str) -> TempFile {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-composition-{name}-{}",
+        std::process::id()
+    ));
+    // The name is pid-scoped, so a leftover is ours (a killed run): remove it, then `create_new`
+    // (refuses symlinks and existing files) with an owner-only mode (the channel credential).
+    let _ = std::fs::remove_file(&path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .expect("write temp file");
+    TempFile(path)
+}
+
+fn principal_uuid(username: &str) -> Result<String> {
+    let id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{username}'"
+    ))?;
+    if id.is_empty() {
+        bail!("no user row for {username:?} -- a seed problem, not a test result");
+    }
+    Ok(id)
+}
+
+/// Every `POST /v1/messages` fake-llm has seen, in arrival order (Task 12).
+fn llm_call_list() -> Result<Vec<Value>> {
+    let pf = PortForward::start("fake-llm", 8080)?;
+    let v: Value =
+        reqwest::blocking::get(format!("http://127.0.0.1:{}/debug/calls", pf.local_port))
+            .context("GET /debug/calls")?
+            .json()?;
+    let calls = v["calls"]
+        .as_array()
+        .cloned()
+        .context("fake-llm /debug/calls has no calls array")?;
+    if v["count"].as_u64() != Some(calls.len() as u64) {
+        bail!("fake-llm /debug/calls count disagrees with its calls array: {v}");
+    }
+    Ok(calls)
+}
+
+fn llm_calls() -> Result<usize> {
+    Ok(llm_call_list()?.len())
+}
+
+/// Calls recorded since `before` (a prior `llm_calls()`); a shrunk list (fake-llm restarted)
+/// is a diagnosable failure, not an underflow.
+fn calls_since(before: usize) -> Result<Vec<Value>> {
+    let calls = llm_call_list()?;
+    match calls.get(before..) {
+        Some(d) => Ok(d.to_vec()),
+        None => bail!(
+            "HARNESS_BROKEN: fake-llm call list shrank (before={before}, after={}): did fake-llm restart mid-test?",
+            calls.len()
+        ),
+    }
+}
+
+/// How many upstream calls happened since `before`.
+fn llm_delta(before: usize) -> Result<usize> {
+    Ok(calls_since(before)?.len())
+}
+
+/// True if any header NAME is `name` (case-insensitive) on a recorded call.
+fn has_header(call: &Value, name: &str) -> bool {
+    call["headers"]
+        .as_object()
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case(name)))
+}
+
+/// True if any header VALUE on a recorded call contains `needle`.
+fn any_header_value_contains(call: &Value, needle: &str) -> bool {
+    call["headers"].as_object().is_some_and(|h| {
+        h.values()
+            .any(|v| v.as_str().unwrap_or("").contains(needle))
+    })
+}
+
+/// `sub` claim of a JWT (payload only, signature NOT checked -- a test-side peek).
+fn jwt_sub(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["sub"].as_str().map(str::to_string)
+}
+
+fn last_delegation() -> Result<Option<String>> {
+    let pf = PortForward::start("capability-summarise", 8080)?;
+    let v: Value = reqwest::blocking::get(format!(
+        "http://127.0.0.1:{}/debug/last-delegation",
+        pf.local_port
+    ))
+    .context("GET /debug/last-delegation")?
+    .json()?;
+    Ok(v["token"].as_str().map(str::to_string))
+}
+
+/// What the seed declares for `summarise`.
+#[derive(Clone, Copy)]
+enum SeedUses {
+    /// `{"llm":true}`: delegation minted, gateway call allowed.
+    Llm,
+    /// `{"capabilities":["echo"]}`: non-empty (so a delegation IS minted) but no `llm`.
+    EchoOnly,
+    /// No flag: `uses` reset to empty -> no delegation minted at all.
+    Empty,
+}
+
+struct Turn {
+    text: String,
+    /// HTTP status and full SSE body of the turn's `/message` response, for assert messages.
+    status: u16,
+    body: String,
+    principal: String,
+    /// `max(authz_audit.id)` taken after seeding and before the turn: only rows
+    /// with a larger id belong to this turn.
+    audit_after_id: i64,
+    finished: Instant,
+}
+
+fn unique_suffix() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Seeds a verified-by-fixture user + channel (the fixture widens the global
+/// `unverified-ceiling` with every granted resource, as every other suite relies on),
+/// registers `summarise` (with the given `uses`; the seed's
+/// `ON CONFLICT ... uses = EXCLUDED.uses` makes every call reset it), drives ONE
+/// turn through a locally-run channel-http adapter that makes the model call
+/// `summarise`, and returns the terminal text.
+fn drive_turn(tag: &str, grants: &[&str], uses: SeedUses) -> Result<Turn> {
+    let extra: Vec<&str> = match uses {
+        SeedUses::Llm => vec!["--capability-uses", r#"summarise:{"llm":true}"#],
+        SeedUses::EchoOnly => vec![
+            "--capability-uses",
+            r#"summarise:{"capabilities":["echo"]}"#,
+        ],
+        SeedUses::Empty => vec![],
+    };
+    drive_turn_with(
+        tag,
+        grants,
+        &[("summarise", SUMMARISE_ENDPOINT, &[])],
+        &extra,
+        r#"CALL_TOOL:summarise__summarise:{"text":"the quick brown fox"}"#,
+    )
+}
+
+fn drive_turn_with(
+    tag: &str,
+    grants: &[&str],
+    capabilities: &[(&str, &str, &[&str])],
+    extra_args: &[&str],
+    text: &str,
+) -> Result<Turn> {
+    summarise_ready()?;
+    let _ = ring();
+    let channel = format!("http-e2e-comp-{tag}");
+    let user = format!("comp-user-{tag}");
+    let credential =
+        seed_e2e_fixture_with_capability_and(&channel, &user, grants, capabilities, extra_args)?;
+    let principal = principal_uuid(&user)?;
+    let audit_after_id: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .parse()
+        .context("max(authz_audit.id)")?;
+    let credential_file = write_file(&format!("cred-{tag}"), &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        &channel,
+        &credential_file,
+    )?;
+    // A fresh conversation + idempotency key per call: a repeated `drive_turn` with the
+    // same tag in one process must be a NEW turn, not a deduplicated replay.
+    let n = unique_suffix();
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&json!({
+            "user": "e2e-user", "conversation": format!("conv-{tag}-{n}-{}", std::process::id()),
+            "text": text,
+            "idempotency_key": format!("turn-{tag}-{n}-{}", std::process::id())
+        }))
+        .timeout(Duration::from_secs(90))
+        .send()
+        .context("POST /message failed")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().context("reading SSE body")?;
+    let done = parse_sse_events(&body)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events: {body}"));
+    Ok(Turn {
+        text: done["text"].as_str().unwrap_or_default().to_string(),
+        status,
+        body,
+        principal,
+        audit_after_id,
+        finished: Instant::now(),
+    })
+}
+
+/// Audit rows for this turn: `id > turn.audit_after_id` AND the turn's principal (unique per
+/// test user), so reruns and other tests never leak in.
+fn audit_rows(turn: &Turn, resource: &str, verdict: &str, via: &str) -> Result<i64> {
+    Ok(psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {} AND principal = '{}' AND resource = '{resource}' AND verdict = '{verdict}' AND via = '{via}'",
+        turn.audit_after_id, turn.principal
+    ))?
+    .parse()?)
+}
+
+/// Same for a principal not tied to a `Turn` (service mode): rows after `after_id`.
+fn audit_rows_since(
+    after_id: i64,
+    principal: &str,
+    resource: &str,
+    verdict: &str,
+    via: &str,
+) -> Result<i64> {
+    Ok(psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {after_id} AND principal = '{principal}' AND resource = '{resource}' AND verdict = '{verdict}' AND via = '{via}'"
+    ))?
+    .parse()?)
+}
+
+fn audit_high_water() -> Result<i64> {
+    psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .parse()
+        .context("max(authz_audit.id)")
+}
+
+// ---------- admin session (service tokens, roles, disable/enable) ----------
+
+struct Admin {
+    binary: std::path::PathBuf,
+    addr: String,
+    token: String,
+    _pf: Vec<PortForward>,
+}
+
+impl Admin {
+    fn start(tag: &str) -> Result<Admin> {
+        let _ = ring();
+        let pg_pf = PortForward::start("postgres", 5432)?;
+        let database_url = format!(
+            "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+            pg_pf.local_port
+        );
+        let (username, password) = (
+            format!("comp-admin-{tag}"),
+            "correct-horse-battery-comp-e2e",
+        );
+        // `kubeclaw-store seed` refuses to reset an existing admin's password; a rerun
+        // clears the prior row first (same as `mint_channel_token_via_cli`).
+        psql_scalar(&format!(
+            r#"DELETE FROM "user" WHERE username = '{username}'"#
+        ))?;
+        seed_local_admin(&database_url, &username, password)
+            .context("seeding the composition admin")?;
+        let admin_pf = PortForward::start("coordinator", 9002)?;
+        let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+        let binary = admin_cli_binary()?;
+        let (ok, token, stderr) = run_admin_cli(
+            &binary,
+            &addr,
+            &["login", "--username", &username, "--password-stdin"],
+            Some(&format!("{password}\n")),
+        )?;
+        if !ok {
+            bail!("kubeclaw-admin login failed: {stderr}");
+        }
+        Ok(Admin {
+            binary,
+            addr,
+            token,
+            _pf: vec![pg_pf, admin_pf],
+        })
+    }
+
+    fn cli_raw(&self, args: &[&str]) -> Result<(bool, String, String)> {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--token", &self.token]);
+        run_admin_cli(&self.binary, &self.addr, &full, None)
+    }
+
+    fn cli(&self, args: &[&str]) -> Result<String> {
+        let (ok, out, stderr) = self.cli_raw(args)?;
+        if !ok {
+            bail!("kubeclaw-admin {args:?} failed: {stderr}");
+        }
+        Ok(out)
+    }
+
+    /// `capability service-token mint|rotate summarise` -> the token, via `--credential-out`.
+    fn service_token(&self, verb: &str, tag: &str) -> Result<String> {
+        let out = std::env::temp_dir().join(format!(
+            "kubeclaw-e2e-svc-token-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let result = self.cli(&[
+            "capability",
+            "service-token",
+            verb,
+            "summarise",
+            "--credential-out",
+            out.to_str().unwrap(),
+        ]);
+        let read = std::fs::read_to_string(&out);
+        let _ = std::fs::remove_file(&out);
+        result?;
+        Ok(read
+            .context("reading the service token from --credential-out")?
+            .trim()
+            .to_string())
+    }
+
+    /// Registers `summarise` declaring `uses.llm` and grants `svc:summarise` `llm:messages`
+    /// (the operator step spec §4.10 describes: `role put` + `binding create --subject svc:<cap>`).
+    fn prepare_summarise_service(&self) -> Result<()> {
+        let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let manifest = write_file(
+            "summarise-manifest",
+            &json!({
+                "name": "summarise", "image": format!("ghcr.io/kubeclaw/summarise@sha256:{dig}"),
+                "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [], "uses": {"llm": true}
+            })
+            .to_string(),
+        );
+        self.cli(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            manifest.to_str().unwrap(),
+        ])?;
+        let role = write_file(
+            "svc-role",
+            &json!({"permissions": [{"verb": "invoke", "resource": "llm:messages"}]}).to_string(),
+        );
+        self.cli(&[
+            "role",
+            "put",
+            "comp-svc-llm",
+            "--file",
+            role.to_str().unwrap(),
+        ])?;
+        // A previous (failed) run may have left svc:summarise disabled, which makes mint
+        // refuse with 409. `enable` is idempotent; it fails only if the principal does not
+        // exist yet (first ever run), which is fine -- mint below creates it.
+        let _ = self.cli_raw(&["user", "enable", "svc:summarise"]);
+        let _ = self.service_token("mint", "prep")?; // creates svc:summarise (idempotent)
+                                                     // Refill svc:summarise's gateway buckets to full (llm_call / tool_invocation default to
+                                                     // 60/h; ~8 reruns an hour would otherwise turn the 200 controls into 429s). The admin
+                                                     // `quota set` CLI cannot do this: an update keeps the current token count (it only
+                                                     // clamps down), so the reset is a direct UPDATE, never touching capacity/refill.
+        psql_scalar(
+            "UPDATE quota_bucket SET tokens = capacity, updated_at = now() \
+             WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:summarise')",
+        )?;
+        // `binding create` is create-only; an "already bound" failure on a re-run is fine.
+        let _ = self.cli_raw(&[
+            "binding",
+            "create",
+            "--role",
+            "comp-svc-llm",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "svc:summarise",
+        ]);
+        Ok(())
+    }
+}
+
+/// POST `{broker}/kubeclaw-gateway/v1/messages` through a port-forward to the BROKER (never the
+/// coordinator: workloads only reach the gateway through the broker passthrough route).
+fn gateway_post(token: &str) -> Result<(u16, Value)> {
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/kubeclaw-gateway/v1/messages",
+            pf.local_port
+        ))
+        .header("x-api-key", token)
+        .json(&json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "background hello"}]}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST through the broker's kubeclaw-gateway route")?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
+}
+
+/// Re-enables `svc:summarise` on drop, so an `Err`/panic between disable and enable can never
+/// leave the shared principal disabled for the next test or rerun.
+struct Reenable<'a>(&'a Admin);
+
+impl Drop for Reenable<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.cli_raw(&["user", "enable", "svc:summarise"]);
+    }
+}
+
+fn error_message(v: &Value) -> String {
+    v["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+// ---------- 1. positive: a turn ----------
+
+/// The user holds `capability:summarise` and `llm:messages`; `summarise` declares `uses.llm`.
+/// The capability answers a turn using the mock LLM; the audit shows the user-via-capability
+/// row; the mock LLM saw exactly the turn's own two calls plus the ONE nested call.
+#[test]
+fn a_turn_calls_the_llm_through_the_gateway_and_is_audited_user_via_capability() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before = llm_calls()?;
+    let turn = drive_turn(
+        "pos",
+        &["capability:summarise", "llm:messages"],
+        SeedUses::Llm,
+    )?;
+    assert!(
+        turn.text.contains("the quick brown fox"),
+        "the capability's LLM-backed result must come back through the turn: {:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
+        1,
+        "exactly one nested decision for this turn, attributed user-via-capability"
+    );
+    // Turn LLM call #1 (CALL_TOOL) + the nested call + turn LLM call #2 = 3 upstream calls.
+    let delta = &calls_since(before)?;
+    assert_eq!(
+        delta.len(),
+        3,
+        "the mock LLM must see the two turn calls plus exactly ONE nested call: {delta:#?}"
+    );
+    // The nested call is the middle one: the turn's first call returned the tool_use that
+    // caused it, and the turn's second call only happens after its result.
+    let nested = &delta[1];
+    let delegation = last_delegation()?.context("the capability saw no delegation token")?;
+    assert_eq!(
+        jwt_sub(&delegation).as_deref(),
+        Some(turn.principal.as_str()),
+        "control: the delegation the capability received is THIS turn's user's"
+    );
+    assert!(
+        any_header_value_contains(nested, FAKE_ANTHROPIC_KEY),
+        "the nested call must carry the broker-stamped provider credential: {nested:#?}"
+    );
+    assert!(
+        !has_header(nested, "x-kubeclaw-delegation"),
+        "no delegation header may reach the upstream: {nested:#?}"
+    );
+    assert!(
+        !any_header_value_contains(nested, &delegation),
+        "the caller's delegation token must never reach the upstream: {nested:#?}"
+    );
+    Ok(())
+}
+
+// ---------- 2. positive: background (service mode) ----------
+
+#[test]
+fn a_minted_service_token_drives_the_same_call_without_any_turn() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("bg")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "bg")?;
+    let audit_before = audit_high_water()?;
+    let before = llm_calls()?;
+    let (status, v) = gateway_post(&token)?;
+    assert_eq!(status, 200, "{v}");
+    let delta = &calls_since(before)?;
+    assert_eq!(
+        delta.len(),
+        1,
+        "exactly one upstream call, no turn involved: {delta:#?}"
+    );
+    let svc = principal_uuid("svc:summarise")?;
+    assert_eq!(
+        jwt_sub(&token).as_deref(),
+        Some(svc.as_str()),
+        "control: the token is for svc:summarise"
+    );
+    assert_eq!(
+        audit_rows_since(
+            audit_before,
+            &svc,
+            "llm:messages",
+            "allow",
+            "capability:summarise"
+        )?,
+        1,
+        "one service-mode decision attributed svc:summarise via capability:summarise"
+    );
+    // The upstream saw the coordinator's stamped credential and NOT the service token.
+    assert!(any_header_value_contains(&delta[0], FAKE_ANTHROPIC_KEY));
+    assert!(
+        !any_header_value_contains(&delta[0], &token),
+        "the caller's token must never reach the upstream: {:#?}",
+        delta[0]
+    );
+    Ok(())
+}
+
+// ---------- 3. negatives (each with its positive control) ----------
+
+/// Manifest with a NON-EMPTY `uses` lacking `llm` -> a delegation is minted, the gateway refuses
+/// 403 `not_declared`; the mock LLM sees only the turn's own two
+/// calls. Control: the same user/grants with `uses.llm` declared (test 1) gets 3 calls.
+#[test]
+fn uses_without_llm_is_refused_not_declared_and_the_mock_llm_sees_no_nested_call() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before = llm_calls()?;
+    let turn = drive_turn(
+        "undeclared",
+        &["capability:summarise", "llm:messages"],
+        SeedUses::EchoOnly,
+    )?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_declared"),
+        "{:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
+    );
+    assert_eq!(
+        llm_delta(before)?,
+        2,
+        "no nested call: only the turn's own two LLM calls"
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
+        0,
+        "no allow row for the refused nested call"
+    );
+    Ok(())
+}
+
+/// The seed's `--capability-uses` is what makes `uses.llm` true, and a re-seed WITHOUT the flag
+/// resets it to empty (the reset is load-bearing: without it one test's declaration would leak
+/// into the next). With empty `uses` no delegation is minted (spec D5), so the capability answers
+/// "no delegation token" and never calls the gateway. declared -> ok, re-seeded empty -> "no
+/// delegation token" + zero nested calls, declared again -> ok (which also restores the declared
+/// state, so the suite stays re-runnable).
+#[test]
+fn reseeding_without_capability_uses_resets_uses_to_empty_so_no_delegation_is_minted() -> Result<()>
+{
+    summarise_ready()?;
+    let _ = ring();
+    let grants = ["capability:summarise", "llm:messages"];
+
+    let first = drive_turn("reseed", &grants, SeedUses::Llm)?;
+    assert!(
+        first.text.contains("the quick brown fox"),
+        "control: declared -> works: {:?} (HTTP {}, SSE body: {})",
+        first.text,
+        first.status,
+        first.body
+    );
+
+    let before_reset = llm_calls()?;
+    let reset = drive_turn("reseed", &grants, SeedUses::Empty)?;
+    assert!(
+        reset.text.contains("no delegation token"),
+        "the seed without --capability-uses must reset uses to empty (no delegation minted): {:?} (HTTP {}, SSE body: {})",
+        reset.text,
+        reset.status,
+        reset.body
+    );
+
+    assert_eq!(
+        llm_delta(before_reset)?,
+        2,
+        "no nested call after the reset: only the turn's own two LLM calls"
+    );
+    assert_eq!(
+        audit_rows(&reset, "llm:messages", "allow", "capability:summarise")?
+            + audit_rows(&reset, "llm:messages", "deny", "capability:summarise")?,
+        0,
+        "the gateway was never reached, so no gateway decision was audited"
+    );
+
+    let restored = drive_turn("reseed", &grants, SeedUses::Llm)?;
+    assert!(
+        restored.text.contains("the quick brown fox"),
+        "declared again -> works again: {:?} (HTTP {}, SSE body: {})",
+        restored.text,
+        restored.status,
+        restored.body
+    );
+    Ok(())
+}
+
+/// The USER lacks `llm:messages` -> 403 `not_permitted`, the mock LLM saw ZERO nested calls,
+/// even though the capability declares `uses.llm` (a declaring capability still fails for a
+/// user who cannot use the target). Control: test 1 (same capability, user holds the grant).
+#[test]
+fn a_user_lacking_llm_messages_is_refused_not_permitted_and_the_mock_llm_sees_zero_nested_calls(
+) -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before = llm_calls()?;
+    let turn = drive_turn("noperm", &["capability:summarise"], SeedUses::Llm)?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_permitted"),
+        "{:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
+    );
+    assert_eq!(llm_delta(before)?, 2);
+    assert!(
+        audit_rows(&turn, "llm:messages", "deny", "capability:summarise")? >= 1,
+        "the denial is audited with via"
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn a_disabled_service_principal_is_refused_and_re_enabling_restores_it() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("dis")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "dis")?;
+    assert_eq!(gateway_post(&token)?.0, 200, "control: works while enabled");
+    let guard = Reenable(&admin);
+    admin.cli(&["user", "disable", "svc:summarise"])?;
+    let before = llm_calls()?;
+    let (status, v) = gateway_post(&token)?;
+    // Re-enable explicitly (the guard is the safety net for early returns and panics).
+    admin.cli(&["user", "enable", "svc:summarise"])?;
+    drop(guard);
+    assert_eq!(status, 403, "{v}");
+    assert!(error_message(&v).starts_with("principal_disabled"), "{v}");
+    assert_eq!(
+        llm_delta(before)?,
+        0,
+        "a refused call must not reach the upstream"
+    );
+    assert_eq!(
+        gateway_post(&token)?.0,
+        200,
+        "flips back on the next request"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rotated_service_token_old_is_401_new_is_200() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("rot")?;
+    admin.prepare_summarise_service()?;
+    let old = admin.service_token("mint", "rot-old")?;
+    assert_eq!(
+        gateway_post(&old)?.0,
+        200,
+        "control: the old token works before rotation"
+    );
+    let new = admin.service_token("rotate", "rot-new")?;
+    let before = llm_calls()?;
+    let (status, v) = gateway_post(&old)?;
+    assert_eq!(status, 401, "{v}");
+    assert!(error_message(&v).starts_with("token_revoked"), "{v}");
+    assert_eq!(
+        llm_delta(before)?,
+        0,
+        "a revoked token must not reach the upstream"
+    );
+    assert_eq!(gateway_post(&new)?.0, 200, "the new token works");
+    Ok(())
+}
+
+/// A turn token captured DURING the turn (the capability exposes it for this test) and replayed
+/// AFTER the turn, still inside its `exp` -> 401 `turn_ended`. Control: that same token worked
+/// during the turn (the turn's own result carries the LLM reply produced with it).
+#[test]
+fn a_turn_token_replayed_after_the_turn_is_401_turn_ended_within_its_exp() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before_turn = llm_calls()?;
+    let turn = drive_turn(
+        "replay",
+        &["capability:summarise", "llm:messages"],
+        SeedUses::Llm,
+    )?;
+    assert_eq!(
+        llm_delta(before_turn)?,
+        3,
+        "positive control: the nested call happened in-turn (two turn calls + one nested)"
+    );
+    assert!(
+        turn.text.contains("the quick brown fox"),
+        "control: the token worked DURING the turn: {:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
+    );
+    let token = last_delegation()?.context("capability saw no delegation")?;
+    assert_eq!(
+        jwt_sub(&token).as_deref(),
+        Some(turn.principal.as_str()),
+        "the captured token must be THIS turn's, not a stale one from another test"
+    );
+    if turn.finished.elapsed() > Duration::from_secs(20) {
+        bail!("HARNESS_SLOW: more than 20 s since the turn ended; the replay could be refused for expiry, not for turn_ended");
+    }
+    // `on_turn_post` runs after the SSE end is sent, so the token may stay live for a moment
+    // after the client saw the end: poll (bounded) until the gateway stops answering 200.
+    let before_replay = llm_calls()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut accepted = 0usize;
+    let (status, body) = loop {
+        let (status, body) = gateway_post(&token)?;
+        if status != 200 {
+            break (status, body);
+        }
+        accepted += 1;
+        if Instant::now() >= deadline {
+            bail!("the turn token was still accepted (200) {accepted} times, 10 s after the turn ended");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(status, 401, "{body} (accepted {accepted} replays first)");
+    assert!(
+        error_message(&body).starts_with("turn_ended"),
+        "must be turn_ended (not a verify failure): {body}"
+    );
+    assert_eq!(
+        llm_delta(before_replay)?,
+        accepted,
+        "only the replays answered 200 may reach the upstream; the refused one must not"
+    );
+    Ok(())
+}
+
+/// The BROKER refuses a delegation token on its credential path: `x-kubeclaw-token: <delegation>` to a
+/// credentialled route is rejected and the upstream's stamped secret never appears. Control: a real
+/// broker token to the same route works and DOES show the stamped secret.
+#[test]
+fn the_broker_refuses_a_delegation_token_on_a_credentialled_route() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("brk")?;
+    admin.prepare_summarise_service()?;
+    let delegation = admin.service_token("mint", "brk")?;
+    let ring = ring();
+    let broker_token = mint(
+        ring,
+        "e2e-workload",
+        "e2e-principal",
+        &["echo-credentialed"],
+        60,
+    )?;
+    let pf = PortForward::start("broker", 8443)?;
+    let url = format!(
+        "http://127.0.0.1:{}/echo-credentialed/headers",
+        pf.local_port
+    );
+    let client = reqwest::blocking::Client::new();
+    let ok = client
+        .get(&url)
+        .header("x-kubeclaw-token", &broker_token)
+        .send()?;
+    assert_eq!(
+        ok.status().as_u16(),
+        200,
+        "control: a real broker token reaches the upstream"
+    );
+    assert!(
+        ok.text()?
+            .to_lowercase()
+            .contains(&ECHO_REAL_SECRET.to_lowercase()),
+        "control: the upstream saw the stamped credential"
+    );
+    let refused = client
+        .get(&url)
+        .header("x-kubeclaw-token", &delegation)
+        .send()?;
+    let status = refused.status().as_u16();
+    let body = refused.text()?;
+    assert!(
+        status == 401 || status == 403,
+        "a delegation token must be refused by the broker, got {status}: {body}"
+    );
+    assert!(
+        !body
+            .to_lowercase()
+            .contains(&ECHO_REAL_SECRET.to_lowercase()),
+        "the upstream must have seen nothing: {body}"
+    );
+    Ok(())
+}
+
+// ---------- network: a T3 pod cannot reach 9003 directly; only the broker can ----------
+
+/// Deletes the probe Job and its token Secret when the probe ends (any exit path). A SIGKILLed
+/// run can leave the probe Secret until the next run overwrites it.
+struct ProbeCleanup<'a>(&'a str);
+
+impl Drop for ProbeCleanup<'_> {
+    fn drop(&mut self) {
+        for kind in ["job", "secret"] {
+            let _ = kubectl(&[
+                "delete",
+                kind,
+                self.0,
+                "-n",
+                NAMESPACE,
+                "--ignore-not-found",
+                "--wait=false",
+            ]);
+        }
+    }
+}
+
+fn probe_manifest(name: &str, labelled: bool, script: &str, with_token: bool) -> String {
+    let token_env = if with_token {
+        format!(
+            "          env:\n            - name: PROBE_TOKEN\n              valueFrom:\n                secretKeyRef:\n                  name: {name}\n                  key: token\n"
+        )
+    } else {
+        String::new()
+    };
+    let labels = if labelled {
+        "      labels:\n        kubeclaw.io/workload: \"true\"\n"
+    } else {
+        ""
+    };
+    let script_block: String = script
+        .lines()
+        .map(|l| format!("              {l}\n"))
+        .collect();
+    format!(
+        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  backoffLimit: 0\n  activeDeadlineSeconds: 90\n  ttlSecondsAfterFinished: 300\n  template:\n    metadata:\n{labels}    spec:\n      restartPolicy: Never\n      automountServiceAccountToken: false\n      dnsPolicy: \"None\"\n      dnsConfig:\n        nameservers: [\"10.96.0.53\"]\n      containers:\n        - name: probe\n          image: curlimages/curl:8.10.1\n          command: [\"/bin/sh\", \"-c\"]\n          args:\n            - |\n{script_block}{token_env}",
+        ns = NAMESPACE
+    )
+}
+
+/// Runs a probe Job. `token`, when given, reaches the script only as `$PROBE_TOKEN` from a Secret
+/// named like the Job (never embedded in the Job spec); both are deleted when the probe ends.
+fn run_probe(name: &str, labelled: bool, script: &str, token: Option<&str>) -> Result<String> {
+    let _ = kubectl(&[
+        "delete",
+        "job",
+        name,
+        "-n",
+        NAMESPACE,
+        "--ignore-not-found",
+        "--wait=true",
+    ]);
+    let _cleanup = ProbeCleanup(name);
+    if let Some(t) = token {
+        kubectl_apply(&format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {name}\n  namespace: {NAMESPACE}\ntype: Opaque\nstringData:\n  token: {}\n",
+            serde_json::to_string(t)?
+        ))?;
+    }
+    kubectl_apply(&probe_manifest(name, labelled, script, token.is_some()))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !job_succeeded(name)? {
+        if Instant::now() >= deadline {
+            let describe = kubectl(&["describe", "job", name, "-n", NAMESPACE])
+                .unwrap_or_else(|e| format!("(describe failed: {e})"));
+            let logs = kubectl(&["logs", "-n", NAMESPACE, &format!("job/{name}")])
+                .unwrap_or_else(|e| format!("(logs failed: {e})"));
+            bail!("HARNESS_BROKEN: probe job {name} did not finish\n--- describe ---\n{describe}\n--- logs ---\n{logs}");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    kubectl(&["logs", "-n", NAMESPACE, &format!("job/{name}")])
+}
+
+fn kv(logs: &str, key: &str) -> Option<String> {
+    logs.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .map(|v| v.trim().to_string())
+}
+
+/// A T3 pod (workload-labelled: egress = broker + DNS only) cannot name `coordinator:9003` (curl exit 28 =
+/// Cilium's silent drop), while the SAME request through `broker/kubeclaw-gateway/…` with a valid token
+/// succeeds (positive control). A plain pod WITHOUT egress restrictions is refused at 9003 by the new
+/// ingress policy but still reaches 9002 as before -- the policy narrowed ONLY the new port.
+///
+/// Mutation 15's live counterpart: widening `coordinator-gateway-ingress` to any source turns
+/// `NONBROKER_9003_EXIT` from 28 into 0.
+#[test]
+fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("net")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "net")?;
+    let body = format!(
+        r#"{{"model":"{MODEL}","max_tokens":16,"messages":[{{"role":"user","content":"net probe"}}]}}"#
+    );
+    let t3 = format!(
+        "curl -s -o /dev/null -w 'DIRECT_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
+         curl -s -o /dev/null -w 'VIA_BROKER_CODE=%{{http_code}}\\n' --max-time 20 -H \"x-api-key: $PROBE_TOKEN\" -H 'content-type: application/json' -d '{body}' http://broker.{NAMESPACE}.svc.cluster.local:8443/kubeclaw-gateway/v1/messages\n\
+         true\n"
+    );
+    let logs = run_probe("comp-probe-t3", true, &t3, Some(&token))?;
+    assert_eq!(
+        kv(&logs, "DIRECT_EXIT").as_deref(),
+        Some("28"),
+        "a T3 pod must not reach coordinator:9003 directly (timeout = policy drop): {logs}"
+    );
+    assert_eq!(
+        kv(&logs, "VIA_BROKER_CODE").as_deref(),
+        Some("200"),
+        "control: the same request through the broker route succeeds: {logs}"
+    );
+
+    let plain = format!(
+        "curl -s -o /dev/null -w 'NONBROKER_9003_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
+         curl -s -o /dev/null -w 'NONBROKER_9002_CODE=%{{http_code}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
+         true\n"
+    );
+    let logs = run_probe("comp-probe-plain", false, &plain, None)?;
+    assert_eq!(
+        kv(&logs, "NONBROKER_9003_EXIT").as_deref(),
+        Some("28"),
+        "9003 admits only the broker: {logs}"
+    );
+    assert_eq!(
+        kv(&logs, "NONBROKER_9002_CODE").as_deref(),
+        Some("401"),
+        "control: the admin port is reachable as before (401 = reached, unauthenticated): {logs}"
+    );
+    Ok(())
+}
+
+// ---------- cycle 2: capability -> /mcp -> capability ----------
+
+const ECHO_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+
+fn echo_ready() -> Result<()> {
+    let _ = ring();
+    if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
+    }
+    Ok(())
+}
+
+/// capability-echo pod identity (name/uid/restartCount): a restart wipes earlier log lines, which
+/// would make a delta vacuous.
+fn echo_pod_identity() -> Result<String> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        "app=capability-echo",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}/{.metadata.uid}/{.status.containerStatuses[0].restartCount};{end}",
+    ])
+}
+
+/// How many `tools/call` dials of echo's `echo` tool capability-echo logged for `principal`
+/// (bare UUID, ANSI stripped, quotes dropped so `method="tools/call"` and `method=tools/call`
+/// both match). `tools/list` dials (the turn loop makes one per usable capability per turn) and
+/// hook calls are excluded.
+fn echo_dials(principal: &str) -> Result<usize> {
+    let logs = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "logs",
+        "deployment/capability-echo",
+        "--tail=-1",
+    ])?;
+    Ok(strip_ansi_codes(&logs)
+        .lines()
+        .map(|l| l.replace('"', ""))
+        .filter(|l| {
+            let toks: Vec<&str> = l.split_whitespace().collect();
+            toks.contains(&"method=tools/call")
+                && toks.contains(&"tool=echo")
+                && toks.contains(&format!("principal={principal}").as_str())
+        })
+        .count())
+}
+
+/// A before-snapshot of echo's dial count for a principal plus the pod identity; `delta` bails
+/// HARNESS_BROKEN if the pod changed (restart / reschedule) since, never returning a vacuous delta.
+struct EchoWatch {
+    pod: String,
+    before: usize,
+}
+
+impl EchoWatch {
+    /// `principal` is `None` when the principal does not exist yet (so it has no log lines).
+    fn start(principal: Option<&str>) -> Result<EchoWatch> {
+        let pod = echo_pod_identity()?;
+        let before = match principal {
+            Some(p) => echo_dials(p)?,
+            None => 0,
+        };
+        Ok(EchoWatch { pod, before })
+    }
+
+    fn delta(&self, principal: &str) -> Result<usize> {
+        let after = echo_dials(principal)?;
+        let pod = echo_pod_identity()?;
+        if pod != self.pod || after < self.before {
+            bail!(
+                "HARNESS_BROKEN: capability-echo restarted/changed during the test ({} -> {pod}); log delta is meaningless",
+                self.pod
+            );
+        }
+        Ok(after - self.before)
+    }
+}
+
+/// The deployed coordinator's gateway max depth (`KUBECLAW_GATEWAY_MAX_DEPTH`, default 3).
+fn gateway_max_depth() -> Result<u8> {
+    let v = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deploy",
+        "coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_GATEWAY_MAX_DEPTH\")].value}",
+    ])?;
+    let v = v.trim();
+    if v.is_empty() {
+        Ok(3)
+    } else {
+        v.parse().with_context(|| {
+            format!("HARNESS_BROKEN: unparseable KUBECLAW_GATEWAY_MAX_DEPTH {v:?}")
+        })
+    }
+}
+
+const USES_ECHO: &str = r#"summarise:{"llm":true,"capabilities":["echo"]}"#;
+const USES_LLM_ONLY: &str = r#"summarise:{"llm":true}"#;
+
+/// A turn in which the model calls `summarise_via_echo`; `uses` is the `--capability-uses` value.
+/// Returns the turn and an `EchoWatch` snapshotted BEFORE it.
+fn echo_turn(tag: &str, grants: &[&str], uses: &str) -> Result<(Turn, EchoWatch)> {
+    echo_ready()?;
+    // The seed (inside `drive_turn_with`) recreates the user with a fresh UUID, so there is no
+    // prior log line for it: the "before" count is 0 by construction.
+    let watch = EchoWatch::start(None)?;
+    let extra = ["--capability-uses", uses];
+    let turn = drive_turn_with(
+        tag,
+        grants,
+        &[
+            ("summarise", SUMMARISE_ENDPOINT, &[]),
+            ("echo", ECHO_ENDPOINT, &[]),
+        ],
+        &extra,
+        r#"CALL_TOOL:summarise__summarise_via_echo:{"text":"relay me"}"#,
+    )?;
+    Ok((turn, watch))
+}
+
+const FULL_GRANTS: &[&str] = &["capability:summarise", "capability:echo", "llm:messages"];
+
+/// Positive: capability -> `/mcp` -> capability. `capability-echo` verified the CHARGED principal's
+/// identity (the human), not the calling capability's; the audit shows the user-via-capability row.
+#[test]
+fn a_capability_calls_another_capability_through_the_gateways_mcp() -> Result<()> {
+    echo_ready()?;
+    let (turn, watch) = echo_turn("mcp-pos", FULL_GRANTS, USES_ECHO)?;
+    assert!(
+        turn.text.contains("relay me")
+            && turn
+                .text
+                .contains(&format!("verified principal: {}", turn.principal)),
+        "echo must have verified the charged principal's identity: {:?}",
+        turn.text
+    );
+    assert_eq!(
+        audit_rows(&turn, "capability:echo", "allow", "capability:summarise")?,
+        1
+    );
+    assert!(
+        watch.delta(&turn.principal)? >= 1,
+        "capability-echo really handled a tools/call for this principal during the turn"
+    );
+    Ok(())
+}
+
+/// `uses` lacks `echo` although `echo` IS registered -> audited 403 `not_declared`;
+/// `capability-echo` is never dialled for this principal. Control: with `echo` declared the
+/// same shape of turn IS dialled (so the dial counter can see a dial).
+#[test]
+fn an_undeclared_capability_is_refused_through_mcp_and_the_callee_is_never_dialled() -> Result<()> {
+    let (turn, watch) = echo_turn("mcp-undecl", FULL_GRANTS, USES_LLM_ONLY)?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_declared"),
+        "{:?}",
+        turn.text
+    );
+    assert!(
+        audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1,
+        "the not_declared refusal is audited"
+    );
+    assert_eq!(
+        watch.delta(&turn.principal)?,
+        0,
+        "the callee must not have been dialled for this principal"
+    );
+    let (ctl, ctl_watch) = echo_turn("mcp-undecl-ctl", FULL_GRANTS, USES_ECHO)?;
+    assert!(
+        ctl.text.contains("relay me"),
+        "control turn must succeed: {:?}",
+        ctl.text
+    );
+    assert!(
+        ctl_watch.delta(&ctl.principal)? >= 1,
+        "control: the counter sees a dial when echo is declared"
+    );
+    Ok(())
+}
+
+/// The USER lacks `capability:echo` -> 403 `not_permitted` even though the manifest declares it.
+#[test]
+fn a_user_lacking_the_target_capability_is_refused_through_mcp() -> Result<()> {
+    let (turn, watch) = echo_turn(
+        "mcp-noperm",
+        &["capability:summarise", "llm:messages"],
+        USES_ECHO,
+    )?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_permitted"),
+        "{:?}",
+        turn.text
+    );
+    assert_eq!(
+        watch.delta(&turn.principal)?,
+        0,
+        "the callee must not have been dialled"
+    );
+    assert!(audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1);
+    // control: granting the capability makes the same declaration work
+    let (ctl, ctl_watch) = echo_turn("mcp-noperm-ctl", FULL_GRANTS, USES_ECHO)?;
+    assert!(ctl.text.contains("relay me"), "{:?}", ctl.text);
+    assert!(ctl_watch.delta(&ctl.principal)? >= 1);
+    Ok(())
+}
+
+impl Admin {
+    /// `summarise` declares `uses.capabilities: ["echo"]`; `echo` is registered; `svc:summarise` may use it.
+    fn prepare_echo_service(&self) -> Result<()> {
+        self.prepare_summarise_service()?;
+        let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let echo = write_file(
+            "echo-manifest",
+            &json!({
+                "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{dig}"),
+                "endpoint": ECHO_ENDPOINT, "credentials": [], "hooks": ["kubeclaw/on_turn_pre"]
+            })
+            .to_string(),
+        );
+        self.cli(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            echo.to_str().unwrap(),
+        ])?;
+        let summarise = write_file(
+            "summarise-manifest-2",
+            &json!({
+                "name": "summarise", "image": format!("ghcr.io/kubeclaw/summarise@sha256:{dig}"),
+                "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [],
+                "uses": {"llm": true, "capabilities": ["echo"]}
+            })
+            .to_string(),
+        );
+        self.cli(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            summarise.to_str().unwrap(),
+        ])?;
+        let role = write_file(
+            "svc-echo-role",
+            &json!({"permissions": [{"verb": "invoke", "resource": "capability:echo"}]})
+                .to_string(),
+        );
+        self.cli(&[
+            "role",
+            "put",
+            "comp-svc-echo",
+            "--file",
+            role.to_str().unwrap(),
+        ])?;
+        let _ = self.cli_raw(&[
+            "binding",
+            "create",
+            "--role",
+            "comp-svc-echo",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "svc:summarise",
+        ]);
+        Ok(())
+    }
+}
+
+/// On drop, re-registers `summarise` with `uses: {llm: true}` only (what
+/// `prepare_summarise_service` does), so the echo `uses` a cycle-2 test registered does not leak.
+/// NOT undone: `prepare_echo_service`'s overwrite of the `echo` manifest and the `comp-svc-echo`
+/// binding for `svc:summarise` persist (harmless; other suites re-register echo with ON CONFLICT).
+struct RestoreSummarise<'a>(&'a Admin);
+
+impl Drop for RestoreSummarise<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.prepare_summarise_service() {
+            eprintln!("RestoreSummarise: restoring summarise's uses failed: {e:#}");
+        }
+    }
+}
+
+fn mcp_post(token: &str, method: &str, params: Value) -> Result<(u16, Value)> {
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/kubeclaw-gateway/mcp",
+            pf.local_port
+        ))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST through the broker's kubeclaw-gateway/mcp route")?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
+}
+
+/// `tools/list` through the real broker route shows `echo__echo` and NEVER echo's hooks (which
+/// `capability-echo` itself does list: `kubeclaw/on_turn_pre`, `kubeclaw/on_attachment`); calling a
+/// hook through `/mcp` is refused, while a normal echo tool is callable (control).
+#[test]
+fn mcp_tools_list_through_the_broker_hides_hooks() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-list")?;
+    let _restore = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let token = admin.service_token("mint", "mcp-list")?;
+    let (status, v) = mcp_post(&token, "tools/list", json!({}))?;
+    assert_eq!(status, 200, "{v}");
+    let names: Vec<String> = v["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(names.contains(&"echo__echo".to_string()), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.contains("kubeclaw/")),
+        "hooks must never be listed: {names:?}"
+    );
+    // control: the normal echo tool is callable through the same token
+    let (status, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "hook control"}}),
+    )?;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("hook control"),
+        "{v}"
+    );
+    // and calling a hook through /mcp is refused
+    let (status, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__kubeclaw/on_turn_pre", "arguments": {}}),
+    )?;
+    assert_eq!(status, 403, "{v}");
+    assert!(error_message(&v).starts_with("hook_not_callable"), "{v}");
+    Ok(())
+}
+
+/// Depth exceeded: the test holds the shared signing key, so it mints delegation tokens at chosen
+/// depths for `svc:summarise` (epoch read from the DB). depth 2 (child depth 3 = max) works; depth 3 is
+/// refused at the gateway BEFORE `capability-echo` is dialled.
+#[test]
+fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-depth")?;
+    let _restore = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let _ = admin.service_token("mint", "mcp-depth")?; // ensures the principal exists
+    let svc = principal_uuid("svc:summarise")?;
+    let epoch: i32 =
+        psql_scalar("SELECT token_epoch FROM \"user\" WHERE username = 'svc:summarise'")?
+            .parse()?;
+    let token_at = |depth: u8| -> Result<String> {
+        ring().mint_delegation(
+            &kubeclaw_broker::DelegationClaims {
+                sub: svc.clone(),
+                via: "capability:summarise".into(),
+                mode: kubeclaw_broker::DelegationMode::Service,
+                turn_id: None,
+                channel_instance: None,
+                conversation_ref: None,
+                depth,
+                epoch: Some(epoch),
+            },
+            Duration::from_secs(120),
+        )
+    };
+    let call = |t: &str| {
+        mcp_post(
+            t,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": "depth probe"}}),
+        )
+    };
+    let max = gateway_max_depth()?;
+    if max < 2 {
+        bail!("HARNESS_BROKEN: KUBECLAW_GATEWAY_MAX_DEPTH={max} leaves no allowed depth to use as the control");
+    }
+    let watch = EchoWatch::start(Some(&svc))?;
+    let (s, v) = call(&token_at(max - 1)?)?;
+    assert_eq!(
+        s,
+        200,
+        "control: depth {} is allowed (the callee's token would be depth {max} = max): {v}",
+        max - 1
+    );
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let after_control = watch.delta(&svc)?;
+    assert!(
+        after_control >= 1,
+        "the control call reached capability-echo ({after_control} dials)"
+    );
+    let (s, v) = call(&token_at(max)?)?;
+    assert_eq!(s, 403, "{v}");
+    assert!(error_message(&v).starts_with("depth_exceeded"), "{v}");
+    assert_eq!(
+        watch.delta(&svc)?,
+        after_control,
+        "capability-echo must NOT be dialled for the refused call"
+    );
+    Ok(())
+}

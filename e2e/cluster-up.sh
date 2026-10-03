@@ -84,6 +84,7 @@ docker build -t tool-workspace-read:e2e -f "${REPO_ROOT}/${TOOL_WORKSPACE_READ_C
 
 docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
 docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
+docker build -t capability-summarise:e2e -f "${REPO_ROOT}/reference/capability-summarise/Dockerfile" "${REPO_ROOT}"
 # M2e piece A (Task 9): reference/channel-local is a standalone crate living
 # in the same Cargo workspace as kubeclaw-broker (it links nothing from it
 # beyond a shared Cargo.lock, per tool-http-get's own precedent of never
@@ -398,11 +399,11 @@ kubectl -n "${NAMESPACE}" rollout status deployment/fake-llm --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/dex --timeout=120s
 kubectl -n "${NAMESPACE}" rollout status deployment/conduit --timeout=120s
 # NOT waiting on deployment/broker, deployment/coordinator or
-# deployment/capability-echo here: broker and coordinator both mount the
+# deployment/capability-echo or deployment/capability-summarise here: broker and coordinator both mount the
 # broker-signing-key Secret, which doesn't exist yet - e2e/tests/support/
 # mod.rs's bring_up_broker_and_coordinator() (turn.rs, capability.rs) or
 # egress.rs's own copy creates that Secret (from a KeyRing generated
-# in-process) and only then waits for their rollouts. capability-echo does
+# in-process) and only then waits for their rollouts. Each of them does
 # not bind its listener (so never reports Ready) until it can fetch a key
 # set from the broker itself, which transitively depends on that same
 # Secret existing - so it is caught by the identical ordering constraint

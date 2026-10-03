@@ -124,6 +124,20 @@ pub async fn authorize_capability(
     authorize_resource(policy, ctx, format!("capability:{capability_name}")).await
 }
 
+/// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
+/// the invoking principal must hold `credential:<id>` (and the channel
+/// ceiling must permit it) for EVERY credential a tool manifest declares,
+/// checked before any Job -- and therefore any broker token -- exists.
+/// Same `authorize()` chokepoint as tool/capability checks, so every
+/// decision, allow or deny, is audited.
+pub async fn authorize_credential(
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    credential_id: &str,
+) -> anyhow::Result<bool> {
+    authorize_resource(policy, ctx, format!("credential:{credential_id}")).await
+}
+
 async fn authorize_resource(
     policy: &dyn PolicyEngine,
     ctx: &TurnContext,
@@ -135,6 +149,7 @@ async fn authorize_resource(
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
             channel: Some(ChannelInstanceId(ctx.channel_instance.clone())),
+            via: None,
         })
         .await?;
     Ok(matches!(decision, Decision::Allow))
@@ -150,6 +165,7 @@ type ToolManifestSqlRow = (
     String,
     i32,
     bool,
+    String,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -158,7 +174,7 @@ type ToolManifestSqlRow = (
 async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ToolManifestRow>> {
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
-                  resources::text, timeout_seconds, needs_workspace
+                  resources::text, timeout_seconds, needs_workspace, uses::text
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -175,7 +191,13 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 resources_text,
                 timeout_seconds,
                 needs_workspace,
+                uses_text,
             )| {
+                let uses = kubeclaw_store::registry::uses_from_db(
+                    "tool",
+                    &name,
+                    serde_json::from_str(&uses_text)?,
+                );
                 Ok(ToolManifestRow {
                     name,
                     image,
@@ -185,6 +207,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     resources: serde_json::from_str(&resources_text)?,
                     timeout_seconds,
                     needs_workspace,
+                    uses,
                 })
             },
         )
@@ -321,13 +344,21 @@ async fn visible_capability_tools(
         if !authorize_capability(policy, ctx, &row.name).await? {
             continue;
         }
-        let token = keyring.mint_identity(
+        // Listing is additive: a capability whose identity cannot be minted is
+        // skipped (never dialled) rather than aborting the whole turn.
+        let token = match keyring.mint_identity(
             &ctx.principal.0.to_string(),
             &ctx.channel_instance,
             &ctx.conversation_ref,
             &row.name,
             capability_token_ttl,
-        )?;
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = ?e, capability = %row.name, "minting identity for tool listing failed; capability skipped");
+                continue;
+            }
+        };
         to_list.push((row, token));
     }
 
@@ -443,6 +474,7 @@ mod description_tests {
 
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+            uses: Default::default(),
             name: "t".to_string(),
             image: "example.com/t@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
             description: description.to_string(),
@@ -516,6 +548,127 @@ mod description_tests {
         assert_eq!(
             registry_tool_description(&tool_with_description("does a thing   ", true)),
             "does a thing. This tool can read files attached to the user's current message."
+        );
+    }
+}
+
+#[cfg(test)]
+mod d0_tests {
+    use super::*;
+    use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet};
+    use std::sync::Mutex;
+
+    struct Recording(Mutex<Vec<(String, Option<String>)>>, bool);
+    #[async_trait::async_trait]
+    impl PolicyEngine for Recording {
+        async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+            self.0.lock().unwrap().push((
+                req.resource.0.clone(),
+                req.channel.as_ref().map(|c| c.0.clone()),
+            ));
+            Ok(if self.1 {
+                Decision::Allow
+            } else {
+                Decision::Deny {
+                    reason: "no".into(),
+                }
+            })
+        }
+        async fn effective_grants(
+            &self,
+            _p: kubeclaw_store::PrincipalId,
+        ) -> anyhow::Result<PermissionSet> {
+            Ok(PermissionSet(vec![]))
+        }
+    }
+
+    fn ctx() -> TurnContext {
+        TurnContext {
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
+            channel_instance: "chan-1".into(),
+            conversation_ref: "conv-1".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_for_the_credential_resource_with_the_channel_and_returns_the_decision() {
+        let allow = Recording(Mutex::new(vec![]), true);
+        assert!(authorize_credential(&allow, &ctx(), "anthropic")
+            .await
+            .unwrap());
+        assert_eq!(
+            allow.0.lock().unwrap()[0],
+            (
+                "credential:anthropic".to_string(),
+                Some("chan-1".to_string())
+            )
+        );
+        // Positive control: the same call is refused when the engine denies.
+        let deny = Recording(Mutex::new(vec![]), false);
+        assert!(!authorize_credential(&deny, &ctx(), "anthropic")
+            .await
+            .unwrap());
+    }
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+    use kubeclaw_store::registry::{put_tool, ToolManifest, Uses};
+    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
+
+    fn manifest(name: &str, uses: Uses) -> ToolManifest {
+        ToolManifest {
+            name: name.to_string(),
+            image: format!("ex.com/{name}@sha256:{}", "0".repeat(64)),
+            description: "d".to_string(),
+            args_json_schema: serde_json::json!({"type": "object"}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            uses,
+        }
+    }
+
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_uses_and_defaults_and_survives_a_malformed_row() {
+        let c = Postgres::default().start().await.expect("start postgres");
+        let port = c.get_host_port_ipv4(5432).await.expect("port");
+        let pool = sqlx::PgPool::connect(&format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+        ))
+        .await
+        .unwrap();
+        kubeclaw_store::run_migrations(&pool).await.unwrap();
+        let declared = Uses {
+            llm: true,
+            capabilities: vec!["x".to_string()],
+        };
+        put_tool(&pool, &manifest("with_uses", declared.clone()))
+            .await
+            .unwrap();
+        put_tool(&pool, &manifest("plain", Uses::default()))
+            .await
+            .unwrap();
+        put_tool(&pool, &manifest("corrupt", declared.clone()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tool_manifest SET uses = '\"garbage\"'::jsonb WHERE name = 'corrupt'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let uses_of = |n: &str| rows.iter().find(|r| r.name == n).unwrap().uses.clone();
+        assert_eq!(uses_of("with_uses"), declared);
+        assert_eq!(uses_of("plain"), Uses::default(), "default control");
+        assert_eq!(
+            uses_of("corrupt"),
+            Uses::default(),
+            "malformed fails closed"
         );
     }
 }

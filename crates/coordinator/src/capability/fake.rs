@@ -12,12 +12,16 @@ pub struct FakeCapability {
     tools: Vec<McpTool>,
     results: HashMap<String, CallResult>,
     unreachable: bool,
-    /// Every (endpoint, token, tool) this fake was called with, so tests
-    /// can assert WHICH token was presented — that is how Task 3's identity
-    /// assertions are checked without a real capability. `tool` is empty
-    /// for a `list_tools` call, since it names no single tool.
-    pub calls: Mutex<Vec<(String, String, String)>>,
+    /// Every call this fake saw: ((endpoint, token, tool), delegation),
+    /// recorded as ONE tuple under ONE lock so a call and the delegation it
+    /// presented can never drift apart under concurrent hook calls. `tool`
+    /// is empty (and the delegation `None`) for a `list_tools` call. Read
+    /// through `calls()`, `delegations()` or `calls_with_delegation()`.
+    records: Mutex<Vec<(CallRecord, Option<String>)>>,
 }
+
+/// (endpoint, token, tool) of one recorded call.
+pub type CallRecord = (String, String, String);
 
 impl FakeCapability {
     pub fn new(tools: Vec<McpTool>, results: HashMap<String, CallResult>) -> Self {
@@ -25,7 +29,7 @@ impl FakeCapability {
             tools,
             results,
             unreachable: false,
-            calls: Mutex::new(Vec::new()),
+            records: Mutex::new(Vec::new()),
         }
     }
 
@@ -37,22 +41,51 @@ impl FakeCapability {
             tools: Vec::new(),
             results: HashMap::new(),
             unreachable: true,
-            calls: Mutex::new(Vec::new()),
+            records: Mutex::new(Vec::new()),
         }
     }
 
-    fn record(&self, endpoint: &str, token: &str, tool: &str) {
-        self.calls
+    fn record(&self, endpoint: &str, token: &str, tool: &str, delegation: Option<&str>) {
+        self.records
             .lock()
-            .expect("FakeCapability calls mutex poisoned")
-            .push((endpoint.to_string(), token.to_string(), tool.to_string()));
+            .expect("FakeCapability records mutex poisoned")
+            .push((
+                (endpoint.to_string(), token.to_string(), tool.to_string()),
+                delegation.map(str::to_string),
+            ));
+    }
+
+    /// Every (endpoint, token, tool) this fake was called with, so tests
+    /// can assert WHICH token was presented. `tool` is empty for `list_tools`.
+    pub fn calls(&self) -> Vec<CallRecord> {
+        self.calls_with_delegation()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    /// The delegation presented on each call, aligned with `calls()`
+    /// (`None` for `list_tools` and for calls made without one).
+    pub fn delegations(&self) -> Vec<Option<String>> {
+        self.calls_with_delegation()
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect()
+    }
+
+    /// Each call with its delegation, snapshotted under one lock.
+    pub fn calls_with_delegation(&self) -> Vec<(CallRecord, Option<String>)> {
+        self.records
+            .lock()
+            .expect("FakeCapability records mutex poisoned")
+            .clone()
     }
 }
 
 #[async_trait]
 impl CapabilityClient for FakeCapability {
     async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
-        self.record(endpoint, token, "");
+        self.record(endpoint, token, "", None);
         if self.unreachable {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
         }
@@ -65,8 +98,9 @@ impl CapabilityClient for FakeCapability {
         token: &str,
         tool: &str,
         _arguments: serde_json::Value,
+        delegation: Option<&str>,
     ) -> anyhow::Result<CallResult> {
-        self.record(endpoint, token, tool);
+        self.record(endpoint, token, tool, delegation);
         if self.unreachable {
             anyhow::bail!("FakeCapability: endpoint {endpoint} is unreachable");
         }
@@ -108,7 +142,13 @@ mod tests {
         );
         let fake = FakeCapability::new(vec![tool("search")], results);
         let out = fake
-            .call_tool("http://cap", "tok", "search", serde_json::json!({"q": "x"}))
+            .call_tool(
+                "http://cap",
+                "tok",
+                "search",
+                serde_json::json!({"q": "x"}),
+                None,
+            )
             .await
             .unwrap();
         assert!(!out.is_error);
@@ -119,7 +159,7 @@ mod tests {
     async fn an_uncanned_tool_is_a_loud_error_not_a_default_success() {
         let fake = FakeCapability::new(vec![], HashMap::new());
         let err = fake
-            .call_tool("http://cap", "tok", "missing", serde_json::json!({}))
+            .call_tool("http://cap", "tok", "missing", serde_json::json!({}), None)
             .await
             .expect_err("no canned result should be a hard error, not a silent Ok");
         assert!(err.to_string().contains("missing"));
@@ -130,7 +170,7 @@ mod tests {
         let fake = FakeCapability::unreachable();
         assert!(fake.list_tools("http://cap", "tok").await.is_err());
         assert!(fake
-            .call_tool("http://cap", "tok", "anything", serde_json::json!({}))
+            .call_tool("http://cap", "tok", "anything", serde_json::json!({}), None)
             .await
             .is_err());
     }
@@ -143,11 +183,17 @@ mod tests {
         let fake = FakeCapability::new(vec![tool("search")], HashMap::new());
         let _ = fake.list_tools("http://cap-1", "tok-a").await;
         let _ = fake
-            .call_tool("http://cap-1", "tok-b", "search", serde_json::json!({}))
+            .call_tool(
+                "http://cap-1",
+                "tok-b",
+                "search",
+                serde_json::json!({}),
+                None,
+            )
             .await;
-        let calls = fake.calls.lock().unwrap();
+        let calls = fake.calls();
         assert_eq!(
-            *calls,
+            calls,
             vec![
                 (
                     "http://cap-1".to_string(),
@@ -161,5 +207,32 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn records_the_delegation_presented_on_a_call_and_none_for_list() {
+        let fake = FakeCapability::new(vec![tool("search")], HashMap::new());
+        let _ = fake.list_tools("http://cap", "tok").await;
+        let _ = fake
+            .call_tool(
+                "http://cap",
+                "tok",
+                "search",
+                serde_json::json!({}),
+                Some("dtok"),
+            )
+            .await;
+        let _ = fake
+            .call_tool("http://cap", "tok", "search", serde_json::json!({}), None)
+            .await;
+        assert_eq!(
+            fake.delegations(),
+            vec![None, Some("dtok".to_string()), None]
+        );
+        // One lock, one tuple per call: the pairing cannot drift.
+        let paired = fake.calls_with_delegation();
+        assert_eq!(paired.len(), 3);
+        assert_eq!(paired[1].0 .2, "search");
+        assert_eq!(paired[1].1.as_deref(), Some("dtok"));
     }
 }

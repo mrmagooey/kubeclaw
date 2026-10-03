@@ -250,38 +250,28 @@ impl SqlPolicyEngine {
     /// §4.3). `turn_id` is left NULL: `AuthzRequest` has no turn context to
     /// give it yet in this milestone.
     ///
-    /// NOTE ON SCHEMA MISMATCH: the task brief's sample code for this
-    /// function inserted into a column named `principal_id` and bound
-    /// `reason` as `Option<&str>` (NULL on allow). Neither matches the real,
-    /// already-committed schema in
-    /// crates/store/migrations/0004_audit_quota.sql: the column is named
-    /// `principal` (not `principal_id`), and `reason TEXT NOT NULL` has no
-    /// NULL case at all -- every row, allow or deny, must carry a non-empty
-    /// human-readable reason. This function has been written against the
-    /// real migration, not the brief's sample, per the standing instruction
-    /// that a real constraint outranks a fixture/sample when they disagree.
+    /// Writes against `crates/store/migrations/0004_audit_quota.sql`: the
+    /// column is `principal` (a UUID), and `reason TEXT NOT NULL` means every
+    /// row, allow or deny, carries a non-empty human-readable reason.
     async fn write_audit(
         &self,
-        principal_id: &str,
+        principal_id: uuid::Uuid,
         verb: Verb,
         resource: &str,
         verdict: &str,
         reason: &str,
+        via: Option<&str>,
     ) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
-            VALUES ($1::uuid, $2, $3, $4, $5, now())
-            "#,
+        kubeclaw_store::audit::insert_audit(
+            &self.pool,
+            principal_id,
+            verb_to_str(verb),
+            resource,
+            verdict,
+            reason,
+            via,
         )
-        .bind(principal_id)
-        .bind(verb_to_str(verb))
-        .bind(resource)
-        .bind(verdict)
-        .bind(reason)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 }
 
@@ -313,8 +303,15 @@ impl PolicyEngine for SqlPolicyEngine {
                 .await?;
         if active != Some(true) {
             let reason = "principal is disabled or does not exist".to_string();
-            self.write_audit(&principal_id, req.verb, resource, "deny", &reason)
-                .await?;
+            self.write_audit(
+                req.principal.0,
+                req.verb,
+                resource,
+                "deny",
+                &reason,
+                req.via.as_deref(),
+            )
+            .await?;
             return Ok(Decision::Deny { reason });
         }
 
@@ -416,8 +413,15 @@ impl PolicyEngine for SqlPolicyEngine {
             ),
             Decision::Deny { reason } => ("deny", reason.clone()),
         };
-        self.write_audit(&principal_id, req.verb, resource, verdict, &reason)
-            .await?;
+        self.write_audit(
+            req.principal.0,
+            req.verb,
+            resource,
+            verdict,
+            &reason,
+            req.via.as_deref(),
+        )
+        .await?;
 
         Ok(decision)
     }

@@ -29,3 +29,10 @@ pub use schema::{validate, validate_args_json_schema, SchemaError, SchemaKind};
 /// don't — that would quietly hide how much of the contract is actually
 /// discoverable from outside this repo.
 pub const TOKEN_HEADER: &str = "x-kubeclaw-token";
+
+/// Catalog id of the operator entry fronting the workload gateway (spec §4.5).
+/// Defined once here; the coordinator's admin validation and gateway code
+/// both import it. Deliberately a SEPARATE concept from the broker's
+/// `GATEWAY_AUDIENCE` (the `aud` of a delegation token): the two merely share a
+/// string today, and neither may be derived from the other.
+pub const GATEWAY_CATALOG_ID: &str = "kubeclaw-gateway";

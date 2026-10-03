@@ -332,6 +332,7 @@ impl CapabilityClient for RoutingCapability {
         _token: &str,
         _tool: &str,
         _arguments: serde_json::Value,
+        _delegation: Option<&str>,
     ) -> anyhow::Result<CallResult> {
         anyhow::bail!("RoutingCapability does not script calls")
     }
@@ -460,6 +461,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         capability_token_ttl: TTL,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
+        live_turns: Default::default(),
         oidc: None,
         matrix: None,
         signed_webhook: None,
@@ -475,7 +477,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
     .expect("run_turn must not hang")
     .expect("run_turn");
 
-    let calls = fake.calls.lock().unwrap();
+    let calls = fake.calls();
     // calls[0] is the list_tools call (empty tool name); the call_tool
     // invocation is the next one that names a real tool.
     let (_endpoint, token, called_tool) = calls

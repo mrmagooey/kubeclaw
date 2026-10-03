@@ -25,6 +25,12 @@ pub struct CoordinatorConfig {
     /// alongside the gRPC `ChannelService` server, following the same
     /// `KUBECLAW_*` env-var pattern as every other bind address here.
     pub admin_bind: SocketAddr,
+    /// Bind address for the workload gateway (spec §4.4): 9003, NOT 9002
+    /// which is `admin_bind`. Reachable by workloads only through the
+    /// broker's `kubeclaw-gateway` passthrough route.
+    pub gateway_bind: SocketAddr,
+    /// Workload gateway limits and model allow-list (spec §4.4).
+    pub gateway: crate::gateway::GatewayConfig,
     /// The Kubernetes namespace the coordinator itself runs in and spawns
     /// tool Jobs into (`K8sJobRunner::new`'s `namespace` argument).
     pub namespace: String,
@@ -115,6 +121,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("database_url", &"<redacted>")
             .field("blob_bind", &self.blob_bind)
             .field("admin_bind", &self.admin_bind)
+            .field("gateway_bind", &self.gateway_bind)
+            .field("gateway", &self.gateway)
             .field("namespace", &self.namespace)
             .field("catalog_path", &self.catalog_path)
             .field("keyring_path", &self.keyring_path)
@@ -146,6 +154,11 @@ impl CoordinatorConfig {
             .unwrap_or_else(|_| "0.0.0.0:9002".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_ADMIN_BIND must be a socket address: {e}"))?;
+        let gateway_bind = std::env::var("KUBECLAW_GATEWAY_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:9003".to_string())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
+        let gateway = crate::gateway::GatewayConfig::from_env()?;
         let namespace = std::env::var("KUBECLAW_NAMESPACE")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_NAMESPACE must be set"))?;
         let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
@@ -179,6 +192,8 @@ impl CoordinatorConfig {
             database_url,
             blob_bind,
             admin_bind,
+            gateway_bind,
+            gateway,
             namespace,
             catalog_path,
             keyring_path,
@@ -208,6 +223,11 @@ mod tests {
         "KUBECLAW_DATABASE_URL",
         "KUBECLAW_BLOB_BIND",
         "KUBECLAW_ADMIN_BIND",
+        "KUBECLAW_GATEWAY_BIND",
+        "KUBECLAW_GATEWAY_ALLOWED_MODELS",
+        "KUBECLAW_GATEWAY_MAX_TOKENS_CAP",
+        "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN",
+        "KUBECLAW_GATEWAY_MAX_DEPTH",
         "KUBECLAW_NAMESPACE",
         "KUBECLAW_CATALOG_PATH",
         "KUBECLAW_KEYRING_PATH",
@@ -234,6 +254,30 @@ mod tests {
     /// defect in `from_env`. Every test below takes this lock for its
     /// entire body before touching an env var.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn from_env_defaults_the_gateway_bind_to_9003_not_the_admin_port() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(cfg.gateway_bind, "0.0.0.0:9003".parse().unwrap());
+        assert_ne!(cfg.gateway_bind, cfg.admin_bind);
+        // Positive control: the env var overrides the default.
+        std::env::set_var("KUBECLAW_GATEWAY_BIND", "127.0.0.1:19003");
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(cfg.gateway_bind, "127.0.0.1:19003".parse().unwrap());
+        // A garbage gateway number fails startup.
+        std::env::set_var("KUBECLAW_GATEWAY_MAX_DEPTH", "0");
+        assert!(CoordinatorConfig::from_env().is_err());
+        clear_all();
+    }
 
     #[test]
     fn from_env_requires_database_url() {
@@ -317,6 +361,8 @@ mod tests {
             database_url: "postgres://u:super-secret-password@postgres:5432/kubeclaw".to_string(),
             blob_bind: "0.0.0.0:9001".parse().unwrap(),
             admin_bind: "0.0.0.0:9002".parse().unwrap(),
+            gateway_bind: "0.0.0.0:9003".parse().unwrap(),
+            gateway: crate::gateway::GatewayConfig::from_lookup(|_| None).unwrap(),
             namespace: "kubeclaw-e2e-namespace-marker".to_string(),
             catalog_path: std::path::PathBuf::from("/etc/kubeclaw/catalog.json"),
             keyring_path: std::path::PathBuf::from("/etc/kubeclaw/keyring.json"),

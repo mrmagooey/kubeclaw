@@ -90,6 +90,9 @@ enum Command {
     /// same as channel-instance's credential handling: to stdout, or to
     /// `--credential-out <file>` at mode 0600.
     ChannelToken(ChannelTokenArgs),
+    /// Capability-scoped operator verbs (docs/specs/2026-10-02-v2-capability-composition.md §4.10).
+    /// Requires admin:capabilities.
+    Capability(CapabilityArgs),
     /// Set (upsert), list or remove a quota bucket (S3-T1). Requires
     /// admin:quota. No escalation guard -- a bucket bounds consumption, it
     /// grants no permission.
@@ -414,6 +417,57 @@ enum ChannelTokenAction {
         #[command(flatten)]
         credential_out: CredentialOutArg,
     },
+}
+
+#[derive(Args)]
+struct CapabilityArgs {
+    #[command(subcommand)]
+    action: CapabilityAction,
+}
+
+#[derive(Subcommand)]
+enum CapabilityAction {
+    /// Mint or rotate the long-lived service token a capability uses for
+    /// background (turn-less) gateway calls. Printed exactly once.
+    ServiceToken(ServiceTokenArgs),
+}
+
+#[derive(Args)]
+struct ServiceTokenArgs {
+    #[command(subcommand)]
+    action: ServiceTokenAction,
+}
+
+#[derive(Subcommand)]
+enum ServiceTokenAction {
+    /// Creates `svc:<cap>` (and default 60/h llm_call + tool_invocation buckets) if absent.
+    Mint {
+        capability: String,
+        /// Default 2592000 (30 d), max 7776000 (90 d).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+        #[command(flatten)]
+        credential_out: CredentialOutArg,
+    },
+    /// `token_epoch += 1` (old tokens refused immediately), then mints a new token.
+    Rotate {
+        capability: String,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+        #[command(flatten)]
+        credential_out: CredentialOutArg,
+    },
+}
+
+fn service_token_request(ttl_secs: Option<u64>) -> serde_json::Value {
+    match ttl_secs {
+        Some(t) => serde_json::json!({ "ttl_secs": t }),
+        None => serde_json::json!({}),
+    }
 }
 
 #[derive(Args)]
@@ -1509,6 +1563,50 @@ async fn run() -> anyhow::Result<()> {
                 output_credential(minted, &credential_out)?;
             }
         },
+        Command::Capability(CapabilityArgs {
+            action: CapabilityAction::ServiceToken(ServiceTokenArgs { action }),
+        }) => {
+            let (capability, ttl_secs, token, credential_out, rotate) = match action {
+                ServiceTokenAction::Mint {
+                    capability,
+                    ttl_secs,
+                    token: TokenArg { token },
+                    credential_out,
+                } => (capability, ttl_secs, token, credential_out, false),
+                ServiceTokenAction::Rotate {
+                    capability,
+                    ttl_secs,
+                    token: TokenArg { token },
+                    credential_out,
+                } => (capability, ttl_secs, token, credential_out, true),
+            };
+            let mut segments = vec![
+                "registry",
+                "capabilities",
+                capability.as_str(),
+                "service-token",
+            ];
+            if rotate {
+                segments.push("rotate");
+            }
+            let resp = client
+                .post(admin_url(&cli.url, &segments)?)
+                .bearer_auth(&token)
+                .json(&service_token_request(ttl_secs))
+                .send()
+                .await?;
+            let status = resp.status();
+            let response_body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                anyhow::bail!(rbac_error_message(status, &response_body));
+            }
+            let parsed: serde_json::Value =
+                serde_json::from_str(&response_body).context("parsing service-token response")?;
+            let minted = parsed["token"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("service-token response carried no token"))?;
+            output_credential(minted, &credential_out)?;
+        }
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,
@@ -1920,6 +2018,15 @@ mod tests {
                 "id_token": "a.b.c",
             })
         );
+    }
+
+    #[test]
+    fn service_token_request_carries_ttl_only_when_given() {
+        assert_eq!(
+            service_token_request(Some(60)),
+            serde_json::json!({"ttl_secs": 60})
+        );
+        assert_eq!(service_token_request(None), serde_json::json!({}));
     }
 
     /// Spec delta #6 / requirement 1: omitting `--entry` entirely must

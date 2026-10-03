@@ -16,11 +16,6 @@ use uuid::Uuid;
 
 const DEFAULT_MODEL: &str = "claude-3-5-sonnet-fake";
 
-/// Request timeout for every capability (MCP) call. Not a config knob --
-/// unlike everything `CoordinatorConfig` reads, this has never needed to
-/// vary between installs.
-const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// TTL on the identity token minted per capability call. Short-lived by
 /// design (spec §5.1): it only needs to outlive one `tools/call` round
 /// trip, not a whole turn.
@@ -399,8 +394,9 @@ async fn run_server() -> anyhow::Result<()> {
         .strip_suffix("/anthropic")
         .unwrap_or(&config.broker_anthropic_base_url)
         .to_string();
-    let llm: Arc<dyn LlmProvider> =
-        Arc::new(AnthropicProvider::new(broker_bare_base_url).with_keyring(keyring.clone()));
+    let llm: Arc<dyn LlmProvider> = Arc::new(
+        AnthropicProvider::new(broker_bare_base_url.clone()).with_keyring(keyring.clone()),
+    );
 
     let registry = Arc::new(ConnectionRegistry::new());
 
@@ -447,7 +443,9 @@ async fn run_server() -> anyhow::Result<()> {
         )),
     ];
 
-    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(CAPABILITY_TIMEOUT));
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(HttpMcpClient::new(
+        kubeclaw_coordinator::capability::CAPABILITY_CALL_TIMEOUT,
+    ));
 
     // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
     // group (`CoordinatorConfig::from_env`'s doc comment) -- a deployment
@@ -508,6 +506,8 @@ async fn run_server() -> anyhow::Result<()> {
                 pool.clone(),
             )) as Arc<dyn kubeclaw_coordinator::auth::Authenticator>
         });
+    // Shared with the workload gateway (Task 9): one live-turn set.
+    let live_turns = Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default());
     let deps = Arc::new(TurnDeps {
         pool: pool.clone(),
         policy: policy.clone(),
@@ -520,10 +520,32 @@ async fn run_server() -> anyhow::Result<()> {
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
+        live_turns: live_turns.clone(),
         oidc,
         matrix,
         signed_webhook,
     });
+
+    // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
+    // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
+    let gateway_state = Arc::new(kubeclaw_coordinator::gateway::GatewayState::try_new(
+        pool.clone(),
+        policy.clone(),
+        deps.keyring.clone(),
+        live_turns.clone(),
+        config.gateway.clone().with_default_model(&deps.model),
+        &broker_bare_base_url,
+    )?);
+    // Bound inline: a bind failure aborts startup rather than leaving a
+    // coordinator running with no gateway.
+    let gateway_bind = config.gateway_bind;
+    let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
+        .await
+        .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
+    tokio::spawn(supervise_gateway(
+        serve_gateway(gateway_listener, gateway_state),
+        |code| std::process::exit(code),
+    ));
 
     // (W2, review follow-up) Cloned before the move into `service` below --
     // the admin surface needs the SAME registry the gRPC service uses, so
@@ -625,6 +647,39 @@ async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow
     Ok(())
 }
 
+/// The gateway is a startup invariant (a bind failure aborts startup), so it must
+/// not die silently afterwards either: when `serve` returns for any reason, log and
+/// call `exit(1)` so Kubernetes restarts the pod. `exit` is injected for tests.
+/// An `Ok` return is currently unreachable (the accept loop never returns `Ok` and
+/// there is no graceful-shutdown handler); adding graceful shutdown must stop
+/// treating `Ok` as fatal here.
+async fn supervise_gateway(
+    serve: impl std::future::Future<Output = anyhow::Result<()>>,
+    exit: impl FnOnce(i32),
+) {
+    match serve.await {
+        Err(e) => {
+            tracing::error!(error = %e, "workload gateway exited; terminating the coordinator")
+        }
+        Ok(()) => tracing::error!("workload gateway stopped serving; terminating the coordinator"),
+    }
+    exit(1);
+}
+
+/// Serves the workload gateway (spec §4.4) on its own bind address, same
+/// shape as `serve_blob`.
+async fn serve_gateway(
+    listener: tokio::net::TcpListener,
+    state: Arc<kubeclaw_coordinator::gateway::GatewayState>,
+) -> anyhow::Result<()> {
+    let app = kubeclaw_coordinator::gateway::router(state);
+    tracing::info!(bind = ?listener.local_addr().ok(), "workload gateway listening");
+    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
+        .await
+        .context("serving workload gateway")?;
+    Ok(())
+}
+
 // ---------- seed-e2e-fixture ----------
 
 /// Test-only surface (Task 10) -- never used by a real install. Creates the
@@ -689,6 +744,66 @@ struct SeedFixtureArgs {
     /// `--register-tool` caller is unaffected.
     #[arg(long = "workspace-tool")]
     workspace_tool: Vec<String>,
+    /// TEST-ONLY (spec §13 C9). `<capability name>:<uses json>`, repeatable.
+    /// Sets `capability_manifest.uses` (docs/specs/2026-10-02-v2-capability-composition.md
+    /// §4.2) for a capability named in a `--register-capability` entry, e.g.
+    /// `summarise:{"llm":true}`. Absent = the empty default. Applied on
+    /// conflict too, so a re-seed always replaces a previous run's `uses`.
+    #[arg(long = "capability-uses")]
+    capability_uses: Vec<String>,
+    /// TEST-ONLY (spec §13 C9). Same, for `tool_manifest.uses` and a
+    /// `--register-tool` entry.
+    #[arg(long = "tool-uses")]
+    tool_uses: Vec<String>,
+}
+
+/// TEST-ONLY. `<name>:<json>`; the JSON must be an object that deserializes
+/// as `Uses`.
+fn parse_uses_override(spec: &str) -> anyhow::Result<(String, serde_json::Value)> {
+    let (name, json) = spec.split_once(':').with_context(|| {
+        format!("--capability-uses/--tool-uses must be <name>:<json>, got {spec:?}")
+    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(json).with_context(|| format!("uses json for {name:?}"))?;
+    if !value.is_object() {
+        anyhow::bail!("uses for {name:?} must be a JSON object");
+    }
+    let _: kubeclaw_store::registry::Uses =
+        serde_json::from_value(value.clone()).with_context(|| {
+            format!("uses for {name:?} must match {{\"llm\": bool, \"capabilities\": [..]}}")
+        })?;
+    Ok((name.to_string(), value))
+}
+
+/// TEST-ONLY. Resolves the `uses` JSON to seed for each registered name:
+/// the matching override, else the empty default. Errors if an override
+/// names something that was not registered in this same call.
+fn resolve_uses(
+    specs: &[String],
+    registered: &[&str],
+    flag: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let overrides = specs
+        .iter()
+        .map(|s| parse_uses_override(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (name, _) in &overrides {
+        anyhow::ensure!(
+            registered.contains(&name.as_str()),
+            "{flag} names {name:?}, which this call did not register"
+        );
+    }
+    Ok(registered
+        .iter()
+        .map(|n| {
+            overrides
+                .iter()
+                .rev()
+                .find(|(o, _)| o == n)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| serde_json::json!({"llm": false, "capabilities": []}))
+        })
+        .collect())
 }
 
 struct ParsedTool {
@@ -804,6 +919,22 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .iter()
         .map(|s| parse_register_tool_resources(s))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let tool_uses = resolve_uses(
+        &args.tool_uses,
+        &register_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        "--tool-uses",
+    )?;
+    let capability_uses = resolve_uses(
+        &args.capability_uses,
+        &register_capabilities
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        "--capability-uses",
+    )?;
 
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -925,7 +1056,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .await
         .context("inserting identity")?;
 
-    for tool in &register_tools {
+    for (tool, uses) in register_tools.iter().zip(&tool_uses) {
         // Named override (--register-tool-resources) if this tool has one,
         // else the same `{}` every fixture-registered tool got before that
         // flag existed.
@@ -959,10 +1090,10 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         // rows needed a manual `UPDATE` to clear exactly because of this
         // gap.
         sqlx::query(
-            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6) \
+            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses) \
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7) \
              ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
-             credentials = EXCLUDED.credentials",
+             credentials = EXCLUDED.credentials, uses = EXCLUDED.uses",
         )
         .bind(&tool.name)
         .bind(&tool.image)
@@ -970,6 +1101,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .bind(tool_manifest_credentials(&tool.credential_id))
         .bind(resources_json)
         .bind(needs_workspace)
+        // TEST-ONLY `--tool-uses` (F19): applied on conflict too.
+        .bind(uses)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
@@ -1026,11 +1159,12 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // tool's definition, a re-seeded capability's endpoint/hooks are
     // exactly what THIS run's fixture wants to be true, and a prior run's
     // stale hooks list must not silently linger.
-    for cap in &register_capabilities {
+    for (cap, uses) in register_capabilities.iter().zip(&capability_uses) {
         sqlx::query(
-            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) \
-             VALUES ($1, $2, $3, '{}'::text[], $4) \
-             ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks",
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) \
+             VALUES ($1, $2, $3, '{}'::text[], $4, $5) \
+             ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks, \
+             uses = EXCLUDED.uses",
         )
         .bind(&cap.name)
         .bind(format!(
@@ -1040,6 +1174,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         ))
         .bind(&cap.endpoint)
         .bind(&cap.hooks)
+        // TEST-ONLY `--capability-uses`: applied on conflict too.
+        .bind(uses)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting capability_manifest '{}'", cap.name))?;
@@ -1132,6 +1268,64 @@ async fn grant_resource(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn supervise_gateway_exits_when_the_listener_stops_and_not_before() {
+        let exited = std::sync::atomic::AtomicI32::new(0);
+        // Positive control: a still-serving future never triggers the exit.
+        let pending = supervise_gateway(std::future::pending::<anyhow::Result<()>>(), |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A post-startup serve error exits non-zero.
+        supervise_gateway(async { Err(anyhow::anyhow!("accept loop died")) }, |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A clean return is just as fatal: the gateway is gone either way.
+        exited.store(0, std::sync::atomic::Ordering::SeqCst);
+        supervise_gateway(async { Ok(()) }, |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn parse_uses_override_splits_name_from_json_and_validates_it() {
+        let (name, uses) =
+            parse_uses_override("rag:{\"llm\":true,\"capabilities\":[\"echo\"]}").unwrap();
+        assert_eq!(name, "rag");
+        assert_eq!(
+            uses,
+            serde_json::json!({"llm": true, "capabilities": ["echo"]})
+        );
+        assert!(parse_uses_override("rag").is_err(), "no json part");
+        assert!(parse_uses_override("rag:{not json").is_err());
+        assert!(parse_uses_override("rag:[1]").is_err(), "must be an object");
+        assert!(
+            parse_uses_override("rag:{\"llm\":\"yes\"}").is_err(),
+            "must match the Uses shape"
+        );
+    }
+
+    #[test]
+    fn resolve_uses_applies_overrides_defaults_the_rest_and_rejects_unregistered_names() {
+        let specs = vec!["b:{\"llm\":true}".to_string()];
+        let got = resolve_uses(&specs, &["a", "b"], "--x").unwrap();
+        assert_eq!(
+            got[0],
+            serde_json::json!({"llm": false, "capabilities": []})
+        );
+        assert_eq!(got[1], serde_json::json!({"llm": true}));
+        assert!(resolve_uses(&specs, &["a"], "--x").is_err());
+    }
 
     #[test]
     fn parse_register_tool_splits_name_first_and_credential_id_last() {
