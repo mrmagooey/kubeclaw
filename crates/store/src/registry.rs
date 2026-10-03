@@ -25,6 +25,10 @@ fn default_json_object() -> serde_json::Value {
 }
 
 /// What a manifest may call through the workload gateway (spec §4.2).
+///
+/// `deny_unknown_fields` means adding a field needs a coordinated rollout: an
+/// older binary reading a manifest that carries the newer key treats it as
+/// "declares nothing" (fail-closed, with a `warn!`), not as an ignored extra.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Uses {

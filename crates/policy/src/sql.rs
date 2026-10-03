@@ -250,16 +250,9 @@ impl SqlPolicyEngine {
     /// §4.3). `turn_id` is left NULL: `AuthzRequest` has no turn context to
     /// give it yet in this milestone.
     ///
-    /// NOTE ON SCHEMA MISMATCH: the task brief's sample code for this
-    /// function inserted into a column named `principal_id` and bound
-    /// `reason` as `Option<&str>` (NULL on allow). Neither matches the real,
-    /// already-committed schema in
-    /// crates/store/migrations/0004_audit_quota.sql: the column is named
-    /// `principal` (not `principal_id`), and `reason TEXT NOT NULL` has no
-    /// NULL case at all -- every row, allow or deny, must carry a non-empty
-    /// human-readable reason. This function has been written against the
-    /// real migration, not the brief's sample, per the standing instruction
-    /// that a real constraint outranks a fixture/sample when they disagree.
+    /// Writes against `crates/store/migrations/0004_audit_quota.sql`: the
+    /// column is `principal` (a UUID), and `reason TEXT NOT NULL` means every
+    /// row, allow or deny, carries a non-empty human-readable reason.
     async fn write_audit(
         &self,
         principal_id: uuid::Uuid,
