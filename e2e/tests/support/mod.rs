@@ -960,6 +960,25 @@ pub fn seed_e2e_fixture_with_capability(
     grants: &[&str],
     capabilities: &[(&str, &str, &[&str])],
 ) -> Result<String> {
+    seed_e2e_fixture_with_capability_and(
+        channel_instance_id,
+        principal_username,
+        grants,
+        capabilities,
+        &[],
+    )
+}
+
+/// `extra_args` are appended verbatim to the `seed-e2e-fixture` command line
+/// (e.g. `--capability-uses summarise:{"llm":true}`); everything else is as
+/// `seed_e2e_fixture_with_capability`.
+pub fn seed_e2e_fixture_with_capability_and(
+    channel_instance_id: &str,
+    principal_username: &str,
+    grants: &[&str],
+    capabilities: &[(&str, &str, &[&str])],
+    extra_args: &[&str],
+) -> Result<String> {
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
@@ -978,6 +997,9 @@ pub fn seed_e2e_fixture_with_capability(
     for (name, endpoint, hooks) in capabilities {
         args.push("--register-capability".into());
         args.push(format!("{name}:{endpoint}:{}", hooks.join(",")));
+    }
+    for a in extra_args {
+        args.push((*a).to_string());
     }
     let pod_name = format!("seed-{channel_instance_id}");
     let _ = Command::new("kubectl")

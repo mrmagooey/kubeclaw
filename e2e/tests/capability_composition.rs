@@ -1,0 +1,839 @@
+// e2e/tests/capability_composition.rs
+//
+// Capability composition (docs/specs/2026-10-02-v2-capability-composition.md §8.3):
+// a real capability (reference/capability-summarise, T2, dialled by the real
+// coordinator) calls the LLM through the workload gateway -- reached only through
+// the broker's `kubeclaw-gateway` passthrough route -- using a real delegation
+// token, against the mock LLM (reference/fake-llm). Requires a cluster from
+// `cd e2e && ./cluster-up.sh`; run with `--test-threads=1`.
+//
+// Conventions in this file:
+//   * Every count is a before/after DELTA (fake-llm's `/debug/calls`, the
+//     `authz_audit` id high-water mark): the suite is re-runnable and other
+//     suites share the fake.
+//   * The nested call is located by POSITION in the delta (a turn that calls
+//     `summarise` is exactly [turn call 1, NESTED, turn call 2], strictly
+//     sequential), never as "the last request".
+//   * Every "X did not happen" assertion has a positive control in the same test.
+//   * Depth-exceeded is NOT reachable in cycle 1 (the gateway has no `/mcp`
+//     route until cycle 2, and a depth-1 token cannot nest further); its e2e is
+//     Task 16.
+mod support;
+
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use base64::Engine;
+use kubeclaw_broker::KeyRing;
+use serde_json::{json, Value};
+
+use support::*;
+
+const SUMMARISE_ENDPOINT: &str =
+    "http://capability-summarise.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+/// The coordinator's `DEFAULT_MODEL` (`KUBECLAW_MODEL` is unset in the e2e manifest),
+/// which is also the gateway's default allow-list.
+const MODEL: &str = "claude-3-5-sonnet-fake";
+/// Value of `broker-credentials/anthropic-fake-key` (see e2e/tests/turn.rs).
+const FAKE_ANTHROPIC_KEY: &str = "fake-anthropic-key-e2e";
+/// Value of `broker-credentials/demo-secret-token`, stamped on `echo-credentialed` (egress.rs).
+const ECHO_REAL_SECRET: &str = "upstream-secret-abc123";
+
+fn ring() -> &'static KeyRing {
+    static RING: OnceLock<KeyRing> = OnceLock::new();
+    RING.get_or_init(|| {
+        bring_up_broker_and_coordinator()
+            .expect("failed to seed the shared signing key and bring up broker + coordinator")
+    })
+}
+
+fn summarise_ready() -> Result<()> {
+    if wait_for_deployment("capability-summarise", Duration::from_secs(120))
+        != RolloutOutcome::Ready
+    {
+        bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready -- is e2e/manifests/capability-summarise.yaml applied and capability-summarise:e2e built (cluster-up.sh)?");
+    }
+    Ok(())
+}
+
+fn write_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-composition-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::File::create(&path)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .expect("write temp file");
+    path
+}
+
+fn principal_uuid(username: &str) -> Result<String> {
+    let id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{username}'"
+    ))?;
+    if id.is_empty() {
+        bail!("no user row for {username:?} -- a seed problem, not a test result");
+    }
+    Ok(id)
+}
+
+/// Every `POST /v1/messages` fake-llm has seen, in arrival order (Task 12).
+fn llm_call_list() -> Result<Vec<Value>> {
+    let pf = PortForward::start("fake-llm", 8080)?;
+    let v: Value =
+        reqwest::blocking::get(format!("http://127.0.0.1:{}/debug/calls", pf.local_port))
+            .context("GET /debug/calls")?
+            .json()?;
+    let calls = v["calls"]
+        .as_array()
+        .cloned()
+        .context("fake-llm /debug/calls has no calls array")?;
+    if v["count"].as_u64() != Some(calls.len() as u64) {
+        bail!("fake-llm /debug/calls count disagrees with its calls array: {v}");
+    }
+    Ok(calls)
+}
+
+fn llm_calls() -> Result<usize> {
+    Ok(llm_call_list()?.len())
+}
+
+/// True if any header NAME is `name` (case-insensitive) on a recorded call.
+fn has_header(call: &Value, name: &str) -> bool {
+    call["headers"]
+        .as_object()
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case(name)))
+}
+
+/// True if any header VALUE on a recorded call contains `needle`.
+fn any_header_value_contains(call: &Value, needle: &str) -> bool {
+    call["headers"].as_object().is_some_and(|h| {
+        h.values()
+            .any(|v| v.as_str().unwrap_or("").contains(needle))
+    })
+}
+
+/// `sub` claim of a JWT (payload only, signature NOT checked -- a test-side peek).
+fn jwt_sub(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["sub"].as_str().map(str::to_string)
+}
+
+fn last_delegation() -> Result<Option<String>> {
+    let pf = PortForward::start("capability-summarise", 8080)?;
+    let v: Value = reqwest::blocking::get(format!(
+        "http://127.0.0.1:{}/debug/last-delegation",
+        pf.local_port
+    ))
+    .context("GET /debug/last-delegation")?
+    .json()?;
+    Ok(v["token"].as_str().map(str::to_string))
+}
+
+struct Turn {
+    text: String,
+    principal: String,
+    /// `max(authz_audit.id)` taken after seeding and before the turn: only rows
+    /// with a larger id belong to this turn.
+    audit_after_id: i64,
+    finished: Instant,
+}
+
+fn unique_suffix() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Seeds a verified-by-fixture user + channel (the fixture widens the global
+/// `unverified-ceiling` with every granted resource, as every other suite relies on),
+/// registers `summarise` (`uses.llm` declared iff `declare_llm`; the seed's
+/// `ON CONFLICT ... uses = EXCLUDED.uses` makes every call reset it), drives ONE
+/// turn through a locally-run channel-http adapter that makes the model call
+/// `summarise`, and returns the terminal text.
+fn drive_turn(tag: &str, grants: &[&str], declare_llm: bool) -> Result<Turn> {
+    summarise_ready()?;
+    let _ = ring();
+    let channel = format!("http-e2e-comp-{tag}");
+    let user = format!("comp-user-{tag}");
+    let extra: Vec<&str> = if declare_llm {
+        vec!["--capability-uses", r#"summarise:{"llm":true}"#]
+    } else {
+        vec![]
+    };
+    let credential = seed_e2e_fixture_with_capability_and(
+        &channel,
+        &user,
+        grants,
+        &[("summarise", SUMMARISE_ENDPOINT, &[])],
+        &extra,
+    )?;
+    let principal = principal_uuid(&user)?;
+    let audit_after_id: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .parse()
+        .context("max(authz_audit.id)")?;
+    let credential_file = write_file(&format!("cred-{tag}"), &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        &channel,
+        &credential_file,
+    )?;
+    // A fresh conversation + idempotency key per call: a repeated `drive_turn` with the
+    // same tag in one process must be a NEW turn, not a deduplicated replay.
+    let n = unique_suffix();
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&json!({
+            "user": "e2e-user", "conversation": format!("conv-{tag}-{n}"),
+            "text": r#"CALL_TOOL:summarise__summarise:{"text":"the quick brown fox"}"#,
+            "idempotency_key": format!("turn-{tag}-{n}-{}", std::process::id())
+        }))
+        .timeout(Duration::from_secs(90))
+        .send()
+        .context("POST /message failed")?;
+    let body = resp.text().context("reading SSE body")?;
+    let done = parse_sse_events(&body)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events: {body}"));
+    Ok(Turn {
+        text: done["text"].as_str().unwrap_or_default().to_string(),
+        principal,
+        audit_after_id,
+        finished: Instant::now(),
+    })
+}
+
+/// Audit rows for this turn: `id > turn.audit_after_id` AND the turn's principal (unique per
+/// test user), so reruns and other tests never leak in.
+fn audit_rows(turn: &Turn, resource: &str, verdict: &str, via: &str) -> Result<i64> {
+    Ok(psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {} AND principal = '{}' AND resource = '{resource}' AND verdict = '{verdict}' AND via = '{via}'",
+        turn.audit_after_id, turn.principal
+    ))?
+    .parse()?)
+}
+
+/// Same for a principal not tied to a `Turn` (service mode): rows after `after_id`.
+fn audit_rows_since(
+    after_id: i64,
+    principal: &str,
+    resource: &str,
+    verdict: &str,
+    via: &str,
+) -> Result<i64> {
+    Ok(psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {after_id} AND principal = '{principal}' AND resource = '{resource}' AND verdict = '{verdict}' AND via = '{via}'"
+    ))?
+    .parse()?)
+}
+
+fn audit_high_water() -> Result<i64> {
+    psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .parse()
+        .context("max(authz_audit.id)")
+}
+
+// ---------- admin session (service tokens, roles, disable/enable) ----------
+
+struct Admin {
+    binary: std::path::PathBuf,
+    addr: String,
+    token: String,
+    _pf: Vec<PortForward>,
+}
+
+impl Admin {
+    fn start(tag: &str) -> Result<Admin> {
+        let _ = ring();
+        let pg_pf = PortForward::start("postgres", 5432)?;
+        let database_url = format!(
+            "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+            pg_pf.local_port
+        );
+        let (username, password) = (
+            format!("comp-admin-{tag}"),
+            "correct-horse-battery-comp-e2e",
+        );
+        // `kubeclaw-store seed` refuses to reset an existing admin's password; a rerun
+        // clears the prior row first (same as `mint_channel_token_via_cli`).
+        psql_scalar(&format!(
+            r#"DELETE FROM "user" WHERE username = '{username}'"#
+        ))?;
+        seed_local_admin(&database_url, &username, password)
+            .context("seeding the composition admin")?;
+        let admin_pf = PortForward::start("coordinator", 9002)?;
+        let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+        let binary = admin_cli_binary()?;
+        let (ok, token, stderr) = run_admin_cli(
+            &binary,
+            &addr,
+            &["login", "--username", &username, "--password-stdin"],
+            Some(&format!("{password}\n")),
+        )?;
+        if !ok {
+            bail!("kubeclaw-admin login failed: {stderr}");
+        }
+        Ok(Admin {
+            binary,
+            addr,
+            token,
+            _pf: vec![pg_pf, admin_pf],
+        })
+    }
+
+    fn cli_raw(&self, args: &[&str]) -> Result<(bool, String, String)> {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--token", &self.token]);
+        run_admin_cli(&self.binary, &self.addr, &full, None)
+    }
+
+    fn cli(&self, args: &[&str]) -> Result<String> {
+        let (ok, out, stderr) = self.cli_raw(args)?;
+        if !ok {
+            bail!("kubeclaw-admin {args:?} failed: {stderr}");
+        }
+        Ok(out)
+    }
+
+    /// `capability service-token mint|rotate summarise` -> the token, via `--credential-out`.
+    fn service_token(&self, verb: &str, tag: &str) -> Result<String> {
+        let out = std::env::temp_dir().join(format!(
+            "kubeclaw-e2e-svc-token-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let result = self.cli(&[
+            "capability",
+            "service-token",
+            verb,
+            "summarise",
+            "--credential-out",
+            out.to_str().unwrap(),
+        ]);
+        let read = std::fs::read_to_string(&out);
+        let _ = std::fs::remove_file(&out);
+        result?;
+        Ok(read
+            .context("reading the service token from --credential-out")?
+            .trim()
+            .to_string())
+    }
+
+    /// Registers `summarise` declaring `uses.llm` and grants `svc:summarise` `llm:messages`
+    /// (the operator step spec §4.10 describes: `role put` + `binding create --subject svc:<cap>`).
+    fn prepare_summarise_service(&self) -> Result<()> {
+        let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let manifest = write_file(
+            "summarise-manifest",
+            &json!({
+                "name": "summarise", "image": format!("ghcr.io/kubeclaw/summarise@sha256:{dig}"),
+                "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [], "uses": {"llm": true}
+            })
+            .to_string(),
+        );
+        self.cli(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            manifest.to_str().unwrap(),
+        ])?;
+        let role = write_file(
+            "svc-role",
+            &json!({"permissions": [{"verb": "invoke", "resource": "llm:messages"}]}).to_string(),
+        );
+        self.cli(&[
+            "role",
+            "put",
+            "comp-svc-llm",
+            "--file",
+            role.to_str().unwrap(),
+        ])?;
+        // A previous (failed) run may have left svc:summarise disabled, which makes mint
+        // refuse with 409. `enable` is idempotent; it fails only if the principal does not
+        // exist yet (first ever run), which is fine -- mint below creates it.
+        let _ = self.cli_raw(&["user", "enable", "svc:summarise"]);
+        let _ = self.service_token("mint", "prep")?; // creates svc:summarise (idempotent)
+                                                     // `binding create` is create-only; an "already bound" failure on a re-run is fine.
+        let _ = self.cli_raw(&[
+            "binding",
+            "create",
+            "--role",
+            "comp-svc-llm",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "svc:summarise",
+        ]);
+        Ok(())
+    }
+}
+
+/// POST `{broker}/kubeclaw-gateway/v1/messages` through a port-forward to the BROKER (never the
+/// coordinator: workloads only reach the gateway through the broker passthrough route).
+fn gateway_post(token: &str) -> Result<(u16, Value)> {
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/kubeclaw-gateway/v1/messages",
+            pf.local_port
+        ))
+        .header("x-api-key", token)
+        .json(&json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "background hello"}]}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST through the broker's kubeclaw-gateway route")?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
+}
+
+fn error_message(v: &Value) -> String {
+    v["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+// ---------- 1. positive: a turn ----------
+
+/// The user holds `capability:summarise` and `llm:messages`; `summarise` declares `uses.llm`.
+/// The capability answers a turn using the mock LLM; the audit shows the user-via-capability
+/// row; the mock LLM saw exactly the turn's own two calls plus the ONE nested call.
+#[test]
+fn a_turn_calls_the_llm_through_the_gateway_and_is_audited_user_via_capability() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before = llm_calls()?;
+    let turn = drive_turn("pos", &["capability:summarise", "llm:messages"], true)?;
+    assert!(
+        turn.text.contains("the quick brown fox"),
+        "the capability's LLM-backed result must come back through the turn: {:?}",
+        turn.text
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
+        1,
+        "exactly one nested decision for this turn, attributed user-via-capability"
+    );
+    // Turn LLM call #1 (CALL_TOOL) + the nested call + turn LLM call #2 = 3 upstream calls.
+    let calls = llm_call_list()?;
+    let delta = &calls[before..];
+    assert_eq!(
+        delta.len(),
+        3,
+        "the mock LLM must see the two turn calls plus exactly ONE nested call: {delta:#?}"
+    );
+    // The nested call is the middle one: the turn's first call returned the tool_use that
+    // caused it, and the turn's second call only happens after its result.
+    let nested = &delta[1];
+    let delegation = last_delegation()?.context("the capability saw no delegation token")?;
+    assert_eq!(
+        jwt_sub(&delegation).as_deref(),
+        Some(turn.principal.as_str()),
+        "control: the delegation the capability received is THIS turn's user's"
+    );
+    assert!(
+        any_header_value_contains(nested, FAKE_ANTHROPIC_KEY),
+        "the nested call must carry the broker-stamped provider credential: {nested:#?}"
+    );
+    assert!(
+        !has_header(nested, "x-kubeclaw-delegation"),
+        "no delegation header may reach the upstream: {nested:#?}"
+    );
+    assert!(
+        !any_header_value_contains(nested, &delegation),
+        "the caller's delegation token must never reach the upstream: {nested:#?}"
+    );
+    Ok(())
+}
+
+// ---------- 2. positive: background (service mode) ----------
+
+#[test]
+fn a_minted_service_token_drives_the_same_call_without_any_turn() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("bg")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "bg")?;
+    let audit_before = audit_high_water()?;
+    let before = llm_calls()?;
+    let (status, v) = gateway_post(&token)?;
+    assert_eq!(status, 200, "{v}");
+    let calls = llm_call_list()?;
+    let delta = &calls[before..];
+    assert_eq!(
+        delta.len(),
+        1,
+        "exactly one upstream call, no turn involved: {delta:#?}"
+    );
+    let svc = principal_uuid("svc:summarise")?;
+    assert_eq!(
+        jwt_sub(&token).as_deref(),
+        Some(svc.as_str()),
+        "control: the token is for svc:summarise"
+    );
+    assert_eq!(
+        audit_rows_since(
+            audit_before,
+            &svc,
+            "llm:messages",
+            "allow",
+            "capability:summarise"
+        )?,
+        1,
+        "one service-mode decision attributed svc:summarise via capability:summarise"
+    );
+    // The upstream saw the coordinator's stamped credential and NOT the service token.
+    assert!(any_header_value_contains(&delta[0], FAKE_ANTHROPIC_KEY));
+    assert!(
+        !any_header_value_contains(&delta[0], &token),
+        "the caller's token must never reach the upstream: {:#?}",
+        delta[0]
+    );
+    Ok(())
+}
+
+// ---------- 3. negatives (each with its positive control) ----------
+
+/// Manifest without `uses.llm` -> 403 `not_declared`; the mock LLM sees only the turn's own two
+/// calls. Control: the same user/grants with `uses.llm` declared (test 1) gets 3 calls.
+#[test]
+fn undeclared_uses_is_refused_not_declared_and_the_mock_llm_sees_no_nested_call() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before = llm_calls()?;
+    let turn = drive_turn(
+        "undeclared",
+        &["capability:summarise", "llm:messages"],
+        false,
+    )?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_declared"),
+        "{:?}",
+        turn.text
+    );
+    assert_eq!(
+        llm_calls()? - before,
+        2,
+        "no nested call: only the turn's own two LLM calls"
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
+        0,
+        "no allow row for the refused nested call"
+    );
+    Ok(())
+}
+
+/// The seed's `--capability-uses` is what makes `uses.llm` true, and a re-seed WITHOUT the flag
+/// resets it (the reset is load-bearing: without it one test's declaration would leak into the
+/// next). declared -> ok, re-seeded undeclared -> `not_declared`, declared again -> ok (which
+/// also restores the declared state, so the suite stays re-runnable).
+#[test]
+fn reseeding_without_capability_uses_resets_the_declaration() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let grants = ["capability:summarise", "llm:messages"];
+
+    let first = drive_turn("reseed", &grants, true)?;
+    assert!(
+        first.text.contains("the quick brown fox"),
+        "control: declared -> works: {:?}",
+        first.text
+    );
+
+    let reset = drive_turn("reseed", &grants, false)?;
+    assert!(
+        reset.text.contains("403") && reset.text.contains("not_declared"),
+        "the seed without --capability-uses must reset uses to empty: {:?}",
+        reset.text
+    );
+
+    let restored = drive_turn("reseed", &grants, true)?;
+    assert!(
+        restored.text.contains("the quick brown fox"),
+        "declared again -> works again: {:?}",
+        restored.text
+    );
+    Ok(())
+}
+
+/// The USER lacks `llm:messages` -> 403 `not_permitted`, the mock LLM saw ZERO nested calls,
+/// even though the capability declares `uses.llm` (a declaring capability still fails for a
+/// user who cannot use the target). Control: test 1 (same capability, user holds the grant).
+#[test]
+fn a_user_lacking_llm_messages_is_refused_not_permitted_and_the_mock_llm_sees_zero_nested_calls(
+) -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let before = llm_calls()?;
+    let turn = drive_turn("noperm", &["capability:summarise"], true)?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("not_permitted"),
+        "{:?}",
+        turn.text
+    );
+    assert_eq!(llm_calls()? - before, 2);
+    assert!(
+        audit_rows(&turn, "llm:messages", "deny", "capability:summarise")? >= 1,
+        "the denial is audited with via"
+    );
+    assert_eq!(
+        audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn a_disabled_service_principal_is_refused_and_re_enabling_restores_it() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("dis")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "dis")?;
+    assert_eq!(gateway_post(&token)?.0, 200, "control: works while enabled");
+    admin.cli(&["user", "disable", "svc:summarise"])?;
+    let before = llm_calls()?;
+    let (status, v) = gateway_post(&token)?;
+    // Re-enable BEFORE asserting so a failure here cannot leave the shared principal disabled.
+    admin.cli(&["user", "enable", "svc:summarise"])?;
+    assert_eq!(status, 403, "{v}");
+    assert!(error_message(&v).starts_with("principal_disabled"), "{v}");
+    assert_eq!(
+        llm_calls()? - before,
+        0,
+        "a refused call must not reach the upstream"
+    );
+    assert_eq!(
+        gateway_post(&token)?.0,
+        200,
+        "flips back on the next request"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rotated_service_token_old_is_401_new_is_200() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("rot")?;
+    admin.prepare_summarise_service()?;
+    let old = admin.service_token("mint", "rot-old")?;
+    assert_eq!(
+        gateway_post(&old)?.0,
+        200,
+        "control: the old token works before rotation"
+    );
+    let new = admin.service_token("rotate", "rot-new")?;
+    let before = llm_calls()?;
+    let (status, v) = gateway_post(&old)?;
+    assert_eq!(status, 401, "{v}");
+    assert!(error_message(&v).starts_with("token_revoked"), "{v}");
+    assert_eq!(
+        llm_calls()? - before,
+        0,
+        "a revoked token must not reach the upstream"
+    );
+    assert_eq!(gateway_post(&new)?.0, 200, "the new token works");
+    Ok(())
+}
+
+/// A turn token captured DURING the turn (the capability exposes it for this test) and replayed
+/// AFTER the turn, still inside its `exp` -> 401 `turn_ended`. Control: that same token worked
+/// during the turn (the turn's own result carries the LLM reply produced with it).
+#[test]
+fn a_turn_token_replayed_after_the_turn_is_401_turn_ended_within_its_exp() -> Result<()> {
+    summarise_ready()?;
+    let _ = ring();
+    let turn = drive_turn("replay", &["capability:summarise", "llm:messages"], true)?;
+    assert!(
+        turn.text.contains("the quick brown fox"),
+        "control: the token worked DURING the turn: {:?}",
+        turn.text
+    );
+    let token = last_delegation()?.context("capability saw no delegation")?;
+    assert_eq!(
+        jwt_sub(&token).as_deref(),
+        Some(turn.principal.as_str()),
+        "the captured token must be THIS turn's, not a stale one from another test"
+    );
+    if turn.finished.elapsed() > Duration::from_secs(20) {
+        bail!("HARNESS_SLOW: more than 20 s since the turn ended; the replay could be refused for expiry, not for turn_ended");
+    }
+    let before = llm_calls()?;
+    let (status, body) = gateway_post(&token)?;
+    assert_eq!(status, 401, "{body}");
+    assert!(
+        error_message(&body).starts_with("turn_ended"),
+        "must be turn_ended (not a verify failure): {body}"
+    );
+    assert_eq!(
+        llm_calls()? - before,
+        0,
+        "a replayed turn token must not reach the upstream"
+    );
+    Ok(())
+}
+
+/// The BROKER refuses a delegation token on its credential path: `x-kubeclaw-token: <delegation>` to a
+/// credentialled route is rejected and the upstream's stamped secret never appears. Control: a real
+/// broker token to the same route works and DOES show the stamped secret.
+#[test]
+fn the_broker_refuses_a_delegation_token_on_a_credentialled_route() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("brk")?;
+    admin.prepare_summarise_service()?;
+    let delegation = admin.service_token("mint", "brk")?;
+    let ring = ring();
+    let broker_token = mint(
+        ring,
+        "e2e-workload",
+        "e2e-principal",
+        &["echo-credentialed"],
+        60,
+    )?;
+    let pf = PortForward::start("broker", 8443)?;
+    let url = format!(
+        "http://127.0.0.1:{}/echo-credentialed/headers",
+        pf.local_port
+    );
+    let client = reqwest::blocking::Client::new();
+    let ok = client
+        .get(&url)
+        .header("x-kubeclaw-token", &broker_token)
+        .send()?;
+    assert_eq!(
+        ok.status().as_u16(),
+        200,
+        "control: a real broker token reaches the upstream"
+    );
+    assert!(
+        ok.text()?
+            .to_lowercase()
+            .contains(&ECHO_REAL_SECRET.to_lowercase()),
+        "control: the upstream saw the stamped credential"
+    );
+    let refused = client
+        .get(&url)
+        .header("x-kubeclaw-token", &delegation)
+        .send()?;
+    let status = refused.status().as_u16();
+    let body = refused.text()?;
+    assert!(
+        status == 401 || status == 403,
+        "a delegation token must be refused by the broker, got {status}: {body}"
+    );
+    assert!(
+        !body
+            .to_lowercase()
+            .contains(&ECHO_REAL_SECRET.to_lowercase()),
+        "the upstream must have seen nothing: {body}"
+    );
+    Ok(())
+}
+
+// ---------- network: a T3 pod cannot reach 9003 directly; only the broker can ----------
+
+fn probe_manifest(name: &str, labelled: bool, script: &str) -> String {
+    let labels = if labelled {
+        "      labels:\n        kubeclaw.io/workload: \"true\"\n"
+    } else {
+        ""
+    };
+    let script_block: String = script
+        .lines()
+        .map(|l| format!("              {l}\n"))
+        .collect();
+    format!(
+        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  backoffLimit: 0\n  activeDeadlineSeconds: 90\n  ttlSecondsAfterFinished: 300\n  template:\n    metadata:\n{labels}    spec:\n      restartPolicy: Never\n      automountServiceAccountToken: false\n      dnsPolicy: \"None\"\n      dnsConfig:\n        nameservers: [\"10.96.0.53\"]\n      containers:\n        - name: probe\n          image: curlimages/curl:8.10.1\n          command: [\"/bin/sh\", \"-c\"]\n          args:\n            - |\n{script_block}",
+        ns = NAMESPACE
+    )
+}
+
+fn run_probe(name: &str, labelled: bool, script: &str) -> Result<String> {
+    let _ = kubectl(&[
+        "delete",
+        "job",
+        name,
+        "-n",
+        NAMESPACE,
+        "--ignore-not-found",
+        "--wait=true",
+    ]);
+    kubectl_apply(&probe_manifest(name, labelled, script))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !job_succeeded(name)? {
+        if Instant::now() >= deadline {
+            bail!("HARNESS_BROKEN: probe job {name} did not finish");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    kubectl(&["logs", "-n", NAMESPACE, &format!("job/{name}")])
+}
+
+fn kv(logs: &str, key: &str) -> Option<String> {
+    logs.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .map(|v| v.trim().to_string())
+}
+
+/// A T3 pod (workload-labelled: egress = broker + DNS only) cannot name `coordinator:9003` (curl exit 28 =
+/// Cilium's silent drop), while the SAME request through `broker/kubeclaw-gateway/…` with a valid token
+/// succeeds (positive control). A plain pod WITHOUT egress restrictions is refused at 9003 by the new
+/// ingress policy but still reaches 9002 as before -- the policy narrowed ONLY the new port.
+///
+/// Mutation 15's live counterpart: widening `coordinator-gateway-ingress` to any source turns
+/// `NONBROKER_9003_EXIT` from 28 into 0.
+#[test]
+fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Result<()> {
+    summarise_ready()?;
+    let admin = Admin::start("net")?;
+    admin.prepare_summarise_service()?;
+    let token = admin.service_token("mint", "net")?;
+    let body = format!(
+        r#"{{"model":"{MODEL}","max_tokens":16,"messages":[{{"role":"user","content":"net probe"}}]}}"#
+    );
+    let t3 = format!(
+        "curl -s -o /dev/null -w 'DIRECT_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
+         curl -s -o /dev/null -w 'VIA_BROKER_CODE=%{{http_code}}\\n' --max-time 20 -H 'x-api-key: {token}' -H 'content-type: application/json' -d '{body}' http://broker.{NAMESPACE}.svc.cluster.local:8443/kubeclaw-gateway/v1/messages\n\
+         true\n"
+    );
+    let logs = run_probe("comp-probe-t3", true, &t3)?;
+    assert_eq!(
+        kv(&logs, "DIRECT_EXIT").as_deref(),
+        Some("28"),
+        "a T3 pod must not reach coordinator:9003 directly (timeout = policy drop): {logs}"
+    );
+    assert_eq!(
+        kv(&logs, "VIA_BROKER_CODE").as_deref(),
+        Some("200"),
+        "control: the same request through the broker route succeeds: {logs}"
+    );
+
+    let plain = format!(
+        "curl -s -o /dev/null -w 'NONBROKER_9003_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
+         curl -s -o /dev/null -w 'NONBROKER_9002_CODE=%{{http_code}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
+         true\n"
+    );
+    let logs = run_probe("comp-probe-plain", false, &plain)?;
+    assert_eq!(
+        kv(&logs, "NONBROKER_9003_EXIT").as_deref(),
+        Some("28"),
+        "9003 admits only the broker: {logs}"
+    );
+    assert_eq!(
+        kv(&logs, "NONBROKER_9002_CODE").as_deref(),
+        Some("401"),
+        "control: the admin port is reachable as before (401 = reached, unauthenticated): {logs}"
+    );
+    Ok(())
+}
