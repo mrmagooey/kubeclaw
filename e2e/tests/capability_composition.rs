@@ -101,6 +101,24 @@ fn llm_calls() -> Result<usize> {
     Ok(llm_call_list()?.len())
 }
 
+/// Calls recorded since `before` (a prior `llm_calls()`); a shrunk list (fake-llm restarted)
+/// is a diagnosable failure, not an underflow.
+fn calls_since(before: usize) -> Result<Vec<Value>> {
+    let calls = llm_call_list()?;
+    match calls.get(before..) {
+        Some(d) => Ok(d.to_vec()),
+        None => bail!(
+            "HARNESS_BROKEN: fake-llm call list shrank (before={before}, after={}): did fake-llm restart mid-test?",
+            calls.len()
+        ),
+    }
+}
+
+/// How many upstream calls happened since `before`.
+fn llm_delta(before: usize) -> Result<usize> {
+    Ok(calls_since(before)?.len())
+}
+
 /// True if any header NAME is `name` (case-insensitive) on a recorded call.
 fn has_header(call: &Value, name: &str) -> bool {
     call["headers"]
@@ -139,6 +157,9 @@ fn last_delegation() -> Result<Option<String>> {
 
 struct Turn {
     text: String,
+    /// HTTP status and full SSE body of the turn's `/message` response, for assert messages.
+    status: u16,
+    body: String,
     principal: String,
     /// `max(authz_audit.id)` taken after seeding and before the turn: only rows
     /// with a larger id belong to this turn.
@@ -193,13 +214,14 @@ fn drive_turn(tag: &str, grants: &[&str], declare_llm: bool) -> Result<Turn> {
     let resp = reqwest::blocking::Client::new()
         .post(format!("http://{}/message", adapter.http_addr))
         .json(&json!({
-            "user": "e2e-user", "conversation": format!("conv-{tag}-{n}"),
+            "user": "e2e-user", "conversation": format!("conv-{tag}-{n}-{}", std::process::id()),
             "text": r#"CALL_TOOL:summarise__summarise:{"text":"the quick brown fox"}"#,
             "idempotency_key": format!("turn-{tag}-{n}-{}", std::process::id())
         }))
         .timeout(Duration::from_secs(90))
         .send()
         .context("POST /message failed")?;
+    let status = resp.status().as_u16();
     let body = resp.text().context("reading SSE body")?;
     let done = parse_sse_events(&body)
         .into_iter()
@@ -207,6 +229,8 @@ fn drive_turn(tag: &str, grants: &[&str], declare_llm: bool) -> Result<Turn> {
         .unwrap_or_else(|| panic!("no SSE events: {body}"));
     Ok(Turn {
         text: done["text"].as_str().unwrap_or_default().to_string(),
+        status,
+        body,
         principal,
         audit_after_id,
         finished: Instant::now(),
@@ -364,7 +388,15 @@ impl Admin {
         // exist yet (first ever run), which is fine -- mint below creates it.
         let _ = self.cli_raw(&["user", "enable", "svc:summarise"]);
         let _ = self.service_token("mint", "prep")?; // creates svc:summarise (idempotent)
-                                                     // `binding create` is create-only; an "already bound" failure on a re-run is fine.
+                                                     // Refill svc:summarise's gateway buckets to full (llm_call / tool_invocation default to
+                                                     // 60/h; ~8 reruns an hour would otherwise turn the 200 controls into 429s). The admin
+                                                     // `quota set` CLI cannot do this: an update keeps the current token count (it only
+                                                     // clamps down), so the reset is a direct UPDATE, never touching capacity/refill.
+        psql_scalar(
+            "UPDATE quota_bucket SET tokens = capacity, updated_at = now() \
+             WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:summarise')",
+        )?;
+        // `binding create` is create-only; an "already bound" failure on a re-run is fine.
         let _ = self.cli_raw(&[
             "binding",
             "create",
@@ -397,6 +429,16 @@ fn gateway_post(token: &str) -> Result<(u16, Value)> {
     Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
 }
 
+/// Re-enables `svc:summarise` on drop, so an `Err`/panic between disable and enable can never
+/// leave the shared principal disabled for the next test or rerun.
+struct Reenable<'a>(&'a Admin);
+
+impl Drop for Reenable<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.cli_raw(&["user", "enable", "svc:summarise"]);
+    }
+}
+
 fn error_message(v: &Value) -> String {
     v["error"]["message"]
         .as_str()
@@ -417,8 +459,10 @@ fn a_turn_calls_the_llm_through_the_gateway_and_is_audited_user_via_capability()
     let turn = drive_turn("pos", &["capability:summarise", "llm:messages"], true)?;
     assert!(
         turn.text.contains("the quick brown fox"),
-        "the capability's LLM-backed result must come back through the turn: {:?}",
-        turn.text
+        "the capability's LLM-backed result must come back through the turn: {:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
     );
     assert_eq!(
         audit_rows(&turn, "llm:messages", "allow", "capability:summarise")?,
@@ -426,8 +470,7 @@ fn a_turn_calls_the_llm_through_the_gateway_and_is_audited_user_via_capability()
         "exactly one nested decision for this turn, attributed user-via-capability"
     );
     // Turn LLM call #1 (CALL_TOOL) + the nested call + turn LLM call #2 = 3 upstream calls.
-    let calls = llm_call_list()?;
-    let delta = &calls[before..];
+    let delta = &calls_since(before)?;
     assert_eq!(
         delta.len(),
         3,
@@ -469,8 +512,7 @@ fn a_minted_service_token_drives_the_same_call_without_any_turn() -> Result<()> 
     let before = llm_calls()?;
     let (status, v) = gateway_post(&token)?;
     assert_eq!(status, 200, "{v}");
-    let calls = llm_call_list()?;
-    let delta = &calls[before..];
+    let delta = &calls_since(before)?;
     assert_eq!(
         delta.len(),
         1,
@@ -519,11 +561,13 @@ fn undeclared_uses_is_refused_not_declared_and_the_mock_llm_sees_no_nested_call(
     )?;
     assert!(
         turn.text.contains("403") && turn.text.contains("not_declared"),
-        "{:?}",
-        turn.text
+        "{:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
     );
     assert_eq!(
-        llm_calls()? - before,
+        llm_delta(before)?,
         2,
         "no nested call: only the turn's own two LLM calls"
     );
@@ -548,22 +592,28 @@ fn reseeding_without_capability_uses_resets_the_declaration() -> Result<()> {
     let first = drive_turn("reseed", &grants, true)?;
     assert!(
         first.text.contains("the quick brown fox"),
-        "control: declared -> works: {:?}",
-        first.text
+        "control: declared -> works: {:?} (HTTP {}, SSE body: {})",
+        first.text,
+        first.status,
+        first.body
     );
 
     let reset = drive_turn("reseed", &grants, false)?;
     assert!(
         reset.text.contains("403") && reset.text.contains("not_declared"),
-        "the seed without --capability-uses must reset uses to empty: {:?}",
-        reset.text
+        "the seed without --capability-uses must reset uses to empty: {:?} (HTTP {}, SSE body: {})",
+        reset.text,
+        reset.status,
+        reset.body
     );
 
     let restored = drive_turn("reseed", &grants, true)?;
     assert!(
         restored.text.contains("the quick brown fox"),
-        "declared again -> works again: {:?}",
-        restored.text
+        "declared again -> works again: {:?} (HTTP {}, SSE body: {})",
+        restored.text,
+        restored.status,
+        restored.body
     );
     Ok(())
 }
@@ -580,10 +630,12 @@ fn a_user_lacking_llm_messages_is_refused_not_permitted_and_the_mock_llm_sees_ze
     let turn = drive_turn("noperm", &["capability:summarise"], true)?;
     assert!(
         turn.text.contains("403") && turn.text.contains("not_permitted"),
-        "{:?}",
-        turn.text
+        "{:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
     );
-    assert_eq!(llm_calls()? - before, 2);
+    assert_eq!(llm_delta(before)?, 2);
     assert!(
         audit_rows(&turn, "llm:messages", "deny", "capability:summarise")? >= 1,
         "the denial is audited with via"
@@ -602,15 +654,17 @@ fn a_disabled_service_principal_is_refused_and_re_enabling_restores_it() -> Resu
     admin.prepare_summarise_service()?;
     let token = admin.service_token("mint", "dis")?;
     assert_eq!(gateway_post(&token)?.0, 200, "control: works while enabled");
+    let guard = Reenable(&admin);
     admin.cli(&["user", "disable", "svc:summarise"])?;
     let before = llm_calls()?;
     let (status, v) = gateway_post(&token)?;
-    // Re-enable BEFORE asserting so a failure here cannot leave the shared principal disabled.
+    // Re-enable explicitly (the guard is the safety net for early returns and panics).
     admin.cli(&["user", "enable", "svc:summarise"])?;
+    drop(guard);
     assert_eq!(status, 403, "{v}");
     assert!(error_message(&v).starts_with("principal_disabled"), "{v}");
     assert_eq!(
-        llm_calls()? - before,
+        llm_delta(before)?,
         0,
         "a refused call must not reach the upstream"
     );
@@ -639,7 +693,7 @@ fn a_rotated_service_token_old_is_401_new_is_200() -> Result<()> {
     assert_eq!(status, 401, "{v}");
     assert!(error_message(&v).starts_with("token_revoked"), "{v}");
     assert_eq!(
-        llm_calls()? - before,
+        llm_delta(before)?,
         0,
         "a revoked token must not reach the upstream"
     );
@@ -654,11 +708,19 @@ fn a_rotated_service_token_old_is_401_new_is_200() -> Result<()> {
 fn a_turn_token_replayed_after_the_turn_is_401_turn_ended_within_its_exp() -> Result<()> {
     summarise_ready()?;
     let _ = ring();
+    let before_turn = llm_calls()?;
     let turn = drive_turn("replay", &["capability:summarise", "llm:messages"], true)?;
+    assert_eq!(
+        llm_delta(before_turn)?,
+        3,
+        "positive control: the nested call happened in-turn (two turn calls + one nested)"
+    );
     assert!(
         turn.text.contains("the quick brown fox"),
-        "control: the token worked DURING the turn: {:?}",
-        turn.text
+        "control: the token worked DURING the turn: {:?} (HTTP {}, SSE body: {})",
+        turn.text,
+        turn.status,
+        turn.body
     );
     let token = last_delegation()?.context("capability saw no delegation")?;
     assert_eq!(
@@ -669,17 +731,31 @@ fn a_turn_token_replayed_after_the_turn_is_401_turn_ended_within_its_exp() -> Re
     if turn.finished.elapsed() > Duration::from_secs(20) {
         bail!("HARNESS_SLOW: more than 20 s since the turn ended; the replay could be refused for expiry, not for turn_ended");
     }
-    let before = llm_calls()?;
-    let (status, body) = gateway_post(&token)?;
-    assert_eq!(status, 401, "{body}");
+    // `on_turn_post` runs after the SSE end is sent, so the token may stay live for a moment
+    // after the client saw the end: poll (bounded) until the gateway stops answering 200.
+    let before_replay = llm_calls()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut accepted = 0usize;
+    let (status, body) = loop {
+        let (status, body) = gateway_post(&token)?;
+        if status != 200 {
+            break (status, body);
+        }
+        accepted += 1;
+        if Instant::now() >= deadline {
+            bail!("the turn token was still accepted (200) {accepted} times, 10 s after the turn ended");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(status, 401, "{body} (accepted {accepted} replays first)");
     assert!(
         error_message(&body).starts_with("turn_ended"),
         "must be turn_ended (not a verify failure): {body}"
     );
     assert_eq!(
-        llm_calls()? - before,
-        0,
-        "a replayed turn token must not reach the upstream"
+        llm_delta(before_replay)?,
+        accepted,
+        "only the replays answered 200 may reach the upstream; the refused one must not"
     );
     Ok(())
 }
@@ -773,7 +849,11 @@ fn run_probe(name: &str, labelled: bool, script: &str) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(120);
     while !job_succeeded(name)? {
         if Instant::now() >= deadline {
-            bail!("HARNESS_BROKEN: probe job {name} did not finish");
+            let describe = kubectl(&["describe", "job", name, "-n", NAMESPACE])
+                .unwrap_or_else(|e| format!("(describe failed: {e})"));
+            let logs = kubectl(&["logs", "-n", NAMESPACE, &format!("job/{name}")])
+                .unwrap_or_else(|e| format!("(logs failed: {e})"));
+            bail!("HARNESS_BROKEN: probe job {name} did not finish\n--- describe ---\n{describe}\n--- logs ---\n{logs}");
         }
         std::thread::sleep(Duration::from_secs(2));
     }
