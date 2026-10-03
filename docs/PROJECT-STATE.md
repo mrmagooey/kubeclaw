@@ -257,7 +257,8 @@ Plus a follow-up that shaped the whole security design:
   refusals.
 
 - **Gate: capability composition cycles 1+2 (`feat/capability-composition`):**
-  Gate numbers: pending (to be recorded at the merge gate). Facts known now:
+  Gate numbers: `TODO(gate)` pending (to be recorded at the merge gate). The
+  facts in this first paragraph are cycle-1 only. Facts known now:
   the e2e crate compiles and lists 98 tests: 95 runnable plus the 3
   `#[ignore]`d install mutation checks. The previously recorded 81 was the
   count of tests actually run at the signed_webhook gate; the difference
@@ -269,7 +270,7 @@ Plus a follow-up that shaped the whole security design:
   and a taken gateway port aborts startup with exit 1.
   Cycle 2 (`/mcp`) adds 5 e2e tests in `capability_composition.rs`; its
   gate numbers (workspace suite, e2e count, `/mcp` 401/405 smoke) are
-  pending: recorded at the merge gate.
+  `TODO(gate)` pending: recorded at the merge gate.
 
 ---
 
@@ -1544,8 +1545,9 @@ against a real Conduit homeserver:
 123. **`/mcp tools/list` is unmetered and audits per declared capability.**
      It is not charged to quota or the nested budget and writes one
      `authz_audit` row per declared capability per call, so an authenticated
-     workload can grow the audit table by polling.
-124. **`/mcp` reveals capability-name existence.** A registered but
+     workload can grow the audit table by polling. Suggested follow-up:
+     rate-limit or charge `tools/list`.
+124. **`/mcp` reveals capability-name existence (accepted).** A registered but
      undeclared capability is an audited 403 `not_declared`; an unknown name
      is a plain 400. Accepted: capability names are not secret, and auditing
      unknown names would let callers write attacker-chosen audit rows.

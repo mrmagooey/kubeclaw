@@ -380,7 +380,7 @@ kubeclaw-admin channel-token mint \
 names.) Seed the token into the Secret that channel instance's manifest
 expects, the same way as `broker-signing-key`.
 
-> **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use.
+> **`/mcp`.** The gateway's `/mcp` endpoint is served on the same listener and Service port as `/v1/messages`; it needs no extra catalog entry or NetworkPolicy. A capability only sees the capabilities its manifest's `uses.capabilities` names AND its user may use. Diagnose refusals with the author guide section 7 and `kubeclaw-admin audit authz`.
 
 ## 13. Verify
 

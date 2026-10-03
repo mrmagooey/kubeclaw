@@ -157,10 +157,18 @@ only (`GET` is 405), one JSON-RPC object per request, no session ids.
 - Each `tools/call` is checked against your `uses`, the user's grants (and the
   channel ceiling in turn mode), the turn's nested-call budget (shared with
   `/v1/messages`) and the `tool_invocation` quota of the charged principal.
+- `initialize` echoes the protocol version you ask for when it is one of
+  `2025-06-18`, `2025-03-26`, `2024-11-05` (otherwise `2025-06-18`) and
+  returns `capabilities: {"tools": {}}` and `serverInfo` `kubeclaw-gateway`.
+  Calling it is optional; the gateway keeps no session.
 - What the callee receives: a fresh identity token for the CHARGED principal
   (in service mode its `channel_instance` and `conversation_ref` are empty),
   and `x-kubeclaw-delegation` only if the callee itself declares `uses`; that
-  child token's lifetime ends exactly when yours does.
+  child token's lifetime ends exactly when yours does. A callee must verify
+  the identity token it is sent (`Authorization: Bearer`, audience = its own
+  capability name; see the capability contract, architecture spec section 6.3).
+  A chain only continues if each intermediate capability itself declares
+  `uses.capabilities`: no `uses`, no delegation token to forward.
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
@@ -174,6 +182,35 @@ Refusals use the same HTTP error shape as section 6: 400 for an unknown tool
 name or an ambiguous one; 403 `not_declared` (a registered capability you did
 not declare), `not_permitted`, `hook_not_callable`, `target_unknown`,
 `depth_exceeded`; 429 for quota or the nested budget.
+
+**Worked example** (what `reference/capability-summarise` `summarise_via_echo`
+sends; `x-kubeclaw-delegation` is the inbound token):
+
+```
+POST <gateway route>/mcp
+content-type: application/json
+accept: application/json
+x-kubeclaw-delegation: <inbound token>
+
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+```
+```
+{"jsonrpc":"2.0","id":1,"result":{"tools":[
+  {"name":"echo__echo","description":"...","inputSchema":{"type":"object"}}]}}
+```
+```
+{"jsonrpc":"2.0","id":1,"method":"tools/call",
+ "params":{"name":"echo__echo","arguments":{"text":"hello"}}}
+```
+```
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}],"isError":false}}
+```
+
+**How to read a reply**, in this order: (1) the HTTP status; a gateway refusal
+is 4xx/5xx in the Anthropic error shape of section 6, and there is no JSON-RPC
+body to read. (2) A JSON-RPC `error` object (for example `-32601` for an
+unknown method). (3) `result.isError`: true means the callee failed; the text
+is fixed and the callee's own error is not relayed.
 
 A verified example is `reference/capability-summarise` (tool
 `summarise_via_echo`), which calls `capability-echo` through `/mcp`.
@@ -193,7 +230,7 @@ through verbatim.
 | 413 `request_too_large` | body over 4 MiB |
 | 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's nested-call budget used up, or the gateway's concurrency cap |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
-| 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 35 s deadline, which covers the whole request after the 30 s body-read window |
 
 ## 7. Diagnosing a refusal
 
@@ -215,6 +252,11 @@ Common causes:
 | 429 `nested_budget_exceeded` | the turn used its `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` budget |
 | 429 quota | the principal's or channel instance's `llm_call` bucket is empty; honour `retry-after` |
 | 403 `depth_exceeded` | call chain deeper than `KUBECLAW_GATEWAY_MAX_DEPTH` |
+| 403 `not_declared` on `/mcp` | a registered capability that is not in the caller's `uses.capabilities`: add it (audit `--resource capability:<Y>`) |
+| 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
+| 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
+| 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
+| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
 
 If the coordinator cannot mint a delegation token for a call (for example an
 empty conversation reference), your capability hook or tool call is skipped or
