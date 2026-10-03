@@ -21,8 +21,9 @@
 //   * Depth-exceeded is cycle 2 (the gateway's `/mcp`): the depth test mints delegation tokens
 //     at chosen depths with the shared signing key.
 //   * capability-echo's logs carry ANSI colour codes: callee-dial counts strip them and match
-//     the bare principal UUID (`EchoWatch`): before/after deltas only, because principal UUIDs
-//     repeat across reruns and earlier runs' log lines would satisfy an absolute count.
+//     the bare principal UUID (`EchoWatch`): before/after deltas only. Each seed recreates the
+//     test users with a fresh `new_v4` UUID (only `svc:summarise` persists across reruns), so a
+//     seeded user has no earlier log lines; the delta still guards against any other noise.
 mod support;
 
 use std::io::Write;
@@ -99,7 +100,23 @@ fn summarise_ready() -> Result<()> {
     bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready, even after a restart -- is e2e/manifests/capability-summarise.yaml applied and capability-summarise:e2e built (cluster-up.sh)?\n--- describe ---\n{describe}\n--- logs ---\n{logs}")
 }
 
-fn write_file(name: &str, contents: &str) -> std::path::PathBuf {
+/// A temp file removed on drop (also on a panicking/early-returning test).
+struct TempFile(std::path::PathBuf);
+
+impl std::ops::Deref for TempFile {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_file(name: &str, contents: &str) -> TempFile {
     let path = std::env::temp_dir().join(format!(
         "kubeclaw-e2e-composition-{name}-{}",
         std::process::id()
@@ -107,7 +124,7 @@ fn write_file(name: &str, contents: &str) -> std::path::PathBuf {
     std::fs::File::create(&path)
         .and_then(|mut f| f.write_all(contents.as_bytes()))
         .expect("write temp file");
-    path
+    TempFile(path)
 }
 
 fn principal_uuid(username: &str) -> Result<String> {
@@ -909,7 +926,33 @@ fn the_broker_refuses_a_delegation_token_on_a_credentialled_route() -> Result<()
 
 // ---------- network: a T3 pod cannot reach 9003 directly; only the broker can ----------
 
-fn probe_manifest(name: &str, labelled: bool, script: &str) -> String {
+/// Deletes the probe Job and its token Secret when the probe ends (any exit path).
+struct ProbeCleanup<'a>(&'a str);
+
+impl Drop for ProbeCleanup<'_> {
+    fn drop(&mut self) {
+        for kind in ["job", "secret"] {
+            let _ = kubectl(&[
+                "delete",
+                kind,
+                self.0,
+                "-n",
+                NAMESPACE,
+                "--ignore-not-found",
+                "--wait=false",
+            ]);
+        }
+    }
+}
+
+fn probe_manifest(name: &str, labelled: bool, script: &str, with_token: bool) -> String {
+    let token_env = if with_token {
+        format!(
+            "          env:\n            - name: PROBE_TOKEN\n              valueFrom:\n                secretKeyRef:\n                  name: {name}\n                  key: token\n"
+        )
+    } else {
+        String::new()
+    };
     let labels = if labelled {
         "      labels:\n        kubeclaw.io/workload: \"true\"\n"
     } else {
@@ -920,12 +963,14 @@ fn probe_manifest(name: &str, labelled: bool, script: &str) -> String {
         .map(|l| format!("              {l}\n"))
         .collect();
     format!(
-        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  backoffLimit: 0\n  activeDeadlineSeconds: 90\n  ttlSecondsAfterFinished: 300\n  template:\n    metadata:\n{labels}    spec:\n      restartPolicy: Never\n      automountServiceAccountToken: false\n      dnsPolicy: \"None\"\n      dnsConfig:\n        nameservers: [\"10.96.0.53\"]\n      containers:\n        - name: probe\n          image: curlimages/curl:8.10.1\n          command: [\"/bin/sh\", \"-c\"]\n          args:\n            - |\n{script_block}",
+        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: {name}\n  namespace: {ns}\nspec:\n  backoffLimit: 0\n  activeDeadlineSeconds: 90\n  ttlSecondsAfterFinished: 300\n  template:\n    metadata:\n{labels}    spec:\n      restartPolicy: Never\n      automountServiceAccountToken: false\n      dnsPolicy: \"None\"\n      dnsConfig:\n        nameservers: [\"10.96.0.53\"]\n      containers:\n        - name: probe\n          image: curlimages/curl:8.10.1\n          command: [\"/bin/sh\", \"-c\"]\n          args:\n            - |\n{script_block}{token_env}",
         ns = NAMESPACE
     )
 }
 
-fn run_probe(name: &str, labelled: bool, script: &str) -> Result<String> {
+/// Runs a probe Job. `token`, when given, reaches the script only as `$PROBE_TOKEN` from a Secret
+/// named like the Job (never embedded in the Job spec); both are deleted when the probe ends.
+fn run_probe(name: &str, labelled: bool, script: &str, token: Option<&str>) -> Result<String> {
     let _ = kubectl(&[
         "delete",
         "job",
@@ -935,7 +980,13 @@ fn run_probe(name: &str, labelled: bool, script: &str) -> Result<String> {
         "--ignore-not-found",
         "--wait=true",
     ]);
-    kubectl_apply(&probe_manifest(name, labelled, script))?;
+    let _cleanup = ProbeCleanup(name);
+    if let Some(t) = token {
+        kubectl_apply(&format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: {name}\n  namespace: {NAMESPACE}\ntype: Opaque\nstringData:\n  token: \"{t}\"\n"
+        ))?;
+    }
+    kubectl_apply(&probe_manifest(name, labelled, script, token.is_some()))?;
     let deadline = Instant::now() + Duration::from_secs(120);
     while !job_succeeded(name)? {
         if Instant::now() >= deadline {
@@ -974,10 +1025,10 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
     );
     let t3 = format!(
         "curl -s -o /dev/null -w 'DIRECT_EXIT=%{{exitcode}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9003/healthz\n\
-         curl -s -o /dev/null -w 'VIA_BROKER_CODE=%{{http_code}}\\n' --max-time 20 -H 'x-api-key: {token}' -H 'content-type: application/json' -d '{body}' http://broker.{NAMESPACE}.svc.cluster.local:8443/kubeclaw-gateway/v1/messages\n\
+         curl -s -o /dev/null -w 'VIA_BROKER_CODE=%{{http_code}}\\n' --max-time 20 -H \"x-api-key: $PROBE_TOKEN\" -H 'content-type: application/json' -d '{body}' http://broker.{NAMESPACE}.svc.cluster.local:8443/kubeclaw-gateway/v1/messages\n\
          true\n"
     );
-    let logs = run_probe("comp-probe-t3", true, &t3)?;
+    let logs = run_probe("comp-probe-t3", true, &t3, Some(&token))?;
     assert_eq!(
         kv(&logs, "DIRECT_EXIT").as_deref(),
         Some("28"),
@@ -994,7 +1045,7 @@ fn a_t3_pod_cannot_reach_9003_directly_and_9003_admits_only_the_broker() -> Resu
          curl -s -o /dev/null -w 'NONBROKER_9002_CODE=%{{http_code}}\\n' --max-time 5 http://coordinator.{NAMESPACE}.svc.cluster.local:9002/admin/whoami\n\
          true\n"
     );
-    let logs = run_probe("comp-probe-plain", false, &plain)?;
+    let logs = run_probe("comp-probe-plain", false, &plain, None)?;
     assert_eq!(
         kv(&logs, "NONBROKER_9003_EXIT").as_deref(),
         Some("28"),
@@ -1090,14 +1141,6 @@ impl EchoWatch {
     }
 }
 
-/// The principal UUID for `username` if its row exists (reruns reuse it), else `None`.
-fn principal_if_exists(username: &str) -> Result<Option<String>> {
-    let id = psql_scalar(&format!(
-        "SELECT id FROM \"user\" WHERE username = '{username}'"
-    ))?;
-    Ok((!id.is_empty()).then_some(id))
-}
-
 /// The deployed coordinator's gateway max depth (`KUBECLAW_GATEWAY_MAX_DEPTH`, default 3).
 fn gateway_max_depth() -> Result<u8> {
     let v = kubectl(&[
@@ -1126,8 +1169,9 @@ const USES_LLM_ONLY: &str = r#"summarise:{"llm":true}"#;
 /// Returns the turn and an `EchoWatch` snapshotted BEFORE it.
 fn echo_turn(tag: &str, grants: &[&str], uses: &str) -> Result<(Turn, EchoWatch)> {
     echo_ready()?;
-    let existing = principal_if_exists(&format!("comp-user-{tag}"))?;
-    let watch = EchoWatch::start(existing.as_deref())?;
+    // The seed (inside `drive_turn_with`) recreates the user with a fresh UUID, so there is no
+    // prior log line for it: the "before" count is 0 by construction.
+    let watch = EchoWatch::start(None)?;
     let extra = ["--capability-uses", uses];
     let turn = drive_turn_with(
         tag,
