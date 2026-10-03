@@ -1771,3 +1771,98 @@ async fn binding_create_prints_a_warning_for_an_unverified_target_with_a_gap() {
         bind.stdout
     );
 }
+
+/// Task 6: `capability service-token mint|rotate` writes a verifiable
+/// delegation token (0600 file), and rotate's token carries epoch 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_service_token_mint_and_rotate_write_verifiable_tokens() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:capabilities").await;
+    let keyring = KeyRing::generate("k1");
+    let addr =
+        spawn_admin_server_with(pool.clone(), Catalog { entries: vec![] }, keyring.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let put = reqwest::Client::new()
+        .put(format!("{url}/admin/registry/capabilities/rag"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"name": "rag", "image": format!("ghcr.io/x/rag@sha256:{digest}"),
+            "endpoint": "http://x:8080/mcp", "credentials": [], "hooks": [], "uses": {"llm": true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+
+    let read = |verb: &str| {
+        let path = std::env::temp_dir().join(format!("kubeclaw-svc-token-{}", Uuid::new_v4()));
+        let out = run_cli(
+            &[
+                "--url",
+                &url,
+                "capability",
+                "service-token",
+                verb,
+                "rag",
+                "--ttl-secs",
+                "3600",
+                "--token",
+                &token,
+                "--credential-out",
+                path.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(out.status_ok, "{verb}: {}", out.stderr);
+        assert!(out.stdout.is_empty(), "token must go to the file only");
+        let contents = std::fs::read_to_string(&path)
+            .expect("credential-out file")
+            .trim()
+            .to_string();
+        (contents, out.stderr)
+    };
+
+    let (first, stderr) = read("mint");
+    let claims = keyring
+        .verify_delegation(&first)
+        .expect("minted token verifies");
+    assert_eq!(claims.via, "capability:rag");
+    assert_eq!(claims.epoch, Some(0));
+    assert!(!stderr.contains(&first));
+
+    let (second, _) = read("rotate");
+    assert_eq!(keyring.verify_delegation(&second).unwrap().epoch, Some(1));
+    // Positive control: the old token still verifies as a token (revocation is the gateway's job).
+    assert!(keyring.verify_delegation(&first).is_ok());
+
+    // Negative: rotating an unregistered capability fails non-zero.
+    let bad = run_cli(
+        &[
+            "--url",
+            &url,
+            "capability",
+            "service-token",
+            "rotate",
+            "ghost",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(!bad.status_ok);
+}

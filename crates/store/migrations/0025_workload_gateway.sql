@@ -25,6 +25,13 @@ CREATE TRIGGER identity_no_service BEFORE INSERT OR UPDATE ON identity
   FOR EACH ROW EXECUTE FUNCTION refuse_service_principal();
 CREATE TRIGGER group_member_no_service BEFORE INSERT OR UPDATE ON group_member
   FOR EACH ROW EXECUTE FUNCTION refuse_service_principal();
+-- `kind` is immutable after insert: flipping a human into a service principal
+-- (or back) would bypass every insert-time check above.
+CREATE FUNCTION refuse_user_kind_change() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'user.kind is immutable'; END $$ LANGUAGE plpgsql;
+CREATE TRIGGER user_kind_immutable BEFORE UPDATE OF kind ON "user"
+  FOR EACH ROW EXECUTE FUNCTION refuse_user_kind_change();
 
 -- manifest `uses` (D7)
 ALTER TABLE tool_manifest       ADD COLUMN uses JSONB NOT NULL DEFAULT '{"llm":false,"capabilities":[]}';

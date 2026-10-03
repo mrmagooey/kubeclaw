@@ -44,11 +44,15 @@ pub async fn resolve_principal(
     subject: &str,
 ) -> anyhow::Result<Option<PrincipalId>> {
     let row: Option<uuid::Uuid> =
-        sqlx::query_scalar("SELECT user_id FROM identity WHERE provider = $1 AND subject = $2")
-            .bind(provider)
-            .bind(subject)
-            .fetch_optional(pool)
-            .await?;
+        // `u.kind = 'human'`: a service principal never resolves through ANY identity.
+        sqlx::query_scalar(
+            r#"SELECT i.user_id FROM identity i JOIN "user" u ON u.id = i.user_id
+               WHERE i.provider = $1 AND i.subject = $2 AND u.kind = 'human'"#,
+        )
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(PrincipalId))
 }
 

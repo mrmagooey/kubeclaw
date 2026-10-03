@@ -413,9 +413,17 @@ pub async fn link_identity(
     let provider = scrub_nul_str(provider);
     let subject = scrub_nul_str(subject);
 
+    let kind: Option<String> = sqlx::query_scalar(r#"SELECT kind FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_optional(pool)
+        .await?;
+    if kind.as_deref() == Some("service") {
+        return Err(crate::rbac::ServicePrincipalRefused("an identity link").into());
+    }
+
     let result = sqlx::query(
         r#"INSERT INTO identity (provider, subject, user_id)
-           SELECT $1, $2, id FROM "user" WHERE username = $3"#,
+           SELECT $1, $2, id FROM "user" WHERE username = $3 AND kind = 'human'"#,
     )
     .bind(provider.as_ref())
     .bind(subject.as_ref())
@@ -789,12 +797,15 @@ where
             .await?;
     let group_id = group_id.ok_or_else(|| UnknownGroup(group_name.to_string()))?;
 
-    let user_id: Option<uuid::Uuid> =
-        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+    let user: Option<(uuid::Uuid, String)> =
+        sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
             .bind(username)
             .fetch_optional(&mut *tx)
             .await?;
-    let user_id = user_id.ok_or_else(|| UnknownUsername(username.to_string()))?;
+    let (user_id, user_kind) = user.ok_or_else(|| UnknownUsername(username.to_string()))?;
+    if user_kind == "service" {
+        return Err(crate::rbac::ServicePrincipalRefused("group membership").into());
+    }
 
     let bound_roles: Vec<(uuid::Uuid, String)> = sqlx::query_as(
         "SELECT r.id, r.name FROM role_binding rb JOIN role r ON r.id = rb.role_id \
@@ -1007,4 +1018,108 @@ mod group_admin_tests {
             "message must name the issuer source: {msg}"
         );
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePrincipal {
+    pub id: uuid::Uuid,
+    pub username: String,
+    pub token_epoch: i32,
+    pub created: bool,
+}
+
+fn service_username(capability: &str) -> anyhow::Result<String> {
+    let name = format!("svc:{capability}");
+    if !crate::rbac::valid_service_principal_name(&name) {
+        return Err(crate::rbac::InvalidUserInput(format!(
+            "{name:?} is not a valid service principal name"
+        ))
+        .into());
+    }
+    Ok(name)
+}
+
+/// Idempotent. `created` is true only for the call that inserted the row
+/// (the admin route creates the default buckets exactly then).
+pub async fn create_service_principal(
+    pool: &PgPool,
+    capability: &str,
+) -> anyhow::Result<ServicePrincipal> {
+    let username = service_username(capability)?;
+    let inserted: Option<(uuid::Uuid, i32)> = sqlx::query_as(
+        r#"INSERT INTO "user" (username, status, kind) VALUES ($1, 'active', 'service')
+           ON CONFLICT (username) DO NOTHING RETURNING id, token_epoch"#,
+    )
+    .bind(&username)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((id, token_epoch)) = inserted {
+        return Ok(ServicePrincipal {
+            id,
+            username,
+            token_epoch,
+            created: true,
+        });
+    }
+    let (id, token_epoch): (uuid::Uuid, i32) = sqlx::query_as(
+        r#"SELECT id, token_epoch FROM "user" WHERE username = $1 AND kind = 'service'"#,
+    )
+    .bind(&username)
+    .fetch_one(pool)
+    .await?;
+    Ok(ServicePrincipal {
+        id,
+        username,
+        token_epoch,
+        created: false,
+    })
+}
+
+/// `token_epoch += 1` in one statement; `None` if the principal does not exist.
+pub async fn rotate_service_token_epoch(
+    pool: &PgPool,
+    capability: &str,
+) -> anyhow::Result<Option<ServicePrincipal>> {
+    let username = service_username(capability)?;
+    let row: Option<(uuid::Uuid, i32)> = sqlx::query_as(
+        r#"UPDATE "user" SET token_epoch = token_epoch + 1
+           WHERE username = $1 AND kind = 'service' RETURNING id, token_epoch"#,
+    )
+    .bind(&username)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id, token_epoch)| ServicePrincipal {
+        id,
+        username,
+        token_epoch,
+        created: false,
+    }))
+}
+
+/// A deleted capability's principal must not outlive it: bump the epoch
+/// (kills live tokens), disable, and delete its direct role bindings, all
+/// in one transaction -- so a later re-registration under the same name
+/// inherits neither live tokens nor grants, even if an operator re-enables
+/// the principal (spec §13 C8). `false` = nothing to retire.
+pub async fn retire_service_principal(pool: &PgPool, capability: &str) -> anyhow::Result<bool> {
+    let username = service_username(capability)?;
+    let mut tx = pool.begin().await?;
+    let id: Option<(uuid::Uuid,)> = sqlx::query_as(
+        r#"UPDATE "user" SET token_epoch = token_epoch + 1, status = 'disabled',
+               status_changed_at = clock_timestamp()
+           WHERE username = $1 AND kind = 'service' RETURNING id"#,
+    )
+    .bind(&username)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id,)) = id else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    sqlx::query("DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }

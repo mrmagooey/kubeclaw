@@ -33,6 +33,7 @@ mod group_routes;
 mod quota_routes;
 mod registry_routes;
 mod role_routes;
+mod service_token_routes;
 mod user_routes;
 mod validation;
 
@@ -332,6 +333,14 @@ fn router_routes() -> Router<Arc<AdminState>> {
             post(channel_token_routes::mint_channel_token_route),
         )
         .route(
+            "/admin/registry/capabilities/:name/service-token",
+            post(service_token_routes::mint_service_token_route),
+        )
+        .route(
+            "/admin/registry/capabilities/:name/service-token/rotate",
+            post(service_token_routes::rotate_service_token_route),
+        )
+        .route(
             "/admin/quota",
             put(quota_routes::put_quota_route)
                 .get(quota_routes::list_quota_route)
@@ -618,6 +627,12 @@ async fn link_identity_route(
             Err(StatusCode::NOT_FOUND)
         }
         Err(e) if is_bad_request(&e) => Err(StatusCode::BAD_REQUEST),
+        Err(e)
+            if e.downcast_ref::<kubeclaw_store::rbac::ServicePrincipalRefused>()
+                .is_some() =>
+        {
+            Err(StatusCode::BAD_REQUEST)
+        }
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }

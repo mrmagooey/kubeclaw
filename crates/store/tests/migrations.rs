@@ -1612,7 +1612,14 @@ async fn migration_0025_seeds_llm_messages_only_into_roles_with_a_tool_or_capabi
             "unexpected NOTICE for {name}: {log}"
         );
     }
-    // The empty `unverified-ceiling` role (0023) stays empty.
+    // The empty `unverified-ceiling` role (0023) stays empty. Guard: the role
+    // row must exist, or the zero-permission assertion below is vacuous.
+    let ceiling_role: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM role WHERE name = 'unverified-ceiling'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ceiling_role, 1, "unverified-ceiling role row must exist");
     let ceiling_rows: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM role_permission rp JOIN role r ON r.id = rp.role_id WHERE r.name = 'unverified-ceiling'",
     )
@@ -1779,4 +1786,96 @@ async fn migration_0025_adds_uses_via_and_the_llm_call_quota_kind() {
         .execute(&pool)
         .await
         .is_err());
+}
+
+/// Migration 0025: `user.kind` is immutable; UPDATEs that move an existing
+/// identity / group_member row onto a service principal are refused.
+#[tokio::test]
+async fn migration_0025_kind_is_immutable_and_updates_onto_a_service_principal_are_refused() {
+    let (pool, _container) = test_pool().await;
+    let svc: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, kind) VALUES ('svc:rag', 'service') RETURNING id"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let human: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('hank') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // kind immutable (both directions); positive control: status still updates.
+    let e = sqlx::query(r#"UPDATE "user" SET kind = 'human' WHERE id = $1"#)
+        .bind(svc)
+        .execute(&pool)
+        .await
+        .expect_err("service -> human must be refused");
+    assert!(e.to_string().contains("user.kind is immutable"), "{e}");
+    let e = sqlx::query(r#"UPDATE "user" SET kind = 'service' WHERE id = $1"#)
+        .bind(human)
+        .execute(&pool)
+        .await;
+    assert!(e.is_err(), "human -> service must be refused");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(human)
+        .execute(&pool)
+        .await
+        .expect("positive control: updating status on the same row works");
+
+    // UPDATE moving an existing identity row onto the service principal.
+    let other: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "user" (username) VALUES ('ivy') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c', 's1', $1)")
+        .bind(human)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let e = sqlx::query("UPDATE identity SET user_id = $1 WHERE subject = 's1'")
+        .bind(svc)
+        .execute(&pool)
+        .await
+        .expect_err("moving an identity row onto a service principal must be refused");
+    assert!(
+        e.to_string()
+            .contains("service principals cannot have identity rows"),
+        "{e}"
+    );
+    sqlx::query("UPDATE identity SET user_id = $1 WHERE subject = 's1'")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("positive control: moving it onto another human works");
+
+    let group: uuid::Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('g1') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)")
+        .bind(group)
+        .bind(human)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let e = sqlx::query("UPDATE group_member SET user_id = $1 WHERE user_id = $2")
+        .bind(svc)
+        .bind(human)
+        .execute(&pool)
+        .await
+        .expect_err("moving a group_member row onto a service principal must be refused");
+    assert!(
+        e.to_string()
+            .contains("service principals cannot have group_member rows"),
+        "{e}"
+    );
+    sqlx::query("UPDATE group_member SET user_id = $1 WHERE user_id = $2")
+        .bind(other)
+        .bind(human)
+        .execute(&pool)
+        .await
+        .expect("positive control: moving it onto another human works");
 }

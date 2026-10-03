@@ -365,6 +365,11 @@ pub async fn delete_capability_route(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
+        // The manifest delete already happened; a failure here must not hide it behind a 500.
+        if let Err(e) = kubeclaw_store::identity::retire_service_principal(&state.pool, &name).await
+        {
+            tracing::error!(error = ?e, capability = ?name, "retiring the service principal after capability delete failed");
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::NOT_FOUND)

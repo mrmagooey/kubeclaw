@@ -36,6 +36,33 @@ pub fn valid_username(username: &str) -> bool {
         })
 }
 
+/// Service principals (`svc:<capability>`, docs/specs/2026-10-02-v2-capability-composition.md
+/// §4.10). `:` is excluded from `valid_username`, which is exactly what makes this
+/// namespace un-claimable by a human; `create_service_principal` is the only creator.
+pub fn valid_service_principal_name(name: &str) -> bool {
+    name.strip_prefix("svc:").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+pub fn valid_principal_name(name: &str) -> bool {
+    valid_username(name) || valid_service_principal_name(name)
+}
+
+/// A human auth path (password, identity link, group membership, OIDC)
+/// was asked to act on a `kind='service'` principal.
+#[derive(Debug)]
+pub struct ServicePrincipalRefused(pub &'static str);
+impl std::fmt::Display for ServicePrincipalRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "service principals cannot use {}", self.0)
+    }
+}
+impl std::error::Error for ServicePrincipalRefused {}
+
 /// Shared password validation + Argon2id hashing (A17: "password hashing
 /// moves to a shared store function used by both seed and the API").
 /// `Argon2::default()` is the same RFC 9106 low-memory recommended params
@@ -158,16 +185,19 @@ pub async fn create_user(
 pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyhow::Result<bool> {
     let hash = hash_password(password).map_err(|e| InvalidUserInput(e.to_string()))?;
 
-    let existing: Option<uuid::Uuid> =
-        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+    let existing: Option<(uuid::Uuid, String)> =
+        sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
             .bind(username)
             .fetch_optional(pool)
             .await?;
-    let Some(id) = existing else {
+    let Some((id, kind)) = existing else {
         return Ok(false);
     };
     if id == crate::ANONYMOUS_PRINCIPAL {
         return Err(AnonymousPrincipalProtected.into());
+    }
+    if kind == "service" {
+        return Err(ServicePrincipalRefused("a password").into());
     }
 
     let res = sqlx::query(r#"UPDATE "user" SET password_hash = $2 WHERE id = $1"#)
