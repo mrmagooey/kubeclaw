@@ -2626,3 +2626,76 @@ async fn tools_list_logs_an_internal_decision_failure_and_still_skips_fail_close
         "the internal failure is logged once"
     );
 }
+
+/// Validly signed tokens of OTHER types (broker, identity, tunnel) are not delegation tokens:
+/// `invalid_token` on both gateway routes, nothing reached. Positive control: a delegation token passes.
+/// Mutation: `authenticate` falling back to `KeyRing::verify` must make the broker case fail.
+fn foreign_tokens(ring: &KeyRing) -> Vec<(&'static str, String)> {
+    let ttl = Duration::from_secs(120);
+    vec![
+        (
+            "broker",
+            ring.mint("capability:summarise", "p", &[], ttl).unwrap(),
+        ),
+        (
+            "identity",
+            ring.mint_identity("p", "", "", "summarise", ttl).unwrap(),
+        ),
+        (
+            "tunnel",
+            ring.mint_tunnel("capability:summarise", "p", &[], ttl)
+                .unwrap(),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn non_delegation_tokens_are_invalid_token_on_v1_messages() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:summarise", "service").await;
+    insert_capability(&gw.pool, "summarise", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    for (kind, tok) in foreign_tokens(&gw.ring) {
+        let (s, v) = post_tok(&gw, &tok, &body()).await;
+        assert_eq!(s, 401, "{kind}: {v}");
+        assert!(msg(&v).starts_with("invalid_token"), "{kind}: {v}");
+    }
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        0,
+        "the upstream was never reached"
+    );
+    let ok = mint(&gw.ring, &service_claims(svc, "capability:summarise", 0));
+    assert_eq!(
+        post_tok(&gw, &ok, &body()).await.0,
+        PASSED,
+        "positive control: a delegation token passes"
+    );
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn non_delegation_tokens_are_invalid_token_on_mcp() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_svc, ok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    for (kind, tok) in foreign_tokens(&gw.ring) {
+        let (s, v) = call(&gw, &tok, "echo__x").await;
+        assert_eq!(s, 401, "{kind}: {v}");
+        assert!(msg(&v).starts_with("invalid_token"), "{kind}: {v}");
+        let r = reqwest::Client::new()
+            .post(format!("http://{}/mcp", gw.addr))
+            .header("x-api-key", &tok)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401, "{kind} via x-api-key");
+    }
+    assert_eq!(rec.calls().len(), 0, "the callee was never reached");
+    assert_eq!(
+        call(&gw, &ok, "echo__x").await.0,
+        200,
+        "positive control: a delegation token passes"
+    );
+    assert_eq!(rec.calls().len(), 1);
+}
