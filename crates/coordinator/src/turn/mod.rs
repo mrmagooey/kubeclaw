@@ -199,6 +199,22 @@ fn job_result_to_content(result: JobResult) -> serde_json::Value {
     }
 }
 
+/// A built-in's `Ok` value reaches `tool_result_block`, which only reads the
+/// MCP `CallToolResult` shape; anything else (e.g. `schedule_turn`'s
+/// `{"schedule_id": ...}`) would be rendered to the model as `null`. Wraps a
+/// non-MCP-shaped value (an object whose `content` is not an array) as one
+/// compact-JSON text block; an already MCP-shaped result (`read_message`) is
+/// returned untouched.
+fn mcp_wrap_builtin_result(v: serde_json::Value) -> serde_json::Value {
+    if v.get("content").is_some_and(|c| c.is_array()) {
+        return v;
+    }
+    serde_json::json!({
+        "content": [{"type": "text", "text": v.to_string()}],
+        "isError": false,
+    })
+}
+
 /// Builds one Anthropic `tool_result` content block from `result` --
 /// `run_one_tool_call`'s return value, which is always the MCP
 /// `CallToolResult` shape (`{"content": [...], "isError": bool}`), whether
@@ -380,7 +396,7 @@ async fn run_one_tool_call(
 
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
-            Ok(v) => Ok(v),
+            Ok(v) => Ok(mcp_wrap_builtin_result(v)),
             Err(e) => {
                 // The model still sees the raw text (accepted risk 142);
                 // log it so an internal error (e.g. sqlx) is not invisible.
