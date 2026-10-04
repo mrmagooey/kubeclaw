@@ -7,7 +7,6 @@ use std::io::Read;
 struct ToolInvocation {
     #[allow(dead_code)]
     tool: String,
-    #[allow(dead_code)]
     arguments: Value,
     #[allow(dead_code)]
     turn_id: String,
@@ -79,6 +78,34 @@ fn run(workspace: &str) -> CallToolResult {
     }
 }
 
+const IDENTITY_FILE_ENV: &str = "KUBECLAW_IDENTITY_FILE";
+const DEFAULT_IDENTITY_FILE: &str = "/var/run/kubeclaw/identity";
+
+/// Spec §8: the identity file's raw contents (the e2e test verifies the signature, `aud` and
+/// `exp` itself), or an explicit absence marker: an absent file is not an error, it is exactly
+/// what an undeclared tool is supposed to see.
+fn identity_block(path: &str) -> ContentBlock {
+    let text = match std::fs::read_to_string(path) {
+        Ok(token) => format!("identity_token={}", token.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "identity_file=absent".to_string(),
+        Err(e) => format!("identity_file=unreadable: {e}"),
+    };
+    ContentBlock {
+        kind: "text".into(),
+        text,
+    }
+}
+
+/// `run`, plus (when asked) the identity block FIRST: fake-llm echoes only the first block of
+/// a tool result back to the test.
+fn run_with_identity(workspace: &str, show_identity: bool, identity_path: &str) -> CallToolResult {
+    let mut result = run(workspace);
+    if show_identity {
+        result.content.insert(0, identity_block(identity_path));
+    }
+    result
+}
+
 fn main() -> anyhow::Result<()> {
     let mut input = String::new();
     std::io::stdin()
@@ -86,7 +113,14 @@ fn main() -> anyhow::Result<()> {
         .context("reading invocation from stdin")?;
     let invocation: ToolInvocation =
         serde_json::from_str(&input).context("parsing invocation JSON")?;
-    let result = run(&invocation.workspace);
+    let show_identity = invocation
+        .arguments
+        .get("show_identity")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let identity_path =
+        std::env::var(IDENTITY_FILE_ENV).unwrap_or_else(|_| DEFAULT_IDENTITY_FILE.to_string());
+    let result = run_with_identity(&invocation.workspace, show_identity, &identity_path);
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }
@@ -144,5 +178,41 @@ mod tests {
         std::fs::write(dir.path().join("attachments/manifest.json"), "not json").unwrap();
         let result = run(dir.path().to_str().unwrap());
         assert!(result.is_error);
+    }
+
+    #[test]
+    fn show_identity_puts_the_identity_file_contents_first_and_reports_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_path = dir.path().join("identity");
+        std::fs::write(&id_path, "aaa.bbb.ccc\n").unwrap();
+        let r = run_with_identity(
+            dir.path().to_str().unwrap(),
+            true,
+            id_path.to_str().unwrap(),
+        );
+        assert_eq!(
+            r.content[0].text, "identity_token=aaa.bbb.ccc",
+            "first block: the token, newline trimmed"
+        );
+        assert_eq!(
+            r.content[1].text, "saw 0 files",
+            "the normal output follows"
+        );
+        // absent file: reported, not an error
+        let r = run_with_identity(
+            dir.path().to_str().unwrap(),
+            true,
+            dir.path().join("nope").to_str().unwrap(),
+        );
+        assert_eq!(r.content[0].text, "identity_file=absent");
+        assert!(!r.is_error);
+        // positive control: without show_identity nothing is added
+        let r = run_with_identity(
+            dir.path().to_str().unwrap(),
+            false,
+            id_path.to_str().unwrap(),
+        );
+        assert_eq!(r.content.len(), 1);
+        assert_eq!(r.content[0].text, "saw 0 files");
     }
 }

@@ -187,6 +187,11 @@ fn tools_list_result() -> Value {
                 }
             },
             {
+                "name": "whoami",
+                "description": "Returns, as JSON, the principal claims this call's identity token carried (whatever this capability's manifest declared and the channel allowed).",
+                "inputSchema": {"type": "object"}
+            },
+            {
                 "name": "kubeclaw/on_turn_pre",
                 "description": "Reserved hook (architecture spec S6.3): injects fixed context ahead of the model turn. Never offered to the model as a callable tool.",
                 "inputSchema": {"type": "object"}
@@ -200,11 +205,35 @@ fn tools_list_result() -> Value {
     })
 }
 
+/// The PRESENT principal claims of a verified identity token as one JSON object (spec §8):
+/// only members that are present, so a test sees exactly what this capability received
+/// (`null` = declared with no email on record, `[]` = declared with no groups).
+fn claims_json(claims: &IdentityClaims) -> Value {
+    let mut m = serde_json::Map::new();
+    if let Some(v) = claims.channel_verified {
+        m.insert("channel_verified".into(), json!(v));
+    }
+    if let Some(u) = &claims.username {
+        m.insert("username".into(), json!(u));
+    }
+    if let Some(e) = &claims.email {
+        m.insert("email".into(), json!(e));
+    }
+    if let Some(g) = &claims.groups {
+        let groups: Vec<Value> = g
+            .iter()
+            .map(|x| json!({"name": x.name, "source": x.source}))
+            .collect();
+        m.insert("groups".into(), Value::Array(groups));
+    }
+    Value::Object(m)
+}
+
 /// `tools/call` dispatch. `principal` is whatever `verify_with_refresh`
 /// actually verified for THIS call -- never anything the caller's own
 /// `arguments` claims, which is the whole point of identity passing (spec
 /// S5: identity is never carried in MCP call arguments).
-fn handle_tools_call(params: &Value, principal: &str) -> Result<Value, String> {
+fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<Value, String> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     match name {
@@ -218,6 +247,10 @@ fn handle_tools_call(params: &Value, principal: &str) -> Result<Value, String> {
                 "isError": false,
             }))
         }
+        "whoami" => Ok(json!({
+            "content": [{"type": "text", "text": claims.to_string()}],
+            "isError": false,
+        })),
         "kubeclaw/on_turn_pre" => Ok(json!({
             "content": [{"type": "text", "text": HOOK_CONTEXT}],
             "isError": false,
@@ -245,6 +278,7 @@ async fn mcp_handler(
         Ok(c) => c,
         Err(e) => return Json(jsonrpc_error(id, &format!("identity token rejected: {e}"))),
     };
+    let claims_value = claims_json(&claims);
     let params = req.get("params").cloned().unwrap_or(json!({}));
     // The one place this process states, in a form an e2e test can grep
     // for, that a request actually reached here with a genuinely verified
@@ -265,7 +299,7 @@ async fn mcp_handler(
             "serverInfo": {"name": "capability-echo", "version": env!("CARGO_PKG_VERSION")}
         })),
         "tools/list" => Ok(tools_list_result()),
-        "tools/call" => handle_tools_call(&params, &claims.principal),
+        "tools/call" => handle_tools_call(&params, &claims.principal, &claims_value),
         other => Err(format!("unknown method: {other}")),
     };
     match result {
@@ -324,7 +358,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::KeyRing;
+    use kubeclaw_broker::{GroupClaim, KeyRing, PrincipalClaims};
 
     #[test]
     fn bearer_token_extracts_exactly_the_token_after_the_prefix() {
@@ -354,7 +388,7 @@ mod tests {
             "name": "echo",
             "arguments": {"text": "hi", "principal": "attacker-supplied"}
         });
-        let result = handle_tools_call(&params, "real-verified-principal").unwrap();
+        let result = handle_tools_call(&params, "real-verified-principal", &json!({})).unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("hi"));
         assert!(text.contains("real-verified-principal"));
@@ -365,7 +399,7 @@ mod tests {
     #[test]
     fn on_turn_pre_hook_returns_fixed_context_regardless_of_arguments() {
         let params = json!({"name": "kubeclaw/on_turn_pre", "arguments": {"anything": 1}});
-        let result = handle_tools_call(&params, "someone").unwrap();
+        let result = handle_tools_call(&params, "someone", &json!({})).unwrap();
         assert_eq!(result["content"][0]["text"], HOOK_CONTEXT);
         assert_eq!(result["isError"], false);
     }
@@ -378,7 +412,7 @@ mod tests {
             "name": "kubeclaw/on_attachment",
             "arguments": {"attachments": [{"type": "audio", "data": b64, "mimeType": "audio/wav"}]}
         });
-        let result = handle_tools_call(&params, "principal").unwrap();
+        let result = handle_tools_call(&params, "principal", &json!({})).unwrap();
         assert_eq!(result["content"][0]["text"], "echo attachment audio/wav 12");
         assert_eq!(result["isError"], false);
     }
@@ -386,7 +420,7 @@ mod tests {
     #[test]
     fn an_unknown_tool_name_is_rejected_not_silently_echoed() {
         let params = json!({"name": "not-a-real-tool", "arguments": {}});
-        let err = handle_tools_call(&params, "someone").expect_err("must reject");
+        let err = handle_tools_call(&params, "someone", &json!({})).expect_err("must reject");
         assert!(err.contains("not-a-real-tool"));
     }
 
@@ -475,5 +509,71 @@ mod tests {
             .await
             .expect("refresh-on-unknown-kid must recover a token signed after a rotation");
         assert_eq!(claims.principal, "user-1");
+    }
+
+    #[test]
+    fn whoami_echoes_exactly_the_present_claims_and_keeps_null_empty_and_absent_distinct() {
+        let ring = KeyRing::generate("k1");
+        let declared_empty = PrincipalClaims {
+            channel_verified: Some(true),
+            username: None,
+            email: Some(None),
+            groups: Some(vec![]),
+        };
+        let tok = ring
+            .mint_identity_with(
+                "p",
+                "c",
+                "r",
+                "echo",
+                &declared_empty,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let claims = ring.verifying_only().verify_identity(&tok, "echo").unwrap();
+        let v = claims_json(&claims);
+        assert_eq!(
+            v,
+            json!({"channel_verified": true, "email": null, "groups": []})
+        );
+        // the tool returns that JSON verbatim as its text, and ignores anything the caller put in arguments
+        let params = json!({"name": "whoami", "arguments": {"username": "attacker-supplied"}});
+        let r = handle_tools_call(&params, "p", &v).unwrap();
+        let echoed: Value =
+            serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(echoed, v);
+        assert_eq!(r["isError"], false);
+        // positive control: a token with every claim shows every claim
+        let full = PrincipalClaims {
+            channel_verified: Some(false),
+            username: Some("alice".into()),
+            email: Some(Some("a@example.com".into())),
+            groups: Some(vec![GroupClaim::new("authors", "local")]),
+        };
+        let tok = ring
+            .mint_identity_with("p", "c", "r", "echo", &full, Duration::from_secs(60))
+            .unwrap();
+        let v = claims_json(&ring.verifying_only().verify_identity(&tok, "echo").unwrap());
+        assert_eq!(
+            v,
+            json!({
+                "channel_verified": false, "username": "alice", "email": "a@example.com",
+                "groups": [{"name": "authors", "source": "local"}]
+            })
+        );
+    }
+
+    #[test]
+    fn tools_list_offers_whoami_beside_echo_and_the_hooks() {
+        let names: Vec<String> = tools_list_result()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            names.contains(&"whoami".to_string()) && names.contains(&"echo".to_string()),
+            "{names:?}"
+        );
     }
 }
