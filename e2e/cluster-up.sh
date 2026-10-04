@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
 # e2e/cluster-up.sh
+# Images come from e2e/build-images.sh (host-daemon cached build, then loaded into the profile).
 set -euo pipefail
 
 PROFILE="kubeclaw-v2"
 NAMESPACE="kubeclaw-e2e"
-BROKER_CRATE_DIR="crates/broker"
-COORDINATOR_CRATE_DIR="crates/coordinator"
-TOOL_CRATE_DIR="reference/tool-http-get"
-TOOL_WORKSPACE_READ_CRATE_DIR="reference/tool-workspace-read"
-FAKE_LLM_CRATE_DIR="reference/fake-llm"
-CAPABILITY_CRATE_DIR="reference/capability-echo"
-CHANNEL_WEB_CRATE_DIR="reference/channel-web"
-CHANNEL_MATRIX_CRATE_DIR="reference/channel-matrix"
-CHANNEL_IRC_CRATE_DIR="reference/channel-irc"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+echo "== building all e2e images on the host docker daemon (cached; see e2e/build-images.sh) =="
+"${SCRIPT_DIR}/build-images.sh"
 
 echo "== hygiene: killing stray port-forwards from a previous e2e run =="
 pkill -f "kubectl port-forward.*${NAMESPACE}" 2>/dev/null || true
@@ -42,19 +36,12 @@ echo "== waiting for Cilium to be ready =="
 # budget expires.
 kubectl -n kube-system rollout status daemonset/cilium --timeout=600s
 
-echo "== building broker, coordinator and reference images directly into minikube's docker daemon =="
-eval "$(minikube -p "${PROFILE}" docker-env)"
-# kubeclaw-broker and kubeclaw-coordinator both path-depend on kubeclaw-proto
-# (a workspace sibling), so both must build with the repo root as context.
-# reference/tool-http-get and reference/fake-llm are standalone crates
-# (no workspace path deps) whose Dockerfiles COPY paths relative to their
-# own directory, so they keep the scoped context they were built and
-# verified with. reference/capability-echo path-depends on kubeclaw-broker
-# (VerifyingKeyRing::verify_identity, spec S5), so it builds with the repo
-# root as context too, like broker/coordinator.
-docker build -t kubeclaw-broker:e2e -f "${REPO_ROOT}/${BROKER_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
-docker build -t kubeclaw-coordinator:e2e -f "${REPO_ROOT}/${COORDINATOR_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
-docker build -t tool-http-get:e2e -f "${REPO_ROOT}/${TOOL_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_CRATE_DIR}"
+echo "== loading the e2e images (built on the HOST docker daemon, cached) into minikube's docker daemon =="
+"${SCRIPT_DIR}/build-images.sh" --load-only "${PROFILE}"
+# Capture first: `eval "$(cmd)"` returns 0 even when cmd fails, which would
+# silently leave docker pointed at the host daemon.
+docker_env="$(minikube -p "${PROFILE}" docker-env)"
+eval "${docker_env}"
 
 echo "== enabling the minikube registry addon and pushing tool-http-get by digest (A20) =="
 minikube addons enable registry -p "${PROFILE}"
@@ -74,36 +61,6 @@ fi
 # e2e/tests/support/mod.rs's `resolve_registry_digest_ref`.
 docker tag tool-http-get:e2e "${REGISTRY_IP}:80/tool-http-get:e2e"
 docker push "${REGISTRY_IP}:80/tool-http-get:e2e"
-
-# reference/tool-workspace-read (docs/specs/2026-09-30-v2-tool-attachments.md):
-# never needs a real digest the way tool-http-get's own A20 test does --
-# built straight into minikube's docker daemon and run with
-# imagePullPolicy: Never, the same local-image treatment as
-# fake-llm:e2e/capability-echo:e2e below.
-docker build -t tool-workspace-read:e2e -f "${REPO_ROOT}/${TOOL_WORKSPACE_READ_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${TOOL_WORKSPACE_READ_CRATE_DIR}"
-
-docker build -t fake-llm:e2e -f "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}/Dockerfile" "${REPO_ROOT}/${FAKE_LLM_CRATE_DIR}"
-docker build -t capability-echo:e2e -f "${REPO_ROOT}/${CAPABILITY_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
-docker build -t capability-summarise:e2e -f "${REPO_ROOT}/reference/capability-summarise/Dockerfile" "${REPO_ROOT}"
-# M2e piece A (Task 9): reference/channel-local is a standalone crate living
-# in the same Cargo workspace as kubeclaw-broker (it links nothing from it
-# beyond a shared Cargo.lock, per tool-http-get's own precedent of never
-# importing this workspace's internal crates) -- repo-root build context,
-# same reasoning as capability-echo above. (reference/tcp-echo's own image
-# is built later, directly into the HOST docker daemon -- see the
-# tcp-echo-ext block below for why.)
-docker build -t kubeclaw-channel-local:e2e -f "${REPO_ROOT}/reference/channel-local/Dockerfile" "${REPO_ROOT}"
-# reference/channel-web path-depends on kubeclaw-proto (TOKEN_HEADER, the
-# channel gRPC protocol), same as reference/channel-http -- repo root context.
-docker build -t kubeclaw-channel-web:e2e -f "${REPO_ROOT}/${CHANNEL_WEB_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
-# reference/channel-matrix path-depends on kubeclaw-proto too -- repo root context.
-docker build -t kubeclaw-channel-matrix:e2e -f "${REPO_ROOT}/${CHANNEL_MATRIX_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
-# M2f (IRC channel): reference/channel-irc path-depends on kubeclaw-proto,
-# same as channel-matrix/channel-web above -- repo root context. This is a
-# k8s-scheduled image (channel-irc.yaml's Deployment), so it must build
-# here, above the DOCKER_HOST unset below -- unlike kubeclaw-tcp-echo,
-# which is built after the unset because no Pod ever schedules it.
-docker build -t kubeclaw-channel-irc:e2e -f "${REPO_ROOT}/${CHANNEL_IRC_CRATE_DIR}/Dockerfile" "${REPO_ROOT}"
 
 echo "== creating namespace =="
 # namespace.yaml now lives in deploy/base (Task 2, I1-I4/I7) and is only
@@ -173,37 +130,11 @@ kubectl create secret generic conduit-registration \
 #   * An external address is also the honest scenario: the feature exists to
 #     approve a network range the cluster does not own.
 #
-# Pre-existing bug fixed here (Task 9): both `docker run` blocks below name
-# `--network "${PROFILE}"`, i.e. `kubeclaw-v2` -- but that network only
-# exists on the HOST's docker daemon (where minikube's own node container
-# lives, sharing this bridge with it -- verified live: `docker network
-# inspect kubeclaw-v2` on the host shows subnet 192.168.58.0/24, the same
-# subnet the node's own 192.168.58.2 sits on). `eval "$(minikube docker-env)"`
-# above never gets reverted, so by this point in the script DOCKER_HOST
-# still points at the *nested* dockerd inside the node container, which has
-# no such network at all (confirmed live: `docker network ls` there lists
-# only the default bridge/host/none). Confirmed root cause, not just the
-# symptom: `docker run -d` prints the new container's ID *before* it
-# attempts to attach networking, so a single failing invocation's output is
-# "<container-id>\ndocker: Error response from daemon: ... network ...
-# not found" -- one command, not two -- reproduced directly against a
-# throwaway container/network name. Concretely: this is what made the very
-# first `docker run` below (range-target-ext) fail outright with "network
-# kubeclaw-v2 not found" before this fix, aborting the script under
-# set -euo pipefail before the tcp-echo-ext block further down ever ran.
-# Nothing after the two conduit/dex `docker pull`s above needs the nested
-# daemon, so reverting to the host docker context here is safe for the rest
-# of the script -- except that the image these `docker run`s use must now
-# also exist on the HOST daemon: range-target-ext's `mccutchen/go-httpbin`
-# is pulled fresh from Docker Hub either way, but `kubeclaw-tcp-echo:e2e`
-# was `docker build`-ed above while DOCKER_HOST still pointed at the nested
-# daemon, so the tcp-echo-ext block below rebuilds it here instead of
-# reusing that nested-daemon image (no k8s Pod ever pulls this image by
-# name, unlike capability-echo/channel-web/channel-matrix above, so it
-# never needed to exist in the nested daemon in the first place). Any
-# future build of an image that Kubernetes schedules must go ABOVE this
-# unset; below it, docker targets the host daemon and the pod fails later
-# with ErrImageNeverPull.
+# Revert to the HOST docker daemon: the `--network "${PROFILE}"` bridge below
+# exists only there, not in the node's nested dockerd that docker-env points
+# at. Nothing after this needs the nested daemon. Images Kubernetes schedules
+# are loaded above (build-images.sh --load-only); a pod image that only
+# exists on the host fails with ErrImageNeverPull.
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH MINIKUBE_ACTIVE_DOCKERD
 echo "== starting the external range-egress target on the profile's docker bridge =="
 docker rm -f range-target-ext >/dev/null 2>&1 || true
@@ -223,8 +154,7 @@ docker run -d --name range-target-ext \
 # 192.168.58.11 keeps this disjoint from range-target-ext's own .10 and
 # from the node's own .2 (reserved:host in Cilium's ipcache, so an ipBlock
 # never matches it -- see range-target-ext's own comment above).
-echo "== building kubeclaw-tcp-echo:e2e into the HOST docker daemon (DOCKER_HOST unset above) =="
-docker build -t kubeclaw-tcp-echo:e2e -f "${REPO_ROOT}/reference/tcp-echo/Dockerfile" "${REPO_ROOT}"
+echo "== kubeclaw-tcp-echo:e2e was built on the HOST docker daemon by build-images.sh =="
 echo "== starting the tunnel-echo target on the profile's docker bridge =="
 docker rm -f tcp-echo-ext >/dev/null 2>&1 || true
 docker run -d --name tcp-echo-ext \
