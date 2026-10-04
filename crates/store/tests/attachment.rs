@@ -9,28 +9,9 @@ use kubeclaw_store::conversation::{
     append_user_message_with_attachments, load_or_create_conversation,
 };
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 async fn insert_channel(pool: &PgPool, id: &str) {

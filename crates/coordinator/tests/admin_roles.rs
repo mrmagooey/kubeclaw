@@ -16,32 +16,13 @@ use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 
 // -- fixture helpers, copied from admin_channel_instances.rs's own stated convention --
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     shared_log_buf();
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+    kubeclaw_test_support::fresh_db().await
 }
 
 async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
@@ -801,17 +782,19 @@ async fn put_update_logs_old_and_new_permissions_when_they_differ() {
         let buf = log_buf.lock().unwrap();
         String::from_utf8(buf[start..].to_vec()).unwrap()
     };
+    // Pinned to ONE line: the buffer is shared process-wide with concurrently
+    // running tests, and the sibling `admin rbac put` line also names this
+    // admin and role, so separate `contains` checks could be satisfied by it.
+    let admin = principal.0.to_string();
     assert!(
-        log_text.contains("old_permissions"),
-        "log must carry the old permission set: {log_text}"
-    );
-    assert!(
-        log_text.contains("new_permissions"),
-        "log must carry the new permission set: {log_text}"
-    );
-    assert!(
-        log_text.contains("tool:x") && log_text.contains("tool:y"),
-        "log must name both the old and new resource: {log_text}"
+        log_text.lines().any(|l| l.contains("admin rbac permission diff")
+            && l.contains(&admin)
+            && l.contains("log-role")
+            && l.contains("old_permissions")
+            && l.contains("new_permissions")
+            && l.contains("tool:x")
+            && l.contains("tool:y")),
+        "one `admin rbac permission diff` line must name this test's own admin and role and carry both permission sets (tool:x -> tool:y): {log_text}"
     );
 }
 

@@ -13,29 +13,10 @@ use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
@@ -185,7 +166,7 @@ struct Rig {
     fake: Arc<FakeCapability>,
     ring: KeyRing,
     sink: Arc<RecordingSink>,
-    _c: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+    _c: kubeclaw_test_support::Guard,
 }
 
 /// A user holding `capability:<name>` for every `names`, on a verified channel;

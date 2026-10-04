@@ -1,20 +1,8 @@
 use kubeclaw_store::audit::{list_authz_audit, write_gateway_refusal};
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let c = Postgres::default().start().await.expect("postgres");
-    let port = c.get_host_port_ipv4(5432).await.unwrap();
-    let pool = PgPool::connect(&format!(
-        "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
-    ))
-    .await
-    .unwrap();
-    kubeclaw_store::run_migrations(&pool).await.unwrap();
-    (pool, c)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 #[tokio::test]

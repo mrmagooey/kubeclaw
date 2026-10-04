@@ -2,7 +2,7 @@
 //! gap-closure, docs/specs/2026-10-01-v2-signed-webhook.md): a shared-secret
 //! HMAC-SHA256 signature over the raw inbound request, computed by the
 //! BROKER (never the coordinator) -- this file wires a real `TurnDeps`
-//! (real Postgres via testcontainers, a scripted `FakeLlm`) against a real
+//! (real Postgres via `kubeclaw-test-support`, a scripted `FakeLlm`) against a real
 //! `ChannelServiceImpl`, with a real `SignedWebhookVerifier` pointed at a
 //! wiremock server standing in for "broker -> HMAC check".
 //!
@@ -32,7 +32,6 @@ use kubeclaw_proto::channel::{
     Register, SignedRequest,
 };
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
@@ -74,26 +73,8 @@ fn verification_config_json() -> serde_json::Value {
 
 // ---------- shared setup, duplicated from tests/matrix_verify.rs ----------
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 /// Inserts a `channel_instance` whose manifest declares `signed_webhook`

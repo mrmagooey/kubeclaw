@@ -22,7 +22,6 @@ use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::Serialize;
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
@@ -122,26 +121,8 @@ async fn oidc_verifier_with_jwks(keys: Vec<serde_json::Value>) -> (MockServer, A
     (server, verifier)
 }
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 /// Inserts a `channel_instance` with the given credential, so `Register`

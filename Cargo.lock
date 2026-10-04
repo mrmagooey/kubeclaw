@@ -2108,6 +2108,7 @@ dependencies = [
  "kubeclaw-policy",
  "kubeclaw-proto",
  "kubeclaw-store",
+ "kubeclaw-test-support",
  "percent-encoding",
  "rand 0.8.8",
  "reqwest",
@@ -2117,8 +2118,6 @@ dependencies = [
  "sha2",
  "sqlx",
  "tempfile",
- "testcontainers",
- "testcontainers-modules",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2138,9 +2137,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "kubeclaw-store",
+ "kubeclaw-test-support",
  "sqlx",
- "testcontainers",
- "testcontainers-modules",
  "tokio",
  "uuid",
 ]
@@ -2168,12 +2166,11 @@ dependencies = [
  "chrono",
  "clap",
  "cron",
+ "kubeclaw-test-support",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
- "testcontainers",
- "testcontainers-modules",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2187,6 +2184,18 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "kubeclaw-test-support"
+version = "0.1.0"
+dependencies = [
+ "kubeclaw-store",
+ "libc",
+ "sqlx",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
 ]
 
 [[package]]

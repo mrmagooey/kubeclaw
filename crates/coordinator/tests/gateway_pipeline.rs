@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
@@ -62,7 +61,7 @@ struct Gw {
     ring: KeyRing,
     live: Arc<LiveTurns>,
     upstream: MockServer,
-    _c: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+    _c: kubeclaw_test_support::Guard,
     /// Held for the whole test: the log capture is process-global and several
     /// tests assert exact deltas of warn lines that other gateway tests emit.
     _log: tokio::sync::OwnedMutexGuard<()>,
@@ -115,7 +114,7 @@ async fn start_full(
         .await;
     let broker_url = upstream_url.unwrap_or_else(|| upstream.uri());
     let (pool, c) = test_pool().await;
-    // After the (slow, parallelisable) container start: serialise the gateway traffic.
+    // After the (slow, parallelisable) database clone: serialise the gateway traffic.
     let log_guard = LOG_LOCK.clone().lock_owned().await;
     let ring = KeyRing::generate("k1");
     let live = Arc::new(LiveTurns::default());
@@ -277,26 +276,8 @@ async fn raw_http(addr: std::net::SocketAddr, head: &str, chunked_len: Option<us
 /// 200 is the "passed every check" status.
 const PASSED: u16 = 200;
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 /// Spec §8.1: intersection matrix (declared ∈ {yes,no}) × (authorize ∈ {allow,deny}) × (mode ∈ {turn,service}).

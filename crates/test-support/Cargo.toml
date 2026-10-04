@@ -1,0 +1,18 @@
+[package]
+name = "kubeclaw-test-support"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Dev-only shared fixtures for KubeClaw's Postgres-backed tests (one container per test binary, database-per-test from a migrated template)."
+
+[dependencies]
+kubeclaw-store = { path = "../store" }
+tokio = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+] }
+testcontainers = "0.23"
+testcontainers-modules = { version = "0.11", features = ["postgres"] }
+libc = "0.2"

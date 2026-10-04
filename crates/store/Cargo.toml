@@ -35,8 +35,10 @@ chrono = { version = "0.4", features = ["clock"] }
 cron = "0.12"
 
 [dev-dependencies]
-testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["postgres"] }
+# Integration tests (tests/) ONLY. #[cfg(test)] unit tests inside this crate must
+# not use it: test-support depends on kubeclaw-store, so a lib-test build would
+# link two copies of this crate.
+kubeclaw-test-support = { path = "../test-support" }
 # Fix round 1 (migration 0019's NOTICE-leak regression test): captures the
 # NOTICE sqlx relays through `tracing` (target "sqlx::postgres::notice")
 # into a buffer this crate's own test can assert on, instead of stdout.

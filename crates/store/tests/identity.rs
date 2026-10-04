@@ -3,30 +3,12 @@ use kubeclaw_store::identity::{
     AddMemberOutcome, EmptyField, InvalidProvider, LinkOutcome, SOURCE_LOCAL,
 };
 use kubeclaw_store::rbac::{put_role, Permission};
-use kubeclaw_store::{resolve_principal, run_migrations, PrincipalId};
+use kubeclaw_store::{resolve_principal, PrincipalId};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::ContainerAsync;
 
-async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("get mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await
-        .expect("connect to postgres");
-    run_migrations(&pool).await.expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
 async fn insert_user(pool: &PgPool) -> PrincipalId {
@@ -928,15 +910,13 @@ async fn seed_role_bound_to_group(
 /// concurrently-spawned call is genuinely blocked waiting on an advisory
 /// lock, not merely slow to reach the assertion. Shared shape with
 /// `rbac_bindings.rs`'s identical inline loop; kept as a private per-file
-/// helper here too rather than factored into a shared test-support module,
-/// matching this crate's own stated convention (`admin_groups.rs`'s doc
-/// comment: each file under `tests/` compiles as its own crate, so a few
-/// duplicated lines beat a shared module for one small helper).
+/// helper. Scoped to the CURRENT database: `pg_locks` is server-wide and the
+/// shared test-support server runs other tests' databases concurrently.
 async fn wait_for_a_blocked_advisory_waiter(pool: &PgPool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
         )
         .fetch_one(pool)
         .await

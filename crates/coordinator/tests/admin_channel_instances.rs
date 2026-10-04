@@ -26,7 +26,6 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
@@ -36,27 +35,9 @@ use uuid::Uuid;
 
 // -- fixture helpers, copied from admin_registry.rs's own stated convention --
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     shared_log_buf();
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+    kubeclaw_test_support::fresh_db().await
 }
 
 async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
@@ -189,7 +170,7 @@ async fn setup(
     std::net::SocketAddr,
     reqwest::Client,
     String,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+    kubeclaw_test_support::Guard,
 ) {
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, username, password).await;
@@ -291,7 +272,7 @@ async fn setup_with_channel_service(
     Arc<ConnectionRegistry>,
     reqwest::Client,
     String,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+    kubeclaw_test_support::Guard,
 ) {
     let (pool, container) = test_pool().await;
     let principal = seed_local_user(&pool, username, password).await;

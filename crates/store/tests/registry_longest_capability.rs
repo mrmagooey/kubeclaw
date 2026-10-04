@@ -1,5 +1,4 @@
 use kubeclaw_store::registry::{self, CapabilityManifest, Uses};
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
 fn cap(name: &str) -> CapabilityManifest {
     CapabilityManifest {
@@ -14,14 +13,7 @@ fn cap(name: &str) -> CapabilityManifest {
 
 #[tokio::test]
 async fn longest_registered_capability_picks_the_longest_registered_candidate() {
-    let c = Postgres::default().start().await.expect("postgres");
-    let port = c.get_host_port_ipv4(5432).await.unwrap();
-    let pool = sqlx::PgPool::connect(&format!(
-        "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
-    ))
-    .await
-    .unwrap();
-    kubeclaw_store::run_migrations(&pool).await.unwrap();
+    let (pool, _guard) = kubeclaw_test_support::fresh_db().await;
     for n in ["rag", "rag__deep"] {
         registry::put_capability(&pool, &cap(n)).await.unwrap();
     }

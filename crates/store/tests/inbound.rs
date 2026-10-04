@@ -1,29 +1,10 @@
 use kubeclaw_store::inbound::{mark_inbound_seen, prune_inbound_seen, release_inbound_seen};
-use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::time::Duration;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::ContainerAsync;
 
-async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("get mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new()
-        .max_connections(10)
-        .connect(&url)
-        .await
-        .expect("connect to postgres");
-    run_migrations(&pool).await.expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(10)).await
 }
 
 /// A dedupe key is scoped under `channel_instance`, which is itself scoped

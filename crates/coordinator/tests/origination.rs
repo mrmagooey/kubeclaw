@@ -3,102 +3,15 @@ use kubeclaw_coordinator::schedule::handle_schedule_turn;
 use kubeclaw_coordinator::turn::TurnContext;
 use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::PrincipalId;
-use sqlx::postgres::PgConnectOptions;
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 
-/// One Postgres container, shared by every test in this binary.
-///
-/// The original design started a fresh testcontainers Postgres per test.
-/// Under parallel `cargo test` (the default), 7-8 concurrent `docker run`s
-/// contend for something on the host and a random subset blow the
-/// testcontainers 60s startup timeout -- a different test fails on every
-/// run, the textbook signature of resource contention rather than a product
-/// defect (confirmed: `--test-threads=1` was consistently green). One
-/// container removes the contention.
-///
-/// Isolation is per-Postgres-*schema*, not just per-row unique keys: several
-/// queries this module exercises (`due_schedules` in particular) have no
-/// per-caller WHERE clause at all -- they scan every due row in the
-/// connection's search_path. Two tests sharing one schema could each fire
-/// the other's "due now" schedule out from under it. Giving every test its
-/// own schema (via `search_path`) makes that structurally impossible: each
-/// test's connection only ever sees its own tables, on the same shared
-/// container, so tests stay parallel-safe without becoming
-/// container-safe-by-luck.
-///
-/// ponytail: a `OnceCell` + one bootstrap `CREATE EXTENSION` is the whole
-/// fix; no need for a container-pool crate or a `#[ctor]`-style global
-/// fixture. Upgrade path: if a future test needs to see another test's
-/// rows on purpose, that test doesn't belong in this shared-container model
-/// and should get its own container back.
-static SHARED_PG: tokio::sync::OnceCell<(
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-    String,
-)> = tokio::sync::OnceCell::const_new();
-
-async fn shared_base_url() -> &'static str {
-    let (_container, url) = SHARED_PG
-        .get_or_init(|| async {
-            let container = Postgres::default()
-                .start()
-                .await
-                .expect("start postgres container");
-            let port = container
-                .get_host_port_ipv4(5432)
-                .await
-                .expect("mapped port");
-            let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-
-            // pgcrypto (for gen_random_uuid(), used throughout the schema
-            // migrations) is installed once, explicitly into `public`,
-            // regardless of which test's schema happens to run migrations
-            // first. Every test's search_path includes `public` as a
-            // fallback below, so this makes gen_random_uuid() visible to
-            // every schema without each one reinstalling the extension.
-            let bootstrap = PgPool::connect(&url)
-                .await
-                .expect("bootstrap-connect to test postgres");
-            sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public")
-                .execute(&bootstrap)
-                .await
-                .expect("create pgcrypto extension");
-            bootstrap.close().await;
-
-            (container, url)
-        })
-        .await;
-    url
-}
-
-/// A fresh, empty, fully-migrated schema on the shared container -- this
-/// test's private namespace. Each caller gets a distinct schema name, so
-/// concurrent tests never see each other's tables.
-async fn test_pool() -> PgPool {
-    let base_url = shared_base_url().await;
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-
-    let bootstrap = PgPool::connect(base_url)
-        .await
-        .expect("bootstrap-connect to test postgres");
-    sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
-        .execute(&bootstrap)
-        .await
-        .expect("create test schema");
-    bootstrap.close().await;
-
-    let opts: PgConnectOptions = base_url
-        .parse::<PgConnectOptions>()
-        .expect("parse shared postgres url")
-        .options([("search_path", format!("{schema},public"))]);
-    let pool = PgPool::connect_with(opts)
-        .await
-        .expect("connect to test postgres schema");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    pool
+/// A fresh, fully-migrated database of its own on the shared fixture server
+/// (`kubeclaw-test-support`) -- this test's private namespace; concurrent
+/// tests never see each other's tables or rows. Keep the guard alive for the
+/// whole test.
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
@@ -157,7 +70,7 @@ async fn insert_principal_bucket(pool: &PgPool, principal: Uuid, kind: &str, cap
 
 #[tokio::test]
 async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context_not_arguments() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
 
     let real_principal = insert_user(&pool, "real-user").await;
     let attacker_principal = insert_user(&pool, "someone-else").await;
@@ -222,7 +135,7 @@ async fn schedule_turn_pins_principal_conversation_and_channel_from_turn_context
 /// exhausted.
 #[tokio::test]
 async fn schedule_create_is_denied_once_quota_is_exhausted_with_a_positive_control() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let principal = insert_user(&pool, "quota-create-user").await;
     insert_channel(&pool, "quota-create-channel").await;
     let conversation = load_or_create_conversation(&pool, "quota-create-channel", "quota-conv")
@@ -506,7 +419,7 @@ async fn a_due_schedule_with_no_pending_delivery_runs() {
     // The positive control for `suppressed_while_a_prior_result_is_pending`
     // below: without this test, a scheduler that suppressed EVERY firing
     // (not just ones with a pending result) would still pass that test.
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (_principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
     let deps = test_deps(pool.clone());
 
@@ -516,7 +429,7 @@ async fn a_due_schedule_with_no_pending_delivery_runs() {
 
 #[tokio::test]
 async fn suppressed_while_a_prior_result_is_pending() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
     kubeclaw_store::schedule::set_pending_delivery(&pool, schedule_id, true)
         .await
@@ -568,7 +481,7 @@ fn test_features() -> kubeclaw_proto::channel::Features {
 /// fake that always claims success), and then fires again.
 #[tokio::test]
 async fn a_delivered_result_clears_pending_delivery_and_the_schedule_fires_again() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (_principal, channel, schedule_id) = due_schedule_fixture_with(
         &pool,
         // Every second: a recurring trigger, so a second occurrence exists
@@ -631,7 +544,7 @@ async fn a_delivered_result_clears_pending_delivery_and_the_schedule_fires_again
 /// a schedule that keeps firing into the void.
 #[tokio::test]
 async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (_principal, channel, schedule_id) = due_schedule_fixture_with(
         &pool,
         // Every second: a recurring trigger, so a second occurrence exists
@@ -687,7 +600,7 @@ async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
 /// the row looked healthy and due.
 #[tokio::test]
 async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_again() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (_principal, channel, schedule_id) = due_schedule_fixture_with(
         &pool,
         // Every second: a recurring trigger, so a second occurrence exists
@@ -795,7 +708,7 @@ async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_aga
 
 #[tokio::test]
 async fn deny_case_revoked_grant() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let principal = insert_user(&pool, &format!("user-{}", Uuid::new_v4())).await;
     let channel = format!("channel-{}", Uuid::new_v4());
     insert_channel(&pool, &channel).await;
@@ -829,7 +742,7 @@ async fn deny_case_revoked_grant() {
 
 #[tokio::test]
 async fn deny_case_narrowed_channel_ceiling() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;
     // Narrow the channel's ceiling out from under the already-granted
     // principal: delete the channel_instance's role_binding rows without
@@ -852,7 +765,7 @@ async fn deny_case_narrowed_channel_ceiling() {
 
 #[tokio::test]
 async fn deny_case_deactivated_principal() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (principal, _channel, schedule_id) = due_schedule_fixture(&pool).await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
         .bind(principal.0)
@@ -870,7 +783,7 @@ async fn deny_case_deactivated_principal() {
 
 #[tokio::test]
 async fn deny_case_deleted_channel_instance() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;
     // Delete the channel_instance row itself, leaving its role_binding
     // ceiling rows in place. This is deliberate: role_binding.subject_id has
@@ -906,7 +819,7 @@ async fn deny_case_deleted_channel_instance() {
 
 #[tokio::test]
 async fn deny_case_deleted_conversation_never_silently_recreated() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (principal, channel, schedule_id) = due_schedule_fixture(&pool).await;
     // Delete the conversation the schedule points at. If `fire_one` used
     // `load_or_create_conversation` instead of `load_conversation`, this
@@ -959,7 +872,7 @@ async fn deny_case_deleted_conversation_never_silently_recreated() {
 /// never sets).
 #[tokio::test]
 async fn schedule_fire_is_denied_once_quota_is_exhausted_with_a_positive_control() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let principal = insert_user(&pool, &format!("user-{}", Uuid::new_v4())).await;
     let channel = format!("channel-{}", Uuid::new_v4());
     insert_channel(&pool, &channel).await;
@@ -1053,7 +966,7 @@ async fn schedule_fire_is_denied_once_quota_is_exhausted_with_a_positive_control
 /// `next_cron_occurrence` call.
 #[tokio::test]
 async fn one_bad_schedule_does_not_abort_the_rest_of_the_batch() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
 
     let poll_now = chrono::Utc::now();
     let bad_next_fire_at = poll_now - chrono::Duration::seconds(60);
@@ -1136,7 +1049,7 @@ async fn one_bad_schedule_does_not_abort_the_rest_of_the_batch() {
 /// tool regardless of authorization.
 #[tokio::test]
 async fn schedule_turn_builtin_is_visible_only_to_an_authorized_principal() {
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let authorized = insert_user(&pool, "authorized").await;
     let unauthorized = insert_user(&pool, "unauthorized").await;
     insert_channel(&pool, "builtin-channel").await;
@@ -1291,7 +1204,7 @@ async fn run_scheduler_survives_a_panicking_tick_and_keeps_polling() {
         .finish();
     let _tracing_guard = tracing::subscriber::set_default(subscriber);
 
-    let pool = test_pool().await;
+    let (pool, _db) = test_pool().await;
     let (_principal, _channel, _schedule_id) = due_schedule_fixture(&pool).await;
     let mut deps = test_deps(pool.clone());
     deps.llm = Arc::new(PanickingLlm);

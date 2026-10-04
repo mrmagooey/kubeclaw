@@ -592,18 +592,10 @@ mod pipeline_unit_tests {
     //! at the pipeline level (the HTTP-level `/mcp` cases live in `tests/gateway_pipeline.rs`).
     use super::*;
     use kubeclaw_policy::SqlPolicyEngine;
-    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
     #[tokio::test]
     async fn a_declared_but_deleted_capability_target_is_refused_target_unknown_and_audited() {
-        let c = Postgres::default().start().await.expect("postgres");
-        let port = c.get_host_port_ipv4(5432).await.unwrap();
-        let pool = PgPool::connect(&format!(
-            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
-        ))
-        .await
-        .unwrap();
-        kubeclaw_store::run_migrations(&pool).await.unwrap();
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let state = GatewayState::try_new(
             pool.clone(),
             Arc::new(SqlPolicyEngine::new(pool.clone())),

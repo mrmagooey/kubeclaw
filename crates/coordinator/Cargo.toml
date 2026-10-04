@@ -94,6 +94,7 @@ base64 = "0.22"
 percent-encoding = "2"
 
 [dev-dependencies]
+kubeclaw-test-support = { path = "../test-support" }
 wiremock = "0.6"
 # Test-only: `tests/signed_webhook.rs`'s wiremock stand-in for the broker's
 # own `/verify/{entry_id}` route computes a REAL HMAC-SHA256 (not a canned
@@ -104,12 +105,10 @@ wiremock = "0.6"
 # comment for the same two crates.
 hmac = "0.12"
 hex = "0.4"
-testcontainers = "0.23"
 # Temp-dir fixtures for workspace_frame.rs's/kubeclaw-coordinator.rs's
 # unpack_workspace tests (Task 1, A1/A4/A5) -- already pinned workspace-wide
 # via crates/broker/Cargo.toml's own test-only use, same version here.
 tempfile = "3"
-testcontainers-modules = { version = "0.11", features = ["postgres"] }
 # Test-only: generates the RSA keypairs Task 3's tests/oidc.rs signs RS256
 # tokens with and publishes as a JWKS. Never a runtime dependency -- the
 # coordinator only ever *verifies* against keys an IdP publishes.

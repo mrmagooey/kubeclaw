@@ -2,30 +2,12 @@ use chrono::{SubsecRound, TimeZone, Utc};
 use kubeclaw_store::schedule::{
     create_schedule, due_schedules, mark_schedule_failed, set_pending_delivery, Trigger,
 };
-use kubeclaw_store::{run_migrations, seed_admin};
+use kubeclaw_store::seed_admin;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::ContainerAsync;
 
-async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("get mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await
-        .expect("connect to postgres");
-    run_migrations(&pool).await.expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
 async fn seed_channel_instance(pool: &PgPool, instance_id: &str) {
@@ -467,7 +449,7 @@ async fn create_schedule_blocks_while_the_channel_instances_advisory_lock_is_hel
     let mut blocked = false;
     while std::time::Instant::now() < deadline {
         let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
         )
         .fetch_one(&pool)
         .await

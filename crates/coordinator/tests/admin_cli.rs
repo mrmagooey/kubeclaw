@@ -1,11 +1,13 @@
 //! Integration tests for the `kubeclaw-admin` operator CLI
 //! (crates/coordinator/src/bin/kubeclaw-admin.rs): the real compiled
 //! binary, run as a subprocess, against a real in-process admin server
-//! backed by a real (testcontainers) Postgres.
+//! backed by a real Postgres (a database cloned from the shared
+//! `kubeclaw-test-support` template).
 //!
-//! Fixture helpers (`test_pool`, `seed_local_user`, `grant`,
-//! `spawn_admin_server`) are copied verbatim from `tests/admin_auth.rs`.
-//! They are private test helpers with no shared library target to import
+//! Fixture helpers (`seed_local_user`, `grant`, `spawn_admin_server`) are
+//! copied verbatim from `tests/admin_auth.rs`; `test_pool` is a thin wrapper
+//! over `kubeclaw_test_support::fresh_db`.
+//! The copied helpers are private test helpers with no shared library target to import
 //! them through -- duplicating ~60 lines of fixture here is correct, not
 //! sloppy (see that file's own tests for the same pattern).
 
@@ -21,29 +23,10 @@ use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use std::sync::Arc;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 /// Inserts a `user` row with a real argon2 hash of `password` -- the same

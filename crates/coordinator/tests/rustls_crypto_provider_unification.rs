@@ -25,8 +25,8 @@
 //! amount of unit-testing our own call sites would catch it.
 //!
 //! This is why `cargo test --workspace` stayed green through the whole
-//! regression: sqlx's own integration tests talk to a testcontainers
-//! Postgres over plaintext (no server cert, nothing requests TLS), so the
+//! regression: the test suite's Postgres (the `kubeclaw-test-support` fixture,
+//! a local container) is reached over plaintext (no server cert, nothing requests TLS), so the
 //! ambiguous provider lookup is simply never reached during `cargo test`.
 //! The one thing that actually determines whether it CAN be reached is
 //! the compiled feature set, so that's what this test checks directly --
@@ -36,7 +36,7 @@
 //! Deliberately checks `-e normal,build` (never `dev`): that is exactly
 //! what `cargo build --release --bin kubeclaw-coordinator` (what
 //! `crates/coordinator/Dockerfile` runs) links. Dev-dependencies (e.g.
-//! `testcontainers`/`bollard`, which also touch `hyper-rustls`) are
+//! `testcontainers`/`bollard` via `kubeclaw-test-support`, which also touch `hyper-rustls`) are
 //! excluded on purpose -- a provider pulled in only for `cargo test` can
 //! never reach the shipped binary.
 

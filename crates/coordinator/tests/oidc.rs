@@ -333,29 +333,8 @@ async fn a_token_omitting_aud_or_iss_entirely_is_rejected() {
 
 // -- S3-T4: OIDC admin login refuses a disabled account (design decision 2) --
 
-async fn test_pool() -> (
-    sqlx::PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<
-        testcontainers_modules::postgres::Postgres,
-    >,
-) {
-    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = sqlx::PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+async fn test_pool() -> (sqlx::PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
 }
 
 /// A verified, correctly-signed ID token already proves the caller's

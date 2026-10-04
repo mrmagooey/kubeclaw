@@ -1,6 +1,6 @@
 //! Integration tests for `POST /admin/channel-tokens`
 //! (crates/coordinator/src/admin/channel_token_routes.rs, B5/B6/B8/B9): a
-//! real admin REST server, a real (testcontainers) Postgres, and a real
+//! real admin REST server, a real Postgres (a database cloned from the shared `kubeclaw-test-support` template), and a real
 //! `Catalog` built in-process -- same shape as `tests/admin_registry.rs`.
 //!
 //! This file is the migration of `tests/admin_tunnel_tokens.rs` (T18, piece
@@ -68,7 +68,6 @@ use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use std::sync::Arc;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 use uuid::Uuid;
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
@@ -112,27 +111,9 @@ fn shared_log_buf() -> Arc<std::sync::Mutex<Vec<u8>>> {
         .clone()
 }
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     shared_log_buf();
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+    kubeclaw_test_support::fresh_db().await
 }
 
 async fn seed_local_user(pool: &PgPool, username: &str, password: &str) -> PrincipalId {
@@ -1040,7 +1021,10 @@ async fn mint_refused_by_the_b8_subset_check_emits_an_info_refusal_line() {
     };
     assert!(
         log_text.contains("admin channel-token mint refused")
-            && log_text.contains("outside allowed_entries"),
+            && log_text.contains("outside allowed_entries")
+            // Keyed to THIS test's own admin: other tests in the binary emit
+            // the same refusal line concurrently on the shared log buffer.
+            && log_text.contains(&admin.0.to_string()),
         "a B8 subset-check refusal must emit an info-level log line naming the reason: {log_text}"
     );
 }

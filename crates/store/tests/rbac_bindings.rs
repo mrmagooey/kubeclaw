@@ -9,35 +9,14 @@ use kubeclaw_store::rbac::{
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     // Above the default: the concurrent-delete race test below fires two
     // simultaneous `delete_binding` calls and needs both to hold their own
     // real connection at once for the race window to open, not to be
     // serialized by pool exhaustion before either reaches the lock (same
     // reasoning as rbac_roles.rs's concurrent_put_role test).
-    let pool = PgPoolOptions::new()
-        .max_connections(10)
-        .connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+    kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(10)).await
 }
 
 async fn seed_user(pool: &PgPool, username: &str) {
@@ -663,7 +642,7 @@ async fn delete_binding_blocks_on_the_role_admin_lock_then_the_lockout_invariant
     let mut blocked = false;
     while std::time::Instant::now() < deadline {
         let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
         )
         .fetch_one(&pool)
         .await
@@ -785,7 +764,7 @@ async fn create_binding_checks_the_permissions_as_of_the_lock_not_a_stale_read()
     let mut blocked = false;
     while std::time::Instant::now() < deadline {
         let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)",
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
         )
         .fetch_one(&pool)
         .await

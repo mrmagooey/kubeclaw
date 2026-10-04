@@ -617,7 +617,6 @@ mod d0_tests {
 mod loader_tests {
     use super::*;
     use kubeclaw_store::registry::{put_tool, ToolManifest, Uses};
-    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
     fn manifest(name: &str, uses: Uses) -> ToolManifest {
         ToolManifest {
@@ -635,14 +634,7 @@ mod loader_tests {
 
     #[tokio::test]
     async fn load_all_tool_manifests_carries_uses_and_defaults_and_survives_a_malformed_row() {
-        let c = Postgres::default().start().await.expect("start postgres");
-        let port = c.get_host_port_ipv4(5432).await.expect("port");
-        let pool = sqlx::PgPool::connect(&format!(
-            "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
-        ))
-        .await
-        .unwrap();
-        kubeclaw_store::run_migrations(&pool).await.unwrap();
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
         let declared = Uses {
             llm: true,
             capabilities: vec!["x".to_string()],

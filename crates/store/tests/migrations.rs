@@ -3,16 +3,12 @@ use kubeclaw_store::run_migrations;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::ContainerAsync;
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
 /// lines into a shared buffer instead of stdout. Same shape as
 /// `crates/coordinator/tests/origination.rs`'s identical
 /// `CapturingWriter` (duplicated rather than shared -- each `tests/` file
-/// compiles as its own crate and this repo has no shared `tests/support`
-/// module). Used by the fix-round-1 regression test below to assert on
+/// compiles as its own crate). Used by the fix-round-1 regression test below to assert on
 /// sqlx's relayed NOTICE text (sqlx logs `NoticeResponse` at target
 /// `"sqlx::postgres::notice"`, `tracing::Level::INFO` for a plain
 /// `RAISE NOTICE`) rather than on nothing -- the alternative would be
@@ -37,46 +33,25 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
     }
 }
 
-/// Starts a fresh Postgres container and returns its connection URL, without
-/// opening an in-process connection. Used by tests that need to hand the
-/// URL to a *subprocess* (the `kubeclaw-store` binary) rather than to a
-/// `PgPool` in this process.
-async fn test_database_url() -> (String, ContainerAsync<Postgres>) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("get mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    (url, container)
+/// Returns the connection URL of a fresh, entirely EMPTY (un-migrated)
+/// database on the shared fixture server, without opening an in-process
+/// connection. Used by tests that need to hand the URL to a *subprocess*
+/// (the `kubeclaw-store` binary) or that apply migrations themselves.
+async fn test_database_url() -> (String, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::empty_db_url().await
 }
 
-async fn test_pool() -> (PgPool, ContainerAsync<Postgres>) {
-    let (url, container) = test_database_url().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await
-        .expect("connect to postgres");
-    run_migrations(&pool).await.expect("run migrations");
-    (pool, container)
+/// A pool on a fresh, fully migrated database.
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
 /// A connected pool against a fresh, entirely un-migrated database -- used
-/// only by the migration-0014 backfill test, which needs to apply a
-/// deliberately partial prefix of the migration set itself rather than the
-/// full, current set `test_pool()` applies.
-async fn test_pool_without_migrating() -> (PgPool, ContainerAsync<Postgres>) {
-    let (url, container) = test_database_url().await;
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await
-        .expect("connect to postgres");
-    (pool, container)
+/// only by tests that need to apply a deliberately partial prefix of the
+/// migration set themselves rather than the full, current set `test_pool()`
+/// applies.
+async fn test_pool_without_migrating() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::empty_db_with(PgPoolOptions::new().max_connections(5)).await
 }
 
 #[tokio::test]

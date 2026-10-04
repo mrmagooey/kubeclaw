@@ -1,5 +1,5 @@
 //! Integration tests for `kubeclaw_store::registry` against a real
-//! (testcontainers) Postgres -- round trips, upsert-replaces, and the
+//! Postgres (the shared kubeclaw-test-support fixture) -- round trips, upsert-replaces, and the
 //! `channel_manifest` in-use delete (R7).
 
 use kubeclaw_store::registry::{
@@ -12,34 +12,13 @@ use kubeclaw_store::registry::{
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     // max_connections above the default (10): the concurrent-put race test
     // below fires ~20 simultaneous put_tool calls and needs enough real
     // connections in flight for the race window to actually open, not to
     // be serialized by pool exhaustion before it ever reaches the lock.
-    let pool = PgPoolOptions::new()
-        .max_connections(25)
-        .connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+    kubeclaw_test_support::fresh_db_with(PgPoolOptions::new().max_connections(25)).await
 }
 
 const REAL_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

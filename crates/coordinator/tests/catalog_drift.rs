@@ -1,5 +1,5 @@
 //! Integration test for the startup catalog-drift check
-//! (crates/coordinator/src/admin/catalog_drift.rs): a real (testcontainers)
+//! (crates/coordinator/src/admin/catalog_drift.rs): a real (`kubeclaw-test-support`)
 //! Postgres with registered manifests, and an in-process `Catalog`.
 
 use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, SecretRef};
@@ -12,7 +12,6 @@ use kubeclaw_store::registry::{
 };
 use sqlx::PgPool;
 use std::sync::Arc;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
 /// lines into a shared buffer instead of stdout -- same pattern as
@@ -55,27 +54,9 @@ fn shared_log_buf() -> Arc<std::sync::Mutex<Vec<u8>>> {
         .clone()
 }
 
-async fn test_pool() -> (
-    PgPool,
-    testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
-) {
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     shared_log_buf();
-    let container = Postgres::default()
-        .start()
-        .await
-        .expect("start postgres container");
-    let port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("mapped port");
-    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect to test postgres");
-    kubeclaw_store::run_migrations(&pool)
-        .await
-        .expect("run migrations");
-    (pool, container)
+    kubeclaw_test_support::fresh_db().await
 }
 
 fn catalog_with(ids: &[&str]) -> Catalog {
