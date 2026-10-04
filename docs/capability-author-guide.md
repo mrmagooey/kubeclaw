@@ -370,25 +370,19 @@ it adds nothing). Both are test vehicles. Do not copy the file echo: see the bol
 
 KubeClaw lets the **model** create, list and cancel scheduled turns
 (`kubeclaw/schedule_turn`, `kubeclaw/list_schedules`, `kubeclaw/cancel_schedule`).
-These are coordinator built-ins, not capability tools.
+These are coordinator built-ins, not capability tools. Operator-side detail
+(grants, the admin CLI, cancel semantics) is in `docs/INSTALL.md`, "Operating
+schedules".
 
 - A capability **cannot** create, list or cancel turn schedules. Every
   `kubeclaw/*` name is refused at the workload gateway's `/mcp` by design, so a
-  capability cannot reach them through `capability:` calls either.
+  capability cannot reach them through `/mcp` either. What you see on a refusal
+  is a 403 `hook_not_callable` (see the errors table in §6/§7); do not retry it.
 - If your capability needs its own recurring or deferred work (re-indexing,
   polling, a watch list), run that work in **your own deployment** with
   service-mode gateway access (§5): a service token, a `svc:<capability>`
   principal, and the quota buckets that come with it. Do not ask the operator
   for a turn schedule on your behalf.
-- A user-facing schedule is scoped to one conversation: the model that created
-  it can list and cancel it only from that conversation (an id from elsewhere
-  gets `no such schedule in this conversation`); an operator can cancel any
-  schedule with `kubeclaw-admin schedule cancel`, which is the recovery path
-  when the conversation or channel is gone.
-- There is no update: changing a schedule is create the new one first, then
-  cancel the old one. The steps are not atomic, so a failure in between leaves
-  both active. Cancel is idempotent. A cancelled schedule never fires again,
-  but a turn that has already started finishes.
 
 ## 6. What to expect
 

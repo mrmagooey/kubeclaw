@@ -1672,17 +1672,21 @@ ids, and no Job (hence no broker token) is created.
      Follow-up: an update tool if a user need appears; it would be a single transaction.
 137. **Quota cannot be reclaimed by cancelling.** `ScheduleCreate` is a token-bucket rate limit, not
      an active count; cancel refunds nothing and there is no slot to free.
-     Follow-up: none, accepted by design.
+     Follow-up: none, accepted by design: a rate limit has no slot to return.
 138. **Cancel leaves an in-flight turn running.** A scheduled turn that has started completes and
      delivers; only later occurrences are stopped. A fire racing a cancel can also spend one
      `schedule_fire` quota token and leave one allow audit row.
      Follow-up: turn cancellation (roadmap G5).
 139. **Cancelled rows are retained.** The model list orders non-cancelled rows first, so cancelled rows
      never crowd out live ones; with more than 50 live rows the oldest are omitted (`truncated: true`)
-     and the operator uses the admin list. Cancelled rows of a deleted channel instance are orphaned and
-     reappear (after live ones) if a new instance reuses the id and conversation. A fire-time deny racing
-     a cancel leaves one `authz_audit` deny row written by `authorize()` itself.
+     and the operator uses the admin list.
      Follow-up: retention/GC of old cancelled rows if volume warrants.
+140. **Cancelled rows of a deleted channel instance are orphaned.** They reappear (after live ones) in
+     the model list if a new instance reuses the id and conversation.
+     Follow-up: none, accepted: they can never fire and sort after live rows.
+141. **A fire-time deny racing a cancel leaves one `authz_audit` deny row** written by `authorize()`
+     itself, with no failure recorded on the schedule.
+     Follow-up: none, accepted by design: the audit row is truthful about the deny.
 
 ---
 
