@@ -204,7 +204,9 @@ fn job_result_to_content(result: JobResult) -> serde_json::Value {
 /// `{"schedule_id": ...}`) would be rendered to the model as `null`. Wraps a
 /// non-MCP-shaped value (an object whose `content` is not an array) as one
 /// compact-JSON text block; an already MCP-shaped result (`read_message`) is
-/// returned untouched.
+/// returned untouched. Caveat: that check is structural, so a plain result
+/// with a top-level array-valued `content` field is a false positive and would
+/// be passed through unwrapped (see `BuiltinTool::call`).
 fn mcp_wrap_builtin_result(v: serde_json::Value) -> serde_json::Value {
     if v.get("content").is_some_and(|c| c.is_array()) {
         return v;
@@ -1974,5 +1976,48 @@ mod claims_site_tests {
         assert!(tool_job_identity(&no_keyring, &ctx_for(on), &declared)
             .await
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod mcp_wrap_tests {
+    use super::mcp_wrap_builtin_result as wrap;
+    use serde_json::json;
+
+    fn wrapped(text: &str) -> serde_json::Value {
+        json!({"content": [{"type": "text", "text": text}], "isError": false})
+    }
+
+    #[test]
+    fn a_plain_object_is_wrapped_as_compact_json_text() {
+        assert_eq!(
+            wrap(json!({"schedule_id": "abc"})),
+            wrapped(r#"{"schedule_id":"abc"}"#)
+        );
+    }
+
+    #[test]
+    fn a_non_array_content_field_is_still_wrapped() {
+        assert_eq!(
+            wrap(json!({"content": "hi"})),
+            wrapped(r#"{"content":"hi"}"#)
+        );
+        assert_eq!(
+            wrap(json!({"content": null})),
+            wrapped(r#"{"content":null}"#)
+        );
+    }
+
+    #[test]
+    fn null_is_wrapped() {
+        assert_eq!(wrap(serde_json::Value::Null), wrapped("null"));
+    }
+
+    #[test]
+    fn mcp_shaped_results_pass_through_unchanged() {
+        let err = json!({"content": [{"type": "text", "text": "boom"}], "isError": true});
+        assert_eq!(wrap(err.clone()), err);
+        let empty = json!({"content": []});
+        assert_eq!(wrap(empty.clone()), empty);
     }
 }
