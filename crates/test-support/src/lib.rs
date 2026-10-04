@@ -56,6 +56,8 @@
 //! - Callers of the `*_url` functions must keep the [`Guard`] alive until
 //!   their own pool/connection/subprocess is finished with the database.
 
+pub mod fixtures;
+
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::sync::atomic::{AtomicU64, Ordering};

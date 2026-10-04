@@ -1137,3 +1137,58 @@ pub async fn retire_service_principal(pool: &PgPool, capability: &str) -> anyhow
     tx.commit().await?;
     Ok(true)
 }
+
+/// Everything a token can disclose about a principal (spec §4.1), read in ONE
+/// round trip. `groups` is `(group.name, group_member.source)`, unsorted: the
+/// coordinator sorts byte-wise (never DB collation).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrincipalAttributes {
+    pub username: String,
+    pub email: Option<String>,
+    pub status: String,
+    pub groups: Vec<(String, String)>,
+}
+
+impl PrincipalAttributes {
+    pub fn is_active(&self) -> bool {
+        self.status == "active"
+    }
+}
+
+/// The user row plus every membership with its provenance; `None` if the user
+/// does not exist. Never cached by any caller (spec D9).
+pub async fn load_principal_attributes(
+    pool: &PgPool,
+    principal: PrincipalId,
+) -> anyhow::Result<Option<PrincipalAttributes>> {
+    let row: Option<(String, Option<String>, String, serde_json::Value)> = sqlx::query_as(
+        r#"SELECT u.username, u.email, u.status,
+                    COALESCE(
+                        jsonb_agg(jsonb_build_object('name', g.name, 'source', gm.source))
+                            FILTER (WHERE g.id IS NOT NULL),
+                        '[]'::jsonb)
+             FROM "user" u
+             LEFT JOIN group_member gm ON gm.user_id = u.id
+             LEFT JOIN "group" g ON g.id = gm.group_id
+             WHERE u.id = $1
+             GROUP BY u.id"#,
+    )
+    .bind(principal.0)
+    .fetch_optional(pool)
+    .await?;
+    let Some((username, email, status, groups)) = row else {
+        return Ok(None);
+    };
+    #[derive(serde::Deserialize)]
+    struct Membership {
+        name: String,
+        source: String,
+    }
+    let groups: Vec<Membership> = serde_json::from_value(groups)?;
+    Ok(Some(PrincipalAttributes {
+        username,
+        email,
+        status,
+        groups: groups.into_iter().map(|m| (m.name, m.source)).collect(),
+    }))
+}

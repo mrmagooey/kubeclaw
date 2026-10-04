@@ -166,6 +166,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         },
     )
     .await
@@ -186,6 +187,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             endpoint: "http://capability-echo:8080/mcp".to_string(),
             credentials: vec!["typo-cred".to_string()],
             hooks: vec![],
+            identity_claims: None,
         },
     )
     .await

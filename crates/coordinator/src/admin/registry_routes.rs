@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, validate_args_json_schema, SchemaKind};
 use kubeclaw_store::registry::{
@@ -26,6 +27,33 @@ use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState}
 /// for anything that isn't a validation message.
 fn no_body(status: StatusCode) -> (StatusCode, String) {
     (status, String::new())
+}
+
+/// Spec §4.6: an empty body when there is nothing to say (existing callers see no
+/// change), `{"warnings": [...]}` otherwise.
+fn put_response(status: StatusCode, warnings: Vec<String>) -> Response {
+    if warnings.is_empty() {
+        status.into_response()
+    } else {
+        (status, Json(serde_json::json!({ "warnings": warnings }))).into_response()
+    }
+}
+
+/// Spec §4.6: one `info` audit line when the new declaration is wider than the old.
+fn log_identity_claims_widening(
+    principal: &PrincipalId,
+    kind: &str,
+    name: &str,
+    old: Option<&kubeclaw_store::registry::IdentityClaimsDecl>,
+    new: Option<&kubeclaw_store::registry::IdentityClaimsDecl>,
+) {
+    let added = validation::widened_identity_claims(old, new);
+    if !added.is_empty() {
+        tracing::info!(
+            admin = %principal.0, kind, name = %name, added_claims = ?added,
+            "admin registry identity_claims widened"
+        );
+    }
 }
 
 // ---------- tools ----------
@@ -96,6 +124,10 @@ fn validate_tool_manifest(
     if !name_errs.is_empty() {
         return Err(name_errs.join("; "));
     }
+    let claim_errs = validation::identity_claims_errors(manifest.identity_claims.as_ref());
+    if !claim_errs.is_empty() {
+        return Err(claim_errs.join("; "));
+    }
     let collisions =
         validation::gateway_env_collisions(&manifest.credentials, &manifest.uses, catalog);
     if !collisions.is_empty() {
@@ -123,7 +155,10 @@ fn log_tool_put(principal: &PrincipalId, m: &ToolManifest, outcome: &PutOutcome)
         outcome = outcome_str, image = %m.image,
         "admin registry put"
     );
-    if let PutOutcome::Updated { old_credentials } = outcome {
+    if let PutOutcome::Updated {
+        old_credentials, ..
+    } = outcome
+    {
         if let Some((old, new)) =
             validation::credential_diff_for_log(Some(old_credentials), &m.credentials)
         {
@@ -134,6 +169,14 @@ fn log_tool_put(principal: &PrincipalId, m: &ToolManifest, outcome: &PutOutcome)
             );
         }
     }
+    let old = match outcome {
+        PutOutcome::Updated {
+            old_identity_claims,
+            ..
+        } => old_identity_claims.as_ref(),
+        PutOutcome::Created => None,
+    };
+    log_identity_claims_widening(principal, "tool", &m.name, old, m.identity_claims.as_ref());
 }
 
 pub async fn put_tool_route(
@@ -141,7 +184,7 @@ pub async fn put_tool_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
         .map_err(no_body)?;
@@ -171,7 +214,10 @@ pub async fn put_tool_route(
         PutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_tool_put(&principal, &manifest, &outcome);
-    Ok(status)
+    Ok(put_response(
+        status,
+        validation::identity_claims_warnings(manifest.identity_claims.as_ref()),
+    ))
 }
 
 pub async fn get_tool_route(
@@ -262,6 +308,10 @@ fn validate_capability_manifest(
     if !name_errs.is_empty() {
         return Err(name_errs.join("; "));
     }
+    let claim_errs = validation::identity_claims_errors(manifest.identity_claims.as_ref());
+    if !claim_errs.is_empty() {
+        return Err(claim_errs.join("; "));
+    }
     Ok(manifest)
 }
 
@@ -275,7 +325,10 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
         outcome = outcome_str, image = %m.image,
         "admin registry put"
     );
-    if let PutOutcome::Updated { old_credentials } = outcome {
+    if let PutOutcome::Updated {
+        old_credentials, ..
+    } = outcome
+    {
         if let Some((old, new)) =
             validation::credential_diff_for_log(Some(old_credentials), &m.credentials)
         {
@@ -286,6 +339,20 @@ fn log_capability_put(principal: &PrincipalId, m: &CapabilityManifest, outcome: 
             );
         }
     }
+    let old = match outcome {
+        PutOutcome::Updated {
+            old_identity_claims,
+            ..
+        } => old_identity_claims.as_ref(),
+        PutOutcome::Created => None,
+    };
+    log_identity_claims_widening(
+        principal,
+        "capability",
+        &m.name,
+        old,
+        m.identity_claims.as_ref(),
+    );
 }
 
 pub async fn put_capability_route(
@@ -293,7 +360,7 @@ pub async fn put_capability_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let principal = authenticated_principal(&state, &headers)
         .await
         .map_err(no_body)?;
@@ -323,7 +390,10 @@ pub async fn put_capability_route(
         PutOutcome::Updated { .. } => StatusCode::OK,
     };
     log_capability_put(&principal, &manifest, &outcome);
-    Ok(status)
+    Ok(put_response(
+        status,
+        validation::identity_claims_warnings(manifest.identity_claims.as_ref()),
+    ))
 }
 
 pub async fn get_capability_route(

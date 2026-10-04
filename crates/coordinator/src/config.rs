@@ -228,6 +228,7 @@ mod tests {
         "KUBECLAW_GATEWAY_MAX_TOKENS_CAP",
         "KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN",
         "KUBECLAW_GATEWAY_MAX_DEPTH",
+        "KUBECLAW_IDENTITY_TOKEN_MAX_BYTES",
         "KUBECLAW_NAMESPACE",
         "KUBECLAW_CATALOG_PATH",
         "KUBECLAW_KEYRING_PATH",
@@ -535,6 +536,40 @@ mod tests {
             Some("http://broker.kubeclaw-e2e.svc.cluster.local:8443".to_string())
         );
 
+        clear_all();
+    }
+
+    #[test]
+    fn from_env_defaults_the_identity_token_budget_to_4096_and_rejects_nonsense() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+        let cfg = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(cfg.gateway.identity_token_max_bytes, 4096);
+        std::env::set_var("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES", "8192");
+        assert_eq!(
+            CoordinatorConfig::from_env()
+                .unwrap()
+                .gateway
+                .identity_token_max_bytes,
+            8192,
+            "positive control: the override applies"
+        );
+        for bad in ["0", "-1", "lots", ""] {
+            std::env::set_var("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES", bad);
+            let err = CoordinatorConfig::from_env().expect_err(bad);
+            assert!(
+                err.to_string()
+                    .contains("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES"),
+                "{bad}: {err}"
+            );
+        }
         clear_all();
     }
 }

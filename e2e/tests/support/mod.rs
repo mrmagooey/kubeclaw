@@ -979,6 +979,26 @@ pub fn seed_e2e_fixture_with_capability_and(
     capabilities: &[(&str, &str, &[&str])],
     extra_args: &[&str],
 ) -> Result<String> {
+    seed_e2e_fixture_with_capability_and_type(
+        channel_instance_id,
+        "http",
+        principal_username,
+        grants,
+        capabilities,
+        extra_args,
+    )
+}
+
+/// `seed_e2e_fixture_with_capability_and` with the channel type a parameter
+/// instead of the hard-coded `http` (an OIDC test needs a `web` instance).
+pub fn seed_e2e_fixture_with_capability_and_type(
+    channel_instance_id: &str,
+    channel_type: &str,
+    principal_username: &str,
+    grants: &[&str],
+    capabilities: &[(&str, &str, &[&str])],
+    extra_args: &[&str],
+) -> Result<String> {
     let mut args: Vec<String> = vec![
         "seed-e2e-fixture".into(),
         "--database-url".into(),
@@ -986,7 +1006,7 @@ pub fn seed_e2e_fixture_with_capability_and(
         "--channel-instance-id".into(),
         channel_instance_id.into(),
         "--channel-type".into(),
-        "http".into(),
+        channel_type.into(),
         "--principal-username".into(),
         principal_username.into(),
     ];
@@ -2016,4 +2036,292 @@ pub fn wait_for_log_line(deployment: &str, needle: &str, budget: Duration) -> Re
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// Matches `KUBECLAW_OIDC_ISSUER` (coordinator.yaml) and the `issuer:` line
+/// in dex.yaml's ConfigMap exactly -- the coordinator's `OidcVerifier`
+/// rejects any token whose `iss` claim disagrees with this string.
+pub const DEX_ISSUER: &str = "http://dex.kubeclaw-e2e.svc.cluster.local:5556";
+pub const OIDC_CLIENT_ID: &str = "kubeclaw-web";
+
+/// POSTs `/message` to channel-web, retrying a `503 coordinator link down`
+/// briefly. channel-web's readiness probe is a bare TCP check on its own
+/// HTTP listener (unlike capability-echo's, it binds that listener before
+/// its background gRPC session to the coordinator is necessarily
+/// established -- see `reference/channel-web/src/main.rs`'s `main`), so a
+/// request sent the instant `wait_for_ready` returns can race that link's
+/// own retry/backoff loop. This is not masking a real failure: a
+/// persistent 503 here still fails after the retry budget, this only
+/// absorbs the startup race.
+pub fn post_message(
+    client: &reqwest::blocking::Client,
+    web_base: &str,
+    id_token: &str,
+    conversation: &str,
+    text: &str,
+    idempotency_key: &str,
+) -> Result<reqwest::blocking::Response> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let resp = client
+            .post(format!("{web_base}/message"))
+            .bearer_auth(id_token)
+            .json(&serde_json::json!({
+                "conversation": conversation,
+                "text": text,
+                "idempotency_key": idempotency_key,
+            }))
+            .send()
+            .with_context(|| format!("POST /message ({idempotency_key}) failed"))?;
+        if resp.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || std::time::Instant::now() >= deadline
+        {
+            return Ok(resp);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+pub fn wait_for_ready(name: &str) -> Result<()> {
+    let outcome = wait_for_deployment(name, Duration::from_secs(90));
+    if outcome != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/{name} never became Ready -- is its manifest applied and image built?");
+    }
+    Ok(())
+}
+
+// ---------- OIDC helpers: driving Authorization Code + PKCE by hand ----------
+
+/// Rewrites a `Location` header's path+query onto `local_base`
+/// (`http://127.0.0.1:<port>`). Both Dex and channel-web only ever
+/// redirect within their own origin or to the other's in-cluster DNS name
+/// -- neither is reachable directly from this test process, which only
+/// holds port-forwards to each -- so borrowing just the path+query and
+/// re-basing it onto whichever port-forward this hop targets is always
+/// correct here, and needs no URL-parsing dependency this crate doesn't
+/// already have.
+pub fn rewrite_location(location: &str, local_base: &str) -> String {
+    let path_and_query = location
+        .strip_prefix("http://")
+        .or_else(|| location.strip_prefix("https://"))
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, p)| format!("/{p}"))
+        .unwrap_or_else(|| location.to_string());
+    format!("{local_base}{path_and_query}")
+}
+
+/// GETs `url` with redirects disabled and returns the `Location` header --
+/// every hop in this dance is a 3xx, so a non-redirect response here is
+/// always this test's own setup being wrong, never a valid outcome to fall
+/// through silently on.
+pub fn follow_redirect(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
+    let resp = client
+        .get(url)
+        .send()
+        .with_context(|| format!("GET {url} failed"))?;
+    if !resp.status().is_redirection() {
+        bail!(
+            "expected a redirect from {url}, got {}: {}",
+            resp.status(),
+            resp.text().unwrap_or_default()
+        );
+    }
+    resp.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("redirect from {url} carried no Location header"))
+}
+
+/// Drives the full Authorization Code + PKCE dance against the real,
+/// in-cluster Dex through two port-forwards, exactly as far as the
+/// coordinator's own `OidcVerifier` never goes (this adapter never fetches
+/// JWKS or holds the client secret) -- and returns the resulting ID token.
+///
+/// `dex_local_base`/`web_local_base` are the `http://127.0.0.1:<port>`
+/// bases of the `dex` and `channel-web` port-forwards. `conversation` is
+/// the value channel-web's `/login?conversation=` binds the PKCE verifier
+/// to.
+pub fn login_via_dex(
+    client: &reqwest::blocking::Client,
+    dex_local_base: &str,
+    web_local_base: &str,
+    conversation: &str,
+) -> Result<String> {
+    // Hop 1: channel-web's own /login mints verifier+state and 302s to
+    // Dex's real /auth (an in-cluster DNS name we rewrite onto our own
+    // Dex port-forward -- see `rewrite_location`'s doc comment).
+    let login_url = format!("{web_local_base}/login?conversation={conversation}");
+    let hop1 = follow_redirect(client, &login_url)?;
+    assert!(
+        hop1.contains(&format!("client_id={OIDC_CLIENT_ID}")),
+        "channel-web's /login must redirect to Dex with the configured client_id: {hop1}"
+    );
+    // D5 (gap-closure): channel-web must request the `groups` scope
+    // (KUBECLAW_OIDC_SCOPES, channel-web.yaml) -- without it, no
+    // spec-compliant IdP (Dex included) ever puts a `groups` claim in the
+    // ID token, and the coordinator's group-based RBAC sync
+    // (`reconcile_groups`) has nothing to reconcile. Asserted here, at
+    // hop 1, so a future revert of that config fails loudly right away
+    // rather than three hops later as an opaque "unknown tool".
+    assert!(
+        hop1.contains("scope=") && hop1.contains("groups"),
+        "channel-web's /login must request the groups scope: {hop1}"
+    );
+    let auth_url = rewrite_location(&hop1, dex_local_base);
+
+    // Hop 2: Dex's /auth picks the (only) connector -- mockCallback --
+    // and redirects to /auth/mock with the same query.
+    let hop2 = follow_redirect(client, &auth_url)?;
+    let mock_url = rewrite_location(&hop2, dex_local_base);
+
+    // Hop 3: mockCallback asserts its fixed test identity with no user
+    // interaction and redirects to Dex's own internal /callback.
+    let hop3 = follow_redirect(client, &mock_url)?;
+    let dex_callback_url = rewrite_location(&hop3, dex_local_base);
+
+    // Hop 4: Dex's /callback issues the authorization `code` and redirects
+    // to channel-web's /callback (again rewritten onto our own
+    // port-forward, this time channel-web's).
+    let hop4 = follow_redirect(client, &dex_callback_url)?;
+    let web_callback_url = rewrite_location(&hop4, web_local_base);
+    assert!(
+        web_callback_url.contains("code=") && web_callback_url.contains("state="),
+        "Dex's own /callback must hand back an authorization code and state: {web_callback_url}"
+    );
+
+    // Hop 5: channel-web's /callback exchanges the code (through the
+    // broker's credentialled oidc-token catalog entry, never holding the
+    // client secret itself) and returns the verified ID token as JSON.
+    let resp = client
+        .get(&web_callback_url)
+        .send()
+        .context("GET channel-web /callback failed")?;
+    assert!(
+        resp.status().is_success(),
+        "channel-web's /callback must succeed once Dex hands back a valid code: {} / {}",
+        resp.status(),
+        resp.text().unwrap_or_default()
+    );
+    let body: serde_json::Value = resp
+        .json()
+        .context("parsing channel-web /callback response")?;
+    body["id_token"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("channel-web /callback carried no id_token: {body:?}"))
+}
+
+/// The `text` of the last SSE event of a `/message` response.
+pub fn final_text(resp: reqwest::blocking::Response) -> Result<String> {
+    assert!(
+        resp.status().is_success(),
+        "the channel returned {}",
+        resp.status()
+    );
+    let body = resp.text().context("reading the SSE body")?;
+    let events = parse_sse_events(&body);
+    let done = events
+        .last()
+        .with_context(|| format!("no SSE events: {body}"))?;
+    Ok(done["text"].as_str().unwrap_or_default().to_string())
+}
+
+/// The first JSON object in `text` (fake-llm prefixes a tool result with "tool result received: ").
+pub fn first_json_object(text: &str) -> Result<serde_json::Value> {
+    let start = text
+        .find('{')
+        .with_context(|| format!("no JSON object in {text:?}"))?;
+    serde_json::Deserializer::from_str(&text[start..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .context("empty JSON stream")?
+        .context("parsing the JSON object")
+}
+
+/// A logged-in OIDC session on the web channel: port-forwards stay up for its lifetime.
+pub struct OidcWebSession {
+    pub client: reqwest::blocking::Client,
+    pub web_base: String,
+    pub id_token: String,
+    pub conversation: String,
+    _dex: PortForward,
+    _web: PortForward,
+}
+
+impl OidcWebSession {
+    /// Posts `text` into this session's conversation and returns the final reply text.
+    pub fn say(&self, text: &str, idempotency_key: &str) -> Result<String> {
+        final_text(post_message(
+            &self.client,
+            &self.web_base,
+            &self.id_token,
+            &self.conversation,
+            text,
+            idempotency_key,
+        )?)
+    }
+}
+
+/// Everything the existing OIDC e2e tests inline after seeding: mint channel-web's workload token,
+/// store it with the channel credential, restart channel-web, wait for dex and capability-echo,
+/// port-forward and complete the Dex Authorization Code + PKCE login.
+pub fn start_oidc_web_session(
+    channel_credential: &str,
+    conversation: &str,
+) -> Result<OidcWebSession> {
+    let minted = mint_channel_token_via_cli(
+        "e2e-oidc-web-admin",
+        "oidc-web-admin-pw-e2e",
+        "web",
+        "oidc-token",
+        "channel-web",
+    )
+    .context("minting channel-web's token via channel-token mint")?;
+    create_binary_secret_multi(
+        "channel-web-credentials",
+        &[
+            ("credential", channel_credential.as_bytes()),
+            ("token", minted.token.as_bytes()),
+        ],
+    )?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "restart",
+        "deployment/channel-web",
+    ])
+    .context("restarting channel-web after seeding its credentials Secret")?;
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/channel-web",
+        "--timeout=120s",
+    ])
+    .context("channel-web never became ready after its credentials Secret was seeded")?;
+    wait_for_ready("dex")?;
+    wait_for_ready("capability-echo")?;
+    let dex = PortForward::start("dex", 5556)?;
+    let web = PortForward::start("channel-web", 8080)?;
+    let dex_base = format!("http://127.0.0.1:{}", dex.local_port);
+    let web_base = format!("http://127.0.0.1:{}", web.local_port);
+    // 90 s, matching the unverified half's client: a tool-Job turn outlasts reqwest's 30 s default.
+    // Only this session's client; other OIDC tests build their own and are unaffected.
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(90))
+        .build()?;
+    let id_token = login_via_dex(&client, &dex_base, &web_base, conversation)
+        .context("driving the OIDC Authorization Code + PKCE flow against the real Dex")?;
+    Ok(OidcWebSession {
+        client,
+        web_base,
+        id_token,
+        conversation: conversation.to_string(),
+        _dex: dex,
+        _web: web,
+    })
 }

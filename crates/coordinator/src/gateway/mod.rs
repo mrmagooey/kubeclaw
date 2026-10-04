@@ -42,6 +42,10 @@ pub struct GatewayConfig {
     pub max_tokens_cap: u64,
     pub max_nested_calls_per_turn: u32,
     pub max_depth: u8,
+    /// `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` (spec §3.4): the byte budget of one full
+    /// encoded identity token. Read here because this is where the coordinator's env
+    /// parsing lives; the turn loop gets the same value through `TurnDeps`.
+    pub identity_token_max_bytes: usize,
 }
 
 fn parse_num<T: std::str::FromStr + PartialOrd>(
@@ -97,6 +101,12 @@ impl GatewayConfig {
                 get("KUBECLAW_GATEWAY_MAX_DEPTH"),
                 3u8,
                 1,
+            )?,
+            identity_token_max_bytes: parse_num(
+                "KUBECLAW_IDENTITY_TOKEN_MAX_BYTES",
+                get("KUBECLAW_IDENTITY_TOKEN_MAX_BYTES"),
+                crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+                1usize,
             )?,
         })
     }

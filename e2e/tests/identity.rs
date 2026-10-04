@@ -36,64 +36,12 @@ use kubeclaw_broker::KeyRing;
 use support::*;
 
 const CAPABILITY_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
-/// Matches `KUBECLAW_OIDC_ISSUER` (coordinator.yaml) and the `issuer:` line
-/// in dex.yaml's ConfigMap exactly -- the coordinator's `OidcVerifier`
-/// rejects any token whose `iss` claim disagrees with this string.
-const DEX_ISSUER: &str = "http://dex.kubeclaw-e2e.svc.cluster.local:5556";
-const OIDC_CLIENT_ID: &str = "kubeclaw-web";
-
 fn broker_and_coordinator() -> &'static KeyRing {
     static KEYRING: OnceLock<KeyRing> = OnceLock::new();
     KEYRING.get_or_init(|| {
         bring_up_broker_and_coordinator()
             .expect("failed to seed the shared signing key and bring up broker + coordinator")
     })
-}
-
-/// POSTs `/message` to channel-web, retrying a `503 coordinator link down`
-/// briefly. channel-web's readiness probe is a bare TCP check on its own
-/// HTTP listener (unlike capability-echo's, it binds that listener before
-/// its background gRPC session to the coordinator is necessarily
-/// established -- see `reference/channel-web/src/main.rs`'s `main`), so a
-/// request sent the instant `wait_for_ready` returns can race that link's
-/// own retry/backoff loop. This is not masking a real failure: a
-/// persistent 503 here still fails after the retry budget, this only
-/// absorbs the startup race.
-fn post_message(
-    client: &reqwest::blocking::Client,
-    web_base: &str,
-    id_token: &str,
-    conversation: &str,
-    text: &str,
-    idempotency_key: &str,
-) -> Result<reqwest::blocking::Response> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let resp = client
-            .post(format!("{web_base}/message"))
-            .bearer_auth(id_token)
-            .json(&serde_json::json!({
-                "conversation": conversation,
-                "text": text,
-                "idempotency_key": idempotency_key,
-            }))
-            .send()
-            .with_context(|| format!("POST /message ({idempotency_key}) failed"))?;
-        if resp.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
-            || std::time::Instant::now() >= deadline
-        {
-            return Ok(resp);
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-}
-
-fn wait_for_ready(name: &str) -> Result<()> {
-    let outcome = wait_for_deployment(name, Duration::from_secs(90));
-    if outcome != RolloutOutcome::Ready {
-        bail!("HARNESS_BROKEN: deployment/{name} never became Ready -- is its manifest applied and image built?");
-    }
-    Ok(())
 }
 
 // ---------- test 1: a local account against the admin REST surface ----------
@@ -311,128 +259,6 @@ fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
     assert_eq!(stderr, "authentication failed");
 
     Ok(())
-}
-
-// ---------- OIDC helpers: driving Authorization Code + PKCE by hand ----------
-
-/// Rewrites a `Location` header's path+query onto `local_base`
-/// (`http://127.0.0.1:<port>`). Both Dex and channel-web only ever
-/// redirect within their own origin or to the other's in-cluster DNS name
-/// -- neither is reachable directly from this test process, which only
-/// holds port-forwards to each -- so borrowing just the path+query and
-/// re-basing it onto whichever port-forward this hop targets is always
-/// correct here, and needs no URL-parsing dependency this crate doesn't
-/// already have.
-fn rewrite_location(location: &str, local_base: &str) -> String {
-    let path_and_query = location
-        .strip_prefix("http://")
-        .or_else(|| location.strip_prefix("https://"))
-        .and_then(|rest| rest.split_once('/'))
-        .map(|(_, p)| format!("/{p}"))
-        .unwrap_or_else(|| location.to_string());
-    format!("{local_base}{path_and_query}")
-}
-
-/// GETs `url` with redirects disabled and returns the `Location` header --
-/// every hop in this dance is a 3xx, so a non-redirect response here is
-/// always this test's own setup being wrong, never a valid outcome to fall
-/// through silently on.
-fn follow_redirect(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
-    let resp = client
-        .get(url)
-        .send()
-        .with_context(|| format!("GET {url} failed"))?;
-    if !resp.status().is_redirection() {
-        bail!(
-            "expected a redirect from {url}, got {}: {}",
-            resp.status(),
-            resp.text().unwrap_or_default()
-        );
-    }
-    resp.headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("redirect from {url} carried no Location header"))
-}
-
-/// Drives the full Authorization Code + PKCE dance against the real,
-/// in-cluster Dex through two port-forwards, exactly as far as the
-/// coordinator's own `OidcVerifier` never goes (this adapter never fetches
-/// JWKS or holds the client secret) -- and returns the resulting ID token.
-///
-/// `dex_local_base`/`web_local_base` are the `http://127.0.0.1:<port>`
-/// bases of the `dex` and `channel-web` port-forwards. `conversation` is
-/// the value channel-web's `/login?conversation=` binds the PKCE verifier
-/// to.
-fn login_via_dex(
-    client: &reqwest::blocking::Client,
-    dex_local_base: &str,
-    web_local_base: &str,
-    conversation: &str,
-) -> Result<String> {
-    // Hop 1: channel-web's own /login mints verifier+state and 302s to
-    // Dex's real /auth (an in-cluster DNS name we rewrite onto our own
-    // Dex port-forward -- see `rewrite_location`'s doc comment).
-    let login_url = format!("{web_local_base}/login?conversation={conversation}");
-    let hop1 = follow_redirect(client, &login_url)?;
-    assert!(
-        hop1.contains(&format!("client_id={OIDC_CLIENT_ID}")),
-        "channel-web's /login must redirect to Dex with the configured client_id: {hop1}"
-    );
-    // D5 (gap-closure): channel-web must request the `groups` scope
-    // (KUBECLAW_OIDC_SCOPES, channel-web.yaml) -- without it, no
-    // spec-compliant IdP (Dex included) ever puts a `groups` claim in the
-    // ID token, and the coordinator's group-based RBAC sync
-    // (`reconcile_groups`) has nothing to reconcile. Asserted here, at
-    // hop 1, so a future revert of that config fails loudly right away
-    // rather than three hops later as an opaque "unknown tool".
-    assert!(
-        hop1.contains("scope=") && hop1.contains("groups"),
-        "channel-web's /login must request the groups scope: {hop1}"
-    );
-    let auth_url = rewrite_location(&hop1, dex_local_base);
-
-    // Hop 2: Dex's /auth picks the (only) connector -- mockCallback --
-    // and redirects to /auth/mock with the same query.
-    let hop2 = follow_redirect(client, &auth_url)?;
-    let mock_url = rewrite_location(&hop2, dex_local_base);
-
-    // Hop 3: mockCallback asserts its fixed test identity with no user
-    // interaction and redirects to Dex's own internal /callback.
-    let hop3 = follow_redirect(client, &mock_url)?;
-    let dex_callback_url = rewrite_location(&hop3, dex_local_base);
-
-    // Hop 4: Dex's /callback issues the authorization `code` and redirects
-    // to channel-web's /callback (again rewritten onto our own
-    // port-forward, this time channel-web's).
-    let hop4 = follow_redirect(client, &dex_callback_url)?;
-    let web_callback_url = rewrite_location(&hop4, web_local_base);
-    assert!(
-        web_callback_url.contains("code=") && web_callback_url.contains("state="),
-        "Dex's own /callback must hand back an authorization code and state: {web_callback_url}"
-    );
-
-    // Hop 5: channel-web's /callback exchanges the code (through the
-    // broker's credentialled oidc-token catalog entry, never holding the
-    // client secret itself) and returns the verified ID token as JSON.
-    let resp = client
-        .get(&web_callback_url)
-        .send()
-        .context("GET channel-web /callback failed")?;
-    assert!(
-        resp.status().is_success(),
-        "channel-web's /callback must succeed once Dex hands back a valid code: {} / {}",
-        resp.status(),
-        resp.text().unwrap_or_default()
-    );
-    let body: serde_json::Value = resp
-        .json()
-        .context("parsing channel-web /callback response")?;
-    body["id_token"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("channel-web /callback carried no id_token: {body:?}"))
 }
 
 /// Deletes any e2e-fixture role this test previously bound to `user_id`
@@ -1205,5 +1031,229 @@ fn an_oidc_logins_groups_claim_gates_a_tool_via_a_group_bound_role() -> Result<(
     );
 
     drop(cleanup);
+    Ok(())
+}
+
+/// Grants `invoke <resource>` for each resource to the OIDC principal AND to the web channel's
+/// ceiling (both halves of the intersection `authorize()` requires), under `e2e-claims-grant-*` roles.
+fn grant_resources_to_oidc_principal(user_id: &str, resources: &[&str]) -> Result<()> {
+    psql_scalar("DELETE FROM role WHERE name LIKE 'e2e-claims-grant-%'")?;
+    for resource in resources {
+        psql_scalar(&format!(
+            "WITH r AS ( \
+                 INSERT INTO role (name) VALUES ('e2e-claims-grant-' || gen_random_uuid()) RETURNING id \
+             ), rp AS ( \
+                 INSERT INTO role_permission (role_id, verb, resource) \
+                 SELECT id, 'invoke', '{resource}' FROM r RETURNING role_id \
+             ), rb1 AS ( \
+                 INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+                 SELECT id, 'user', '{user_id}' FROM r RETURNING role_id \
+             ) \
+             INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+             SELECT id, 'channel_instance', 'web-e2e' FROM r"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Removes this test's roles, local group and credential file even when an assertion panics.
+struct ClaimsCleanup(std::path::PathBuf);
+impl Drop for ClaimsCleanup {
+    fn drop(&mut self) {
+        let _ = psql_scalar("DELETE FROM role WHERE name LIKE 'e2e-claims-grant-%'");
+        let _ = psql_scalar("DELETE FROM \"group\" WHERE name = 'secret-club'");
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Spec §9.3. VERIFIED half: an OIDC user with IdP groups on a verified channel: `echo` (declares
+/// username + groups with a prefix filter) receives EXACTLY those claims; a tool declaring email gets
+/// the identity file with email; an undeclared claim never appears; a tool with no declaration gets
+/// no file. UNVERIFIED half: the SAME capability with a broader declaration, called over an
+/// unverified http channel, receives only `channel_verified: false` -- and the verified half above
+/// is the proof the capability does return claims when the channel is verified.
+#[test]
+fn claims_follow_the_channels_trust_level_and_the_manifest_declaration() -> Result<()> {
+    let ring = broker_and_coordinator();
+    let pid = std::process::id();
+    let cred_path = std::env::temp_dir().join(format!("kubeclaw-e2e-claims-cred-{pid}"));
+    // Channels/manifests this test seeds and leaves behind are reset by the next re-seed.
+    let _cleanup = ClaimsCleanup(cred_path.clone());
+    psql_scalar(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
+         VALUES ('web', 'registry.example/kubeclaw-channel-web@sha256:1111111111111111111111111111111111111111111111111111111111111111', 'brokered', 'oidc_jwt', '{}'::jsonb, ARRAY['oidc-token']) \
+         ON CONFLICT (type) DO UPDATE SET verification = 'oidc_jwt', allowed_entries = ARRAY['oidc-token']",
+    )?;
+    let channel_credential = seed_e2e_fixture_with_capability_and_type(
+        "web-e2e",
+        "web",
+        "web-native-unused",
+        &[],
+        &[("echo", CAPABILITY_ENDPOINT, &[])],
+        &[
+            "--capability-identity-claims",
+            r#"echo:{"username":true,"groups":{"prefixes":["auth"]}}"#,
+            "--register-tool",
+            "identity_probe:tool-workspace-read:e2e:",
+            "--tool-identity-claims",
+            r#"identity_probe:{"email":true}"#,
+            "--register-tool",
+            "identity_probe_plain:tool-workspace-read:e2e:",
+        ],
+    )?;
+    psql_scalar("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'web'")?;
+    // A long timeout so the identity file's exp (timeout + 15 s) outlives the test's own checks.
+    psql_scalar("UPDATE tool_manifest SET timeout_seconds = 120 WHERE name IN ('identity_probe', 'identity_probe_plain')")?;
+    let session = start_oidc_web_session(&channel_credential, &format!("conv-claims-{pid}"))?;
+
+    // First message: JIT-provisions the identity and runs `reconcile_groups` for this login's `groups: ["authors"]`.
+    session.say("hello", &format!("turn-claims-jit-{pid}"))?;
+    let (principal_id, username) = find_oidc_provisioned_user()?;
+    let email = psql_scalar(&format!(
+        "SELECT coalesce(email, '') FROM \"user\" WHERE id = '{principal_id}'"
+    ))?;
+    // A LOCAL group the capability's `auth` prefix must filter out (and no declaration asks for).
+    psql_scalar(&format!(
+        "WITH g AS (INSERT INTO \"group\" (name) VALUES ('secret-club') \
+                    ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id) \
+         INSERT INTO group_member (group_id, user_id, source) \
+         SELECT id, '{principal_id}', 'local' FROM g ON CONFLICT (group_id, user_id) DO NOTHING"
+    ))?;
+    grant_resources_to_oidc_principal(
+        &principal_id,
+        &[
+            "capability:echo",
+            "tool:identity_probe",
+            "tool:identity_probe_plain",
+        ],
+    )?;
+
+    // --- verified: the capability gets exactly the declared claims, filtered ---
+    let text = session.say(
+        "CALL_TOOL:echo__whoami:{}",
+        &format!("turn-claims-cap-{pid}"),
+    )?;
+    assert_eq!(
+        first_json_object(&text)?,
+        serde_json::json!({
+            "channel_verified": true,
+            "username": username,
+            "groups": [{"name": "authors", "source": format!("oidc:{DEX_ISSUER}")}],
+        }),
+        "exactly username + the `auth`-prefixed groups: no email (undeclared), no secret-club (filtered): {text}"
+    );
+
+    // --- verified: the tool gets the identity file with email only ---
+    let text = session.say(
+        "CALL_TOOL:identity_probe:{\"show_identity\":true}",
+        &format!("turn-claims-tool-{pid}"),
+    )?;
+    let token = text
+        .split("identity_token=")
+        .nth(1)
+        .with_context(|| format!("the tool reported no identity token: {text}"))?
+        .split_whitespace()
+        .next()
+        .context("empty identity token")?
+        .to_string();
+    let c = ring
+        .verifying_only()
+        .verify_identity(&token, "tool:identity_probe")
+        .context("the identity file verifies for aud = tool:<name>")?;
+    assert_eq!(c.principal, principal_id);
+    assert_eq!(c.channel_verified, Some(true));
+    let expected_email = if email.is_empty() {
+        None
+    } else {
+        Some(email.clone())
+    };
+    assert_eq!(
+        c.email,
+        Some(expected_email),
+        "email was declared (null if the IdP gave none)"
+    );
+    assert_eq!(
+        (c.username, c.groups),
+        (None, None),
+        "username and groups were NOT declared by the tool"
+    );
+    assert!(
+        ring.verifying_only()
+            .verify_identity(&token, "tool:identity_probe_plain")
+            .is_err(),
+        "pinned to its own audience"
+    );
+    assert!(
+        ring.verifying_only()
+            .verify_identity(&token, "identity_probe")
+            .is_err(),
+        "the bare name (a would-be same-named capability) must reject it"
+    );
+
+    // --- verified positive control: a tool with NO declaration gets no file at all ---
+    let text = session.say(
+        "CALL_TOOL:identity_probe_plain:{\"show_identity\":true}",
+        &format!("turn-claims-plain-{pid}"),
+    )?;
+    assert!(
+        text.contains("identity_file=absent"),
+        "an undeclared tool must get no identity file: {text}"
+    );
+
+    // --- UNVERIFIED: same capability, broader declaration, over the unverified http channel ---
+    let credential = seed_e2e_fixture_with_capability_and(
+        "http-e2e-claims-unv",
+        "claims-unverified-user",
+        &["capability:echo"],
+        &[("echo", CAPABILITY_ENDPOINT, &[])],
+        &[
+            "--capability-identity-claims",
+            r#"echo:{"username":true,"email":true,"groups":true}"#,
+        ],
+    )?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&cred_path);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cred_path)?
+            .write_all(credential.as_bytes())?;
+    }
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        "http-e2e-claims-unv",
+        &cred_path,
+    )?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://{}/message", adapter.http_addr))
+        .json(&serde_json::json!({
+            "user": "e2e-user", "conversation": format!("conv-claims-unv-{pid}"),
+            "text": "CALL_TOOL:echo__whoami:{}", "idempotency_key": format!("turn-claims-unv-{pid}")
+        }))
+        .timeout(Duration::from_secs(90))
+        .send()
+        .context("POST /message failed")?;
+    let text = final_text(resp)?;
+    let claims = first_json_object(&text)?;
+    let obj = claims
+        .as_object()
+        .with_context(|| format!("claims JSON is not an object: {text}"))?;
+    assert_eq!(
+        obj.get("channel_verified"),
+        Some(&serde_json::json!(false)),
+        "{text}"
+    );
+    for absent in ["username", "email", "groups"] {
+        assert!(
+            !obj.contains_key(absent),
+            "{absent} must not be disclosed on an unverified channel: {text}"
+        );
+    }
     Ok(())
 }

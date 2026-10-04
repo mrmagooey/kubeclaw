@@ -34,6 +34,7 @@ fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
         resources: serde_json::json!({}),
         timeout_seconds: 30,
         needs_workspace: false,
+        identity_claims: None,
     }
 }
 
@@ -84,7 +85,8 @@ async fn put_tool_replaces_an_existing_row_and_reports_the_old_credentials() {
     assert_eq!(
         outcome,
         PutOutcome::Updated {
-            old_credentials: vec!["echo-passthrough".to_string()]
+            old_credentials: vec!["echo-passthrough".to_string()],
+            old_identity_claims: None,
         }
     );
 
@@ -108,6 +110,7 @@ fn a_capability(name: &str) -> CapabilityManifest {
         endpoint: "http://capability-echo:8080/mcp".to_string(),
         credentials: vec![],
         hooks: vec!["kubeclaw/on_turn_pre".to_string()],
+        identity_claims: None,
     }
 }
 
@@ -333,6 +336,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         };
         handles.push(tokio::spawn(async move { put_tool(&pool, &m).await }));
     }
@@ -346,7 +350,9 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             .expect("put_tool must not error")
         {
             PutOutcome::Created => created_count += 1,
-            PutOutcome::Updated { old_credentials } => updated_old_sets.push(old_credentials),
+            PutOutcome::Updated {
+                old_credentials, ..
+            } => updated_old_sets.push(old_credentials),
         }
     }
 
@@ -825,5 +831,84 @@ async fn malformed_uses_jsonb_reads_as_empty_while_a_sibling_keeps_its_uses() {
     assert_eq!(
         rows.iter().find(|r| r.name == "plain").unwrap().uses,
         Uses::default()
+    );
+}
+
+#[tokio::test]
+async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let mut m = kubeclaw_store::registry::ToolManifest {
+        name: "claims_tool".into(),
+        image: format!("ex.com/claims_tool@sha256:{}", "0".repeat(64)),
+        description: "d".into(),
+        args_json_schema: serde_json::json!({"type": "object"}),
+        credentials: vec![],
+        resources: serde_json::json!({}),
+        timeout_seconds: 30,
+        needs_workspace: false,
+        uses: Default::default(),
+        identity_claims: None,
+    };
+    assert_eq!(
+        kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap(),
+        PutOutcome::Created
+    );
+    assert_eq!(
+        kubeclaw_store::registry::get_tool(&pool, "claims_tool")
+            .await
+            .unwrap()
+            .unwrap()
+            .identity_claims,
+        None
+    );
+    m.identity_claims =
+        Some(serde_json::from_value(serde_json::json!({"username": true})).unwrap());
+    let first = kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap();
+    assert!(
+        matches!(
+            first,
+            PutOutcome::Updated {
+                old_identity_claims: None,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    m.identity_claims = Some(serde_json::from_value(serde_json::json!({"email": true})).unwrap());
+    let second = kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap();
+    match second {
+        PutOutcome::Updated {
+            old_identity_claims: Some(old),
+            ..
+        } => assert!(old.username && !old.email),
+        other => panic!("expected the previous declaration back: {other:?}"),
+    }
+    let got = kubeclaw_store::registry::get_tool(&pool, "claims_tool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.identity_claims, m.identity_claims);
+    // capabilities carry it too
+    let cap = kubeclaw_store::registry::CapabilityManifest {
+        name: "claims_cap".into(),
+        image: format!("ex.com/claims_cap@sha256:{}", "0".repeat(64)),
+        endpoint: "http://claims_cap:8080/mcp".into(),
+        credentials: vec![],
+        hooks: vec![],
+        uses: Default::default(),
+        identity_claims: Some(serde_json::from_value(serde_json::json!({"groups": true})).unwrap()),
+    };
+    kubeclaw_store::registry::put_capability(&pool, &cap)
+        .await
+        .unwrap();
+    let rows = kubeclaw_store::capability::load_all_capability_manifests(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.name == "claims_cap")
+            .unwrap()
+            .identity_claims,
+        cap.identity_claims
     );
 }

@@ -223,6 +223,8 @@ fn test_deps_with_window(
         capabilities,
         keyring,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens,
         live_turns: Default::default(),
@@ -809,6 +811,8 @@ fn workspace_test_deps(
         capabilities: no_capabilities(),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),

@@ -96,6 +96,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (tool attachments)** | `/workspace` materialisation for tool Jobs, closing PROJECT-STATE risk 83: a coordinator-owned `kubeclaw-workspace-init` container pushes the current turn's owned attachments over the same `Api::attach` primitive that feeds the main container's stdin, gated on the existing `needs_workspace` manifest flag, capped at 8 files / 20 MiB (`docs/specs/2026-09-30-v2-tool-attachments.md`) | **Merged to `v2`** (2026-09-30) |
 | **Gap closure (group 1 follow-ups)** | Broker: capability-token verification + header-strip deduped into shared helpers (behaviour-preserving), plus a closed Host-entry token-denial audit gap. Coordinator: main-container Kubernetes failures (`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin`, `wait_for_exit_code`, `resolve_base_url_envs`, `secrets.create`) now fail only that tool call, matching the workspace-prep path (no spec file — `.superpowers/sdd/g1/progress.md`) | **Merged to `v2`** (2026-10-01) |
 | **Capability composition (cycles 1+2)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, aggregated stateless `POST /mcp` (`<Y>__<tool>`, child delegations, depth bound), D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Merged to `v2`** (`c21dc2cb`, 2026-10-03) |
+| **Principal claims (G1)** | Optional signed claims (channel_verified, username, email, groups with provenance) on capability, hook, gateway-callee identity tokens and a tool-Job identity file, declared per manifest (`docs/specs/2026-10-04-v2-principal-claims.md`) | **Implemented on branch `feat/principal-claims`** (plan `docs/plans/2026-10-04-v2-principal-claims.md`); gates and merge pending |
 
 ### Current numbers
 
@@ -1635,6 +1636,32 @@ audited; a denial is a per-call `isError` result naming the denied credential
 ids, and no Job (hence no broker token) is created.
 
 **Upgrade notes** (D0 is behaviour-changing; D9 grants `invoke llm:messages`; gateway pieces for custom overlays; bind-failure remedy) live in one place: `docs/INSTALL.md`, section "Upgrading to capability composition (migration 0025)".
+
+### From principal claims (G1), `docs/specs/2026-10-04-v2-principal-claims.md` §10
+
+132. **IdP group freshness is bounded by reconciliation.** `oidc:<issuer>` groups are
+     as fresh as the last OIDC login or verified inbound carrying an OIDC JWT; a removal at the
+     IdP is invisible until then and background turns use the last reconciled state (pinned by
+     `an_idp_group_removed_without_reconciliation_still_appears_until_reconciled`).
+     Follow-up: on-demand or periodic reconciliation for background turns.
+133. **Tool-Job claims are valid for the Job's lifetime.** The identity file is minted once at
+     Job creation (exp = timeout + 15 s) and not refreshed; a user suspended mid-Job keeps valid
+     claims until it expires.
+     Follow-up: none, accepted by design: the file is a bounded-lifetime token like every
+     other, and refreshing it would need a channel into a running Job.
+134. **A group is as trustworthy as its creation authority.** A KubeClaw admin can create a
+     `local` group with any name; `source` is the mitigation and workloads must filter on it.
+     Follow-up: none, accepted by design: group creation is an administrator privilege, and
+     the guide tells authors to filter on `source`.
+135. **Every claim-carrying mint reads the database, and `channel_verified` rides on every call
+     token.** By design (no claims cache) each capability call, hook call, callee call and Job
+     creation does one channel-verification read, plus one attribute read when claims are
+     declared; a channel-manifest read failure therefore fails the call for EVERY capability,
+     declared or not (fail closed). Measured: a typical 10-group token is 1419 bytes against the
+     4096 default. A disabled user never gets a claim-carrying token, but an undeclared
+     capability/hook still receives the flag-only token (spec §12 C3).
+     Follow-up: none, accepted by design: fresh reads are what keep the freshness bounds
+     short; a cache would be the change to revisit if load demands it.
 
 ---
 

@@ -19,6 +19,8 @@ pub struct FakeJobRunner {
     received: Mutex<Vec<(String, Vec<WorkspaceAttachment>)>>,
     /// (tool name, delegation) recorded on every call.
     delegations: Mutex<Vec<(String, Option<String>)>>,
+    /// (tool name, identity) recorded on every call.
+    identities: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl FakeJobRunner {
@@ -27,6 +29,7 @@ impl FakeJobRunner {
             canned,
             received: Mutex::new(Vec::new()),
             delegations: Mutex::new(Vec::new()),
+            identities: Mutex::new(Vec::new()),
         }
     }
 
@@ -39,6 +42,17 @@ impl FakeJobRunner {
             .iter()
             .filter(|(name, _)| name == tool_name)
             .map(|(_, d)| d.clone())
+            .collect()
+    }
+
+    /// The identity tokens this runner was handed for `tool_name`, in call order.
+    pub fn identities_for(&self, tool_name: &str) -> Vec<Option<String>> {
+        self.identities
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, i)| i.clone())
             .collect()
     }
 
@@ -70,7 +84,12 @@ impl JobRunner for FakeJobRunner {
         _principal: &PrincipalId,
         attachments: &[WorkspaceAttachment],
         delegation: Option<&str>,
+        identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
+        self.identities
+            .lock()
+            .unwrap()
+            .push((tool.name.clone(), identity.map(str::to_string)));
         self.delegations
             .lock()
             .unwrap()
@@ -103,6 +122,7 @@ mod tests {
             resources: serde_json::json!({}),
             timeout_seconds: 10,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 
@@ -131,6 +151,7 @@ mod tests {
                 &principal,
                 &[],
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -150,6 +171,7 @@ mod tests {
                 &invocation("unmapped"),
                 &principal,
                 &[],
+                None,
                 None,
             )
             .await
@@ -176,7 +198,14 @@ mod tests {
         let runner = FakeJobRunner::new(canned);
         let principal = PrincipalId(uuid::Uuid::new_v4());
         let slow = runner
-            .run(&tool("slow"), &invocation("slow"), &principal, &[], None)
+            .run(
+                &tool("slow"),
+                &invocation("slow"),
+                &principal,
+                &[],
+                None,
+                None,
+            )
             .await
             .unwrap();
         let broken = runner
@@ -185,6 +214,7 @@ mod tests {
                 &invocation("broken"),
                 &principal,
                 &[],
+                None,
                 None,
             )
             .await
@@ -220,6 +250,7 @@ mod tests {
                 &principal,
                 &[],
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -245,6 +276,7 @@ mod tests {
                 &principal,
                 &atts,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -261,16 +293,39 @@ mod tests {
         let runner = FakeJobRunner::new(canned);
         let p = PrincipalId(uuid::Uuid::new_v4());
         runner
-            .run(&tool("t"), &invocation("t"), &p, &[], Some("dtok"))
+            .run(&tool("t"), &invocation("t"), &p, &[], Some("dtok"), None)
             .await
             .unwrap();
         runner
-            .run(&tool("t"), &invocation("t"), &p, &[], None)
+            .run(&tool("t"), &invocation("t"), &p, &[], None, None)
             .await
             .unwrap();
         assert_eq!(
             runner.delegations_for("t"),
             vec![Some("dtok".to_string()), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn records_the_identity_per_call() {
+        let mut canned = HashMap::new();
+        canned.insert(
+            "t".to_string(),
+            JobResult::Ok(serde_json::json!({"content": [], "isError": false})),
+        );
+        let runner = FakeJobRunner::new(canned);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, Some("itok"))
+            .await
+            .unwrap();
+        runner
+            .run(&tool("t"), &invocation("t"), &p, &[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.identities_for("t"),
+            vec![Some("itok".to_string()), None]
         );
     }
 }

@@ -567,6 +567,7 @@ async fn run_server_inner(
         capabilities,
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
+        identity_token_max_bytes: config.gateway.identity_token_max_bytes,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         live_turns: live_turns.clone(),
@@ -878,6 +879,73 @@ struct SeedFixtureArgs {
     /// `--register-tool` entry.
     #[arg(long = "tool-uses")]
     tool_uses: Vec<String>,
+    /// TEST-ONLY. `<capability name>:<identity_claims json>`, repeatable. Sets
+    /// `capability_manifest.identity_claims` (docs/specs/2026-10-04-v2-principal-claims.md
+    /// §3.2) for a capability named in a `--register-capability` entry, e.g.
+    /// `echo:{"username":true,"groups":{"prefixes":["auth"]}}`. Absent = NULL (declares
+    /// nothing). Applied on conflict too, so a re-seed replaces a previous run's declaration.
+    #[arg(long = "capability-identity-claims")]
+    capability_identity_claims: Vec<String>,
+    /// TEST-ONLY. Same, for `tool_manifest.identity_claims` and a `--register-tool` entry.
+    #[arg(long = "tool-identity-claims")]
+    tool_identity_claims: Vec<String>,
+}
+
+/// TEST-ONLY. `<name>:<json>`; the JSON must be an object that deserializes as
+/// `IdentityClaimsDecl` (shape only: this binary has no access to the admin route's
+/// semantic check, and a stored `groups: {}` discloses nothing, never everything).
+fn parse_identity_claims_override(spec: &str) -> anyhow::Result<(String, serde_json::Value)> {
+    let (name, json) = spec.split_once(':').with_context(|| {
+        format!("--capability-identity-claims/--tool-identity-claims must be <name>:<json>, got {spec:?}")
+    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(json).with_context(|| format!("identity_claims json for {name:?}"))?;
+    if !value.is_object() {
+        anyhow::bail!("identity_claims for {name:?} must be a JSON object");
+    }
+    let decl: kubeclaw_store::registry::IdentityClaimsDecl = serde_json::from_value(value.clone())
+        .with_context(|| {
+            format!("identity_claims for {name:?} does not match the declaration shape")
+        })?;
+    // Parity with the admin put's semantic check (`admin::validation::identity_claims_errors`,
+    // spec §4.5; that module is private to the library): a `groups` filter with neither
+    // key is refused, so the seed cannot store a declaration the admin route would reject.
+    if let Some(kubeclaw_store::registry::GroupsDecl::Filter(f)) = &decl.groups {
+        anyhow::ensure!(
+            f.prefixes.is_some() || f.sources.is_some(),
+            "identity_claims.groups for {name:?} is an object with neither prefixes nor sources; use true for an unfiltered declaration"
+        );
+    }
+    Ok((name.to_string(), value))
+}
+
+/// TEST-ONLY. The `identity_claims` JSON to seed for each registered name: the matching
+/// override, else `None` (SQL NULL). Errors if an override names something not registered.
+fn resolve_identity_claims(
+    specs: &[String],
+    registered: &[&str],
+    flag: &str,
+) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+    let overrides = specs
+        .iter()
+        .map(|s| parse_identity_claims_override(s))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (name, _) in &overrides {
+        anyhow::ensure!(
+            registered.contains(&name.as_str()),
+            "{flag} names {name:?}, which this call did not register"
+        );
+    }
+    Ok(registered
+        .iter()
+        .map(|n| {
+            overrides
+                .iter()
+                .rev()
+                .find(|(o, _)| o == n)
+                .map(|(_, v)| v.clone())
+        })
+        .collect())
 }
 
 /// TEST-ONLY. `<name>:<json>`; the JSON must be an object that deserializes
@@ -1058,6 +1126,22 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
         "--capability-uses",
     )?;
+    let tool_identity_claims = resolve_identity_claims(
+        &args.tool_identity_claims,
+        &register_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        "--tool-identity-claims",
+    )?;
+    let capability_identity_claims = resolve_identity_claims(
+        &args.capability_identity_claims,
+        &register_capabilities
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        "--capability-identity-claims",
+    )?;
 
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -1179,7 +1263,11 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .await
         .context("inserting identity")?;
 
-    for (tool, uses) in register_tools.iter().zip(&tool_uses) {
+    for ((tool, uses), claims) in register_tools
+        .iter()
+        .zip(&tool_uses)
+        .zip(&tool_identity_claims)
+    {
         // Named override (--register-tool-resources) if this tool has one,
         // else the same `{}` every fixture-registered tool got before that
         // flag existed.
@@ -1213,10 +1301,11 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         // rows needed a manual `UPDATE` to clear exactly because of this
         // gap.
         sqlx::query(
-            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7) \
+            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims) \
+             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7, $8) \
              ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
-             credentials = EXCLUDED.credentials, uses = EXCLUDED.uses",
+             credentials = EXCLUDED.credentials, uses = EXCLUDED.uses, \
+             identity_claims = EXCLUDED.identity_claims",
         )
         .bind(&tool.name)
         .bind(&tool.image)
@@ -1226,6 +1315,9 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .bind(needs_workspace)
         // TEST-ONLY `--tool-uses` (F19): applied on conflict too.
         .bind(uses)
+        // TEST-ONLY --tool-identity-claims: applied on conflict too, so omitting the flag
+        // CLEARS a previous run's declaration.
+        .bind(claims)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
@@ -1282,12 +1374,16 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // tool's definition, a re-seeded capability's endpoint/hooks are
     // exactly what THIS run's fixture wants to be true, and a prior run's
     // stale hooks list must not silently linger.
-    for (cap, uses) in register_capabilities.iter().zip(&capability_uses) {
+    for ((cap, uses), claims) in register_capabilities
+        .iter()
+        .zip(&capability_uses)
+        .zip(&capability_identity_claims)
+    {
         sqlx::query(
-            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses) \
-             VALUES ($1, $2, $3, '{}'::text[], $4, $5) \
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims) \
+             VALUES ($1, $2, $3, '{}'::text[], $4, $5, $6) \
              ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks, \
-             uses = EXCLUDED.uses",
+             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims",
         )
         .bind(&cap.name)
         .bind(format!(
@@ -1299,6 +1395,8 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         .bind(&cap.hooks)
         // TEST-ONLY `--capability-uses`: applied on conflict too.
         .bind(uses)
+        // TEST-ONLY `--capability-identity-claims`: applied on conflict too.
+        .bind(claims)
         .execute(&mut *tx)
         .await
         .with_context(|| format!("inserting capability_manifest '{}'", cap.name))?;
@@ -1462,6 +1560,49 @@ mod tests {
         );
         assert_eq!(got[1], serde_json::json!({"llm": true}));
         assert!(resolve_uses(&specs, &["a"], "--x").is_err());
+    }
+
+    #[test]
+    fn parse_identity_claims_override_splits_name_from_json_and_validates_the_shape() {
+        let (name, v) = parse_identity_claims_override(
+            r#"echo:{"username":true,"groups":{"prefixes":["auth"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(name, "echo");
+        assert_eq!(
+            v,
+            serde_json::json!({"username": true, "groups": {"prefixes": ["auth"]}})
+        );
+        assert!(
+            parse_identity_claims_override("echo").is_err(),
+            "no json part"
+        );
+        assert!(parse_identity_claims_override("echo:{not json").is_err());
+        assert!(
+            parse_identity_claims_override("echo:[1]").is_err(),
+            "must be an object"
+        );
+        assert!(
+            parse_identity_claims_override(r#"echo:{"displayname":true}"#).is_err(),
+            "unknown claim"
+        );
+        assert!(
+            parse_identity_claims_override(r#"echo:{"groups":{}}"#).is_err(),
+            "a groups filter with neither key is refused, as the admin put refuses it"
+        );
+        assert!(
+            parse_identity_claims_override(r#"echo:{"groups":true}"#).is_ok(),
+            "control"
+        );
+    }
+
+    #[test]
+    fn resolve_identity_claims_defaults_to_none_and_rejects_unregistered_names() {
+        let specs = vec![r#"b:{"email":true}"#.to_string()];
+        let got = resolve_identity_claims(&specs, &["a", "b"], "--x").unwrap();
+        assert_eq!(got[0], None, "undeclared stays NULL");
+        assert_eq!(got[1], Some(serde_json::json!({"email": true})));
+        assert!(resolve_identity_claims(&specs, &["a"], "--x").is_err());
     }
 
     #[test]

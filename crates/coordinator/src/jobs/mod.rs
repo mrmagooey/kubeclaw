@@ -32,6 +32,8 @@ pub struct ToolManifestRow {
     pub needs_workspace: bool,
     #[serde(default)]
     pub uses: kubeclaw_store::registry::Uses,
+    #[serde(default)]
+    pub identity_claims: Option<kubeclaw_store::registry::IdentityClaimsDecl>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -103,12 +105,19 @@ pub trait JobRunner: Send + Sync {
         // Spec §4.6: the gateway delegation token for a tool whose `uses`
         // is non-empty; `None` otherwise.
         delegation: Option<&str>,
+        // Spec §3.5: the identity token for a tool that declares `identity_claims`;
+        // `None` otherwise. Delivered as a file only.
+        identity: Option<&str>,
     ) -> anyhow::Result<JobResult>;
 }
 
 /// Where a tool's gateway delegation token lives inside the container
 /// (spec §4.6) -- a file, same reasoning as `TOOL_TOKEN_MOUNT_PATH`.
 pub(crate) const TOOL_DELEGATION_MOUNT_PATH: &str = "/var/run/kubeclaw/delegation";
+
+/// Where a tool's identity token lives inside the container (spec §3.5) -- a file,
+/// beside `TOOL_TOKEN_MOUNT_PATH` and `TOOL_DELEGATION_MOUNT_PATH`.
+pub(crate) const TOOL_IDENTITY_MOUNT_PATH: &str = "/var/run/kubeclaw/identity";
 
 /// Where the tool contract says the capability token lives inside the
 /// container (architecture spec §6.2) — a file, never an env var.
@@ -213,6 +222,7 @@ mod tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 

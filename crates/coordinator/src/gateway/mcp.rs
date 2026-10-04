@@ -10,6 +10,9 @@ use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, GatewayState, Target,
 };
 use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, McpTool};
+use crate::principal_claims::{
+    mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
+};
 use crate::quota::QuotaKind;
 use crate::turn::tools::qualify;
 use axum::body::Body;
@@ -17,7 +20,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_broker::DelegationClaims;
+use kubeclaw_broker::{DelegationClaims, DelegationMode};
+use kubeclaw_store::registry::IdentityClaimsDecl;
 use kubeclaw_store::{registry, PrincipalId};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -275,6 +279,50 @@ fn identity_for(
         })
 }
 
+/// The callee's identity token for `tools/call` (spec §4.9, D8): the ORIGINAL charged
+/// principal (`claims.sub`), `channel_verified` from the ORIGINAL conversation's channel
+/// (the delegation's `channel_instance`), filtered by the CALLEE's declaration, never the
+/// caller's. The context follows the delegation's mode: service mode has no channel
+/// (`ClaimsContext::Service`); a turn-mode delegation without a channel instance fails
+/// closed rather than being treated as service mode. `tools/list` keeps the claim-free
+/// `identity_for` (D7).
+async fn callee_identity(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    callee: &str,
+    decl: Option<&IdentityClaimsDecl>,
+) -> Result<String, ClaimsMintError> {
+    let principal = uuid::Uuid::parse_str(&claims.sub)
+        .map(PrincipalId)
+        .map_err(|_| ClaimsMintError::PrincipalUnavailable)?;
+    let context = match claims.mode {
+        DelegationMode::Service => ClaimsContext::Service,
+        DelegationMode::Turn => match claims.channel_instance.as_deref() {
+            Some(ch) if !ch.is_empty() => ClaimsContext::Channel(ch),
+            _ => {
+                return Err(ClaimsMintError::Internal(anyhow::anyhow!(
+                    "turn-mode delegation has no channel instance (refusing: not service mode)"
+                )))
+            }
+        },
+    };
+    let workload = format!("callee:{callee}");
+    mint_workload_identity(WorkloadIdentityRequest {
+        pool: &state.pool,
+        keyring: &state.keyring,
+        principal,
+        context,
+        conversation_ref: claims.conversation_ref.as_deref().unwrap_or(""),
+        audience: callee,
+        decl,
+        ttl: delegation_ttl(),
+        max_bytes: state.config.identity_token_max_bytes,
+        workload: &workload,
+    })
+    .await
+    .map(|minted| minted.token)
+}
+
 async fn tools_list(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -451,7 +499,24 @@ async fn tools_call(
     )
     .await?;
 
-    let identity = identity_for(state, &claims, y)?;
+    let identity = match callee_identity(state, &claims, y, cap.identity_claims.as_ref()).await {
+        Ok(token) => token,
+        Err(ClaimsMintError::TooLarge(_)) => {
+            // Spec §3.4: this one call fails with the code; nothing is dialled.
+            return Ok(jsonrpc_result(
+                req.id,
+                is_error_result(kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE),
+            ));
+        }
+        Err(e) => {
+            let reason = mint_failure_reason(&e);
+            if reason == Reason::PrincipalDisabled {
+                return Err(refuse(state, principal, &claims.via, &resource, reason).await);
+            }
+            tracing::error!(error = %e, capability = ?y, "minting the callee identity failed (fail closed)");
+            return Err(reason);
+        }
+    };
     let delegation = if cap.uses.is_empty() {
         None
     } else {
@@ -488,6 +553,16 @@ async fn tools_call(
     Ok(jsonrpc_result(req.id, value))
 }
 
+/// The refusal for a callee-identity mint that did not produce a token (`TooLarge` is handled
+/// before this): a principal that is no longer active is the audited `PrincipalDisabled`
+/// refusal, anything else fails closed as `Internal`.
+fn mint_failure_reason(e: &ClaimsMintError) -> Reason {
+    match e {
+        ClaimsMintError::PrincipalUnavailable => Reason::PrincipalDisabled,
+        _ => Reason::Internal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +596,21 @@ mod tests {
         assert_eq!(token_exp("h.!!!.s"), None);
     }
 
+    #[test]
+    fn a_principal_unavailable_mint_maps_to_the_audited_principal_disabled_refusal() {
+        // `authorize()` rejects a disabled principal first, so this arm is unreachable end to
+        // end; the mapping is pinned directly.
+        assert_eq!(
+            mint_failure_reason(&ClaimsMintError::PrincipalUnavailable),
+            Reason::PrincipalDisabled
+        );
+        assert_eq!(
+            mint_failure_reason(&ClaimsMintError::Internal(anyhow::anyhow!("x"))),
+            Reason::Internal,
+            "control: other failures stay Internal"
+        );
+    }
+
     fn state() -> GatewayState {
         // The pool is never touched by `mint_child`.
         let pool = sqlx::PgPool::connect_lazy("postgres://x:x@127.0.0.1:1/x").unwrap();
@@ -545,6 +635,80 @@ mod tests {
             conversation_ref: None,
             depth: 1,
             epoch: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn callee_identity_for_a_disabled_principal_is_principal_unavailable() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        kubeclaw_test_support::fixtures::insert_channel(&pool, "chan", "oidc_jwt").await;
+        let off =
+            kubeclaw_test_support::fixtures::insert_user(&pool, "off", None, "disabled").await;
+        let on = kubeclaw_test_support::fixtures::insert_user(&pool, "on", None, "active").await;
+        let st = db_state(pool);
+        let decl: IdentityClaimsDecl =
+            serde_json::from_value(serde_json::json!({"username": true})).unwrap();
+        assert!(matches!(
+            callee_identity(&st, &turn_claims(off, Some("chan")), "rag", Some(&decl)).await,
+            Err(ClaimsMintError::PrincipalUnavailable)
+        ));
+        assert!(
+            callee_identity(&st, &turn_claims(on, Some("chan")), "rag", Some(&decl))
+                .await
+                .is_ok(),
+            "positive control"
+        );
+    }
+
+    /// A turn-mode delegation with no channel instance can't be minted (shape rules), but the
+    /// mapping must not rely on that: it fails closed, never as service mode (no D4 suppression).
+    #[tokio::test]
+    async fn callee_identity_fails_closed_for_a_turn_delegation_without_a_channel() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        kubeclaw_test_support::fixtures::insert_channel(&pool, "chan", "oidc_jwt").await;
+        let on = kubeclaw_test_support::fixtures::insert_user(&pool, "on", None, "active").await;
+        let st = db_state(pool);
+        let decl: IdentityClaimsDecl =
+            serde_json::from_value(serde_json::json!({"username": true})).unwrap();
+        for bad in [None, Some("")] {
+            assert!(
+                matches!(
+                    callee_identity(&st, &turn_claims(on, bad), "rag", Some(&decl)).await,
+                    Err(ClaimsMintError::Internal(_))
+                ),
+                "channel_instance {bad:?}"
+            );
+        }
+        assert!(
+            callee_identity(&st, &turn_claims(on, Some("chan")), "rag", Some(&decl))
+                .await
+                .is_ok(),
+            "positive control"
+        );
+    }
+
+    fn db_state(pool: sqlx::PgPool) -> GatewayState {
+        GatewayState::try_new(
+            pool.clone(),
+            Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool)),
+            Some(KeyRing::generate("k1")),
+            Arc::new(crate::turn::live::LiveTurns::default()),
+            super::super::GatewayConfig::from_lookup(|_| None).unwrap(),
+            "http://b",
+        )
+        .unwrap()
+    }
+
+    fn turn_claims(p: uuid::Uuid, channel: Option<&str>) -> DelegationClaims {
+        DelegationClaims {
+            sub: p.to_string(),
+            via: "capability:a".into(),
+            mode: DelegationMode::Turn,
+            turn_id: Some("t".into()),
+            channel_instance: channel.map(Into::into),
+            conversation_ref: Some("conv".into()),
+            depth: 1,
+            epoch: None,
         }
     }
 

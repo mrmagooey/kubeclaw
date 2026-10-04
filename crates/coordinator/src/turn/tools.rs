@@ -166,6 +166,7 @@ type ToolManifestSqlRow = (
     i32,
     bool,
     String,
+    Option<String>,
 );
 
 /// JSONB columns are fetched cast to `::text` and parsed with `serde_json`
@@ -174,7 +175,8 @@ type ToolManifestSqlRow = (
 async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ToolManifestRow>> {
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
         r#"SELECT name, image, description, args_json_schema::text, credentials,
-                  resources::text, timeout_seconds, needs_workspace, uses::text
+                  resources::text, timeout_seconds, needs_workspace, uses::text,
+                  identity_claims::text
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -192,11 +194,19 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 timeout_seconds,
                 needs_workspace,
                 uses_text,
+                identity_claims_text,
             )| {
                 let uses = kubeclaw_store::registry::uses_from_db(
                     "tool",
                     &name,
                     serde_json::from_str(&uses_text)?,
+                );
+                let identity_claims = kubeclaw_store::registry::identity_claims_from_db(
+                    "tool",
+                    &name,
+                    identity_claims_text
+                        .map(|t| serde_json::from_str(&t))
+                        .transpose()?,
                 );
                 Ok(ToolManifestRow {
                     name,
@@ -208,6 +218,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     timeout_seconds,
                     needs_workspace,
                     uses,
+                    identity_claims,
                 })
             },
         )
@@ -302,14 +313,24 @@ pub async fn visible_tool_list(
     Ok(visible)
 }
 
-/// Pass 1 of step 6's capability handling: for every `capability_manifest`
-/// row the principal is authorized for (`capability:<name>`, never a
-/// per-tool grant), list its tools and qualify each name
-/// (`<capability>__<tool>`). An unreachable or erroring capability is
-/// logged and skipped -- fail open, per architecture §7.2; it must not fail
-/// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
-/// (Task 5's job), hidden from the model here exactly as they are for the
-/// registry.
+/// Claim-free listing token (spec D7): the principal and pinned context only, minted
+/// via `KeyRing::mint_identity`, not even `channel_verified`.
+fn listing_identity(
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &str,
+    ttl: Duration,
+) -> anyhow::Result<String> {
+    let p = ctx.principal.0.to_string();
+    keyring.mint_identity(
+        &p,
+        &ctx.channel_instance,
+        &ctx.conversation_ref,
+        capability,
+        ttl,
+    )
+}
+
 /// Ceiling on the whole per-turn capability-listing phase, across all
 /// capabilities at once.
 ///
@@ -318,6 +339,14 @@ pub async fn visible_tool_list(
 /// turn N times slower before the LLM is even reached.
 const CAPABILITY_LISTING_BUDGET: Duration = Duration::from_secs(10);
 
+/// Pass 1 of step 6's capability handling: for every `capability_manifest`
+/// row the principal is authorized for (`capability:<name>`, never a
+/// per-tool grant), list its tools and qualify each name
+/// (`<capability>__<tool>`). An unreachable or erroring capability is
+/// logged and skipped -- fail open, per architecture §7.2; it must not fail
+/// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
+/// (Task 5's job), hidden from the model here exactly as they are for the
+/// registry.
 async fn visible_capability_tools(
     pool: &sqlx::PgPool,
     policy: &dyn PolicyEngine,
@@ -346,13 +375,7 @@ async fn visible_capability_tools(
         }
         // Listing is additive: a capability whose identity cannot be minted is
         // skipped (never dialled) rather than aborting the whole turn.
-        let token = match keyring.mint_identity(
-            &ctx.principal.0.to_string(),
-            &ctx.channel_instance,
-            &ctx.conversation_ref,
-            &row.name,
-            capability_token_ttl,
-        ) {
+        let token = match listing_identity(keyring, ctx, &row.name, capability_token_ttl) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = ?e, capability = %row.name, "minting identity for tool listing failed; capability skipped");
@@ -483,6 +506,7 @@ mod description_tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace,
+            identity_claims: None,
         }
     }
 
@@ -629,6 +653,7 @@ mod loader_tests {
             timeout_seconds: 30,
             needs_workspace: false,
             uses,
+            identity_claims: None,
         }
     }
 
@@ -662,5 +687,43 @@ mod loader_tests {
             Uses::default(),
             "malformed fails closed"
         );
+    }
+
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_identity_claims_and_fails_closed_on_a_malformed_row() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let decl: kubeclaw_store::registry::IdentityClaimsDecl =
+            serde_json::from_value(serde_json::json!({"username": true})).unwrap();
+        let mut with = manifest("with_claims", Uses::default());
+        with.identity_claims = Some(decl.clone());
+        put_tool(&pool, &with).await.unwrap();
+        put_tool(&pool, &manifest("plain", Uses::default()))
+            .await
+            .unwrap();
+        put_tool(&pool, &{
+            let mut m = with.clone();
+            m.name = "corrupt".to_string();
+            m
+        })
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE tool_manifest SET identity_claims = '{\"typo\": true}'::jsonb WHERE name = 'corrupt'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let claims_of = |n: &str| {
+            rows.iter()
+                .find(|r| r.name == n)
+                .unwrap()
+                .identity_claims
+                .clone()
+        };
+        assert_eq!(claims_of("with_claims"), Some(decl));
+        assert_eq!(claims_of("plain"), None, "NULL control");
+        assert_eq!(claims_of("corrupt"), None, "malformed fails closed");
     }
 }

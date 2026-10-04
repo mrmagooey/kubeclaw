@@ -114,7 +114,8 @@ token, injected from a Secret key reference, never a literal) and
 just works. The token is also available as a file at
 `/var/run/kubeclaw/delegation` (the canonical channel; a tool with a non-empty
 `uses` that is not `llm` gets only the file). The token is valid for the tool's
-timeout plus a small slack.
+timeout plus a small slack. A tool that declares `identity_claims` also gets
+`/var/run/kubeclaw/identity` beside it (section 5c).
 
 ## 5. Background work (service mode)
 
@@ -236,10 +237,134 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
 - **Claims you get:** `principal` (the charged principal's UUID; that principal's username is the
   user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
-  through `/mcp` from a service-mode caller.
+  through `/mcp` from a service-mode caller. A token may also carry the optional principal
+  claims of section 5c.
+- **Tool Jobs.** A tool Job's identity file uses `aud` = `tool:<name>`, not the bare name (see
+  section 5c).
 - **Rotation.** On any verification failure (typically an unknown `kid`
   after the broker rotated keys), refresh the key set once and retry once
   before rejecting. A token that still fails against fresh keys is rejected.
+
+## 5c. Principal claims: who is the user?
+
+Authority: `docs/specs/2026-10-04-v2-principal-claims.md`. The identity token of section 5b
+can carry the charged principal's username, email and group memberships, and whether the
+channel verified them. There is no lookup API: the token is the only channel, so there is
+nothing to call out of band and nothing to authenticate to.
+
+### Declare what you need
+
+Add the optional `identity_claims` property to your tool or capability manifest (absent
+means nothing is declared; a hook capability declares it like any capability):
+
+```json
+{
+  "name": "docs_search",
+  "image": "registry.example/docs-search@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "endpoint": "http://docs-search.tools.svc:8080/mcp",
+  "credentials": [],
+  "hooks": ["kubeclaw/on_turn_pre"],
+  "identity_claims": {
+    "username": true,
+    "email": true,
+    "groups": { "prefixes": ["team-"], "sources": ["local", "oidc:*"] }
+  }
+}
+```
+
+`identity_claims` sits at the top level of the manifest, at the same level as `uses`. An
+unknown key under it is rejected at `put`.
+
+- `username`, `email`: booleans.
+- `groups`: `true` (every membership), `false` (same as absent) or an object with `prefixes`
+  (the group name must start with one of them) and/or `sources` (the membership's source must
+  equal one of them; `oidc:*` matches any `oidc:` source). An object with neither key is
+  refused: use `true`. Matching is case-sensitive and byte-wise.
+- Not declarable: status (a disabled user never gets a token that carries claims; a workload that declares nothing still receives the flag-only token) and a display name (not stored).
+- Declare the least you need. `groups: true` makes the admin `put` return a warning
+  (`identity_claims.groups is unfiltered; principals in many groups may exceed the token budget`)
+  because a user in many groups can exceed the token budget (below). Declaring or widening goes
+  through the same admin `put` as `uses`: changing the declaration needs a re-`put` of the
+  manifest, and the operator reviews it at registration, as with `uses`. A widening is
+  logged as an audit line.
+
+### What you receive
+
+| Claim | Type | Meaning |
+|---|---|---|
+| `channel_verified` | boolean | Present on every capability, hook and gateway-callee call token that has a channel, and on the tool-Job file when the Job has one (absent in service mode and on tool-listing tokens, which carry no claims). `true` iff the channel's manifest verification is not `none`. Present even if you declared nothing. Absent means there is no channel (service mode), never "verified": do not treat an absent `channel_verified` as `true`. |
+| `username` | string | The user's username (`svc:<capability>` for a service principal). |
+| `email` | string or `null` | `null` means you declared it and the user has no email on record. |
+| `groups` | array of `{name, source}` | Sorted by `(name, source)`; `[]` means you declared it and nothing matched. |
+
+Three states are distinct and a verifier must keep them so: **absent** (not declared, or not
+disclosed), **`[]`** (a group list that is declared and empty) and **`null`** (an email that is
+declared and not on record). In Rust, `kubeclaw-broker` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`,
+`username: Option<String>`, `email: Option<Option<String>>` and
+`groups: Option<Vec<GroupClaim>>`, where `GroupClaim { name, source }`.
+
+### Unverified channels disclose nothing
+
+When `channel_verified` is `false` you receive ONLY `channel_verified: false`: no username, no
+email, no groups, whatever you declared. Never authorize on a missing claim as if it were an
+empty one: a missing `groups` on an unverified channel does NOT mean "the user is in no
+groups". Check `channel_verified` first and refuse or degrade.
+
+### How far to trust a group
+
+`source` says who asserted the membership: `local` means a KubeClaw administrator created
+it, `oidc:<issuer>` means that identity provider asserted it. A group is exactly as
+trustworthy as its creator: an administrator can create a `local` group with any name
+(including one that looks like an IdP group), which is why `source` is part of the claim.
+Filter on `source` when the name alone would be ambiguous.
+
+### Freshness (all the bounds in one place)
+
+- Local groups, `username`, `email` and suspension take effect for every token minted after the
+  change. A token already minted stays valid until its `exp`: at most 60 s for capability and
+  hook calls, at most 35 s for gateway callees.
+- IdP groups (`oidc:<issuer>`) are as fresh as the last reconciliation: each OIDC login and each
+  verified inbound message carrying an OIDC JWT. A removal at the IdP is not visible until
+  then, and scheduled or background turns use the last reconciled state, which can be older
+  than the user's last interaction.
+- The tool-Job file is valid for the Job's lifetime (at most `timeout_seconds` + 15 s) and its
+  claims are as of Job creation: a user suspended mid-Job keeps valid claims until `exp`.
+- Never cache claims beyond `exp`, and never across calls: the next call is the next truth.
+
+### The tool-Job file
+
+A tool that declares `identity_claims` finds its token at `/var/run/kubeclaw/identity`
+(read-only file beside `token` and `delegation`; a tool with no declaration, or an empty one (`{}` or all-false), has no such
+file). It is an identity token with `aud` = `tool:<name>` (the literal prefix `tool:` plus the
+tool's registered name) and `exp` = `timeout_seconds` + 15 s. A downstream service that
+verifies it with the broker's `GET /keys` must check `aud` itself, and must expect exactly
+`tool:<name>`: the audience check is the replay defence. The prefix exists because names are
+unique per kind only; a same-named capability expects the bare name and therefore rejects a
+tool's file token.
+
+**Never put an identity token in a tool result, a log line or any model-visible output.**
+This covers both the call token (the `Authorization` header a capability or callee receives)
+and the tool-Job file. A tool result flows into model context and conversation history, and
+the token is replayable until its `exp`. Consume the token, and return or log only data
+derived from it.
+
+### The budget
+
+The whole encoded token must fit `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` (default 4096; common
+proxies cap total request headers at about 8 KiB and the token shares that budget). A typical
+token (a user with 10 groups, username, email and groups declared) is 1419 bytes. If a token
+would exceed the budget that ONE call fails with the error code `identity_claims_too_large`;
+nothing is ever truncated. What the model sees: `capability tool <x> could not be called:
+identity_claims_too_large` for a capability call, `tool <x> could not be run:
+identity_claims_too_large` for a tool Job (no Job is created), and a JSON-RPC `isError` result
+with the text `identity_claims_too_large` for a gateway callee reached through `/mcp`. A hook
+follows its own fail-open or fail-closed posture (see the end of section 7). Narrow the filter before asking an operator
+to raise the budget.
+
+The verified examples are `reference/capability-echo` (`whoami` returns the claims it
+received) and `reference/tool-workspace-read` (with `{"show_identity": true}` it returns the raw identity
+file as the FIRST result block, `identity_file=absent` if there is none; without the argument
+it adds nothing). Both are test vehicles. Do not copy the file echo: see the bold rule above.
 
 ## 6. What to expect
 
@@ -282,9 +407,12 @@ Common causes:
 | 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
 | 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
+| `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
 | 504 on `/mcp` | the callee was too slow; the whole-request deadline is 35 s |
 
 If the coordinator cannot mint a delegation token for a call (for example an
 empty conversation reference), your capability hook or tool call is skipped or
 returns a per-call error and the turn continues (a failed `on_attachment` hook aborts the turn); code defensively for a missing header.
-The same per-path posture applies to the identity token sent to callees: a mint failure skips a fail-open hook, aborts the turn for `on_attachment`, gives a tool call a per-call `isError` result, and omits that capability from tool listing (with a warning in the coordinator log).
+The same per-path posture applies to the identity token sent to callees: a mint failure skips
+a fail-open hook, aborts the turn for `on_attachment`, gives a tool call a per-call `isError`
+result, and omits that capability from tool listing (with a warning in the coordinator log).

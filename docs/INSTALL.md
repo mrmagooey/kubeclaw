@@ -604,6 +604,11 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | 8192 |
    | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | 32 |
    | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
+| `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` | 4096 |
+
+   `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` must be a positive integer; an invalid value
+   (0, negative, empty, non-numeric) aborts coordinator start. It bounds identity
+   token size to stay within the request header budget (~8 KiB).
 
    Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
 4. **Review `uses` at registration — granting `uses` is granting spend
