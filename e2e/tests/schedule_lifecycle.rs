@@ -10,11 +10,29 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use support::*;
 
 const USER: &str = "sched-life-user";
 const CHANNEL: &str = "sched-life-http";
+/// The conversations the test chats from (the cleanup sweep's scope).
+const CONVERSATIONS: [&str; 2] = ["conv-life-1", "conv-life-2"];
+
+/// A and B fire this long after A is created: budgets about five chat turns
+/// (create x3, list, cancel) before the fire time.
+const FIRE_LEAD: i64 = 120;
+/// After A's cancel returns, at least this much of the lead must remain, so a
+/// slow cluster fails loudly instead of letting A fire before its cancel.
+const CANCEL_MIN_SPARE: i64 = 20;
+/// How long past `fire_at` the control B may take to fire.
+const CONTROL_GRACE: Duration = Duration::from_secs(90);
+/// Pause between control polls.
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// After B is seen fired, wait this long (> the scheduler's 5s poll tick plus
+/// margin) so a regressed A, processed a tick later than B, would show up.
+const POST_CONTROL_SETTLE: Duration = Duration::from_secs(10);
+/// C fires far in the future: it must stay untouched until the operator cancels it.
+const FAR_FUTURE_HOURS: i64 = 6;
 
 fn schedule_args(payload_path: &str, fire_at: chrono::DateTime<chrono::Utc>) -> String {
     serde_json::json!({
@@ -45,21 +63,49 @@ fn create(
     }
 }
 
-fn db(sql: &str) -> Result<String> {
-    psql_scalar(sql)
-}
-
-/// Deletes every schedule the test created, on success or on a failing
-/// assertion, so a leaked due-soon B or far-future C never reaches later runs.
+/// Sweeps this test's schedules (and their `schedule-invoke-*` roles) by
+/// known-up-front scope -- the test principal's rows on this channel in the
+/// test conversations -- plus every id tracked as it was created. Runs at
+/// test start and on drop, pass or fail, so neither a failed assertion nor a
+/// crashed earlier run leaks a due-soon B or far-future C. A failed DELETE is
+/// reported, not swallowed.
 struct ScheduleCleanup(Vec<String>);
+
+impl ScheduleCleanup {
+    fn track(&mut self, id: &str) {
+        self.0.push(id.to_string());
+    }
+
+    fn sweep(&self) {
+        let convs = CONVERSATIONS.join("','");
+        let scope = format!(
+            "(principal = (SELECT id FROM \"user\" WHERE username = '{USER}') \
+              AND channel_instance_id = '{CHANNEL}' AND conversation_ref IN ('{convs}'))"
+        );
+        let tracked = if self.0.is_empty() {
+            "false".to_string()
+        } else {
+            format!("id::text IN ('{}')", self.0.join("','"))
+        };
+        let matching = format!("SELECT id FROM schedule s WHERE ({scope} OR {tracked})");
+        let statements = [
+            format!(
+                "DELETE FROM role WHERE EXISTS (SELECT 1 FROM ({matching}) m \
+                 WHERE role.name LIKE 'schedule-invoke-' || m.id::text || '-%')"
+            ),
+            format!("DELETE FROM schedule WHERE {scope} OR {tracked}"),
+        ];
+        for sql in statements {
+            if let Err(e) = psql_scalar(&sql) {
+                eprintln!("schedule_lifecycle cleanup failed ({sql}): {e:#}");
+            }
+        }
+    }
+}
 
 impl Drop for ScheduleCleanup {
     fn drop(&mut self) {
-        if self.0.is_empty() {
-            return;
-        }
-        let ids = self.0.join("','");
-        let _ = db(&format!("DELETE FROM schedule WHERE id IN ('{ids}')"));
+        self.sweep();
     }
 }
 
@@ -91,69 +137,70 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     // A (to cancel) and B (the control) fire at the same instant; C (cancelled
     // from the wrong conversation) fires later and is cancelled by the operator.
     let mut cleanup = ScheduleCleanup(Vec::new());
-    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(120);
+    cleanup.sweep(); // pre-clean: a crashed earlier run must not leak into this one
+    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(FIRE_LEAD);
     let a = create(
         &adapter,
-        "conv-life-1",
+        CONVERSATIONS[0],
         "life-a",
         &schedule_args("/get?which=a", fire_at),
     )?;
-    cleanup.0.push(a.clone());
+    cleanup.track(&a);
     let b = create(
         &adapter,
-        "conv-life-1",
+        CONVERSATIONS[0],
         "life-b",
         &schedule_args("/get?which=b", fire_at),
     )?;
-    cleanup.0.push(b.clone());
-    let far = chrono::Utc::now() + chrono::Duration::hours(6);
+    cleanup.track(&b);
+    let far = chrono::Utc::now() + chrono::Duration::hours(FAR_FUTURE_HOURS);
     let c = create(
         &adapter,
-        "conv-life-1",
+        CONVERSATIONS[0],
         "life-c",
         &schedule_args("/get?which=c", far),
     )?;
 
-    cleanup.0.push(c.clone());
+    cleanup.track(&c);
 
     // List: all three, active.
     let listed = adapter.say(
         USER,
-        "conv-life-1",
+        CONVERSATIONS[0],
         "CALL_TOOL:kubeclaw/list_schedules:{}",
         "life-list-1",
     )?;
     let listed_json = first_json_object(&listed)?;
     let listed_rows = listed_json["schedules"]
         .as_array()
-        .unwrap_or_else(|| panic!("list_schedules reply has no schedules array: {listed}"));
+        .with_context(|| format!("list_schedules reply has no schedules array: {listed}"))?;
     for id in [&a, &b, &c] {
         let row = listed_rows
             .iter()
             .find(|s| s["id"] == id.as_str())
-            .unwrap_or_else(|| panic!("list_schedules reply lacks {id}: {listed}"));
+            .with_context(|| format!("list_schedules reply lacks {id}: {listed}"))?;
         assert_eq!(row["status"], "active", "{id} should be active: {listed}");
     }
 
     // Cancel A from its own conversation.
     let cancelled = adapter.say(
         USER,
-        "conv-life-1",
+        CONVERSATIONS[0],
         &format!("CALL_TOOL:kubeclaw/cancel_schedule:{{\"schedule_id\":\"{a}\"}}"),
         "life-cancel-a",
     )?;
-    if chrono::Utc::now() >= fire_at - chrono::Duration::seconds(20) {
-        bail!("cluster too slow: A may have fired before its cancel landed (cancel returned with under 20s to spare)");
+    if chrono::Utc::now() >= fire_at - chrono::Duration::seconds(CANCEL_MIN_SPARE) {
+        bail!("cluster too slow: A may have fired before its cancel landed (cancel returned with under {CANCEL_MIN_SPARE}s to spare)");
     }
     assert!(cancelled.contains("cancelled"), "{cancelled}");
     assert_eq!(
-        db(&format!(
+        psql_scalar(&format!(
             "SELECT cancelled_at IS NOT NULL FROM schedule WHERE id = '{a}'"
         ))?,
         "t"
     );
     assert_eq!(
-        db(&format!(
+        psql_scalar(&format!(
             "SELECT count(*) FROM role WHERE name LIKE 'schedule-invoke-{a}-%'"
         ))?,
         "0",
@@ -163,7 +210,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     // From ANOTHER conversation, C is not cancellable and looks unknown.
     let refused = adapter.say(
         USER,
-        "conv-life-2",
+        CONVERSATIONS[1],
         &format!("CALL_TOOL:kubeclaw/cancel_schedule:{{\"schedule_id\":\"{c}\"}}"),
         "life-cancel-c-wrong-conv",
     )?;
@@ -172,7 +219,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         "{refused}"
     );
     assert_eq!(
-        db(&format!(
+        psql_scalar(&format!(
             "SELECT cancelled_at IS NULL FROM schedule WHERE id = '{c}'"
         ))?,
         "t",
@@ -182,9 +229,9 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     // Wait past the fire time: B (positive control) fires, A does not.
     let deadline = Instant::now()
         + (fire_at - chrono::Utc::now()).to_std().unwrap_or_default()
-        + Duration::from_secs(90);
+        + CONTROL_GRACE;
     loop {
-        if db(&format!(
+        if psql_scalar(&format!(
             "SELECT last_turn_id IS NOT NULL FROM schedule WHERE id = '{b}'"
         ))? == "t"
         {
@@ -193,17 +240,20 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         if Instant::now() >= deadline {
             bail!("the control schedule B never fired within the budget; the 'A did not fire' assertion would be vacuous");
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(POLL_INTERVAL);
     }
+    // A shares B's fire time; give a regressed A one more scheduler tick to
+    // show itself so "never fired" cannot pass merely by being checked first.
+    std::thread::sleep(POST_CONTROL_SETTLE);
     assert_eq!(
-        db(&format!(
+        psql_scalar(&format!(
             "SELECT last_turn_id IS NULL FROM schedule WHERE id = '{a}'"
         ))?,
         "t",
         "the cancelled schedule never fired"
     );
     assert_eq!(
-        db(&format!(
+        psql_scalar(&format!(
             "SELECT failed_reason IS NULL FROM schedule WHERE id = '{a}'"
         ))?,
         "t",
@@ -219,25 +269,27 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         USER,
         "--include-cancelled",
     ])?;
-    let status_of = |id: &str| -> String {
-        all["schedules"]
-            .as_array()
-            .unwrap()
+    let all_rows = all["schedules"]
+        .as_array()
+        .with_context(|| format!("admin list has no schedules array: {all}"))?;
+    let status_of = |id: &str| -> Result<String> {
+        let row = all_rows
             .iter()
             .find(|s| s["id"] == id)
-            .unwrap_or_else(|| panic!("{id} missing from the admin list: {all}"))["status"]
+            .with_context(|| format!("{id} missing from the admin list: {all}"))?;
+        Ok(row["status"]
             .as_str()
-            .unwrap()
-            .to_string()
+            .with_context(|| format!("{id} has no string status: {row}"))?
+            .to_string())
     };
-    assert_eq!(status_of(&a), "cancelled");
-    assert_eq!(status_of(&b), "active");
-    assert_eq!(status_of(&c), "active");
+    assert_eq!(status_of(&a)?, "cancelled");
+    assert_eq!(status_of(&b)?, "active");
+    assert_eq!(status_of(&c)?, "active");
     let live = admin.json(&["schedule", "list", "--principal", USER])?;
     assert!(
         !live["schedules"]
             .as_array()
-            .unwrap()
+            .with_context(|| format!("admin list has no schedules array: {live}"))?
             .iter()
             .any(|s| s["id"] == a.as_str()),
         "cancelled hidden by default"
@@ -248,7 +300,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     let second = admin.json(&["schedule", "cancel", &c])?;
     assert_eq!(second["already_cancelled"], true);
     assert_eq!(
-        db(&format!(
+        psql_scalar(&format!(
             "SELECT cancelled_by LIKE 'admin:%' FROM schedule WHERE id = '{c}'"
         ))?,
         "t",
