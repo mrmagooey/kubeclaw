@@ -78,9 +78,16 @@ fn run(workspace: &str) -> CallToolResult {
     }
 }
 
+// TEST-ONLY override of where the identity file is read from (unit tests; the Job always
+// mounts the default path).
 const IDENTITY_FILE_ENV: &str = "KUBECLAW_IDENTITY_FILE";
 const DEFAULT_IDENTITY_FILE: &str = "/var/run/kubeclaw/identity";
 
+/// !!! TEST VEHICLE ONLY. NEVER echo an identity token into a tool result. !!!
+/// The result flows into model context and conversation history, and the token is
+/// replayable until `exp`. Real tools must consume the file and return only DERIVED data.
+/// This vehicle does it solely so the e2e test can verify signature, `aud` and `exp`.
+///
 /// Spec §8: the identity file's raw contents (the e2e test verifies the signature, `aud` and
 /// `exp` itself), or an explicit absence marker: an absent file is not an error, it is exactly
 /// what an undeclared tool is supposed to see.

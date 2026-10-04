@@ -247,6 +247,7 @@ fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<
                 "isError": false,
             }))
         }
+        // Returns the verified claims only, never the token itself.
         "whoami" => Ok(json!({
             "content": [{"type": "text", "text": claims.to_string()}],
             "isError": false,

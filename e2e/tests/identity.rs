@@ -1077,6 +1077,7 @@ fn claims_follow_the_channels_trust_level_and_the_manifest_declaration() -> Resu
     let ring = broker_and_coordinator();
     let pid = std::process::id();
     let cred_path = std::env::temp_dir().join(format!("kubeclaw-e2e-claims-cred-{pid}"));
+    // Channels/manifests this test seeds and leaves behind are reset by the next re-seed.
     let _cleanup = ClaimsCleanup(cred_path.clone());
     psql_scalar(
         "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
@@ -1102,7 +1103,7 @@ fn claims_follow_the_channels_trust_level_and_the_manifest_declaration() -> Resu
     )?;
     psql_scalar("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'web'")?;
     // A long timeout so the identity file's exp (timeout + 15 s) outlives the test's own checks.
-    psql_scalar("UPDATE tool_manifest SET timeout_seconds = 300 WHERE name IN ('identity_probe', 'identity_probe_plain')")?;
+    psql_scalar("UPDATE tool_manifest SET timeout_seconds = 120 WHERE name IN ('identity_probe', 'identity_probe_plain')")?;
     let session = start_oidc_web_session(&channel_credential, &format!("conv-claims-{pid}"))?;
 
     // First message: JIT-provisions the identity and runs `reconcile_groups` for this login's `groups: ["authors"]`.

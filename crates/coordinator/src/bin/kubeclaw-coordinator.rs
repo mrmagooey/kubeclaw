@@ -903,10 +903,19 @@ fn parse_identity_claims_override(spec: &str) -> anyhow::Result<(String, serde_j
     if !value.is_object() {
         anyhow::bail!("identity_claims for {name:?} must be a JSON object");
     }
-    let _: kubeclaw_store::registry::IdentityClaimsDecl = serde_json::from_value(value.clone())
+    let decl: kubeclaw_store::registry::IdentityClaimsDecl = serde_json::from_value(value.clone())
         .with_context(|| {
             format!("identity_claims for {name:?} does not match the declaration shape")
         })?;
+    // Parity with the admin put's semantic check (`admin::validation::identity_claims_errors`,
+    // spec §4.5; that module is private to the library): a `groups` filter with neither
+    // key is refused, so the seed cannot store a declaration the admin route would reject.
+    if let Some(kubeclaw_store::registry::GroupsDecl::Filter(f)) = &decl.groups {
+        anyhow::ensure!(
+            f.prefixes.is_some() || f.sources.is_some(),
+            "identity_claims.groups for {name:?} is an object with neither prefixes nor sources; use true for an unfiltered declaration"
+        );
+    }
     Ok((name.to_string(), value))
 }
 
@@ -1576,6 +1585,14 @@ mod tests {
         assert!(
             parse_identity_claims_override(r#"echo:{"displayname":true}"#).is_err(),
             "unknown claim"
+        );
+        assert!(
+            parse_identity_claims_override(r#"echo:{"groups":{}}"#).is_err(),
+            "a groups filter with neither key is refused, as the admin put refuses it"
+        );
+        assert!(
+            parse_identity_claims_override(r#"echo:{"groups":true}"#).is_ok(),
+            "control"
         );
     }
 

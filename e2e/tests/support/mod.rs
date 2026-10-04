@@ -2308,8 +2308,11 @@ pub fn start_oidc_web_session(
     let web = PortForward::start("channel-web", 8080)?;
     let dex_base = format!("http://127.0.0.1:{}", dex.local_port);
     let web_base = format!("http://127.0.0.1:{}", web.local_port);
+    // 90 s, matching the unverified half's client: a tool-Job turn outlasts reqwest's 30 s default.
+    // Only this session's client; other OIDC tests build their own and are unaffected.
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(90))
         .build()?;
     let id_token = login_via_dex(&client, &dex_base, &web_base, conversation)
         .context("driving the OIDC Authorization Code + PKCE flow against the real Dex")?;
