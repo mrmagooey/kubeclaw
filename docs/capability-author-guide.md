@@ -236,10 +236,114 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
 - **Claims you get:** `principal` (the charged principal's UUID; that principal's username is the
   user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
-  through `/mcp` from a service-mode caller.
+  through `/mcp` from a service-mode caller. A token may also carry the optional principal
+  claims of section 5c.
 - **Rotation.** On any verification failure (typically an unknown `kid`
   after the broker rotated keys), refresh the key set once and retry once
   before rejecting. A token that still fails against fresh keys is rejected.
+
+## 5c. Principal claims: who is the user?
+
+Authority: `docs/specs/2026-10-04-v2-principal-claims.md`. The identity token of section 5b
+can carry the charged principal's username, email and group memberships, and whether the
+channel verified them. There is no lookup API: the token is the only channel, so there is
+nothing to call out of band and nothing to authenticate to.
+
+### Declare what you need
+
+Add the optional `identity_claims` property to your tool or capability manifest (absent
+means nothing is declared; a hook capability declares it like any capability):
+
+```json
+"identity_claims": {
+  "username": true,
+  "email": true,
+  "groups": { "prefixes": ["team-"], "sources": ["local", "oidc:*"] }
+}
+```
+
+- `username`, `email`: booleans.
+- `groups`: `true` (every membership), `false` (same as absent) or an object with `prefixes`
+  (the group name must start with one of them) and/or `sources` (the membership's source must
+  equal one of them; `oidc:*` matches any `oidc:` source). An object with neither key is
+  refused: use `true`. Matching is case-sensitive and byte-wise.
+- Not declarable: status (a disabled user never gets a token) and a display name (not stored).
+- Declare the least you need. `groups: true` makes the admin `put` return a warning
+  (`identity_claims.groups is unfiltered; principals in many groups may exceed the token budget`)
+  because a user in many groups can exceed the token budget (below). Declaring or widening goes
+  through the same admin `put` and grants as `uses`; a widening is logged as an audit line.
+
+### What you receive
+
+| Claim | Type | Meaning |
+|---|---|---|
+| `channel_verified` | boolean | Present on every capability, hook and gateway-callee call token that has a channel, and on the tool-Job file when the Job has one (absent in service mode and on tool-listing tokens, which carry no claims). `true` iff the channel's manifest verification is not `none`. Present even if you declared nothing. |
+| `username` | string | The user's username (`svc:<capability>` for a service principal). |
+| `email` | string or `null` | `null` means you declared it and the user has no email on record. |
+| `groups` | array of `{name, source}` | Sorted by `(name, source)`; `[]` means you declared it and nothing matched. |
+
+Three states are distinct and a verifier must keep them so: **absent** (not declared, or not
+disclosed) versus **`[]` / `null`** (declared, nothing to report). In Rust,
+`IdentityClaims` is `#[non_exhaustive]` with `channel_verified: Option<bool>`,
+`username: Option<String>`, `email: Option<Option<String>>` and
+`groups: Option<Vec<GroupClaim>>`, where `GroupClaim { name, source }`.
+
+### Unverified channels disclose nothing (D4)
+
+When `channel_verified` is `false` you receive ONLY `channel_verified: false`: no username, no
+email, no groups, whatever you declared. Never authorize on a missing claim as if it were an
+empty one: a missing `groups` on an unverified channel does NOT mean "the user is in no
+groups". Check `channel_verified` first and refuse or degrade.
+
+### How far to trust a group
+
+`source` says who asserted the membership: `local` means a KubeClaw administrator created
+it, `oidc:<issuer>` means that identity provider asserted it. A group is exactly as
+trustworthy as its creator: an administrator can create a `local` group with any name
+(including one that looks like an IdP group), which is why `source` is part of the claim.
+Filter on `source` when the name alone would be ambiguous.
+
+### Freshness (all the bounds in one place)
+
+- Local groups, `username`, `email` and suspension take effect for every token minted after the
+  change. A token already minted stays valid until its `exp`: at most 60 s for capability and
+  hook calls, at most 35 s for gateway callees.
+- IdP groups (`oidc:<issuer>`) are as fresh as the last reconciliation: each OIDC login and each
+  verified inbound message carrying an OIDC JWT. A removal at the IdP is not visible until
+  then, and scheduled or background turns use the last reconciled state, which can be older
+  than the user's last interaction.
+- The tool-Job file is valid for the Job's lifetime (at most `timeout_seconds` + 15 s) and its
+  claims are as of Job creation: a user suspended mid-Job keeps valid claims until `exp`.
+- Never cache claims beyond `exp`, and never across calls: the next call is the next truth.
+
+### The tool-Job file
+
+A tool that declares `identity_claims` finds its token at `/var/run/kubeclaw/identity`
+(read-only file beside `token` and `delegation`; a tool with no declaration has no such
+file). It is an identity token with `aud` = `tool:<name>` (the literal prefix `tool:` plus the
+tool's registered name) and `exp` = `timeout_seconds` + 15 s. A downstream service that
+verifies it with the broker's `GET /keys` must check `aud` itself, and must expect exactly
+`tool:<name>`: the audience check is the replay defence. The prefix exists because names are
+unique per kind only; a same-named capability expects the bare name and therefore rejects a
+tool's file token.
+
+### The budget
+
+The whole encoded token must fit `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES` (default 4096; common
+proxies cap total request headers at about 8 KiB and the token shares that budget). A typical
+token (a user with 10 groups, username, email and groups declared) is 1419 bytes. If a token
+would exceed the budget that ONE call fails with the error code `identity_claims_too_large`;
+nothing is ever truncated. What the model sees: `capability tool <x> could not be called:
+identity_claims_too_large` for a capability call, `tool <x> could not be run:
+identity_claims_too_large` for a tool Job (no Job is created), and a JSON-RPC `isError` result
+with the text `identity_claims_too_large` for a gateway callee reached through `/mcp`. A hook
+follows its own fail-open or fail-closed posture. Narrow the filter before asking an operator
+to raise the budget.
+
+The verified examples are `reference/capability-echo` (`whoami` returns the claims it
+received) and `reference/tool-workspace-read` (returns the raw identity file so the e2e test can verify it).
+Both are test vehicles: a real tool consumes the file and returns only derived data, never the
+token itself, because a tool result flows into model context and the token is replayable until `exp`.
 
 ## 6. What to expect
 
