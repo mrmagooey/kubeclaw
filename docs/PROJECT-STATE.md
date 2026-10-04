@@ -1573,6 +1573,22 @@ against a real Conduit homeserver:
      B's declared `uses` intersected with svc:A's grants, until svc:A's epoch
      is bumped (`capability service-token rotate`). Follow-up: cap the child
      TTL in service mode.
+128. **Session-guard tests don't drive the real panic/abort path.** The
+     channel `SessionGuard` (coordinator `channel/mod.rs`) is tested by
+     building the guard by hand; only the normal-exit path is covered
+     through `handle_connection_body` (channel_service). Follow-up: a test
+     that panics/aborts inside the real function.
+129. **A poisoned registry mutex aborts during unwind.** `disconnect` (called
+     from the guard's `Drop`) uses `lock().unwrap()`; if another task already
+     poisoned the `ConnectionRegistry` mutex, a panicking session aborts the
+     process. Pre-existing hazard class. Follow-up: `into_inner()` on poison.
+130. **Routing never falls back to an older live session.** If the newest
+     session for an instance is revoked or disconnects while an older valid
+     one is still connected, replies buffer until the next attach (then
+     redeliver). Documented; acceptable while adapters reconnect promptly.
+131. **No per-instance upload quota (restates risk 84).** A channel
+     credential can upload unbounded distinct blobs (5 MiB each); a re-upload
+     of identical bytes now also refreshes the blob's GC clock.
 
 #### Follow-up wave before merge (groups A, B, C)
 
@@ -2215,24 +2231,27 @@ altogether.
   load past 20 and crash the e2e cluster's apiserver (etcd I/O starvation).
   **Check `/proc/loadavg` and `pgrep -cf rustc` before believing any e2e
   timing failure.** Never tune product timeouts to fit it.
-- **Docker/testcontainers**: these suites start a Postgres container *per
-  test*. Under load they leak and stall. `WaitContainer(StartupTimeout)` and
-  `CreateContainer(RequestTimeoutError)` mean exhaustion, not a defect. Clear
-  only stuck ones:
-  `docker rm -f $(docker ps -aq --filter status=created --filter ancestor=postgres:11-alpine)`.
-  **They also leak on `TaskStop`** — killing a `cargo test` run skips
-  testcontainers' `Drop`, so every Postgres it had started stays up forever.
-  Six leaked that way in one session, on top of five surviving from two days
-  earlier, and together they pushed the host into I/O starvation that read as
-  test failures. After stopping any test run, sweep with
-  `docker rm -f $(docker ps -aq --filter ancestor=postgres:11-alpine)` —
-  ancestor-filtered, so the minikube node survives.
+- **Postgres in workspace tests**: `kubeclaw-test-support` starts ONE
+  postgres:16-alpine per test-binary process and gives each test a database
+  cloned from a migrated template (`fresh_db()`); a guard test forbids
+  per-test testcontainers. Containers are removed at exit and orphans from
+  killed runs are reaped on the next start (labels
+  `kubeclaw.test-support.pid`/`…ns`), so a `TaskStop` no longer leaks for
+  long. Server-wide views (pg_locks, pg_stat_activity, roles) are shared
+  between tests in a binary — scope such queries to `current_database()`.
+  Workspace run: ~26-33 min (was 86).
   **Never `docker rm -f $(docker ps -aq)`** — that kills the minikube node
   (done once; the cluster had to be restarted).
-  *Sharing one container per test binary is the real fix and is unstarted.*
 - **E2E cluster**: minikube profile `kubeclaw-v2`, namespace `kubeclaw-e2e`.
-  `e2e/cluster-up.sh` recreates the profile and takes ~30 minutes — don't run
-  it to fix a transient failure. Use `--test-threads=1` for e2e. **The test
+  `e2e/cluster-up.sh` recreates the profile (~16 min; images come from
+  `e2e/build-images.sh` on the host daemon, whose BuildKit cache survives
+  the profile delete — an unchanged tree needs <1 min of image work, a
+  first build ~25 min). To pick up code changes without a bring-up:
+  `e2e/build-images.sh && e2e/build-images.sh --load-only kubeclaw-v2`, then
+  restart the affected Deployments. `cluster-up.sh` writes checkout-local
+  state (e.g. `e2e/.ergo-tls/`): run the e2e tests from the checkout that
+  brought the cluster up, or the IRC suite fails. Don't run cluster-up
+  to fix a transient failure. Use `--test-threads=1` for e2e. **The test
   phase can be re-run on its own** against an already-up cluster
   (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by
   design, so a killed test phase does not cost you another bring-up.
