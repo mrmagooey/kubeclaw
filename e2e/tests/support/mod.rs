@@ -2325,3 +2325,105 @@ pub fn start_oidc_web_session(
         _web: web,
     })
 }
+
+/// The shared signing key + broker + coordinator bring-up, once per test binary.
+pub fn shared_ring() -> &'static KeyRing {
+    static RING: std::sync::OnceLock<KeyRing> = std::sync::OnceLock::new();
+    RING.get_or_init(|| {
+        bring_up_broker_and_coordinator()
+            .expect("bring up the shared signing key, broker and coordinator")
+    })
+}
+
+/// Writes a channel credential to a process-unique temp file (the older e2e
+/// files each carry a private copy of this; new files use this one).
+pub fn write_temp_credential(name: &str, credential: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "kubeclaw-e2e-credential-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::write(&path, credential).expect("failed to write channel credential temp file");
+    path
+}
+
+impl ChannelHttpProcess {
+    /// POSTs one message and returns the final SSE event's `text`.
+    pub fn say(
+        &self,
+        user: &str,
+        conversation: &str,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Result<String> {
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("http://{}/message", self.http_addr))
+            .json(&serde_json::json!({
+                "user": user,
+                "conversation": conversation,
+                "text": text,
+                "idempotency_key": idempotency_key,
+            }))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .with_context(|| format!("POST /message ({idempotency_key}) failed"))?;
+        final_text(resp)
+    }
+}
+
+/// A logged-in `kubeclaw-admin` session against the deployed coordinator: an
+/// idempotent re-seed of a local admin, a port-forward to the admin port and a
+/// real `kubeclaw-admin login`. Port-forwards live as long as this value.
+pub struct AdminSession {
+    pub addr: String,
+    pub binary: std::path::PathBuf,
+    pub token: String,
+    _admin_pf: PortForward,
+    _pg_pf: PortForward,
+}
+
+pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+    // Same idempotent-rerun convention as the existing copies (tunnel.rs):
+    // a prior run may have left this user behind; a failed DELETE is not fatal.
+    let _ = psql_scalar(&format!(
+        r#"DELETE FROM "user" WHERE username = '{username}'"#
+    ));
+    seed_local_admin(&database_url, username, password)?;
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let binary = admin_cli_binary()?;
+    let (ok, token, stderr) = run_admin_cli(
+        &binary,
+        &addr,
+        &["login", "--username", username, "--password-stdin"],
+        Some(&format!("{password}\n")),
+    )?;
+    if !ok {
+        bail!("kubeclaw-admin login failed: {stderr}");
+    }
+    Ok(AdminSession {
+        addr,
+        binary,
+        token,
+        _admin_pf: admin_pf,
+        _pg_pf: pg_pf,
+    })
+}
+
+impl AdminSession {
+    /// Runs `kubeclaw-admin <args> --token <token>` and parses stdout as JSON.
+    pub fn json(&self, args: &[&str]) -> Result<serde_json::Value> {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--token", &self.token]);
+        let (ok, out, err) = run_admin_cli(&self.binary, &self.addr, &full, None)?;
+        if !ok {
+            bail!("kubeclaw-admin {args:?} failed: {err}");
+        }
+        serde_json::from_str(&out)
+            .with_context(|| format!("kubeclaw-admin {args:?} stdout was not JSON: {out}"))
+    }
+}
