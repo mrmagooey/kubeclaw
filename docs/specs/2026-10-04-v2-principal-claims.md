@@ -334,7 +334,10 @@ verified claims. Vehicles only — no product logic.
   different sources for different users, and reconcile provenance.
 - **C3 (§4.3): `channel_verified` is attached to every claims-capable call
   token with a channel, declared or not** (D3 literally); attribute loading
-  and the disabled check run only when something is declared.
+  and the disabled check run only when something is declared. This supersedes
+  D9's "a disabled user gets no token": a disabled user's in-flight turn still gets
+  a flag-only token (`channel_verified` only) for an undeclared capability/hook;
+  never a token that carries claims.
 
 ## 11. Out of scope
 

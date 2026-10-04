@@ -1658,7 +1658,8 @@ ids, and no Job (hence no broker token) is created.
      creation does one channel-verification read, plus one attribute read when claims are
      declared; a channel-manifest read failure therefore fails the call for EVERY capability,
      declared or not (fail closed). Measured: a typical 10-group token is 1419 bytes against the
-     4096 default.
+     4096 default. A disabled user never gets a claim-carrying token, but an undeclared
+     capability/hook still receives the flag-only token (spec §12 C3).
      Follow-up: none, accepted by design: fresh reads are what keep the freshness bounds
      short; a cache would be the change to revisit if load demands it.
 

@@ -313,17 +313,8 @@ pub async fn visible_tool_list(
     Ok(visible)
 }
 
-/// Pass 1 of step 6's capability handling: for every `capability_manifest`
-/// row the principal is authorized for (`capability:<name>`, never a
-/// per-tool grant), list its tools and qualify each name
-/// (`<capability>__<tool>`). An unreachable or erroring capability is
-/// logged and skipped -- fail open, per architecture §7.2; it must not fail
-/// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
-/// (Task 5's job), hidden from the model here exactly as they are for the
-/// registry.
-/// The identity token for a tool LISTING (spec D7): the principal and the pinned
-/// context only. Deliberately claim-free, not even `channel_verified`: it keeps
-/// `KeyRing::mint_identity` (spec §4.2/§4.3), the claim-free mint.
+/// Claim-free listing token (spec D7): the principal and pinned context only, minted
+/// via `KeyRing::mint_identity`, not even `channel_verified`.
 fn listing_identity(
     keyring: &KeyRing,
     ctx: &TurnContext,
@@ -348,6 +339,14 @@ fn listing_identity(
 /// turn N times slower before the LLM is even reached.
 const CAPABILITY_LISTING_BUDGET: Duration = Duration::from_secs(10);
 
+/// Pass 1 of step 6's capability handling: for every `capability_manifest`
+/// row the principal is authorized for (`capability:<name>`, never a
+/// per-tool grant), list its tools and qualify each name
+/// (`<capability>__<tool>`). An unreachable or erroring capability is
+/// logged and skipped -- fail open, per architecture §7.2; it must not fail
+/// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
+/// (Task 5's job), hidden from the model here exactly as they are for the
+/// registry.
 async fn visible_capability_tools(
     pool: &sqlx::PgPool,
     policy: &dyn PolicyEngine,

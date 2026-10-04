@@ -110,6 +110,7 @@ pub fn identity_claims_errors(decl: Option<&IdentityClaimsDecl>) -> Vec<String> 
 
 /// One filter dimension is wider when it was removed (absent = unrestricted) or
 /// gained an element the old set did not have. A dimension ADDED is narrower.
+/// Deliberately conservative: a replaced prefix counts as widened.
 fn dimension_wider(
     old: &Option<std::collections::BTreeSet<String>>,
     new: &Option<std::collections::BTreeSet<String>>,

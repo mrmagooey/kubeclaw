@@ -508,19 +508,13 @@ async fn tools_call(
                 is_error_result(kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE),
             ));
         }
-        Err(ClaimsMintError::PrincipalUnavailable) => {
-            return Err(refuse(
-                state,
-                principal,
-                &claims.via,
-                &resource,
-                Reason::PrincipalDisabled,
-            )
-            .await);
-        }
         Err(e) => {
+            let reason = mint_failure_reason(&e);
+            if reason == Reason::PrincipalDisabled {
+                return Err(refuse(state, principal, &claims.via, &resource, reason).await);
+            }
             tracing::error!(error = %e, capability = ?y, "minting the callee identity failed (fail closed)");
-            return Err(Reason::Internal);
+            return Err(reason);
         }
     };
     let delegation = if cap.uses.is_empty() {
@@ -559,6 +553,16 @@ async fn tools_call(
     Ok(jsonrpc_result(req.id, value))
 }
 
+/// The refusal for a callee-identity mint that did not produce a token (`TooLarge` is handled
+/// before this): a principal that is no longer active is the audited `PrincipalDisabled`
+/// refusal, anything else fails closed as `Internal`.
+fn mint_failure_reason(e: &ClaimsMintError) -> Reason {
+    match e {
+        ClaimsMintError::PrincipalUnavailable => Reason::PrincipalDisabled,
+        _ => Reason::Internal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +594,21 @@ mod tests {
         assert_eq!(token_exp(&format!("h.{payload}.s")), Some(1234567890));
         assert_eq!(token_exp("not-a-jwt"), None);
         assert_eq!(token_exp("h.!!!.s"), None);
+    }
+
+    #[test]
+    fn a_principal_unavailable_mint_maps_to_the_audited_principal_disabled_refusal() {
+        // `authorize()` rejects a disabled principal first, so this arm is unreachable end to
+        // end; the mapping is pinned directly.
+        assert_eq!(
+            mint_failure_reason(&ClaimsMintError::PrincipalUnavailable),
+            Reason::PrincipalDisabled
+        );
+        assert_eq!(
+            mint_failure_reason(&ClaimsMintError::Internal(anyhow::anyhow!("x"))),
+            Reason::Internal,
+            "control: other failures stay Internal"
+        );
     }
 
     fn state() -> GatewayState {

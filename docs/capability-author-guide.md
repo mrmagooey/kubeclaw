@@ -280,7 +280,7 @@ unknown key under it is rejected at `put`.
   (the group name must start with one of them) and/or `sources` (the membership's source must
   equal one of them; `oidc:*` matches any `oidc:` source). An object with neither key is
   refused: use `true`. Matching is case-sensitive and byte-wise.
-- Not declarable: status (a disabled user never gets a token) and a display name (not stored).
+- Not declarable: status (a disabled user never gets a token that carries claims; a workload that declares nothing still receives the flag-only token) and a display name (not stored).
 - Declare the least you need. `groups: true` makes the admin `put` return a warning
   (`identity_claims.groups is unfiltered; principals in many groups may exceed the token budget`)
   because a user in many groups can exceed the token budget (below). Declaring or widening goes

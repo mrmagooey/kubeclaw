@@ -729,6 +729,67 @@ async fn a_hook_mint_failure_follows_the_hook_kinds_posture() {
     .is_ok());
 }
 
+/// Spec §12 C1: an unresolvable channel instance fails the hook mint closed (no claim-free
+/// fallback); the hook kind's own posture then decides: fail-open skips, fail-closed aborts.
+#[tokio::test]
+async fn an_unresolvable_channel_follows_the_hook_kinds_posture_and_never_mints_claim_free() {
+    let w = world("oidc_jwt").await;
+    let u = user(
+        &w.pool,
+        "ursula",
+        Some("ursula@example.com"),
+        "chan-ic",
+        &["pre", "att"],
+        &[],
+    )
+    .await;
+    let decl = Some(serde_json::json!({"email": true}));
+    register_capability(&w.pool, "pre", &["kubeclaw/on_turn_pre"], decl.clone()).await;
+    register_capability(&w.pool, "att", &["kubeclaw/on_attachment"], decl).await;
+    let d = deps(&w, vec![], DEFAULT_IDENTITY_TOKEN_MAX_BYTES);
+    let c = ctx(&w, u, "t1", "turn-1").await;
+    // positive control: channel present -> both hooks run and receive claims
+    assert_eq!(
+        run_hooks(&d, &c, HookKind::OnTurnPre, serde_json::json!({}))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(run_hooks(&d, &c, HookKind::OnAttachment, serde_json::json!({}))
+        .await
+        .is_ok());
+    assert_eq!(
+        call_claims(&w, "pre", "kubeclaw/on_turn_pre")[0].email,
+        Some(Some("ursula@example.com".to_string()))
+    );
+    assert_eq!(call_claims(&w, "att", "kubeclaw/on_attachment").len(), 1);
+    let before = w.fake.calls().len();
+
+    // the channel instance is deleted mid-turn; its role grants (keyed by id, no FK) remain, so
+    // the hooks are still authorized and only the mint's channel lookup fails
+    sqlx::query("DELETE FROM channel_instance WHERE id = 'chan-ic'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let gone = &c;
+    // fail-open kind: skipped, the turn completes, nothing dialled
+    let out = run_hooks(&d, gone, HookKind::OnTurnPre, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(out.is_empty(), "the fail-open hook was skipped");
+    // fail-closed kind: aborts
+    let err = run_hooks(&d, gone, HookKind::OnAttachment, serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("minting identity failed"), "{err}");
+    assert_eq!(
+        w.fake.calls().len(),
+        before,
+        "no claim-free token was minted and dialled"
+    );
+}
+
 /// Review Focus 4: a new declaration and a new membership apply to the NEXT turn.
 #[tokio::test]
 async fn a_new_declaration_and_new_membership_apply_to_the_next_turn() {
