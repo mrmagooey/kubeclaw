@@ -14,6 +14,9 @@ use anyhow::{bail, Context, Result};
 use support::*;
 
 const USER: &str = "sched-life-user";
+/// The channel-native identity the fixture links to `USER` (fixed by
+/// `seed-e2e-fixture`); `/message` must send this, not the principal's username.
+const NATIVE_USER: &str = "e2e-user";
 const CHANNEL: &str = "sched-life-http";
 /// The conversations the test chats from (the cleanup sweep's scope).
 const CONVERSATIONS: [&str; 2] = ["conv-life-1", "conv-life-2"];
@@ -51,12 +54,12 @@ fn create(
     args: &str,
 ) -> Result<String> {
     let reply = adapter.say(
-        USER,
+        NATIVE_USER,
         conversation,
         &format!("CALL_TOOL:kubeclaw/schedule_turn:{args}"),
         key,
     )?;
-    let v = first_json_object(&reply)?;
+    let v = first_json_object(&reply).with_context(|| format!("schedule_turn reply: {reply:?}"))?;
     match v["schedule_id"].as_str() {
         Some(id) => Ok(id.to_string()),
         None => bail!("no schedule_id in the schedule_turn reply: {reply}"),
@@ -165,7 +168,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
 
     // List: all three, active.
     let listed = adapter.say(
-        USER,
+        NATIVE_USER,
         CONVERSATIONS[0],
         "CALL_TOOL:kubeclaw/list_schedules:{}",
         "life-list-1",
@@ -184,7 +187,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
 
     // Cancel A from its own conversation.
     let cancelled = adapter.say(
-        USER,
+        NATIVE_USER,
         CONVERSATIONS[0],
         &format!("CALL_TOOL:kubeclaw/cancel_schedule:{{\"schedule_id\":\"{a}\"}}"),
         "life-cancel-a",
@@ -209,7 +212,7 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
 
     // From ANOTHER conversation, C is not cancellable and looks unknown.
     let refused = adapter.say(
-        USER,
+        NATIVE_USER,
         CONVERSATIONS[1],
         &format!("CALL_TOOL:kubeclaw/cancel_schedule:{{\"schedule_id\":\"{c}\"}}"),
         "life-cancel-c-wrong-conv",
