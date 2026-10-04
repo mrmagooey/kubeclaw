@@ -1687,6 +1687,12 @@ ids, and no Job (hence no broker token) is created.
 141. **A fire-time deny racing a cancel leaves one `authz_audit` deny row** written by `authorize()`
      itself, with no failure recorded on the schedule.
      Follow-up: none, accepted by design: the audit row is truthful about the deny.
+142. **Built-in tool errors reach the model as raw error text** (e.g. sqlx messages). They are now
+     logged at `warn` (tool, principal, error) but not sanitised.
+     Follow-up: a typed `ToolError { UserFacing(String), Internal(anyhow) }` so user-facing texts (e.g.
+     `no such schedule in this conversation`, invalid-arguments messages) stay visible while internal
+     errors become an opaque message; touches `schedule_turn`, `read_message` and the schedule
+     lifecycle built-ins.
 
 ---
 

@@ -381,10 +381,20 @@ async fn run_one_tool_call(
     match &tool.source {
         ToolSource::Builtin(b) => match b.call(ctx, arguments, meta).await {
             Ok(v) => Ok(v),
-            Err(e) => Ok(serde_json::json!({
+            Err(e) => {
+                // The model still sees the raw text (accepted risk 142);
+                // log it so an internal error (e.g. sqlx) is not invisible.
+                tracing::warn!(
+                    error = ?e,
+                    tool = %name,
+                    principal = ?ctx.principal,
+                    "built-in tool call failed"
+                );
+                Ok(serde_json::json!({
                 "content": [{"type": "text", "text": format!("{e}")}],
                 "isError": true,
-            })),
+                }))
+            }
         },
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
