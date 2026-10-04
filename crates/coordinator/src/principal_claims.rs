@@ -92,6 +92,9 @@ pub enum ClaimsMintError {
     TooLarge(IdentityClaimsTooLarge),
     /// Channel lookup, attribute read or signing failed: no token, and
     /// NEVER a fallback to "verified".
+    ///
+    /// Context strings attached to this error must NEVER embed a claim value (it is logged
+    /// and displayed).
     Internal(anyhow::Error),
 }
 
@@ -134,12 +137,23 @@ pub struct MintedIdentity {
     pub claim_names: Vec<&'static str>,
 }
 
+/// Where the mint happens. An explicit type rather than an empty-string sentinel: the
+/// service-mode path skips D4 suppression, so it must be unreachable by a bug that merely
+/// passes `""` for a channel (an `Option<&str>` would still let `Some("")` through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimsContext<'a> {
+    /// A service principal acting with no channel: no `channel_verified`, no D4 suppression.
+    Service,
+    /// A user call over this channel instance (must be non-empty).
+    Channel(&'a str),
+}
+
 pub struct WorkloadIdentityRequest<'a> {
     pub pool: &'a PgPool,
     pub keyring: &'a KeyRing,
     pub principal: PrincipalId,
-    /// Empty = service mode (no `channel_verified`).
-    pub channel_instance: &'a str,
+    /// Explicit: service mode never reads as a channel and a channel is never "empty".
+    pub context: ClaimsContext<'a>,
     pub conversation_ref: &'a str,
     pub audience: &'a str,
     pub decl: Option<&'a IdentityClaimsDecl>,
@@ -150,20 +164,25 @@ pub struct WorkloadIdentityRequest<'a> {
 }
 
 /// The one claim-carrying mint (spec §4.2). Reads the database on EVERY call (D9, never
-/// cached): the channel's verification when `channel_instance` is non-empty, and the
+/// cached): the channel's verification in `ClaimsContext::Channel`, and the
 /// principal's attributes only when the declaration is non-empty.
 pub async fn mint_workload_identity(
     req: WorkloadIdentityRequest<'_>,
 ) -> Result<MintedIdentity, ClaimsMintError> {
-    let channel_verified = if req.channel_instance.is_empty() {
-        None
-    } else {
-        let verified =
-            match kubeclaw_store::channel_verification(req.pool, req.channel_instance).await {
+    let (channel_instance, channel_verified) = match req.context {
+        ClaimsContext::Service => ("", None),
+        ClaimsContext::Channel("") => {
+            return Err(ClaimsMintError::Internal(anyhow::anyhow!(
+                "empty channel instance for a channel-context mint (refusing: not service mode)"
+            )))
+        }
+        ClaimsContext::Channel(id) => {
+            let verified = match kubeclaw_store::channel_verification(req.pool, id).await {
                 Ok(v) => !kubeclaw_policy::is_unverified(Some(v.as_db_str())),
                 Err(e) => return Err(ClaimsMintError::lookup(e)),
             };
-        Some(verified)
+            (id, Some(verified))
+        }
     };
     let declared = req.decl.filter(|d| !d.is_empty());
     let attrs = match declared {
@@ -184,7 +203,7 @@ pub async fn mint_workload_identity(
         .keyring
         .mint_identity_with(
             &req.principal.0.to_string(),
-            req.channel_instance,
+            channel_instance,
             req.conversation_ref,
             req.audience,
             &claims,

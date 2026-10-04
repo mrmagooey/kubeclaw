@@ -2,8 +2,8 @@
 //! service principal, unverified channel, lookup failure, budget, freshness bound.
 use kubeclaw_broker::{GroupClaim, IdentityClaims, KeyRing};
 use kubeclaw_coordinator::principal_claims::{
-    mint_workload_identity, ClaimsMintError, MintedIdentity, WorkloadIdentityRequest,
-    DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+    mint_workload_identity, ClaimsContext, ClaimsMintError, MintedIdentity,
+    WorkloadIdentityRequest, DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
 };
 use kubeclaw_store::registry::IdentityClaimsDecl;
 use kubeclaw_store::PrincipalId;
@@ -31,7 +31,11 @@ async fn mint(
         pool,
         keyring: ring,
         principal: PrincipalId(principal),
-        channel_instance: channel,
+        context: if channel.is_empty() {
+            ClaimsContext::Service
+        } else {
+            ClaimsContext::Channel(channel)
+        },
         conversation_ref: "conv-1",
         audience: "echo",
         decl: d,
@@ -537,4 +541,69 @@ async fn a_typical_token_with_ten_groups_is_far_below_the_default_budget() {
         m.claim_names,
         vec!["channel_verified", "username", "email", "groups"]
     );
+}
+
+/// The mint's classification must agree with the policy engine's channel lookup (same join,
+/// same `is_unverified`) for every verification method, so a new method cannot drift.
+#[tokio::test]
+async fn channel_verified_agrees_with_the_policy_engines_classification() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", None, "active").await;
+    for method in ["none", "oidc_jwt", "matrix_event", "signed_webhook"] {
+        let id = format!("c-{method}");
+        insert_channel(&pool, &id, method).await;
+        // `SqlPolicyEngine::load_channel_verification` is private; this is its exact query.
+        let v: Option<String> = sqlx::query_scalar(
+            "SELECT cm.verification FROM channel_instance ci JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
+        )
+        .bind(&id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let expected = !kubeclaw_policy::is_unverified(v.as_deref());
+        let m = mint(&pool, &ring, u, &id, None, 4096).await.unwrap();
+        assert_eq!(
+            verify(&ring, &m).channel_verified,
+            Some(expected),
+            "{method}"
+        );
+        assert_eq!(
+            expected,
+            method != "none",
+            "{method}: policy classification"
+        );
+    }
+}
+
+/// Fail closed: an empty channel is a bug, never service mode (which skips D4 suppression).
+#[tokio::test]
+async fn an_empty_channel_context_is_refused_not_treated_as_service_mode() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    let all = decl(serde_json::json!({"username": true, "email": true}));
+    for d in [Some(&all), None] {
+        let r = mint_workload_identity(WorkloadIdentityRequest {
+            pool: &pool,
+            keyring: &ring,
+            principal: PrincipalId(u),
+            context: ClaimsContext::Channel(""),
+            conversation_ref: "conv-1",
+            audience: "echo",
+            decl: d,
+            ttl: Duration::from_secs(60),
+            max_bytes: 4096,
+            workload: "capability:echo",
+        })
+        .await;
+        match r {
+            Err(ClaimsMintError::Internal(e)) => {
+                assert!(!format!("{e:#}").contains("a@example.com"))
+            }
+            other => panic!("expected Internal, got {other:?}"),
+        }
+    }
+    // positive control: genuine service mode for the same user is allowed
+    assert!(mint(&pool, &ring, u, "", Some(&all), 4096).await.is_ok());
 }
