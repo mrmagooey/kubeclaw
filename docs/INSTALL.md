@@ -624,6 +624,51 @@ none` channels is denied by default.
 
 Third-party authors: see `docs/capability-author-guide.md`.
 
+## Operating schedules (migration 0027)
+
+Schedules created by the model (`kubeclaw/schedule_turn`) can be listed and
+cancelled. Both admin verbs need `admin:schedules` (the bootstrap admin's
+`admin:*` already covers it; for a narrower role bind
+`{"verb":"admin","resource":"admin:schedules"}` with `kubeclaw-admin role put`).
+
+```bash
+kubeclaw-admin schedule list [--principal <username>] [--include-cancelled] [--limit 100] [--offset 0]
+kubeclaw-admin schedule cancel <schedule-id>
+```
+
+- `list` prints every field (payload and failure reason untruncated), newest
+  first. `status` is `active`, `failed` (with `failed_reason`) or `cancelled`;
+  cancelled wins over failed. `next_fire_at: null` means a one-shot that has
+  already run. Cancelled schedules are hidden unless `--include-cancelled`.
+  `--limit` is 1 to 500 (default 100), `--offset` is 0 or more (a bad value is
+  rejected with 400). Pagination: `has_more` in the body. An unknown
+  `--principal` username, or an unknown schedule id on `cancel`, prints
+  `not found` on stderr (HTTP 404) and exits non-zero.
+- `cancel` is a **soft delete** and idempotent (`already_cancelled: true` in the
+  body when it was already cancelled). It revokes the schedule's two invoke
+  roles, so a fire already in flight is refused and the schedule is **not**
+  marked failed. A turn that had already started still finishes and delivers.
+  A fire that races a cancel can still spend one `schedule_fire` quota token and
+  leave one allow row in the audit log; no further occurrence fires.
+- **This is the only way to cancel a schedule whose conversation or channel no
+  longer exists** (the model can cancel only schedules of its own conversation).
+- **Deleting a channel instance (409 "still referenced by a schedule").** Active
+  and *failed* schedules block the delete; cancelled ones do not. List with
+  `--principal`, cancel the schedules of that instance, retry the delete. The
+  cancelled rows stay in the database (harmless; they can never fire).
+- Cancelling refunds no quota: `schedule_create` is a rate limit (token
+  bucket), not an active-schedule count.
+- The model's tools are `kubeclaw/list_schedules` and `kubeclaw/cancel_schedule`;
+  grant `invoke tool:kubeclaw/list_schedules` / `tool:kubeclaw/cancel_schedule`
+  to a user **and** the channel's ceiling like any tool (an unverified channel
+  additionally needs the `unverified-ceiling` widened for each, see step 11).
+  Existing installs do not get them automatically. The model sees at most 50
+  schedules of its own conversation (live first, then cancelled; `truncated:
+  true` if more), payloads clipped to 500 characters; an id from another
+  conversation answers `no such schedule in this conversation`.
+- Audit: each admin cancel logs `admin schedule cancel` naming the operator, and
+  stores `cancelled_by = 'admin:<operator-uuid>'`.
+
 ## Open items carried from the design
 
 See `docs/PROJECT-STATE.md` §4 for the numbered accepted-risk entries.
