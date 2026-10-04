@@ -652,8 +652,9 @@ kubeclaw-admin schedule cancel <schedule-id>
   leave one allow row in the audit log; no further occurrence fires.
 - **This is the only way to cancel a schedule whose conversation or channel no
   longer exists** (the model can cancel only schedules of its own conversation).
-- **Deleting a channel instance (409 "still referenced by a schedule").** Active
-  and *failed* schedules block the delete; cancelled ones do not. List with
+- **Deleting a channel instance.** The server returns 409 Conflict (no body; the
+  CLI prints its generic `conflict`). Active and *failed* schedules block the
+  delete; cancelled ones do not. List with
   `--principal`, cancel the schedules of that instance, retry the delete. The
   cancelled rows stay in the database (harmless; they can never fire).
 - Cancelling refunds no quota: `schedule_create` is a rate limit (token
