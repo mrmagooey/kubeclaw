@@ -543,35 +543,50 @@ async fn a_typical_token_with_ten_groups_is_far_below_the_default_budget() {
     );
 }
 
-/// The mint's classification must agree with the policy engine's channel lookup (same join,
-/// same `is_unverified`) for every verification method, so a new method cannot drift.
+/// Drift guard between two consumers of the channel's verification method: the mint's
+/// `channel_verified` and `SqlPolicyEngine::authorize` (the unverified-ceiling cap). For each
+/// method, the principal and the channel ceiling both grant a resource that `unverified-ceiling`
+/// does not; `authorize` (its own query, no copied SQL) must deny exactly on `none`, and the
+/// mint's `channel_verified` must equal that allow/deny result. A new method treated differently
+/// by either side fails here.
 #[tokio::test]
-async fn channel_verified_agrees_with_the_policy_engines_classification() {
+async fn channel_verified_agrees_with_authorize_for_every_verification_method() {
+    use kubeclaw_policy::{
+        AuthzRequest, Decision, PolicyEngine, ResourceRef, SqlPolicyEngine, Verb,
+    };
+    use kubeclaw_store::ChannelInstanceId;
+    use kubeclaw_test_support::fixtures::grant_role;
     let (pool, _c) = kubeclaw_test_support::fresh_db().await;
     let ring = KeyRing::generate("k1");
+    let engine = SqlPolicyEngine::new(pool.clone());
     let u = insert_user(&pool, "alice", None, "active").await;
+    let resource = "tool:drift-guard";
+    grant_role(&pool, "user", &u.to_string(), resource).await;
     for method in ["none", "oidc_jwt", "matrix_event", "signed_webhook"] {
         let id = format!("c-{method}");
         insert_channel(&pool, &id, method).await;
-        // `SqlPolicyEngine::load_channel_verification` is private; this is its exact query.
-        let v: Option<String> = sqlx::query_scalar(
-            "SELECT cm.verification FROM channel_instance ci JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
-        )
-        .bind(&id)
-        .fetch_optional(&pool)
-        .await
-        .unwrap();
-        let expected = !kubeclaw_policy::is_unverified(v.as_deref());
+        grant_role(&pool, "channel_instance", &id, resource).await;
+        let decision = engine
+            .authorize(&AuthzRequest {
+                principal: PrincipalId(u),
+                verb: Verb::Invoke,
+                resource: ResourceRef(resource.to_string()),
+                channel: Some(ChannelInstanceId(id.clone())),
+                via: None,
+            })
+            .await
+            .unwrap();
+        let allowed = decision == Decision::Allow;
+        assert_eq!(
+            allowed,
+            method != "none",
+            "{method}: authorize decision {decision:?}"
+        );
         let m = mint(&pool, &ring, u, &id, None, 4096).await.unwrap();
         assert_eq!(
             verify(&ring, &m).channel_verified,
-            Some(expected),
+            Some(allowed),
             "{method}"
-        );
-        assert_eq!(
-            expected,
-            method != "none",
-            "{method}: policy classification"
         );
     }
 }
