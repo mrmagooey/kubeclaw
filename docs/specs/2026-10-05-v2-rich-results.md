@@ -83,9 +83,9 @@ scope.
 | R5 | **`send_end` signature.** One new parameter, `rich: OutboundRich { attachments: Vec<AttachmentRef>, consulted_links: Vec<Link> }`, carries both outbound extras (a second parameter for links would make every one of the other 11 sink implementations change twice). Error paths pass `OutboundRich::default()`. |
 | R6 | **Model-visible images are bounded too.** Images held in memory for the producing turn are capped at 10 MiB total and ≤ 10 per turn (the D7 numbers); an image over the cap is rendered as its text placeholder, exactly like a replayed image. |
 | R7 | **A result with `isError: true` delivers nothing**: no attachments, no links. Its user-audience blocks become the fixed `NOT_DELIVERED_ERROR_TEXT` placeholder for the model; its other blocks render as usual. |
-| R8 | **Feature gating lives in the sink.** `RegistryOutboundSink::send_end` reads the instance's declared `Features` at send time; an instance with no recorded features is treated as declaring none (fail closed — the opposite of `send_chunk`'s legacy default, which is unchanged). |
+| R8 | **Feature gating lives in the sink.** `RegistryOutboundSink::send_end` reads the instance's declared `Features` at send time; `unwrap_or_default()` on the instance's recorded features is DEFENSIVE ONLY: an instance with none has never attached, so `route_end` answers `UnknownInstance` and nothing is sent either way (the opposite of `send_chunk`'s legacy default, which is unchanged); a channel that registered with `features` absent decodes to all-false, which the (false, false) row of the gating test covers. |
 | R9 | **Empty content.** A result whose `content` array is empty renders as the fixed `EMPTY_RESULT_TEXT`; a `content` that is not an array renders as the fixed `MALFORMED_RESULT_TEXT` (replacing today's stringified JSON). |
-| R10 | **Link validation (no `url` crate).** `uri` ≤ 2048 bytes, no whitespace or control characters, prefix `http://` or `https://` (ASCII case-insensitive), a non-empty authority (the text up to the first `/`, `?` or `#`) that contains no `@` (userinfo is the classic display-deception trick). `title` = the block's `title`, else `name`, else `""`; control characters become spaces; truncated to 200 characters. |
+| R10 | **Link validation (no `url` crate).** `uri` ≤ 2048 bytes, no whitespace, control or Unicode-format characters, prefix `http://` or `https://` (ASCII case-insensitive), a non-empty authority (the text up to the first `/`, `?` or `#`) that contains no `@` (userinfo is the classic display-deception trick). `title` = the block's `title`, else `name`, else `""`; Unicode format characters (category Cf: bidi embeddings/overrides/isolates U+202A–202E and U+2066–2069, zero-width and mark characters U+200B–200F, U+2060–2064, U+FEFF, soft hyphen, the tag block) are REMOVED, other control characters become spaces; truncated to 200 characters. `uri` is rejected if it contains any control, whitespace or Cf character. |
 | R11 | **The neutral image block.** In `Message.content` JSON the provider-neutral image part is `{"type":"kubeclaw_image","mime":<m>,"data":<base64>}` (the `kubeclaw_attachment` naming convention of `context.rs`); `llm::ContentPart` is its typed form. The persisted `tool_result` content stays a plain STRING that already carries the image placeholder — so replay needs no logic: history rows never contain image bytes. |
 | R12 | **The conformance harness is passive** (it cannot see what an adapter renders). Its new checks prove the adapter survives and stays conformant when handed rich `OutboundEnd`s and that the harness never sends undeclared extras (a harness-side gating function with its own unit test); the rendering proof lives in the reference-adapter integration test, as for streaming today. |
 | R13 | **Outbound blob identity.** Identical bytes within one turn are one attachment (deduplicated by SHA-256; first claimed MIME wins). A blob whose `(instance, sha256)` row already exists keeps the stored row's `mime` and `size` (the A5 rule); the `AttachmentRef` reports the stored values. |
@@ -217,7 +217,7 @@ pub fn normalize_tool_content(
 /// Wraps a non-MCP-shaped value as one compact-JSON text block; an
 /// already MCP-shaped value (`content` is an array) passes through.
 /// (Moved from `turn/mod.rs::mcp_wrap_builtin_result`, behaviour unchanged.)
-pub(crate) fn wrap_non_mcp(v: serde_json::Value) -> serde_json::Value;
+pub fn wrap_non_mcp(v: serde_json::Value) -> serde_json::Value;
 
 pub struct OutboundBlob   { pub sha256: String, pub mime: String, pub bytes: Vec<u8> }
 pub struct ModelImage     { pub mime: String, pub data_b64: String, pub size: usize }
@@ -245,7 +245,7 @@ read, and nothing a hook returns can reach `TurnRichState`.
 
 ### 4.2 Algorithm
 
-1. `is_error` = `result.isError` as a bool, default `false`.
+1. `is_error` fails CLOSED: only an absent `isError` or JSON `false` is success; any other value (string, number, null, object) is an error, so such a result delivers no attachments and no links (R7 applies).
 2. `content` not an array ⇒ `Normalized { text: MALFORMED_RESULT_TEXT, is_error }`.
 3. Estimated decoded size (sum over `image`/`audio` `data` and `resource.blob`
    of `len/4*3`) > `MAX_RESULT_DECODED_BYTES` ⇒ `Normalized { text:
@@ -283,11 +283,11 @@ delivered to the user (subject to `isError`, the caps and the MIME check).
 differs only in the "user receives" column for `absent` and `malformed`
 (R2): both deliver. A result with `isError: true` delivers nothing (R7).
 
-The user-only placeholder is chosen by what happened to the block:
+The user-only placeholder is persisted in the history row BEFORE the turn is known to succeed, so its wording must not claim delivery: it says the content is user-facing (`[user-facing attachment: …]`), which stays true whether or not the turn later errors or is cancelled. It is chosen by what happened to the block:
 
 | outcome | model sees (fixed, §4.7) |
 |---|---|
-| delivered | `[delivered to the user: <mime>, <size> bytes]` (`<mime>` is the canonical allowlisted type, `<size>` the decoded byte count) |
+| delivered | `[user-facing attachment: <mime>, <size> bytes]` (`<mime>` is the canonical allowlisted type, `<size>` the decoded byte count) |
 | rejected (not allowlisted, magic mismatch, bad base64, empty, > 5 MiB, or a per-turn cap) | `WITHHELD_TEXT` |
 | the result had `isError: true` | `NOT_DELIVERED_ERROR_TEXT` |
 
@@ -295,7 +295,7 @@ The user-only placeholder is chosen by what happened to the block:
 
 `accept_binary(kind, claimed_mime, data)`:
 
-1. `data` must be a string and `claimed_mime` a string, else rejected.
+1. `data` and the claimed MIME must both be present strings, else the block is `UNSUPPORTED_BLOCK_TEXT` (a missing required member, §4.2 step 4), not "withheld". Everything from step 2 on that fails is `WITHHELD_TEXT`.
 2. `canonical_mime` = trim, ASCII-lowercase, strip any `;parameters`.
 3. It must be in `ALLOWED_MIME` (§4.5); `image` blocks need an `image/*`
    type, `audio` blocks an `audio/*` type (`resource` accepts any allowed).
@@ -370,11 +370,11 @@ pub const EMPTY_RESULT_TEXT: &str = "[no content]";
 pub const UNSUPPORTED_BLOCK_TEXT: &str = "[unsupported content block]";
 pub const WITHHELD_TEXT: &str = "[attachment withheld: type or size not allowed]";
 pub const NOT_DELIVERED_ERROR_TEXT: &str = "[not delivered: the tool reported an error]";
-pub const LINK_USER_ONLY_TEXT: &str = "[link delivered to the user]";
+pub const LINK_USER_ONLY_TEXT: &str = "[user-facing link]";
 // formats (the placeholders):
 //   image_placeholder(mime, size)       "[image: {mime}, {size} bytes]"
 //   binary_placeholder(mime, size)      "[attachment: {mime}, {size} bytes]"
-//   user_only_placeholder(mime, size)   "[delivered to the user: {mime}, {size} bytes]"
+//   user_only_placeholder(mime, size)   "[user-facing attachment: {mime}, {size} bytes]"
 //   no_attachments_note(n)              "[{n} attachment(s) not shown: this channel does not support attachments]"
 ```
 
@@ -544,9 +544,7 @@ let consulted_links = if features.consulted_links { rich.consulted_links } else 
 
 `append_note(text, note)` = `note` alone when `text` is empty, else
 `format!("{text}\n\n{note}")`. The note carries only the attachment COUNT
-(a number the coordinator computed), never a file name or MIME type. A turn
-that carries an `error` never has rich content (§6.1), so the note is never
-appended to an error message.
+(a number the coordinator computed), never a file name or MIME type. The sink enforces the error rule itself: when `error` is `Some`, `rich` is replaced by `OutboundRich::default()` before gating, so an error end never carries attachments, links or the note, whatever the caller passed (and `run_turn` passes none).
 
 Features are read at send time. A buffered `OutboundEnd` is queued in the
 shape built at that time and redelivered unchanged by `attach` (or by the
@@ -648,7 +646,9 @@ Rules (the contract the tests pin):
   hashes) are eligible: they were verified at their own `attach` and are not
   revoked.
 - **Most recent first**: `state.sessions.iter().rev()`; a session whose
-  `sender.is_closed()` is skipped (its own `disconnect` will remove it).
+  `sender.is_closed()` is skipped (its own `disconnect` will remove it), and so
+  is one whose token `is_cancelled()` (defence in depth: revoked sessions are
+  already out of the list).
 - **Flush**: the same drain loop `attach` uses (factored into one helper,
   including the `on_redelivered` hook for redelivered `OutboundEnd`s and the
   `delivered` set bookkeeping).
@@ -746,6 +746,10 @@ addition to its pure/unit test.**
   10 MiB total, dedupe by hash; links: scheme filter (`javascript:`,
   `ftp:`, `data:` dropped), `@` in authority dropped, whitespace dropped,
   2048-byte boundary, dedupe, the 21st dropped, title sanitation/truncation;
+  a non-boolean `isError` fails closed (string, number, null ⇒ error, nothing
+  delivered; absent and `false` deliver); format/bidi characters are stripped
+  from link titles and reject a URI; a missing `data`/`mimeType` is
+  `UNSUPPORTED_BLOCK_TEXT`;
   `isError` delivers nothing (and the same fixture delivers when not an
   error — positive control); `wrap_non_mcp` (moved tests); every fixed string
   is asserted verbatim; segment joining and `EMPTY`/`MALFORMED`/`TOO_LARGE`.
@@ -794,7 +798,7 @@ Turn loop (`crates/coordinator/tests/rich_results.rs`, new; all through
   the producing turn; the NEXT turn's request (same conversation) carries only
   the placeholder string (replay rule); a provider without images
   (`FakeLlm::without_images()`) gets the placeholder and no part.
-- a user-only PNG: the model's request has the `[delivered to the user: …]`
+- a user-only PNG: the model's request has the `[user-facing attachment: …]`
   placeholder and NO image bytes anywhere; the sink's `send_end` carries
   exactly one `AttachmentRef` whose blob exists, is owned by the channel
   instance, and is linked to the final assistant message.
@@ -845,11 +849,19 @@ directive and the real `capability-echo` `rich` tool (`echo__rich`):
    adapter gets its reply (pre-G8 it would buffer forever).
 
 ### 11.4 Mutation checks (atomic mutate/test/restore; mktemp backup + `cp` restore + `touch`)
-1. Make `audience_of` always return `model: true` ⇒ the audience-matrix unit
-   test and the turn-loop "user-only PNG leaves no bytes in the model request"
-   test fail.
-2. Make `magic_ok` return `true` ⇒ the sniff unit tests and the turn-loop
-   mismatched-MIME test fail.
+1. Make `audience_of` always return `model: true` ⇒ the T2 unit tests
+   `the_audience_matrix_matches_the_spec_table` and
+   `a_user_only_png_is_delivered_and_the_model_gets_only_the_placeholder` fail,
+   and (re-run under the same mutant in Task 6) the turn-loop tests
+   `a_user_only_png_is_stored_linked_delivered_and_never_shown_to_the_model` and
+   `a_user_only_png_never_reaches_the_model_and_a_model_png_does` fail.
+2. Make `magic_ok` return `true` ⇒ the T2 unit tests
+   `magic_bytes_accept_the_matching_type_and_reject_every_mismatch` and
+   `rejected_binaries_become_the_fixed_note_and_nothing_is_delivered` fail, and
+   (re-run in Task 6) the turn-loop test
+   `mismatched_and_unsafe_media_are_withheld_and_the_matching_png_is_stored`
+   fails. Every mutation is run as a PAIR: the named tests PASS unmutated, then
+   FAIL mutated.
 3. Keep cancelled sessions in the live list (`retain` closure returns `true`
    for them) ⇒ the "revoked session is never promoted" registry and
    integration tests fail.
