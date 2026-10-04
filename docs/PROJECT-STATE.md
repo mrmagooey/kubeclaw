@@ -1693,6 +1693,11 @@ ids, and no Job (hence no broker token) is created.
      `no such schedule in this conversation`, invalid-arguments messages) stay visible while internal
      errors become an opaque message; touches `schedule_turn`, `read_message` and the schedule
      lifecycle built-ins.
+143. **A registry tool result that is not MCP-shaped renders as `null` to the model.**
+     `job_result_to_content` (crates/coordinator/src/turn/mod.rs) passes `JobResult::Ok(v)` through
+     verbatim; built-ins are now MCP-wrapped (G2) but registry tools are not. The tool contract
+     (`tool-result.schema.json`) requires MCP shape, so a conforming tool is unaffected.
+     Follow-up: validate or wrap non-conforming registry results the same way.
 
 ---
 
