@@ -233,6 +233,8 @@ async fn spawn_channel_grpc(
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),

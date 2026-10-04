@@ -567,6 +567,7 @@ async fn run_server_inner(
         capabilities,
         keyring: Some(keyring.clone()),
         capability_token_ttl: CAPABILITY_TOKEN_TTL,
+        identity_token_max_bytes: config.gateway.identity_token_max_bytes,
         model: std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
         context_window_tokens,
         live_turns: live_turns.clone(),

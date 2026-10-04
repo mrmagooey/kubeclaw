@@ -102,14 +102,24 @@ pub async fn run_hooks(
         // posture: fail-closed hooks abort (as any other hook failure does),
         // fail-open hooks skip THIS row only -- one capability's bad token must
         // not abort the turn or starve healthy hooks.
-        let token = match keyring.mint_identity(
-            &ctx.principal.0.to_string(),
-            &ctx.channel_instance,
-            &ctx.conversation_ref,
-            &row.name,
-            deps.capability_token_ttl,
-        ) {
-            Ok(t) => t,
+        let workload = format!("hook:{}", row.name);
+        let token = match crate::principal_claims::mint_workload_identity(
+            crate::principal_claims::WorkloadIdentityRequest {
+                pool: &deps.pool,
+                keyring,
+                principal: ctx.principal,
+                context: crate::principal_claims::ClaimsContext::Channel(&ctx.channel_instance),
+                conversation_ref: &ctx.conversation_ref,
+                audience: &row.name,
+                decl: row.identity_claims.as_ref(),
+                ttl: deps.capability_token_ttl,
+                max_bytes: deps.identity_token_max_bytes,
+                workload: &workload,
+            },
+        )
+        .await
+        {
+            Ok(minted) => minted.token,
             Err(e) => {
                 let err = anyhow::anyhow!(
                     "hook {} on capability '{}': minting identity failed: {e}",

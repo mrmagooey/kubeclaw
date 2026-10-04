@@ -76,6 +76,7 @@ fn cfg() -> GatewayConfig {
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
         max_depth: 3,
+        identity_token_max_bytes: 4096,
     }
 }
 

@@ -440,6 +440,8 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         capabilities: fake.clone(),
         keyring: Some(keyring.clone()),
         capability_token_ttl: TTL,
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),

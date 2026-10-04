@@ -285,6 +285,8 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -391,6 +393,8 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -558,6 +562,8 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -699,6 +705,8 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -783,6 +791,8 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -864,6 +874,8 @@ async fn deps_and_ctx_with_anthropic_provider(
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -1099,6 +1111,8 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -1219,6 +1233,8 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),
@@ -1361,6 +1377,8 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
         capabilities: Arc::new(FakeCapability::new(vec![], HashMap::new())),
         keyring: None,
         capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
         model: "test-model".to_string(),
         context_window_tokens: 200_000,
         live_turns: Default::default(),

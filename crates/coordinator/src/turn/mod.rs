@@ -100,6 +100,9 @@ pub struct TurnDeps {
     pub keyring: Option<KeyRing>,
     /// TTL stamped on every identity token minted for a capability call.
     pub capability_token_ttl: std::time::Duration,
+    /// The full-token byte budget (`KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`, spec §3.4)
+    /// every claim-carrying identity mint is checked against.
+    pub identity_token_max_bytes: usize,
     /// The live-turn set (spec §4.7): `run_turn` registers its turn here for
     /// its whole duration, through `on_turn_post`; the workload gateway
     /// (shares this same `Arc`) honours a turn delegation only while live.
@@ -506,13 +509,7 @@ async fn run_one_tool_call(
             // model-supplied `arguments` -- a model-controlled principal or
             // conversation_ref here would reopen the impersonation hole
             // M2a closed.
-            let token = match capability_call_identity(
-                keyring,
-                ctx,
-                &capability.name,
-                name,
-                deps.capability_token_ttl,
-            ) {
+            let token = match capability_call_identity(deps, keyring, ctx, capability, name).await {
                 Ok(t) => t,
                 Err(failed) => return Ok(failed),
             };
@@ -570,32 +567,48 @@ async fn run_one_tool_call(
 }
 
 /// The identity token for one capability tool call, minted from the pinned
-/// `TurnContext`. A mint failure fails only this call, model-visibly, with a fixed
-/// message (no internals), like the delegation-mint failure beside it.
-fn capability_call_identity(
+/// `TurnContext` plus the capability's declared claims (spec §4.3). A mint
+/// failure fails only this call, model-visibly, with a fixed message (no
+/// internals, never a claim value); an over-budget token names its code.
+async fn capability_call_identity(
+    deps: &TurnDeps,
     keyring: &KeyRing,
     ctx: &TurnContext,
-    capability: &str,
+    capability: &kubeclaw_store::capability::CapabilityRow,
     tool: &str,
-    ttl: std::time::Duration,
 ) -> Result<String, serde_json::Value> {
-    keyring
-        .mint_identity(
-            &ctx.principal.0.to_string(),
-            &ctx.channel_instance,
-            &ctx.conversation_ref,
-            capability,
-            ttl,
-        )
-        .map_err(|e| {
-            tracing::error!(error = ?e, capability, "minting capability identity token failed");
-            serde_json::json!({
-                "content": [{"type": "text", "text": format!(
-                    "capability tool {tool} could not be called: identity unavailable for this turn"
-                )}],
-                "isError": true,
-            })
+    let workload = format!("capability:{}", capability.name);
+    crate::principal_claims::mint_workload_identity(
+        crate::principal_claims::WorkloadIdentityRequest {
+            pool: &deps.pool,
+            keyring,
+            principal: ctx.principal,
+            context: crate::principal_claims::ClaimsContext::Channel(&ctx.channel_instance),
+            conversation_ref: &ctx.conversation_ref,
+            audience: &capability.name,
+            decl: capability.identity_claims.as_ref(),
+            ttl: deps.capability_token_ttl,
+            max_bytes: deps.identity_token_max_bytes,
+            workload: &workload,
+        },
+    )
+    .await
+    .map(|minted| minted.token)
+    .map_err(|e| {
+        tracing::error!(error = %e, capability = %capability.name, "minting capability identity token failed");
+        let reason = match &e {
+            crate::principal_claims::ClaimsMintError::TooLarge(_) => {
+                kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE
+            }
+            _ => "identity unavailable for this turn",
+        };
+        serde_json::json!({
+            "content": [{"type": "text", "text": format!(
+                "capability tool {tool} could not be called: {reason}"
+            )}],
+            "isError": true,
         })
+    })
 }
 
 /// Bounds how many LLM-call/tool-call round trips a single turn may make
@@ -1544,35 +1557,6 @@ pub const TURN_ERROR_MESSAGE: &str = "an internal error occurred while processin
 mod wire_error_tests {
     use super::*;
 
-    #[test]
-    fn capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token() {
-        let ring = KeyRing::generate("k1");
-        let ctx = TurnContext {
-            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
-            principal: kubeclaw_store::PrincipalId(uuid::Uuid::new_v4()),
-            channel_instance: "chan".into(),
-            conversation_ref: "conv".into(),
-            turn_id: crate::ids::TurnId("t".into()),
-        };
-        // Positive control: a sane TTL mints.
-        assert!(capability_call_identity(
-            &ring,
-            &ctx,
-            "rag",
-            "rag__echo",
-            std::time::Duration::from_secs(60)
-        )
-        .is_ok());
-        let err =
-            capability_call_identity(&ring, &ctx, "rag", "rag__echo", std::time::Duration::MAX)
-                .expect_err("an overflowing ttl cannot be minted");
-        assert_eq!(err["isError"], true);
-        assert_eq!(
-            err["content"][0]["text"],
-            "capability tool rag__echo could not be called: identity unavailable for this turn"
-        );
-    }
-
     /// A sha256 that must never appear in any wire-facing string this
     /// module produces -- every attachment-related arm below is checked
     /// against it, not just checked for the expected positive text.
@@ -1684,5 +1668,143 @@ mod wire_error_tests {
         let mapped = map_attachment_append_error(other);
         assert_eq!(mapped.to_string(), other_text);
         assert!(mapped.downcast_ref::<AttachmentGone>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod claims_site_tests {
+    use super::*;
+    use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct NullSink;
+    #[async_trait::async_trait]
+    impl OutboundSink for NullSink {
+        fn bind_turn(&self, _t: &str, _i: &str) {}
+        async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_end(
+            &self,
+            _t: &str,
+            _text: &str,
+            _error: Option<String>,
+        ) -> anyhow::Result<crate::RouteOutcome> {
+            Ok(crate::RouteOutcome::Delivered)
+        }
+    }
+
+    fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
+        TurnDeps {
+            pool: pool.clone(),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            llm: Arc::new(crate::llm::FakeLlm::scripted(vec![])),
+            jobs: Arc::new(crate::jobs::FakeJobRunner::new(HashMap::new())),
+            outbound: Arc::new(NullSink),
+            builtins: vec![],
+            capabilities: Arc::new(crate::capability::FakeCapability::new(
+                vec![],
+                HashMap::new(),
+            )),
+            keyring: Some(ring.clone()),
+            capability_token_ttl: std::time::Duration::from_secs(60),
+            identity_token_max_bytes: crate::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            model: "m".into(),
+            context_window_tokens: 200_000,
+            live_turns: Default::default(),
+            oidc: None,
+            matrix: None,
+            signed_webhook: None,
+        }
+    }
+
+    fn ctx_for(principal: uuid::Uuid) -> TurnContext {
+        TurnContext {
+            conversation: crate::ids::ConversationId(uuid::Uuid::new_v4()),
+            principal: kubeclaw_store::PrincipalId(principal),
+            channel_instance: "chan".into(),
+            conversation_ref: "conv".into(),
+            turn_id: crate::ids::TurnId("t".into()),
+        }
+    }
+
+    /// A verified channel `chan`, a disabled user `off` and an active user `on`.
+    async fn seed_users(pool: &sqlx::PgPool) -> (uuid::Uuid, uuid::Uuid) {
+        insert_channel(pool, "chan", "oidc_jwt").await;
+        let off = insert_user(pool, "off", None, "disabled").await;
+        let on = insert_user(pool, "on", None, "active").await;
+        (off, on)
+    }
+
+    #[tokio::test]
+    async fn a_disabled_principal_gets_no_capability_identity_and_an_active_one_does() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let capability = kubeclaw_store::capability::CapabilityRow {
+            name: "echo".into(),
+            endpoint: "http://echo:8080/mcp".into(),
+            hooks: vec![],
+            uses: Default::default(),
+            identity_claims: Some(
+                serde_json::from_value(serde_json::json!({"username": true})).unwrap(),
+            ),
+        };
+        let refused = capability_call_identity(&d, &ring, &ctx_for(off), &capability, "echo")
+            .await
+            .unwrap_err();
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("identity unavailable"),
+            "{refused}"
+        );
+        assert!(
+            capability_call_identity(&d, &ring, &ctx_for(on), &capability, "echo")
+                .await
+                .is_ok(),
+            "positive control"
+        );
+    }
+
+    /// Replaces `wire_error_tests::capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token`
+    /// (same assertions, async signature): a sane TTL mints; an overflowing TTL fails with the
+    /// fixed, model-visible `isError` text and no internals.
+    #[tokio::test]
+    async fn capability_call_identity_failure_is_a_fixed_iserror_and_success_is_a_token() {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (_off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let capability = kubeclaw_store::capability::CapabilityRow {
+            name: "rag".into(),
+            endpoint: "http://rag:8080/mcp".into(),
+            hooks: vec![],
+            uses: Default::default(),
+            identity_claims: None,
+        };
+        let ok = deps(&pool, &ring);
+        assert!(
+            capability_call_identity(&ok, &ring, &ctx_for(on), &capability, "rag__echo")
+                .await
+                .is_ok()
+        );
+        let mut overflowing = deps(&pool, &ring);
+        overflowing.capability_token_ttl = std::time::Duration::MAX;
+        let err =
+            capability_call_identity(&overflowing, &ring, &ctx_for(on), &capability, "rag__echo")
+                .await
+                .expect_err("an overflowing ttl cannot be minted");
+        assert_eq!(err["isError"], true);
+        assert_eq!(
+            err["content"][0]["text"],
+            "capability tool rag__echo could not be called: identity unavailable for this turn"
+        );
     }
 }

@@ -321,6 +321,25 @@ pub async fn visible_tool_list(
 /// the whole visible-tool-list build. `kubeclaw/`-prefixed names are hooks
 /// (Task 5's job), hidden from the model here exactly as they are for the
 /// registry.
+/// The identity token for a tool LISTING (spec D7): the principal and the pinned
+/// context only. Deliberately claim-free, not even `channel_verified`: it keeps
+/// `KeyRing::mint_identity` (spec §4.2/§4.3), the claim-free mint.
+fn listing_identity(
+    keyring: &KeyRing,
+    ctx: &TurnContext,
+    capability: &str,
+    ttl: Duration,
+) -> anyhow::Result<String> {
+    let p = ctx.principal.0.to_string();
+    keyring.mint_identity(
+        &p,
+        &ctx.channel_instance,
+        &ctx.conversation_ref,
+        capability,
+        ttl,
+    )
+}
+
 /// Ceiling on the whole per-turn capability-listing phase, across all
 /// capabilities at once.
 ///
@@ -357,13 +376,7 @@ async fn visible_capability_tools(
         }
         // Listing is additive: a capability whose identity cannot be minted is
         // skipped (never dialled) rather than aborting the whole turn.
-        let token = match keyring.mint_identity(
-            &ctx.principal.0.to_string(),
-            &ctx.channel_instance,
-            &ctx.conversation_ref,
-            &row.name,
-            capability_token_ttl,
-        ) {
+        let token = match listing_identity(keyring, ctx, &row.name, capability_token_ttl) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = ?e, capability = %row.name, "minting identity for tool listing failed; capability skipped");
