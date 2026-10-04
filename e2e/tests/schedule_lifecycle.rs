@@ -49,6 +49,20 @@ fn db(sql: &str) -> Result<String> {
     psql_scalar(sql)
 }
 
+/// Deletes every schedule the test created, on success or on a failing
+/// assertion, so a leaked due-soon B or far-future C never reaches later runs.
+struct ScheduleCleanup(Vec<String>);
+
+impl Drop for ScheduleCleanup {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let ids = self.0.join("','");
+        let _ = db(&format!("DELETE FROM schedule WHERE id IN ('{ids}')"));
+    }
+}
+
 #[test]
 fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Result<()> {
     let _ring = shared_ring();
@@ -76,19 +90,22 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
 
     // A (to cancel) and B (the control) fire at the same instant; C (cancelled
     // from the wrong conversation) fires later and is cancelled by the operator.
-    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(75);
+    let mut cleanup = ScheduleCleanup(Vec::new());
+    let fire_at = chrono::Utc::now() + chrono::Duration::seconds(120);
     let a = create(
         &adapter,
         "conv-life-1",
         "life-a",
         &schedule_args("/get?which=a", fire_at),
     )?;
+    cleanup.0.push(a.clone());
     let b = create(
         &adapter,
         "conv-life-1",
         "life-b",
         &schedule_args("/get?which=b", fire_at),
     )?;
+    cleanup.0.push(b.clone());
     let far = chrono::Utc::now() + chrono::Duration::hours(6);
     let c = create(
         &adapter,
@@ -97,6 +114,8 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         &schedule_args("/get?which=c", far),
     )?;
 
+    cleanup.0.push(c.clone());
+
     // List: all three, active.
     let listed = adapter.say(
         USER,
@@ -104,13 +123,17 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         "CALL_TOOL:kubeclaw/list_schedules:{}",
         "life-list-1",
     )?;
+    let listed_json = first_json_object(&listed)?;
+    let listed_rows = listed_json["schedules"]
+        .as_array()
+        .unwrap_or_else(|| panic!("list_schedules reply has no schedules array: {listed}"));
     for id in [&a, &b, &c] {
-        assert!(
-            listed.contains(id.as_str()),
-            "list_schedules reply lacks {id}: {listed}"
-        );
+        let row = listed_rows
+            .iter()
+            .find(|s| s["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("list_schedules reply lacks {id}: {listed}"));
+        assert_eq!(row["status"], "active", "{id} should be active: {listed}");
     }
-    assert!(listed.contains("active"), "{listed}");
 
     // Cancel A from its own conversation.
     let cancelled = adapter.say(
@@ -119,6 +142,9 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         &format!("CALL_TOOL:kubeclaw/cancel_schedule:{{\"schedule_id\":\"{a}\"}}"),
         "life-cancel-a",
     )?;
+    if chrono::Utc::now() >= fire_at - chrono::Duration::seconds(20) {
+        bail!("cluster too slow: A may have fired before its cancel landed (cancel returned with under 20s to spare)");
+    }
     assert!(cancelled.contains("cancelled"), "{cancelled}");
     assert_eq!(
         db(&format!(
@@ -154,7 +180,9 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     );
 
     // Wait past the fire time: B (positive control) fires, A does not.
-    let deadline = Instant::now() + Duration::from_secs(150);
+    let deadline = Instant::now()
+        + (fire_at - chrono::Utc::now()).to_std().unwrap_or_default()
+        + Duration::from_secs(90);
     loop {
         if db(&format!(
             "SELECT last_turn_id IS NOT NULL FROM schedule WHERE id = '{b}'"
@@ -227,9 +255,6 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
         "the operator is recorded"
     );
 
-    // Cleanup (best effort): B retired itself; remove the rows we created.
-    let _ = db(&format!(
-        "DELETE FROM schedule WHERE id IN ('{a}','{b}','{c}')"
-    ));
+    // Rows are removed by `cleanup` on drop, pass or fail.
     Ok(())
 }
