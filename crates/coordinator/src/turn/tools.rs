@@ -59,6 +59,11 @@ pub trait BuiltinTool: Send + Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn input_schema(&self) -> serde_json::Value;
+    /// Return plain JSON: the turn loop wraps it as one MCP text block (the
+    /// compact JSON string) before the model sees it. A value with a
+    /// top-level array-valued `content` key is treated as already
+    /// MCP-shaped and passed through untouched (as `read_message` returns),
+    /// so never name a domain field `content` holding an array.
     async fn call(
         &self,
         ctx: &TurnContext,

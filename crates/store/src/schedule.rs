@@ -43,20 +43,26 @@ struct ScheduleRowRaw {
     failed_reason: Option<String>,
 }
 
+fn trigger_from_parts(
+    trigger_kind: &str,
+    cron_expr: Option<String>,
+    run_at: Option<DateTime<Utc>>,
+) -> anyhow::Result<Trigger> {
+    match trigger_kind {
+        "cron" => Ok(Trigger::Cron(cron_expr.ok_or_else(|| {
+            anyhow::anyhow!("cron schedule row missing cron_expr")
+        })?)),
+        "one_shot" => Ok(Trigger::OneShot(run_at.ok_or_else(|| {
+            anyhow::anyhow!("one_shot schedule row missing run_at")
+        })?)),
+        other => anyhow::bail!("unknown trigger_kind {other:?} in schedule row"),
+    }
+}
+
 impl TryFrom<ScheduleRowRaw> for ScheduleRow {
     type Error = anyhow::Error;
     fn try_from(row: ScheduleRowRaw) -> anyhow::Result<ScheduleRow> {
-        let trigger = match row.trigger_kind.as_str() {
-            "cron" => Trigger::Cron(
-                row.cron_expr
-                    .ok_or_else(|| anyhow::anyhow!("cron schedule row missing cron_expr"))?,
-            ),
-            "one_shot" => Trigger::OneShot(
-                row.run_at
-                    .ok_or_else(|| anyhow::anyhow!("one_shot schedule row missing run_at"))?,
-            ),
-            other => anyhow::bail!("unknown trigger_kind {other:?} in schedule row"),
-        };
+        let trigger = trigger_from_parts(&row.trigger_kind, row.cron_expr, row.run_at)?;
         Ok(ScheduleRow {
             id: ScheduleId(row.id),
             principal: PrincipalId(row.principal),
@@ -222,14 +228,15 @@ pub async fn grant_schedule_invoke(
 
 /// Schedules due to fire: `next_fire_at <= now`, excluding any schedule
 /// already marked failed (M2a spec §6.2 -- a fire-time deny is permanent
-/// for that schedule; it never becomes due again).
+/// for that schedule; it never becomes due again) and any cancelled schedule
+/// (G2 D3a).
 pub async fn due_schedules(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<Vec<ScheduleRow>> {
     let raw: Vec<ScheduleRowRaw> = sqlx::query_as(
         r#"
         SELECT id, principal, channel_instance_id, conversation_ref, payload, trigger_kind,
                cron_expr, run_at, next_fire_at, pending_delivery, failed_reason
         FROM schedule
-        WHERE next_fire_at <= $1 AND failed_reason IS NULL
+        WHERE next_fire_at <= $1 AND failed_reason IS NULL AND cancelled_at IS NULL
         ORDER BY next_fire_at ASC
         "#,
     )
@@ -240,22 +247,59 @@ pub async fn due_schedules(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<
     raw.into_iter().map(ScheduleRow::try_from).collect()
 }
 
+/// What a write that must lose to a cancel actually did (spec D3a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ScheduleWrite {
+    Applied,
+    /// The row is cancelled; the write was a SQL no-op.
+    SkippedCancelled,
+    /// No such row.
+    Missing,
+}
+
+/// Classifies an UPDATE that matched 0 rows. `Some(false)` (exists, not
+/// cancelled) cannot happen -- nothing un-cancels -- and is an error, never a
+/// silent success.
+async fn classify_unwritten(pool: &PgPool, id: ScheduleId) -> anyhow::Result<ScheduleWrite> {
+    let cancelled: Option<bool> =
+        sqlx::query_scalar("SELECT cancelled_at IS NOT NULL FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?;
+    match cancelled {
+        Some(true) => Ok(ScheduleWrite::SkippedCancelled),
+        None => Ok(ScheduleWrite::Missing),
+        Some(false) => anyhow::bail!(
+            "schedule {} update matched no row although it exists and is not cancelled",
+            id.0
+        ),
+    }
+}
+
 /// Marks the schedule failed with a reason -- M2a spec §6.2's "never a
 /// silent drop" deny outcome. `failed_reason IS NULL` is this module's only
 /// notion of "active"; setting it here permanently removes the schedule
 /// from `due_schedules`, and also clears `pending_delivery` since a failed
-/// schedule has nothing left to deliver.
+/// schedule has nothing left to deliver. Cancelled wins: a cancelled
+/// schedule is left untouched and `SkippedCancelled` is returned (G2 D3a).
 pub async fn mark_schedule_failed(
     pool: &PgPool,
     id: ScheduleId,
     reason: &str,
-) -> anyhow::Result<()> {
-    sqlx::query("UPDATE schedule SET failed_reason = $2, pending_delivery = false WHERE id = $1")
-        .bind(id.0)
-        .bind(reason)
-        .execute(pool)
-        .await?;
-    Ok(())
+) -> anyhow::Result<ScheduleWrite> {
+    let done = sqlx::query(
+        "UPDATE schedule SET failed_reason = $2, pending_delivery = false \
+         WHERE id = $1 AND cancelled_at IS NULL",
+    )
+    .bind(id.0)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 1 {
+        return Ok(ScheduleWrite::Applied);
+    }
+    classify_unwritten(pool, id).await
 }
 
 /// Sets `pending_delivery`. M2a spec §6.3: "at most one undelivered result
@@ -344,22 +388,310 @@ pub async fn advance_next_fire_at(
     id: ScheduleId,
     trigger: &Trigger,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
-    match trigger {
+) -> anyhow::Result<ScheduleWrite> {
+    let done = match trigger {
         Trigger::Cron(expr) => {
             let next = next_cron_occurrence(expr, now)?;
-            sqlx::query("UPDATE schedule SET next_fire_at = $2 WHERE id = $1")
-                .bind(id.0)
-                .bind(next)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE schedule SET next_fire_at = $2 WHERE id = $1 AND cancelled_at IS NULL",
+            )
+            .bind(id.0)
+            .bind(next)
+            .execute(pool)
+            .await?
         }
         Trigger::OneShot(_) => {
-            sqlx::query("UPDATE schedule SET next_fire_at = 'infinity'::timestamptz WHERE id = $1")
-                .bind(id.0)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE schedule SET next_fire_at = 'infinity'::timestamptz \
+                 WHERE id = $1 AND cancelled_at IS NULL",
+            )
+            .bind(id.0)
+            .execute(pool)
+            .await?
+        }
+    };
+    if done.rows_affected() == 1 {
+        return Ok(ScheduleWrite::Applied);
+    }
+    classify_unwritten(pool, id).await
+}
+
+// ---------------------------------------------------------------------
+// G2 schedule lifecycle (docs/specs/2026-10-05-v2-schedule-lifecycle.md)
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleStatus {
+    Active,
+    Failed,
+    Cancelled,
+}
+
+impl ScheduleStatus {
+    /// Cancelled is checked FIRST: a schedule that is both cancelled and
+    /// failed (a cancel that raced a fire-time deny) is `Cancelled`.
+    pub fn derive(cancelled_at: Option<DateTime<Utc>>, failed_reason: Option<&str>) -> Self {
+        if cancelled_at.is_some() {
+            ScheduleStatus::Cancelled
+        } else if failed_reason.is_some() {
+            ScheduleStatus::Failed
+        } else {
+            ScheduleStatus::Active
         }
     }
-    Ok(())
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduleStatus::Active => "active",
+            ScheduleStatus::Failed => "failed",
+            ScheduleStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A schedule as shown in a list view (model or admin).
+pub struct ScheduleSummary {
+    pub id: ScheduleId,
+    pub principal: PrincipalId,
+    pub username: String,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    /// Full, untruncated; the model view clips it.
+    pub payload: String,
+    pub trigger: Trigger,
+    /// `None` = a retired one-shot (`next_fire_at = 'infinity'`, see
+    /// `advance_next_fire_at`).
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub pending_delivery: bool,
+    pub failed_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub cancelled_by: Option<String>,
+}
+
+impl ScheduleSummary {
+    pub fn status(&self) -> ScheduleStatus {
+        ScheduleStatus::derive(self.cancelled_at, self.failed_reason.as_deref())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ScheduleSummaryRaw {
+    id: uuid::Uuid,
+    principal: uuid::Uuid,
+    username: String,
+    channel_instance_id: String,
+    conversation_ref: String,
+    payload: String,
+    trigger_kind: String,
+    cron_expr: Option<String>,
+    run_at: Option<DateTime<Utc>>,
+    next_fire_at: Option<DateTime<Utc>>,
+    pending_delivery: bool,
+    failed_reason: Option<String>,
+    created_at: DateTime<Utc>,
+    cancelled_at: Option<DateTime<Utc>>,
+    cancelled_by: Option<String>,
+}
+
+impl TryFrom<ScheduleSummaryRaw> for ScheduleSummary {
+    type Error = anyhow::Error;
+    fn try_from(r: ScheduleSummaryRaw) -> anyhow::Result<ScheduleSummary> {
+        Ok(ScheduleSummary {
+            id: ScheduleId(r.id),
+            principal: PrincipalId(r.principal),
+            username: r.username,
+            channel_instance: r.channel_instance_id,
+            conversation_ref: r.conversation_ref,
+            payload: r.payload,
+            trigger: trigger_from_parts(&r.trigger_kind, r.cron_expr, r.run_at)?,
+            next_fire_at: r.next_fire_at,
+            pending_delivery: r.pending_delivery,
+            failed_reason: r.failed_reason,
+            created_at: r.created_at,
+            cancelled_at: r.cancelled_at,
+            cancelled_by: r.cancelled_by,
+        })
+    }
+}
+
+/// `next_fire_at` is `'infinity'` for a retired one-shot, which sqlx cannot
+/// decode into a `DateTime<Utc>`; it is mapped to NULL here.
+const SUMMARY_SELECT: &str = r#"
+    SELECT s.id, s.principal, u.username, s.channel_instance_id, s.conversation_ref,
+           s.payload, s.trigger_kind, s.cron_expr, s.run_at,
+           CASE WHEN s.next_fire_at = 'infinity'::timestamptz THEN NULL ELSE s.next_fire_at END
+               AS next_fire_at,
+           s.pending_delivery, s.failed_reason, s.created_at, s.cancelled_at, s.cancelled_by
+    FROM schedule s JOIN "user" u ON u.id = s.principal
+"#;
+
+/// The schedules of ONE conversation: non-cancelled (active and failed) first, then
+/// cancelled, newest first within each group, so cancelled rows can never crowd
+/// live ones out of a capped list (spec §12 C1).
+/// Every ownership field is
+/// a required parameter (an empty string is an equality predicate, not a
+/// wildcard). Cancelled rows are included (status `cancelled`).
+pub async fn list_conversation_schedules(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel_instance: &str,
+    conversation_ref: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<ScheduleSummary>> {
+    let raw: Vec<ScheduleSummaryRaw> = sqlx::query_as(&format!(
+        "{SUMMARY_SELECT}
+         WHERE s.principal = $1 AND s.channel_instance_id = $2 AND s.conversation_ref = $3
+         ORDER BY (s.cancelled_at IS NOT NULL), s.created_at DESC, s.id DESC LIMIT $4"
+    ))
+    .bind(principal.0)
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    raw.into_iter().map(ScheduleSummary::try_from).collect()
+}
+
+/// Operator view: optionally filtered to one principal, cancelled rows only
+/// when `include_cancelled`, paginated by `limit`/`offset`, newest first.
+pub async fn list_schedules_admin(
+    pool: &PgPool,
+    principal: Option<PrincipalId>,
+    include_cancelled: bool,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Vec<ScheduleSummary>> {
+    let raw: Vec<ScheduleSummaryRaw> = sqlx::query_as(&format!(
+        "{SUMMARY_SELECT}
+         WHERE ($1::uuid IS NULL OR s.principal = $1)
+           AND ($2 OR s.cancelled_at IS NULL)
+         ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4"
+    ))
+    .bind(principal.map(|p| p.0))
+    .bind(include_cancelled)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    raw.into_iter().map(ScheduleSummary::try_from).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    AlreadyCancelled,
+    /// For the scoped function this ALSO means "exists but not owned by this
+    /// (principal, channel_instance, conversation_ref)": the two are
+    /// deliberately indistinguishable.
+    NotFound,
+}
+
+/// The ONE place cancel's writes live; both public entry points reach it only
+/// after their own row-locking SELECT. Deletes the two `schedule-invoke-*`
+/// roles even when already cancelled (delete-if-exists, so a half-applied
+/// earlier cancel converges); `role_permission`/`role_binding` cascade.
+async fn finish_cancel(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    id: ScheduleId,
+    already_cancelled: bool,
+    cancelled_by: &str,
+) -> anyhow::Result<CancelOutcome> {
+    let roles = vec![
+        format!("schedule-invoke-{}-user", id.0),
+        format!("schedule-invoke-{}-channel_instance", id.0),
+    ];
+    sqlx::query("DELETE FROM role WHERE name = ANY($1)")
+        .bind(&roles)
+        .execute(&mut *tx)
+        .await?;
+    if already_cancelled {
+        tx.commit().await?;
+        return Ok(CancelOutcome::AlreadyCancelled);
+    }
+    sqlx::query("UPDATE schedule SET cancelled_at = now(), cancelled_by = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(cancelled_by)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(CancelOutcome::Cancelled)
+}
+
+/// Model-tool cancel: the full ownership tuple is ALWAYS part of the
+/// predicate. There is deliberately no variant of this function without it
+/// (spec D5a); the unscoped operator path is `admin_cancel_schedule`.
+pub async fn cancel_owned_schedule(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel_instance: &str,
+    conversation_ref: &str,
+    id: ScheduleId,
+) -> anyhow::Result<CancelOutcome> {
+    let mut tx = pool.begin().await?;
+    let row: Option<bool> = sqlx::query_scalar(
+        "SELECT cancelled_at IS NOT NULL FROM schedule \
+         WHERE id = $1 AND principal = $2 AND channel_instance_id = $3 AND conversation_ref = $4 \
+         FOR UPDATE",
+    )
+    .bind(id.0)
+    .bind(principal.0)
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(already_cancelled) = row else {
+        return Ok(CancelOutcome::NotFound); // tx dropped: rolled back
+    };
+    finish_cancel(tx, id, already_cancelled, &format!("tool:{}", principal.0)).await
+}
+
+/// Operator cancel: unscoped by design, audited by the caller (admin route)
+/// and durably through `cancelled_by = 'admin:<actor>'`.
+pub async fn admin_cancel_schedule(
+    pool: &PgPool,
+    id: ScheduleId,
+    actor: PrincipalId,
+) -> anyhow::Result<CancelOutcome> {
+    let mut tx = pool.begin().await?;
+    let row: Option<bool> = sqlx::query_scalar(
+        "SELECT cancelled_at IS NOT NULL FROM schedule WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id.0)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(already_cancelled) = row else {
+        return Ok(CancelOutcome::NotFound);
+    };
+    finish_cancel(tx, id, already_cancelled, &format!("admin:{}", actor.0)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec §3.2: cancelled is checked FIRST. Table over every combination.
+    #[test]
+    fn status_derivation_checks_cancelled_first() {
+        let now = Utc::now();
+        // Positive controls: the other two statuses are reachable.
+        assert_eq!(ScheduleStatus::derive(None, None), ScheduleStatus::Active);
+        assert_eq!(
+            ScheduleStatus::derive(None, Some("grant revoked")),
+            ScheduleStatus::Failed
+        );
+        // The property under test.
+        assert_eq!(
+            ScheduleStatus::derive(Some(now), None),
+            ScheduleStatus::Cancelled
+        );
+        assert_eq!(
+            ScheduleStatus::derive(Some(now), Some("grant revoked")),
+            ScheduleStatus::Cancelled,
+            "a schedule that is both cancelled and failed reads as cancelled"
+        );
+        assert_eq!(ScheduleStatus::Active.as_str(), "active");
+        assert_eq!(ScheduleStatus::Failed.as_str(), "failed");
+        assert_eq!(ScheduleStatus::Cancelled.as_str(), "cancelled");
+    }
 }

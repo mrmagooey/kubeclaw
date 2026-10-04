@@ -33,6 +33,7 @@ mod group_routes;
 mod quota_routes;
 mod registry_routes;
 mod role_routes;
+mod schedule_routes;
 mod service_token_routes;
 mod user_routes;
 mod validation;
@@ -345,6 +346,14 @@ fn router_routes() -> Router<Arc<AdminState>> {
             put(quota_routes::put_quota_route)
                 .get(quota_routes::list_quota_route)
                 .delete(quota_routes::delete_quota_route),
+        )
+        .route(
+            "/admin/schedules",
+            get(schedule_routes::list_schedules_route),
+        )
+        .route(
+            "/admin/schedules/:id",
+            delete(schedule_routes::cancel_schedule_route),
         )
         .route(
             "/admin/groups",

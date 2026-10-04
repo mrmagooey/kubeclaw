@@ -107,6 +107,11 @@ enum Command {
     /// Read the authorization audit log (S3-T3, gap audit N3). Requires
     /// admin:audit. Read-only -- no escalation guard.
     Audit(AuditArgs),
+    /// List or cancel schedules (G2). Requires admin:schedules. `cancel` is a
+    /// soft delete and idempotent; it is also the only way to cancel a
+    /// schedule whose conversation or channel no longer exists, and the way
+    /// to unblock `channel-instance delete` (409) for a failed schedule.
+    Schedule(ScheduleArgs),
 }
 
 #[derive(Args)]
@@ -580,6 +585,37 @@ enum GroupAction {
         group: String,
         #[arg(long)]
         username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct ScheduleArgs {
+    #[command(subcommand)]
+    action: ScheduleAction,
+}
+
+#[derive(Subcommand)]
+enum ScheduleAction {
+    /// List schedules, newest first. Cancelled ones are hidden unless
+    /// `--include-cancelled`. `--limit` 1..=500 (default 100).
+    List {
+        /// Filter to one principal by username. Unknown username -> 404.
+        #[arg(long)]
+        principal: Option<String>,
+        #[arg(long)]
+        include_cancelled: bool,
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        offset: Option<i64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a schedule by id (soft delete, idempotent).
+    Cancel {
+        id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1822,6 +1858,55 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
+        Command::Schedule(ScheduleArgs { action }) => match action {
+            ScheduleAction::List {
+                principal,
+                include_cancelled,
+                limit,
+                offset,
+                token: TokenArg { token },
+            } => {
+                let mut url = admin_url(&cli.url, &["schedules"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    if let Some(p) = &principal {
+                        q.append_pair("principal", p);
+                    }
+                    if include_cancelled {
+                        q.append_pair("include_cancelled", "true");
+                    }
+                    if let Some(l) = limit {
+                        q.append_pair("limit", &l.to_string());
+                    }
+                    if let Some(o) = offset {
+                        q.append_pair("offset", &o.to_string());
+                    }
+                }
+                let resp = client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+            ScheduleAction::Cancel {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["schedules", &id.to_string()])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
+        },
     }
 
     Ok(())
@@ -1856,6 +1941,62 @@ async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_list_and_cancel_parse() {
+        let list = Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "schedule",
+            "list",
+            "--principal",
+            "alice",
+            "--include-cancelled",
+            "--limit",
+            "5",
+            "--offset",
+            "10",
+            "--token",
+            "t",
+        ]);
+        assert!(list.is_ok());
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "schedule",
+            "cancel",
+            id,
+            "--token",
+            "t"
+        ])
+        .is_ok());
+        // A non-UUID id is refused client-side.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "schedule",
+            "cancel",
+            "nope",
+            "--token",
+            "t"
+        ])
+        .is_err());
+        // Missing id.
+        assert!(Cli::try_parse_from([
+            "kubeclaw-admin",
+            "--url",
+            "http://x",
+            "schedule",
+            "cancel",
+            "--token",
+            "t"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn registry_put_warnings_are_extracted_from_the_response_body() {

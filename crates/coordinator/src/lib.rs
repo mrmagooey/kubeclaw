@@ -36,7 +36,7 @@ pub use jobs::{
     FakeJobRunner, JobResult, JobRunner, K8sJobRunner, ToolInvocation, ToolManifestRow,
 };
 pub use llm::{AnthropicProvider, FakeLlm, LlmProvider};
-pub use schedule::ScheduleTurnBuiltin;
+pub use schedule::{CancelScheduleBuiltin, ListSchedulesBuiltin, ScheduleTurnBuiltin};
 pub use turn::read_message::ReadMessageBuiltin;
 pub use turn::{run_turn, OutboundSink, TurnContext, TurnDeps};
 

@@ -1,0 +1,583 @@
+//! Schedule lifecycle (G2, docs/specs/2026-10-05-v2-schedule-lifecycle.md):
+//! scheduler semantics (Task 2) and the model tools (Task 3).
+mod common;
+
+use chrono::{Duration, Utc};
+use common::{due_schedule_fixture, test_deps, turn_ctx, WATCH_CONV};
+use kubeclaw_coordinator::schedule::lifecycle::{
+    CancelScheduleBuiltin, ListSchedulesBuiltin, CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL,
+    NO_SUCH_SCHEDULE,
+};
+use kubeclaw_coordinator::schedule::{fire_one, FireOutcome};
+use kubeclaw_coordinator::turn::tools::{authorize_tool, visible_tool_list, BuiltinTool, CallMeta};
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::schedule::{
+    cancel_owned_schedule, due_schedules, list_schedules_admin, CancelOutcome, ScheduleId,
+    ScheduleRow, ScheduleStatus, Trigger,
+};
+use kubeclaw_store::PrincipalId;
+use kubeclaw_test_support::fixtures::{
+    grant_role, insert_channel, insert_schedule, insert_user, widen_unverified_ceiling,
+};
+use sqlx::PgPool;
+use std::sync::Arc;
+
+async fn snapshot(pool: &PgPool, id: ScheduleId, now: chrono::DateTime<Utc>) -> ScheduleRow {
+    due_schedules(pool, now)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .expect("the fixture schedule must be due")
+}
+
+/// Replaces the fixture's ad-hoc grant roles with the production ones
+/// (`grant_schedule_invoke`, named `schedule-invoke-<id>-<kind>`). A real
+/// cancel revokes exactly those by name; the fixture's `test-role-*` roles
+/// would survive it, so a test of refusal-at-reauthorization needs the real
+/// shape.
+async fn production_grants(
+    pool: &PgPool,
+    principal: kubeclaw_store::PrincipalId,
+    channel: &str,
+    id: ScheduleId,
+) {
+    sqlx::query(
+        "DELETE FROM role WHERE id IN (SELECT role_id FROM role_permission WHERE resource = $1)",
+    )
+    .bind(format!("schedule:{}", id.0))
+    .execute(pool)
+    .await
+    .unwrap();
+    kubeclaw_store::schedule::grant_schedule_invoke(pool, id, principal, channel)
+        .await
+        .unwrap();
+}
+
+async fn audit_count(pool: &PgPool, id: ScheduleId, verdict: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND verdict = $2")
+        .bind(format!("schedule:{}", id.0))
+        .bind(verdict)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn last_turn_id(pool: &PgPool, id: ScheduleId) -> Option<String> {
+    sqlx::query_scalar("SELECT last_turn_id FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn failed_reason(pool: &PgPool, id: ScheduleId) -> Option<String> {
+    sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn pending(pool: &PgPool, id: ScheduleId) -> bool {
+    sqlx::query_scalar("SELECT pending_delivery FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_fire_racing_a_cancel_is_refused_at_reauth_and_the_schedule_is_not_marked_failed() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, channel, id) = due_schedule_fixture(&pool).await;
+    let (cp, cc, control) = due_schedule_fixture(&pool).await; // positive control, never cancelled
+    production_grants(&pool, principal, &channel, id).await;
+    production_grants(&pool, cp, &cc, control).await;
+    let deps = test_deps(pool.clone());
+    let now = Utc::now() + Duration::seconds(1);
+
+    // The batch already holds both rows when the cancel commits.
+    let row = snapshot(&pool, id, now).await;
+    let control_row = snapshot(&pool, control, now).await;
+    assert_eq!(
+        cancel_owned_schedule(&pool, principal, &channel, WATCH_CONV, id)
+            .await
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+
+    assert_eq!(
+        fire_one(&deps, &row, now).await.unwrap(),
+        FireOutcome::SkippedCancelled
+    );
+
+    assert_eq!(
+        failed_reason(&pool, id).await,
+        None,
+        "cancelled wins: never marked failed"
+    );
+    let rows = list_schedules_admin(&pool, Some(principal), true, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].status(), ScheduleStatus::Cancelled);
+    assert_eq!(last_turn_id(&pool, id).await, None, "no turn was bound");
+    assert!(!pending(&pool, id).await);
+    // Refused at re-authorization BECAUSE the roles are gone: one deny row,
+    // no allow row. (Skipping role revocation would flip these two.)
+    assert_eq!(audit_count(&pool, id, "deny").await, 1);
+    assert_eq!(audit_count(&pool, id, "allow").await, 0);
+
+    // Positive control, same test, same deps: the identical fire on the
+    // uncancelled snapshot runs, binds a turn and sets the pending flag.
+    assert_eq!(
+        fire_one(&deps, &control_row, now).await.unwrap(),
+        FireOutcome::Ran
+    );
+    assert!(last_turn_id(&pool, control).await.is_some());
+    assert!(pending(&pool, control).await);
+    assert_eq!(audit_count(&pool, control, "allow").await, 1);
+}
+
+/// The second backstop: authorization still ALLOWS (roles intact -- the
+/// cancel is simulated by setting the column directly) but the advance's SQL
+/// predicate stops the fire before any side effect.
+#[tokio::test]
+async fn a_cancel_between_authorize_and_advance_stops_the_fire_before_any_side_effect() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, _channel, id) = due_schedule_fixture(&pool).await;
+    let (_cp, _cc, control) = due_schedule_fixture(&pool).await;
+    let deps = test_deps(pool.clone());
+    let now = Utc::now() + Duration::seconds(1);
+    let row = snapshot(&pool, id, now).await;
+    let control_row = snapshot(&pool, control, now).await;
+    sqlx::query(
+        "UPDATE schedule SET cancelled_at = now(), cancelled_by = 'test:backstop' WHERE id = $1",
+    )
+    .bind(id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        fire_one(&deps, &row, now).await.unwrap(),
+        FireOutcome::SkippedCancelled
+    );
+
+    assert_eq!(
+        audit_count(&pool, id, "allow").await,
+        1,
+        "authorize allowed: only the advance predicate stopped it"
+    );
+    assert_eq!(last_turn_id(&pool, id).await, None);
+    assert!(!pending(&pool, id).await);
+    let next = list_schedules_admin(&pool, Some(principal), true, 10, 0)
+        .await
+        .unwrap()[0]
+        .next_fire_at;
+    assert!(
+        next.is_some(),
+        "a cancelled one-shot is not retired to infinity"
+    );
+
+    // Positive control: the uncancelled schedule runs through the same path.
+    assert_eq!(
+        fire_one(&deps, &control_row, now).await.unwrap(),
+        FireOutcome::Ran
+    );
+    assert!(last_turn_id(&pool, control).await.is_some());
+    assert!(pending(&pool, control).await);
+}
+
+/// `deny()` (the direct-audit path) on a cancelled schedule writes nothing.
+#[tokio::test]
+async fn deny_on_a_cancelled_schedule_writes_no_scheduler_audit_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, channel, id) = due_schedule_fixture(&pool).await;
+    let (_gp, gchannel, control) = due_schedule_fixture(&pool).await;
+    let deps = test_deps(pool.clone());
+    let now = Utc::now() + Duration::seconds(1);
+    let row = snapshot(&pool, id, now).await;
+    let control_row = snapshot(&pool, control, now).await;
+    // Make fire_one take a deny() path for both: the conversation is gone.
+    for chan in [&channel, &gchannel] {
+        sqlx::query(
+            "DELETE FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+        )
+        .bind(chan)
+        .bind(WATCH_CONV)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    cancel_owned_schedule(&pool, principal, &channel, WATCH_CONV, id)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fire_one(&deps, &row, now).await.unwrap(),
+        FireOutcome::SkippedCancelled
+    );
+    assert_eq!(
+        audit_count(&pool, id, "deny").await,
+        0,
+        "no scheduler-written failure audit"
+    );
+    assert_eq!(failed_reason(&pool, id).await, None);
+
+    // Positive control: the identical deny path on the UNcancelled schedule
+    // audits and fails it.
+    assert!(matches!(
+        fire_one(&deps, &control_row, now).await.unwrap(),
+        FireOutcome::Denied(_)
+    ));
+    assert_eq!(audit_count(&pool, control, "deny").await, 1);
+    assert!(failed_reason(&pool, control).await.is_some());
+}
+
+/// A cancelled-AND-failed row (the cancel raced a fire-time deny that had
+/// already committed) reads `cancelled` in both views.
+#[tokio::test]
+async fn a_row_that_is_both_failed_and_cancelled_reads_cancelled() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, channel, id) = due_schedule_fixture(&pool).await;
+    assert_eq!(
+        kubeclaw_store::schedule::mark_schedule_failed(&pool, id, "grant revoked")
+            .await
+            .unwrap(),
+        kubeclaw_store::schedule::ScheduleWrite::Applied
+    );
+    cancel_owned_schedule(&pool, principal, &channel, WATCH_CONV, id)
+        .await
+        .unwrap();
+    let rows = list_schedules_admin(&pool, Some(principal), true, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].failed_reason.as_deref(), Some("grant revoked"));
+    assert_eq!(rows[0].status(), ScheduleStatus::Cancelled);
+}
+
+const META: CallMeta = CallMeta { group_size: 1 };
+
+struct Conv {
+    p: PrincipalId,
+    channel: String,
+}
+
+async fn world(pool: &PgPool) -> Conv {
+    let p = PrincipalId(
+        insert_user(pool, &format!("u-{}", uuid::Uuid::new_v4()), None, "active").await,
+    );
+    let channel = format!("chan-{}", uuid::Uuid::new_v4());
+    insert_channel(pool, &channel, "oidc_jwt").await;
+    Conv { p, channel }
+}
+
+fn ids_of(v: &serde_json::Value) -> Vec<String> {
+    v["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn list_schedules_returns_only_this_conversations_rows() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = world(&pool).await;
+    let mine = insert_schedule(
+        &pool,
+        w.p.0,
+        &w.channel,
+        "conv-1",
+        "mine",
+        Trigger::Cron("0 0 * * * *".into()),
+    )
+    .await;
+    let sibling = insert_schedule(
+        &pool,
+        w.p.0,
+        &w.channel,
+        "conv-2",
+        "theirs",
+        Trigger::Cron("0 0 * * * *".into()),
+    )
+    .await;
+    let list = ListSchedulesBuiltin::new(pool.clone());
+
+    let ctx1 = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+    let v = list.call(&ctx1, serde_json::json!({}), META).await.unwrap();
+    assert_eq!(ids_of(&v), vec![mine.0.to_string()]);
+    assert_eq!(v["truncated"], false);
+
+    // Positive control for the absence above: the sibling conversation sees its own.
+    let ctx2 = turn_ctx(&pool, w.p, &w.channel, "conv-2").await;
+    let v2 = list.call(&ctx2, serde_json::json!({}), META).await.unwrap();
+    assert_eq!(ids_of(&v2), vec![sibling.0.to_string()]);
+
+    // Another principal in the SAME conversation_ref sees nothing of it.
+    let other = world(&pool).await;
+    let ctx3 = turn_ctx(&pool, other.p, &w.channel, "conv-1").await;
+    assert!(ids_of(&list.call(&ctx3, serde_json::json!({}), META).await.unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn cancel_schedule_cancels_an_own_schedule_and_is_idempotent() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = world(&pool).await;
+    let id = insert_schedule(
+        &pool,
+        w.p.0,
+        &w.channel,
+        "conv-1",
+        "p",
+        Trigger::Cron("0 0 * * * *".into()),
+    )
+    .await;
+    let ctx = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+    let cancel = CancelScheduleBuiltin::new(pool.clone());
+    let args = serde_json::json!({ "schedule_id": id.0.to_string() });
+
+    let first = cancel.call(&ctx, args.clone(), META).await.unwrap();
+    assert_eq!(
+        first,
+        serde_json::json!({ "schedule_id": id.0.to_string(), "status": "cancelled", "already_cancelled": false })
+    );
+    let second = cancel.call(&ctx, args, META).await.unwrap();
+    assert_eq!(second["already_cancelled"], true);
+    assert_eq!(second["status"], "cancelled");
+
+    // And it shows as cancelled in the list.
+    let v = ListSchedulesBuiltin::new(pool.clone())
+        .call(&ctx, serde_json::json!({}), META)
+        .await
+        .unwrap();
+    assert_eq!(v["schedules"][0]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_schedule_of_another_conversation_cannot_be_cancelled_and_looks_exactly_like_an_unknown_id(
+) {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = world(&pool).await;
+    let sibling = insert_schedule(
+        &pool,
+        w.p.0,
+        &w.channel,
+        "conv-2",
+        "p",
+        Trigger::Cron("0 0 * * * *".into()),
+    )
+    .await;
+    let ctx1 = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+    let cancel = CancelScheduleBuiltin::new(pool.clone());
+
+    // Injected ownership fields are ignored (no field to bind to).
+    let not_owned = cancel
+        .call(
+            &ctx1,
+            serde_json::json!({
+                "schedule_id": sibling.0.to_string(),
+                "principal": w.p.0.to_string(),
+                "conversation_ref": "conv-2",
+                "channel_instance": w.channel,
+            }),
+            META,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    let unknown = cancel
+        .call(
+            &ctx1,
+            serde_json::json!({ "schedule_id": uuid::Uuid::new_v4().to_string() }),
+            META,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(not_owned, NO_SUCH_SCHEDULE);
+    assert_eq!(unknown, NO_SUCH_SCHEDULE);
+    assert_eq!(
+        not_owned, unknown,
+        "unknown and not-owned must be byte-identical"
+    );
+
+    // The sibling schedule is untouched...
+    let ctx2 = turn_ctx(&pool, w.p, &w.channel, "conv-2").await;
+    let v = ListSchedulesBuiltin::new(pool.clone())
+        .call(&ctx2, serde_json::json!({}), META)
+        .await
+        .unwrap();
+    assert_eq!(v["schedules"][0]["status"], "active");
+    // ...and its owning conversation CAN cancel it (positive control).
+    let ok = cancel
+        .call(
+            &ctx2,
+            serde_json::json!({ "schedule_id": sibling.0.to_string() }),
+            META,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["already_cancelled"], false);
+}
+
+#[tokio::test]
+async fn cancel_schedule_rejects_a_missing_or_malformed_id_distinctly() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = world(&pool).await;
+    let ctx = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+    let cancel = CancelScheduleBuiltin::new(pool.clone());
+    let bad = cancel
+        .call(&ctx, serde_json::json!({ "schedule_id": "nope" }), META)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        bad,
+        "kubeclaw/cancel_schedule: invalid arguments: schedule_id must be a UUID"
+    );
+    let missing = cancel
+        .call(&ctx, serde_json::json!({}), META)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.starts_with("kubeclaw/cancel_schedule: invalid arguments:"),
+        "{missing}"
+    );
+}
+
+async fn grant_both(pool: &PgPool, w: &Conv, tool: &str) {
+    let resource = format!("tool:{tool}");
+    grant_role(pool, "user", &w.p.0.to_string(), &resource).await;
+    grant_role(pool, "channel_instance", &w.channel, &resource).await;
+}
+
+async fn visible(pool: &PgPool, ctx: &kubeclaw_coordinator::turn::TurnContext) -> Vec<String> {
+    let policy = SqlPolicyEngine::new(pool.clone());
+    let builtins: Vec<Arc<dyn BuiltinTool>> = vec![
+        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
+        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
+    ];
+    let none = kubeclaw_coordinator::FakeCapability::new(vec![], std::collections::HashMap::new());
+    visible_tool_list(
+        pool,
+        &policy,
+        ctx,
+        &builtins,
+        &none,
+        None,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|t| t.name)
+    .collect()
+}
+
+#[tokio::test]
+async fn both_tools_are_visible_only_when_granted_to_the_user_and_the_channel() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = world(&pool).await;
+    let ctx = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+    let policy = SqlPolicyEngine::new(pool.clone());
+
+    assert!(
+        visible(&pool, &ctx).await.is_empty(),
+        "no grants, nothing visible"
+    );
+    assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+        .await
+        .unwrap());
+
+    grant_both(&pool, &w, LIST_SCHEDULES_TOOL).await;
+    assert_eq!(
+        visible(&pool, &ctx).await,
+        vec![LIST_SCHEDULES_TOOL.to_string()],
+        "grants are per tool"
+    );
+    grant_both(&pool, &w, CANCEL_SCHEDULE_TOOL).await;
+    let mut both = visible(&pool, &ctx).await;
+    both.sort();
+    assert_eq!(
+        both,
+        vec![
+            CANCEL_SCHEDULE_TOOL.to_string(),
+            LIST_SCHEDULES_TOOL.to_string()
+        ]
+    );
+    assert!(
+        authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+            .await
+            .unwrap(),
+        "dispatch-time check agrees"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_to_only_the_user_or_only_the_channel_is_not_enough() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let user_only = world(&pool).await;
+    let channel_only = world(&pool).await;
+    let both = world(&pool).await;
+    let resource = format!("tool:{CANCEL_SCHEDULE_TOOL}");
+    grant_role(&pool, "user", &user_only.p.0.to_string(), &resource).await;
+    grant_role(&pool, "channel_instance", &channel_only.channel, &resource).await;
+    grant_both(&pool, &both, CANCEL_SCHEDULE_TOOL).await;
+    let policy = SqlPolicyEngine::new(pool.clone());
+
+    for w in [&user_only, &channel_only] {
+        let ctx = turn_ctx(&pool, w.p, &w.channel, "conv-1").await;
+        assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+            .await
+            .unwrap());
+        assert!(visible(&pool, &ctx).await.is_empty());
+    }
+    // Positive control: grants on both sides allow.
+    let ctx = turn_ctx(&pool, both.p, &both.channel, "conv-1").await;
+    assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn an_unverified_channel_is_refused_for_both_tools_until_the_ceiling_is_widened() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let p = PrincipalId(insert_user(&pool, "unv-user", None, "active").await);
+    insert_channel(&pool, "unv-chan", "none").await;
+    let w = Conv {
+        p,
+        channel: "unv-chan".into(),
+    };
+    let ctx = turn_ctx(&pool, p, "unv-chan", "conv-1").await;
+    let policy = SqlPolicyEngine::new(pool.clone());
+    for tool in [LIST_SCHEDULES_TOOL, CANCEL_SCHEDULE_TOOL] {
+        grant_both(&pool, &w, tool).await;
+    }
+
+    assert!(
+        visible(&pool, &ctx).await.is_empty(),
+        "the unverified-ceiling caps both tools"
+    );
+    assert!(!authorize_tool(&policy, &ctx, LIST_SCHEDULES_TOOL)
+        .await
+        .unwrap());
+    assert!(!authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+        .await
+        .unwrap());
+
+    // Positive control: the documented operator fix, per tool.
+    widen_unverified_ceiling(&pool, &format!("tool:{LIST_SCHEDULES_TOOL}")).await;
+    assert_eq!(
+        visible(&pool, &ctx).await,
+        vec![LIST_SCHEDULES_TOOL.to_string()]
+    );
+    widen_unverified_ceiling(&pool, &format!("tool:{CANCEL_SCHEDULE_TOOL}")).await;
+    assert_eq!(visible(&pool, &ctx).await.len(), 2);
+    assert!(authorize_tool(&policy, &ctx, CANCEL_SCHEDULE_TOOL)
+        .await
+        .unwrap());
+}

@@ -97,6 +97,7 @@ Plus a follow-up that shaped the whole security design:
 | **Gap closure (group 1 follow-ups)** | Broker: capability-token verification + header-strip deduped into shared helpers (behaviour-preserving), plus a closed Host-entry token-denial audit gap. Coordinator: main-container Kubernetes failures (`jobs.create`, `wait_for_pod`, `attach_and_feed_stdin`, `wait_for_exit_code`, `resolve_base_url_envs`, `secrets.create`) now fail only that tool call, matching the workspace-prep path (no spec file — `.superpowers/sdd/g1/progress.md`) | **Merged to `v2`** (2026-10-01) |
 | **Capability composition (cycles 1+2)** | Workload gateway (`gateway_bind` :9003) with delegation tokens, `uses` manifests, service principals, `POST /v1/messages`, aggregated stateless `POST /mcp` (`<Y>__<tool>`, child delegations, depth bound), D0 credential check at tool dispatch (`docs/specs/2026-10-02-v2-capability-composition.md`) | **Merged to `v2`** (`c21dc2cb`, 2026-10-03) |
 | **Principal claims (G1)** | Optional signed claims (channel_verified, username, email, groups with provenance) on capability, hook, gateway-callee identity tokens and a tool-Job identity file, declared per manifest (`docs/specs/2026-10-04-v2-principal-claims.md`) | **Implemented on branch `feat/principal-claims`** (plan `docs/plans/2026-10-04-v2-principal-claims.md`); gates and merge pending |
+| **Schedule lifecycle (G2)** | Model tools `kubeclaw/list_schedules` / `kubeclaw/cancel_schedule`, admin `GET /admin/schedules` + `DELETE /admin/schedules/:id` (`admin:schedules`), `kubeclaw-admin schedule list\|cancel`; soft cancel (migration 0027), cancelled wins over failed (`docs/specs/2026-10-05-v2-schedule-lifecycle.md`) | **Implemented on branch `feat/schedule-lifecycle`** (plan `docs/plans/2026-10-05-v2-schedule-lifecycle.md`); gates and merge pending. Resolved defect: built-in tool results were not MCP-wrapped, so the model saw `null` for schedule_turn (pre-existing) -- fixed by wrapping in the turn loop (`mcp_wrap_builtin_result`) |
 
 ### Current numbers
 
@@ -1662,6 +1663,41 @@ ids, and no Job (hence no broker token) is created.
      capability/hook still receives the flag-only token (spec §12 C3).
      Follow-up: none, accepted by design: fresh reads are what keep the freshness bounds
      short; a cache would be the change to revisit if load demands it.
+
+### From schedule lifecycle (G2), `docs/specs/2026-10-05-v2-schedule-lifecycle.md` §10
+
+136. **Cancel and create are not atomic (no update).** "Change the schedule" is create-then-cancel;
+     a failure between the steps leaves both active and the old one keeps firing until cancelled.
+     Create-first was chosen so a failure never loses the user's automation.
+     Follow-up: an update tool if a user need appears; it would be a single transaction.
+137. **Quota cannot be reclaimed by cancelling.** `ScheduleCreate` is a token-bucket rate limit, not
+     an active count; cancel refunds nothing and there is no slot to free.
+     Follow-up: none, accepted by design: a rate limit has no slot to return.
+138. **Cancel leaves an in-flight turn running.** A scheduled turn that has started completes and
+     delivers; only later occurrences are stopped. A fire racing a cancel can also spend one
+     `schedule_fire` quota token and leave one allow audit row.
+     Follow-up: turn cancellation (roadmap G5).
+139. **Cancelled rows are retained.** The model list orders non-cancelled rows first, so cancelled rows
+     never crowd out live ones; with more than 50 live rows the oldest are omitted (`truncated: true`)
+     and the operator uses the admin list.
+     Follow-up: retention/GC of old cancelled rows if volume warrants.
+140. **Cancelled rows of a deleted channel instance are orphaned.** They reappear (after live ones) in
+     the model list if a new instance reuses the id and conversation.
+     Follow-up: none, accepted: they can never fire and sort after live rows.
+141. **A fire-time deny racing a cancel leaves one `authz_audit` deny row** written by `authorize()`
+     itself, with no failure recorded on the schedule.
+     Follow-up: none, accepted by design: the audit row is truthful about the deny.
+142. **Built-in tool errors reach the model as raw error text** (e.g. sqlx messages). They are now
+     logged at `warn` (tool, principal, error) but not sanitised.
+     Follow-up: a typed `ToolError { UserFacing(String), Internal(anyhow) }` so user-facing texts (e.g.
+     `no such schedule in this conversation`, invalid-arguments messages) stay visible while internal
+     errors become an opaque message; touches `schedule_turn`, `read_message` and the schedule
+     lifecycle built-ins.
+143. **A registry tool result that is not MCP-shaped renders as `null` to the model.**
+     `job_result_to_content` (crates/coordinator/src/turn/mod.rs) passes `JobResult::Ok(v)` through
+     verbatim; built-ins are now MCP-wrapped (G2) but registry tools are not. The tool contract
+     (`tool-result.schema.json`) requires MCP shape, so a conforming tool is unaffected.
+     Follow-up: validate or wrap non-conforming registry results the same way.
 
 ---
 

@@ -890,6 +890,10 @@ pub async fn rotate_channel_instance_credential(
 /// dropped it), so a schedule could be inserted in the window between the
 /// EXISTS check and this transaction's commit, becoming exactly the kind
 /// of orphaned reference this check exists to prevent.
+///
+/// Cancelled schedules (G2) do not count: their rows are kept but can never
+/// fire. A *failed* schedule still blocks -- cancel it with
+/// `kubeclaw-admin schedule cancel` first.
 pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -907,7 +911,7 @@ pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<
     }
 
     let has_schedule: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schedule WHERE channel_instance_id = $1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schedule WHERE channel_instance_id = $1 AND cancelled_at IS NULL)")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;

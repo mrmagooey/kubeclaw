@@ -277,7 +277,7 @@ fn originated_turn_fires_with_the_pinned_principal_not_an_injected_one() -> Resu
     let last_seen = loop {
         let seen = psql_scalar(latest_assistant_text)?;
         // "tool result received: null" is the *creation* turn's own reply
-        // (the `kubeclaw/schedule_turn` built-in returns no payload), which
+        // (the `kubeclaw/schedule_turn` built-in returns `{"schedule_id": ...}`), which
         // is already in this conversation before the schedule ever fires --
         // so matching on "tool result received:" alone would pass instantly
         // without the fired turn having done anything at all.

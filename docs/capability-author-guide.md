@@ -366,6 +366,24 @@ received) and `reference/tool-workspace-read` (with `{"show_identity": true}` it
 file as the FIRST result block, `identity_file=absent` if there is none; without the argument
 it adds nothing). Both are test vehicles. Do not copy the file echo: see the bold rule above.
 
+## 5d. Turn schedules and capabilities
+
+KubeClaw lets the **model** create, list and cancel scheduled turns
+(`kubeclaw/schedule_turn`, `kubeclaw/list_schedules`, `kubeclaw/cancel_schedule`).
+These are coordinator built-ins, not capability tools. Operator-side detail
+(grants, the admin CLI, cancel semantics) is in `docs/INSTALL.md`, "Operating
+schedules".
+
+- A capability **cannot** create, list or cancel turn schedules. Every
+  `kubeclaw/*` name is refused at the workload gateway's `/mcp` by design, so a
+  capability cannot reach them through `/mcp` either. What you see on a refusal
+  is a 403 `hook_not_callable` (see the errors table in §6/§7); do not retry it.
+- If your capability needs its own recurring or deferred work (re-indexing,
+  polling, a watch list), run that work in **your own deployment** with
+  service-mode gateway access (§5): a service token, a `svc:<capability>`
+  principal, and the quota buckets that come with it. Do not ask the operator
+  for a turn schedule on your behalf.
+
 ## 6. What to expect
 
 All refusals have the Anthropic error shape
