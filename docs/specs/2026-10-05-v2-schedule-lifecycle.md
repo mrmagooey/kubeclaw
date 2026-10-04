@@ -47,7 +47,7 @@ by this.
 | D5b | Both tools are gated by `authorize(invoke, tool:kubeclaw/list_schedules | tool:kubeclaw/cancel_schedule)` — the same `authorize_tool` used at tool-list time and again at dispatch time — including the channel ceiling and the unverified-ceiling. A negative test on an unverified channel. |
 | D6 | A turn that has started finishes. A not-yet-started fire is refused at fire-time re-authorization (the roles are gone) and, by D3a, does not mark the schedule failed. |
 | D7 | Admin: `GET /admin/schedules?principal=&include_cancelled=&limit=&offset=` (default limit 100, max 500) and `DELETE /admin/schedules/:id` (soft cancel, idempotent); CLI `kubeclaw-admin schedule list|cancel`; new grant `admin:schedules` (covered by the bootstrap admin's `admin:*`, like every other `admin:<resource>`). |
-| D8 | Model list: at most 50 entries, newest first, `truncated: true` when more exist; `payload` and the failed reason are each truncated to 500 characters in the model view; fields `id`, `trigger`, `next_fire_at`, `payload`, `status`, `created_at` (+ `failed_reason` when failed). A list consumes no quota. |
+| D8 | Model list: at most 50 entries, non-cancelled first then cancelled, each group newest first, `truncated: true` when more exist; `payload` and the failed reason are each truncated to 500 characters in the model view; fields `id`, `trigger`, `next_fire_at`, `payload`, `status`, `created_at` (+ `failed_reason` when failed). A list consumes no quota. |
 | D9 | Failed schedules are listed with their reason and are cancellable. |
 
 Resolutions of details the approved design left open (binding):
@@ -55,7 +55,7 @@ Resolutions of details the approved design left open (binding):
 | # | Resolution |
 |---|------------|
 | R1 | Retired one-shots (`next_fire_at = 'infinity'`, 0006's retirement encoding) render `next_fire_at: null`; status stays `active` (the approved status set has no `completed`). The tool descriptions say "`next_fire_at: null` means a one-shot that has already run". |
-| R2 | The model list includes cancelled rows (status `cancelled`), as D8's status set implies; there is no filter argument. The admin list excludes them unless `include_cancelled=true`. |
+| R2 | The model list includes cancelled rows (status `cancelled`), as D8's status set implies; there is no filter argument. **Ordering (controller ruling): non-cancelled rows (active and failed) first, newest first, then cancelled rows newest first, all inside the 50 cap, so cancelled rows can never crowd out live ones.** The admin list excludes cancelled rows unless `include_cancelled=true` and stays purely newest-first. |
 | R3 | Not-found and not-owned both return the tool error text `no such schedule in this conversation` (an `isError` tool result, like `read_message`'s `no such message in this conversation`). A malformed `schedule_id` is a distinct argument error (it reveals nothing). |
 | R4 | `principal` in the admin list is a **username** (like `audit authz --user`); an unknown username is 404. |
 | R5 | Cancel does not touch `pending_delivery`. |
@@ -265,7 +265,7 @@ List queries (columns per §3.3, `JOIN "user" u ON u.id = s.principal`):
 ```sql
 -- list_conversation_schedules ($4 = limit)
 WHERE s.principal = $1 AND s.channel_instance_id = $2 AND s.conversation_ref = $3
-ORDER BY s.created_at DESC, s.id DESC LIMIT $4
+ORDER BY (s.cancelled_at IS NOT NULL), s.created_at DESC, s.id DESC LIMIT $4
 
 -- list_schedules_admin
 WHERE ($1::uuid IS NULL OR s.principal = $1)
@@ -321,7 +321,7 @@ ignored by serde, exactly as `ScheduleTurnArgs`).
 Description (exact):
 
 ```
-List the scheduled turns created in THIS conversation (newest first, at most 50): both cron schedules and one-shot `at` schedules, including ones that have failed or been cancelled. Each entry has `id`, `trigger` ({"cron": ...} or {"at": ...}), `next_fire_at` (null for a one-shot that has already run), `payload`, `status` ("active", "failed" with a `failed_reason`, or "cancelled") and `created_at`. If more than 50 exist, `truncated` is true. Use an `id` with kubeclaw/cancel_schedule to stop a schedule.
+List the scheduled turns created in THIS conversation (at most 50; live schedules first, then cancelled ones, newest first within each): both cron schedules and one-shot `at` schedules, including ones that have failed or been cancelled. Each entry has `id`, `trigger` ({"cron": ...} or {"at": ...}), `next_fire_at` (null for a one-shot that has already run), `payload`, `status` ("active", "failed" with a `failed_reason`, or "cancelled") and `created_at`. If more than 50 exist, `truncated` is true. Use an `id` with kubeclaw/cancel_schedule to stop a schedule.
 ```
 
 Input schema (exact; `additionalProperties` deliberately not set, like
@@ -606,7 +606,7 @@ Store (`crates/store/tests/schedule.rs`):
 - `advance_next_fire_at` on a cancelled schedule ⇒ `SkippedCancelled`,
   `next_fire_at` unchanged (cron and one-shot); a missing id ⇒ `Missing`.
 - list: conversation-scoped (a sibling conversation's schedule absent, with
-  the own one present as positive control), newest first, limit honoured,
+  the own one present as positive control), non-cancelled first then cancelled (newest first within each), limit honoured, 50 newer cancelled + 1 old active ⇒ the active one is listed first and within the cap (positive control: the same rows ordered purely by `created_at DESC` would drop it),
   retired one-shot ⇒ `next_fire_at` `None`, cancelled and failed rows carry
   status and reason.
 - admin list: `principal` filter, `include_cancelled`, `limit`/`offset`
@@ -702,15 +702,15 @@ directive, then the real `kubeclaw-admin`:
 138. **Cancel leaves an in-flight turn running.** A scheduled turn that has
      started (after `advance_next_fire_at`) completes and delivers; there is no
      turn-cancel mechanism (roadmap G5). Only later occurrences are stopped.
-139. **Cancelled rows are retained and can crowd the model view.** The model list
-     is newest-first, capped at 50, and includes cancelled rows; more than 50
-     newer cancelled rows can push an old active schedule out of the model's
-     view, in which case the operator cancels it by id through the admin route
-     (full, untruncated, paginated listing). Cancelled rows of a deleted
-     channel instance are orphaned and reappear in the model list if a new
-     instance later reuses the same id and conversation. A fire-time deny that
-     races a cancel leaves one `authz_audit` deny row written by `authorize()`
-     itself (accurate: the grant was already gone).
+139. **Cancelled rows are retained.** The model list orders non-cancelled
+     rows first (newest first) and then cancelled rows, so cancelled rows never
+     crowd out live ones; with more than 50 live rows the oldest live rows
+     are omitted (`truncated: true`) and the operator uses the admin list
+     (full, untruncated, paginated). Cancelled rows of a deleted channel
+     instance are orphaned and reappear in the model list (after the live
+     ones) if a new instance later reuses the same id and conversation. A
+     fire-time deny that races a cancel leaves one `authz_audit` deny row
+     written by `authorize()` itself (accurate: the grant was already gone).
 
 ## 11. Out of scope
 
@@ -727,4 +727,9 @@ directive, then the real `kubeclaw-admin`:
 
 ## 12. Plan-time corrections
 
-(none yet — populated during planning, binding once added)
+- **C1 (R2, D8, §4.1, §5.1.1, §9.2): the model list orders non-cancelled
+  rows first.** Controller ruling after approval: cancelled rows must never
+  crowd live ones out of the 50-row cap. `list_conversation_schedules` uses
+  `ORDER BY (s.cancelled_at IS NOT NULL), s.created_at DESC, s.id DESC`; the
+  admin list is unchanged (purely newest-first). Supersedes the "newest
+  first" wording of D8 and the crowding part of risk 139.
