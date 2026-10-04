@@ -1647,14 +1647,20 @@ ids, and no Job (hence no broker token) is created.
 133. **Tool-Job claims are valid for the Job's lifetime.** The identity file is minted once at
      Job creation (exp = timeout + 15 s) and not refreshed; a user suspended mid-Job keeps valid
      claims until it expires.
+     Follow-up: none, accepted by design: the file is a bounded-lifetime token like every
+     other, and refreshing it would need a channel into a running Job.
 134. **A group is as trustworthy as its creation authority.** A KubeClaw admin can create a
      `local` group with any name; `source` is the mitigation and workloads must filter on it.
+     Follow-up: none, accepted by design: group creation is an administrator privilege, and
+     the guide tells authors to filter on `source`.
 135. **Every claim-carrying mint reads the database, and `channel_verified` rides on every call
-     token.** By design (D9, no cache) each capability call, hook call, callee call and Job
+     token.** By design (no claims cache) each capability call, hook call, callee call and Job
      creation does one channel-verification read, plus one attribute read when claims are
      declared; a channel-manifest read failure therefore fails the call for EVERY capability,
      declared or not (fail closed). Measured: a typical 10-group token is 1419 bytes against the
      4096 default.
+     Follow-up: none, accepted by design: fresh reads are what keep the freshness bounds
+     short; a cache would be the change to revisit if load demands it.
 
 ---
 
