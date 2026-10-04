@@ -1682,6 +1682,8 @@ struct Recorder {
     hang: bool,
     /// Delay of every list_tools answer.
     list_delay: Duration,
+    /// (endpoint, identity token) of every list_tools call.
+    list_identities: std::sync::Mutex<Vec<(String, String)>>,
 }
 impl Recorder {
     fn tool(name: &str) -> McpTool {
@@ -1704,7 +1706,11 @@ impl Recorder {
 }
 #[async_trait::async_trait]
 impl CapabilityClient for Recorder {
-    async fn list_tools(&self, endpoint: &str, _token: &str) -> anyhow::Result<Vec<McpTool>> {
+    async fn list_tools(&self, endpoint: &str, token: &str) -> anyhow::Result<Vec<McpTool>> {
+        self.list_identities
+            .lock()
+            .unwrap()
+            .push((endpoint.into(), token.into()));
         if self.hang {
             std::future::pending::<()>().await;
         }
@@ -2863,4 +2869,331 @@ async fn a_middle_hop_call_is_refused_without_dialling_the_leaf() {
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("not_declared"), "{v}");
     assert_eq!(rec.calls().len(), 2, "no further dial");
+}
+
+// ---- Task 5: callee claims (principal claims G1, spec D8, §4.3, §4.4) ----
+
+use kubeclaw_test_support::fixtures::{add_member, widen_unverified_ceiling};
+
+/// Sets a manifest's `identity_claims` directly (the admin route is covered in admin_registry.rs).
+async fn declare(pool: &PgPool, kind: &str, name: &str, claims: Value) {
+    let table = match kind {
+        "capability" => "capability_manifest",
+        "tool" => "tool_manifest",
+        other => panic!("unknown manifest kind {other}"),
+    };
+    sqlx::query(&format!(
+        "UPDATE {table} SET identity_claims = $1 WHERE name = $2"
+    ))
+    .bind(&claims)
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A human with an email and groups, calling `rag` via `summarise` in turn `t1` on `chan`
+/// (`verification` of that channel is a parameter). `summarise` (the CALLER) declares email and
+/// every group; `rag` (the CALLEE) declares username and the `team-` groups only.
+async fn turn_callee_world(gw: &Gw, verification: &str) -> (Uuid, String) {
+    insert_channel(&gw.pool, "chan", verification).await;
+    let user = insert_user(&gw.pool, "ursula", "human").await;
+    sqlx::query(r#"UPDATE "user" SET email = 'ursula@example.com' WHERE id = $1"#)
+        .bind(user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    add_member(&gw.pool, user, "team-a", "local").await;
+    add_member(&gw.pool, user, "team-b", "oidc:https://idp.example:8443").await;
+    add_member(&gw.pool, user, "secret-club", "local").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["rag"]})).await;
+    insert_capability(&gw.pool, "rag", json!({})).await;
+    declare(
+        &gw.pool,
+        "capability",
+        "summarise",
+        json!({"email": true, "groups": true}),
+    )
+    .await;
+    declare(
+        &gw.pool,
+        "capability",
+        "rag",
+        json!({"username": true, "groups": {"prefixes": ["team-"]}}),
+    )
+    .await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:rag").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:rag").await;
+    let tok = mint(
+        &gw.ring,
+        &turn_claims(user, "capability:summarise", "t1", "chan"),
+    );
+    (user, tok)
+}
+
+fn g(name: &str, source: &str) -> kubeclaw_broker::GroupClaim {
+    kubeclaw_broker::GroupClaim::new(name, source)
+}
+
+/// Mutation 5 (use the caller's declaration for the callee) must make this fail.
+#[tokio::test]
+async fn a_callee_gets_claims_per_its_own_declaration_for_the_original_principal() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1").unwrap();
+    let (s, body) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "{body}");
+    let c = rec.calls().pop().expect("the callee was dialled");
+    let ident = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&c.identity, "rag")
+        .unwrap();
+    assert_eq!(
+        ident.principal,
+        user.to_string(),
+        "the ORIGINAL charged principal"
+    );
+    assert_eq!(
+        ident.channel_verified,
+        Some(true),
+        "from the original conversation's channel"
+    );
+    assert_eq!(
+        ident.username.as_deref(),
+        Some("ursula"),
+        "the callee declared username"
+    );
+    assert_eq!(
+        ident.email, None,
+        "the CALLER declared email; the callee did not, so it never appears"
+    );
+    assert_eq!(
+        ident.groups,
+        Some(vec![
+            g("team-a", "local"),
+            g("team-b", "oidc:https://idp.example:8443")
+        ]),
+        "the callee's prefix filter applies; `secret-club` is dropped, the caller's all-groups declaration is irrelevant"
+    );
+    assert!(
+        !body.to_string().contains(&c.identity),
+        "the caller never receives the callee's token"
+    );
+}
+
+/// D4 + D8: an unverified ORIGINAL channel suppresses everything but the flag, even for a callee.
+#[tokio::test]
+async fn an_unverified_original_channel_suppresses_the_callee_claims() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_user, tok) = turn_callee_world(&gw, "none").await;
+    widen_unverified_ceiling(&gw.pool, "capability:rag").await;
+    let _live = gw.live.register("t1").unwrap();
+    assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
+    let c = rec.calls().pop().expect("the callee was dialled");
+    let ident = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&c.identity, "rag")
+        .unwrap();
+    assert_eq!(
+        (
+            ident.channel_verified,
+            ident.username,
+            ident.email,
+            ident.groups
+        ),
+        (Some(false), None, None, None)
+    );
+    // positive control: the SAME user, token and callee once the channel is verified discloses the declaration
+    sqlx::query("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'chan-type'")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
+    let c = rec.calls().pop().unwrap();
+    let ident = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&c.identity, "rag")
+        .unwrap();
+    assert_eq!(ident.channel_verified, Some(true));
+    assert_eq!(ident.username.as_deref(), Some("ursula"));
+}
+
+#[tokio::test]
+async fn a_service_mode_callee_is_not_suppressed_and_carries_no_channel_verified() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+    declare(
+        &gw.pool,
+        "capability",
+        "rag",
+        json!({"username": true, "email": true, "groups": true}),
+    )
+    .await;
+    assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
+    let c = rec.calls().pop().unwrap();
+    let ident = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&c.identity, "rag")
+        .unwrap();
+    assert_eq!(ident.channel_verified, None);
+    assert_eq!(ident.username.as_deref(), Some("svc:summarise"));
+    assert_eq!(ident.email, Some(None));
+    assert_eq!(ident.groups, Some(vec![]));
+}
+
+/// Mutation 2 (fall back to `channel_verified: true` on a lookup failure) must make this fail.
+#[tokio::test]
+async fn a_channel_lookup_failure_fails_the_callee_mint_closed() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    // Authorization must still pass once the channel row is gone (a missing channel reads as
+    // unverified), so the ONLY thing standing between the callee and a disclosure is the mint.
+    widen_unverified_ceiling(&gw.pool, "capability:rag").await;
+    let _live = gw.live.register("t1").unwrap();
+    assert_eq!(
+        call(&gw, &tok, "rag__lookup").await.0,
+        200,
+        "positive control: the channel exists"
+    );
+    let dialled = rec.calls().len();
+    sqlx::query("DELETE FROM channel_instance WHERE id = 'chan'")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(
+        s, 500,
+        "fail closed with an internal error, never a verified token: {v}"
+    );
+    assert_eq!(
+        rec.calls().len(),
+        dialled,
+        "the callee must not be dialled when the lookup fails"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_original_principal_gets_no_callee_token() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1").unwrap();
+    assert_eq!(
+        call(&gw, &tok, "rag__lookup").await.0,
+        200,
+        "positive control"
+    );
+    let dialled = rec.calls().len();
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    // A disabled human is denied unconditionally by `authorize()` before any mint is attempted
+    // (S3-T4), so the observable is the audited 403 `not_permitted` refusal, and no dial.
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert!(
+        reason.contains("disabled"),
+        "the deny row names the disabled principal: {reason}"
+    );
+    assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
+}
+
+#[tokio::test]
+async fn tools_list_tokens_stay_claim_free_even_for_a_declaring_callee() {
+    let (gw, rec) = start_mcp(
+        cfg(),
+        Recorder::default().with_tools(&ep("rag"), &["lookup"]),
+    )
+    .await;
+    let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+    declare(
+        &gw.pool,
+        "capability",
+        "rag",
+        json!({"username": true, "groups": true}),
+    )
+    .await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let listed = rec.list_identities.lock().unwrap().clone();
+    assert_eq!(listed.len(), 1, "the callee was listed once: {listed:?}");
+    let ident = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&listed[0].1, "rag")
+        .unwrap();
+    assert_eq!(
+        (
+            ident.channel_verified,
+            ident.username,
+            ident.email,
+            ident.groups
+        ),
+        (None, None, None, None)
+    );
+    // positive control: a tools/call to the same callee DOES carry the claims
+    assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
+    let called = rec.calls().pop().unwrap();
+    let c = gw
+        .ring
+        .verifying_only()
+        .verify_identity(&called.identity, "rag")
+        .unwrap();
+    assert_eq!(c.username.as_deref(), Some("svc:summarise"));
+}
+
+/// Spec §3.4: over budget fails THIS call with the code; the callee is never dialled. Self-measuring:
+/// the budget is EXACTLY the length of the claim-free callee token, so claims alone cause the overflow.
+#[tokio::test]
+async fn an_over_budget_callee_token_fails_the_call_with_the_code() {
+    // Phase 1: the claim-free (undeclared) service-mode callee token under the default budget.
+    let claim_free_len = {
+        let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+        let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+        assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
+        rec.calls().pop().unwrap().identity.len()
+    }; // the first gateway (and its log lock) is dropped before phase 2 starts
+       // Phase 2: a gateway whose budget is exactly that length.
+    let tight = GatewayConfig {
+        identity_token_max_bytes: claim_free_len,
+        ..cfg()
+    };
+    let (gw, rec) = start_mcp(tight, Recorder::default()).await;
+    let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+    // control: the claim-free call fits the budget exactly and is dialled
+    let (_, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(
+        v["result"]["isError"], false,
+        "claim-free control at the boundary: {v}"
+    );
+    assert_eq!(rec.calls().len(), 1);
+    // the same call WITH claims overflows: this one call fails with the code, nothing is dialled
+    declare(
+        &gw.pool,
+        "capability",
+        "rag",
+        json!({"username": true, "groups": true}),
+    )
+    .await;
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "a JSON-RPC result, not an HTTP failure: {v}");
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(
+        v["result"]["content"][0]["text"], "identity_claims_too_large",
+        "{v}"
+    );
+    assert_eq!(
+        rec.calls().len(),
+        1,
+        "never dialled for the over-budget call"
+    );
 }
