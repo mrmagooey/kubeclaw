@@ -459,6 +459,13 @@ async fn run_one_tool_call(
                 // No keyring: this coordinator cannot sign one, so a tool simply gets none.
                 None => None,
             };
+            // Spec §3.5: a tool that declares `identity_claims` gets an identity file.
+            // A mint failure (over budget, disabled principal, lookup failure) fails
+            // only this call and NO Job is created.
+            let identity = match tool_job_identity(deps, ctx, manifest).await {
+                Ok(i) => i,
+                Err(failed) => return Ok(failed),
+            };
             // Logged here, not just propagated: an unexpected JobRunner
             // error (as opposed to a JobResult::Error/Timeout, both handled
             // above) ends the whole turn via `?` -- after the tool loop in
@@ -479,6 +486,7 @@ async fn run_one_tool_call(
                     &ctx.principal,
                     &attachments,
                     delegation.as_deref(),
+                    identity.as_deref(),
                 )
                 .await
                 .inspect_err(|e| {
@@ -608,6 +616,61 @@ async fn capability_call_identity(
             )}],
             "isError": true,
         })
+    })
+}
+
+/// The identity token for a tool Job (spec §3.5): minted iff the manifest declares a
+/// non-empty `identity_claims`, `aud` = `tool:<name>` (spec §12 C1), lifetime
+/// `timeout_seconds + TIMEOUT_SLACK` (the broker token's own formula, so they expire
+/// together). `Ok(None)` = nothing declared (no mint, no file). Declared but
+/// unmintable (no signer, disabled principal, over budget, lookup failure) is an
+/// `Err` carrying the model-visible `isError` result; the caller creates no Job.
+async fn tool_job_identity(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    manifest: &crate::jobs::ToolManifestRow,
+) -> Result<Option<String>, serde_json::Value> {
+    let Some(decl) = manifest.identity_claims.as_ref().filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    let name = &manifest.name;
+    let failed = |reason: &str| {
+        serde_json::json!({
+            "content": [{"type": "text", "text": format!("tool {name} could not be run: {reason}")}],
+            "isError": true,
+        })
+    };
+    let Some(keyring) = deps.keyring.as_ref() else {
+        return Err(failed("identity unavailable for this turn"));
+    };
+    let workload = format!("tool:{name}");
+    // C1: kind-qualified audience; registered names match ^[a-z0-9_]+$, so no capability can expect it.
+    let aud = format!("tool:{name}");
+    crate::principal_claims::mint_workload_identity(
+        crate::principal_claims::WorkloadIdentityRequest {
+            pool: &deps.pool,
+            keyring,
+            principal: ctx.principal,
+            context: crate::principal_claims::ClaimsContext::Channel(&ctx.channel_instance),
+            conversation_ref: &ctx.conversation_ref,
+            audience: &aud,
+            decl: Some(decl),
+            ttl: std::time::Duration::from_secs(manifest.timeout_seconds as u64)
+                + crate::jobs::k8s::TIMEOUT_SLACK,
+            max_bytes: deps.identity_token_max_bytes,
+            workload: &workload,
+        },
+    )
+    .await
+    .map(|minted| Some(minted.token))
+    .map_err(|e| {
+        tracing::error!(error = %e, tool = %name, "minting tool identity token failed");
+        match &e {
+            crate::principal_claims::ClaimsMintError::TooLarge(_) => {
+                failed(kubeclaw_broker::IDENTITY_CLAIMS_TOO_LARGE)
+            }
+            _ => failed("identity unavailable for this turn"),
+        }
     })
 }
 
@@ -1806,5 +1869,84 @@ mod claims_site_tests {
             err["content"][0]["text"],
             "capability tool rag__echo could not be called: identity unavailable for this turn"
         );
+    }
+
+    fn manifest_with(
+        claims: Option<serde_json::Value>,
+        timeout: i32,
+    ) -> crate::jobs::ToolManifestRow {
+        crate::jobs::ToolManifestRow {
+            name: "probe".into(),
+            image: format!("ex.com/probe@sha256:{}", "0".repeat(64)),
+            description: "d".into(),
+            args_json_schema: serde_json::json!({"type": "object"}),
+            credentials: vec![],
+            resources: serde_json::json!({}),
+            timeout_seconds: timeout,
+            needs_workspace: false,
+            uses: Default::default(),
+            identity_claims: claims.map(|c| serde_json::from_value(c).unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_job_identity_is_minted_only_for_a_non_empty_declaration_and_a_disabled_principal_gets_none(
+    ) {
+        let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+        let (off, on) = seed_users(&pool).await;
+        let ring = KeyRing::generate("k1");
+        let d = deps(&pool, &ring);
+        let declared = manifest_with(Some(serde_json::json!({"username": true})), 40);
+        // no declaration, and an all-false declaration, mean no mint and no file
+        assert_eq!(
+            tool_job_identity(&d, &ctx_for(on), &manifest_with(None, 40))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            tool_job_identity(
+                &d,
+                &ctx_for(on),
+                &manifest_with(Some(serde_json::json!({"username": false})), 40)
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        // declared + active: a token whose aud is `tool:<name>`
+        let tok = tool_job_identity(&d, &ctx_for(on), &declared)
+            .await
+            .unwrap()
+            .expect("declared -> minted");
+        let c = ring
+            .verifying_only()
+            .verify_identity(&tok, "tool:probe")
+            .unwrap();
+        assert!(
+            ring.verifying_only()
+                .verify_identity(&tok, "probe")
+                .is_err(),
+            "the bare tool name is not its audience"
+        );
+        assert_eq!(c.username.as_deref(), Some("on"));
+        // declared + disabled: no token; the call is refused model-visibly (the Job is never created)
+        let refused = tool_job_identity(&d, &ctx_for(off), &declared)
+            .await
+            .unwrap_err();
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("identity unavailable"),
+            "{refused}"
+        );
+        // declared but this coordinator has no signer: fail closed, never a Job without its file
+        let mut no_keyring = deps(&pool, &ring);
+        no_keyring.keyring = None;
+        assert!(tool_job_identity(&no_keyring, &ctx_for(on), &declared)
+            .await
+            .is_err());
     }
 }

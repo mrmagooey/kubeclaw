@@ -840,3 +840,368 @@ async fn the_disclosed_claim_names_are_logged_and_no_value_is() {
         "the token itself must never be logged"
     );
 }
+
+async fn register_tool(pool: &PgPool, name: &str, timeout: i32, claims: Option<serde_json::Value>) {
+    sqlx::query("INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims) VALUES ($1, $2, 'd', '{}'::jsonb, '{}', '{}'::jsonb, $3, false, '{}'::jsonb, $4) ON CONFLICT (name) DO UPDATE SET identity_claims = EXCLUDED.identity_claims")
+        .bind(name)
+        .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+        .bind(timeout)
+        .bind(&claims)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn grant_tool(pool: &PgPool, user: PrincipalId, chan: &str, tool: &str) {
+    for (kind, id) in [
+        ("user", user.0.to_string()),
+        ("channel_instance", chan.to_string()),
+    ] {
+        grant_role(pool, kind, &id, &format!("tool:{tool}")).await;
+    }
+}
+
+fn tool_script(tools: &[&str]) -> Vec<Vec<StreamEvent>> {
+    let mut script: Vec<Vec<StreamEvent>> = tools
+        .iter()
+        .map(|t| {
+            vec![
+                StreamEvent::ToolCall {
+                    id: format!("c-{t}"),
+                    name: t.to_string(),
+                    arguments: serde_json::json!({}),
+                },
+                StreamEvent::End {
+                    stop_reason: "tool_use".into(),
+                },
+            ]
+        })
+        .collect();
+    script.push(vec![
+        StreamEvent::TextDelta("ok".into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]);
+    script
+}
+
+fn exp_of(token: &str) -> i64 {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let payload = URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["exp"]
+        .as_i64()
+        .unwrap()
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn ok_job() -> kubeclaw_coordinator::jobs::JobResult {
+    kubeclaw_coordinator::jobs::JobResult::Ok(serde_json::json!({"content": [], "isError": false}))
+}
+
+#[tokio::test]
+async fn a_tool_job_is_handed_an_identity_only_when_it_declares_claims() {
+    let w = world("oidc_jwt").await;
+    let u = user(
+        &w.pool,
+        "ursula",
+        Some("ursula@example.com"),
+        "chan-ic",
+        &[],
+        &[("authors", IDP)],
+    )
+    .await;
+    register_tool(&w.pool, "plain_tool", 40, None).await;
+    register_tool(
+        &w.pool,
+        "claim_tool",
+        40,
+        Some(serde_json::json!({"email": true, "groups": {"sources": ["oidc:*"]}})),
+    )
+    .await;
+    grant_tool(&w.pool, u, "chan-ic", "plain_tool").await;
+    grant_tool(&w.pool, u, "chan-ic", "claim_tool").await;
+    let mut canned = HashMap::new();
+    canned.insert("plain_tool".to_string(), ok_job());
+    canned.insert("claim_tool".to_string(), ok_job());
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    let mut d = deps(
+        &w,
+        tool_script(&["plain_tool", "claim_tool"]),
+        DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+    );
+    d.jobs = jobs.clone();
+    run_turn(
+        &d,
+        ctx(&w, u, "t1", "turn-1").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs.identities_for("plain_tool"),
+        vec![None],
+        "no declaration -> no identity"
+    );
+    let ids = jobs.identities_for("claim_tool");
+    let tok = ids[0]
+        .as_deref()
+        .expect("declared -> an identity (positive control)");
+    let c = w
+        .ring
+        .verifying_only()
+        .verify_identity(tok, "tool:claim_tool")
+        .expect("aud is tool:<name>");
+    assert_eq!(c.principal, u.0.to_string());
+    assert_eq!(c.channel_verified, Some(true));
+    assert_eq!(c.email, Some(Some("ursula@example.com".to_string())));
+    assert_eq!(c.groups, Some(vec![g("authors", IDP)]));
+    assert_eq!(c.username, None, "username was not declared");
+    // exp = timeout_seconds (40) + 15 s, the broker-token formula
+    let remaining = exp_of(tok) - now_secs();
+    assert!(
+        (53..=56).contains(&remaining),
+        "exp must be timeout + 15 s from now, got {remaining}s"
+    );
+    // it must not verify for another audience
+    assert!(w
+        .ring
+        .verifying_only()
+        .verify_identity(tok, "plain_tool")
+        .is_err());
+}
+
+#[tokio::test]
+async fn an_unverified_channel_tool_job_identity_carries_only_the_flag() {
+    let w = world("none").await;
+    let u = user(
+        &w.pool,
+        "ursula",
+        Some("ursula@example.com"),
+        "chan-ic",
+        &[],
+        &[("authors", "local")],
+    )
+    .await;
+    register_tool(
+        &w.pool,
+        "claim_tool",
+        40,
+        Some(serde_json::json!({"username": true, "email": true, "groups": true})),
+    )
+    .await;
+    grant_tool(&w.pool, u, "chan-ic", "claim_tool").await;
+    widen_unverified_ceiling(&w.pool, "tool:claim_tool").await;
+    let mut canned = HashMap::new();
+    canned.insert("claim_tool".to_string(), ok_job());
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    let mut d = deps(
+        &w,
+        tool_script(&["claim_tool"]),
+        DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+    );
+    d.jobs = jobs.clone();
+    run_turn(
+        &d,
+        ctx(&w, u, "t1", "turn-1").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let tok = jobs.identities_for("claim_tool")[0]
+        .clone()
+        .expect("the Job ran with an identity");
+    let c = w
+        .ring
+        .verifying_only()
+        .verify_identity(&tok, "tool:claim_tool")
+        .unwrap();
+    assert_eq!(
+        (c.channel_verified, c.username, c.email, c.groups),
+        (Some(false), None, None, None)
+    );
+    // positive control: the SAME user and tool once the channel is verified is disclosed the declaration
+    sqlx::query(
+        "UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'chan-ic-type'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mut d2 = deps(
+        &w,
+        tool_script(&["claim_tool"]),
+        DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+    );
+    d2.jobs = jobs.clone();
+    run_turn(
+        &d2,
+        ctx(&w, u, "t2", "turn-2").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let tok2 = jobs.identities_for("claim_tool")[1]
+        .clone()
+        .expect("second Job");
+    let c2 = w
+        .ring
+        .verifying_only()
+        .verify_identity(&tok2, "tool:claim_tool")
+        .unwrap();
+    assert_eq!(c2.channel_verified, Some(true));
+    assert_eq!(c2.username.as_deref(), Some("ursula"));
+    assert_eq!(c2.groups, Some(vec![g("authors", "local")]));
+}
+
+/// Spec §3.4: over budget -> the Job is NOT created and the tool result is the error.
+#[tokio::test]
+async fn an_over_budget_tool_job_is_not_created_and_the_result_carries_the_code() {
+    let w = world("oidc_jwt").await;
+    let groups: Vec<(String, String)> = (0..40)
+        .map(|i| {
+            (
+                format!("department-{i:03}-engineering"),
+                "local".to_string(),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = groups
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let big = user(&w.pool, "big", None, "chan-ic", &[], &refs).await;
+    let small = user(
+        &w.pool,
+        "small",
+        None,
+        "chan-ic",
+        &[],
+        &[("authors", "local")],
+    )
+    .await;
+    register_tool(
+        &w.pool,
+        "claim_tool",
+        40,
+        Some(serde_json::json!({"groups": true})),
+    )
+    .await;
+    for u in [big, small] {
+        grant_tool(&w.pool, u, "chan-ic", "claim_tool").await;
+    }
+    let mut canned = HashMap::new();
+    canned.insert("claim_tool".to_string(), ok_job());
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    // Self-measuring: the budget is EXACTLY the small user's own Job identity under a roomy budget.
+    let mut measure = deps(&w, tool_script(&["claim_tool"]), 1 << 20);
+    measure.jobs = jobs.clone();
+    run_turn(
+        &measure,
+        ctx(&w, small, "ts0", "turn-s0").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let budget = jobs.identities_for("claim_tool")[0]
+        .clone()
+        .expect("measuring Job")
+        .len();
+    let sink = Arc::new(Sink::default());
+    let mut d = deps(&w, tool_script(&["claim_tool"]), budget);
+    d.jobs = jobs.clone();
+    d.outbound = sink.clone();
+    run_turn(
+        &d,
+        ctx(&w, big, "tb", "turn-big").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs.received().len(),
+        1,
+        "no Job may be created for an over-budget identity (only the measuring Job exists)"
+    );
+    assert_eq!(
+        sink.ended.lock().unwrap().clone().unwrap().1,
+        None,
+        "one failed call does not fail the turn"
+    );
+    // positive control: the small user's Job IS created at exactly the same budget (the boundary)
+    let mut d2 = deps(&w, tool_script(&["claim_tool"]), budget);
+    d2.jobs = jobs.clone();
+    run_turn(
+        &d2,
+        ctx(&w, small, "ts", "turn-small").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(jobs.identities_for("claim_tool").len(), 2);
+}
+
+/// Review Focus 5 / spec §12 C1: a tool and a capability sharing a name must NOT share an audience.
+#[tokio::test]
+async fn a_tool_job_identity_audience_is_prefixed_so_a_same_named_capability_rejects_it() {
+    let w = world("oidc_jwt").await;
+    let u = user(&w.pool, "ursula", None, "chan-ic", &[], &[]).await;
+    register_tool(
+        &w.pool,
+        "echo",
+        40,
+        Some(serde_json::json!({"username": true})),
+    )
+    .await;
+    register_capability(
+        &w.pool,
+        "echo",
+        &[],
+        Some(serde_json::json!({"groups": true})),
+    )
+    .await;
+    grant_tool(&w.pool, u, "chan-ic", "echo").await;
+    let mut canned = HashMap::new();
+    canned.insert("echo".to_string(), ok_job());
+    let jobs = Arc::new(FakeJobRunner::new(canned));
+    let mut d = deps(&w, tool_script(&["echo"]), DEFAULT_IDENTITY_TOKEN_MAX_BYTES);
+    d.jobs = jobs.clone();
+    run_turn(
+        &d,
+        ctx(&w, u, "t1", "turn-1").await,
+        Some("go".into()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let tok = jobs.identities_for("echo")[0].clone().unwrap();
+    let c = w
+        .ring
+        .verifying_only()
+        .verify_identity(&tok, "tool:echo")
+        .expect("aud == tool:echo (positive control)");
+    assert_eq!(c.username.as_deref(), Some("ursula"));
+    assert_eq!(
+        c.groups, None,
+        "it carries the TOOL's declaration, not the same-named capability's"
+    );
+    // Cross-kind replay is PREVENTED: the same-named capability `echo` rejects the file token.
+    assert!(w
+        .ring
+        .verifying_only()
+        .verify_identity(&tok, "echo")
+        .is_err());
+}

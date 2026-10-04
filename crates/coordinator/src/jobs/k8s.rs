@@ -9,7 +9,8 @@
 
 use super::{
     credential_ids, tail, JobResult, JobRunner, ToolInvocation, ToolManifestRow,
-    WorkspaceAttachment, TOOL_DELEGATION_MOUNT_PATH, TOOL_TOKEN_MOUNT_PATH,
+    WorkspaceAttachment, TOOL_DELEGATION_MOUNT_PATH, TOOL_IDENTITY_MOUNT_PATH,
+    TOOL_TOKEN_MOUNT_PATH,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -415,6 +416,8 @@ pub fn build_job_spec(
     workspace_attachments_total_bytes: Option<u64>,
     // Spec §4.6: true when the per-job Secret carries a `delegation` key.
     delegation_mounted: bool,
+    // Spec §3.5: true when the per-job Secret carries an `identity` key.
+    identity_mounted: bool,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let name = job_name(&tool.name, &inv.turn_id, job_id);
 
@@ -510,6 +513,17 @@ pub fn build_job_spec(
                 "valueFrom": { "secretKeyRef": { "name": token_secret_name, "key": "delegation" } }
             }));
         }
+    }
+
+    if identity_mounted {
+        // The same `token` Secret volume carries the `identity` key; mounted as its
+        // own file, never as an env var (the file is the contract, spec §3.5).
+        volume_mounts.push(serde_json::json!({
+            "name": "token",
+            "mountPath": TOOL_IDENTITY_MOUNT_PATH,
+            "subPath": "identity",
+            "readOnly": true
+        }));
     }
 
     let mut pod_spec = serde_json::json!({
@@ -786,6 +800,7 @@ impl K8sJobRunner {
         principal: &PrincipalId,
         attachments: &[WorkspaceAttachment],
         delegation: Option<&str>,
+        identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
         let job_id = uuid::Uuid::new_v4().to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
@@ -875,6 +890,9 @@ impl K8sJobRunner {
         if let Some(d) = delegation {
             string_data["delegation"] = serde_json::Value::String(d.to_string());
         }
+        if let Some(i) = identity {
+            string_data["identity"] = serde_json::Value::String(i.to_string());
+        }
         let secret_json = serde_json::json!({
             "apiVersion": "v1", "kind": "Secret",
             "metadata": { "name": secret_name, "namespace": self.namespace },
@@ -914,6 +932,7 @@ impl K8sJobRunner {
                 Some(total_bytes)
             },
             delegation.is_some(),
+            identity.is_some(),
         )?;
         let job_name = job_spec
             .metadata
@@ -1316,10 +1335,11 @@ impl JobRunner for K8sJobRunner {
         principal: &PrincipalId,
         attachments: &[WorkspaceAttachment],
         delegation: Option<&str>,
+        identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
         let overall = timeout(
             Duration::from_secs(tool.timeout_seconds as u64) + TIMEOUT_SLACK,
-            self.attempt(tool, inv, principal, attachments, delegation),
+            self.attempt(tool, inv, principal, attachments, delegation, identity),
         )
         .await;
         match overall {
@@ -1367,6 +1387,7 @@ mod spec_tests {
         tool: &ToolManifestRow,
         envs: &BTreeMap<String, String>,
         delegation_mounted: bool,
+        identity_mounted: bool,
     ) -> serde_json::Value {
         let inv = ToolInvocation {
             tool: tool.name.clone(),
@@ -1385,9 +1406,91 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             delegation_mounted,
+            identity_mounted,
         )
         .unwrap();
         serde_json::to_value(job).unwrap()
+    }
+
+    #[test]
+    fn an_identity_is_mounted_as_a_read_only_file_and_never_as_env_or_literal() {
+        let mut t = tool();
+        t.identity_claims =
+            Some(serde_json::from_value(serde_json::json!({"email": true})).unwrap());
+        let spec = spec_json(&t, &BTreeMap::new(), false, true);
+        let c = &spec["spec"]["template"]["spec"]["containers"][0];
+        let mounts = c["volumeMounts"].as_array().unwrap();
+        assert!(mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/var/run/kubeclaw/identity"
+                && m["subPath"] == "identity"
+                && m["readOnly"] == true
+                && m["name"] == "token"));
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m["mountPath"] == "/var/run/kubeclaw/token"),
+            "the broker token mount is untouched"
+        );
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(
+            !c["env"].as_array().unwrap().iter().any(|e| e["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("identity")),
+            "the identity must not be exposed as an env var"
+        );
+        assert!(
+            !text.contains("secretKeyRef"),
+            "no env references the identity Secret key"
+        );
+        // positive control: not mounted -> nothing added
+        let spec = spec_json(&tool(), &BTreeMap::new(), false, false);
+        let mounts = spec["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(!mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/var/run/kubeclaw/identity"));
+    }
+
+    #[test]
+    fn the_identity_and_delegation_mounts_coexist_and_use_distinct_keys() {
+        let mut t = tool();
+        t.uses = kubeclaw_store::registry::Uses {
+            llm: true,
+            capabilities: vec![],
+        };
+        t.identity_claims =
+            Some(serde_json::from_value(serde_json::json!({"username": true})).unwrap());
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "ANTHROPIC_BASE_URL".to_string(),
+            "http://broker/kubeclaw-gateway".to_string(),
+        );
+        let spec = spec_json(&t, &envs, true, true);
+        let c = &spec["spec"]["template"]["spec"]["containers"][0];
+        let mounts = c["volumeMounts"].as_array().unwrap();
+        let sub = |path: &str| {
+            mounts
+                .iter()
+                .find(|m| m["mountPath"] == path)
+                .map(|m| m["subPath"].clone())
+        };
+        assert_eq!(
+            sub("/var/run/kubeclaw/token"),
+            Some(serde_json::json!("token"))
+        );
+        assert_eq!(
+            sub("/var/run/kubeclaw/delegation"),
+            Some(serde_json::json!("delegation"))
+        );
+        assert_eq!(
+            sub("/var/run/kubeclaw/identity"),
+            Some(serde_json::json!("identity"))
+        );
     }
 
     #[test]
@@ -1402,7 +1505,7 @@ mod spec_tests {
             "ANTHROPIC_BASE_URL".to_string(),
             "http://broker/kubeclaw-gateway".to_string(),
         );
-        let spec = spec_json(&t, &envs, true);
+        let spec = spec_json(&t, &envs, true, false);
         let pod = &spec["spec"]["template"]["spec"];
         let container = &pod["containers"][0];
         let mounts = container["volumeMounts"].as_array().unwrap();
@@ -1438,7 +1541,7 @@ mod spec_tests {
     #[test]
     fn no_delegation_means_no_mount_and_no_anthropic_env_and_uses_without_llm_gets_the_file_only() {
         // positive control is the previous test; here: not mounted -> nothing added.
-        let spec = spec_json(&tool(), &BTreeMap::new(), false);
+        let spec = spec_json(&tool(), &BTreeMap::new(), false, false);
         let c = &spec["spec"]["template"]["spec"]["containers"][0];
         assert!(!c["volumeMounts"]
             .as_array()
@@ -1456,7 +1559,7 @@ mod spec_tests {
             llm: false,
             capabilities: vec!["echo".into()],
         };
-        let spec = spec_json(&t, &BTreeMap::new(), true);
+        let spec = spec_json(&t, &BTreeMap::new(), true, false);
         let c = &spec["spec"]["template"]["spec"]["containers"][0];
         assert!(c["volumeMounts"]
             .as_array()
@@ -1488,6 +1591,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1515,6 +1619,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -1555,6 +1660,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1586,6 +1692,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -1656,6 +1763,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1685,6 +1793,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1707,6 +1816,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -1740,6 +1850,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             Some(1024),
+            false,
             false,
         )
         .expect("valid spec");
@@ -1831,6 +1942,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1869,6 +1981,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             Some(1024),
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1905,6 +2018,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             Some(1),
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1934,6 +2048,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -1968,6 +2083,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -1992,6 +2108,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -2015,6 +2132,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -2526,6 +2644,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -2551,6 +2670,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -2563,6 +2683,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -2596,6 +2717,7 @@ mod spec_tests {
             "kubeclaw-coordinator:e2e",
             None,
             false,
+            false,
         )
         .expect("valid spec");
         let job_b = build_job_spec(
@@ -2608,6 +2730,7 @@ mod spec_tests {
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
             None,
+            false,
             false,
         )
         .expect("valid spec");
@@ -3054,7 +3177,7 @@ mod mock_apiserver_tests {
         t.credentials = vec!["no-such-credential".to_string()];
 
         let result = runner
-            .attempt(&t, &invocation(), &principal(), &[], None)
+            .attempt(&t, &invocation(), &principal(), &[], None, None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3074,7 +3197,7 @@ mod mock_apiserver_tests {
         let runner = runner(client);
 
         let result = runner
-            .attempt(&tool(), &invocation(), &principal(), &[], None)
+            .attempt(&tool(), &invocation(), &principal(), &[], None, None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3093,7 +3216,7 @@ mod mock_apiserver_tests {
         let runner = runner(client);
 
         let result = runner
-            .attempt(&tool(), &invocation(), &principal(), &[], None)
+            .attempt(&tool(), &invocation(), &principal(), &[], None, None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3115,7 +3238,7 @@ mod mock_apiserver_tests {
         let runner = runner(client);
 
         let result = runner
-            .attempt(&tool(), &invocation(), &principal(), &[], None)
+            .attempt(&tool(), &invocation(), &principal(), &[], None, None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3143,6 +3266,60 @@ mod mock_apiserver_tests {
         }
     }
 
+    /// Spec §3.5: the per-job Secret carries an `identity` key only when one is passed, and
+    /// the Job spec never contains the token.
+    #[tokio::test]
+    async fn the_secret_carries_the_identity_and_the_job_spec_never_contains_it() {
+        let script = || {
+            vec![
+                MockResponse::EchoRequest,
+                MockResponse::EchoRequest,
+                MockResponse::Fail(500),
+            ]
+        };
+        let (client, _calls, bodies) = mock_client_recording(script());
+        let mut t = tool();
+        t.identity_claims =
+            Some(serde_json::from_value(serde_json::json!({"email": true})).unwrap());
+        let _ = runner(client)
+            .attempt(&t, &invocation(), &principal(), &[], None, Some("itok"))
+            .await;
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "Secret create then Job create");
+        let secret: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(secret["stringData"]["identity"], "itok");
+        assert!(secret["stringData"]["token"].is_string());
+        assert!(secret["stringData"].get("delegation").is_none());
+        let job: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        let mounts = job["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(mounts
+            .iter()
+            .any(|m| m["mountPath"] == "/var/run/kubeclaw/identity"));
+        assert!(
+            !String::from_utf8_lossy(&bodies[1]).contains("itok"),
+            "the token is only ever in the Secret"
+        );
+        // positive control: no identity passed -> no key, no mount
+        let (client, _calls, bodies) = mock_client_recording(script());
+        let _ = runner(client)
+            .attempt(&tool(), &invocation(), &principal(), &[], None, None)
+            .await;
+        let bodies = bodies.lock().unwrap().clone();
+        let secret: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert!(secret["stringData"].get("identity").is_none());
+        let job: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        assert!(
+            !job["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["mountPath"] == "/var/run/kubeclaw/identity")
+        );
+    }
+
     /// F8: the per-job Secret carries a `delegation` key only when one is
     /// passed, and the Job's env wires `ANTHROPIC_API_KEY` to it by
     /// `secretKeyRef` plus `ANTHROPIC_BASE_URL` from the gateway entry.
@@ -3158,7 +3335,14 @@ mod mock_apiserver_tests {
         let (client, _calls, bodies) = mock_client_recording(script());
         let runner = runner_with_catalog(client, gateway_catalog());
         let _ = runner
-            .attempt(&llm_tool(), &invocation(), &principal(), &[], Some("dtok"))
+            .attempt(
+                &llm_tool(),
+                &invocation(),
+                &principal(),
+                &[],
+                Some("dtok"),
+                None,
+            )
             .await;
         let bodies = bodies.lock().unwrap().clone();
         assert_eq!(bodies.len(), 2, "Secret create then Job create");
@@ -3187,7 +3371,7 @@ mod mock_apiserver_tests {
         let (client, _calls, bodies) = mock_client_recording(script());
         let runner = runner_with_catalog(client, gateway_catalog());
         let _ = runner
-            .attempt(&llm_tool(), &invocation(), &principal(), &[], None)
+            .attempt(&llm_tool(), &invocation(), &principal(), &[], None, None)
             .await;
         let bodies = bodies.lock().unwrap().clone();
         assert_eq!(bodies.len(), 2);
@@ -3219,14 +3403,28 @@ mod mock_apiserver_tests {
     async fn missing_gateway_entry_fails_only_this_tool_call() {
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest]);
         let result = runner(client)
-            .attempt(&llm_tool(), &invocation(), &principal(), &[], Some("d"))
+            .attempt(
+                &llm_tool(),
+                &invocation(),
+                &principal(),
+                &[],
+                Some("d"),
+                None,
+            )
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no Secret create");
 
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let result = runner_with_catalog(client, gateway_catalog())
-            .attempt(&llm_tool(), &invocation(), &principal(), &[], Some("d"))
+            .attempt(
+                &llm_tool(),
+                &invocation(),
+                &principal(),
+                &[],
+                Some("d"),
+                None,
+            )
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3254,7 +3452,7 @@ mod mock_apiserver_tests {
         t.credentials = vec!["anthropic".to_string()];
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let result = runner_with_catalog(client, collide)
-            .attempt(&t, &invocation(), &principal(), &[], Some("d"))
+            .attempt(&t, &invocation(), &principal(), &[], Some("d"), None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3275,7 +3473,7 @@ mod mock_apiserver_tests {
         };
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let result = runner_with_catalog(client, ok)
-            .attempt(&t, &invocation(), &principal(), &[], Some("d"))
+            .attempt(&t, &invocation(), &principal(), &[], Some("d"), None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3305,7 +3503,7 @@ mod mock_apiserver_tests {
         // Positive control: an ordinary key reaches the Secret and Job creates.
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let result = runner_with_catalog(client, catalog("OTHER_BASE_URL"))
-            .attempt(&t, &invocation(), &principal(), &[], Some("d"))
+            .attempt(&t, &invocation(), &principal(), &[], Some("d"), None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(
@@ -3316,7 +3514,7 @@ mod mock_apiserver_tests {
 
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let result = runner_with_catalog(client, catalog("ANTHROPIC_API_KEY"))
-            .attempt(&t, &invocation(), &principal(), &[], Some("d"))
+            .attempt(&t, &invocation(), &principal(), &[], Some("d"), None)
             .await;
         assert_opaque_tool_failure(result);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "refused before any create");
