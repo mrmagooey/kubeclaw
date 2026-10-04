@@ -756,9 +756,11 @@ async fn an_unresolvable_channel_follows_the_hook_kinds_posture_and_never_mints_
             .len(),
         1
     );
-    assert!(run_hooks(&d, &c, HookKind::OnAttachment, serde_json::json!({}))
-        .await
-        .is_ok());
+    assert!(
+        run_hooks(&d, &c, HookKind::OnAttachment, serde_json::json!({}))
+            .await
+            .is_ok()
+    );
     assert_eq!(
         call_claims(&w, "pre", "kubeclaw/on_turn_pre")[0].email,
         Some(Some("ursula@example.com".to_string()))
