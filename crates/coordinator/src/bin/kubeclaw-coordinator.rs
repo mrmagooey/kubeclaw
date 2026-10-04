@@ -6,9 +6,10 @@ use kubeclaw_broker::shutdown::{drain_deadline, Shutdown};
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
-    admin_router, AdminState, AnthropicProvider, BlobState, CapabilityClient, ConnectionRegistry,
-    CoordinatorConfig, HttpMcpClient, JobRunner, K8sJobRunner, LlmProvider, LocalAuthenticator,
-    MatrixVerifier, ReadMessageBuiltin, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
+    admin_router, AdminState, AnthropicProvider, BlobState, CancelScheduleBuiltin,
+    CapabilityClient, ConnectionRegistry, CoordinatorConfig, HttpMcpClient, JobRunner,
+    K8sJobRunner, ListSchedulesBuiltin, LlmProvider, LocalAuthenticator, MatrixVerifier,
+    ReadMessageBuiltin, RegistryOutboundSink, ScheduleTurnBuiltin, TurnDeps,
 };
 use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 use sqlx::postgres::PgPoolOptions;
@@ -485,6 +486,8 @@ async fn run_server_inner(
 
     let builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
         Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
+        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
+        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
         Arc::new(ReadMessageBuiltin::new(
             pool.clone(),
             policy.clone(),
