@@ -319,7 +319,7 @@ Filter on `source` when the name alone would be ambiguous.
 ### The tool-Job file
 
 A tool that declares `identity_claims` finds its token at `/var/run/kubeclaw/identity`
-(read-only file beside `token` and `delegation`; a tool with no declaration has no such
+(read-only file beside `token` and `delegation`; a tool with no declaration, or an empty one (`{}` or all-false), has no such
 file). It is an identity token with `aud` = `tool:<name>` (the literal prefix `tool:` plus the
 tool's registered name) and `exp` = `timeout_seconds` + 15 s. A downstream service that
 verifies it with the broker's `GET /keys` must check `aud` itself, and must expect exactly
@@ -341,7 +341,7 @@ follows its own fail-open or fail-closed posture. Narrow the filter before askin
 to raise the budget.
 
 The verified examples are `reference/capability-echo` (`whoami` returns the claims it
-received) and `reference/tool-workspace-read` (returns the raw identity file so the e2e test can verify it).
+received) and `reference/tool-workspace-read` (with `{"show_identity": true}` it returns the raw identity file as the FIRST result block, `identity_file=absent` if there is none; without the argument it adds nothing).
 Both are test vehicles: a real tool consumes the file and returns only derived data, never the
 token itself, because a tool result flows into model context and the token is replayable until `exp`.
 
