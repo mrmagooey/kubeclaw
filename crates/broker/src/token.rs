@@ -54,11 +54,78 @@ pub struct Claims {
     pub typ: String,
 }
 
+/// Error code a workload sees when a call's identity token would exceed the
+/// configured byte budget (spec §3.4). Never truncated: the call fails.
+pub const IDENTITY_CLAIMS_TOO_LARGE: &str = "identity_claims_too_large";
+
+/// A group membership as disclosed to a workload (spec §3.1, D5). `source` is
+/// `"local"` or `"oidc:<issuer>"` (the `group_member.source` value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GroupClaim {
+    pub name: String,
+    pub source: String,
+}
+
+impl GroupClaim {
+    pub fn new(name: impl Into<String>, source: impl Into<String>) -> Self {
+        GroupClaim {
+            name: name.into(),
+            source: source.into(),
+        }
+    }
+}
+
+/// The optional principal claims `mint_identity_with` signs (spec §3.1). Built
+/// by the coordinator from a workload's declaration; this crate only signs
+/// what it is given. Every member is `None` for "not declared or not
+/// disclosed".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrincipalClaims {
+    pub channel_verified: Option<bool>,
+    pub username: Option<String>,
+    /// `None` = not disclosed; `Some(None)` = declared, no email on record.
+    pub email: Option<Option<String>>,
+    /// `None` = not disclosed; `Some(vec![])` = declared, no memberships.
+    pub groups: Option<Vec<GroupClaim>>,
+}
+
+impl PrincipalClaims {
+    /// The disclosed claim NAMES (never values) in the fixed log order.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.channel_verified.is_some() {
+            names.push("channel_verified");
+        }
+        if self.username.is_some() {
+            names.push("username");
+        }
+        if self.email.is_some() {
+            names.push("email");
+        }
+        if self.groups.is_some() {
+            names.push("groups");
+        }
+        names
+    }
+}
+
+/// `"email": null` must read back as `Some(None)` while an absent `email` reads
+/// as `None` (`#[serde(default)]`); plain `Option<Option<_>>` collapses both.
+fn double_option<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
 /// The JWT claims embedded in an identity token — the wire shape `mint_identity`
 /// signs and `verify_identity` decodes. `typ`/`aud` exist for the same
 /// token-confusion reason as on `Claims`: `aud` additionally pins the token to
 /// the one capability it was minted for, so a capability can't replay a token
-/// it received against a different capability.
+/// it received against a different capability. The four trailing members are
+/// optional (spec D10): older verifiers ignore them, absent means "not declared
+/// or not disclosed".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IdentityTokenClaims {
     typ: String,
@@ -67,15 +134,69 @@ struct IdentityTokenClaims {
     channel_instance: String,
     conversation_ref: String,
     exp: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    email: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<Vec<GroupClaim>>,
 }
 
 /// What a capability learns after successfully verifying an identity token:
-/// exactly the pinned turn context it needs, nothing about tokens or keys.
+/// exactly the pinned turn context it needs, plus whichever principal claims
+/// its manifest declared and the channel's trust level allowed (spec §6),
+/// nothing about tokens or keys. `#[non_exhaustive]`: construct only through
+/// `verify_identity`; read fields freely.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IdentityClaims {
     pub principal: String,
     pub channel_instance: String,
     pub conversation_ref: String,
+    pub channel_verified: Option<bool>,
+    pub username: Option<String>,
+    /// `None` = not disclosed; `Some(None)` = declared, no email on record.
+    pub email: Option<Option<String>>,
+    pub groups: Option<Vec<GroupClaim>>,
+}
+
+/// A minted token over the configured byte budget (spec §3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityClaimsTooLarge {
+    pub size: usize,
+    pub max: usize,
+}
+
+impl std::fmt::Display for IdentityClaimsTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{IDENTITY_CLAIMS_TOO_LARGE}: the encoded identity token is {} bytes, the limit is {}",
+            self.size, self.max
+        )
+    }
+}
+
+impl std::error::Error for IdentityClaimsTooLarge {}
+
+/// `Ok` iff the FULL encoded compact JWS string is at most `max_bytes` bytes
+/// (spec §3.4). The caller fails the one call closed on `Err`; nothing is ever
+/// truncated to fit.
+pub fn within_token_budget(token: &str, max_bytes: usize) -> Result<(), IdentityClaimsTooLarge> {
+    if token.len() <= max_bytes {
+        Ok(())
+    } else {
+        Err(IdentityClaimsTooLarge {
+            size: token.len(),
+            max: max_bytes,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +385,10 @@ impl VerifyingKeyRing {
             principal: claims.sub,
             channel_instance: claims.channel_instance,
             conversation_ref: claims.conversation_ref,
+            channel_verified: claims.channel_verified,
+            username: claims.username,
+            email: claims.email,
+            groups: claims.groups,
         })
     }
 }
@@ -411,7 +536,9 @@ impl KeyRing {
     /// capability (`audience`) it's valid against. `principal`,
     /// `channel_instance` and `conversation_ref` must come from pinned turn
     /// context on the caller's side, never from caller-supplied arguments
-    /// chosen per-call — this function only signs what it's given.
+    /// chosen per-call — this function only signs what it's given. Carries
+    /// no principal claims — listing tokens and callers that need none use this;
+    /// `mint_identity_with` adds them.
     pub fn mint_identity(
         &self,
         principal: &str,
@@ -420,16 +547,43 @@ impl KeyRing {
         audience: &str,
         ttl: Duration,
     ) -> anyhow::Result<String> {
+        self.mint_identity_with(
+            principal,
+            channel_instance,
+            conversation_ref,
+            audience,
+            &PrincipalClaims::default(),
+            ttl,
+        )
+    }
+
+    /// `mint_identity` plus the optional principal claims (spec §4.2). Like
+    /// `mint_identity` this only signs what it is given: the caller (the
+    /// coordinator's `mint_workload_identity`) has already applied the
+    /// workload's declaration, the D4 suppression and the group filter.
+    pub fn mint_identity_with(
+        &self,
+        principal: &str,
+        channel_instance: &str,
+        conversation_ref: &str,
+        audience: &str,
+        claims: &PrincipalClaims,
+        ttl: Duration,
+    ) -> anyhow::Result<String> {
         let exp = Self::expiry_secs(ttl)?;
-        let claims = IdentityTokenClaims {
+        let wire = IdentityTokenClaims {
             typ: TYP_IDENTITY.to_string(),
             aud: audience.to_string(),
             sub: principal.to_string(),
             channel_instance: channel_instance.to_string(),
             conversation_ref: conversation_ref.to_string(),
             exp,
+            channel_verified: claims.channel_verified,
+            username: claims.username.clone(),
+            email: claims.email.clone(),
+            groups: claims.groups.clone(),
         };
-        self.sign(&claims)
+        self.sign(&wire)
     }
 
     /// Mints a tunnel token -- structurally identical to `mint` (same
@@ -967,6 +1121,10 @@ mod tests {
                 channel_instance: "chan-1".to_string(),
                 conversation_ref: "conv-1".to_string(),
                 exp,
+                channel_verified: None,
+                username: None,
+                email: None,
+                groups: None,
             })
             .unwrap();
         assert!(
@@ -1575,6 +1733,10 @@ mod tests {
                 channel_instance: "c".into(),
                 conversation_ref: "r".into(),
                 exp: far_future(),
+                channel_verified: None,
+                username: None,
+                email: None,
+                groups: None,
             })
             .unwrap();
         let v = ring.verifying_only();
@@ -1743,5 +1905,264 @@ mod tests {
                 "{name} must be refused at verify"
             );
         }
+    }
+
+    fn payload_json(token: &str) -> serde_json::Value {
+        let p = token
+            .split('.')
+            .nth(1)
+            .expect("a compact JWS has three parts");
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).expect("base64url payload"))
+            .expect("JSON payload")
+    }
+
+    fn all_claims() -> PrincipalClaims {
+        PrincipalClaims {
+            channel_verified: Some(true),
+            username: Some("alice".to_string()),
+            email: Some(Some("alice@example.com".to_string())),
+            groups: Some(vec![
+                GroupClaim::new("authors", "local"),
+                GroupClaim::new("authors", "oidc:https://idp.example"),
+            ]),
+        }
+    }
+
+    #[test]
+    fn every_principal_claim_round_trips_through_mint_and_verify() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity_with(
+                "alice-id",
+                "chan-1",
+                "conv-7",
+                "rag",
+                &all_claims(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let c = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
+        assert_eq!(c.principal, "alice-id");
+        assert_eq!(c.channel_instance, "chan-1");
+        assert_eq!(c.conversation_ref, "conv-7");
+        assert_eq!(c.channel_verified, Some(true));
+        assert_eq!(c.username.as_deref(), Some("alice"));
+        assert_eq!(c.email, Some(Some("alice@example.com".to_string())));
+        assert_eq!(
+            c.groups,
+            Some(vec![
+                GroupClaim::new("authors", "local"),
+                GroupClaim::new("authors", "oidc:https://idp.example"),
+            ])
+        );
+    }
+
+    #[test]
+    fn absent_empty_and_null_survive_as_three_distinct_states() {
+        let ring = KeyRing::generate("k1");
+        let vonly = ring.verifying_only();
+        // declared, nothing to disclose: email null, groups []
+        let declared_empty = PrincipalClaims {
+            channel_verified: Some(true),
+            username: None,
+            email: Some(None),
+            groups: Some(vec![]),
+        };
+        let tok = ring
+            .mint_identity_with(
+                "p",
+                "c",
+                "r",
+                "rag",
+                &declared_empty,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let wire = payload_json(&tok);
+        assert!(
+            wire.get("email").is_some_and(|v| v.is_null()),
+            "email: null on the wire: {wire}"
+        );
+        assert_eq!(wire["groups"], serde_json::json!([]));
+        assert!(
+            wire.get("username").is_none(),
+            "undeclared username is omitted: {wire}"
+        );
+        let c = vonly.verify_identity(&tok, "rag").unwrap();
+        assert_eq!(c.email, Some(None), "declared, no email on record");
+        assert_eq!(c.groups, Some(vec![]), "declared, no memberships");
+        assert_eq!(c.username, None, "not disclosed");
+        // not declared at all: every member omitted, every field None
+        let tok = ring
+            .mint_identity_with(
+                "p",
+                "c",
+                "r",
+                "rag",
+                &PrincipalClaims::default(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let wire = payload_json(&tok);
+        for k in ["channel_verified", "username", "email", "groups"] {
+            assert!(
+                wire.get(k).is_none(),
+                "{k} must be omitted when absent: {wire}"
+            );
+        }
+        let c = vonly.verify_identity(&tok, "rag").unwrap();
+        assert_eq!(
+            (c.channel_verified, c.username, c.email, c.groups),
+            (None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn mint_identity_is_claim_free_and_matches_mint_identity_with_the_default() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity("p", "c", "r", "rag", Duration::from_secs(60))
+            .unwrap();
+        let wire = payload_json(&tok);
+        for k in ["channel_verified", "username", "email", "groups"] {
+            assert!(
+                wire.get(k).is_none(),
+                "listing-style token must carry no {k}: {wire}"
+            );
+        }
+        // positive control: the same inputs WITH claims do carry them
+        let with = ring
+            .mint_identity_with("p", "c", "r", "rag", &all_claims(), Duration::from_secs(60))
+            .unwrap();
+        assert!(payload_json(&with).get("groups").is_some());
+    }
+
+    #[derive(Serialize)]
+    struct OldShape {
+        typ: String,
+        aud: String,
+        sub: String,
+        channel_instance: String,
+        conversation_ref: String,
+        exp: i64,
+    }
+
+    #[test]
+    fn an_old_shape_token_still_verifies_with_every_new_claim_absent() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .sign(&OldShape {
+                typ: TYP_IDENTITY.to_string(),
+                aud: "rag".to_string(),
+                sub: "alice".to_string(),
+                channel_instance: "chan-1".to_string(),
+                conversation_ref: "conv-1".to_string(),
+                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+            })
+            .unwrap();
+        let c = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
+        assert_eq!(c.principal, "alice");
+        assert_eq!(
+            (c.channel_verified, c.username, c.email, c.groups),
+            (None, None, None, None)
+        );
+    }
+
+    #[derive(Serialize)]
+    struct FutureShape {
+        typ: String,
+        aud: String,
+        sub: String,
+        channel_instance: String,
+        conversation_ref: String,
+        exp: i64,
+        some_future_claim: Vec<u8>,
+    }
+
+    #[test]
+    fn unknown_extra_claims_do_not_break_verification() {
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .sign(&FutureShape {
+                typ: TYP_IDENTITY.to_string(),
+                aud: "rag".to_string(),
+                sub: "alice".to_string(),
+                channel_instance: "c".to_string(),
+                conversation_ref: "r".to_string(),
+                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+                some_future_claim: vec![1, 2, 3],
+            })
+            .unwrap();
+        assert!(ring.verifying_only().verify_identity(&tok, "rag").is_ok());
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct OldVerifierView {
+        typ: String,
+        aud: String,
+        sub: String,
+        channel_instance: String,
+        conversation_ref: String,
+        exp: i64,
+    }
+
+    #[test]
+    fn one_token_with_every_claim_is_readable_by_an_old_verifier_and_fully_by_the_new_one() {
+        // The SAME token: what a pre-claims verifier (no `deny_unknown_fields`) sees AND what the
+        // new verifier returns, so this fails if `mint_identity_with` drops any claim.
+        let ring = KeyRing::generate("k1");
+        let tok = ring
+            .mint_identity_with("p", "c", "r", "rag", &all_claims(), Duration::from_secs(60))
+            .unwrap();
+        let old: OldVerifierView = serde_json::from_value(payload_json(&tok)).unwrap();
+        assert_eq!((old.sub.as_str(), old.aud.as_str()), ("p", "rag"));
+        let new = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
+        assert_eq!(new.channel_verified, Some(true));
+        assert_eq!(new.username.as_deref(), Some("alice"));
+        assert_eq!(new.email, Some(Some("alice@example.com".to_string())));
+        assert_eq!(new.groups.as_ref().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn the_claim_names_list_follows_the_documented_order_and_only_what_is_present() {
+        assert_eq!(
+            all_claims().names(),
+            vec!["channel_verified", "username", "email", "groups"]
+        );
+        assert_eq!(PrincipalClaims::default().names(), Vec::<&str>::new());
+        let only_flag = PrincipalClaims {
+            channel_verified: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(only_flag.names(), vec!["channel_verified"]);
+        let declared_empty = PrincipalClaims {
+            email: Some(None),
+            groups: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(
+            declared_empty.names(),
+            vec!["email", "groups"],
+            "null and [] still count as disclosed names"
+        );
+    }
+
+    #[test]
+    fn the_budget_boundary_is_inclusive_and_the_error_carries_the_code() {
+        let tok = "x".repeat(100);
+        assert!(
+            within_token_budget(&tok, 100).is_ok(),
+            "exactly at the limit passes"
+        );
+        let err = within_token_budget(&tok, 99).unwrap_err();
+        assert_eq!((err.size, err.max), (100, 99));
+        assert!(err.to_string().contains(IDENTITY_CLAIMS_TOO_LARGE), "{err}");
+        assert_eq!(IDENTITY_CLAIMS_TOO_LARGE, "identity_claims_too_large");
+        assert!(
+            within_token_budget("", 0).is_ok(),
+            "an empty token fits a zero budget (degenerate control)"
+        );
+        assert!(within_token_budget("x", 0).is_err());
     }
 }
