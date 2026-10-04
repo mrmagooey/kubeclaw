@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::collections::BTreeSet;
 
 fn default_json_object() -> serde_json::Value {
     serde_json::json!({})
@@ -57,6 +58,93 @@ pub fn uses_from_db(kind: &str, name: &str, value: serde_json::Value) -> Uses {
     })
 }
 
+/// A groups filter: `prefixes` and `sources` are independent dimensions, each
+/// absent = unrestricted (spec §3.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GroupsDecl {
+    Flag(bool),
+    Filter(GroupFilter),
+}
+
+/// What a manifest declares it wants to learn about the charged principal
+/// (spec §3.2). Absent/NULL declares nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityClaimsDecl {
+    #[serde(default)]
+    pub username: bool,
+    #[serde(default)]
+    pub email: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<GroupsDecl>,
+}
+
+/// Spec §4.6 normal form of a groups declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupsForm {
+    None,
+    All,
+    Filtered {
+        prefixes: Option<BTreeSet<String>>,
+        sources: Option<BTreeSet<String>>,
+    },
+}
+
+impl IdentityClaimsDecl {
+    pub fn groups_form(&self) -> GroupsForm {
+        match &self.groups {
+            None | Some(GroupsDecl::Flag(false)) => GroupsForm::None,
+            Some(GroupsDecl::Flag(true)) => GroupsForm::All,
+            Some(GroupsDecl::Filter(f)) => {
+                // The admin route refuses a filter with neither key; a row that got
+                // here anyway (seed, hand edit) discloses nothing, never everything.
+                if f.prefixes.is_none() && f.sources.is_none() {
+                    return GroupsForm::None;
+                }
+                GroupsForm::Filtered {
+                    prefixes: f.prefixes.as_ref().map(|v| v.iter().cloned().collect()),
+                    sources: f.sources.as_ref().map(|v| v.iter().cloned().collect()),
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.username && !self.email && self.groups_form() == GroupsForm::None
+    }
+}
+
+/// Decode an `identity_claims` JSONB read from the DB. SQL NULL declares nothing;
+/// a malformed value fails closed (declares nothing) but is logged, so a corrupt
+/// row is visible to an operator rather than silently stripping a declaration.
+pub fn identity_claims_from_db(
+    kind: &str,
+    name: &str,
+    value: Option<serde_json::Value>,
+) -> Option<IdentityClaimsDecl> {
+    let value = value?;
+    match serde_json::from_value(value) {
+        Ok(decl) => Some(decl),
+        Err(e) => {
+            tracing::warn!(
+                manifest_kind = kind, manifest = ?name, error = %e,
+                "malformed identity_claims JSONB; treating as declaring nothing"
+            );
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolManifest {
     pub name: String,
@@ -71,6 +159,8 @@ pub struct ToolManifest {
     pub needs_workspace: bool,
     #[serde(default)]
     pub uses: Uses,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_claims: Option<IdentityClaimsDecl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -84,6 +174,8 @@ pub struct CapabilityManifest {
     pub hooks: Vec<String>,
     #[serde(default)]
     pub uses: Uses,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_claims: Option<IdentityClaimsDecl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -113,7 +205,10 @@ pub struct ChannelManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutOutcome {
     Created,
-    Updated { old_credentials: Vec<String> },
+    Updated {
+        old_credentials: Vec<String>,
+        old_identity_claims: Option<IdentityClaimsDecl>,
+    },
 }
 
 /// The outcome of `put_channel`: like `PutOutcome`, but carries the OLD
@@ -161,20 +256,21 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
         .bind(format!("tool:{}", m.name))
         .execute(&mut *tx)
         .await?;
-    let existing: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT credentials FROM tool_manifest WHERE name = $1")
+    let existing: Option<(Vec<String>, Option<serde_json::Value>)> =
+        sqlx::query_as("SELECT credentials, identity_claims FROM tool_manifest WHERE name = $1")
             .bind(&m.name)
             .fetch_optional(&mut *tx)
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
             resources = EXCLUDED.resources, timeout_seconds = EXCLUDED.timeout_seconds,
-            needs_workspace = EXCLUDED.needs_workspace, uses = EXCLUDED.uses",
+            needs_workspace = EXCLUDED.needs_workspace, uses = EXCLUDED.uses,
+            identity_claims = EXCLUDED.identity_claims",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -185,11 +281,15 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.timeout_seconds)
     .bind(m.needs_workspace)
     .bind(serde_json::to_value(&m.uses)?)
+    .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(match existing {
-        Some(old_credentials) => PutOutcome::Updated { old_credentials },
+        Some((old_credentials, old_claims)) => PutOutcome::Updated {
+            old_credentials,
+            old_identity_claims: identity_claims_from_db("tool", &m.name, old_claims),
+        },
         None => PutOutcome::Created,
     })
 }
@@ -204,6 +304,7 @@ type ToolRow = (
     i32,
     bool,
     serde_json::Value,
+    Option<serde_json::Value>,
 );
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -217,8 +318,10 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         timeout_seconds,
         needs_workspace,
         uses,
+        identity_claims,
     ) = row;
     let uses = uses_from_db("tool", &name, uses);
+    let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
     ToolManifest {
         name,
         image,
@@ -229,11 +332,12 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         timeout_seconds,
         needs_workspace,
         uses,
+        identity_claims,
     }
 }
 
 const TOOL_COLUMNS: &str =
-    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses";
+    "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(
@@ -276,18 +380,19 @@ pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Re
         .bind(format!("capability:{}", m.name))
         .execute(&mut *tx)
         .await?;
-    let existing: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT credentials FROM capability_manifest WHERE name = $1")
-            .bind(&m.name)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<(Vec<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT credentials, identity_claims FROM capability_manifest WHERE name = $1",
+    )
+    .bind(&m.name)
+    .fetch_optional(&mut *tx)
+    .await?;
     sqlx::query(
-        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, endpoint = EXCLUDED.endpoint,
             credentials = EXCLUDED.credentials, hooks = EXCLUDED.hooks,
-            uses = EXCLUDED.uses",
+            uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -295,11 +400,15 @@ pub async fn put_capability(pool: &PgPool, m: &CapabilityManifest) -> anyhow::Re
     .bind(&m.credentials)
     .bind(&m.hooks)
     .bind(serde_json::to_value(&m.uses)?)
+    .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(match existing {
-        Some(old_credentials) => PutOutcome::Updated { old_credentials },
+        Some((old_credentials, old_claims)) => PutOutcome::Updated {
+            old_credentials,
+            old_identity_claims: identity_claims_from_db("capability", &m.name, old_claims),
+        },
         None => PutOutcome::Created,
     })
 }
@@ -311,11 +420,13 @@ type CapabilityRow = (
     Vec<String>,
     Vec<String>,
     serde_json::Value,
+    Option<serde_json::Value>,
 );
 
 fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
-    let (name, image, endpoint, credentials, hooks, uses) = row;
+    let (name, image, endpoint, credentials, hooks, uses, identity_claims) = row;
     let uses = uses_from_db("capability", &name, uses);
+    let identity_claims = identity_claims_from_db("capability", &name, identity_claims);
     CapabilityManifest {
         name,
         image,
@@ -323,10 +434,11 @@ fn capability_from_row(row: CapabilityRow) -> CapabilityManifest {
         credentials,
         hooks,
         uses,
+        identity_claims,
     }
 }
 
-const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks, uses";
+const CAPABILITY_COLUMNS: &str = "name, image, endpoint, credentials, hooks, uses, identity_claims";
 
 pub async fn get_capability(
     pool: &PgPool,

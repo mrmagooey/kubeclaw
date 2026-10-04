@@ -6,7 +6,7 @@
 
 use kubeclaw_broker::{Catalog, Destination};
 use kubeclaw_proto::GATEWAY_CATALOG_ID;
-use kubeclaw_store::registry::Uses;
+use kubeclaw_store::registry::{GroupsForm, IdentityClaimsDecl, Uses};
 
 /// Names/types reserved for the coordinator's own namespace. Ruling
 /// (docs/plans/2026-09-24-v2-registry-manifests.md): the manifest name
@@ -82,6 +82,94 @@ pub fn gateway_env_collisions(
     keys.sort();
     keys.dedup();
     keys
+}
+
+/// Spec §4.6: shown to the admin when a declaration discloses every group.
+pub const IDENTITY_CLAIMS_UNFILTERED_WARNING: &str =
+    "identity_claims.groups is unfiltered; principals in many groups may exceed the token budget";
+
+/// Spec §4.5, the semantic half of `identity_claims` validation (the JSON Schema
+/// already rejects the shape errors): an empty `groups` object is refused.
+pub fn identity_claims_errors(decl: Option<&IdentityClaimsDecl>) -> Vec<String> {
+    use kubeclaw_store::registry::GroupsDecl;
+    let mut errs = Vec::new();
+    if let Some(IdentityClaimsDecl {
+        groups: Some(GroupsDecl::Filter(f)),
+        ..
+    }) = decl
+    {
+        if f.prefixes.is_none() && f.sources.is_none() {
+            errs.push(
+                "identity_claims.groups is an object with neither prefixes nor sources; use true for an unfiltered declaration"
+                    .to_string(),
+            );
+        }
+    }
+    errs
+}
+
+/// One filter dimension is wider when it was removed (absent = unrestricted) or
+/// gained an element the old set did not have. A dimension ADDED is narrower.
+fn dimension_wider(
+    old: &Option<std::collections::BTreeSet<String>>,
+    new: &Option<std::collections::BTreeSet<String>>,
+) -> bool {
+    match (old, new) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(o), Some(n)) => !n.is_subset(o),
+    }
+}
+
+fn groups_wider(old: &GroupsForm, new: &GroupsForm) -> bool {
+    match (old, new) {
+        (_, GroupsForm::None) => false,
+        (GroupsForm::None, _) => true,
+        (GroupsForm::All, _) => false,
+        (GroupsForm::Filtered { .. }, GroupsForm::All) => true,
+        (
+            GroupsForm::Filtered {
+                prefixes: op,
+                sources: os,
+            },
+            GroupsForm::Filtered {
+                prefixes: np,
+                sources: ns,
+            },
+        ) => dimension_wider(op, np) || dimension_wider(os, ns),
+    }
+}
+
+/// Spec §4.6: the claim NAMES `new` discloses that `old` did not (an absent
+/// declaration discloses nothing). Empty = not wider = no audit line.
+pub fn widened_identity_claims(
+    old: Option<&IdentityClaimsDecl>,
+    new: Option<&IdentityClaimsDecl>,
+) -> Vec<&'static str> {
+    let none = IdentityClaimsDecl::default();
+    let old = old.unwrap_or(&none);
+    let Some(new) = new else {
+        return Vec::new();
+    };
+    let mut added = Vec::new();
+    if new.username && !old.username {
+        added.push("username");
+    }
+    if new.email && !old.email {
+        added.push("email");
+    }
+    if groups_wider(&old.groups_form(), &new.groups_form()) {
+        added.push("groups");
+    }
+    added
+}
+
+/// Spec §4.6: non-fatal warnings returned in the put response body.
+pub fn identity_claims_warnings(new: Option<&IdentityClaimsDecl>) -> Vec<String> {
+    match new.map(IdentityClaimsDecl::groups_form) {
+        Some(GroupsForm::All) => vec![IDENTITY_CLAIMS_UNFILTERED_WARNING.to_string()],
+        _ => Vec::new(),
+    }
 }
 
 /// T13(i), first gate: every credential id a tool/capability manifest
@@ -328,6 +416,7 @@ pub fn audit_limit(limit: Option<i64>) -> Result<i64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_store::registry::IdentityClaimsDecl;
 
     fn uses(llm: bool, caps: &[&str]) -> Uses {
         Uses {
@@ -856,5 +945,190 @@ mod tests {
         assert!(audit_limit(Some(0)).is_err());
         assert!(audit_limit(Some(1001)).is_err());
         assert!(audit_limit(Some(-1)).is_err());
+    }
+
+    fn claims(v: serde_json::Value) -> IdentityClaimsDecl {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn an_empty_groups_object_is_refused_and_true_or_a_filter_is_not() {
+        let empty = claims(serde_json::json!({"groups": {}}));
+        let errs = identity_claims_errors(Some(&empty));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("use true"), "{errs:?}");
+        assert!(
+            identity_claims_errors(Some(&claims(serde_json::json!({"groups": true})))).is_empty(),
+            "control"
+        );
+        assert!(
+            identity_claims_errors(Some(&claims(
+                serde_json::json!({"groups": {"prefixes": ["a"]}})
+            )))
+            .is_empty(),
+            "control"
+        );
+        assert!(identity_claims_errors(None).is_empty());
+    }
+
+    /// Table-driven pin of spec §4.6's "wider" definition.
+    #[test]
+    fn widening_comparison_table() {
+        struct Case {
+            name: &'static str,
+            old: Option<serde_json::Value>,
+            new: Option<serde_json::Value>,
+            added: Vec<&'static str>,
+        }
+        let cases = vec![
+            Case {
+                name: "nothing to nothing",
+                old: None,
+                new: None,
+                added: vec![],
+            },
+            Case {
+                name: "nothing to username",
+                old: None,
+                new: Some(serde_json::json!({"username": true})),
+                added: vec!["username"],
+            },
+            Case {
+                name: "username to username+email",
+                old: Some(serde_json::json!({"username": true})),
+                new: Some(serde_json::json!({"username": true, "email": true})),
+                added: vec!["email"],
+            },
+            Case {
+                name: "email false to true",
+                old: Some(serde_json::json!({"email": false})),
+                new: Some(serde_json::json!({"email": true})),
+                added: vec!["email"],
+            },
+            Case {
+                name: "email true to false is narrower",
+                old: Some(serde_json::json!({"email": true})),
+                new: Some(serde_json::json!({"email": false})),
+                added: vec![],
+            },
+            Case {
+                name: "groups none to filtered",
+                old: Some(serde_json::json!({"username": true})),
+                new: Some(serde_json::json!({"username": true, "groups": {"prefixes": ["a"]}})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "groups none to all",
+                old: None,
+                new: Some(serde_json::json!({"groups": true})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "groups false to true",
+                old: Some(serde_json::json!({"groups": false})),
+                new: Some(serde_json::json!({"groups": true})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "filtered to all",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                new: Some(serde_json::json!({"groups": true})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "all to filtered is narrower",
+                old: Some(serde_json::json!({"groups": true})),
+                new: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                added: vec![],
+            },
+            Case {
+                name: "prefix removed dimension",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a"], "sources": ["local"]}})),
+                new: Some(serde_json::json!({"groups": {"sources": ["local"]}})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "source dimension removed",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a"], "sources": ["local"]}})),
+                new: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "dimension added is narrower",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                new: Some(serde_json::json!({"groups": {"prefixes": ["a"], "sources": ["local"]}})),
+                added: vec![],
+            },
+            Case {
+                name: "prefix added",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                new: Some(serde_json::json!({"groups": {"prefixes": ["a", "b"]}})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "prefix replaced counts as added",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                new: Some(serde_json::json!({"groups": {"prefixes": ["b"]}})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "prefix removed is narrower",
+                old: Some(serde_json::json!({"groups": {"prefixes": ["a", "b"]}})),
+                new: Some(serde_json::json!({"groups": {"prefixes": ["a"]}})),
+                added: vec![],
+            },
+            Case {
+                name: "source added",
+                old: Some(serde_json::json!({"groups": {"sources": ["local"]}})),
+                new: Some(serde_json::json!({"groups": {"sources": ["local", "oidc:*"]}})),
+                added: vec!["groups"],
+            },
+            Case {
+                name: "same declaration",
+                old: Some(serde_json::json!({"username": true, "groups": {"prefixes": ["a"]}})),
+                new: Some(serde_json::json!({"username": true, "groups": {"prefixes": ["a"]}})),
+                added: vec![],
+            },
+            Case {
+                name: "declaration removed",
+                old: Some(serde_json::json!({"username": true})),
+                new: None,
+                added: vec![],
+            },
+            Case {
+                name: "everything at once",
+                old: None,
+                new: Some(serde_json::json!({"username": true, "email": true, "groups": true})),
+                added: vec!["username", "email", "groups"],
+            },
+        ];
+        for c in cases {
+            let old = c.old.map(claims);
+            let new = c.new.map(claims);
+            assert_eq!(
+                widened_identity_claims(old.as_ref(), new.as_ref()),
+                c.added,
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_unfiltered_groups_declaration_warns() {
+        let all = claims(serde_json::json!({"groups": true}));
+        assert_eq!(
+            identity_claims_warnings(Some(&all)),
+            vec![IDENTITY_CLAIMS_UNFILTERED_WARNING.to_string()]
+        );
+        assert!(identity_claims_warnings(Some(&claims(
+            serde_json::json!({"groups": {"prefixes": ["a"]}})
+        )))
+        .is_empty());
+        assert!(
+            identity_claims_warnings(Some(&claims(serde_json::json!({"username": true}))))
+                .is_empty()
+        );
+        assert!(identity_claims_warnings(None).is_empty());
     }
 }

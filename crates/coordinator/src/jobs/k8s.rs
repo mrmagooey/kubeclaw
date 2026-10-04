@@ -1346,6 +1346,7 @@ mod spec_tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 
@@ -2759,6 +2760,7 @@ mod workspace_failed_tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: true,
+            identity_claims: None,
         }
     }
 
@@ -2818,6 +2820,7 @@ mod tool_job_failed_tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 
@@ -2902,6 +2905,7 @@ mod mock_apiserver_tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 

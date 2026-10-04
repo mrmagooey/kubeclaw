@@ -32,6 +32,8 @@ pub struct ToolManifestRow {
     pub needs_workspace: bool,
     #[serde(default)]
     pub uses: kubeclaw_store::registry::Uses,
+    #[serde(default)]
+    pub identity_claims: Option<kubeclaw_store::registry::IdentityClaimsDecl>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -213,6 +215,7 @@ mod tests {
             resources: serde_json::json!({}),
             timeout_seconds: 30,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 

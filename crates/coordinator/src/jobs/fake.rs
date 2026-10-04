@@ -103,6 +103,7 @@ mod tests {
             resources: serde_json::json!({}),
             timeout_seconds: 10,
             needs_workspace: false,
+            identity_claims: None,
         }
     }
 

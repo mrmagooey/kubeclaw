@@ -532,3 +532,76 @@ fn rejects_a_verify_entry_carrying_a_destination_field() {
                                "host":"example.com","port":443}]});
     assert!(validate(SchemaKind::Catalog, &v).is_err());
 }
+
+const DIGEST_IMAGE: &str =
+    "ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn tool_with(identity_claims: serde_json::Value) -> serde_json::Value {
+    json!({"name":"t","image":DIGEST_IMAGE,"description":"d","args_json_schema":{},
+           "credentials":[],"timeout_seconds":30,"needs_workspace":false,
+           "identity_claims": identity_claims})
+}
+
+fn capability_with(identity_claims: serde_json::Value) -> serde_json::Value {
+    json!({"name":"c","image":DIGEST_IMAGE,"endpoint":"http://c:8080/mcp","credentials":[],
+           "hooks":["kubeclaw/on_turn_pre"], "identity_claims": identity_claims})
+}
+
+#[test]
+fn identity_claims_valid_shapes_are_accepted_on_tools_and_capabilities() {
+    for ok in [
+        json!({}),
+        json!({"username": true}),
+        json!({"username": true, "email": false, "groups": true}),
+        json!({"groups": false}),
+        json!({"groups": {"prefixes": ["team-"]}}),
+        json!({"groups": {"sources": ["local", "oidc:*", "oidc:https://idp.example:8443"]}}),
+        json!({"groups": {"prefixes": ["a", "b"], "sources": ["local"]}}),
+    ] {
+        assert!(
+            validate(SchemaKind::ManifestTool, &tool_with(ok.clone())).is_ok(),
+            "tool {ok}"
+        );
+        assert!(
+            validate(SchemaKind::ManifestCapability, &capability_with(ok.clone())).is_ok(),
+            "capability {ok}"
+        );
+    }
+}
+
+#[test]
+fn identity_claims_invalid_shapes_are_refused_each_with_the_positive_control_above() {
+    for (bad, why) in [
+        (json!({"displayname": true}), "unknown claim"),
+        (json!({"status": true}), "status is not declarable"),
+        (json!({"username": "yes"}), "wrong type"),
+        (json!({"groups": "all"}), "groups must be bool or object"),
+        (json!({"groups": {"prefixes": []}}), "minItems 1"),
+        (json!({"groups": {"prefixes": ["a", "a"]}}), "uniqueItems"),
+        (json!({"groups": {"prefixes": [""]}}), "minLength 1"),
+        (
+            json!({"groups": {"prefixes": ["x".repeat(129)]}}),
+            "maxLength 128",
+        ),
+        (json!({"groups": {"sources": []}}), "minItems 1"),
+        (json!({"groups": {"sources": ["ldap"]}}), "source pattern"),
+        (
+            json!({"groups": {"sources": ["oidc:"]}}),
+            "oidc: needs an issuer",
+        ),
+        (json!({"groups": {"extra": 1}}), "unknown groups key"),
+    ] {
+        assert!(
+            validate(SchemaKind::ManifestTool, &tool_with(bad.clone())).is_err(),
+            "tool: {why}: {bad}"
+        );
+        assert!(
+            validate(
+                SchemaKind::ManifestCapability,
+                &capability_with(bad.clone())
+            )
+            .is_err(),
+            "capability: {why}: {bad}"
+        );
+    }
+}

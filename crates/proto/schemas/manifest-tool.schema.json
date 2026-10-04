@@ -14,6 +14,26 @@
     "resources": { "type": "object" },
     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
     "needs_workspace": { "type": "boolean" },
+    "identity_claims": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "username": { "type": "boolean" },
+        "email":    { "type": "boolean" },
+        "groups": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "object", "additionalProperties": false,
+              "properties": {
+                "prefixes": { "type": "array", "uniqueItems": true, "minItems": 1,
+                              "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "sources":  { "type": "array", "uniqueItems": true, "minItems": 1,
+                              "items": { "type": "string",
+                                         "pattern": "^(local|oidc:\\*|oidc:.+)$" } }
+              } }
+          ]
+        }
+      }
+    },
     "uses": {
       "type": "object", "additionalProperties": false,
       "properties": {

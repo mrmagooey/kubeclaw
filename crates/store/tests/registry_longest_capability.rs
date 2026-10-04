@@ -8,6 +8,7 @@ fn cap(name: &str) -> CapabilityManifest {
         credentials: vec![],
         hooks: vec![],
         uses: Uses::default(),
+        identity_claims: None,
     }
 }
 

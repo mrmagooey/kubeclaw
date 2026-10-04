@@ -906,6 +906,20 @@ fn registry_error_message(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// Spec §4.6: the `warnings` array of a successful registry put response, if any.
+fn registry_put_warnings(body: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("warnings").and_then(|w| w.as_array()).map(|a| {
+                a.iter()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
 /// Writes a minted/rotated credential exactly once, per A18: to
 /// `--credential-out <file>` (mode 0600, so a shared filesystem never
 /// leaves it world- or group-readable even for an instant), or to stdout
@@ -1147,6 +1161,10 @@ async fn run() -> anyhow::Result<()> {
                 if !status.is_success() {
                     let response_body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let response_body = resp.text().await.unwrap_or_default();
+                for w in registry_put_warnings(&response_body) {
+                    println!("warning: {w}");
                 }
             }
             RegistryAction::Get(RegistryIdArgs {
@@ -1838,6 +1856,20 @@ async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_put_warnings_are_extracted_from_the_response_body() {
+        assert_eq!(
+            registry_put_warnings(r#"{"warnings":["w1","w2"]}"#),
+            vec!["w1".to_string(), "w2".to_string()]
+        );
+        assert!(
+            registry_put_warnings("").is_empty(),
+            "an empty body (no warnings) prints nothing"
+        );
+        assert!(registry_put_warnings("not json").is_empty());
+        assert!(registry_put_warnings(r#"{"other":1}"#).is_empty());
+    }
 
     #[test]
     fn join_url_collapses_a_trailing_slash_on_the_base() {

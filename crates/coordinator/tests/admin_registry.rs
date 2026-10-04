@@ -19,6 +19,9 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod common;
+use common::shared_log_buf;
+
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
     kubeclaw_test_support::fresh_db().await
 }
@@ -1739,4 +1742,322 @@ async fn deleting_a_capability_named_by_another_manifests_uses_succeeds() {
     let get = |n: &str| client.get(cap_url(n)).bearer_auth(&token).send();
     assert_eq!(get("summarise").await.unwrap().status().as_u16(), 200);
     assert_eq!(get("echo").await.unwrap().status().as_u16(), 404);
+}
+
+/// The widening audit lines that name `workload` (each test uses a unique name).
+fn widening_lines(workload: &str) -> Vec<String> {
+    let log = String::from_utf8_lossy(&shared_log_buf().lock().unwrap()).to_string();
+    log.lines()
+        .filter(|l| {
+            l.contains("identity_claims widened") && l.contains(&format!("name={workload}"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn with_claims(mut manifest: serde_json::Value, claims: serde_json::Value) -> serde_json::Value {
+    manifest["identity_claims"] = claims;
+    manifest
+}
+
+#[tokio::test]
+async fn identity_claims_round_trip_on_tools_and_capabilities_and_default_to_absent() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let decl =
+        serde_json::json!({"username": true, "email": false, "groups": {"prefixes": ["team-"]}});
+    let (s, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/capabilities/claims_cap_rt"),
+        &token,
+        &with_claims(capability_json("claims_cap_rt", &[]), decl.clone()),
+    )
+    .await;
+    assert_eq!(s, 201, "{text}");
+    let got: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/admin/registry/capabilities/claims_cap_rt"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["identity_claims"], decl);
+    let (s, _) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/tools/claims_tool_rt"),
+        &token,
+        &with_claims(
+            tool_json("claims_tool_rt", &[]),
+            serde_json::json!({"email": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 201);
+    let t: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/tools/claims_tool_rt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        t["identity_claims"],
+        serde_json::json!({"username": false, "email": true})
+    );
+    // Positive control: a manifest with no declaration reads back with no key at all.
+    let (s, _) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/tools/plain_tool_rt"),
+        &token,
+        &tool_json("plain_tool_rt", &[]),
+    )
+    .await;
+    assert_eq!(s, 201);
+    let p: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/tools/plain_tool_rt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(p.get("identity_claims").is_none(), "{p}");
+}
+
+#[tokio::test]
+async fn identity_claims_refusals_each_with_a_positive_control() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let url = format!("http://{addr}/admin/registry/tools/refused_claims");
+    // empty groups object: schema-valid, semantically refused with a hint
+    let (s, text) = put_json(
+        &client,
+        url.clone(),
+        &token,
+        &with_claims(
+            tool_json("refused_claims", &[]),
+            serde_json::json!({"groups": {}}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(text.contains("use true"), "{text}");
+    // schema-level refusals
+    for bad in [
+        serde_json::json!({"status": true}),
+        serde_json::json!({"groups": {"prefixes": []}}),
+        serde_json::json!({"groups": {"sources": ["ldap"]}}),
+    ] {
+        let (s, _) = put_json(
+            &client,
+            url.clone(),
+            &token,
+            &with_claims(tool_json("refused_claims", &[]), bad.clone()),
+        )
+        .await;
+        assert_eq!(s, 400, "{bad}");
+    }
+    // positive control: `true` is accepted
+    let (s, _) = put_json(
+        &client,
+        url,
+        &token,
+        &with_claims(
+            tool_json("refused_claims", &[]),
+            serde_json::json!({"groups": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 201);
+}
+
+#[tokio::test]
+async fn a_widening_put_emits_one_audit_line_a_narrowing_put_emits_none() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let tool_url = format!("http://{addr}/admin/registry/tools/widen_tool");
+    let put = |claims: serde_json::Value| {
+        let client = client.clone();
+        let token = token.clone();
+        let url = tool_url.clone();
+        async move {
+            put_json(
+                &client,
+                url,
+                &token,
+                &with_claims(tool_json("widen_tool", &[]), claims),
+            )
+            .await
+        }
+    };
+    // create with a declaration: wider than nothing -> one line naming the claim
+    assert_eq!(put(serde_json::json!({"username": true})).await.0, 201);
+    let lines = widening_lines("widen_tool");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("added_claims=[\"username\"]"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains(&format!("admin={}", admin.0)),
+        "the actor is named: {}",
+        lines[0]
+    );
+    // widen: + email and groups -> one more line
+    assert_eq!(
+        put(serde_json::json!({"username": true, "email": true, "groups": {"prefixes": ["a"]}}))
+            .await
+            .0,
+        200
+    );
+    let lines = widening_lines("widen_tool");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[1].contains("added_claims=[\"email\", \"groups\"]"),
+        "{}",
+        lines[1]
+    );
+    // narrow (drop email, filter stays): NO new line
+    assert_eq!(
+        put(serde_json::json!({"username": true, "groups": {"prefixes": ["a"]}}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        widening_lines("widen_tool").len(),
+        2,
+        "narrowing must emit nothing"
+    );
+    // identical re-put: NO new line
+    assert_eq!(
+        put(serde_json::json!({"username": true, "groups": {"prefixes": ["a"]}}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        widening_lines("widen_tool").len(),
+        2,
+        "an unchanged declaration must emit nothing"
+    );
+    // capabilities use the same rule
+    let (s, _) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/capabilities/widen_cap"),
+        &token,
+        &with_claims(
+            capability_json("widen_cap", &[]),
+            serde_json::json!({"groups": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 201);
+    assert_eq!(widening_lines("widen_cap").len(), 1);
+}
+
+#[tokio::test]
+async fn an_unfiltered_groups_declaration_returns_the_warning_and_a_filtered_one_does_not() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    let (s, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/tools/warn_tool"),
+        &token,
+        &with_claims(
+            tool_json("warn_tool", &[]),
+            serde_json::json!({"groups": true}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 201);
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        body["warnings"],
+        serde_json::json!(["identity_claims.groups is unfiltered; principals in many groups may exceed the token budget"])
+    );
+    // positive control: a filtered declaration succeeds with NO body at all
+    let (s, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/tools/warn_tool"),
+        &token,
+        &with_claims(
+            tool_json("warn_tool", &[]),
+            serde_json::json!({"groups": {"prefixes": ["a"]}}),
+        ),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(
+        text.is_empty(),
+        "no warnings -> the response body stays empty as before: {text:?}"
+    );
+    // capabilities warn too
+    let (_, text) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/capabilities/warn_cap"),
+        &token,
+        &with_claims(
+            capability_json("warn_cap", &[]),
+            serde_json::json!({"groups": true}),
+        ),
+    )
+    .await;
+    assert!(text.contains("unfiltered"), "{text}");
+}
+
+#[tokio::test]
+async fn declaring_identity_claims_needs_the_same_grant_as_the_put_itself() {
+    let _ = shared_log_buf();
+    let (pool, _c) = test_pool().await;
+    let tools_only = seed_local_user(&pool, "tools-only", "tools password 123").await;
+    grant(&pool, &tools_only, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "tools-only", "tools password 123").await;
+    let claims = serde_json::json!({"username": true});
+    let (s, _) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/tools/grant_tool"),
+        &token,
+        &with_claims(tool_json("grant_tool", &[]), claims.clone()),
+    )
+    .await;
+    assert_eq!(s, 201, "admin:tools suffices for a tool (positive control)");
+    let (s, _) = put_json(
+        &client,
+        format!("http://{addr}/admin/registry/capabilities/grant_cap"),
+        &token,
+        &with_claims(capability_json("grant_cap", &[]), claims),
+    )
+    .await;
+    assert_eq!(s, 403, "admin:tools must not reach the capability route");
 }
