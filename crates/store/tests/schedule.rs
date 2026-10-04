@@ -1,8 +1,12 @@
 use chrono::{SubsecRound, TimeZone, Utc};
 use kubeclaw_store::schedule::{
-    create_schedule, due_schedules, mark_schedule_failed, set_pending_delivery, Trigger,
+    admin_cancel_schedule, advance_next_fire_at, cancel_owned_schedule, create_schedule,
+    due_schedules, grant_schedule_invoke, list_conversation_schedules, list_schedules_admin,
+    mark_schedule_failed, set_pending_delivery, CancelOutcome, ScheduleId, ScheduleStatus, Trigger,
 };
 use kubeclaw_store::seed_admin;
+use kubeclaw_store::PrincipalId;
+use kubeclaw_test_support::fixtures::{insert_channel, insert_schedule, insert_user};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
@@ -474,4 +478,521 @@ async fn create_schedule_blocks_while_the_channel_instances_advisory_lock_is_hel
         .expect("create_schedule must complete shortly after the lock is released")
         .expect("task join")
         .expect("create_schedule must succeed once the lock is free");
+}
+
+async fn role_count(pool: &PgPool, id: ScheduleId) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM role WHERE name LIKE $1")
+        .bind(format!("schedule-invoke-{}-%", id.0))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// role_permission rows for the schedule's own resource -- proves the role
+/// delete cascaded rather than leaving orphaned grants.
+async fn permission_count(pool: &PgPool, id: ScheduleId) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM role_permission WHERE resource = $1")
+        .bind(format!("schedule:{}", id.0))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn set_created_at(pool: &PgPool, id: ScheduleId, minutes_ago: i64) {
+    sqlx::query(
+        "UPDATE schedule SET created_at = now() - make_interval(mins => $2::int) WHERE id = $1",
+    )
+    .bind(id.0)
+    .bind(minutes_ago as i32)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn due_trigger() -> Trigger {
+    Trigger::OneShot((Utc::now() - chrono::Duration::seconds(5)).trunc_subsecs(6))
+}
+
+async fn user(pool: &PgPool, name: &str) -> PrincipalId {
+    PrincipalId(insert_user(pool, name, None, "active").await)
+}
+
+#[tokio::test]
+async fn cancel_revokes_both_roles_and_removes_the_schedule_from_due() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let id = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "p", due_trigger()).await;
+
+    // Positive controls: before the cancel the roles exist and it is due.
+    assert_eq!(role_count(&pool, id).await, 2);
+    assert_eq!(permission_count(&pool, id).await, 2);
+    assert!(due_schedules(&pool, Utc::now())
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.id == id));
+
+    let out = cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+        .await
+        .unwrap();
+    assert_eq!(out, CancelOutcome::Cancelled);
+
+    assert_eq!(
+        role_count(&pool, id).await,
+        0,
+        "both schedule-invoke roles are revoked"
+    );
+    assert_eq!(
+        permission_count(&pool, id).await,
+        0,
+        "and their permissions cascade"
+    );
+    assert!(!due_schedules(&pool, Utc::now())
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.id == id));
+    let by: String = sqlx::query_scalar("SELECT cancelled_by FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(by, format!("tool:{}", alice.0));
+}
+
+#[tokio::test]
+async fn cancel_requires_the_full_ownership_tuple() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let id = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "p", due_trigger()).await;
+
+    // Each attempt differs from the owner's tuple in exactly one field.
+    for (who, chan, conv) in [
+        (bob, "chan-a", "conv-1"),   // other principal
+        (alice, "chan-b", "conv-1"), // other channel instance
+        (alice, "chan-a", "conv-2"), // other conversation (cross-conversation)
+        (alice, "", "conv-1"),       // empty is an equality predicate, not a wildcard
+        (alice, "chan-a", ""),
+    ] {
+        let out = cancel_owned_schedule(&pool, who, chan, conv, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            CancelOutcome::NotFound,
+            "({}, {chan:?}, {conv:?})",
+            who.0
+        );
+    }
+    let cancelled: bool =
+        sqlx::query_scalar("SELECT cancelled_at IS NOT NULL FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!cancelled, "no foreign attempt may cancel it");
+    assert_eq!(role_count(&pool, id).await, 2, "nor revoke its roles");
+
+    // Positive control: the exact owner tuple cancels it.
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+            .await
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_id_and_a_not_owned_id_are_the_same_outcome() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let owned_by_alice =
+        insert_schedule(&pool, alice.0, "chan-a", "conv-1", "p", due_trigger()).await;
+
+    let not_owned = cancel_owned_schedule(&pool, bob, "chan-a", "conv-1", owned_by_alice)
+        .await
+        .unwrap();
+    let unknown = cancel_owned_schedule(
+        &pool,
+        bob,
+        "chan-a",
+        "conv-1",
+        ScheduleId(uuid::Uuid::new_v4()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_owned, unknown);
+    assert_eq!(unknown, CancelOutcome::NotFound);
+}
+
+#[tokio::test]
+async fn cancelling_twice_is_idempotent_and_role_revocation_is_delete_if_exists() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let id = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "p", due_trigger()).await;
+
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+            .await
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+    let first: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT cancelled_at FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+            .await
+            .unwrap(),
+        CancelOutcome::AlreadyCancelled
+    );
+    let second: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT cancelled_at FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(first, second, "a repeat cancel must not move cancelled_at");
+
+    // Simulate a half-applied earlier cancel: roles reappear; a repeat cancel
+    // converges by deleting them (and does not error on the missing ones).
+    grant_schedule_invoke(&pool, id, alice, "chan-a")
+        .await
+        .unwrap();
+    assert_eq!(role_count(&pool, id).await, 2);
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+            .await
+            .unwrap(),
+        CancelOutcome::AlreadyCancelled
+    );
+    assert_eq!(role_count(&pool, id).await, 0);
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+            .await
+            .unwrap(),
+        CancelOutcome::AlreadyCancelled
+    );
+}
+
+#[tokio::test]
+async fn the_conversation_list_is_scoped_newest_first_and_carries_status() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let a = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "oldest", due_trigger()).await;
+    let b = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "middle", due_trigger()).await;
+    let c = insert_schedule(
+        &pool,
+        alice.0,
+        "chan-a",
+        "conv-1",
+        "newest",
+        Trigger::Cron("0 0 * * * *".into()),
+    )
+    .await;
+    let sibling = insert_schedule(
+        &pool,
+        alice.0,
+        "chan-a",
+        "conv-2",
+        "other conversation",
+        due_trigger(),
+    )
+    .await;
+    set_created_at(&pool, a, 30).await;
+    set_created_at(&pool, b, 20).await;
+    set_created_at(&pool, c, 10).await;
+
+    // Make b failed, a cancelled, retire a one-shot's next_fire_at.
+    mark_schedule_failed(&pool, b, "grant revoked")
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", a)
+            .await
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+
+    let rows = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 50)
+        .await
+        .unwrap();
+    let ids: Vec<ScheduleId> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![c, b, a], "newest first");
+    assert!(
+        !ids.contains(&sibling),
+        "a sibling conversation's schedule is not listed"
+    );
+    // Positive control for the absence assertion above: the sibling's own listing has it.
+    let sib = list_conversation_schedules(&pool, alice, "chan-a", "conv-2", 50)
+        .await
+        .unwrap();
+    assert_eq!(sib.iter().map(|r| r.id).collect::<Vec<_>>(), vec![sibling]);
+
+    assert_eq!(rows[0].status(), ScheduleStatus::Active);
+    assert_eq!(rows[1].status(), ScheduleStatus::Failed);
+    assert_eq!(rows[1].failed_reason.as_deref(), Some("grant revoked"));
+    assert_eq!(rows[2].status(), ScheduleStatus::Cancelled);
+    assert!(matches!(rows[0].trigger, Trigger::Cron(_)));
+
+    // limit
+    let two = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 2)
+        .await
+        .unwrap();
+    assert_eq!(two.iter().map(|r| r.id).collect::<Vec<_>>(), vec![c, b]);
+}
+
+#[tokio::test]
+async fn cancelled_rows_never_crowd_a_live_schedule_out_of_the_capped_list() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let old_active = insert_schedule(
+        &pool,
+        alice.0,
+        "chan-a",
+        "conv-1",
+        "old but live",
+        due_trigger(),
+    )
+    .await;
+    set_created_at(&pool, old_active, 10_000).await;
+    let mut cancelled = Vec::new();
+    for i in 0..50 {
+        let id = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "gone", due_trigger()).await;
+        set_created_at(&pool, id, 1 + i).await; // all far newer than old_active
+        assert_eq!(
+            cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", id)
+                .await
+                .unwrap(),
+            CancelOutcome::Cancelled
+        );
+        cancelled.push(id);
+    }
+    // The model's fetch size is 51; the old live schedule must be first.
+    let rows = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 51)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 51);
+    assert_eq!(
+        rows[0].id, old_active,
+        "live rows sort before cancelled ones"
+    );
+    assert_eq!(rows[0].status(), ScheduleStatus::Active);
+    // Cancelled rows follow, newest first.
+    assert_eq!(rows[1].id, cancelled[0]);
+    // Within the 50-row cap the live row is still present.
+    let capped = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 50)
+        .await
+        .unwrap();
+    assert!(capped.iter().any(|r| r.id == old_active));
+    // Positive control: the admin list (purely newest-first) would NOT put it first.
+    let admin = list_schedules_admin(&pool, Some(alice), true, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(admin.last().unwrap().id, old_active);
+}
+
+#[tokio::test]
+async fn a_retired_one_shot_lists_with_no_next_fire_at() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let at = (Utc::now() - chrono::Duration::seconds(5)).trunc_subsecs(6);
+    let id = insert_schedule(
+        &pool,
+        alice.0,
+        "chan-a",
+        "conv-1",
+        "p",
+        Trigger::OneShot(at),
+    )
+    .await;
+
+    let before = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        before[0].next_fire_at,
+        Some(at),
+        "positive control: a live one-shot has its time"
+    );
+
+    advance_next_fire_at(&pool, id, &Trigger::OneShot(at), Utc::now())
+        .await
+        .unwrap();
+    let after = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        after[0].next_fire_at, None,
+        "'infinity' must read back as None, not fail to decode"
+    );
+    assert_eq!(after[0].status(), ScheduleStatus::Active);
+}
+
+#[tokio::test]
+async fn the_admin_list_filters_paginates_and_hides_cancelled_by_default() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let owner = if i % 2 == 0 { alice } else { bob };
+        let id = insert_schedule(
+            &pool,
+            owner.0,
+            "chan-a",
+            &format!("conv-{i}"),
+            "p",
+            due_trigger(),
+        )
+        .await;
+        set_created_at(&pool, id, 100 - i as i64).await; // i=4 is newest
+        ids.push(id);
+    }
+    assert_eq!(
+        admin_cancel_schedule(&pool, ids[4], alice).await.unwrap(),
+        CancelOutcome::Cancelled
+    );
+
+    // Default hides the cancelled one; include_cancelled shows it (positive control).
+    let live = list_schedules_admin(&pool, None, false, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 4);
+    assert!(!live.iter().any(|r| r.id == ids[4]));
+    let all = list_schedules_admin(&pool, None, true, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[0].id, ids[4], "newest first");
+
+    // Pagination in pages of 2 covers every row once, in order.
+    let mut seen = Vec::new();
+    for offset in [0, 2, 4] {
+        seen.extend(
+            list_schedules_admin(&pool, None, true, 2, offset)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id),
+        );
+    }
+    assert_eq!(seen, all.iter().map(|r| r.id).collect::<Vec<_>>());
+
+    // Principal filter.
+    let bobs = list_schedules_admin(&pool, Some(bob), true, 100, 0)
+        .await
+        .unwrap();
+    assert!(bobs.iter().all(|r| r.principal == bob) && bobs.len() == 2);
+    assert_eq!(bobs[0].username, "bob");
+}
+
+#[tokio::test]
+async fn admin_cancel_is_unscoped_records_the_operator_and_reports_unknown_ids() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let op = user(&pool, "operator").await;
+    let id = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "p", due_trigger()).await;
+
+    assert_eq!(
+        admin_cancel_schedule(&pool, id, op).await.unwrap(),
+        CancelOutcome::Cancelled
+    );
+    let by: String = sqlx::query_scalar("SELECT cancelled_by FROM schedule WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(by, format!("admin:{}", op.0));
+    assert_eq!(role_count(&pool, id).await, 0);
+    assert_eq!(
+        admin_cancel_schedule(&pool, id, op).await.unwrap(),
+        CancelOutcome::AlreadyCancelled
+    );
+    assert_eq!(
+        admin_cancel_schedule(&pool, ScheduleId(uuid::Uuid::new_v4()), op)
+            .await
+            .unwrap(),
+        CancelOutcome::NotFound
+    );
+}
+
+#[tokio::test]
+async fn cancelled_schedules_do_not_block_channel_deletion_but_active_and_failed_ones_do() {
+    use kubeclaw_store::registry::{delete_channel_instance, ScheduleInUse};
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    insert_channel(&pool, "chan-del", "oidc_jwt").await;
+    let id = insert_schedule(&pool, alice.0, "chan-del", "conv-1", "p", due_trigger()).await;
+
+    // Active blocks.
+    let err = delete_channel_instance(&pool, "chan-del")
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<ScheduleInUse>().is_some());
+    // Failed (not cancelled) still blocks.
+    mark_schedule_failed(&pool, id, "grant revoked")
+        .await
+        .unwrap();
+    let err = delete_channel_instance(&pool, "chan-del")
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<ScheduleInUse>().is_some(),
+        "a failed schedule is visible and cancellable, so it blocks"
+    );
+    // Cancelled does not.
+    assert_eq!(
+        admin_cancel_schedule(&pool, id, alice).await.unwrap(),
+        CancelOutcome::Cancelled
+    );
+    assert!(delete_channel_instance(&pool, "chan-del").await.unwrap());
+
+    // Non-vacuous due-exclusion: a row that is cancelled but NEVER failed
+    // (so only the new `cancelled_at IS NULL` filter can exclude it), next to
+    // an uncancelled, unfailed control that IS due at the same instant.
+    insert_channel(&pool, "chan-del2", "oidc_jwt").await;
+    let cancelled_only =
+        insert_schedule(&pool, alice.0, "chan-del2", "conv-1", "p", due_trigger()).await;
+    let control = insert_schedule(&pool, alice.0, "chan-keep", "conv-1", "p", due_trigger()).await;
+    assert_eq!(
+        admin_cancel_schedule(&pool, cancelled_only, alice)
+            .await
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+    assert!(
+        delete_channel_instance(&pool, "chan-del2").await.unwrap(),
+        "cancelled-only does not block either"
+    );
+    let later = Utc::now() + chrono::Duration::days(1);
+    let due: Vec<ScheduleId> = due_schedules(&pool, later)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert!(
+        due.contains(&control),
+        "positive control: an uncancelled, unfailed row is due"
+    );
+    assert!(
+        !due.contains(&cancelled_only),
+        "a cancelled (never failed) row is not due"
+    );
+    assert!(!due.contains(&id));
+
+    // The cancelled rows are kept (orphaned) after their channels are gone.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM schedule WHERE id = ANY($1)")
+        .bind(vec![id.0, cancelled_only.0])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
 }
