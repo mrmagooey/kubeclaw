@@ -320,6 +320,22 @@ verified claims. Vehicles only — no product logic.
 - Group trust equals its creation authority; a KubeClaw admin can create a
   `local` group with any name (mitigated by `source`).
 
+## 12. Plan-time corrections (2026-10-04, binding; supersede the sections cited)
+
+- **C1 (§3.5, §7, §9): tool-Job identity audience is `tool:<name>`, not the
+  bare tool name.** Tool and capability names are unique only per kind, so a
+  bare-name `aud` would let a tool Job's long-lived identity file verify at a
+  same-named capability (cross-kind replay). Registered names match
+  `^[a-z0-9_]+$`, so no capability can ever expect `tool:<name>`. The author
+  guide states the `tool:` prefix and that downstream verifiers check it.
+- **C2 (§9.2): "same-named IdP and local group" for one user is impossible**
+  (`group.name` is unique; `group_member` is keyed by (group, user)). The
+  test instead pins distinct sources across groups, the same group name with
+  different sources for different users, and reconcile provenance.
+- **C3 (§4.3): `channel_verified` is attached to every claims-capable call
+  token with a channel, declared or not** (D3 literally); attribute loading
+  and the disabled check run only when something is declared.
+
 ## 11. Out of scope
 
 A principal-lookup API; display names or other profile attributes;
