@@ -198,6 +198,18 @@ async fn ctx(w: &World, user: PrincipalId, thread: &str, turn: &str) -> TurnCont
 }
 
 /// The verified identity claims of every `tools/call` of `tool` on capability `cap`.
+/// The tool-result message the model received on its next request, as JSON text.
+fn last_tool_result_text(llm: &FakeLlm) -> String {
+    let reqs = llm.requests();
+    let m = reqs
+        .last()
+        .expect("a follow-up LLM request")
+        .messages
+        .last()
+        .unwrap();
+    m.content.to_string()
+}
+
 fn call_claims(w: &World, cap: &str, tool: &str) -> Vec<IdentityClaims> {
     w.fake
         .calls()
@@ -573,7 +585,9 @@ async fn an_over_budget_user_fails_one_call_while_another_user_succeeds() {
         "the measuring call"
     );
     let sink_big = Arc::new(Sink::default());
+    let llm_big = Arc::new(FakeLlm::scripted(call_script(&["echo"])));
     let mut d = deps(&w, call_script(&["echo"]), budget);
+    d.llm = llm_big.clone();
     d.outbound = sink_big.clone();
     run_turn(
         &d,
@@ -594,6 +608,17 @@ async fn an_over_budget_user_fails_one_call_while_another_user_succeeds() {
         "one failed call must not fail the turn: {error:?}"
     );
     assert!(text.contains("ok"), "the turn still completes: {text}");
+    let seen = last_tool_result_text(&llm_big);
+    assert!(
+        seen.contains(
+            "\"capability tool echo__echo could not be called: identity_claims_too_large\""
+        ),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("department-") && !seen.contains("big"),
+        "no claim value may reach the model: {seen}"
+    );
     // positive control: the small user, at exactly the same budget (the boundary), still succeeds
     run_turn(
         &deps(&w, call_script(&["echo"]), budget),
@@ -1120,6 +1145,8 @@ async fn an_over_budget_tool_job_is_not_created_and_the_result_carries_the_code(
         .len();
     let sink = Arc::new(Sink::default());
     let mut d = deps(&w, tool_script(&["claim_tool"]), budget);
+    let llm_big = Arc::new(FakeLlm::scripted(tool_script(&["claim_tool"])));
+    d.llm = llm_big.clone();
     d.jobs = jobs.clone();
     d.outbound = sink.clone();
     run_turn(
@@ -1139,6 +1166,15 @@ async fn an_over_budget_tool_job_is_not_created_and_the_result_carries_the_code(
         sink.ended.lock().unwrap().clone().unwrap().1,
         None,
         "one failed call does not fail the turn"
+    );
+    let seen = last_tool_result_text(&llm_big);
+    assert!(
+        seen.contains("\"tool claim_tool could not be run: identity_claims_too_large\""),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("department-") && !seen.contains("big"),
+        "no claim value may reach the model: {seen}"
     );
     // positive control: the small user's Job IS created at exactly the same budget (the boundary)
     let mut d2 = deps(&w, tool_script(&["claim_tool"]), budget);
