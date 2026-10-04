@@ -2,7 +2,8 @@ use chrono::{SubsecRound, TimeZone, Utc};
 use kubeclaw_store::schedule::{
     admin_cancel_schedule, advance_next_fire_at, cancel_owned_schedule, create_schedule,
     due_schedules, grant_schedule_invoke, list_conversation_schedules, list_schedules_admin,
-    mark_schedule_failed, set_pending_delivery, CancelOutcome, ScheduleId, ScheduleStatus, Trigger,
+    mark_schedule_failed, set_pending_delivery, CancelOutcome, ScheduleId, ScheduleStatus,
+    ScheduleWrite, Trigger,
 };
 use kubeclaw_store::seed_admin;
 use kubeclaw_store::PrincipalId;
@@ -207,9 +208,12 @@ async fn mark_schedule_failed_permanently_removes_it_from_due_schedules() {
         .unwrap();
     set_pending_delivery(&pool, id, true).await.unwrap();
 
-    mark_schedule_failed(&pool, id, "conversation was deleted")
-        .await
-        .expect("mark failed");
+    assert_eq!(
+        mark_schedule_failed(&pool, id, "conversation was deleted")
+            .await
+            .expect("mark failed"),
+        ScheduleWrite::Applied
+    );
 
     let due = due_schedules(&pool, Utc::now()).await.unwrap();
     assert!(
@@ -284,9 +288,12 @@ async fn advance_next_fire_at_moves_a_cron_schedule_to_its_next_occurrence() {
         "the fixture must be due before advancing"
     );
 
-    kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
-        .await
-        .expect("advance_next_fire_at");
+    assert_eq!(
+        kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
+            .await
+            .expect("advance_next_fire_at"),
+        ScheduleWrite::Applied
+    );
 
     // An hourly cron's next occurrence after `now` is always in the future,
     // so the schedule must no longer be due at `now` -- the exact property
@@ -323,9 +330,12 @@ async fn advance_next_fire_at_retires_a_one_shot_schedule_permanently() {
         "the fixture must be due before advancing"
     );
 
-    kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
-        .await
-        .expect("advance_next_fire_at");
+    assert_eq!(
+        kubeclaw_store::schedule::advance_next_fire_at(&pool, id, &trigger, now)
+            .await
+            .expect("advance_next_fire_at"),
+        ScheduleWrite::Applied
+    );
 
     // Decades in the future, not just "later than now" -- proves this is a
     // genuine, permanent retirement (`next_fire_at` = Postgres `infinity`),
@@ -710,9 +720,12 @@ async fn the_conversation_list_is_scoped_newest_first_and_carries_status() {
     set_created_at(&pool, c, 10).await;
 
     // Make b failed, a cancelled, retire a one-shot's next_fire_at.
-    mark_schedule_failed(&pool, b, "grant revoked")
-        .await
-        .unwrap();
+    assert_eq!(
+        mark_schedule_failed(&pool, b, "grant revoked")
+            .await
+            .unwrap(),
+        ScheduleWrite::Applied
+    );
     assert_eq!(
         cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", a)
             .await
@@ -822,9 +835,12 @@ async fn a_retired_one_shot_lists_with_no_next_fire_at() {
         "positive control: a live one-shot has its time"
     );
 
-    advance_next_fire_at(&pool, id, &Trigger::OneShot(at), Utc::now())
-        .await
-        .unwrap();
+    assert_eq!(
+        advance_next_fire_at(&pool, id, &Trigger::OneShot(at), Utc::now())
+            .await
+            .unwrap(),
+        ScheduleWrite::Applied
+    );
     let after = list_conversation_schedules(&pool, alice, "chan-a", "conv-1", 50)
         .await
         .unwrap();
@@ -937,9 +953,12 @@ async fn cancelled_schedules_do_not_block_channel_deletion_but_active_and_failed
         .unwrap_err();
     assert!(err.downcast_ref::<ScheduleInUse>().is_some());
     // Failed (not cancelled) still blocks.
-    mark_schedule_failed(&pool, id, "grant revoked")
-        .await
-        .unwrap();
+    assert_eq!(
+        mark_schedule_failed(&pool, id, "grant revoked")
+            .await
+            .unwrap(),
+        ScheduleWrite::Applied
+    );
     let err = delete_channel_instance(&pool, "chan-del")
         .await
         .unwrap_err();
@@ -995,4 +1014,142 @@ async fn cancelled_schedules_do_not_block_channel_deletion_but_active_and_failed
         .await
         .unwrap();
     assert_eq!(rows, 2);
+}
+
+#[tokio::test]
+async fn mark_failed_on_a_cancelled_schedule_is_a_noop_cancelled_wins() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let active = insert_schedule(&pool, alice.0, "chan-a", "conv-1", "p", due_trigger()).await;
+    let cancelled = insert_schedule(&pool, alice.0, "chan-a", "conv-2", "p", due_trigger()).await;
+    assert_eq!(
+        cancel_owned_schedule(&pool, alice, "chan-a", "conv-2", cancelled)
+            .await
+            .unwrap(),
+        CancelOutcome::Cancelled
+    );
+
+    // Positive control: an active schedule is failed as before.
+    assert_eq!(
+        mark_schedule_failed(&pool, active, "grant revoked")
+            .await
+            .unwrap(),
+        ScheduleWrite::Applied
+    );
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+            .bind(active.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("grant revoked"));
+
+    // The property: a cancelled schedule is never marked failed.
+    assert_eq!(
+        mark_schedule_failed(&pool, cancelled, "grant revoked")
+            .await
+            .unwrap(),
+        ScheduleWrite::SkippedCancelled
+    );
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+            .bind(cancelled.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, None);
+    let rows = list_schedules_admin(&pool, Some(alice), true, 100, 0)
+        .await
+        .unwrap();
+    let c = rows.iter().find(|r| r.id == cancelled).unwrap();
+    assert_eq!(c.status(), ScheduleStatus::Cancelled);
+
+    // A missing id is reported, not swallowed.
+    assert_eq!(
+        mark_schedule_failed(&pool, ScheduleId(uuid::Uuid::new_v4()), "x")
+            .await
+            .unwrap(),
+        ScheduleWrite::Missing
+    );
+}
+
+#[tokio::test]
+async fn advance_on_a_cancelled_schedule_is_a_noop_for_cron_and_one_shot() {
+    let (pool, _g) = test_pool().await;
+    let alice = user(&pool, "alice").await;
+    let at = (Utc::now() - chrono::Duration::seconds(5)).trunc_subsecs(6);
+    let one_shot = insert_schedule(
+        &pool,
+        alice.0,
+        "chan-a",
+        "conv-1",
+        "p",
+        Trigger::OneShot(at),
+    )
+    .await;
+    let cron_trigger = Trigger::Cron("0 0 * * * *".into());
+    let cron = insert_schedule(
+        &pool,
+        alice.0,
+        "chan-a",
+        "conv-2",
+        "p",
+        cron_trigger.clone(),
+    )
+    .await;
+    let next_before: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT next_fire_at FROM schedule WHERE id = $1")
+            .bind(cron.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    cancel_owned_schedule(&pool, alice, "chan-a", "conv-1", one_shot)
+        .await
+        .unwrap();
+    cancel_owned_schedule(&pool, alice, "chan-a", "conv-2", cron)
+        .await
+        .unwrap();
+
+    let far = Utc::now() + chrono::Duration::days(3);
+    assert_eq!(
+        advance_next_fire_at(&pool, one_shot, &Trigger::OneShot(at), far)
+            .await
+            .unwrap(),
+        ScheduleWrite::SkippedCancelled
+    );
+    assert_eq!(
+        advance_next_fire_at(&pool, cron, &cron_trigger, far)
+            .await
+            .unwrap(),
+        ScheduleWrite::SkippedCancelled
+    );
+
+    let one_next: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT next_fire_at FROM schedule WHERE id = $1")
+            .bind(one_shot.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        one_next, at,
+        "a cancelled one-shot is not retired to infinity"
+    );
+    let cron_next: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT next_fire_at FROM schedule WHERE id = $1")
+            .bind(cron.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cron_next, next_before,
+        "a cancelled cron schedule's next_fire_at does not move"
+    );
+
+    // Missing id.
+    assert_eq!(
+        advance_next_fire_at(&pool, ScheduleId(uuid::Uuid::new_v4()), &cron_trigger, far)
+            .await
+            .unwrap(),
+        ScheduleWrite::Missing
+    );
 }

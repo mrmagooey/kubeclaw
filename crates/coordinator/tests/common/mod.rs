@@ -1,7 +1,18 @@
 #![allow(dead_code)]
 //! Shared log-capture fixture for coordinator integration tests.
 
+use kubeclaw_coordinator::ids::TurnId;
+use kubeclaw_coordinator::jobs::FakeJobRunner;
+use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::conversation::load_or_create_conversation;
+use kubeclaw_store::schedule::create_schedule;
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::collections::HashMap;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
 /// lines into a shared buffer instead of stdout -- copied from
@@ -43,4 +54,228 @@ pub fn shared_log_buf() -> Arc<std::sync::Mutex<Vec<u8>>> {
             buf
         })
         .clone()
+}
+
+pub async fn insert_user(pool: &PgPool, username: &str) -> PrincipalId {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "user" (id, username, email, status) VALUES ($1, $2, $3, 'active')"#,
+    )
+    .bind(id)
+    .bind(username)
+    .bind(format!("{username}@example.com"))
+    .execute(pool)
+    .await
+    .expect("insert user");
+    PrincipalId(id)
+}
+
+/// Registers a channel type and instance in one call -- every test in this
+/// file needs a real `channel_instance` row (`channel_instance.type` FKs to
+/// `channel_manifest.type`; see crates/store/tests/migrations.rs for the
+/// same two-step insert).
+pub async fn insert_channel(pool: &PgPool, instance_id: &str) {
+    sqlx::query(
+        r#"INSERT INTO channel_manifest (type, image, credential_mode, verification)
+           VALUES ('test-channel',
+                   'ghcr.io/kubeclaw/test-channel@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                   'brokered', 'oidc_jwt')
+           ON CONFLICT (type) DO NOTHING"#,
+    )
+    .execute(pool)
+    .await
+    .expect("insert channel_manifest");
+    sqlx::query(
+        "INSERT INTO channel_instance (id, type, config) VALUES ($1, 'test-channel', '{}'::jsonb)",
+    )
+    .bind(instance_id)
+    .execute(pool)
+    .await
+    .expect("insert channel_instance");
+}
+
+/// A no-op `OutboundSink`. None of the fire-time tests below inspect what
+/// was sent to a channel -- they assert on `FireOutcome` and on database
+/// state (`authz_audit`, `schedule.failed_reason`) -- so this only needs to
+/// satisfy `TurnDeps`'s field, not record anything. `bind_turn` is
+/// deliberately also a no-op: `send_end` below always answers
+/// `UnknownInstance`, the honest answer for a sink that never tracked any
+/// binding, matching a channel this test fixture never claims is
+/// connected.
+#[derive(Default)]
+pub struct NoopSink;
+
+#[async_trait::async_trait]
+impl OutboundSink for NoopSink {
+    fn bind_turn(&self, _turn_id: &str, _instance_id: &str) {}
+    async fn send_start(&self, _turn_id: &str, _conversation_ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_chunk(&self, _turn_id: &str, _text_delta: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn send_end(
+        &self,
+        _turn_id: &str,
+        _text: &str,
+        _error: Option<String>,
+    ) -> anyhow::Result<kubeclaw_coordinator::RouteOutcome> {
+        Ok(kubeclaw_coordinator::RouteOutcome::UnknownInstance)
+    }
+}
+
+pub async fn grant_role(
+    pool: &PgPool,
+    subject_kind: &str,
+    subject_id: &str,
+    verb: &str,
+    resource: &str,
+) {
+    let role_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(role_id)
+        .bind(format!("test-role-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("insert role");
+    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(verb)
+        .bind(resource)
+        .execute(pool)
+        .await
+        .expect("insert role_permission");
+    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(subject_kind)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .expect("insert role_binding");
+}
+
+/// A `TurnDeps` wired for these tests: a real `SqlPolicyEngine` against the
+/// same test database (fire-time authorization must be real, per M2a §6.2),
+/// a `FakeLlm` scripted to answer exactly one turn, and a `FakeJobRunner`
+/// that need not run any tools for these tests.
+///
+/// Deviates from the brief's sample in two ways forced by the real,
+/// already-committed types (standing instruction: a real constraint
+/// outranks a fixture sample when they disagree):
+/// - `FakeJobRunner` has no `Default` impl (`crates/coordinator/src/jobs/fake.rs`
+///   only exposes `new(HashMap<String, JobResult>)`); `new(HashMap::new())`
+///   is the equivalent empty runner.
+/// - `TurnDeps` (`crates/coordinator/src/turn/mod.rs`) has four more fields
+///   than the brief's sample constructs -- `outbound`, `builtins`, `model`,
+///   `context_window_tokens` -- because `run_turn` needs all of them.
+///   `outbound` gets the `NoopSink` above; `builtins` is empty (these tests
+///   never call `schedule_turn` mid-turn); `model`/`context_window_tokens`
+///   are arbitrary but valid.
+pub fn test_deps(pool: PgPool) -> TurnDeps {
+    TurnDeps {
+        policy: Arc::new(SqlPolicyEngine::new(pool.clone())),
+        llm: Arc::new(FakeLlm::scripted(vec![vec![
+            StreamEvent::TextDelta("the fare is unchanged".to_string()),
+            StreamEvent::End {
+                stop_reason: "end_turn".to_string(),
+            },
+        ]])),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        outbound: Arc::new(NoopSink),
+        builtins: vec![],
+        capabilities: Arc::new(kubeclaw_coordinator::FakeCapability::new(
+            vec![],
+            HashMap::new(),
+        )),
+        keyring: None,
+        capability_token_ttl: std::time::Duration::from_secs(60),
+        identity_token_max_bytes:
+            kubeclaw_coordinator::principal_claims::DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+        model: "test-model".to_string(),
+        context_window_tokens: 200_000,
+        live_turns: Default::default(),
+        oidc: None,
+        matrix: None,
+        signed_webhook: None,
+        pool,
+    }
+}
+
+/// The resource string every fire-time `authorize()` call in `fire_one`
+/// checks. Exposed here so tests can grant/withhold exactly that resource.
+pub fn schedule_resource(id: kubeclaw_store::schedule::ScheduleId) -> String {
+    format!("schedule:{}", id.0)
+}
+
+/// The conversation_ref `due_schedule_fixture_with` creates its schedule in.
+pub const WATCH_CONV: &str = "watch-conv";
+
+/// Baseline fixture shared by every fire-time test: an active principal
+/// holding `invoke` on the schedule's own resource, a channel instance whose
+/// ceiling also permits it, a conversation the schedule points at, and the
+/// schedule itself, due now. Returns everything a test needs to then break
+/// exactly one property.
+pub async fn due_schedule_fixture(
+    pool: &PgPool,
+) -> (PrincipalId, String, kubeclaw_store::schedule::ScheduleId) {
+    due_schedule_fixture_with(
+        pool,
+        kubeclaw_store::schedule::Trigger::OneShot(chrono::Utc::now()),
+    )
+    .await
+}
+
+/// `due_schedule_fixture` with the trigger chosen by the caller.
+///
+/// Exists for the two tests that must fire the same schedule TWICE. A
+/// one-shot cannot do that and must not be made to: `advance_next_fire_at`
+/// retires it to `infinity` the moment it fires, which is the correct
+/// behaviour and the point of one half of Task 10's fix. Those tests are
+/// about `pending_delivery` across consecutive firings, not about trigger
+/// kinds, so they take a cron trigger -- the only trigger for which a
+/// second occurrence exists at all.
+pub async fn due_schedule_fixture_with(
+    pool: &PgPool,
+    trigger: kubeclaw_store::schedule::Trigger,
+) -> (PrincipalId, String, kubeclaw_store::schedule::ScheduleId) {
+    let principal = insert_user(pool, &format!("user-{}", Uuid::new_v4())).await;
+    let channel = format!("channel-{}", Uuid::new_v4());
+    insert_channel(pool, &channel).await;
+    load_or_create_conversation(pool, &channel, WATCH_CONV)
+        .await
+        .expect("load_or_create_conversation");
+
+    let schedule_id = create_schedule(
+        pool,
+        principal,
+        &channel,
+        WATCH_CONV,
+        "check the fare",
+        trigger,
+    )
+    .await
+    .expect("create_schedule");
+
+    let resource = schedule_resource(schedule_id);
+    grant_role(pool, "user", &principal.0.to_string(), "invoke", &resource).await;
+    grant_role(pool, "channel_instance", &channel, "invoke", &resource).await;
+
+    (principal, channel, schedule_id)
+}
+/// The pinned context of a turn in `(channel, conversation_ref)` for `principal`.
+pub async fn turn_ctx(
+    pool: &PgPool,
+    principal: PrincipalId,
+    channel: &str,
+    conversation_ref: &str,
+) -> TurnContext {
+    TurnContext {
+        conversation: load_or_create_conversation(pool, channel, conversation_ref)
+            .await
+            .unwrap(),
+        principal,
+        channel_instance: channel.to_string(),
+        conversation_ref: conversation_ref.to_string(),
+        turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
+    }
 }

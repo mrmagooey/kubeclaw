@@ -172,6 +172,10 @@ pub enum FireOutcome {
     /// three cases that never reach `authorize()`, or by `authorize()`
     /// itself (`crates/policy/src/sql.rs`) for the two that do.
     Denied(String),
+    /// The schedule was cancelled before or while this firing was attempted.
+    /// Not a deny: no failure recorded and no scheduler-written audit row
+    /// (G2 D3a).
+    SkippedCancelled,
 }
 
 /// How often the scheduler polls for due schedules (M2a spec §6).
@@ -242,7 +246,12 @@ pub async fn fire_due_schedules(
         // Logged loudly (with `schedule_id`) rather than swallowed, per
         // "never a silent drop" -- but the batch keeps going.
         match fire_one(deps, &row, now).await {
-            Ok(outcome) => results.push((id, outcome)),
+            Ok(outcome) => {
+                if outcome == FireOutcome::SkippedCancelled {
+                    tracing::info!(schedule_id = %id.0, "schedule fire skipped: cancelled");
+                }
+                results.push((id, outcome));
+            }
             Err(e) => {
                 tracing::error!(
                     schedule_id = %id.0,
@@ -256,7 +265,11 @@ pub async fn fire_due_schedules(
     Ok(results)
 }
 
-async fn fire_one(
+/// `pub` + `doc(hidden)` only so an integration test can hand it a pre-cancel
+/// row snapshot and drive the cancel-versus-fire race deterministically
+/// (G2 R8). Production code reaches it only through `fire_due_schedules`.
+#[doc(hidden)]
+pub async fn fire_one(
     deps: &TurnDeps,
     row: &ScheduleRow,
     now: chrono::DateTime<chrono::Utc>,
@@ -363,8 +376,15 @@ async fn fire_one(
         })
         .await?;
     if let Decision::Deny { reason } = decision {
-        kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, &reason).await?;
-        return Ok(FireOutcome::Denied(reason));
+        return match kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, &reason)
+            .await?
+        {
+            kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
+                Ok(FireOutcome::SkippedCancelled)
+            }
+            // `Missing`: deleted underneath us; the deny stands.
+            _ => Ok(FireOutcome::Denied(reason)),
+        };
     }
 
     // Property 4 (continued): the turn enters at architecture §7 step 4
@@ -377,6 +397,36 @@ async fn fire_one(
         conversation_ref: row.conversation_ref.clone(),
         turn_id: crate::ids::TurnId(uuid::Uuid::new_v4().to_string()),
     };
+
+    // G2 R7: advance FIRST. A cancel that landed between the authorize()
+    // above and here makes this UPDATE match no row (its SQL predicate is
+    // `cancelled_at IS NULL`); we then stop before ANY side effect -- no
+    // bind_turn, no last_turn_id, no pending flag, no turn. The reasoning
+    // below about advancing before the turn still holds (at most one
+    // attempt per due occurrence; a crash loses one firing, accepted).
+    // Advanced BEFORE the turn runs, not after (Task 10's second fix, same
+    // reasoning as `pending_delivery` immediately below): the guarantee is
+    // "at most one attempt per due occurrence", and this occurrence stops
+    // being due the moment this turn starts, not once it finishes.
+    // Advancing only on success would mean a schedule whose turn keeps
+    // hitting an internal error (not a *deny* -- every deny case above
+    // already returned) re-fires on every single poll forever, which is
+    // this very task's original wedge bug wearing a different coat. The
+    // tradeoff: a crash between this line and `run_turn` completing loses
+    // that one firing. Accepted -- the alternative is an unbounded retry
+    // storm of paid LLM/Job cost, which is strictly worse than skipping one
+    // occurrence.
+    match kubeclaw_store::schedule::advance_next_fire_at(&deps.pool, row.id, &row.trigger, now)
+        .await?
+    {
+        kubeclaw_store::schedule::ScheduleWrite::Applied => {}
+        kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
+            return Ok(FireOutcome::SkippedCancelled);
+        }
+        kubeclaw_store::schedule::ScheduleWrite::Missing => {
+            anyhow::bail!("schedule {} vanished while firing", row.id.0);
+        }
+    }
 
     // Bind before `run_turn`'s first `send_*`: an originated turn never
     // passes through `channel::mod`'s `handle_inbound` (the only other
@@ -395,20 +445,6 @@ async fn fire_one(
     // `RouteOutcome::Delivered` check further down can only ever catch for
     // a connection that was already live when this turn ran.
     kubeclaw_store::schedule::set_last_turn_id(&deps.pool, row.id, &ctx.turn_id.0).await?;
-
-    // Advanced BEFORE the turn runs, not after (Task 10's second fix, same
-    // reasoning as `pending_delivery` immediately below): the guarantee is
-    // "at most one attempt per due occurrence", and this occurrence stops
-    // being due the moment this turn starts, not once it finishes.
-    // Advancing only on success would mean a schedule whose turn keeps
-    // hitting an internal error (not a *deny* -- every deny case above
-    // already returned) re-fires on every single poll forever, which is
-    // this very task's original wedge bug wearing a different coat. The
-    // tradeoff: a crash between this line and `run_turn` completing loses
-    // that one firing. Accepted -- the alternative is an unbounded retry
-    // storm of paid LLM/Job cost, which is strictly worse than skipping one
-    // occurrence.
-    kubeclaw_store::schedule::advance_next_fire_at(&deps.pool, row.id, &row.trigger, now).await?;
 
     // Marked pending BEFORE the turn runs, not after: the guarantee is "at
     // most one undelivered result", and the result becomes undelivered the
@@ -434,7 +470,8 @@ async fn fire_one(
 
 /// Writes an audit row directly into `authz_audit`
 /// (`crates/store/migrations/0004_audit_quota.sql`) and marks the schedule
-/// failed. Used only for the deny cases that never call `authorize()`
+/// failed (first; if the schedule is cancelled nothing is written, G2 R6).
+/// Used only for the deny cases that never call `authorize()`
 /// (quota exceeded, deactivated principal, deleted channel instance, deleted
 /// conversation) -- the two that do call `authorize()` (revoked grant,
 /// narrowed ceiling) get their audit row from `SqlPolicyEngine` itself and
@@ -444,6 +481,16 @@ async fn fire_one(
 /// wrote anything the moment their checks moved out of the `authorize()`
 /// call path.
 async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Result<FireOutcome> {
+    use kubeclaw_store::schedule::ScheduleWrite;
+    // Cancelled wins (G2 D3a): a cancelled schedule is neither failed nor
+    // audited as a failure by the scheduler. The audit row is written after
+    // the mark; if that INSERT fails the error is logged by
+    // `fire_due_schedules` and the schedule stays failed (accepted, spec 5.3).
+    if kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, reason).await?
+        == ScheduleWrite::SkippedCancelled
+    {
+        return Ok(FireOutcome::SkippedCancelled);
+    }
     sqlx::query(
         r#"
         INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
@@ -456,7 +503,6 @@ async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Resul
     .execute(&deps.pool)
     .await?;
 
-    kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, reason).await?;
     Ok(FireOutcome::Denied(reason.to_string()))
 }
 

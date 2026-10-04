@@ -247,22 +247,59 @@ pub async fn due_schedules(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<
     raw.into_iter().map(ScheduleRow::try_from).collect()
 }
 
+/// What a write that must lose to a cancel actually did (spec D3a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ScheduleWrite {
+    Applied,
+    /// The row is cancelled; the write was a SQL no-op.
+    SkippedCancelled,
+    /// No such row.
+    Missing,
+}
+
+/// Classifies an UPDATE that matched 0 rows. `Some(false)` (exists, not
+/// cancelled) cannot happen -- nothing un-cancels -- and is an error, never a
+/// silent success.
+async fn classify_unwritten(pool: &PgPool, id: ScheduleId) -> anyhow::Result<ScheduleWrite> {
+    let cancelled: Option<bool> =
+        sqlx::query_scalar("SELECT cancelled_at IS NOT NULL FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?;
+    match cancelled {
+        Some(true) => Ok(ScheduleWrite::SkippedCancelled),
+        None => Ok(ScheduleWrite::Missing),
+        Some(false) => anyhow::bail!(
+            "schedule {} update matched no row although it exists and is not cancelled",
+            id.0
+        ),
+    }
+}
+
 /// Marks the schedule failed with a reason -- M2a spec §6.2's "never a
 /// silent drop" deny outcome. `failed_reason IS NULL` is this module's only
 /// notion of "active"; setting it here permanently removes the schedule
 /// from `due_schedules`, and also clears `pending_delivery` since a failed
-/// schedule has nothing left to deliver.
+/// schedule has nothing left to deliver. Cancelled wins: a cancelled
+/// schedule is left untouched and `SkippedCancelled` is returned (G2 D3a).
 pub async fn mark_schedule_failed(
     pool: &PgPool,
     id: ScheduleId,
     reason: &str,
-) -> anyhow::Result<()> {
-    sqlx::query("UPDATE schedule SET failed_reason = $2, pending_delivery = false WHERE id = $1")
-        .bind(id.0)
-        .bind(reason)
-        .execute(pool)
-        .await?;
-    Ok(())
+) -> anyhow::Result<ScheduleWrite> {
+    let done = sqlx::query(
+        "UPDATE schedule SET failed_reason = $2, pending_delivery = false \
+         WHERE id = $1 AND cancelled_at IS NULL",
+    )
+    .bind(id.0)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 1 {
+        return Ok(ScheduleWrite::Applied);
+    }
+    classify_unwritten(pool, id).await
 }
 
 /// Sets `pending_delivery`. M2a spec §6.3: "at most one undelivered result
@@ -351,24 +388,32 @@ pub async fn advance_next_fire_at(
     id: ScheduleId,
     trigger: &Trigger,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
-    match trigger {
+) -> anyhow::Result<ScheduleWrite> {
+    let done = match trigger {
         Trigger::Cron(expr) => {
             let next = next_cron_occurrence(expr, now)?;
-            sqlx::query("UPDATE schedule SET next_fire_at = $2 WHERE id = $1")
-                .bind(id.0)
-                .bind(next)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE schedule SET next_fire_at = $2 WHERE id = $1 AND cancelled_at IS NULL",
+            )
+            .bind(id.0)
+            .bind(next)
+            .execute(pool)
+            .await?
         }
         Trigger::OneShot(_) => {
-            sqlx::query("UPDATE schedule SET next_fire_at = 'infinity'::timestamptz WHERE id = $1")
-                .bind(id.0)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE schedule SET next_fire_at = 'infinity'::timestamptz \
+                 WHERE id = $1 AND cancelled_at IS NULL",
+            )
+            .bind(id.0)
+            .execute(pool)
+            .await?
         }
+    };
+    if done.rows_affected() == 1 {
+        return Ok(ScheduleWrite::Applied);
     }
-    Ok(())
+    classify_unwritten(pool, id).await
 }
 
 // ---------------------------------------------------------------------
