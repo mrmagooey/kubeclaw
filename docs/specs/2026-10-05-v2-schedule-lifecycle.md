@@ -26,7 +26,7 @@ creates a row; `crates/store/src/schedule.rs` has `create_schedule`,
 and `advance_next_fire_at` — no read, no cancel. A user who says "stop
 watching that fare" has no way to be obeyed; an operator who must remove a
 user, a channel or a runaway recurring turn must edit SQL; and
-`delete_channel_instance` (`crates/store/src/registry.rs` ~798) refuses to
+`delete_channel_instance` (`crates/store/src/registry.rs` ~870-915, the query at ~910) refuses to
 delete an instance while *any* schedule row exists, with no supported way to
 remove those rows. Any long-lived automation built on schedules is blocked
 by this.
@@ -275,7 +275,7 @@ ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4
 
 ### 4.2 Channel-instance delete guard
 
-`registry::delete_channel_instance` (`crates/store/src/registry.rs` ~798):
+`registry::delete_channel_instance` (`crates/store/src/registry.rs` ~870-915 (query ~910)):
 
 ```sql
 -- before
@@ -544,8 +544,8 @@ kubeclaw-admin schedule cancel <schedule-id>
   `<schedule-id>` is validated as a UUID client-side (clap value parser) as a
   convenience; the server re-validates.
 - Error mapping through the existing `rbac_error_message(status, &body)`.
-  A 404 on `cancel` prints `rejected`-style text via the same function's 404
-  arm (no new mapping).
+  A 404 on `cancel` prints exactly `not found` (that function's fixed 404
+  text; no new mapping), pinned by the CLI test.
 
 ## 7. Operator and author documentation
 
@@ -570,8 +570,8 @@ existing mock-LLM `CALL_TOOL:` directive and the real `channel-http` adapter.
 ## 9. Tests
 
 New fixtures go in the shared places, never copied: `crates/test-support/src/fixtures.rs`
-(`grant_role_verb`, `insert_schedule`) and `crates/coordinator/tests/common/mod.rs`
-(`seed_local_user`, `spawn_admin_server`, `login`, `test_deps`, `NoopSink`).
+(`grant_role_verb`, `insert_local_user`, `insert_schedule`) and `crates/coordinator/tests/common/mod.rs`
+(`test_deps`, `NoopSink`, `due_schedule_fixture`, `insert_user`/`insert_channel`/`grant_role` MOVED from `origination.rs`; `run_cli`, `CliOutput`, `spawn_admin_server*` MOVED from `admin_cli.rs`; `http_login`, `turn_ctx` new) and `e2e/tests/support/mod.rs`; local-user seeding is `fixtures::insert_local_user`.
 
 ### 9.1 Unit
 - `ScheduleStatus::derive`: table-driven over (cancelled?, failed?) — cancelled
