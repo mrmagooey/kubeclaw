@@ -558,13 +558,13 @@ async fn a_buffered_not_delivered_result_leaves_pending_delivery_set() {
     // disconnected" case this test exists to protect.
     let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    registry.attach(
+    let token = registry.attach(
         channel.clone(),
         test_features(),
         tx,
         "test-hash".to_string(),
     );
-    registry.disconnect(&channel);
+    registry.disconnect(&channel, &token);
     drop(rx);
     let sink: Arc<dyn OutboundSink> =
         Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(registry));
@@ -629,13 +629,13 @@ async fn a_redelivered_result_clears_pending_delivery_and_the_schedule_fires_aga
     // the schedule fires below, so `route_end` (inside `fire_one`) answers
     // `Buffered`, never `Delivered`.
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    registry.attach(
+    let token = registry.attach(
         channel.clone(),
         test_features(),
         tx,
         "test-hash".to_string(),
     );
-    registry.disconnect(&channel);
+    registry.disconnect(&channel, &token);
     drop(rx);
 
     let sink: Arc<dyn OutboundSink> = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(

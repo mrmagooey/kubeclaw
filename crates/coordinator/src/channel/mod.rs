@@ -141,6 +141,22 @@ fn post_attach_decision(result: &anyhow::Result<bool>) -> PostAttachDecision {
     }
 }
 
+/// Ends the session's registry presence on EVERY exit path -- normal
+/// return, early return, panic (recovered by `handle_connection`'s
+/// `catch_unwind`) or the future being dropped/aborted at an await.
+/// `disconnect` is idempotent and token-aware, so this is always safe.
+struct SessionGuard {
+    registry: Arc<ConnectionRegistry>,
+    instance_id: String,
+    token: Arc<tokio_util::sync::CancellationToken>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.registry.disconnect(&self.instance_id, &self.token);
+    }
+}
+
 async fn handle_connection_body(
     registry: Arc<ConnectionRegistry>,
     deps: Arc<TurnDeps>,
@@ -206,6 +222,12 @@ async fn handle_connection_body(
             (register.instance_id, token, verified_hash)
         }
         _ => return, // non-conforming first frame: nothing to attach, connection dropped
+    };
+
+    let _session_guard = SessionGuard {
+        registry: registry.clone(),
+        instance_id: instance_id.clone(),
+        token: cancel.clone(),
     };
 
     // W2 fix round 2 (review follow-up): closes the ordering gap where
@@ -319,7 +341,8 @@ async fn handle_connection_body(
             }
         }
     }
-    registry.disconnect(&instance_id);
+    // `_session_guard` disconnects this session on drop (token-aware: it
+    // only clears the sender if this session is still the attached one).
 }
 
 /// Architecture §7 steps 1-4: resolve the principal from the channel-native
@@ -1169,5 +1192,69 @@ mod dedupe_key_tests {
         // dedupe for signed_webhook just because the caller forgot to pass
         // the verified context.
         assert!(dedupe_key(Verification::SignedWebhook, &inbound("k", &[]), None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_guard_tests {
+    use super::*;
+    use crate::channel::registry::RouteOutcome;
+    use kubeclaw_proto::channel::{Features, OutboundEnd};
+
+    /// A panic after `attach` (recovered by `handle_connection`'s
+    /// `catch_unwind`) must not leak the session entry or leave a dead
+    /// sender looking live.
+    #[tokio::test]
+    async fn a_panic_after_attach_still_disconnects_the_session() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, _rx) = mpsc::channel(4);
+        let r2 = registry.clone();
+        let result = AssertUnwindSafe(async move {
+            let token = r2.attach("chan-1".to_string(), Features::default(), tx, "h".into());
+            let _guard = SessionGuard {
+                registry: r2.clone(),
+                instance_id: "chan-1".to_string(),
+                token,
+            };
+            assert_eq!(r2.live_session_count("chan-1"), 1);
+            panic!("boom after attach");
+        })
+        .catch_unwind()
+        .await;
+        assert!(result.is_err());
+        assert_eq!(registry.live_session_count("chan-1"), 0);
+        let outcome = registry.route_end(
+            "chan-1",
+            OutboundEnd {
+                turn_id: "t".into(),
+                text: "x".into(),
+                attachments: vec![],
+                error: None,
+            },
+        );
+        assert_eq!(outcome, RouteOutcome::Buffered);
+    }
+
+    /// The session future being dropped mid-await (aborted task) also cleans up.
+    #[tokio::test]
+    async fn dropping_the_session_future_disconnects_the_session() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, _rx) = mpsc::channel(4);
+        let r2 = registry.clone();
+        let handle = tokio::spawn(async move {
+            let token = r2.attach("chan-1".to_string(), Features::default(), tx, "h".into());
+            let _guard = SessionGuard {
+                registry: r2.clone(),
+                instance_id: "chan-1".to_string(),
+                token,
+            };
+            std::future::pending::<()>().await;
+        });
+        while registry.live_session_count("chan-1") == 0 {
+            tokio::task::yield_now().await;
+        }
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(registry.live_session_count("chan-1"), 0);
     }
 }

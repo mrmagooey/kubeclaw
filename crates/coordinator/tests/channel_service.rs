@@ -614,6 +614,91 @@ async fn reconnect_redelivers_a_buffered_turn_end_exactly_once() {
     drop(tx);
 }
 
+/// Polls (bounded) until the registry tracks `n` live sessions for `id`, so
+/// tests don't depend on fixed sleeps for the server to process `Register`.
+async fn wait_for_sessions(registry: &ConnectionRegistry, id: &str, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while registry.live_session_count(id) != n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "registry never showed {n} live session(s) for {id}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Adapter rolling update: a second session for the same instance attaches
+/// while the first is still open; when the first then ends, a reply routed
+/// afterwards must still reach the second (the old session's end used to
+/// clear the NEW session's sender, buffering every later reply forever).
+#[tokio::test]
+async fn an_older_sessions_end_does_not_detach_the_newer_session() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-1", "cred").await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+
+    let (tx_a, stream_a) = connect_and_register(addr, "chan-1", "cred").await;
+    wait_for_sessions(&registry, "chan-1", 1).await;
+    let (tx_b, mut stream_b) = connect_and_register(addr, "chan-1", "cred").await;
+    wait_for_sessions(&registry, "chan-1", 2).await;
+
+    // The old session ends AFTER the new one attached.
+    drop(tx_a);
+    drop(stream_a);
+    wait_for_sessions(&registry, "chan-1", 1).await;
+
+    let outcome = registry.route_end(
+        "chan-1",
+        OutboundEnd {
+            turn_id: "turn-7".to_string(),
+            text: "still reaches the new session".to_string(),
+            attachments: vec![],
+            error: None,
+        },
+    );
+    assert_eq!(outcome, RouteOutcome::Delivered);
+    let got = tokio::time::timeout(Duration::from_secs(5), stream_b.message())
+        .await
+        .expect("must not time out")
+        .expect("stream must not error")
+        .expect("the reply must reach the second session");
+    match got.payload {
+        Some(coordinator_msg::Payload::OutboundEnd(e)) => assert_eq!(e.turn_id, "turn-7"),
+        other => panic!("expected OutboundEnd, got {other:?}"),
+    }
+    drop(tx_b);
+}
+
+/// A superseded session is still live (attach never cancels its
+/// predecessor), so an instance delete must end BOTH streams -- the older
+/// one included, not just the newest.
+#[tokio::test]
+async fn revoking_an_instance_ends_every_live_session_not_just_the_newest() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-1", "cred").await;
+    let (registry, addr) =
+        spawn_server(pool, FakeLlm::scripted(vec![]), HashMap::new(), None).await;
+
+    let (_tx_a, mut stream_a) = connect_and_register(addr, "chan-1", "cred").await;
+    wait_for_sessions(&registry, "chan-1", 1).await;
+    let (_tx_b, mut stream_b) = connect_and_register(addr, "chan-1", "cred").await;
+    wait_for_sessions(&registry, "chan-1", 2).await;
+
+    assert!(registry.revoke("chan-1", None, "test"));
+
+    for (name, stream) in [("older", &mut stream_a), ("newer", &mut stream_b)] {
+        let Ok(ended) = tokio::time::timeout(Duration::from_secs(5), stream.message()).await else {
+            panic!("the {name} session was not ended by the revoke");
+        };
+        match ended {
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unauthenticated),
+            Ok(None) => {}
+            Ok(Some(m)) => panic!("unexpected message on the {name} session: {m:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_inbound_message_drives_a_real_turn_and_the_reply_is_delivered_back() {
     let (pool, _container) = test_pool().await;

@@ -60,21 +60,19 @@ struct InstanceState {
     /// (W2, review follow-up) The current live session's own cancellation
     /// token, set fresh by every `attach`. The session's read loop selects
     /// on this and exits once it is cancelled -- this is the mechanism, not
-    /// the identity used to decide WHETHER to cancel; see `verified_hash`
-    /// and `revoke` below for that (fix round 1: token identity alone was
-    /// provably unsafe against a verify-then-attach race -- see `revoke`'s
-    /// doc comment).
+    /// the identity used to decide WHETHER to cancel; see the per-session
+    /// verified hashes in `sessions` and `revoke` below for that (fix round
+    /// 1: token identity alone was provably unsafe against a
+    /// verify-then-attach race -- see `revoke`'s doc comment).
     cancel: Option<Arc<CancellationToken>>,
-    /// (W2 fix round 1, review follow-up) The SHA-256 hex digest of the
-    /// credential this session was actually verified against --
-    /// `kubeclaw_store::registry::hash_credential(presented)`, the exact
-    /// value `auth::verify_channel_credential` compared -- recorded at
-    /// `attach` time. `revoke` keys on THIS, not on token identity: a
-    /// session's hash is a durable fact about what it proved at connect
-    /// time, whereas a token's identity only tells you "is this the same
-    /// attach call", which a caller can observe stale (see `revoke`'s doc
-    /// comment for the exact race this closes).
-    verified_hash: Option<String>,
+    /// EVERY live session for this instance (token, verified hash), oldest
+    /// first -- not just the latest. `attach` never cancels its predecessor
+    /// (two replicas of one adapter must not kick each other), so a
+    /// superseded session stays live and keeps handling inbound frames; a
+    /// revoke (instance delete / credential rotation) must therefore reach
+    /// all of them, not only the current slot. Routing still goes to the
+    /// latest attached session only (`sender`).
+    sessions: Vec<(Arc<CancellationToken>, String)>,
     features: Features,
     pending: VecDeque<(MsgKey, CoordinatorMsg)>,
     delivered: HashSet<MsgKey>,
@@ -85,7 +83,7 @@ impl InstanceState {
         InstanceState {
             sender: None,
             cancel: None,
-            verified_hash: None,
+            sessions: Vec::new(),
             features,
             pending: VecDeque::new(),
             delivered: HashSet::new(),
@@ -169,9 +167,9 @@ impl ConnectionRegistry {
             .or_insert_with(|| InstanceState::new(features));
         state.features = features;
         state.sender = Some(sender.clone());
-        state.verified_hash = Some(verified_hash);
         let token = Arc::new(CancellationToken::new());
         state.cancel = Some(token.clone());
+        state.sessions.push((token.clone(), verified_hash));
 
         while let Some((key, msg)) = state.pending.pop_front() {
             // best-effort: try_send rather than an async send while holding
@@ -245,17 +243,17 @@ impl ConnectionRegistry {
         let Some(state) = instances.get_mut(instance_id) else {
             return false;
         };
-        let Some(current_hash) = state.verified_hash.as_deref() else {
-            return false; // nothing has ever attached -- nothing to revoke
-        };
-        let should_cancel = match new_hash {
+        // Every live session, not just the current slot: a superseded
+        // session (rolling-update overlap, or a second connection with the
+        // same credential) is still running and must not survive a delete or
+        // a rotation that invalidated its credential.
+        let revoked = Self::cancel_sessions(state, |hash| match new_hash {
             None => true, // delete: always end whatever is live
-            Some(h) => current_hash != h,
-        };
-        if !should_cancel {
+            Some(h) => hash != h,
+        });
+        if !revoked {
             return false;
         }
-        Self::cancel_and_detach(state);
         tracing::info!(instance_id, reason, "revoking live channel session");
         true
     }
@@ -278,42 +276,99 @@ impl ConnectionRegistry {
     /// itself, never a different, newer session that has since taken over
     /// the live slot (e.g. a fresh reconnect that raced this same check).
     ///
-    /// Returns `true` iff this session was still the live one and was
-    /// cancelled; `false` means a newer session already replaced it, in
-    /// which case there is nothing left for this call to do.
+    /// Returns `true` iff at least one session holding that hash was
+    /// cancelled; `false` means none was left (e.g. it already ended or was
+    /// revoked), so there is nothing for this call to do.
     pub fn revoke_self(&self, instance_id: &str, hash: &str, reason: &str) -> bool {
         let mut instances = self.instances.lock().unwrap();
         let Some(state) = instances.get_mut(instance_id) else {
             return false;
         };
-        if state.verified_hash.as_deref() != Some(hash) {
+        // Cancels every session that proved exactly `hash` (and only those:
+        // never a newer session holding a different, current hash).
+        if !Self::cancel_sessions(state, |h| h == hash) {
             return false;
         }
-        Self::cancel_and_detach(state);
         tracing::info!(instance_id, reason, "revoking live channel session");
         true
     }
 
-    /// Shared by `revoke` and `revoke_self`: cancels the live token (which
-    /// the session's own read loop selects on and exits from) and detaches
-    /// the sender and hash immediately, so no further routing reaches it
-    /// while its task unwinds.
-    fn cancel_and_detach(state: &mut InstanceState) {
-        if let Some(token) = state.cancel.take() {
+    /// Shared by `revoke` and `revoke_self`: cancels every tracked session
+    /// whose verified hash satisfies `should_cancel` (each session's read
+    /// loop selects on its token and ends with the same `Unauthenticated`
+    /// error as ever) and drops it from the list. If the CURRENT session
+    /// (the routing target) is among them, the sender and hash are detached
+    /// immediately so no further routing reaches it. Routing is
+    /// latest-session-only and does not fall back to an older live session
+    /// (replies buffer until the next `attach`, then redeliver). Returns
+    /// whether any session was cancelled.
+    fn cancel_sessions(state: &mut InstanceState, should_cancel: impl Fn(&str) -> bool) -> bool {
+        let mut any = false;
+        let mut current_cancelled = false;
+        state.sessions.retain(|(token, hash)| {
+            if !should_cancel(hash) {
+                return true;
+            }
             token.cancel();
+            any = true;
+            if state
+                .cancel
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, token))
+            {
+                current_cancelled = true;
+            }
+            false
+        });
+        if current_cancelled {
+            state.cancel = None;
+            state.sender = None;
         }
-        state.sender = None;
-        state.verified_hash = None;
+        any
     }
 
     /// Called when a `Session` stream ends (client disconnect, transport
     /// error, or the coordinator closing it). Leaves the instance's
     /// `pending`/`delivered` history intact so a later `attach` can still
     /// redeliver and dedup correctly; only the now-dead sender is cleared.
-    pub fn disconnect(&self, instance_id: &str) {
+    ///
+    /// Session-aware: `session` is the token `attach` returned to the ENDING
+    /// session, and the sender is cleared only if that session is still the
+    /// attached one (`Arc::ptr_eq` on `state.cancel`). A newer session that
+    /// attached while this one was still winding down (an adapter rolling
+    /// update: the new pod attaches before the old pod's stream ends) owns
+    /// the slot, and the old session ending must not erase its sender --
+    /// that would buffer every later reply forever. The ending session's own
+    /// entry is always dropped from the live-session list. `attach` itself
+    /// does not cancel the superseded session (it just overwrites the
+    /// slot), and a `revoke`d session has already had its slot taken, so in
+    /// both cases the sender clearing is correctly a no-op.
+    ///
+    /// Routing is latest-session-only: when the current session ends while
+    /// an older one is still live, routing does NOT fall back to the older
+    /// one -- replies buffer until the next `attach`, then redeliver.
+    /// Idempotent, so it is safe to call from a drop guard.
+    pub fn disconnect(&self, instance_id: &str, session: &Arc<CancellationToken>) {
         if let Some(state) = self.instances.lock().unwrap().get_mut(instance_id) {
-            state.sender = None;
+            state.sessions.retain(|(t, _)| !Arc::ptr_eq(t, session));
+            if state
+                .cancel
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+            {
+                state.sender = None;
+            }
         }
+    }
+
+    /// Number of live sessions tracked for `instance_id` (test/diagnostic).
+    #[doc(hidden)]
+    pub fn live_session_count(&self, instance_id: &str) -> usize {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .map_or(0, |s| s.sessions.len())
     }
 
     pub fn features(&self, instance_id: &str) -> Option<Features> {
@@ -498,13 +553,13 @@ mod tests {
     fn buffers_while_disconnected_and_redelivers_on_attach() {
         let registry = ConnectionRegistry::new();
         let (tx, rx) = mpsc::channel(4);
-        registry.attach(
+        let token = registry.attach(
             "chan-1".to_string(),
             features(),
             tx,
             "test-hash".to_string(),
         );
-        registry.disconnect("chan-1");
+        registry.disconnect("chan-1", &token);
         drop(rx); // the old stream is really gone
 
         let outcome = registry.route_end("chan-1", end("t1"));
@@ -532,13 +587,13 @@ mod tests {
     fn redelivery_is_deduplicated_by_turn_id() {
         let registry = ConnectionRegistry::new();
         let (tx, rx) = mpsc::channel(4);
-        registry.attach(
+        let token = registry.attach(
             "chan-1".to_string(),
             features(),
             tx,
             "test-hash".to_string(),
         );
-        registry.disconnect("chan-1");
+        registry.disconnect("chan-1", &token);
         drop(rx);
 
         // The same turn's result routed twice while disconnected -- e.g. a
@@ -574,13 +629,13 @@ mod tests {
     fn chunks_are_dropped_not_buffered_while_disconnected() {
         let registry = ConnectionRegistry::new();
         let (tx, rx) = mpsc::channel(4);
-        registry.attach(
+        let token = registry.attach(
             "chan-1".to_string(),
             features(),
             tx,
             "test-hash".to_string(),
         );
-        registry.disconnect("chan-1");
+        registry.disconnect("chan-1", &token);
         drop(rx);
 
         let outcome = registry.route_chunk(
@@ -764,10 +819,10 @@ mod tests {
         let token2 = registry.attach("chan-1".to_string(), features(), tx2, "hash-b".to_string());
 
         assert!(
-            !registry.revoke_self("chan-1", "hash-a", "test"),
-            "a stale self-check for hash-a must not touch a session now holding hash-b"
+            registry.revoke_self("chan-1", "hash-a", "test"),
+            "the superseded session still holding hash-a is cancelled"
         );
-        assert!(!token1.is_cancelled());
+        assert!(token1.is_cancelled());
         assert!(
             !token2.is_cancelled(),
             "the newer session must survive a stale self-check racing against it"
@@ -792,5 +847,146 @@ mod tests {
     fn revoke_self_on_an_unknown_instance_is_a_noop() {
         let registry = ConnectionRegistry::new();
         assert!(!registry.revoke_self("never-registered", "any-hash", "test"));
+    }
+
+    fn attach_one(
+        registry: &ConnectionRegistry,
+    ) -> (Arc<CancellationToken>, mpsc::Receiver<Reply>) {
+        let (tx, rx) = mpsc::channel(4);
+        let token = registry.attach(
+            "chan-1".to_string(),
+            features(),
+            tx,
+            "test-hash".to_string(),
+        );
+        (token, rx)
+    }
+
+    /// Adapter rolling update: the new session (B) attaches while the old
+    /// one (A) is still winding down; A ending must not detach B.
+    #[test]
+    fn an_older_sessions_disconnect_does_not_detach_the_newer_session() {
+        let registry = ConnectionRegistry::new();
+        let (a, _rx_a) = attach_one(&registry);
+        let (b, mut rx_b) = attach_one(&registry);
+
+        registry.disconnect("chan-1", &a);
+        assert_eq!(
+            registry.route_end("chan-1", end("t1")),
+            RouteOutcome::Delivered
+        );
+        assert!(rx_b.try_recv().is_ok(), "B must receive the reply");
+
+        // B's own end still detaches.
+        registry.disconnect("chan-1", &b);
+        assert_eq!(
+            registry.route_end("chan-1", end("t2")),
+            RouteOutcome::Buffered
+        );
+    }
+
+    /// Reverse order: the newer session ends first, then the older one --
+    /// the stale token must not be able to touch anything either way.
+    #[test]
+    fn disconnect_in_the_reverse_order_detaches_and_the_stale_token_stays_inert() {
+        let registry = ConnectionRegistry::new();
+        let (a, _rx_a) = attach_one(&registry);
+        let (b, _rx_b) = attach_one(&registry);
+
+        registry.disconnect("chan-1", &b);
+        assert_eq!(
+            registry.route_end("chan-1", end("t1")),
+            RouteOutcome::Buffered
+        );
+
+        // A reconnect C attaches; A's late disconnect must not detach C.
+        let (_c, mut rx_c) = attach_one(&registry);
+        assert!(rx_c.try_recv().is_ok(), "buffered t1 redelivered to C");
+        registry.disconnect("chan-1", &a);
+        assert_eq!(
+            registry.route_end("chan-1", end("t2")),
+            RouteOutcome::Delivered
+        );
+    }
+
+    fn attach_hash(
+        registry: &ConnectionRegistry,
+        hash: &str,
+    ) -> (Arc<CancellationToken>, mpsc::Receiver<Reply>) {
+        let (tx, rx) = mpsc::channel(4);
+        let token = registry.attach("chan-1".to_string(), features(), tx, hash.to_string());
+        (token, rx)
+    }
+
+    /// Instance delete: a superseded session is still live and must be
+    /// cancelled too, not only the current slot.
+    #[test]
+    fn revoke_none_cancels_every_live_session() {
+        let registry = ConnectionRegistry::new();
+        let (a, _ra) = attach_hash(&registry, "h");
+        let (b, _rb) = attach_hash(&registry, "h");
+        assert!(registry.revoke("chan-1", None, "test"));
+        assert!(a.is_cancelled() && b.is_cancelled());
+        assert!(!registry.revoke("chan-1", None, "test"), "nothing left");
+    }
+
+    /// Rotation: the old-credential session survives only if it is
+    /// already on the new hash -- even when it is NOT the latest session.
+    #[test]
+    fn rotation_cancels_the_older_session_on_the_old_hash_but_not_the_newer_on_the_new() {
+        let registry = ConnectionRegistry::new();
+        let (a, _ra) = attach_hash(&registry, "old");
+        let (b, mut rb) = attach_hash(&registry, "new");
+        assert!(registry.revoke("chan-1", Some("new"), "test"));
+        assert!(a.is_cancelled());
+        assert!(!b.is_cancelled());
+        assert_eq!(
+            registry.route_end("chan-1", end("t1")),
+            RouteOutcome::Delivered
+        );
+        assert!(rb.try_recv().is_ok());
+    }
+
+    /// Reverse: the LATEST session is the stale one; it is cancelled and
+    /// detached while the older session on the new hash survives.
+    #[test]
+    fn rotation_cancels_a_stale_latest_session_and_keeps_an_older_current_one() {
+        let registry = ConnectionRegistry::new();
+        let (a, _ra) = attach_hash(&registry, "new");
+        let (b, _rb) = attach_hash(&registry, "old");
+        assert!(registry.revoke("chan-1", Some("new"), "test"));
+        assert!(!a.is_cancelled());
+        assert!(b.is_cancelled());
+        assert_eq!(
+            registry.route_end("chan-1", end("t1")),
+            RouteOutcome::Buffered
+        );
+    }
+
+    #[test]
+    fn revoke_self_cancels_every_session_holding_that_hash_and_no_other() {
+        let registry = ConnectionRegistry::new();
+        let (a, _ra) = attach_hash(&registry, "stale");
+        let (b, _rb) = attach_hash(&registry, "fresh");
+        let (c, _rc) = attach_hash(&registry, "stale");
+        assert!(registry.revoke_self("chan-1", "stale", "test"));
+        assert!(a.is_cancelled() && c.is_cancelled());
+        assert!(!b.is_cancelled());
+    }
+
+    /// disconnect removes only its own entry: after A disconnects, a
+    /// delete still reaches B (and not A's already-removed token).
+    #[test]
+    fn disconnect_removes_only_its_own_session_entry() {
+        let registry = ConnectionRegistry::new();
+        let (a, _ra) = attach_hash(&registry, "h");
+        let (b, _rb) = attach_hash(&registry, "h");
+        registry.disconnect("chan-1", &a);
+        assert!(registry.revoke("chan-1", None, "test"));
+        assert!(b.is_cancelled());
+        assert!(
+            !a.is_cancelled(),
+            "A removed itself; revoke must not touch it"
+        );
     }
 }
