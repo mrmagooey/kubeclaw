@@ -1,16 +1,20 @@
 #![allow(dead_code)]
 //! Shared log-capture fixture for coordinator integration tests.
 
+use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_coordinator::ids::TurnId;
 use kubeclaw_coordinator::jobs::FakeJobRunner;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::{OutboundSink, TurnContext, TurnDeps};
+use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
 use kubeclaw_policy::SqlPolicyEngine;
 use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::schedule::create_schedule;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -278,4 +282,96 @@ pub async fn turn_ctx(
         conversation_ref: conversation_ref.to_string(),
         turn_id: TurnId(uuid::Uuid::new_v4().to_string()),
     }
+}
+
+/// Starts a real admin REST server on an ephemeral loopback port it binds
+/// itself, same pattern as `tests/admin_auth.rs`'s `spawn_admin_server`.
+pub async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
+    spawn_admin_server_with(pool, Catalog::default(), KeyRing::generate("k1")).await
+}
+
+/// Same as `spawn_admin_server`, but lets a caller supply the `Catalog` and
+/// `KeyRing` -- needed by the channel-token test below, which must hold onto
+/// the SAME `KeyRing` instance the admin server mints against, to verify a
+/// minted token independently via `KeyRing::verify_tunnel`/`KeyRing::verify`
+/// (proving the token that reached disk is a real, working one, not just
+/// that the CLI exited 0).
+pub async fn spawn_admin_server_with(
+    pool: PgPool,
+    catalog: Catalog,
+    keyring: KeyRing,
+) -> std::net::SocketAddr {
+    let state = Arc::new(AdminState::new(
+        Arc::new(LocalAuthenticator::new(pool.clone())),
+        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        pool,
+        Arc::new(catalog),
+        Arc::new(ConnectionRegistry::new()),
+        keyring,
+    ));
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("bound listener has a local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+/// Captured result of one `kubeclaw-admin` subprocess run.
+pub struct CliOutput {
+    pub status_ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs the compiled `kubeclaw-admin` binary with `args` (optionally piping
+/// `stdin_input`) and captures trimmed stdout/stderr.
+pub fn run_cli(args: &[&str], stdin_input: Option<&str>) -> CliOutput {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kubeclaw-admin"));
+    cmd.args(args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    if stdin_input.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn kubeclaw-admin");
+    if let Some(input) = stdin_input {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write to kubeclaw-admin stdin");
+    }
+    let output = child
+        .wait_with_output()
+        .expect("wait for kubeclaw-admin to exit");
+    CliOutput {
+        status_ok: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    }
+}
+
+/// HTTP login against the admin server (the CLI path is `run_cli`'s `login`).
+pub async fn http_login(addr: std::net::SocketAddr, username: &str, password: &str) -> String {
+    reqwest::Client::new()
+        .post(format!("http://{addr}/authenticate"))
+        .json(&serde_json::json!({ "type": "local", "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .expect("login must return a token")
+        .to_string()
 }

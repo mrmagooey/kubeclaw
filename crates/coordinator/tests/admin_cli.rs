@@ -11,18 +11,17 @@
 //! them through -- duplicating ~60 lines of fixture here is correct, not
 //! sloppy (see that file's own tests for the same pattern).
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+mod common;
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
+use common::{run_cli, spawn_admin_server, spawn_admin_server_with};
 use kubeclaw_broker::{Catalog, CatalogEntry, CredentialPosition, Destination, KeyRing};
-use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
-use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::schedule::Trigger;
 use kubeclaw_store::PrincipalId;
+use kubeclaw_test_support::fixtures::{insert_schedule, insert_user};
 use sqlx::PgPool;
-use std::sync::Arc;
 use uuid::Uuid;
 
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
@@ -76,79 +75,6 @@ async fn grant(pool: &PgPool, principal: &PrincipalId, verb: &str, resource: &st
     .execute(pool)
     .await
     .expect("insert role_binding");
-}
-
-/// Starts a real admin REST server on an ephemeral loopback port it binds
-/// itself, same pattern as `tests/admin_auth.rs`'s `spawn_admin_server`.
-async fn spawn_admin_server(pool: PgPool) -> std::net::SocketAddr {
-    spawn_admin_server_with(pool, Catalog::default(), KeyRing::generate("k1")).await
-}
-
-/// Same as `spawn_admin_server`, but lets a caller supply the `Catalog` and
-/// `KeyRing` -- needed by the channel-token test below, which must hold onto
-/// the SAME `KeyRing` instance the admin server mints against, to verify a
-/// minted token independently via `KeyRing::verify_tunnel`/`KeyRing::verify`
-/// (proving the token that reached disk is a real, working one, not just
-/// that the CLI exited 0).
-async fn spawn_admin_server_with(
-    pool: PgPool,
-    catalog: Catalog,
-    keyring: KeyRing,
-) -> std::net::SocketAddr {
-    let state = Arc::new(AdminState::new(
-        Arc::new(LocalAuthenticator::new(pool.clone())),
-        Arc::new(SqlPolicyEngine::new(pool.clone())),
-        pool,
-        Arc::new(catalog),
-        Arc::new(ConnectionRegistry::new()),
-        keyring,
-    ));
-    let app = admin_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind an ephemeral loopback port");
-    let addr = listener
-        .local_addr()
-        .expect("bound listener has a local addr");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr
-}
-
-struct CliOutput {
-    status_ok: bool,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_cli(args: &[&str], stdin_input: Option<&str>) -> CliOutput {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kubeclaw-admin"));
-    cmd.args(args);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    if stdin_input.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd.spawn().expect("spawn kubeclaw-admin");
-    if let Some(input) = stdin_input {
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(input.as_bytes())
-            .expect("write to kubeclaw-admin stdin");
-    }
-    let output = child
-        .wait_with_output()
-        .expect("wait for kubeclaw-admin to exit");
-    CliOutput {
-        status_ok: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    }
 }
 
 /// Test 1 + 2 combined deliberately: the right-password and wrong-password
@@ -1848,4 +1774,134 @@ async fn capability_service_token_mint_and_rotate_write_verifiable_tokens() {
         None,
     );
     assert!(!bad.status_ok);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_list_and_cancel_drive_the_admin_routes() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:schedules").await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    let id = insert_schedule(
+        &pool,
+        alice,
+        "chan-a",
+        "conv-1",
+        "watch the fare",
+        Trigger::Cron("0 0 * * * *".into()),
+    )
+    .await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+
+    let login = run_cli(
+        &[
+            "--url",
+            &url,
+            "login",
+            "--username",
+            "admin",
+            "--password",
+            "admin password 123",
+        ],
+        None,
+    );
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let list = run_cli(
+        &[
+            "--url",
+            &url,
+            "schedule",
+            "list",
+            "--principal",
+            "alice",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(list.status_ok, "{}", list.stderr);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(v["schedules"][0]["id"], id.0.to_string());
+    assert_eq!(v["schedules"][0]["status"], "active");
+
+    let cancel = run_cli(
+        &[
+            "--url",
+            &url,
+            "schedule",
+            "cancel",
+            &id.0.to_string(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(cancel.status_ok, "{}", cancel.stderr);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&cancel.stdout).unwrap()["already_cancelled"],
+        false
+    );
+    let again = run_cli(
+        &[
+            "--url",
+            &url,
+            "schedule",
+            "cancel",
+            &id.0.to_string(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&again.stdout).unwrap()["already_cancelled"],
+        true
+    );
+
+    // Hidden by default; shown with --include-cancelled.
+    let live = run_cli(
+        &["--url", &url, "schedule", "list", "--token", &token],
+        None,
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&live.stdout).unwrap()["schedules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let all = run_cli(
+        &[
+            "--url",
+            &url,
+            "schedule",
+            "list",
+            "--include-cancelled",
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&all.stdout).unwrap()["schedules"][0]["status"],
+        "cancelled"
+    );
+
+    // An unknown id fails with exactly `rbac_error_message`'s 404 text.
+    let unknown = run_cli(
+        &[
+            "--url",
+            &url,
+            "schedule",
+            "cancel",
+            &uuid::Uuid::new_v4().to_string(),
+            "--token",
+            &token,
+        ],
+        None,
+    );
+    assert!(!unknown.status_ok);
+    assert_eq!(unknown.stderr, "not found");
 }

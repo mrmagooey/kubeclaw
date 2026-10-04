@@ -414,6 +414,23 @@ pub fn audit_limit(limit: Option<i64>) -> Result<i64, &'static str> {
     }
 }
 
+/// G2: the admin schedule list's page parameters. `limit` defaults to 100 and
+/// must be in `1..=500`; `offset` defaults to 0 and must be >= 0. Rejected,
+/// never clamped (same reasoning as `audit_limit`).
+pub fn schedule_page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), &'static str> {
+    let limit = match limit {
+        None => 100,
+        Some(n) if (1..=500).contains(&n) => n,
+        Some(_) => return Err("limit must be between 1 and 500"),
+    };
+    let offset = match offset {
+        None => 0,
+        Some(n) if n >= 0 => n,
+        Some(_) => return Err("offset must be 0 or greater"),
+    };
+    Ok((limit, offset))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +963,25 @@ mod tests {
         assert!(audit_limit(Some(0)).is_err());
         assert!(audit_limit(Some(1001)).is_err());
         assert!(audit_limit(Some(-1)).is_err());
+    }
+
+    #[test]
+    fn schedule_page_defaults_to_100_and_0_and_bounds_limit_1_to_500() {
+        assert_eq!(schedule_page(None, None), Ok((100, 0)));
+        assert_eq!(schedule_page(Some(1), Some(0)), Ok((1, 0)));
+        assert_eq!(schedule_page(Some(500), Some(7)), Ok((500, 7)));
+        assert_eq!(
+            schedule_page(Some(0), None),
+            Err("limit must be between 1 and 500")
+        );
+        assert_eq!(
+            schedule_page(Some(501), None),
+            Err("limit must be between 1 and 500")
+        );
+        assert_eq!(
+            schedule_page(None, Some(-1)),
+            Err("offset must be 0 or greater")
+        );
     }
 
     fn claims(v: serde_json::Value) -> IdentityClaimsDecl {
