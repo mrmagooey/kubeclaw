@@ -17,6 +17,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use kubeclaw_broker::shutdown::Shutdown;
 
 /// A whole-request timeout: any handler that hasn't produced a response
 /// within `timeout` has its future dropped (cancelling whatever read it
@@ -147,26 +148,45 @@ async fn tcp_accept<A: AcceptSource>(
 /// with the one extra call -- including its accept-error handling
 /// (`tcp_accept` above): a transient `accept()` error must never end this
 /// loop, or the whole listener goes dark for the rest of the process.
+///
+/// Graceful shutdown: once `shutdown` fires the loop stops accepting, every
+/// open connection is told to finish its in-flight request and close (idle
+/// keep-alive connections close at once), and this returns `Ok(())` after the
+/// last connection has ended. The caller bounds the drain with
+/// `kubeclaw_broker::shutdown::with_deadline`.
 pub async fn serve_with_header_timeout(
     listener: tokio::net::TcpListener,
     router: Router,
     header_read_timeout: Duration,
+    shutdown: Shutdown,
 ) -> std::io::Result<()> {
-    accept_loop(listener, router, header_read_timeout).await
+    accept_loop(listener, router, header_read_timeout, shutdown).await
 }
 
 async fn accept_loop<A: AcceptSource>(
     source: A,
     router: Router,
     header_read_timeout: Duration,
+    shutdown: Shutdown,
 ) -> std::io::Result<()> {
+    // Every connection task holds a clone of `drained_tx`; `drained_rx.recv()`
+    // returns once the last one is dropped, i.e. the drain is complete.
+    let (drained_tx, mut drained_rx) = tokio::sync::mpsc::channel::<()>(1);
     loop {
-        let Some((stream, _remote_addr)) = tcp_accept(&source).await else {
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.clone().wait() => break,
+            conn = tcp_accept(&source) => conn,
+        };
+        let Some((stream, _remote_addr)) = accepted else {
             continue;
         };
         let io = hyper_util::rt::TokioIo::new(stream);
         let router = router.clone();
+        let conn_shutdown = shutdown.clone();
+        let drain_guard = drained_tx.clone();
         tokio::spawn(async move {
+            let _drain_guard = drain_guard;
             let hyper_service =
                 hyper_util::service::TowerToHyperService::new(RouterService(router));
             let mut builder =
@@ -178,11 +198,23 @@ async fn accept_loop<A: AcceptSource>(
             // A connection-level error here (client disconnected mid
             // request, reset, etc.) isn't worth logging per-connection --
             // axum::serve's own accept loop makes the same call.
-            let _ = builder
-                .serve_connection_with_upgrades(io, hyper_service)
-                .await;
+            let conn = builder.serve_connection_with_upgrades(io, hyper_service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = conn_shutdown.wait() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
         });
     }
+    // Close the listening socket now (not at function exit): new connections
+    // are refused while the in-flight ones drain.
+    drop(source);
+    drop(drained_tx);
+    let _ = drained_rx.recv().await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -269,8 +301,9 @@ mod tests {
             real,
         };
         let router = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let (_trigger, shutdown) = Shutdown::channel();
         tokio::spawn(async move {
-            let _ = accept_loop(source, router, Duration::from_secs(30)).await;
+            let _ = accept_loop(source, router, Duration::from_secs(30), shutdown).await;
         });
 
         let resp = tokio::time::timeout(
@@ -284,5 +317,62 @@ mod tests {
         .expect("send request");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(resp.text().await.expect("body"), "pong");
+    }
+
+    /// Graceful shutdown: after the signal the loop stops accepting (a new
+    /// connection is refused), an in-flight slow request still completes with
+    /// its full body, and only then does `serve_with_header_timeout` return.
+    #[tokio::test]
+    async fn shutdown_stops_accepting_and_drains_the_in_flight_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let s2 = started.clone();
+        let router = Router::new().route(
+            "/slow",
+            axum::routing::get(move || {
+                let s2 = s2.clone();
+                async move {
+                    s2.notify_one();
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    "finished"
+                }
+            }),
+        );
+        let (trigger, shutdown) = Shutdown::channel();
+        let server = tokio::spawn(serve_with_header_timeout(
+            listener,
+            router,
+            Duration::from_secs(30),
+            shutdown,
+        ));
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/slow");
+        let inflight = tokio::spawn({
+            let client = client.clone();
+            async move { client.get(url).send().await?.text().await }
+        });
+        started.notified().await;
+        trigger.fire();
+        // Stopped accepting: the listener is dropped once the loop exits.
+        let mut refused = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(addr).await.is_err() {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused, "listener must stop accepting after shutdown");
+        assert!(
+            !server.is_finished(),
+            "must not return while a request is in flight"
+        );
+        assert_eq!(inflight.await.unwrap().unwrap(), "finished");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serve returns once drained")
+            .unwrap()
+            .unwrap();
     }
 }

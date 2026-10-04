@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod connect;
 pub mod dns_filter;
 pub mod proxy;
+pub mod shutdown;
 pub mod token;
 pub mod websocket;
 

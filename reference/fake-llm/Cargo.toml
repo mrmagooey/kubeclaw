@@ -30,6 +30,7 @@ tracing-subscriber = "0.3"
 base64 = "0.22"
 
 [dev-dependencies]
+libc = "0.2"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 # D3: a real client-side WS round trip against `/ws-echo` (unlike every

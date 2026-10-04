@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
+use kubeclaw_broker::shutdown::{drain_deadline, Shutdown};
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::channel::{run_inbound_pruner, ChannelServiceImpl};
 use kubeclaw_coordinator::{
@@ -28,6 +29,10 @@ const CAPABILITY_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs
 /// line/headers themselves (slowloris). NOT applied to the gRPC listener,
 /// see `GRPC_HTTP2_KEEPALIVE_INTERVAL`'s doc comment below.
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long open gRPC `Session` streams get to wind down after SIGTERM before
+/// they are severed (see `run_server`).
+const GRPC_SESSION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// F1 follow-up: gRPC (:9000) HTTP2 keepalive ping interval. The gRPC
 /// `ChannelService` holds LONG-LIVED bidirectional streams (channel
@@ -60,6 +65,21 @@ fn seed_fixture_allowed() -> bool {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+
+    // Pin the process-default rustls CryptoProvider to ring. A production
+    // `-p` build links ring only (guarded by
+    // tests/rustls_crypto_provider_unification.rs), but a `--workspace` build
+    // unifies BOTH ring and aws-lc-rs onto rustls, making the implicit
+    // default lookup (inside sqlx/kube-client TLS setup) panic. Binary code on
+    // purpose: library code must never install a default (see
+    // kubeclaw-broker's websocket.rs). Err means something already installed
+    // one, which is fine.
+    if rustls::crypto::ring::default_provider()
+        .install_default()
+        .is_err()
+    {
+        tracing::warn!("a process-default rustls CryptoProvider was already installed");
+    }
 
     // `kubeclaw-coordinator seed-e2e-fixture ...` is test-only surface
     // (Task 10) -- dispatched manually, the same way
@@ -327,6 +347,35 @@ fn unpack_workspace(dir: &std::path::Path, input: &mut impl std::io::Read) -> an
 }
 
 async fn run_server() -> anyhow::Result<()> {
+    // Installed before any startup work (keyring load, DB connect,
+    // migrations, binds). A signal that arrives while still starting up
+    // exits 0 promptly; once serving, `serving` is set and the graceful
+    // drain in `run_server_inner` takes over instead.
+    let shutdown = kubeclaw_broker::shutdown::install_signal_handler()?;
+    let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let during_startup = {
+        let shutdown = shutdown.clone();
+        let serving = serving.clone();
+        async move {
+            shutdown.wait().await;
+            if serving.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        r = run_server_inner(shutdown.clone(), serving) => r,
+        _ = during_startup => {
+            tracing::info!("shutdown signal received during startup; exiting");
+            Ok(())
+        }
+    }
+}
+
+async fn run_server_inner(
+    shutdown: Shutdown,
+    serving: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
     // Validated FIRST, before any DB or network work (spec §8, D3): a
     // deployment configured with an unusable window should fail fast at
     // startup, not partway through its first turn once `TurnDeps` is
@@ -542,8 +591,21 @@ async fn run_server() -> anyhow::Result<()> {
     let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
         .await
         .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
-    tokio::spawn(supervise_gateway(
-        serve_gateway(gateway_listener, gateway_state),
+    // Graceful shutdown (handler installed in `run_server`): stop accepting on
+    // every listener and let in-flight HTTP exchanges finish, bounded by
+    // `DRAIN_DEADLINE` (see the end of this function). gRPC sessions and
+    // streams still open at the deadline are severed at exit, by design.
+    serving.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let logged = shutdown.clone();
+        tokio::spawn(async move {
+            logged.wait().await;
+            tracing::info!("shutdown signal received; draining");
+        });
+    }
+    let gateway_task = tokio::spawn(supervise_gateway(
+        serve_gateway(gateway_listener, gateway_state, shutdown.clone()),
+        shutdown.clone(),
         |code| std::process::exit(code),
     ));
 
@@ -582,8 +644,9 @@ async fn run_server() -> anyhow::Result<()> {
         keyring.clone(),
     ));
     let admin_bind = config.admin_bind;
-    tokio::spawn(async move {
-        if let Err(e) = serve_admin(admin_bind, admin_state).await {
+    let admin_shutdown = shutdown.clone();
+    let admin_task = tokio::spawn(async move {
+        if let Err(e) = serve_admin(admin_bind, admin_state, admin_shutdown).await {
             tracing::error!(error = %e, "admin REST server exited");
         }
     });
@@ -594,20 +657,52 @@ async fn run_server() -> anyhow::Result<()> {
     // with nothing behind it until now.
     let blob_state = Arc::new(BlobState::new(pool.clone()));
     let blob_bind = config.blob_bind;
-    tokio::spawn(async move {
-        if let Err(e) = serve_blob(blob_bind, blob_state).await {
+    let blob_shutdown = shutdown.clone();
+    let blob_task = tokio::spawn(async move {
+        if let Err(e) = serve_blob(blob_bind, blob_state, blob_shutdown).await {
             tracing::error!(error = %e, "blob upload server exited");
         }
     });
 
     tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
-    Server::builder()
+    // The gRPC surface is one long-lived bidi `Session` stream per channel
+    // adapter, which never finishes on its own, so waiting for streams to end
+    // would burn the whole drain deadline on every rollout. The server stops
+    // accepting (GOAWAY) at once; sessions get `GRPC_SESSION_GRACE` to wind
+    // down and are then severed (adapters reconnect, as after any restart).
+    let grpc = Server::builder()
         .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
         .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
         .add_service(ChannelServiceServer::new(service))
-        .serve(config.grpc_bind)
-        .await?;
+        .serve_with_shutdown(config.grpc_bind, shutdown.clone().wait());
+    match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
+    {
+        Ok(served) => served?,
+        Err(_) => tracing::info!(
+            grace = ?GRPC_SESSION_GRACE,
+            "gRPC sessions still open after the grace period; severing them"
+        ),
+    }
+    // The HTTP listeners (admin, blob, gateway) drain their in-flight
+    // requests; background tasks (scheduler, pruner, ...) hold no state that
+    // needs flushing -- every turn/schedule write is already committed to
+    // Postgres -- so process exit ends them.
+    let drain = async {
+        let _ = tokio::join!(admin_task, blob_task, gateway_task);
+    };
+    // Hitting the deadline is normal (long streams outlive it by design):
+    // warn and exit 0, severing whatever is left.
+    // (Test-only: KUBECLAW_DRAIN_DEADLINE_SECS shortens it; see
+    // `shutdown::drain_deadline`.)
+    let deadline = drain_deadline();
+    match kubeclaw_broker::shutdown::with_deadline(drain, shutdown, deadline).await {
+        Ok(()) => tracing::info!("shutdown complete"),
+        Err(e) => tracing::warn!(
+            deadline = ?deadline,
+            "{e}; severing remaining connections"
+        ),
+    }
     Ok(())
 }
 
@@ -617,15 +712,24 @@ async fn run_server() -> anyhow::Result<()> {
 /// `header_read_timeout`, see that function's doc comment). The
 /// whole-request timeout itself is wired inside `admin_router` from
 /// `AdminState::request_timeout`.
-async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyhow::Result<()> {
+async fn serve_admin(
+    bind: std::net::SocketAddr,
+    state: Arc<AdminState>,
+    shutdown: Shutdown,
+) -> anyhow::Result<()> {
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding admin REST listener on {bind}"))?;
     tracing::info!(%bind, "admin REST API listening");
-    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
-        .await
-        .context("serving admin REST API")?;
+    kubeclaw_coordinator::net::serve_with_header_timeout(
+        listener,
+        app,
+        HEADER_READ_TIMEOUT,
+        shutdown,
+    )
+    .await
+    .context("serving admin REST API")?;
     Ok(())
 }
 
@@ -635,29 +739,42 @@ async fn serve_admin(bind: std::net::SocketAddr, state: Arc<AdminState>) -> anyh
 /// `net::serve_with_header_timeout`, same reasoning as `serve_admin`
 /// above; the whole-request timeout and concurrency cap are wired inside
 /// `blob_router` from `BlobState`'s fields.
-async fn serve_blob(bind: std::net::SocketAddr, state: Arc<BlobState>) -> anyhow::Result<()> {
+async fn serve_blob(
+    bind: std::net::SocketAddr,
+    state: Arc<BlobState>,
+    shutdown: Shutdown,
+) -> anyhow::Result<()> {
     let app = kubeclaw_coordinator::blob_router(state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding blob upload listener on {bind}"))?;
     tracing::info!(%bind, "attachment blob upload server listening");
-    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
-        .await
-        .context("serving attachment blob upload server")?;
+    kubeclaw_coordinator::net::serve_with_header_timeout(
+        listener,
+        app,
+        HEADER_READ_TIMEOUT,
+        shutdown,
+    )
+    .await
+    .context("serving attachment blob upload server")?;
     Ok(())
 }
 
 /// The gateway is a startup invariant (a bind failure aborts startup), so it must
 /// not die silently afterwards either: when `serve` returns for any reason, log and
 /// call `exit(1)` so Kubernetes restarts the pod. `exit` is injected for tests.
-/// An `Ok` return is currently unreachable (the accept loop never returns `Ok` and
-/// there is no graceful-shutdown handler); adding graceful shutdown must stop
-/// treating `Ok` as fatal here.
+/// An `Ok` return is only legitimate once graceful shutdown has been requested
+/// (the drain finished); before that it is as fatal as an `Err`.
 async fn supervise_gateway(
     serve: impl std::future::Future<Output = anyhow::Result<()>>,
+    shutdown: Shutdown,
     exit: impl FnOnce(i32),
 ) {
-    match serve.await {
+    let result = serve.await;
+    if matches!(result, Ok(())) && shutdown.is_triggered() {
+        return;
+    }
+    match result {
         Err(e) => {
             tracing::error!(error = %e, "workload gateway exited; terminating the coordinator")
         }
@@ -671,12 +788,18 @@ async fn supervise_gateway(
 async fn serve_gateway(
     listener: tokio::net::TcpListener,
     state: Arc<kubeclaw_coordinator::gateway::GatewayState>,
+    shutdown: Shutdown,
 ) -> anyhow::Result<()> {
     let app = kubeclaw_coordinator::gateway::router(state);
     tracing::info!(bind = ?listener.local_addr().ok(), "workload gateway listening");
-    kubeclaw_coordinator::net::serve_with_header_timeout(listener, app, HEADER_READ_TIMEOUT)
-        .await
-        .context("serving workload gateway")?;
+    kubeclaw_coordinator::net::serve_with_header_timeout(
+        listener,
+        app,
+        HEADER_READ_TIMEOUT,
+        shutdown,
+    )
+    .await
+    .context("serving workload gateway")?;
     Ok(())
 }
 
@@ -1273,9 +1396,12 @@ mod tests {
     async fn supervise_gateway_exits_when_the_listener_stops_and_not_before() {
         let exited = std::sync::atomic::AtomicI32::new(0);
         // Positive control: a still-serving future never triggers the exit.
-        let pending = supervise_gateway(std::future::pending::<anyhow::Result<()>>(), |c| {
-            exited.store(c, std::sync::atomic::Ordering::SeqCst)
-        });
+        let (trigger, shutdown) = Shutdown::channel();
+        let pending = supervise_gateway(
+            std::future::pending::<anyhow::Result<()>>(),
+            shutdown.clone(),
+            |c| exited.store(c, std::sync::atomic::Ordering::SeqCst),
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), pending)
                 .await
@@ -1283,18 +1409,29 @@ mod tests {
         );
         assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
         // A post-startup serve error exits non-zero.
-        supervise_gateway(async { Err(anyhow::anyhow!("accept loop died")) }, |c| {
-            exited.store(c, std::sync::atomic::Ordering::SeqCst)
-        })
+        supervise_gateway(
+            async { Err(anyhow::anyhow!("accept loop died")) },
+            shutdown.clone(),
+            |c| exited.store(c, std::sync::atomic::Ordering::SeqCst),
+        )
         .await;
         assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
         // A clean return is just as fatal: the gateway is gone either way.
         exited.store(0, std::sync::atomic::Ordering::SeqCst);
-        supervise_gateway(async { Ok(()) }, |c| {
+        supervise_gateway(async { Ok(()) }, shutdown.clone(), |c| {
             exited.store(c, std::sync::atomic::Ordering::SeqCst)
         })
         .await;
         assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // ...unless shutdown was requested: then a clean drain is expected
+        // and must NOT take the process down with exit(1).
+        exited.store(0, std::sync::atomic::Ordering::SeqCst);
+        trigger.fire();
+        supervise_gateway(async { Ok(()) }, shutdown.clone(), |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

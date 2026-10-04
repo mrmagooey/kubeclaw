@@ -91,6 +91,11 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
+    // Installed before any startup work so a SIGTERM during startup is not
+    // lost (the subcommand branch above is a short one-shot and exempt). The
+    // serve below sees an already-fired shutdown and returns at once.
+    let shutdown = kubeclaw_broker::shutdown::install_signal_handler()?;
+
     let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
         .unwrap_or_else(|_| "/etc/kubeclaw/catalog.json".to_string());
     let secrets_dir = std::env::var("KUBECLAW_SECRETS_DIR")
@@ -140,9 +145,13 @@ async fn main() -> anyhow::Result<()> {
 
     // Load, never generate — see the step's prose above for why a fallback
     // here would be worse than crashing.
-    let keyring = KeyRing::load(Path::new(KEYRING_PATH)).map_err(|e| {
+    // Overridable only so integration tests can run the real binary without
+    // root-owned /etc paths; the manifest never sets it.
+    let keyring_path =
+        std::env::var("KUBECLAW_KEYRING_PATH").unwrap_or_else(|_| KEYRING_PATH.to_string());
+    let keyring = KeyRing::load(Path::new(&keyring_path)).map_err(|e| {
         anyhow::anyhow!(
-            "loading keyring at {KEYRING_PATH}: {e} — run `kubeclaw-broker init-keyring {KEYRING_PATH}` \
+            "loading keyring at {keyring_path}: {e} — run `kubeclaw-broker init-keyring {keyring_path}` \
              and mount it as a Secret at mode 0400, then restart"
         )
     })?;
@@ -164,8 +173,11 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let router = build_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8443").await?;
-    println!("kubeclaw-broker listening on 0.0.0.0:8443");
+    // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
+    // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
+    let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("kubeclaw-broker listening on {bind}");
     // T1/T15: `BrokerService` (not `build_router` directly) is what's
     // actually served -- it branches CONNECT off to the tunnel handler
     // before axum's `Router` ever sees the request; every other request
@@ -173,11 +185,36 @@ async fn main() -> anyhow::Result<()> {
     // has always built. `tower::make::Shared` is the `MakeService` glue
     // `axum::serve` needs to turn one cloneable `Service` into "produce a
     // service per accepted connection" -- see `broker_service`'s doc.
-    axum::serve(
+    //
+    // Graceful shutdown (handler installed at the top of `main`): stop
+    // accepting and let in-flight HTTP request/response exchanges finish,
+    // bounded by `DRAIN_DEADLINE`. Upgraded CONNECT tunnels / WebSocket
+    // sessions (detached copy tasks) and streams still open at the deadline
+    // are severed at process exit, by design -- and that is exit 0.
+    let logged = shutdown.clone();
+    tokio::spawn(async move {
+        logged.wait().await;
+        println!("kubeclaw-broker: shutdown signal received; draining");
+    });
+    let serve = axum::serve(
         listener,
         tower::make::Shared::new(kubeclaw_broker::broker_service(state, router)),
     )
-    .await?;
+    .with_graceful_shutdown(shutdown.clone().wait());
+    let deadline = kubeclaw_broker::shutdown::drain_deadline();
+    match kubeclaw_broker::shutdown::with_deadline(
+        std::future::IntoFuture::into_future(serve),
+        shutdown,
+        deadline,
+    )
+    .await
+    {
+        Ok(served) => served?,
+        Err(e) => {
+            eprintln!("kubeclaw-broker: WARN {e} ({deadline:?}); severing remaining connections")
+        }
+    }
+    println!("kubeclaw-broker: shutdown complete");
     Ok(())
 }
 

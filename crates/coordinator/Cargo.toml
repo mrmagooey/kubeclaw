@@ -39,6 +39,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 bytes = "1"
 kube = { version = "0.95", default-features = false, features = ["client", "rustls-tls", "ws"] }
 k8s-openapi = { version = "0.23", features = ["latest"] }
+# The binary explicitly installs ring as the process-default CryptoProvider
+# (see `main` in kubeclaw-coordinator.rs). Exactly kubeclaw-broker's feature
+# set (ring only, no aws-lc-rs) so the shipped dependency graph is unchanged.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "uuid", "macros"] }
 # Needed by src/schedule/mod.rs (Task 7) for `Trigger::OneShot`'s
 # `DateTime<Utc>` and the scheduler's `now: DateTime<Utc>` parameter --
@@ -94,6 +98,8 @@ base64 = "0.22"
 percent-encoding = "2"
 
 [dev-dependencies]
+# graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
+libc = "0.2"
 kubeclaw-test-support = { path = "../test-support" }
 wiremock = "0.6"
 # Test-only: `tests/signed_webhook.rs`'s wiremock stand-in for the broker's
