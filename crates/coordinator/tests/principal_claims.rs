@@ -1,0 +1,540 @@
+//! `mint_workload_identity` against real Postgres (spec §9.2): provenance, filters, disabled,
+//! service principal, unverified channel, lookup failure, budget, freshness bound.
+use kubeclaw_broker::{GroupClaim, IdentityClaims, KeyRing};
+use kubeclaw_coordinator::principal_claims::{
+    mint_workload_identity, ClaimsMintError, MintedIdentity, WorkloadIdentityRequest,
+    DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+};
+use kubeclaw_store::registry::IdentityClaimsDecl;
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use std::time::Duration;
+use uuid::Uuid;
+
+use kubeclaw_test_support::fixtures::{add_member, insert_channel, insert_user};
+
+const IDP: &str = "https://idp.example:8443";
+
+fn decl(v: serde_json::Value) -> IdentityClaimsDecl {
+    serde_json::from_value(v).unwrap()
+}
+
+async fn mint(
+    pool: &PgPool,
+    ring: &KeyRing,
+    principal: Uuid,
+    channel: &str,
+    d: Option<&IdentityClaimsDecl>,
+    max_bytes: usize,
+) -> Result<MintedIdentity, ClaimsMintError> {
+    mint_workload_identity(WorkloadIdentityRequest {
+        pool,
+        keyring: ring,
+        principal: PrincipalId(principal),
+        channel_instance: channel,
+        conversation_ref: "conv-1",
+        audience: "echo",
+        decl: d,
+        ttl: Duration::from_secs(60),
+        max_bytes,
+        workload: "capability:echo",
+    })
+    .await
+}
+
+fn verify(ring: &KeyRing, m: &MintedIdentity) -> IdentityClaims {
+    ring.verifying_only()
+        .verify_identity(&m.token, "echo")
+        .expect("verifies for aud=echo")
+}
+
+fn g(name: &str, source: &str) -> GroupClaim {
+    GroupClaim::new(name, source)
+}
+
+/// A group name and its provenance: the data model allows ONE membership per (group, user)
+/// (`group.name` is UNIQUE, `group_member` PK is (group_id, user_id)), so a same-named IdP and
+/// local group cannot coexist for one user. Pinned instead: distinct sources for distinct
+/// groups, the same group name carrying a different source for different users, and
+/// first-writer-wins provenance when an IdP claim names a locally held group.
+#[tokio::test]
+async fn provenance_is_carried_per_membership_and_first_writer_keeps_it() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let all = decl(serde_json::json!({"groups": true}));
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    let bob = insert_user(&pool, "bob", None, "active").await;
+    add_member(&pool, alice, "authors", &format!("oidc:{IDP}")).await;
+    add_member(&pool, alice, "ops", "local").await;
+    add_member(&pool, bob, "authors", "local").await;
+    let a = verify(
+        &ring,
+        &mint(&pool, &ring, alice, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        a.groups,
+        Some(vec![
+            g("authors", &format!("oidc:{IDP}")),
+            g("ops", "local")
+        ])
+    );
+    let b = verify(
+        &ring,
+        &mint(&pool, &ring, bob, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        b.groups,
+        Some(vec![g("authors", "local")]),
+        "same group name, bob's own provenance"
+    );
+    // an IdP claim naming a group alice already holds locally leaves its provenance local
+    kubeclaw_store::identity::reconcile_groups(
+        &pool,
+        PrincipalId(alice),
+        IDP,
+        &["ops".to_string()],
+    )
+    .await
+    .unwrap();
+    let a2 = verify(
+        &ring,
+        &mint(&pool, &ring, alice, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        a2.groups.unwrap().contains(&g("ops", "local")),
+        "first writer wins"
+    );
+}
+
+#[tokio::test]
+async fn prefix_and_source_filters_apply_to_database_memberships() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    add_member(&pool, u, "team-a", &format!("oidc:{IDP}")).await;
+    add_member(&pool, u, "team-b", "local").await;
+    add_member(&pool, u, "ops", &format!("oidc:{IDP}")).await;
+    let by_prefix = decl(serde_json::json!({"groups": {"prefixes": ["team-"]}}));
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&by_prefix), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        c.groups,
+        Some(vec![
+            g("team-a", &format!("oidc:{IDP}")),
+            g("team-b", "local")
+        ])
+    );
+    let by_source = decl(serde_json::json!({"groups": {"sources": ["oidc:*"]}}));
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&by_source), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        c.groups,
+        Some(vec![
+            g("ops", &format!("oidc:{IDP}")),
+            g("team-a", &format!("oidc:{IDP}"))
+        ])
+    );
+    let both = decl(serde_json::json!({"groups": {"prefixes": ["team-"], "sources": ["local"]}}));
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&both), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(c.groups, Some(vec![g("team-b", "local")]));
+}
+
+#[tokio::test]
+async fn a_disabled_or_unknown_principal_gets_no_token_and_an_active_one_does() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let d = decl(serde_json::json!({"username": true}));
+    let off = insert_user(&pool, "off", None, "disabled").await;
+    let on = insert_user(&pool, "on", None, "active").await;
+    assert!(matches!(
+        mint(&pool, &ring, off, "chan", Some(&d), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+    assert!(matches!(
+        mint(&pool, &ring, Uuid::new_v4(), "chan", Some(&d), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+    assert!(
+        mint(&pool, &ring, on, "chan", Some(&d), 4096).await.is_ok(),
+        "positive control"
+    );
+    // re-enabling takes effect on the very next mint (no cache)
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(off)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(mint(&pool, &ring, off, "chan", Some(&d), 4096)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_service_principal_gets_the_exact_fixture_and_no_channel_verified() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let ring = KeyRing::generate("k1");
+    let sp = kubeclaw_store::identity::create_service_principal(&pool, "echo")
+        .await
+        .unwrap();
+    let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, sp.id, "", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(c.channel_verified, None, "service mode has no channel");
+    assert_eq!(c.username.as_deref(), Some("svc:echo"));
+    assert_eq!(c.email, Some(None), "declared, no email on record");
+    assert_eq!(c.groups, Some(vec![]), "declared, none");
+    assert_eq!(
+        (c.channel_instance.as_str(), c.conversation_ref.as_str()),
+        ("", "conv-1")
+    );
+}
+
+/// D4 (mutation 1), against real rows.
+#[tokio::test]
+async fn an_unverified_channel_discloses_only_the_flag_and_a_verified_one_discloses_the_declaration(
+) {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "unverified", "none").await;
+    insert_channel(&pool, "verified", "oidc_jwt").await;
+    insert_channel(&pool, "matrix", "matrix_event").await;
+    insert_channel(&pool, "webhook", "signed_webhook").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", Some("a@example.com"), "active").await;
+    add_member(&pool, u, "authors", "local").await;
+    let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
+    let c = verify(
+        &ring,
+        &mint(&pool, &ring, u, "unverified", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        (c.channel_verified, c.username, c.email, c.groups),
+        (Some(false), None, None, None)
+    );
+    for chan in ["verified", "matrix", "webhook"] {
+        let c = verify(
+            &ring,
+            &mint(&pool, &ring, u, chan, Some(&all), 4096).await.unwrap(),
+        );
+        assert_eq!(c.channel_verified, Some(true), "{chan}");
+        assert_eq!(c.username.as_deref(), Some("alice"), "{chan}");
+        assert_eq!(c.email, Some(Some("a@example.com".to_string())), "{chan}");
+        assert_eq!(c.groups, Some(vec![g("authors", "local")]), "{chan}");
+    }
+}
+
+/// Fail closed (mutation 2's home): a channel that does not exist never reads as verified.
+#[tokio::test]
+async fn a_channel_lookup_failure_fails_the_mint_closed() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", None, "active").await;
+    let d = decl(serde_json::json!({"username": true}));
+    let err = mint(&pool, &ring, u, "no-such-channel", Some(&d), 4096)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClaimsMintError::Internal(_)), "{err}");
+    // also for an UNDECLARED workload: channel_verified is always attached, so the lookup always runs
+    assert!(matches!(
+        mint(&pool, &ring, u, "no-such-channel", None, 4096).await,
+        Err(ClaimsMintError::Internal(_))
+    ));
+    insert_channel(&pool, "no-such-channel", "oidc_jwt").await;
+    assert!(
+        mint(&pool, &ring, u, "no-such-channel", Some(&d), 4096)
+            .await
+            .is_ok(),
+        "positive control: once it exists"
+    );
+}
+
+#[tokio::test]
+async fn an_undeclared_workload_gets_only_channel_verified_and_reads_no_attributes() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    // A DISABLED user with no declaration still mints (nothing about the user is disclosed, so
+    // nothing is read): the attribute load, and therefore the disabled check, run only for
+    // workloads that declared claims. Control: the same user WITH a declaration is refused.
+    let off = insert_user(&pool, "off", None, "disabled").await;
+    let m = mint(&pool, &ring, off, "chan", None, 4096)
+        .await
+        .expect("no declaration, no attribute read");
+    assert_eq!(m.claim_names, vec!["channel_verified"]);
+    let empty = decl(serde_json::json!({"username": false, "groups": false}));
+    assert!(
+        mint(&pool, &ring, off, "chan", Some(&empty), 4096)
+            .await
+            .is_ok(),
+        "an all-false declaration is nothing declared"
+    );
+    let d = decl(serde_json::json!({"username": true}));
+    assert!(matches!(
+        mint(&pool, &ring, off, "chan", Some(&d), 4096).await,
+        Err(ClaimsMintError::PrincipalUnavailable)
+    ));
+    // service mode + undeclared: no claims at all
+    let sp = kubeclaw_store::identity::create_service_principal(&pool, "echo")
+        .await
+        .unwrap();
+    let m = mint(&pool, &ring, sp.id, "", None, 4096).await.unwrap();
+    assert!(m.claim_names.is_empty());
+}
+
+/// Mutation 3 (truncate instead of failing) must make this fail.
+#[tokio::test]
+async fn an_over_budget_user_fails_while_another_user_succeeds_on_the_same_declaration() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let big = insert_user(&pool, "big", None, "active").await;
+    for i in 0..60 {
+        add_member(
+            &pool,
+            big,
+            &format!("department-{i:03}-engineering"),
+            "local",
+        )
+        .await;
+    }
+    let small = insert_user(&pool, "small", None, "active").await;
+    add_member(&pool, small, "department-000-engineering", "local").await;
+    let all = decl(serde_json::json!({"username": true, "groups": true}));
+    let err = mint(
+        &pool,
+        &ring,
+        big,
+        "chan",
+        Some(&all),
+        DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        ClaimsMintError::TooLarge(t) => assert!(
+            t.size > t.max && t.max == DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+            "{t}"
+        ),
+        other => panic!("expected TooLarge: {other}"),
+    }
+    assert_eq!(err.code(), "identity_claims_too_large");
+    assert!(
+        mint(
+            &pool,
+            &ring,
+            small,
+            "chan",
+            Some(&all),
+            DEFAULT_IDENTITY_TOKEN_MAX_BYTES
+        )
+        .await
+        .is_ok(),
+        "the other user succeeds"
+    );
+    // positive control: the same big user with a raised budget gets ALL 60 groups, untruncated
+    let m = mint(&pool, &ring, big, "chan", Some(&all), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(verify(&ring, &m).groups.unwrap().len(), 60);
+}
+
+/// The boundary measured through the helper, byte-counting, and the degenerate tiny budget.
+#[tokio::test]
+async fn multibyte_group_names_count_bytes_and_a_tiny_budget_refuses_everything() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let ascii = insert_user(&pool, "ascii", None, "active").await;
+    let multi = insert_user(&pool, "multi", None, "active").await;
+    for i in 0..20 {
+        add_member(&pool, ascii, &format!("abc{i:02}"), "local").await;
+        add_member(&pool, multi, &format!("日本語{i:02}"), "local").await;
+    }
+    let all = decl(serde_json::json!({"groups": true}));
+    let l_ascii = mint(&pool, &ring, ascii, "chan", Some(&all), usize::MAX)
+        .await
+        .unwrap()
+        .token
+        .len();
+    let l_multi = mint(&pool, &ring, multi, "chan", Some(&all), usize::MAX)
+        .await
+        .unwrap()
+        .token
+        .len();
+    assert!(
+        l_multi > l_ascii,
+        "same char counts, more bytes: {l_multi} vs {l_ascii}"
+    );
+    assert!(
+        mint(&pool, &ring, ascii, "chan", Some(&all), l_ascii)
+            .await
+            .is_ok(),
+        "exactly at the limit passes"
+    );
+    assert!(
+        matches!(
+            mint(&pool, &ring, ascii, "chan", Some(&all), l_ascii - 1).await,
+            Err(ClaimsMintError::TooLarge(_))
+        ),
+        "one byte over fails"
+    );
+    assert!(
+        matches!(
+            mint(&pool, &ring, multi, "chan", Some(&all), l_ascii).await,
+            Err(ClaimsMintError::TooLarge(_))
+        ),
+        "bytes, not chars"
+    );
+    // a budget below even the claim-free token: every mint is refused cleanly, none panics
+    assert!(matches!(
+        mint(&pool, &ring, ascii, "chan", None, 10).await,
+        Err(ClaimsMintError::TooLarge(_))
+    ));
+    assert!(matches!(
+        mint(&pool, &ring, ascii, "", None, 10).await,
+        Err(ClaimsMintError::TooLarge(_))
+    ));
+}
+
+/// §5's documented bound, pinned: a group removed at the IdP but not yet reconciled still appears.
+#[tokio::test]
+async fn an_idp_group_removed_without_reconciliation_still_appears_until_reconciled() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(&pool, "alice", None, "active").await;
+    let all = decl(serde_json::json!({"groups": true}));
+    kubeclaw_store::identity::reconcile_groups(
+        &pool,
+        PrincipalId(u),
+        IDP,
+        &["authors".to_string(), "ops".to_string()],
+    )
+    .await
+    .unwrap();
+    let before = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(before.groups.unwrap().len(), 2);
+    // "the IdP removed `ops`" is invisible to KubeClaw: nothing ran. The membership stays.
+    let still = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        still
+            .groups
+            .unwrap()
+            .contains(&g("ops", &format!("oidc:{IDP}"))),
+        "documented bound (§5)"
+    );
+    // positive control: the next reconciliation (a login) makes the removal visible immediately
+    kubeclaw_store::identity::reconcile_groups(
+        &pool,
+        PrincipalId(u),
+        IDP,
+        &["authors".to_string()],
+    )
+    .await
+    .unwrap();
+    let after = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        after.groups,
+        Some(vec![g("authors", &format!("oidc:{IDP}"))])
+    );
+    // a LOCAL change is effective on the next mint (no cache)
+    add_member(&pool, u, "ops", "local").await;
+    let local = verify(
+        &ring,
+        &mint(&pool, &ring, u, "chan", Some(&all), 4096)
+            .await
+            .unwrap(),
+    );
+    assert!(local.groups.unwrap().contains(&g("ops", "local")));
+}
+
+/// Spec §3.4: the plan measures a typical token and records it next to the default (Task 8
+/// copies the printed number into the author guide).
+#[tokio::test]
+async fn a_typical_token_with_ten_groups_is_far_below_the_default_budget() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "chan", "oidc_jwt").await;
+    let ring = KeyRing::generate("k1");
+    let u = insert_user(
+        &pool,
+        "alice.example",
+        Some("alice.example@corp.example.com"),
+        "active",
+    )
+    .await;
+    for i in 0..10 {
+        add_member(
+            &pool,
+            u,
+            &format!("engineering-team-{i}"),
+            &format!("oidc:{IDP}"),
+        )
+        .await;
+    }
+    let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
+    let m = mint(
+        &pool,
+        &ring,
+        u,
+        "chan",
+        Some(&all),
+        DEFAULT_IDENTITY_TOKEN_MAX_BYTES,
+    )
+    .await
+    .unwrap();
+    eprintln!(
+        "typical token (10 groups, username+email+groups): {} bytes",
+        m.token.len()
+    );
+    assert!(
+        m.token.len() < DEFAULT_IDENTITY_TOKEN_MAX_BYTES / 2,
+        "{} bytes",
+        m.token.len()
+    );
+    assert_eq!(
+        m.claim_names,
+        vec!["channel_verified", "username", "email", "groups"]
+    );
+}

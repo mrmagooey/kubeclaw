@@ -8,10 +8,12 @@ description = "Dev-only shared fixtures for KubeClaw's Postgres-backed tests (on
 [dependencies]
 kubeclaw-store = { path = "../store" }
 tokio = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
+    "uuid",
 ] }
 testcontainers = "0.23"
 testcontainers-modules = { version = "0.11", features = ["postgres"] }

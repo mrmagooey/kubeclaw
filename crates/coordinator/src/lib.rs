@@ -14,6 +14,7 @@ pub mod ids;
 pub mod jobs;
 pub mod llm;
 pub mod net;
+pub mod principal_claims;
 pub mod quota;
 pub mod schedule;
 pub mod turn;
