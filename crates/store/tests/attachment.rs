@@ -379,3 +379,54 @@ async fn bind_attachments_inserts_in_the_original_order_even_with_duplicates_and
         "ord must track the ORIGINAL caller order, unaffected by the internal sorted lock order"
     );
 }
+
+/// Regression: a re-upload of identical bytes must refresh the GC clock.
+/// Previously `ON CONFLICT DO NOTHING` kept the old `created_at`, so the
+/// opportunistic sweep that runs right after an upload deleted the very
+/// row the upload had just "stored".
+#[tokio::test]
+async fn re_uploading_an_old_unreferenced_blob_survives_the_sweep_that_follows() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-reup").await;
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    for sha in [SHA_A, SHA_B] {
+        insert_blob(&pool, "chan-reup", sha, "image/png", 3, b"abc")
+            .await
+            .unwrap();
+    }
+    // Both uploaded 2 h ago and never referenced.
+    sqlx::query("UPDATE blob SET created_at = now() - interval '2 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Only SHA_A is uploaded again (distinguishable metadata: the original
+    // mime/size must still win).
+    let again = insert_blob(&pool, "chan-reup", SHA_A, "image/gif", 999, b"xyz")
+        .await
+        .unwrap();
+    assert_eq!(again.mime, "image/png");
+    assert_eq!(again.size, 3);
+
+    let swept = sweep_orphaned_blobs(&pool).await.unwrap();
+    assert_eq!(swept, 1, "only the NOT re-uploaded stale blob is swept");
+    assert!(
+        fetch_owned_blob(&pool, "chan-reup", SHA_A)
+            .await
+            .unwrap()
+            .is_some(),
+        "the re-uploaded blob must survive the sweep"
+    );
+    assert!(
+        fetch_owned_blob(&pool, "chan-reup", SHA_B)
+            .await
+            .unwrap()
+            .is_none(),
+        "control: a stale blob that was not re-uploaded is swept"
+    );
+    assert_eq!(
+        fetch_blob_bytes(&pool, "chan-reup", SHA_A).await.unwrap(),
+        Some(b"abc".to_vec()),
+        "the stored bytes are not overwritten"
+    );
+}

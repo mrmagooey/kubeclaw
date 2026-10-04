@@ -18,8 +18,9 @@ pub struct BlobRow {
 /// already the server's own measurements by the time this is called
 /// (`crates/coordinator/src/blob.rs`'s streaming reader). Dedupes on
 /// `(channel_instance_id, sha256)`: a second upload of bytes this
-/// instance already stored is a no-op that still returns the ORIGINAL
-/// row's `mime`/`size` (A5: "the coordinator takes mime/size from its
+/// instance already stored is a dedupe: it keeps the stored bytes and
+/// refreshes only the row's GC clock (`created_at`), and still returns the
+/// ORIGINAL row's `mime`/`size` (A5: "the coordinator takes mime/size from its
 /// own row"), never whatever the second call happened to present.
 pub async fn insert_blob(
     pool: &PgPool,
@@ -40,15 +41,22 @@ pub async fn insert_blob(
     // already handles (a stale re-presentation of an already-stored blob's
     // metadata), which this derivation makes moot rather than rejects.
     let _ = size;
-    // Still binds `bytes` even though `ON CONFLICT DO NOTHING` may discard
-    // it -- checking `fetch_owned_blob` first and skipping the `INSERT` on a
-    // hit would reopen a TOCTOU window between that check and this insert
+    // A re-upload of already-stored bytes keeps the existing row's
+    // mime/size/bytes (the update touches only `created_at`) but REFRESHES
+    // the GC clock: the upload handler runs `sweep_orphaned_blobs` right
+    // after this, and with the old `created_at` a row first stored >1 h ago
+    // (and still unreferenced) was deleted the instant it was "re-stored",
+    // so the turn that referenced it found no blob.
+    //
+    // Still binds `bytes` even though the conflict path discards it --
+    // checking `fetch_owned_blob` first and skipping the `INSERT` on a hit
+    // would reopen a TOCTOU window between that check and this insert
     // (another dedupe racing in between), so the wire cost of resending an
     // already-stored payload is the accepted trade-off.
     sqlx::query(
         "INSERT INTO blob (channel_instance_id, sha256, mime, size, bytes) \
          VALUES ($1, $2, $3, octet_length($4), $4) \
-         ON CONFLICT (channel_instance_id, sha256) DO NOTHING",
+         ON CONFLICT (channel_instance_id, sha256) DO UPDATE SET created_at = now()",
     )
     .bind(channel_instance_id)
     .bind(sha256)
