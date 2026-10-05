@@ -1555,10 +1555,36 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
 
 // ---------- G4: embeddings ----------
 
+/// The embeddings env is set only by the e2e overlay (`kubectl apply -k e2e/manifests`, which
+/// `cluster-up.sh` runs). A cluster brought up before it would otherwise fail every embeddings
+/// test with an opaque `404 operation_not_configured`.
+fn embeddings_configured() -> Result<()> {
+    let env = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[*].name}",
+    ])?;
+    if !env
+        .split_whitespace()
+        .any(|n| n == "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM")
+    {
+        bail!(
+            "the coordinator has no KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM: this cluster predates the \
+             embeddings overlay -- run `kubectl apply -k e2e/manifests` and restart the broker and \
+             coordinator (env names seen: {env})"
+        );
+    }
+    Ok(())
+}
+
 /// A turn in which the model calls `echo__embed`; `uses` is the `--capability-uses` value the
 /// `echo` capability is registered with, always passed explicitly (`USES_ECHO_EMBEDDINGS` or
 /// `USES_ECHO_LLM_ONLY`).
 fn drive_embed_turn(tag: &str, grants: &[&str], uses: &str, text: &str) -> Result<Turn> {
+    embeddings_configured()?;
     echo_ready()?;
     drive_turn_with(
         tag,
@@ -1586,6 +1612,7 @@ impl Drop for EmbeddingsService {
 }
 
 fn embeddings_service(tag: &str) -> Result<EmbeddingsService> {
+    embeddings_configured()?;
     summarise_ready()?;
     let admin = Admin::start(tag)?;
     admin.prepare_summarise_service_with(
