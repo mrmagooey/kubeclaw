@@ -60,7 +60,7 @@ use embeddings.
 | D3 | **Upstream.** `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` = a broker catalog entry id (which is also the credential id minted into the coordinator's token); `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` (default `/v1/embeddings`); `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` (comma allow-list, required non-empty when the upstream is set). Upstream unset ⇒ the route answers `404 operation_not_configured` in the OpenAI shape. Model match is exact (no case-folding, no trimming of the request value). |
 | D4 | **Forwarding.** `AnthropicProvider::forward` is generalised to a generic `UpstreamClient::forward(route, body, extra_headers)` with identical guarantees: verbatim body; the upstream request carries ONLY the coordinator's token, `content-type` and the operation's allow-listed extra headers; one attempt, no retry; redirects never followed; 300 s timeout. `POST /v1/messages` stays byte-for-byte unchanged on the wire; the existing `crates/coordinator/tests/gateway_pipeline.rs` tests are the regression gate. |
 | D5 | **Authorization.** Resource `llm:embeddings`; manifest `uses.embeddings: bool` (consistent with `uses.llm`; moving to `uses.operations[]` later is a manifest version bump — recorded, not built). Effective authority = declared ∩ `authorize(Invoke, llm:embeddings)` with the channel ceiling in turn mode. The grant is **not** seeded onto existing roles, so an unverified channel (empty `unverified-ceiling`) gets no embeddings by default; no ceiling code changes — the existing intersection does it and a test pins it. One embedding call counts as one nested call in the shared per-turn budget (intended, documented). |
-| D6 | **Credential headers.** `/v1/embeddings` ALSO accepts `Authorization: Bearer <delegation>` (what an OpenAI SDK's `api_key` sends). Across `x-api-key`, `x-kubeclaw-delegation` and `Authorization`, any two present values that differ ⇒ `400 conflicting_credentials`. Bearer is accepted **only** on `/v1/embeddings`: `/v1/messages` and `/mcp` keep ignoring `Authorization`. The Bearer value is never logged, traced or echoed, and the upstream never receives it. |
+| D6 | **Credential headers: unchanged.** `/v1/embeddings` uses exactly the existing two-header rule of `/v1/messages` and `/mcp`: `x-api-key` or `x-kubeclaw-delegation`; both present with different values ⇒ `400 conflicting_credentials`; neither ⇒ `401 no_token`. `Authorization` is never read on ANY gateway route (it is ignored, never a credential, never forwarded). An OpenAI-SDK user sets a placeholder `api_key` and passes the token as `default_headers={"x-kubeclaw-delegation": token}`. (The approved design's Bearer acceptance was DROPPED, see R1.) |
 | D7 | **Validation and bounds.** JSON object, no duplicate top-level keys; `model` allow-listed (exact); `input` a non-empty string, or a non-empty array of ≤ 256 items each a string or an array of integers; shared 4 MiB body cap; buffered response cap `KUBECLAW_GATEWAY_EMBEDDINGS_MAX_RESPONSE_BYTES` (default 8 MiB, same as messages); over cap ⇒ `502 upstream_response_too_large`; no streaming. |
 | D8 | **Quota and metering.** New quota kind `embedding_call` (count-based), charged per principal + channel instance in turn mode and per `sub` in service mode (exactly `llm_call`'s rule); migration widens the `quota_bucket.kind` CHECK (named constraint, precedent 0007/0025); service-token mint creates a default `embedding_call` bucket with `llm_call`'s defaults; a named human without a bucket stays unrestricted and anonymous stays denied (existing rules). Usage (`prompt_tokens`, `total_tokens`) is parsed for the log line only, omitted when absent, never invented. Token metering stays accepted risk 115. |
 | D9 | **Error shape.** Errors on `/v1/embeddings` are OpenAI-shaped `{"error":{"message":"<code>: …","type":<mapped>,"code":"<code>"}}` with the same statuses and codes as the messages route; `/v1/messages` and `/mcp` are unchanged. Pre-route errors (unknown path 404, wrong method 405) keep their current Anthropic-shaped behaviour, except `404 operation_not_configured` on `/v1/embeddings`. |
@@ -72,13 +72,13 @@ use embeddings.
 
 | # | Resolution |
 |---|------------|
-| R1 | **The broker strips `Authorization` on every route, passthroughs included** (`crates/broker/src/proxy.rs` `strip_inbound_auth_headers`, applied unconditionally before auth). A workload that reaches the gateway the only way it can — through the broker's `kubeclaw-gateway` route — therefore never delivers a Bearer header to the gateway today. D6 is implemented exactly as approved at the gateway (so the interface is correct the moment the broker forwards it, and for any non-broker path such as an in-process test), but the **end-to-end contract for workloads is `x-api-key` or `x-kubeclaw-delegation`**; an OpenAI-SDK user sets the delegation through `default_headers`. The e2e pins today's behaviour (Bearer through the broker ⇒ `401 no_token`) so a future broker change cannot silently change the threat model. A broker opt-in (`forward_authorization` on the catalog entry) is recorded as the G4b prerequisite, accepted risk 156. |
+| R1 | **Bearer is not implemented (ruling after design approval).** The broker strips `Authorization` on every route, passthroughs included (`crates/broker/src/proxy.rs` `strip_inbound_auth_headers`, unconditional), and workloads reach the gateway only through the broker, so a Bearer path would be dead code with its own risk. The gateway keeps ignoring `Authorization` exactly as `/v1/messages` does today (`extract_token` never reads it); a regression test pins that for every route. A broker opt-in (`forward_authorization` on the catalog entry) is the G4b prerequisite (§11). |
 | R2 | **Job base URL.** `KUBECLAW_EMBEDDINGS_BASE_URL` is the value of the `kubeclaw-gateway` catalog entry's `base_url_envs["ANTHROPIC_BASE_URL"]` (the one gateway base URL every install ships). It is computed by the coordinator, not folded from the entry's other env keys, so an embeddings-only tool does not receive `ANTHROPIC_BASE_URL` (which would suggest `uses.llm`). A missing entry or key fails only that tool call, like a missing gateway entry for `uses.llm`. The value is the gateway base without `/v1`: the tool appends `/v1/embeddings`. |
 | R3 | **OpenAI error types.** 5xx ⇒ `server_error`; 408 and 413 ⇒ `invalid_request_error`; quota, budget and concurrency 429 ⇒ `rate_limit_error`. Table in §3.5. No `param` member (the approved shape has none; SDKs tolerate its absence). |
 | R4 | **Input strictness.** Array items must be non-empty (an empty string, or an empty integer array, is refused 400), integers must be JSON integers in `0..=u32::MAX`; `encoding_format`, `dimensions` and `user` are type-checked when present (§3.2). Everything else is a pass-through. |
 | R5 | **Config rules.** Any of `…_PATH`, `…_MODELS`, `…_MAX_RESPONSE_BYTES` set (non-blank) while `…_UPSTREAM` is unset is a config error (a typo in one name must not silently disable the operation); the upstream may not be `kubeclaw-gateway` (a loop); at startup the id must name a `Host` entry of the loaded catalog; `…_MAX_RESPONSE_BYTES` is bounded to `[1024, 16 MiB]` (worst case 64 in flight × 16 MiB). |
 | R6 | **Migration backfill.** Migration 0028 also inserts the default `embedding_call` bucket (60 / 60 per h) for every EXISTING service principal, because a named principal without a bucket is unrestricted and `ensure_default_buckets` only runs on the next mint/rotate. |
-| R7 | **`Authorization` parsing.** It is a credential candidate only when it is `Bearer <non-blank>` (scheme ASCII case-insensitive, one space after it, value trimmed); any other scheme is ignored (as if absent) and never forwarded. Several `Authorization` header lines with different values ⇒ `conflicting_credentials`. |
+| R7 | *Withdrawn* (was the Bearer parsing rule; see R1). The number is kept so cross-references stay stable. |
 | R8 | **`operation_not_configured` precedes everything.** It is answered before the in-flight permit, the body read and authentication (no token needed, nothing audited, no body consumed). It is a property of the gateway, not of a caller. |
 | R9 | **Response header pass-through.** Embeddings: exactly `content-type`, `retry-after` and `x-request-id` (≤ 128 bytes, else dropped). Messages: unchanged (`content-type`, `retry-after`, `request-id`). |
 | R10 | **Oversize code is per operation.** The embeddings route answers `upstream_response_too_large`; the messages route keeps answering `upstream_unavailable` for an over-cap response (zero behaviour change). |
@@ -125,35 +125,27 @@ FIRST failing row, all in memory, before any database work (spec §4.7 step
 cap are separate rows of §3.6. `ParsedEmbeddings { model: String }` is what the
 rest of the pipeline needs (the log line); `wants_stream` is always false.
 
-### 3.3 Credential headers (`extract_token(headers, accept_bearer)`; pipeline steps 2-3)
+### 3.3 Credential headers (`extract_token(headers)`, unchanged; pipeline steps 2-3)
 
-Candidates: `x-api-key` (A), `x-kubeclaw-delegation` (D), and — only when the
-operation accepts Bearer — `Authorization: Bearer …` (B). Each is trimmed;
-blank is absent; `Authorization` counts only as R7 defines it. The rule is
-uniform: *no candidates ⇒ `401 no_token`; any two candidates with different
-values ⇒ `400 conflicting_credentials`; otherwise the common value*. Nothing
-else about a header is ever returned or logged.
+Candidates: `x-api-key` (A) and `x-kubeclaw-delegation` (D), each trimmed, blank =
+absent. *No candidate ⇒ `401 no_token`; both present with different values ⇒
+`400 conflicting_credentials`; otherwise the common value.* `Authorization` is not a
+candidate on any route: alone it yields `401 no_token`, beside a real credential it is
+ignored (no conflict) and never forwarded. Embeddings behaves exactly like messages:
 
-| A | D | B | `/v1/embeddings` | `/v1/messages`, `/mcp` (B is not a candidate) |
-|---|---|---|---|---|
-| — | — | — | 401 `no_token` | 401 `no_token` |
-| a | — | — | token `a` | token `a` |
-| — | d | — | token `d` | token `d` |
-| — | — | b | token `b` | 401 `no_token` (Authorization ignored) |
-| a | a | — | token `a` | token `a` |
-| a | d≠a | — | 400 `conflicting_credentials` | 400 `conflicting_credentials` |
-| a | — | b=a | token `a` | token `a` (B ignored) |
-| a | — | b≠a | 400 `conflicting_credentials` | token `a` (B ignored) |
-| — | d | b≠d | 400 `conflicting_credentials` | token `d` (B ignored) |
-| a | a | b=a | token `a` | token `a` |
-| a | d≠a | b | 400 `conflicting_credentials` | 400 `conflicting_credentials` |
-| — | — | `Basic x` | 401 `no_token` (not Bearer ⇒ absent) | 401 `no_token` |
-| — | — | `Bearer ` (blank) | 401 `no_token` | 401 `no_token` |
-| a | — | two `Authorization` lines, differing | 400 `conflicting_credentials` | token `a` |
+| A | D | `Authorization` | every route (`/v1/messages`, `/v1/embeddings`, `/mcp`) |
+|---|---|---|---|
+| — | — | — | 401 `no_token` |
+| a | — | — | token `a` |
+| — | d | — | token `d` |
+| a | a | — | token `a` |
+| a | d≠a | — | 400 `conflicting_credentials` |
+| — | — | `Bearer x` | 401 `no_token` (ignored) |
+| a | — | `Bearer other` | token `a` (ignored, no conflict) |
+| — | d | `Bearer other` | token `d` (ignored, no conflict) |
 
-`Reason::ConflictingCredentials` and `Reason::NoToken` render route-specific
-fixed messages on the OpenAI shape (they name the headers accepted there);
-the Anthropic wording is unchanged.
+No code change to `extract_token` or `authenticate` is made by G4. Nothing about a
+header value is ever returned or logged.
 
 ### 3.4 Upstream request and response
 
@@ -164,7 +156,7 @@ allow-list:
 | Operation | Always | Per operation | Never |
 |---|---|---|---|
 | `Messages` | `x-kubeclaw-token` (a freshly minted coordinator token naming the entry id `anthropic`, 300 s), `content-type: application/json` | `anthropic-version` (the caller's, else `2023-06-01`) | `x-api-key`, `x-kubeclaw-delegation`, `authorization`, `anthropic-beta`, any other caller header |
-| `Embeddings` | `x-kubeclaw-token` (naming the configured entry id), `content-type: application/json` | none | `x-api-key`, `x-kubeclaw-delegation`, `authorization` (**the Bearer value**), `openai-organization`, `openai-project`, any other caller header |
+| `Embeddings` | `x-kubeclaw-token` (naming the configured entry id), `content-type: application/json` | none | `x-api-key`, `x-kubeclaw-delegation`, `authorization`, `openai-organization`, `openai-project`, any other caller header |
 
 `UpstreamClient::forward` additionally refuses (returns `Err`, request not
 sent) any operation-supplied extra header named `authorization`, `x-api-key`,
@@ -297,7 +289,7 @@ gain `"embeddings": { "type": "boolean" }` under `uses.properties`
 (`additionalProperties: false` stays). `Uses` keeps `deny_unknown_fields`: an
 OLDER coordinator reading a stored manifest with `uses.embeddings: true` treats
 it as declaring nothing (fail-closed, with the existing `warn!`) — roll the
-coordinators before registering such manifests (accepted risk 160).
+coordinators before registering such manifests (accepted risk 159).
 
 `Target::Embeddings` joins `Target::{Llm, Capability}`: `resource()` =
 `"llm:embeddings"`; the declared check (step 6) reads `uses.embeddings` of the
@@ -373,7 +365,6 @@ pub(crate) trait Operation: Send + Sync + 'static {
 
     const NAME: &'static str;                 // "messages" | "embeddings"
     const ERROR_SHAPE: ErrorShape;            // Anthropic | OpenAi
-    const ACCEPTS_BEARER: bool;               // is `Authorization: Bearer` a credential here?
     const REQUEST_ID_HEADER: HeaderName;      // which upstream header is echoed and logged
     const OVERSIZE: Reason;                   // refusal for an over-cap buffered response
 
@@ -411,12 +402,12 @@ unit struct implementing it, one `Target` variant, one `Uses` field (or the
 change**: `route` = (`anthropic`, `/v1/messages`); `target` = `Target::Llm`;
 `quota_kind` = `LlmCall`; `forward_headers` = `anthropic-version`;
 `REQUEST_ID_HEADER` = `request-id`; `OVERSIZE` = `Reason::UpstreamTransport`;
-`ACCEPTS_BEARER` = false; Anthropic error shape.
+Anthropic error shape.
 
 `Embeddings`: `route` from `GatewayConfig.embeddings`; `target` =
 `Target::Embeddings`; `quota_kind` = `EmbeddingCall`; `forward_headers` = none;
 `REQUEST_ID_HEADER` = `x-request-id`; `OVERSIZE` =
-`Reason::UpstreamResponseTooLarge`; `ACCEPTS_BEARER` = true; OpenAI error
+`Reason::UpstreamResponseTooLarge`; OpenAI error
 shape; `wants_stream` = false.
 
 `GatewayState.upstream` changes type from `Arc<AnthropicProvider>` to
@@ -480,15 +471,15 @@ row with resource `llm:embeddings` and the token's `via`.
 ## 7. Documentation
 
 - `docs/capability-author-guide.md`: `uses.embeddings` in §1; a new
-  "Embeddings" section (request, accepted headers, OpenAI-SDK settings, the
-  Bearer-through-the-broker caveat R1, limits, errors, the shared per-turn
-  budget); §3 corrected (`Authorization: Bearer` is read **only** on
-  `/v1/embeddings`); §4 gains the new Job env; §5 lists the default
+  "Embeddings" section (request, accepted headers, OpenAI-SDK settings: a
+  placeholder `api_key`, `default_headers={"x-kubeclaw-delegation": token}` and
+  `base_url` = the gateway; limits, errors, the shared per-turn budget); §3 notes
+  that `Authorization` is never read on any route; §4 gains the new Job env; §5 lists the default
   `embedding_call` bucket; §7 gains `llm:embeddings` denial rows.
 - `docs/INSTALL.md`: the gateway env table gains the four embeddings variables
   with their rules, the `embedding_call` quota and the grant step, the
   unverified-channel note.
-- `docs/PROJECT-STATE.md`: risks 153–161 (§9), a section for G4.
+- `docs/PROJECT-STATE.md`: risks 153–160 (§10), a section for G4.
 - Roadmap: G4 state, new G4b row.
 
 ## 8. Tests
@@ -510,11 +501,11 @@ row with resource `llm:embeddings` and the token's `via`.
   upstream ⇒ error naming it; upstream id rules (`kubeclaw-gateway`, uppercase,
   slash, empty segment); path rules; max-bytes bounds (1023 refused, 1024 and
   16 MiB accepted, 16 MiB + 1 refused); `check_catalog` (missing, Tunnel, Verify,
-  Host ok); the credential-header matrix of §3.3 row by row, both the Bearer and
-  the non-Bearer column.
+  Host ok); `extract_token` row by row of §3.3 (unchanged function; `Authorization` never a
+  candidate).
 - `gateway/error.rs`: the §3.5 table row by row (status, OpenAI type, code),
-  the OpenAI body shape and `retry-after` only for quota, the route-specific
-  messages, the Anthropic shape unchanged for every pre-existing reason.
+  the OpenAI body shape and `retry-after` only for quota, the Anthropic shape unchanged for every pre-existing reason (and byte-identical
+  messages for `no_token`/`conflicting_credentials` on both shapes).
 - `gateway/embeddings.rs`: the §3.2 table row by row (every refusal and the
   boundaries 255/256/257 items, `u32::MAX` / `u32::MAX + 1` token ids,
   `dimensions` 0/1/65536/65537, model case and whitespace, duplicate `model`),
@@ -553,9 +544,8 @@ capabilities; the admin route accepts it and refuses a non-boolean.
 Gateway (`gateway_pipeline.rs`, `wiremock` upstream at `/embeddings/v1/embeddings`):
 
 - `embeddings_happy_path_is_byte_identical_and_the_upstream_sees_only_the_coordinators_token` — the body is forwarded byte-for-byte (odd whitespace, unknown field), the response returned unchanged, the upstream sees the coordinator token naming `embeddings` + content-type and NONE of `x-api-key`, `x-kubeclaw-delegation`, `authorization`, `openai-organization`, `x-custom-leak`, and no header value contains the delegation.
-- `embeddings_bearer_is_accepted_but_never_forwarded_upstream` — Bearer alone ⇒ 200; Bearer + equal `x-api-key` ⇒ 200; the upstream received no `authorization` header and no header contains the Bearer value (positive control: the token header is present); the Bearer value is absent from the captured logs.
-- `v1_messages_and_mcp_still_ignore_authorization_bearer` — Bearer alone on `/v1/messages` ⇒ 401 `no_token`, and Bearer + `x-api-key` ⇒ proceeds on the api key (Bearer ignored, never forwarded); same for `/mcp`.
-- `embeddings_credential_headers_conflict_matrix` — §3.3 rows end to end over HTTP.
+- `authorization_is_ignored_on_every_gateway_route_and_never_forwarded` — `Authorization: Bearer <valid token>` alone ⇒ 401 `no_token` on `/v1/messages`, `/v1/embeddings` and `/mcp`; beside a real `x-api-key` it is neither a conflict nor ever forwarded (the upstream received no `authorization` header; positive control: the request reached it with the coordinator token header).
+- `embeddings_credential_headers_follow_the_two_header_rule` — §3.3 rows end to end over HTTP.
 - `embeddings_undeclared_is_not_declared_and_audited` and `embeddings_without_the_grant_is_not_permitted_and_the_grants_are_independent` — `uses.llm` without `uses.embeddings` ⇒ 403 `not_declared`; `llm:messages` granted but not `llm:embeddings` ⇒ 403 `not_permitted`; the reverse ⇒ the messages route still passes; audit rows name `llm:embeddings` and `via`; positive control each time.
 - `embeddings_unverified_channel_is_denied_until_the_ceiling_is_widened` — the channel-ceiling mutation of the existing `unverified_channel_denies_nested_llm…` test for the new resource.
 - `embeddings_model_must_match_exactly` — `Test-Embed`, ` test-embed`, `test-embed ` ⇒ 400 `model_not_allowed` and the upstream is never reached; the exact name passes.
@@ -566,7 +556,7 @@ Gateway (`gateway_pipeline.rs`, `wiremock` upstream at `/embeddings/v1/embedding
 - `embeddings_response_over_the_cap_is_a_502_upstream_response_too_large` — exactly the cap passes, cap + 1 ⇒ 502 `upstream_response_too_large` in the OpenAI shape; the in-flight permit is released.
 - `embeddings_unconfigured_is_a_404_operation_not_configured_before_authentication` — no credentials, no body ⇒ 404 OpenAI shape, nothing audited, upstream never reached (control: configured gateway ⇒ the same request gets 401).
 - `embeddings_errors_are_openai_shaped_and_messages_errors_stay_anthropic_shaped` — one request per class on each route.
-- `embeddings_completion_log_has_usage_when_present_and_omits_it_when_absent` — fields of §3.10; no token, no input text, no Bearer.
+- `embeddings_completion_log_has_usage_when_present_and_omits_it_when_absent` — fields of §3.10; no token, no input text.
 - `embeddings_upstream_non_2xx_passes_through_unchanged_and_is_never_retried` (status, body, `retry-after`, `x-request-id` pass; `set-cookie` does not; one attempt) and `embeddings_duplicate_keys_never_reach_the_upstream`. A redirect is not followed by either operation: pinned once, in the shared client's unit test (`llm/upstream.rs`).
 - `a_callee_declaring_only_embeddings_gets_a_child_delegation_through_mcp` and `delegation_delivery.rs` — a capability with `uses.embeddings` only receives `x-kubeclaw-delegation` on `tools/call` and hook calls; a tool Job with `uses.embeddings` is handed a delegation.
 - The three existing `GatewayConfig` struct literals gain `embeddings: None`; **every other existing gateway test must pass unchanged** (the regression gate of D4).
@@ -577,26 +567,22 @@ Gateway (`gateway_pipeline.rs`, `wiremock` upstream at `/embeddings/v1/embedding
 2. `a_service_token_embeds_through_the_gateway_without_a_turn` — `svc:summarise` with `uses.embeddings` and the grant: 200 through the broker route, one upstream call, the default `embedding_call` bucket row exists (capacity 60), audit row attributed `svc:summarise via capability:summarise`.
 3. `embeddings_are_refused_when_not_granted_and_the_upstream_is_never_called` — the user without `llm:embeddings`: the tool result carries `not_permitted`, no `/v1/embeddings` call reached fake-llm; positive control: grant it ⇒ one call.
 4. `the_embedding_call_quota_is_enforced_for_a_service_principal` — bucket tokens set to 0 ⇒ 429 with `retry-after`; reset ⇒ 200.
-5. `a_bearer_credential_through_the_broker_is_stripped_and_refused` — pins R1: `Authorization: Bearer <valid delegation>` posted through the broker route ⇒ 401 `no_token`; the identical token as `x-kubeclaw-delegation` ⇒ 200 (positive control). The comment on the test says: revisit together with the Bearer threat model if the broker ever forwards `Authorization`.
 
 The implementer compiles the e2e crate (`cd e2e && … cargo test --no-run`) but does
 not run it; the controller runs e2e at the gate.
 
 ## 9. Mutation checks (atomic mutate/test/restore; mktemp backup + `cp` restore + `touch`; every one run as a PAIR: green unmutated, red mutated)
 
-1. Forward the caller's `Authorization` upstream: `Embeddings::forward_headers` returns it AND the client's refusal list drops `authorization` (a two-file mutant, because either layer alone fails closed) ⇒ `embeddings_bearer_is_accepted_but_never_forwarded_upstream` and `embeddings_happy_path_…` fail; the client's refusal-list entry alone removed ⇒ the `upstream.rs` refusal unit test fails.
-2. Accept `Authorization: Bearer` on `/v1/messages` (`ACCEPTS_BEARER = true` for `Messages`) ⇒ `v1_messages_and_mcp_still_ignore_authorization_bearer` fails.
-3. Model allow-list bypass: make `Embeddings::validate` skip the `embeddings.models` membership test (or compare with `eq_ignore_ascii_case` / `trim()`) ⇒ `embeddings_model_must_match_exactly` and the validator model-rule unit test fail.
-4. `embedding_call` not charged: make `Embeddings::quota_kind()` return `QuotaKind::LlmCall` ⇒ `embedding_call_is_charged_not_llm_call_and_the_channel_bucket_is_independent` fails (the `llm_call` bucket drains, the `embedding_call` one does not). A second mutant makes `charges_channel` return false for `EmbeddingCall` ⇒ the channel-bucket half of the same test fails.
-5. Declared check skipped: make `admit_target` treat `Target::Embeddings` as declared (`true`) ⇒ `embeddings_undeclared_is_not_declared_and_audited` fails.
-6. Response cap disabled: make `Embeddings::max_response_bytes` return `usize::MAX` ⇒ `embeddings_response_over_the_cap_is_a_502_upstream_response_too_large` fails.
-7. Skip authorize for embeddings (grant ignored) ⇒ `embeddings_without_the_grant_is_not_permitted_and_the_grants_are_independent` and the unverified-ceiling test fail.
-8. Drop the duplicate-key guard from `Embeddings::validate` ⇒ the validator duplicate-key unit test and an integration case (`{"model":"ok",…,"model":"evil"}` reaching the upstream) fail.
-9. Treat a conflicting `x-api-key`/Bearer pair as `x-api-key` wins ⇒ the §3.3 matrix test fails.
-10. Remove `KUBECLAW_DELEGATION_TOKEN` from `RESERVED_DELEGATION_ENVS` ⇒ the reserved-env run-time and registration tests fail.
-11. Make `operation_not_configured` run after authentication ⇒ the unconfigured test fails (no credentials ⇒ 401 instead of 404).
-12. Make the Anthropic route render OpenAI-shaped errors (swap `Messages::ERROR_SHAPE`) ⇒ `embeddings_errors_are_openai_shaped_and_messages_errors_stay_anthropic_shaped` and the existing `body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped` fail.
-13. Drop `EmbeddingCall` from the CHECK constraint in migration 0028 (test against a scratch copy of the SQL, never edit an applied migration in place) ⇒ the migration test fails.
+1. Model allow-list bypass: make `Embeddings::validate` skip the `embeddings.models` membership test (or compare with `eq_ignore_ascii_case` / `trim()`) ⇒ `embeddings_model_must_match_exactly` and the validator model-rule unit test fail.
+2. `embedding_call` not charged: make `Embeddings::quota_kind()` return `QuotaKind::LlmCall` ⇒ `embedding_call_is_charged_not_llm_call_and_the_channel_bucket_is_independent` fails (the `llm_call` bucket drains, the `embedding_call` one does not). A second mutant makes `charges_channel` return false for `EmbeddingCall` ⇒ the channel-bucket half of the same test fails.
+3. Declared check skipped: make `admit_target` treat `Target::Embeddings` as declared (`true`) ⇒ `embeddings_undeclared_is_not_declared_and_audited` fails.
+4. Response cap disabled: make `Embeddings::max_response_bytes` return `usize::MAX` ⇒ `embeddings_response_over_the_cap_is_a_502_upstream_response_too_large` fails.
+5. Skip authorize for embeddings (grant ignored) ⇒ `embeddings_without_the_grant_is_not_permitted_and_the_grants_are_independent` and the unverified-ceiling test fail.
+6. Drop the duplicate-key guard from `Embeddings::validate` ⇒ the validator duplicate-key unit test and an integration case (`{"model":"ok",…,"model":"evil"}` reaching the upstream) fail.
+7. Remove `KUBECLAW_DELEGATION_TOKEN` from `RESERVED_DELEGATION_ENVS` ⇒ the reserved-env run-time and registration tests fail.
+8. Make `operation_not_configured` run after authentication ⇒ the unconfigured test fails (no credentials ⇒ 401 instead of 404).
+9. Make the Anthropic route render OpenAI-shaped errors (swap `Messages::ERROR_SHAPE`) ⇒ `embeddings_errors_are_openai_shaped_and_messages_errors_stay_anthropic_shaped` and the existing `body_cap_and_routes_are_pre_auth_and_errors_are_anthropic_shaped` fail.
+10. Drop `EmbeddingCall` from the CHECK constraint in migration 0028 (test against a scratch copy of the SQL, never edit an applied migration in place) ⇒ the migration test fails.
 
 ## 10. Accepted risks (continue PROJECT-STATE §4 numbering; highest today is 152)
 
@@ -613,30 +599,23 @@ not run it; the controller runs e2e at the gate.
      applies; migration 0028 and the mint route provision service principals
      only. Operators must `quota set --kind embedding_call` for humans they want
      bounded; anonymous without a bucket is denied.
-156. **`Authorization: Bearer` does not survive the broker.** The broker strips
-     `Authorization` on every route (R1), so a workload cannot use the Bearer
-     path in a real deployment; OpenAI-SDK users must send the delegation as
-     `x-kubeclaw-delegation` (`default_headers`) or `x-api-key`. The gateway
-     implements Bearer so the interface is right once the broker offers an opt-in
-     (`forward_authorization` per catalog entry — the G4b prerequisite, which
-     needs a broker threat-model pass of its own).
-157. **One upstream and one model allow-list per operation.** No per-model
+156. **One upstream and one model allow-list per operation.** No per-model
      routing, no fallback upstream; a model alias that the upstream rewrites is
      matched on the name the caller sent. Out of scope here (G4b+).
-158. **`operation_not_configured` is visible before authentication.** Any
+157. **`operation_not_configured` is visible before authentication.** Any
      caller that can reach the gateway listener (workloads, only through the
      broker) can learn whether the embeddings operation is enabled. The answer
      is a property of the gateway, not of a principal, and no secret is involved.
-159. **The embeddings response is buffered up to the cap and not validated.**
+158. **The embeddings response is buffered up to the cap and not validated.**
      Worst case memory is 64 in-flight × `…_MAX_RESPONSE_BYTES` (≤ 16 MiB ⇒ 1 GiB);
      the default is 8 MiB (the same worst case as messages today). A 2xx body
      that is not an embeddings response passes through unchanged.
-160. **Rollout order.** An older coordinator that reads a manifest with
+159. **Rollout order.** An older coordinator that reads a manifest with
      `uses.embeddings: true` treats it as declaring nothing (the existing
      fail-closed `deny_unknown_fields` posture, with a `warn!`); roll all
      coordinators before registering such a manifest. A rolled-back coordinator
      also cannot serve `/v1/embeddings` (404 from the router).
-161. **Embeddings share the per-turn nested-call budget.** A capability that
+160. **Embeddings share the per-turn nested-call budget.** A capability that
      embeds many chunks in one turn can exhaust the default budget of 32 and
      starve its own LLM calls in that turn. Batch inputs (≤ 256 per call) or
      raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
@@ -645,8 +624,9 @@ not run it; the controller runs e2e at the gate.
 ## 11. Out of scope
 
 - **G4b — OpenAI-compatible chat completions** through the same abstraction
-  (needs the broker `forward_authorization` decision of risk 156 and a stream
-  usage extractor); tracked in the roadmap.
+  (PREREQUISITE: a broker `forward_authorization` catalog flag, because the
+  broker strips `Authorization` on every route today (R1) and an OpenAI SDK
+  sends its key there; plus a stream usage extractor); tracked in the roadmap.
 - Multiple upstreams per operation, per-model routing or fallback.
 - Token metering (risk 115) and cost accounting.
 - Any use of embeddings by the turn loop (context retrieval, memory); chunking,
