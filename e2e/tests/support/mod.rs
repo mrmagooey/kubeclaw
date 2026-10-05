@@ -2212,19 +2212,26 @@ pub fn login_via_dex(
         .ok_or_else(|| anyhow::anyhow!("channel-web /callback carried no id_token: {body:?}"))
 }
 
-/// The `text` of the last SSE event of a `/message` response.
-pub fn final_text(resp: reqwest::blocking::Response) -> Result<String> {
+/// The terminal SSE event of a `/message` response (`{"done":true,"text":...}`
+/// plus `attachments` / `consulted_links` when the turn carried any).
+pub fn final_event(resp: reqwest::blocking::Response) -> Result<serde_json::Value> {
     assert!(
         resp.status().is_success(),
         "the channel returned {}",
         resp.status()
     );
     let body = resp.text().context("reading the SSE body")?;
-    let events = parse_sse_events(&body);
-    let done = events
-        .last()
-        .with_context(|| format!("no SSE events: {body}"))?;
-    Ok(done["text"].as_str().unwrap_or_default().to_string())
+    parse_sse_events(&body)
+        .pop()
+        .with_context(|| format!("no SSE events: {body}"))
+}
+
+/// The `text` of the last SSE event of a `/message` response.
+pub fn final_text(resp: reqwest::blocking::Response) -> Result<String> {
+    Ok(final_event(resp)?["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// The first JSON object in `text` (fake-llm prefixes a tool result with "tool result received: ").
@@ -2347,15 +2354,14 @@ pub fn write_temp_credential(name: &str, credential: &str) -> std::path::PathBuf
 }
 
 impl ChannelHttpProcess {
-    /// POSTs one message and returns the final SSE event's `text`.
-    pub fn say(
+    fn post(
         &self,
         user: &str,
         conversation: &str,
         text: &str,
         idempotency_key: &str,
-    ) -> Result<String> {
-        let resp = reqwest::blocking::Client::new()
+    ) -> Result<reqwest::blocking::Response> {
+        reqwest::blocking::Client::new()
             .post(format!("http://{}/message", self.http_addr))
             .json(&serde_json::json!({
                 "user": user,
@@ -2365,8 +2371,29 @@ impl ChannelHttpProcess {
             }))
             .timeout(Duration::from_secs(60))
             .send()
-            .with_context(|| format!("POST /message ({idempotency_key}) failed"))?;
-        final_text(resp)
+            .with_context(|| format!("POST /message ({idempotency_key}) failed"))
+    }
+
+    /// POSTs one message and returns the final SSE event's `text`.
+    pub fn say(
+        &self,
+        user: &str,
+        conversation: &str,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Result<String> {
+        final_text(self.post(user, conversation, text, idempotency_key)?)
+    }
+
+    /// POSTs one message and returns the terminal SSE event (rich fields included).
+    pub fn say_done(
+        &self,
+        user: &str,
+        conversation: &str,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Result<serde_json::Value> {
+        final_event(self.post(user, conversation, text, idempotency_key)?)
     }
 }
 
