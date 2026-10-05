@@ -2350,7 +2350,7 @@ when the current one ends or is revoked. Spec
 `docs/plans/2026-10-05-v2-rich-results.md`, adapter guide
 `docs/channel-adapter-guide.md`; e2e is run by the controller at the gate.
 
-### 5m. Gateway embeddings + the operation shape (G4) — MERGED <date at merge>
+### 5m. Gateway embeddings + the operation shape (G4) — MERGED 2026-10-05
 
 Shipped: `POST /v1/embeddings` (OpenAI-compatible; resource `llm:embeddings`, manifest
 `uses.embeddings`, quota kind `embedding_call`, migration 0028), the gateway `Operation` trait
