@@ -6,7 +6,7 @@
 use super::error::Reason;
 use super::messages::read_capped_body;
 use super::{admit, authenticate, GatewayConfig, GatewayState, Target};
-use crate::llm::upstream::UpstreamRoute;
+use crate::llm::upstream::{UpstreamError, UpstreamRoute};
 use crate::quota::QuotaKind;
 use axum::body::Body;
 use axum::extract::State;
@@ -54,7 +54,7 @@ pub(crate) trait Operation: Send + Sync + 'static {
     fn target() -> Target;
     /// Step 9.
     fn quota_kind() -> QuotaKind;
-    /// The upstream, or `Err(Reason::OperationNotConfigured)`, answered before any other step.
+    /// The upstream, or a refusal answered before any other step.
     fn route(state: &GatewayState) -> Result<UpstreamRoute, Reason>;
     fn max_response_bytes(state: &GatewayState) -> usize;
     /// Step 3a: in memory, before any database work.
@@ -150,6 +150,21 @@ impl<Op: Operation> Drop for StreamGuard<Op> {
     }
 }
 
+/// A refused request or failed mint is a gateway bug (500, `error` log); a network or
+/// broker failure is the upstream's (502, `warn` log).
+fn upstream_failure<Op: Operation>(e: UpstreamError) -> Reason {
+    match e {
+        UpstreamError::Refused(e) => {
+            tracing::error!(error = ?e, operation = Op::NAME, "gateway refused to build the upstream request");
+            Reason::Internal
+        }
+        UpstreamError::Transport(e) => {
+            tracing::warn!(error = ?e, operation = Op::NAME, "gateway upstream call failed");
+            Reason::UpstreamTransport
+        }
+    }
+}
+
 async fn perform<Op: Operation>(
     state: &Arc<GatewayState>,
     route: &UpstreamRoute,
@@ -165,10 +180,7 @@ async fn perform<Op: Operation>(
         .upstream
         .forward(route, body, &extra)
         .await
-        .map_err(|e| {
-            tracing::warn!(error = ?e, operation = Op::NAME, "gateway upstream call failed");
-            Reason::UpstreamTransport
-        })?;
+        .map_err(|e| upstream_failure::<Op>(e))?;
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
     // Pass through exactly content-type, retry-after and the operation's request-id; nothing else.
@@ -249,6 +261,19 @@ async fn perform<Op: Operation>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_upstream_request_is_internal_and_a_transport_failure_is_502() {
+        use super::super::messages::Messages;
+        assert_eq!(
+            upstream_failure::<Messages>(UpstreamError::Refused(anyhow::anyhow!("x"))),
+            Reason::Internal
+        );
+        assert_eq!(
+            upstream_failure::<Messages>(UpstreamError::Transport(anyhow::anyhow!("x"))),
+            Reason::UpstreamTransport
+        );
+    }
 
     #[test]
     fn request_id_is_dropped_when_over_128_bytes() {

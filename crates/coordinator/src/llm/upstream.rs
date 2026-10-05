@@ -4,26 +4,26 @@
 //! `<entry id><path>` route with a freshly minted COORDINATOR token naming that entry
 //! id (a catalog entry id is also its credential id -- there is no separate
 //! credential-id concept, see the catalog schema). The upstream request carries ONLY
-//! that token, `content-type` and the operation's allow-listed extra headers, and the
-//! client REFUSES an extra header that names a credential or a framing header, so the
-//! allow-list is enforced here and not only by each operation's discipline. One
+//! that token, `content-type` and the operation's extra headers, and the client
+//! accepts an extra header ONLY if its name is in `ALLOWED_EXTRA_HEADERS` (a fixed
+//! allowlist; a new operation extends it deliberately) and refuses everything else before
+//! any I/O, so the allowlist is enforced here and not only by each operation's discipline. One
 //! attempt, no retry, redirects never followed, 300 s ceiling.
 use super::anthropic::{REQUEST_TIMEOUT, TOKEN_TTL};
 use axum::http::{HeaderName, HeaderValue};
 use kubeclaw_broker::{CredentialId, KeyRing};
 
-/// Extra upstream headers an operation may NEVER supply: the caller's credentials, the
-/// coordinator's own token, and the headers the client sets itself.
-const REFUSED_EXTRA_HEADERS: &[&str] = &[
-    "authorization",
-    "x-api-key",
-    "x-kubeclaw-delegation",
-    "x-kubeclaw-token",
-    "cookie",
-    "host",
-    "content-length",
-    "content-type",
-];
+/// The ONLY extra upstream headers an operation may supply. Anything else (credentials,
+/// hop-by-hop, framing, vendor keys, proxy headers) is refused. Extend deliberately.
+const ALLOWED_EXTRA_HEADERS: &[&str] = &["anthropic-version"];
+
+/// Why `UpstreamClient::forward` failed. `Refused` is a gateway programming/config error
+/// (a disallowed header, a token that cannot be minted); `Transport` is the network/broker.
+#[derive(Debug)]
+pub enum UpstreamError {
+    Refused(anyhow::Error),
+    Transport(anyhow::Error),
+}
 
 /// Where one gateway operation's upstream lives: a broker catalog entry id (also the
 /// credential id minted into the coordinator's token) and the path beneath it.
@@ -68,20 +68,24 @@ impl UpstreamClient {
         route: &UpstreamRoute,
         body: bytes::Bytes,
         extra_headers: &[(HeaderName, HeaderValue)],
-    ) -> anyhow::Result<reqwest::Response> {
+    ) -> Result<reqwest::Response, UpstreamError> {
         for (name, _) in extra_headers {
-            anyhow::ensure!(
-                !REFUSED_EXTRA_HEADERS.contains(&name.as_str()),
-                "an operation tried to forward the credential or framing header {name} upstream"
-            );
+            if !ALLOWED_EXTRA_HEADERS.contains(&name.as_str()) {
+                return Err(UpstreamError::Refused(anyhow::anyhow!(
+                    "an operation tried to forward the non-allowlisted header {name} upstream"
+                )));
+            }
         }
         let url = format!("{}/{}{}", self.broker_base_url, route.entry_id, route.path);
-        let token = self.keyring.mint(
-            "coordinator",
-            "coordinator",
-            &[CredentialId(route.entry_id.clone())],
-            TOKEN_TTL,
-        )?;
+        let token = self
+            .keyring
+            .mint(
+                "coordinator",
+                "coordinator",
+                &[CredentialId(route.entry_id.clone())],
+                TOKEN_TTL,
+            )
+            .map_err(UpstreamError::Refused)?;
         let mut req = self
             .http
             .post(&url)
@@ -93,7 +97,7 @@ impl UpstreamClient {
         req.body(body)
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("calling broker at {url}: {e}"))
+            .map_err(|e| UpstreamError::Transport(anyhow::anyhow!("calling broker at {url}: {e}")))
     }
 }
 
@@ -211,6 +215,7 @@ mod tests {
         let (_ring, client) = ring_and_client(&server);
         for name in [
             "authorization",
+            "Authorization",
             "x-api-key",
             "x-kubeclaw-delegation",
             "x-kubeclaw-token",
@@ -218,6 +223,11 @@ mod tests {
             "host",
             "content-length",
             "content-type",
+            "proxy-authorization",
+            "connection",
+            "transfer-encoding",
+            "x-goog-api-key",
+            "anthropic-beta",
         ] {
             let r = client
                 .forward(
@@ -226,7 +236,10 @@ mod tests {
                     &[(HeaderName::from_bytes(name.as_bytes()).unwrap(), hv("v"))],
                 )
                 .await;
-            assert!(r.is_err(), "{name} must be refused");
+            assert!(
+                matches!(r, Err(UpstreamError::Refused(_))),
+                "{name} must be refused (as Refused, not Transport)"
+            );
         }
         assert_eq!(
             server.received_requests().await.unwrap().len(),
@@ -269,13 +282,14 @@ mod tests {
         assert_eq!(resp.status(), 302, "the redirect is the answer");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         let dead = UpstreamClient::new("http://127.0.0.1:1".into(), ring);
-        assert!(dead
-            .forward(
+        assert!(matches!(
+            dead.forward(
                 &route("embeddings", "/v1/embeddings"),
                 bytes::Bytes::from_static(b"{}"),
                 &[]
             )
-            .await
-            .is_err());
+            .await,
+            Err(UpstreamError::Transport(_))
+        ));
     }
 }
