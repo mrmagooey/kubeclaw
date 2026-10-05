@@ -629,3 +629,32 @@ fn rejects_an_unknown_audience_item_and_a_resource_link_without_uri() {
         {"type":"resource_link","uri":"https://example.com/x"}]});
     assert!(validate(SchemaKind::ToolResult, &ok).is_ok());
 }
+
+#[test]
+fn uses_embeddings_is_a_boolean_on_tools_and_capabilities_and_unknown_uses_keys_stay_refused() {
+    for (kind, base) in [
+        (SchemaKind::ManifestTool, tool_with(json!({}))),
+        (SchemaKind::ManifestCapability, capability_with(json!({}))),
+    ] {
+        let with = |uses: serde_json::Value| {
+            let mut m = base.clone();
+            m["uses"] = uses;
+            m
+        };
+        for ok in [
+            json!({"embeddings": true}),
+            json!({"llm": true, "capabilities": ["echo"]}),
+        ] {
+            assert!(validate(kind, &with(ok.clone())).is_ok(), "{kind:?} {ok}");
+        }
+        for bad in [
+            json!({"embeddings": "yes"}),
+            json!({"image_generation": true}),
+        ] {
+            assert!(
+                validate(kind, &with(bad.clone())).is_err(),
+                "{kind:?} {bad}"
+            );
+        }
+    }
+}

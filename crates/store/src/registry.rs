@@ -35,13 +35,21 @@ fn default_json_object() -> serde_json::Value {
 pub struct Uses {
     #[serde(default)]
     pub llm: bool,
+    /// May call `POST /v1/embeddings` through the workload gateway (G4). Omitted from the
+    /// serialised JSONB when false, so manifests that do not declare it are unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub embeddings: bool,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 impl Uses {
     pub fn is_empty(&self) -> bool {
-        !self.llm && self.capabilities.is_empty()
+        !self.llm && !self.embeddings && self.capabilities.is_empty()
     }
 }
 

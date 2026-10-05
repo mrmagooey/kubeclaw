@@ -1469,6 +1469,56 @@ async fn uses_round_trips_and_defaults_to_nothing_when_absent() {
 }
 
 #[tokio::test]
+async fn uses_embeddings_round_trips_for_tools_and_capabilities_and_a_non_boolean_is_400() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:*").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+    for (kind, name, base) in [
+        ("tools", "emb_tool", tool_json("emb_tool", &[])),
+        ("capabilities", "emb_cap", capability_json("emb_cap", &[])),
+    ] {
+        let url = format!("http://{addr}/admin/registry/{kind}/{name}");
+        // refusal first, then the positive control on the same name
+        let (s, _) = put_json(
+            &client,
+            url.clone(),
+            &token,
+            &with_uses(base.clone(), serde_json::json!({"embeddings": "yes"})),
+        )
+        .await;
+        assert_eq!(
+            s, 400,
+            "{kind}: a non-boolean `embeddings` is refused by the schema"
+        );
+        let (s, text) = put_json(
+            &client,
+            url.clone(),
+            &token,
+            &with_uses(base.clone(), serde_json::json!({"embeddings": true})),
+        )
+        .await;
+        assert_eq!(s, 201, "{kind}: {text}");
+        let got: serde_json::Value = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            got["uses"],
+            serde_json::json!({"llm": false, "embeddings": true, "capabilities": []}),
+            "{kind}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn uses_refusals_each_with_a_positive_control() {
     let (pool, _c) = test_pool().await;
     let admin = seed_local_user(&pool, "admin", "admin password 123").await;

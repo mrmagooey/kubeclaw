@@ -3198,3 +3198,37 @@ async fn an_over_budget_callee_token_fails_the_call_with_the_code() {
         "never dialled for the over-budget call"
     );
 }
+
+/// G4: a callee that declares ONLY `uses.embeddings` is still a delegation-bearing callee
+/// (`Uses::is_empty()` is false), so `/mcp tools/call` mints it a child delegation.
+#[tokio::test]
+async fn a_callee_declaring_only_embeddings_gets_a_child_delegation_through_mcp() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (svc, tok) = mcp_world(
+        &gw,
+        &["emb", "plain"],
+        &[("emb", json!({"embeddings": true})), ("plain", json!({}))],
+        &["emb", "plain"],
+    )
+    .await;
+    let (s, v) = call(&gw, &tok, "plain__ping").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        rec.calls().pop().unwrap().delegation,
+        None,
+        "control: empty uses -> none"
+    );
+    let (s, v) = call(&gw, &tok, "emb__embed").await;
+    assert_eq!(s, 200, "{v}");
+    let c = rec.calls().pop().unwrap();
+    let child = gw
+        .ring
+        .verify_delegation(
+            c.delegation
+                .as_deref()
+                .expect("embeddings-only uses -> child delegation"),
+        )
+        .unwrap();
+    assert_eq!((child.via.as_str(), child.depth), ("capability:emb", 2));
+    assert_eq!(child.sub, svc.to_string());
+}

@@ -66,10 +66,16 @@ mod tests {
             Uses {
                 llm: true,
                 capabilities: vec![],
+                ..Default::default()
             },
             Uses {
                 llm: false,
                 capabilities: vec!["y".into()],
+                ..Default::default()
+            },
+            Uses {
+                embeddings: true,
+                ..Default::default()
             },
         ] {
             let tok = turn_delegation(

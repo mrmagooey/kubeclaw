@@ -136,6 +136,14 @@ fn validate_tool_manifest(
              which the kubeclaw-gateway catalog entry also sets"
         ));
     }
+    let reserved =
+        validation::reserved_env_collisions(&manifest.credentials, &manifest.uses, catalog);
+    if !reserved.is_empty() {
+        return Err(format!(
+            "a declared credential's base_url_envs sets {reserved:?}, which the coordinator reserves \
+             for the delegation token or the gateway URL of a tool with uses.llm or uses.embeddings"
+        ));
+    }
     // `manifest-tool.schema.json`'s own `args_json_schema` check only
     // proves the value is a JSON object, not that it is a well-formed
     // schema declaring "type": "object" -- both of those are required

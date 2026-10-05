@@ -48,7 +48,8 @@ fn a_valid_value_decodes_without_a_warning() {
         uses,
         Uses {
             llm: true,
-            capabilities: vec!["x".to_string()]
+            capabilities: vec!["x".to_string()],
+            ..Default::default()
         }
     );
     assert!(!log.contains("malformed uses JSONB"), "{log}");
@@ -79,4 +80,31 @@ fn an_unknown_key_is_malformed_not_silently_dropped() {
         log.contains("malformed uses JSONB") && log.contains("capabilites"),
         "the warn must name the unknown key: {log:?}"
     );
+}
+
+#[test]
+fn embeddings_defaults_false_is_omitted_when_false_and_present_when_true() {
+    let (uses, log) = decode(serde_json::json!({"llm": false, "capabilities": []}));
+    assert!(
+        !uses.embeddings && uses.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&uses).unwrap(),
+        serde_json::json!({"llm": false, "capabilities": []}),
+        "an undeclared embeddings flag adds NOTHING to the serialised JSONB (R14)"
+    );
+    let (on, log) = decode(serde_json::json!({"embeddings": true}));
+    assert!(
+        on.embeddings && !on.llm && !on.is_empty() && !log.contains("malformed"),
+        "{log}"
+    );
+    assert_eq!(
+        serde_json::to_value(&on).unwrap(),
+        serde_json::json!({"llm": false, "embeddings": true, "capabilities": []})
+    );
+    // fail-closed posture is unchanged: an unknown key still declares nothing, with a warn
+    let (unknown, log) = decode(serde_json::json!({"embeddings": true, "image_generation": true}));
+    assert_eq!(unknown, Uses::default());
+    assert!(log.contains("malformed uses JSONB"), "{log}");
 }
