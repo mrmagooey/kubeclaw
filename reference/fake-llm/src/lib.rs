@@ -71,8 +71,8 @@ pub struct AppState {
     /// same "observe what really happened" style as e2e/tests/egress.rs's
     /// echo-upstream `/headers` check.
     last_headers: Arc<Mutex<Vec<(String, String)>>>,
-    /// TEST-ONLY (spec §13 C9, F7): every `POST /v1/messages` and
-    /// `POST /v1/embeddings` in arrival order, `{path, headers}`, exposed via
+    /// TEST-ONLY (spec §13 C9, F7): every `POST /v1/messages`,
+    /// `POST /v1/embeddings` and `POST /v1/chat/completions` in arrival order, `{path, headers}`, exposed via
     /// `GET /debug/calls`. A turn's own LLM calls and a capability's nested
     /// gateway call are different requests, so the e2e asserts before/after
     /// DELTAS filtered by `path`, never absolute counts.
@@ -863,10 +863,120 @@ async fn embeddings(
     .into_response()
 }
 
+/// Text of one chat message: a string `content`, or the space-joined `text` of ALL its content
+/// parts. Anything else (null, an image part, an empty array) is `None`: rejected, never defaulted.
+fn chat_message_text(m: &Value) -> Option<String> {
+    match m.get("content")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => {
+            let texts: Option<Vec<&str>> = parts
+                .iter()
+                .map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            texts.filter(|t| !t.is_empty()).map(|t| t.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// `POST /v1/chat/completions`: OpenAI-shaped, deterministic (G4b spec §6). Reply text is `fake
+/// chat reply to: <last message text>`; `usage` = 3 tokens per message in, one per reply word
+/// out. Streaming follows OpenAI's framing: a role chunk, a chunk per word, a finish chunk, the
+/// empty-`choices` usage chunk only when `stream_options.include_usage` is true, then `data:
+/// [DONE]`; every chunk but the usage one carries `"usage": null`. The model `fake-chat-fail`
+/// answers 500 (the non-2xx pass-through case). A malformed request is a LOUD 400.
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/chat/completions",
+        "headers": headers_json(&headers),
+    }));
+    let reject = |why: &'static str| (StatusCode::BAD_REQUEST, why).into_response();
+    let Some(obj) = req.as_object() else {
+        return reject("body must be a JSON object");
+    };
+    let model = match obj.get("model") {
+        None => "fake-chat-1".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return reject("model must be a string"),
+    };
+    if model == "fake-chat-fail" {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "chat backend exploded").into_response();
+    }
+    let Some(messages) = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|m| !m.is_empty() && m.iter().all(Value::is_object))
+    else {
+        return reject("messages must be a non-empty array of objects");
+    };
+    let streaming = match obj.get("stream") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return reject("stream must be a boolean"),
+    };
+    let include_usage = match obj.get("stream_options") {
+        None => false,
+        Some(Value::Object(o)) => match o.get("include_usage") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return reject("stream_options.include_usage must be a boolean"),
+        },
+        Some(_) => return reject("stream_options must be an object"),
+    };
+    // EVERY message must carry string content or text parts (a vehicle never guesses what a
+    // malformed earlier message meant); the reply echoes the LAST message's text exactly.
+    let texts: Option<Vec<String>> = messages.iter().map(chat_message_text).collect();
+    let Some(last) = texts.as_ref().and_then(|t| t.last()) else {
+        return reject("every message needs string content or text parts");
+    };
+    let reply = format!("fake chat reply to: {last}");
+    let (prompt, completion) = (
+        messages.len() as u64 * 3,
+        reply.split_whitespace().count() as u64,
+    );
+    let usage = json!({"prompt_tokens": prompt, "completion_tokens": completion,
+                       "total_tokens": prompt + completion});
+    if !streaming {
+        return Json(json!({
+            "id": "chatcmpl-fake", "object": "chat.completion", "created": 0, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply},
+                         "finish_reason": "stop"}],
+            "usage": usage
+        }))
+        .into_response();
+    }
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk", "created": 0,
+               "model": model, "usage": null,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    let data = |v: Value| Event::default().data(v.to_string());
+    let mut events = vec![data(chunk(json!({"role": "assistant"}), Value::Null))];
+    // One chunk per word, whitespace kept: the pieces concatenate to `reply` EXACTLY.
+    for piece in reply.split_inclusive(char::is_whitespace) {
+        events.push(data(chunk(json!({"content": piece}), Value::Null)));
+    }
+    events.push(data(chunk(json!({}), json!("stop"))));
+    if include_usage {
+        events.push(data(
+            json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk",
+                                "created": 0, "model": model, "choices": [], "usage": usage}),
+        ));
+    }
+    events.push(Event::default().data("[DONE]"));
+    let body: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
+    Sse::new(body).into_response()
+}
+
 pub fn app() -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/chat/completions", post(chat_completions))
         .route("/healthz", get(healthz))
         .route("/debug/headers", get(debug_headers))
         .route("/debug/calls", get(debug_calls))
@@ -1529,5 +1639,179 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status().as_u16(), 400, "{body}");
         }
+    }
+
+    async fn post_chat(app: Router, body: &str) -> (u16, String, Option<String>) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let resp = app
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-api-key", "k")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).to_string(), ct)
+    }
+
+    #[tokio::test]
+    async fn the_chat_route_is_deterministic_recorded_and_can_fail() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = app();
+        let ok = r#"{"model":"fake-chat-1","max_tokens":5,"messages":[{"role":"system","content":"s"},{"role":"user","content":"ping  me"}]}"#;
+        let (s1, b1, ct) = post_chat(app.clone(), ok).await;
+        let (s2, b2, _) = post_chat(app.clone(), ok).await;
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(b1, b2, "deterministic");
+        assert!(ct.unwrap().starts_with("application/json"));
+        let v: Value = serde_json::from_str(&b1).unwrap();
+        assert_eq!(v["object"], "chat.completion");
+        assert_eq!(v["model"], "fake-chat-1");
+        assert_eq!(v["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(
+            v["choices"][0]["message"]["content"], "fake chat reply to: ping  me",
+            "the text is echoed exactly"
+        );
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        // 2 messages x 3 = 6 prompt tokens; the reply has 6 words ("fake chat reply to: ping  me")
+        assert_eq!(
+            v["usage"],
+            json!({"prompt_tokens": 6, "completion_tokens": 6, "total_tokens": 12})
+        );
+        // text parts are accepted; the default model is fake-chat-1
+        let (s, b, _) = post_chat(
+            app.clone(),
+            r#"{"messages":[{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}"#,
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert!(
+            b.contains("fake chat reply to: a b") && b.contains("fake-chat-1"),
+            "{b}"
+        );
+        // the failing model answers 500 (the non-2xx pass-through case)
+        let (sf, bf, _) = post_chat(
+            app.clone(),
+            r#"{"model":"fake-chat-fail","messages":[{"content":"x"}]}"#,
+        )
+        .await;
+        assert_eq!((sf, bf.as_str()), (500, "chat backend exploded"));
+        // every call (including the failing one) was recorded, in order, with its headers
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let calls: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(calls["count"], 4);
+        assert_eq!(calls["calls"][0]["path"], "/v1/chat/completions");
+        assert_eq!(calls["calls"][0]["headers"]["x-api-key"], "k");
+    }
+
+    /// OpenAI SSE framing: role chunk, one chunk per word, a finish chunk, the empty-`choices` usage
+    /// chunk ONLY when `stream_options.include_usage` is true, then `data: [DONE]`; every chunk except
+    /// the usage chunk carries `"usage": null`.
+    #[tokio::test]
+    async fn the_chat_stream_uses_openai_framing_and_only_sends_usage_when_asked() {
+        let events = |body: String| {
+            body.split("\n\n")
+                .filter(|b| !b.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let req = |opts: &str| {
+            format!(r#"{{"model":"m","messages":[{{"content":"one two"}}],"stream":true{opts}}}"#)
+        };
+        let (s, b, ct) = post_chat(app(), &req("")).await;
+        assert_eq!(s, 200);
+        assert!(ct.unwrap().starts_with("text/event-stream"));
+        let ev = events(b);
+        assert_eq!(
+            ev.last().unwrap(),
+            "data: [DONE]",
+            "the sentinel is last and is not JSON"
+        );
+        let json_events: Vec<Value> = ev[..ev.len() - 1]
+            .iter()
+            .map(|e| {
+                serde_json::from_str(e.strip_prefix("data: ").expect("data: framing")).unwrap()
+            })
+            .collect();
+        assert!(
+            json_events.iter().all(|c| c["usage"].is_null()),
+            "no usage unless asked: {json_events:?}"
+        );
+        assert_eq!(json_events[0]["choices"][0]["delta"]["role"], "assistant");
+        let text: String = json_events
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "fake chat reply to: one two");
+        assert_eq!(
+            json_events.last().unwrap()["choices"][0]["finish_reason"],
+            "stop"
+        );
+        // with include_usage: one extra chunk, empty choices, three counts, just before [DONE]
+        let (_, b, _) = post_chat(app(), &req(r#","stream_options":{"include_usage":true}"#)).await;
+        let ev = events(b);
+        assert_eq!(ev.last().unwrap(), "data: [DONE]");
+        let usage: Value =
+            serde_json::from_str(ev[ev.len() - 2].strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(
+            usage["usage"],
+            json!({"prompt_tokens": 3, "completion_tokens": 6, "total_tokens": 9})
+        );
+    }
+
+    /// A malformed request is a LOUD 400 -- never defaulted into a plausible reply.
+    #[tokio::test]
+    async fn malformed_chat_requests_are_rejected_not_defaulted() {
+        for body in [
+            "{nope",
+            "[1]",
+            r#"{"model":"m"}"#,
+            r#"{"model":"m","messages":[]}"#,
+            r#"{"model":"m","messages":["x"]}"#,
+            r#"{"model":5,"messages":[{"content":"x"}]}"#,
+            r#"{"messages":[{"content":"x"}],"stream":"yes"}"#,
+            r#"{"messages":[{"content":"x"}],"stream_options":[]}"#,
+            r#"{"messages":[{"content":"x"}],"stream_options":{"include_usage":"yes"}}"#,
+            r#"{"messages":[{"role":"user"}]}"#,
+            r#"{"messages":[{"content":null}]}"#,
+            r#"{"messages":[{"content":[{"type":"image_url","image_url":{"url":"u"}}]}]}"#,
+            r#"{"messages":[{"content":[]}]}"#,
+            // an invalid EARLIER message is refused too, not skipped because the last one is fine
+            r#"{"messages":[{"content":null},{"content":"x"}]}"#,
+            r#"{"messages":[{"role":"user"},{"content":"x"}]}"#,
+        ] {
+            let (s, _, _) = post_chat(app(), body).await;
+            assert_eq!(s, 400, "{body}");
+        }
+        // positive control: the same shape, fixed, is served
+        assert_eq!(
+            post_chat(app(), r#"{"messages":[{"content":"x"}]}"#)
+                .await
+                .0,
+            200
+        );
     }
 }
